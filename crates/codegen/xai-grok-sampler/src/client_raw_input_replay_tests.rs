@@ -61,6 +61,32 @@ fn native_output() -> Value {
     })
 }
 
+fn native_call_wire() -> Value {
+    json!({
+        "type": "tool_search_call",
+        "id": "tsc_5nnr_opaque_call",
+        "call_id": "call_5nnr_native",
+        "execution": "client",
+        "status": "completed",
+        "arguments": {"query": "ordinary and native must coexist", "limit": 3}
+    })
+}
+
+fn native_output_wire() -> Value {
+    json!({
+        "type": "tool_search_output",
+        "id": "tso_5nnr_opaque_output",
+        "call_id": "call_5nnr_native",
+        "execution": "client",
+        "status": "completed",
+        "tools": [{
+            "type": "function",
+            "name": "shipping__lookup_eta",
+            "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}}
+        }]
+    })
+}
+
 fn discovery(raw: Value) -> ConversationItem {
     ConversationItem::Discovery {
         item: ToolSearchItem::from_wire(raw).expect("valid discovery fixture"),
@@ -83,20 +109,48 @@ fn mixed_items() -> Vec<ConversationItem> {
 
 fn mixed_wire() -> Vec<Value> {
     vec![
-        native_call(),
+        native_call_wire(),
         json!({
             "type": "function_call",
             "call_id": ORDINARY_ID,
             "name": "read_file",
             "arguments": ORDINARY_ARGUMENTS
         }),
-        native_output(),
+        native_output_wire(),
         json!({
             "type": "function_call_output",
             "call_id": ORDINARY_ID,
             "output": ORDINARY_OUTPUT
         }),
     ]
+}
+
+fn assert_wire_drops_opaque_extension(body: &Value) {
+    assert!(
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item.get("opaque_extension").is_none()),
+        "unknown top-level keys leave the wire (hs-u3 allow-list)"
+    );
+}
+
+fn assert_storage_keeps_opaque_extension(items: &[ConversationItem]) {
+    let mut discovery_count = 0usize;
+    for item in items {
+        if item.discovery().is_some() {
+            assert!(
+                item.discovery()
+                    .unwrap()
+                    .raw()
+                    .get("opaque_extension")
+                    .is_some()
+            );
+            discovery_count += 1;
+        }
+    }
+    assert_eq!(discovery_count, 2);
 }
 
 async fn capture_conversation(
@@ -150,7 +204,7 @@ async fn assert_anchored_mixed_builder(streaming: bool) {
     items.extend(mixed_items());
     let second = capture_conversation(
         streaming,
-        ConversationRequest::from_items(items).with_conv_id(CONVERSATION_ID),
+        ConversationRequest::from_items(items.clone()).with_conv_id(CONVERSATION_ID),
         &mut anchor,
     )
     .await;
@@ -164,8 +218,10 @@ async fn assert_anchored_mixed_builder(streaming: bool) {
     assert_eq!(
         second["input"],
         json!(expected),
-        "complete mixed input must preserve prefix, pinned policy, both opaque native values, ordinary call and ordinary result; streaming={streaming}"
+        "complete mixed input must preserve prefix, pinned policy, both native values on the allow-list, ordinary call and ordinary result; streaming={streaming}"
     );
+    assert_wire_drops_opaque_extension(&second);
+    assert_storage_keeps_opaque_extension(&items);
 }
 
 #[tokio::test]
@@ -185,7 +241,7 @@ async fn both_builders_preserve_legacy_and_first_tail_placement() {
             let mut items = prefix_items();
             items.extend(mixed_items());
             items.push(ConversationItem::user("final user"));
-            let request = ConversationRequest::from_items(items).with_conv_id(if legacy {
+            let request = ConversationRequest::from_items(items.clone()).with_conv_id(if legacy {
                 ""
             } else {
                 CONVERSATION_ID
@@ -211,6 +267,8 @@ async fn both_builders_preserve_legacy_and_first_tail_placement() {
                 json!(expected),
                 "whole input preserves legacy={legacy}, streaming={streaming}"
             );
+            assert_wire_drops_opaque_extension(&body);
+            assert_storage_keeps_opaque_extension(&items);
         }
     }
 }
@@ -233,7 +291,7 @@ async fn both_builders_reanchor_reset_prefix_at_tail_without_moving_raw_values()
         items.extend(mixed_items());
         let body = capture_conversation(
             streaming,
-            ConversationRequest::from_items(items).with_conv_id(CONVERSATION_ID),
+            ConversationRequest::from_items(items.clone()).with_conv_id(CONVERSATION_ID),
             &mut anchor,
         )
         .await;
@@ -242,6 +300,8 @@ async fn both_builders_reanchor_reset_prefix_at_tail_without_moving_raw_values()
         expected.extend(mixed_wire());
         expected.push(policy_wire());
         assert_eq!(body["input"], json!(expected));
+        assert_wire_drops_opaque_extension(&body);
+        assert_storage_keeps_opaque_extension(&items);
         assert_ne!(anchor, previous);
         assert_eq!(
             anchor.unwrap().position,
