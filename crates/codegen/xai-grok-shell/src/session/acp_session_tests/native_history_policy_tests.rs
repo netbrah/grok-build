@@ -37,6 +37,16 @@ impl NativeHistorySession {
     async fn new(server: &MockInferenceServer) -> Self {
         Self::with_options(server, 0, NativeAckPolicy::Pass).await
     }
+    async fn new_with_chat_events(
+        server: &MockInferenceServer,
+    ) -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<xai_chat_state::ChatStateEvent>,
+    ) {
+        let (session, rx) =
+            Self::open_with_events(server, 0, NativeAckPolicy::Pass, None, true).await;
+        (session, rx.expect("chat event receiver requested"))
+    }
     async fn with_retries(server: &MockInferenceServer, max_attempts: u32) -> Self {
         Self::with_options(server, max_attempts, NativeAckPolicy::Pass).await
     }
@@ -69,6 +79,20 @@ impl NativeHistorySession {
         policy: NativeAckPolicy,
         resume: Option<(tempfile::TempDir, crate::session::info::Info)>,
     ) -> Self {
+        Self::open_with_events(server, max_attempts, policy, resume, false)
+            .await
+            .0
+    }
+    async fn open_with_events(
+        server: &MockInferenceServer,
+        max_attempts: u32,
+        policy: NativeAckPolicy,
+        resume: Option<(tempfile::TempDir, crate::session::info::Info)>,
+        capture_chat_events: bool,
+    ) -> (
+        Self,
+        Option<tokio::sync::mpsc::UnboundedReceiver<xai_chat_state::ChatStateEvent>>,
+    ) {
         let resumed = resume.is_some();
         let (directory, resumed_info) = match resume {
             Some((directory, info)) => (directory, Some(info)),
@@ -183,9 +207,9 @@ impl NativeHistorySession {
             Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(chat_tx)),
         )
         .await;
-        if resumed {
+        let chat_event_rx = if resumed || capture_chat_events {
             let config = actor.chat_state_handle.get_sampling_config().await.unwrap();
-            let (events, _events) = tokio::sync::mpsc::unbounded_channel();
+            let (events, events_rx) = tokio::sync::mpsc::unbounded_channel();
             actor.chat_state_handle = xai_chat_state::ChatStateActor::spawn(
                 history,
                 config,
@@ -195,7 +219,10 @@ impl NativeHistorySession {
                 events,
                 tokio_util::sync::CancellationToken::new(),
             );
-        }
+            Some(events_rx)
+        } else {
+            None
+        };
         actor.session_info = info;
         *actor.native_form_latch.lock() = resumed_latch;
         if resumed_prefix_len.is_some() {
@@ -258,20 +285,23 @@ impl NativeHistorySession {
                 }
             }
         });
-        Self {
-            actor,
-            persistence,
-            directory,
-            tasks: {
-                tasks.extend([gateway_task, sampler_task]);
-                tasks
+        (
+            Self {
+                actor,
+                persistence,
+                directory,
+                tasks: {
+                    tasks.extend([gateway_task, sampler_task]);
+                    tasks
+                },
+                _models: models,
+                observed,
+                observed_changed,
+                native_end_processed,
+                native_ended,
             },
-            _models: models,
-            observed,
-            observed_changed,
-            native_end_processed,
-            native_ended,
-        }
+            chat_event_rx,
+        )
     }
 
     async fn sample_outcome(&self) -> Result<SamplerTurnOutcome, acp::Error> {
@@ -18726,5 +18756,271 @@ fn kpu5_three_rows_two_turns_row_selector_override_unrefused() {
             NativeHistoryRequirement::Inactive
         );
         kpu5_assert_three_rows_two_turns(true);
+    });
+}
+
+#[test]
+fn codex_server_eligible_row_drops_129_char_mcp_member_from_wire_and_notices_once() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    use xai_grok_sampling_types::{ApiBackend, ResponsesReplayDialect, SearchAdmission, ToolSearchMode};
+    assert_eq!(
+        super::switch_projection::select_native_history(ApiBackend::Responses, true, true),
+        NativeHistoryRequirement::Inactive,
+        "production selector stays pinned Inactive without ROW_SELECTOR_OPT_IN"
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            for _ in 0..2 {
+                server.enqueue_response(
+                    "/v1/responses",
+                    ScriptedResponse::sse(xai_grok_test_support::sse::responses_api_script_exact(
+                        "resp ok",
+                        "test",
+                    )),
+                );
+            }
+            let (session, mut chat_event_rx) =
+                NativeHistorySession::new_with_chat_events(&server).await;
+            let actor = session.actor.clone();
+            actor.mcp_state.lock().await.finish_init();
+            actor.mcp_state.lock().await.complete_init();
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >()
+                    .with_name("warehouse_lookup"),
+                ])
+                .await,
+            );
+            let over_tool = "c".repeat(121);
+            let over_name = format!("crm__{over_tool}");
+            assert_eq!(
+                xai_grok_sampling_types::hosted_mcp_combined_len("crm", &over_tool),
+                129
+            );
+            let over_name_static: &'static str =
+                Box::leak(over_name.clone().into_boxed_str());
+            let mcp_schema = json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": false
+            });
+            for (tool_key, static_name) in [
+                ("crm__list", "crm__list"),
+                (over_name.as_str(), over_name_static),
+            ] {
+                actor
+                    .agent
+                    .borrow()
+                    .tool_bridge()
+                    .register_mcp_tools(
+                        tool_key.into(),
+                        U5aClientTool {
+                            name: static_name,
+                            kind: xai_grok_tools::types::tool::ToolKind::Other,
+                            executions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        },
+                        Some(mcp_schema.clone()),
+                    )
+                    .expect("register mcp tool");
+            }
+
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = ApiBackend::Responses;
+            sampling.tool_search = ToolSearchMode::Server;
+            sampling.responses_dialect = Some(ResponsesReplayDialect::Codex);
+            sampling.supports_search_tool = true;
+            assert!(sampling.mcp_namespace_defer_eligible());
+            actor.chat_state_handle.update_sampling_config(sampling);
+
+            let mut entry = super::support::entry_with_search_flag("test", true);
+            entry.info.api_backend = ApiBackend::Responses;
+            entry.info.tool_search = ToolSearchMode::Server;
+            entry.info.model_family = Some("codex".into());
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            actor.models_manager.insert_test_entry("test", entry);
+
+            let mut drop_notices = Vec::new();
+            for (turn_idx, (prompt, req_id)) in [
+                ("codex server turn 1", "apex-c-turn-1"),
+                ("codex server turn 2", "apex-c-turn-2"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                actor
+                    .session_turn_active
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                actor
+                    .chat_state_handle
+                    .push_user_message_and_ack(ConversationItem::user(prompt))
+                    .await;
+                let mut prepare = |request: &mut ConversationRequest,
+                                   binding: &xai_chat_state::RequestTransportBinding| {
+                    assert!(
+                        binding.config.mcp_namespace_defer_eligible(),
+                        "turn {} binding must be Codex+Server eligible",
+                        turn_idx + 1
+                    );
+                    assert!(
+                        request.search_admission.is_some_and(SearchAdmission::admitted),
+                        "turn {} request must be search-admitted",
+                        turn_idx + 1
+                    );
+                    assert!(
+                        request.tools.iter().all(|tool| tool.name != over_name),
+                        "turn {} over-budget 129-char MCP member must stay absent from request.tools",
+                        turn_idx + 1
+                    );
+                    assert!(
+                        request.tools.iter().any(|tool| {
+                            tool.name == "crm__list"
+                                && tool.namespace.as_deref() == Some("mcp__crm")
+                        }),
+                        "turn {} kept MCP member crm__list must keep typed mcp__crm namespace",
+                        turn_idx + 1
+                    );
+                    Ok(())
+                };
+                let mut salvage = super::length_salvage::LengthSalvage::new(None);
+                let mut sampling_totals = Default::default();
+                let outcome = actor
+                    .process_conversation_turn_for_native_history_test(
+                        req_id,
+                        None,
+                        None,
+                        None,
+                        &mut salvage,
+                        &mut sampling_totals,
+                        &mut prepare,
+                    )
+                    .await;
+                actor
+                    .session_turn_active
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    outcome.is_ok(),
+                    "turn {} failed: {:?}",
+                    turn_idx + 1,
+                    outcome.err()
+                );
+
+                let mut turn_notices = Vec::new();
+                while let Ok(event) = chat_event_rx.try_recv() {
+                    if let xai_chat_state::ChatStateEvent::McpToolRegistrationFailed {
+                        server_name,
+                        tool_name,
+                        error,
+                    } = event
+                    {
+                        turn_notices.push((server_name, tool_name, error));
+                    }
+                }
+                if turn_idx == 0 {
+                    assert_eq!(
+                        turn_notices.len(),
+                        1,
+                        "turn 1 must emit exactly one drop notice: {turn_notices:?}"
+                    );
+                    assert_eq!(turn_notices[0].0, "crm");
+                    assert_eq!(turn_notices[0].1, over_tool);
+                    assert!(
+                        turn_notices[0].2.contains("129 > 128"),
+                        "unexpected drop reason: {}",
+                        turn_notices[0].2
+                    );
+                } else {
+                    assert!(
+                        turn_notices.is_empty(),
+                        "turn 2 in the same catalog generation must emit 0 new drop notices: {turn_notices:?}"
+                    );
+                }
+                drop_notices.extend(turn_notices);
+            }
+            assert_eq!(drop_notices.len(), 1);
+
+            let sent: Vec<_> = server
+                .requests()
+                .into_iter()
+                .filter(|request| request.path == "/v1/responses")
+                .collect();
+            assert_eq!(sent.len(), 2, "expected 2 /v1/responses requests");
+
+            for (turn_idx, request) in sent.iter().enumerate() {
+                let body = request.body.as_ref().expect("wire body");
+                let tools = body["tools"]
+                    .as_array()
+                    .expect("wire body must carry tools array");
+                assert!(
+                    tools
+                        .iter()
+                        .any(|tool| tool.get("type").and_then(Value::as_str) == Some("tool_search")),
+                    "turn {} wire tools must declare {{\"type\": \"tool_search\"}}: {tools:?}",
+                    turn_idx + 1
+                );
+                assert!(
+                    tools.iter().all(|tool| {
+                        let top_hit = tool
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| name == over_name || name == over_tool);
+                        let nested_hit = tool
+                            .get("tools")
+                            .and_then(Value::as_array)
+                            .is_some_and(|members| {
+                                members.iter().any(|member| {
+                                    member
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|name| name == over_name || name == over_tool)
+                                })
+                            });
+                        !top_hit && !nested_hit
+                    }),
+                    "turn {} wire tools must omit 129-char MCP member: {tools:?}",
+                    turn_idx + 1
+                );
+                let serialized = serde_json::to_string(body).unwrap();
+                assert!(
+                    !serialized.contains(&over_tool) && !serialized.contains(&over_name),
+                    "turn {} serialized body must not contain 129-char MCP member: {serialized}",
+                    turn_idx + 1
+                );
+                let crm_ns = tools
+                    .iter()
+                    .find(|tool| {
+                        tool.get("type").and_then(Value::as_str) == Some("namespace")
+                            && tool.get("name").and_then(Value::as_str) == Some("mcp__crm")
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("turn {} missing typed namespace mcp__crm: {tools:?}", turn_idx + 1)
+                    });
+                let ns_members = crm_ns["tools"]
+                    .as_array()
+                    .expect("mcp__crm namespace must contain tools array");
+                assert!(
+                    ns_members.iter().any(|member| {
+                        member.get("name").and_then(Value::as_str) == Some("list")
+                            && member.get("defer_loading").and_then(Value::as_bool) == Some(true)
+                    }),
+                    "turn {} mcp__crm namespace missing deferred member `list`: {ns_members:?}",
+                    turn_idx + 1
+                );
+                assert!(
+                    tools.iter().all(|tool| {
+                        !matches!(
+                            tool.get("name").and_then(Value::as_str),
+                            Some("search_tool" | "use_tool")
+                        )
+                    }),
+                    "turn {} bridge search_tool/use_tool must be withheld: {tools:?}",
+                    turn_idx + 1
+                );
+            }
+        });
     });
 }
