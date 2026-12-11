@@ -23,7 +23,7 @@ concurrency:
 env:
   # TLC2 from the tlaplus v1.8.0 release. That asset is re-published in place
   # upstream, so it is pinned by sha256; a mismatch fails the job.
-  TLA2TOOLS_URL: https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+  TLA2TOOLS_URL: https://github.com/netbrah/grok-build/releases/download/formal-tla2tools-2026.12.06/tla2tools.jar
   TLA2TOOLS_SHA256: 28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
   KANI_VERSION: 0.68.0
 
