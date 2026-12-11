@@ -108,6 +108,16 @@ fn projection_changed_count(
         .count()
 }
 
+// Test-only: fails the step that installs an acknowledged capture write (kp-fu-a, n17) with this
+// reason, once. The persistence stub always acknowledges, and the real failures (a capacity
+// overflow, a conflicting or invalid pending record) cannot be provoked through the handle.
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_AFTER_CAPTURE_ACK: std::cell::Cell<
+        Option<xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+    > = const { std::cell::Cell::new(None) };
+}
+
 impl ChatStateActor {
     fn note_native_history_change(&mut self) {
         if let Some(revision) = self.state.native.history_revision.checked_add(1) {
@@ -1092,10 +1102,32 @@ impl ChatStateActor {
                     .max(candidate.record.active.byte_len)
                     .max(candidate.record.ledger.byte_len)
                     .max(candidate.bytes.len() as u64);
-                lease
-                    .limit_generations(candidate.available_capture_bytes().unwrap_or(0), copies)?;
-                owner.primary_pending =
-                    candidate.pending_primary(&lease, &attempts, &self.state.conversation)?;
+                // The write is acknowledged, so the disk is already at this generation. An error
+                // in either step below must not return with memory behind the disk and the actor
+                // still available (n17): fail native history closed, as the arms below do.
+                let installed = lease
+                    .limit_generations(candidate.available_capture_bytes().unwrap_or(0), copies)
+                    .and_then(|()| {
+                        #[cfg(test)]
+                        if let Some(reason) = FAIL_AFTER_CAPTURE_ACK.with(std::cell::Cell::take) {
+                            return Err(reason);
+                        }
+                        candidate.pending_primary(&lease, &attempts, &self.state.conversation)
+                    });
+                match installed {
+                    Ok(pending) => owner.primary_pending = pending,
+                    Err(reason) => {
+                        tracing::warn!(
+                            site = "capture_install",
+                            ?reason,
+                            generation = candidate.record.generation,
+                            "native capture write acknowledged but not installed; native history fails closed"
+                        );
+                        self.state.native.unavailable = Some(reason);
+                        lease.unavailable(reason);
+                        return Err(reason);
+                    }
+                }
                 self.state.native.checkpoint =
                     Some(Self::anchor_on_legacy_head(candidate, &transaction));
                 Ok(NativeAppendAck::Applied { generation, digest })
