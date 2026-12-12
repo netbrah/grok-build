@@ -114,9 +114,40 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
     // The `save_session_data` call may fail with 413 for very large sessions; that is acceptable because the data is already in cloud storage
     let client = BackendClient::new().with_auth_manager(agent.auth_manager.clone());
     let agent_id = agent_id();
-    let share_url = client
-        .share_session(&exported, &agent_id)
+    // Dormant writeback session (latch replace-safety R2/R3, Ruling R-8.1a): carry the remote latch through
+    // instead of replacing it with the local copy. A failed remote read sends no metadata write and errors out.
+    // Resident sessions without a RemoteSync and Local-storage sessions have no live remote writer and keep the
+    // direct path unchanged.
+    let carried = if agent.is_writeback_storage()
+        && agent
+            .resident_handle(&acp::SessionId::new(request.session_id.clone()))
+            .is_none()
+    {
+        let body = crate::remote::latch_carry::metadata_with_remote_latch(
+            &client,
+            &request.session_id,
+            &exported.metadata,
+        )
         .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "Failed to read remote metadata for share");
+            acp::Error::internal_error().data(format!(
+                "Failed to share session: remote metadata unreadable: {}",
+                e
+            ))
+        })?;
+        Some(body)
+    } else {
+        None
+    };
+    let share_url = match carried {
+        Some(body) => {
+            client
+                .share_session_with_metadata(&exported, Some(body), &agent_id)
+                .await
+        }
+        None => client.share_session(&exported, &agent_id).await,
+    }
         .map_err(|e| {
             tracing::error!(error = %e, "Failed to share session with backend");
             acp::Error::internal_error().data(format!("Failed to share session: {}", e))
