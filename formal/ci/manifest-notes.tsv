@@ -1,0 +1,13 @@
+cfg prefix	note
+LRS_m1Omit	gating code shape at 6a0a2fa4: every drained kind of a superseded task passes None (sync.rs:177-216, :347-351, :421-435, :449-458); the client skips a None metadata key (client.rs:290-295, :304-314). Premise (omit leaves the stored metadata untouched, null wipes it): probe record HANDOFF-el-m1-probe.md (harness-lab swarm/kp-int-hosted), probe session 66558f5b
+LRS_mut_m1SendValue	mutant = code at 8e52a916 (the superseded flush sends its value); replaces the retired residual pin LRS_res_m1StaleFlush
+LRS_mut_m1SendNull	mutant: the superseded flush sends metadata: null; the same probe record shows the backend wipes the stored metadata
+LRS_m1FenceHigh	gating code shape at 6a0a2fa4: LEGACY_SYNC_HIGH_WATER is only inserted or raised, never removed (persistence.rs:4215-4263)
+LRS_mut_m1FenceLive	mutant = the live-entry fence at 8db470f2
+LRS_m1RegFence	gating code shape at 6a0a2fa4: both late re-upserts are fenced (sync.rs:313-317 select arm, :322-323 -> :262 FIFO-close path; helper returns on None :236-238)
+LRS_mut_m1RegUnfenced	mutant = code at 8db470f2 (late re-upsert unfenced)
+LRS_mut_m1RegLive	mutant: fenced re-upsert with the live-entry fence
+LRS_m1ExitRecheck	gating code shape at 6a0a2fa4: superseded() re-read after the registration wait, before the PUT (sync.rs:255-264)
+LRS_mut_m1ExitPreCheck	mutant = code at d06068c4 (pre-wait check only)
+LRS_m1WakeFixed	gating code shape at 6a0a2fa4: new_with_explicit_dir (wake) registers with register_legacy_sync_without_remote, no bump (persistence.rs:3469, :4276-4281); only new (:3333) and load_light (:3614) bump. Overlap basis for NRWAKE: handoff HANDOFF-formal-m1.md (harness-lab swarm/kp-int-hosted)
+LRS_mut_m1WakeBump	mutant = code at d06068c4 (the wake registration bumps the high-water)

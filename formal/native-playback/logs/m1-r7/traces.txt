@@ -1,0 +1,36 @@
+== LRS_mut_m1ExitPreCheck__NoSilentLatchLoss  (NoSilentLatchLoss violated, 9 states; TLC CI jar 28db9aef, -workers 1)
+ 1 Initial      L=FALSE disk="F" task="F" rem="N" reg="pending" syn="wait" xb="none" xp=FALSE sup="none" supR="none" escaped=FALSE
+ 2 Timeout      L=FALSE disk="F" task="F" rem="N" reg="pending" syn="late" xb="none" xp=FALSE sup="none" supR="none" escaped=FALSE
+ 3 ExitCheck    L=FALSE disk="F" task="F" rem="N" reg="pending" syn="late" xb="F" xp=FALSE sup="none" supR="none" escaped=FALSE
+ 4 RegLand      L=FALSE disk="F" task="F" rem="F" reg="landed" syn="late" xb="F" xp=FALSE sup="none" supR="none" escaped=FALSE
+ 5 Reattach     L=FALSE disk="F" task="F" rem="F" reg="landed" syn="late" xb="none" xp=TRUE sup="F" supR="F" escaped=FALSE
+ 6 LatchSet     L=TRUE disk="T" task="T" rem="F" reg="landed" syn="late" xb="none" xp=TRUE sup="F" supR="F" escaped=FALSE
+ 7 Flush        L=TRUE disk="T" task="T" rem="T" reg="landed" syn="late" xb="none" xp=TRUE sup="F" supR="F" escaped=FALSE
+ 8 SupRepost    L=TRUE disk="T" task="T" rem="F" reg="landed" syn="late" xb="none" xp=FALSE sup="F" supR="none" escaped=FALSE
+ 9 Pull         L=FALSE disk="F" task="F" rem="F" reg="landed" syn="run" xb="none" xp=FALSE sup="F" supR="none" escaped=FALSE
+
+== LRS_mut_m1ExitPreCheck__LatchHoldsUntilCut  (LatchHoldsUntilCut violated, 10 states; TLC CI jar 28db9aef, -workers 1)
+ 1 Initial      L=FALSE disk="F" task="F" rem="N" reg="pending" syn="wait" xb="none" xp=FALSE sup="none" supR="none" escaped=FALSE
+ 2 Timeout      L=FALSE disk="F" task="F" rem="N" reg="pending" syn="late" xb="none" xp=FALSE sup="none" supR="none" escaped=FALSE
+ 3 ExitCheck    L=FALSE disk="F" task="F" rem="N" reg="pending" syn="late" xb="F" xp=FALSE sup="none" supR="none" escaped=FALSE
+ 4 RegLand      L=FALSE disk="F" task="F" rem="F" reg="landed" syn="late" xb="F" xp=FALSE sup="none" supR="none" escaped=FALSE
+ 5 Reattach     L=FALSE disk="F" task="F" rem="F" reg="landed" syn="late" xb="none" xp=TRUE sup="F" supR="F" escaped=FALSE
+ 6 LatchSet     L=TRUE disk="T" task="T" rem="F" reg="landed" syn="late" xb="none" xp=TRUE sup="F" supR="F" escaped=FALSE
+ 7 Flush        L=TRUE disk="T" task="T" rem="T" reg="landed" syn="late" xb="none" xp=TRUE sup="F" supR="F" escaped=FALSE
+ 8 SupRepost    L=TRUE disk="T" task="T" rem="F" reg="landed" syn="late" xb="none" xp=FALSE sup="F" supR="none" escaped=FALSE
+ 9 Pull         L=FALSE disk="F" task="F" rem="F" reg="landed" syn="run" xb="none" xp=FALSE sup="F" supR="none" escaped=FALSE
+10 Turn         L=FALSE disk="F" task="F" rem="F" reg="landed" syn="run" xb="none" xp=FALSE sup="F" supR="none" escaped=TRUE
+
+== LRS_mut_m1WakeBump__LiveNeverFenced  (LiveNeverFenced violated, 3 states; TLC CI jar 28db9aef, -workers 1)
+ 1 Initial      L=FALSE disk="N" task="N" rem="N" woken=FALSE wlive=FALSE blk=FALSE
+ 2 NRWake       L=FALSE disk="N" task="N" rem="N" woken=TRUE wlive=FALSE blk=FALSE
+ 3 Flush        L=FALSE disk="N" task="N" rem="N" woken=TRUE wlive=FALSE blk=TRUE
+
+== LRS_mut_m1WakeBump__LatchHoldsUntilCut  (LatchHoldsUntilCut violated, 6 states; TLC CI jar 28db9aef, -workers 1)
+ 1 Initial      L=FALSE disk="N" task="N" rem="N" woken=FALSE blk=FALSE escaped=FALSE
+ 2 LatchSet     L=TRUE disk="T" task="T" rem="N" woken=FALSE blk=FALSE escaped=FALSE
+ 3 NRWake       L=TRUE disk="T" task="T" rem="N" woken=TRUE blk=FALSE escaped=FALSE
+ 4 Flush        L=TRUE disk="T" task="T" rem="N" woken=TRUE blk=TRUE escaped=FALSE
+ 5 Pull         L=FALSE disk="N" task="N" rem="N" woken=TRUE blk=TRUE escaped=FALSE
+ 6 Turn         L=FALSE disk="N" task="N" rem="N" woken=TRUE blk=TRUE escaped=TRUE
+

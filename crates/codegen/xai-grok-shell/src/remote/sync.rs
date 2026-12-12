@@ -88,7 +88,21 @@ impl RemoteSync {
         client: BackendClient,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(sync_task(session_id, metadata, client, rx));
+        tokio::spawn(sync_task(session_id, metadata, client, None, rx));
+        Self { tx }
+    }
+
+    /// Like [`RemoteSync::new`], for the sync of the persistence actor registered under `generation`
+    /// (`session::persistence::register_legacy_sync`). Once a newer actor registers for the session, this sync's
+    /// message flushes carry no metadata and no upsert (M1): the newer actor owns the session row.
+    pub(crate) fn new_fenced(
+        session_id: String,
+        metadata: ExportedMetadata,
+        client: BackendClient,
+        generation: Option<u64>,
+    ) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(sync_task(session_id, metadata, client, generation, rx));
         Self { tx }
     }
 
@@ -158,10 +172,12 @@ fn apply_native_form_latch(
     metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
 }
 
+/// Posts the pending messages. `metadata: None` is the superseded flush (M1): the request omits the `metadata`
+/// key entirely (never `null`), so the backend keeps the stored value, and the session-row upsert is skipped.
 async fn do_flush(
     client: &BackendClient,
     session_id: &str,
-    metadata: &ExportedMetadata,
+    metadata: Option<&ExportedMetadata>,
     pending: &mut Vec<acp::SessionNotification>,
 ) -> bool {
     if pending.is_empty() {
@@ -174,7 +190,7 @@ async fn do_flush(
         .collect();
 
     match client
-        .save_session_data(session_id, &messages, Some(metadata))
+        .save_session_data(session_id, &messages, metadata)
         .await
     {
         Ok(()) => {
@@ -182,9 +198,10 @@ async fn do_flush(
             pending.clear();
 
             // Link session to agent so the relay can route requests to it.
-            if let Err(e) = client
-                .upsert_session(session_id, metadata, &agent_id())
-                .await
+            if let Some(metadata) = metadata
+                && let Err(e) = client
+                    .upsert_session(session_id, metadata, &agent_id())
+                    .await
             {
                 tracing::warn!(error = %e, "Writeback: failed to upsert session");
             }
@@ -198,23 +215,40 @@ async fn do_flush(
     }
 }
 
+/// A superseded task's explicit title change: PUT the row title with no `metadata` key (`metadata_body: None`).
+async fn upsert_title_only(client: &BackendClient, session_id: &str, metadata: &ExportedMetadata) {
+    if let Err(e) = client
+        .upsert_session_value(session_id, metadata, None, &agent_id())
+        .await
+    {
+        tracing::warn!(error = %e, "Writeback: failed to upsert superseded session title");
+    }
+}
+
 /// Re-posts the live metadata once a late fork registration has finished. A failure only warns (documented residual).
+/// `metadata: None` is a superseded task (M1): nothing is re-upserted, since the newer actor's own sync task does
+/// its own barrier wait and re-upsert.
 async fn reupsert_after_late_registration(
     client: &BackendClient,
     session_id: &str,
-    metadata: &ExportedMetadata,
+    metadata: Option<&ExportedMetadata>,
 ) {
+    let Some(metadata) = metadata else {
+        return;
+    };
     if let Err(e) = client.upsert_session(session_id, metadata, &agent_id()).await {
         tracing::warn!(error = %e, "Writeback: failed to re-upsert after late fork registration");
     }
 }
 
-/// FIFO-close path: waits for the late fork registration, then re-upserts the live metadata.
+/// FIFO-close path: waits for the late fork registration, then re-upserts the live metadata. `superseded` is
+/// evaluated after the wait, right before the upsert (S-m1-6): a newer actor can register during the wait.
 async fn reupsert_when_registration_finishes(
     mut done: tokio::sync::watch::Receiver<bool>,
     client: &BackendClient,
     session_id: &str,
     metadata: &ExportedMetadata,
+    superseded: impl Fn() -> bool,
 ) {
     // S3: bounded (fork_barrier::EXIT_WAIT) so a registration that never finishes cannot keep the task alive forever
     // This expiry is the LRS_res_forkRegTimeout shape: the live metadata is not re-upserted and the task exits
@@ -224,7 +258,10 @@ async fn reupsert_when_registration_finishes(
     )
     .await
     {
-        Ok(()) => reupsert_after_late_registration(client, session_id, metadata).await,
+        Ok(()) => {
+            let live = (!superseded()).then_some(metadata);
+            reupsert_after_late_registration(client, session_id, live).await;
+        }
         Err(_) => tracing::warn!(
             session_id = %session_id,
             wait_secs = crate::remote::fork_barrier::EXIT_WAIT.as_secs(),
@@ -237,8 +274,15 @@ async fn sync_task(
     session_id: String,
     mut metadata: ExportedMetadata,
     client: BackendClient,
+    fence: Option<u64>,
     mut rx: mpsc::UnboundedReceiver<SyncMsg>,
 ) {
+    // M1: evaluated when a flush runs, so a flush queued before the reattach but run after it is fenced too.
+    let superseded = || {
+        fence.is_some_and(|generation| {
+            crate::session::persistence::legacy_sync_superseded(&session_id, generation)
+        })
+    };
     let mut pending: Vec<acp::SessionNotification> = Vec::new();
     // A fork child writes only after its fork registration lands; if the bounded wait expires, the live metadata
     // is re-upserted once the late registration finishes (remote/fork_barrier.rs)
@@ -268,14 +312,15 @@ async fn sync_task(
         };
         let Some(msg) = next else {
             late_registration = None;
-            reupsert_after_late_registration(&client, &session_id, &metadata).await;
+            let live = (!superseded()).then_some(&metadata);
+            reupsert_after_late_registration(&client, &session_id, live).await;
             continue;
         };
         let Some(msg) = msg else {
             // R-lrs-f1: the FIFO closed while the late fork registration PUT is still in flight. Stay alive until it
             // resolves and re-upsert, or the stale copy-time PUT can land last and drop the live latch.
             if let Some(done) = late_registration.take() {
-                reupsert_when_registration_finishes(done, &client, &session_id, &metadata).await;
+                reupsert_when_registration_finishes(done, &client, &session_id, &metadata, &superseded).await;
             }
             break;
         };
@@ -288,7 +333,8 @@ async fn sync_task(
                     );
 
                     metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                    if !do_flush(&client, &session_id, &metadata, &mut pending).await {
+                    let live = (!superseded()).then_some(&metadata);
+                    if !do_flush(&client, &session_id, live, &mut pending).await {
                         let dropped = pending.drain(0..DROP_BATCH_SIZE.min(pending.len())).count();
                         tracing::error!(
                             dropped = dropped,
@@ -300,13 +346,17 @@ async fn sync_task(
             }
             SyncMsg::Flush => {
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                do_flush(&client, &session_id, &metadata, &mut pending).await;
+                let live = (!superseded()).then_some(&metadata);
+                do_flush(&client, &session_id, live, &mut pending).await;
             }
             SyncMsg::SetTitle { title, is_manual } => {
                 metadata.title = Some(title);
                 metadata.title_is_manual = is_manual.then_some(true);
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                if let Err(e) = client
+                if superseded() {
+                    // M1: the rename itself is the one session-row field this task may still own; send it without metadata.
+                    upsert_title_only(&client, &session_id, &metadata).await;
+                } else if let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await
                 {
@@ -325,7 +375,9 @@ async fn sync_task(
                 metadata.title = Some(String::new());
                 metadata.title_is_manual = Some(false);
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                if let Err(e) = client
+                if superseded() {
+                    upsert_title_only(&client, &session_id, &metadata).await;
+                } else if let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await
                 {
@@ -341,7 +393,8 @@ async fn sync_task(
             SyncMsg::SetModelId(id) => {
                 metadata.model_id = Some(id);
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                if let Err(e) = client
+                if !superseded()
+                    && let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await
                 {
@@ -351,7 +404,8 @@ async fn sync_task(
             SyncMsg::SetAgentId(id) => {
                 metadata.agent_id = Some(id);
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                if let Err(e) = client
+                if !superseded()
+                    && let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await
                 {
@@ -363,13 +417,20 @@ async fn sync_task(
                 respond_to,
             } => {
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                // M1: a superseded share still publishes (the user asked for it) but without metadata.
+                let live = (!superseded()).then_some(&metadata);
                 let result = match client
-                    .upsert_session(&session_id, &metadata, &agent_id())
+                    .upsert_session_value(
+                        &session_id,
+                        &metadata,
+                        live.and_then(|m| serde_json::to_value(m).ok()),
+                        &agent_id(),
+                    )
                     .await
                 {
                     Err(e) => Err(e.to_string()),
                     Ok(()) => match client
-                        .save_session_data(&session_id, &messages, Some(&metadata))
+                        .save_session_data(&session_id, &messages, live)
                         .await
                     {
                         Ok(()) => Ok(()),
@@ -387,7 +448,8 @@ async fn sync_task(
             }
             SyncMsg::SetNativeFormLatch(latch) => {
                 apply_native_form_latch(&mut metadata, latch);
-                if let Err(e) = client
+                if !superseded()
+                    && let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await
                 {
@@ -451,7 +513,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             outer,
-            reupsert_when_registration_finishes(done, &client, "sync-s3-never-finishes", &metadata),
+            reupsert_when_registration_finishes(done, &client, "sync-s3-never-finishes", &metadata, &|| false),
         )
         .await;
         println!("LATCH_SAFETY_S3 elapsed={:?} bounded={}", start.elapsed(), result.is_ok());
