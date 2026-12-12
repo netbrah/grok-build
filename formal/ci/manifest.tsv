@@ -576,8 +576,6 @@ LatchReplace	cfg/LRS_res_forkXPull__ForkPutNotLast.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_forkXPull__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_localFallbackRace__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_localFallbackRace__W_NoRaceInFlight.cfg	V	fast	-	residual pin
-LatchReplace	cfg/LRS_res_m1StaleFlush__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
-LatchReplace	cfg/LRS_res_m1StaleFlush__NoSilentLatchLoss.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_m1Omit__LatchHoldsUntilCut.cfg	P	fast	845
 LatchReplace	cfg/LRS_m1Omit__NoSilentLatchLoss.cfg	P	fast	845
 LatchReplace	cfg/LRS_m1Omit__RawKept.cfg	P	fast	845

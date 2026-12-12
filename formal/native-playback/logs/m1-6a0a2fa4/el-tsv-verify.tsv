@@ -1,0 +1,15 @@
+model	path	old@8e52a916	EL new	my pin	EL range hash == my pin hash	EL status
+LatchReplace	remote/sync.rs	201-210	228-241	231-242	DIFFERENT	TEXT CHANGED (S-m1-1: reupsert_after_late_registration takes
+LatchReplace	remote/sync.rs	212-234	242-269	244-271	DIFFERENT	TEXT CHANGED (S-m1-1, S-m1-6: reupsert_when_registration_fin
+LatchReplace	remote/sync.rs	243-281	287-325	287-325	same	TEXT CHANGED (S-m1-1, S-m1-6: the select arm checks supersed
+LatchReplace	remote/sync.rs	361-387	408-441	415-448	DIFFERENT	TEXT CHANGED (SyncMsg::Share: superseded() fence, upsert_ses
+NativePlayback	remote/sync.rs	388-396	442-451	449-458	DIFFERENT	TEXT CHANGED (SyncMsg::SetNativeFormLatch: superseded() fenc
+LatchReplace	session/persistence.rs	2094-2103	2097-2106	2097-2106	same	moved(text identical)
+LatchReplace	session/persistence.rs	2121-2125	2124-2128	2124-2128	same	moved(text identical)
+LatchReplace	session/persistence.rs	2246-2247	2250-2251	2250-2251	same	moved(text identical)
+LatchReplace	session/persistence.rs	2628-2639	2632-2643	2632-2643	same	moved(text identical)
+NativePlayback	session/persistence.rs	2628-2639	2632-2643	2632-2643	same	moved(text identical)
+LatchReplace	session/persistence.rs	2754-2764	2758-2768	2758-2768	same	moved(text identical)
+LatchReplace	session/persistence.rs	2943-2951	2947-2955	2947-2955	same	moved(text identical)
+NativePlayback	session/persistence.rs	3142-3147	3147-3153	3147-3153	same	TEXT CHANGED (RemoteSync::new -> new_fenced, one added argum
+NativePlayback	session/persistence.rs	3606-3623	3617-3639	3617-3639	same	TEXT CHANGED (init_remote_sync call grew a generation argume
