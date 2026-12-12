@@ -2871,6 +2871,33 @@ async fn latch_safety_m1_displaced_actor_late_flush_cannot_regress_latch() {
     drop(out.new_handle);
 }
 
+/// M1 (test 2): the superseded flush body has no `metadata` key at all (never `metadata:null`), still carries its
+/// messages, and sends no PUT upsert.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_m1_superseded_flush_body_has_no_metadata_key() {
+    let out = m1_reattach_then_old_actor_flushes("latch-safety-m1-body").await;
+    let posts = out.fx.message_posts();
+    println!("LATCH_SAFETY_M1_BODY posts={posts:?}");
+    assert_eq!(posts.len(), 1, "exactly the old actor's one message post");
+    let body = posts[0].as_object().expect("body is a JSON object");
+    assert!(
+        !body.contains_key("metadata"),
+        "a superseded flush must omit the metadata key (not null): {body:?}"
+    );
+    assert_eq!(
+        body["messages"].as_array().map(Vec::len),
+        Some(1),
+        "messages still post"
+    );
+    assert_eq!(
+        out.fx.mock.upsert_count(&out.fx.sid),
+        out.upserts_before_old_flush,
+        "a superseded flush must not PUT the session row"
+    );
+    drop(out.new_handle);
+}
+
 /// M1 (test 3, pin): a flush from the newest actor still sends metadata and still upserts.
 #[tokio::test]
 #[serial_test::serial]
