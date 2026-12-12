@@ -337,7 +337,7 @@ print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
 # routed fallback), P1 raw, D1 retry/overlay, F1/F2 fork barrier. "residual pin" rows are gate rows expecting V, so a fix
 # that flips one shows as a verdict change.
 LRB = dict(DORM='"carry"', SHARE='"routed"', P1='"raw"', D1='"fix"', FAIL="TRUE", STICKY="FALSE", RESTARTLOSS="FALSE",
-           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE", REPOSTFAIL="FALSE")
+           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE", REPOSTFAIL="FALSE", REGTIMEOUT="FALSE")
 def lr_(tag, invs, hdr, **kw):
     c = dict(LRB); c.update(kw)
     for inv in invs:
@@ -368,13 +368,13 @@ lr_("res_asyncLag", ["LatchHoldsUntilCut"],
     "residual pin (expected V; a fix flips it): PROVISIONAL v8: v7 known residual, a pull inside the async push window", LAG="TRUE")
 # F1/F2 fork barrier (C3 ef5b24cc; remote/fork_barrier.rs, sync.rs:208-243, fork.rs:121/:147)
 LRF = "PROVISIONAL v8: F1/F2 fork child"
-lr_("fork", ["ForkPutNotLast"] + LRG + ["W_NoLateRegistration", "W_NoRepost", "W_NoExit"],
+lr_("fork", ["ForkPutNotLast"] + LRG + ["W_NoLateRegistration", "W_NoRepost", "W_NoExit", "W_NoPutLastUnwritten", "PutLastUnwrittenSound", "PutLastUnwrittenExact", "FPNL_noGuard", "FPNL_noGuardOnlyHarmless"],
     LRF + ", code shape: fork_barrier wait + late-registration re-upsert + R-lrs-f1 (sync task stays alive until the late PUT resolves)", FORK="TRUE")
-lr_("mut_forkNoBarrier", ["ForkPutNotLast", "LatchHoldsUntilCut"],
+lr_("mut_forkNoBarrier", ["ForkPutNotLast", "LatchHoldsUntilCut", "FPNL_noGuardOnlyHarmless"],
     LRF + ", model of pre-ef5b24cc code: no barrier (F1/F2 red at 6f54f353)", FORK="TRUE", BAR='"none"')
-lr_("mut_forkNoRepost", ["ForkPutNotLast", "LatchHoldsUntilCut"],
+lr_("mut_forkNoRepost", ["ForkPutNotLast", "LatchHoldsUntilCut", "FPNL_noGuardOnlyHarmless"],
     LRF + ", mutant: bounded wait without the late-PUT re-post (plan section 2 F, edit 1 dropped)", FORK="TRUE", BAR='"noRepost"')
-lr_("mut_forkExitEarly", ["ForkPutNotLast", "LatchHoldsUntilCut"],
+lr_("mut_forkExitEarly", ["ForkPutNotLast", "LatchHoldsUntilCut", "FPNL_noGuardOnlyHarmless"],
     LRF + ", model of today's sync.rs:244 (pre R-lrs-f1): the child's sync task breaks on rx close while the late registration is pending, so the re-upsert never runs",
     FORK="TRUE", EXITEARLY="TRUE")
 lr_("res_forkXPull", ["ForkPutNotLast", "LatchHoldsUntilCut"],
@@ -383,3 +383,11 @@ lr_("res_forkXPull", ["ForkPutNotLast", "LatchHoldsUntilCut"],
 lr_("res_forkRepostFail", ["ForkPutNotLast", "LatchHoldsUntilCut"],
     "residual pin (expected V; a fix flips it): " + LRF + ": the late re-upsert fails and only warns (sync.rs:240); the copy-time latch stays until the next flush",
     FORK="TRUE", REPOSTFAIL="TRUE")
+lr_("res_forkExitBound", ["ForkPutNotLast", "LatchHoldsUntilCut", "FPNL_noGuardOnlyHarmless"],
+    "residual pin (expected V; a fix flips it): " + LRF + ", R-lrs-f1b: the exit is bounded only by the HTTP client's request timeout on the registration PUT; a PUT that timed out client-side can still land server-side later",
+    FORK="TRUE", REGTIMEOUT="TRUE")
+# the same guard checks on the other fork shapes: sticky D1 retry, and with a foreign stale-true latch
+lr_("forkSticky", ["ForkPutNotLast", "LatchHoldsUntilCut", "PutLastUnwrittenSound", "FPNL_noGuardOnlyHarmless"],
+    LRF + ", code shape plus a sticky D1 retry (guard checks)", FORK="TRUE", STICKY="TRUE")
+lr_("forkOver", ["ForkPutNotLast", "LatchHoldsUntilCut", "PutLastUnwrittenSound", "FPNL_noGuardOnlyHarmless"],
+    LRF + ", code shape plus over-latching (guard checks)", FORK="TRUE", OVER="TRUE")
