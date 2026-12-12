@@ -38,6 +38,7 @@ enum SyncMsg {
     ClearTitle,
     SetModelId(String),
     SetAgentId(String),
+    SetNativeFormLatch(crate::session::persistence::NativeFormLatch),
 }
 
 #[derive(Clone)]
@@ -118,6 +119,21 @@ impl RemoteSync {
     pub(crate) fn set_agent_id(&self, agent_id: String) {
         let _ = self.tx.send(SyncMsg::SetAgentId(agent_id));
     }
+
+    pub(crate) fn set_native_form_latch(
+        &self,
+        latch: crate::session::persistence::NativeFormLatch,
+    ) {
+        let _ = self.tx.send(SyncMsg::SetNativeFormLatch(latch));
+    }
+}
+
+fn apply_native_form_latch(
+    metadata: &mut ExportedMetadata,
+    latch: crate::session::persistence::NativeFormLatch,
+) {
+    metadata.native_form_latch = Some(latch);
+    metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
 }
 
 async fn do_flush(
@@ -248,6 +264,99 @@ async fn sync_task(
                     tracing::warn!(?e, "Writeback: failed to sync agent_id to backend");
                 }
             }
+            SyncMsg::SetNativeFormLatch(latch) => {
+                apply_native_form_latch(&mut metadata, latch);
+                if let Err(e) = client
+                    .save_session_data(&session_id, &[], Some(&metadata))
+                    .await
+                {
+                    tracing::warn!(?e, "Writeback: failed to sync native_form_latch to backend");
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::info::Info;
+    use crate::session::persistence::{NativeFormLatch, Summary};
+
+    fn test_summary(id: &str, latch: Option<NativeFormLatch>) -> Summary {
+        let info = Info {
+            id: acp::SessionId::new(id),
+            cwd: "/tmp/sync-test".to_string(),
+        };
+        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        summary.native_form_latch = latch;
+        summary
+    }
+
+    #[test]
+    fn set_native_form_latch_updates_and_clears_metadata() {
+        let summary = test_summary("sync-latch-update", None);
+        let mut metadata = ExportedMetadata::from_summary(&summary);
+        metadata.updated_at = Some("2020-01-01T00:00:00Z".to_string());
+        assert_eq!(metadata.native_form_latch, None);
+
+        let latched = NativeFormLatch {
+            d2_sent_since_cut: true,
+            thinking_cut_after_item: Some(4),
+        };
+        apply_native_form_latch(&mut metadata, latched);
+        assert_eq!(metadata.native_form_latch, Some(latched));
+        assert_ne!(
+            metadata.updated_at.as_deref(),
+            Some("2020-01-01T00:00:00Z")
+        );
+
+        let cleared = NativeFormLatch {
+            d2_sent_since_cut: false,
+            thinking_cut_after_item: None,
+        };
+        apply_native_form_latch(&mut metadata, cleared);
+        assert_eq!(metadata.native_form_latch, Some(cleared));
+    }
+
+    #[test]
+    fn absent_or_existing_latch_preserved_across_unrelated_metadata_fields() {
+        let absent_summary = test_summary("sync-latch-absent", None);
+        let mut absent_meta = ExportedMetadata::from_summary(&absent_summary);
+        assert_eq!(absent_meta.native_form_latch, None);
+        absent_meta.model_id = Some("other-model".to_string());
+        absent_meta.agent_id = Some("agent-1".to_string());
+        assert_eq!(absent_meta.native_form_latch, None);
+        let absent_json = serde_json::to_value(&absent_meta).unwrap();
+        assert!(absent_json.get("nativeFormLatch").is_none());
+
+        let existing = NativeFormLatch {
+            d2_sent_since_cut: true,
+            thinking_cut_after_item: Some(2),
+        };
+        let existing_summary = test_summary("sync-latch-existing", Some(existing));
+        let mut existing_meta = ExportedMetadata::from_summary(&existing_summary);
+        existing_meta.model_id = Some("other-model".to_string());
+        existing_meta.agent_id = Some("agent-2".to_string());
+        assert_eq!(existing_meta.native_form_latch, Some(existing));
+        let existing_json = serde_json::to_value(&existing_meta).unwrap();
+        assert_eq!(
+            existing_json.get("nativeFormLatch"),
+            Some(&serde_json::json!({
+                "d2_sent_since_cut": true,
+                "thinking_cut_after_item": 2,
+            }))
+        );
+    }
+
+    #[test]
+    fn set_native_form_latch_enqueues_without_panic_when_task_stopped() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx);
+        let sync = RemoteSync { tx };
+        sync.set_native_form_latch(NativeFormLatch {
+            d2_sent_since_cut: true,
+            thinking_cut_after_item: Some(1),
+        });
     }
 }
