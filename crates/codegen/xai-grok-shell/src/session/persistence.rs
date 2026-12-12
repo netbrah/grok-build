@@ -1077,7 +1077,10 @@ pub fn ensure_owner_only_session_dir(info: &Info) -> std::io::Result<PathBuf> {
 }
 
 /// Inner implementation with an injectable grok home for tests.
-fn ensure_owner_only_session_dir_in(grok_home: &Path, info: &Info) -> std::io::Result<PathBuf> {
+pub(crate) fn ensure_owner_only_session_dir_in(
+    grok_home: &Path,
+    info: &Info,
+) -> std::io::Result<PathBuf> {
     ensure_owner_only_session_dir_in_with(
         grok_home,
         info,
@@ -3524,7 +3527,7 @@ pub(crate) async fn load_light(
     let rewind_points_file_path = storage.rewind_points_file_path(&loaded_info);
 
     let chat_pin = persisted.chat_pin.take();
-    let persisted_info = PersistedInfo {
+    let mut persisted_info = PersistedInfo {
         summary: persisted.summary,
         chat_history: persisted.chat_history,
         plan_state: persisted.plan_state,
@@ -3540,6 +3543,22 @@ pub(crate) async fn load_light(
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
     handle.set_loaded_history_pin(chat_pin);
     let legacy_sync_registration = register_legacy_sync(&loaded_info, &handle.tx);
+
+    // A pre-port session (no stored latch) whose history carries Discovery resumes latched by
+    // derivation (NativeFormLatch::resolve_initial). Store and push that derived latch once:
+    // a later fresh-dir pull rebuilds with zero Discovery, so the pushed latch is its only carrier.
+    let derived_native_form_latch = match persisted_info.summary.native_form_latch {
+        Some(_) => None,
+        None => Some(NativeFormLatch::resolve_initial(
+            None,
+            &persisted_info.chat_history,
+        ))
+        .filter(|latch| latch.d2_sent_since_cut),
+    };
+    if let Some(latch) = derived_native_form_latch {
+        persisted_info.summary.native_form_latch = Some(latch);
+        let _ = handle.tx.send(PersistenceMsg::NativeFormLatch(latch));
+    }
 
     let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
     let remote_sync = init_remote_sync(&persisted_info.summary, storage_mode, auth_manager)?;
