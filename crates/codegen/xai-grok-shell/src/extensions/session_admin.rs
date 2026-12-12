@@ -142,6 +142,7 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
     // Route via that FIFO channel so a racing auto-title SetTitle cannot overtake
     let resident = agent.resident_handle(&session_id);
     // True only when the actor took the message: a resident session whose channel is closed has no RemoteSync to post, so it falls back to the dormant remote write below (S2)
+    // R5-N3: "took" means the send succeeded. If the actor later exits without draining the queued message, nothing posts: the remote title stays stale, the latch is not harmed, and there is no fallback (pre-existing, outside S2)
     let mut actor_took_it = false;
     if let Some(handle) = resident {
         actor_took_it = handle
@@ -259,6 +260,7 @@ async fn reset_session_title_to_auto(
     if cleared {
         let resident = agent.resident_handle(&session_id_acp);
         // True only when the actor took the message (S2): a closed channel falls back to the dormant remote write below
+        // R5-N3: as in rename, a successful send whose message the actor later drops without draining is not retried here
         let mut actor_took_it = false;
         if let Some(handle) = resident {
             actor_took_it = handle

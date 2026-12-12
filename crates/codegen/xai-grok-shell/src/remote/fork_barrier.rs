@@ -29,8 +29,10 @@ const EXIT_WAIT_SLACK: Duration = Duration::from_secs(10);
 /// middleware attempts the request `1 + AUTH_RETRY_MAX_RETRIES` times (xai-grok-http `with_auth_retry`), and the
 /// connect timeout is `CONNECT_TIMEOUT` (client.rs). Auth resolution (`auth_header_map().await` at the top of
 /// `send_with_auth`, client.rs) runs before that per-request timeout is attached and has no timeout of its own, so it is
-/// not part of the derivation; this is a wall-clock bound on the whole registration future, and if a hung token refresh
-/// stalls it, the wait expires and the task exits with a warning (the documented `LRS_res_forkRegTimeout` residual). 2 x 30s + 10s + 10s slack = 80s.
+/// not part of the derivation. The same holds for `refresh_after_unauthorized().await` after a 401
+/// (`xai-grok-auth` retry middleware, retry_middleware.rs). This is a wall-clock bound on the whole registration
+/// future, so if a hung token refresh stalls it at either point, the wait expires and the task exits with a warning
+/// (the documented `LRS_res_forkRegTimeout` residual). 2 x 30s + 10s + 10s slack = 80s.
 pub(crate) const EXIT_WAIT: Duration = Duration::from_secs(
     (1 + xai_grok_http::AUTH_RETRY_MAX_RETRIES as u64)
         * crate::remote::client::DEFAULT_TIMEOUT.as_secs()
@@ -38,6 +40,9 @@ pub(crate) const EXIT_WAIT: Duration = Duration::from_secs(
         + EXIT_WAIT_SLACK.as_secs(),
 );
 
+/// R5-N2: an entry stays here until its registration task ends (the `Registration` guard is dropped). A registration
+/// that hangs therefore leaves its entry behind, and a later child sync for the same id in this process would wait the
+/// full [`REGISTRATION_WAIT`]. Fork ids are fresh per fork, so this is a low-risk residual; there is no expiry here.
 static PENDING: LazyLock<Mutex<HashMap<String, watch::Sender<bool>>>> =
     LazyLock::new(Default::default);
 
