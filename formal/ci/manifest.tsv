@@ -479,37 +479,6 @@ WedgeFix	cfg/WF_A_pre__W_Rewritten.cfg	V	deep	-
 WedgeFix	cfg/WF_C_reopen__RegistrationLiveW.cfg	V	deep	-
 WedgeFix	cfg/WF_A_pre_partial_resurrect__RewriteCommits.cfg	V	deep	-
 WedgeFix	cfg/WF_B_naive_nocas_env__NoLostUpdate.cfg	V	deep	-
-LatchReplace	cfg/LRS_codeSticky__LatchHoldsUntilCut.cfg	P	fast	209
-LatchReplace	cfg/LRS_codeSticky__NoSilentLatchLoss.cfg	P	fast	209
-LatchReplace	cfg/LRS_codeSticky__RawKept.cfg	P	fast	209
-LatchReplace	cfg/LRS_codeSticky__SharePostsOnce.cfg	P	fast	209
-LatchReplace	cfg/LRS_codeSticky__W_NoUpgradeOwingDisk.cfg	V	fast	-
-LatchReplace	cfg/LRS_code__LatchHoldsUntilCut.cfg	P	fast	161
-LatchReplace	cfg/LRS_code__NoSilentLatchLoss.cfg	P	fast	161
-LatchReplace	cfg/LRS_code__RawKept.cfg	P	fast	161
-LatchReplace	cfg/LRS_code__SharePostsOnce.cfg	P	fast	161
-LatchReplace	cfg/LRS_code__W_NoForcedInactive.cfg	V	fast	-
-LatchReplace	cfg/LRS_code__W_NoOverForced.cfg	P	fast	161
-LatchReplace	cfg/LRS_code__W_NoRawRemote.cfg	V	fast	-
-LatchReplace	cfg/LRS_code__W_NoShare.cfg	V	fast	-
-LatchReplace	cfg/LRS_mut_d1NoOverlay__LatchHoldsUntilCut.cfg	V	fast	-
-LatchReplace	cfg/LRS_mut_d1NoRetry__LatchHoldsUntilCut.cfg	V	fast	-
-LatchReplace	cfg/LRS_mut_d1None__LatchHoldsUntilCut.cfg	V	fast	-
-LatchReplace	cfg/LRS_mut_dormDisk__LatchHoldsUntilCut.cfg	V	fast	-
-LatchReplace	cfg/LRS_mut_dormDisk__RawKept.cfg	V	fast	-
-LatchReplace	cfg/LRS_mut_p1Drop__RawKept.cfg	V	fast	-
-LatchReplace	cfg/LRS_mut_shareDisk__LatchHoldsUntilCut.cfg	V	fast	-
-LatchReplace	cfg/LRS_mut_shareDisk__SharePostsOnce.cfg	V	fast	-
-LatchReplace	cfg/LRS_over__LatchHoldsUntilCut.cfg	P	fast	215
-LatchReplace	cfg/LRS_over__NoSilentLatchLoss.cfg	P	fast	215
-LatchReplace	cfg/LRS_over__RawKept.cfg	P	fast	215
-LatchReplace	cfg/LRS_over__SharePostsOnce.cfg	P	fast	215
-LatchReplace	cfg/LRS_over__W_NoForcedInactive.cfg	V	fast	-
-LatchReplace	cfg/LRS_over__W_NoOverForced.cfg	V	fast	-
-LatchReplace	cfg/LRS_ref_lag__LatchHoldsUntilCut.cfg	V	fast	-
-LatchReplace	cfg/LRS_res_d1RestartLoss__LatchHoldsUntilCut.cfg	V	fast	-
-LatchReplace	cfg/LRS_res_dormRace__LatchHoldsUntilCut.cfg	V	fast	-
-LatchReplace	cfg/LRS_res_dormRace__W_NoRaceInFlight.cfg	V	fast	-
 NativePlayback	cfg/NP_over_perRow_demote__F2Safe.cfg	P	fast	7542
 NativePlayback	cfg/NP_over_perRow_demote__LatchHoldsUntilCut.cfg	P	fast	7542
 NativePlayback	cfg/NP_over_perRow_demote__NoSilentLatchLoss.cfg	P	fast	7542
@@ -530,3 +499,51 @@ NativePlayback	cfg/NP_over_perRow_rewrite__F2Safe.cfg	V	fast	-
 NativePlayback	cfg/NP_over_perRow_rewrite__LatchHoldsUntilCut.cfg	P	fast	7796
 NativePlayback	cfg/NP_over_perRow_rewrite__NoSilentLatchLoss.cfg	P	fast	7796
 NativePlayback	cfg/NP_over_perRow_rewrite__W_NoForcedInactive.cfg	V	fast	-
+LatchReplace	cfg/LRS_codeSticky__LatchHoldsUntilCut.cfg	P	fast	277
+LatchReplace	cfg/LRS_codeSticky__NoSilentLatchLoss.cfg	P	fast	277
+LatchReplace	cfg/LRS_codeSticky__RawKept.cfg	P	fast	277
+LatchReplace	cfg/LRS_codeSticky__SharePostsOnce.cfg	P	fast	277
+LatchReplace	cfg/LRS_codeSticky__W_NoUpgradeOwingDisk.cfg	V	fast	-
+LatchReplace	cfg/LRS_code__LatchHoldsUntilCut.cfg	P	fast	245
+LatchReplace	cfg/LRS_code__NoSilentLatchLoss.cfg	P	fast	245
+LatchReplace	cfg/LRS_code__RawKept.cfg	P	fast	245
+LatchReplace	cfg/LRS_code__SharePostsOnce.cfg	P	fast	245
+LatchReplace	cfg/LRS_code__W_NoForcedInactive.cfg	V	fast	-
+LatchReplace	cfg/LRS_code__W_NoOverForced.cfg	P	fast	245
+LatchReplace	cfg/LRS_code__W_NoRawRemote.cfg	V	fast	-
+LatchReplace	cfg/LRS_code__W_NoShare.cfg	V	fast	-
+LatchReplace	cfg/LRS_fork__ForkPutNotLast.cfg	P	fast	1004
+LatchReplace	cfg/LRS_fork__LatchHoldsUntilCut.cfg	P	fast	1004
+LatchReplace	cfg/LRS_fork__NoSilentLatchLoss.cfg	P	fast	1004
+LatchReplace	cfg/LRS_fork__RawKept.cfg	P	fast	1004
+LatchReplace	cfg/LRS_fork__SharePostsOnce.cfg	P	fast	1004
+LatchReplace	cfg/LRS_fork__W_NoLateRegistration.cfg	V	fast	-
+LatchReplace	cfg/LRS_fork__W_NoRepost.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_d1NoOverlay__LatchHoldsUntilCut.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_d1NoRetry__LatchHoldsUntilCut.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_d1None__LatchHoldsUntilCut.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_dormDisk__LatchHoldsUntilCut.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_dormDisk__RawKept.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_forkNoBarrier__ForkPutNotLast.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_forkNoBarrier__LatchHoldsUntilCut.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_forkNoRepost__ForkPutNotLast.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_forkNoRepost__LatchHoldsUntilCut.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_p1Drop__RawKept.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_r1FallbackDisk__LatchHoldsUntilCut.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_r1FallbackDisk__RawKept.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_shareDisk__LatchHoldsUntilCut.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_shareDisk__SharePostsOnce.cfg	V	fast	-
+LatchReplace	cfg/LRS_over__LatchHoldsUntilCut.cfg	P	fast	291
+LatchReplace	cfg/LRS_over__NoSilentLatchLoss.cfg	P	fast	291
+LatchReplace	cfg/LRS_over__RawKept.cfg	P	fast	291
+LatchReplace	cfg/LRS_over__SharePostsOnce.cfg	P	fast	291
+LatchReplace	cfg/LRS_over__W_NoForcedInactive.cfg	V	fast	-
+LatchReplace	cfg/LRS_over__W_NoOverForced.cfg	V	fast	-
+LatchReplace	cfg/LRS_ref_lag__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_d1RestartLoss__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_dormRace__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_dormRace__W_NoRaceInFlight.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_forkExitEarly__ForkPutNotLast.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_forkExitEarly__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_forkXPull__ForkPutNotLast.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_forkXPull__LatchHoldsUntilCut.cfg	V	fast	-	residual pin

@@ -332,31 +332,51 @@ for f3, f3n in [("FALSE", "strict"), ("TRUE", "fam3")]:
 
 print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
 
-# ---- LatchReplace (LRS): pr75 v8, PROVISIONAL @726a9b94 (pending EL's dormant-share change) --------------------
-# who may write the backend nativeFormLatch under replace semantics: R-8.1a dormant carry, R1 resident share, P1 raw, D1 retry/overlay
-LRB = dict(DORM='"carry"', SHARE='"actor"', P1='"raw"', D1='"fix"', FAIL="TRUE", STICKY="FALSE", RESTARTLOSS="FALSE",
-           OVER="FALSE", LAG="FALSE")
+# ---- LatchReplace (LRS): pr75 v8, PROVISIONAL @726a9b94 (pending EL's final tip) --------------------
+# who may write the backend nativeFormLatch under replace semantics: R-8.1a dormant carry, R1 resident share (R-lrs-r1
+# routed fallback), P1 raw, D1 retry/overlay, F1/F2 fork barrier. "residual pin" rows are gate rows expecting V, so a fix
+# that flips one shows as a verdict change.
+LRB = dict(DORM='"carry"', SHARE='"routed"', P1='"raw"', D1='"fix"', FAIL="TRUE", STICKY="FALSE", RESTARTLOSS="FALSE",
+           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE")
 def lr_(tag, invs, hdr, **kw):
     c = dict(LRB); c.update(kw)
     for inv in invs:
         w(f"LRS_{tag}__{inv}", list(c.items()), ["TypeOK", inv], hdr=hdr)
 LRG = ["LatchHoldsUntilCut", "NoSilentLatchLoss", "RawKept", "SharePostsOnce"]
-LRC = "PROVISIONAL v8: code shape at 726a9b94 (R-8.1a carry, R1 actor share, P1 raw, D1 retry+overlay)"
+LRC = "PROVISIONAL v8: target code shape (726a9b94 + R-lrs-r1 routed share fallback): R-8.1a carry, R1 actor share, P1 raw, D1 retry+overlay"
 lr_("code", LRG + ["W_NoForcedInactive", "W_NoOverForced", "W_NoRawRemote", "W_NoShare"], LRC)
 lr_("codeSticky", LRG + ["W_NoUpgradeOwingDisk"], LRC + "; D1 retry may fail too", STICKY="TRUE")
 lr_("over", LRG + ["W_NoForcedInactive", "W_NoOverForced"],
     "PROVISIONAL v8: R-8.1a over-latching (a stale-true remote carried verbatim) costs only the forced-Inactive witnesses", OVER="TRUE")
 lr_("res_dormRace", ["LatchHoldsUntilCut", "W_NoRaceInFlight"],
-    "PROVISIONAL v8: KNOWN RESIDUAL in 726a9b94, not gated: cross-machine GET-to-POST race of the dormant latch carry (latch_carry.rs:6-7)", DORM='"race"')
+    "residual pin (expected V; a fix flips it): PROVISIONAL v8: cross-machine GET-to-POST race of the dormant latch carry (latch_carry.rs:6-7), not closable client-side", DORM='"race"')
 lr_("mut_dormDisk", ["LatchHoldsUntilCut", "RawKept"], "PROVISIONAL v8: model of pre-8b949531 code (dormant writer posts its disk latch)", DORM='"disk"')
 lr_("mut_shareDisk", ["LatchHoldsUntilCut", "SharePostsOnce"],
     "PROVISIONAL v8: model of pre-c2a7d066 code (resident share posts the disk summary directly)", SHARE='"disk"')
+lr_("mut_r1FallbackDisk", ["LatchHoldsUntilCut", "RawKept"],
+    "PROVISIONAL v8: model of 726a9b94 code before R-lrs-r1: actor channel failure / no sync falls back to the direct disk share (share.rs:145-158 -> :113-124)",
+    SHARE='"fallbackDisk"')
 lr_("mut_p1Drop", ["RawKept"], "PROVISIONAL v8: model of pre-8ff127bc code (malformed remote latch dropped to None)", P1='"drop"')
 lr_("mut_d1None", ["LatchHoldsUntilCut"], "PROVISIONAL v8: model of pre-726a9b94 code (failed latch disk write forgotten)", D1='"none"')
 lr_("mut_d1NoRetry", ["LatchHoldsUntilCut"], "PROVISIONAL v8: mutant, D1 without the flush_pending retry", D1='"noRetry"')
 lr_("mut_d1NoOverlay", ["LatchHoldsUntilCut"], "PROVISIONAL v8: mutant, D1 without the upgrade_to_writeback overlay (retry may fail)",
     D1='"noOverlay"', STICKY="TRUE")
 lr_("res_d1RestartLoss", ["LatchHoldsUntilCut"],
-    "PROVISIONAL v8: RESIDUAL in 726a9b94: unp is in memory; a restart after the exit retry also failed reads the stale disk",
+    "residual pin (expected V; a fix flips it): PROVISIONAL v8: the D1 pending latch is in memory only; a restart after the exit retry also failed reads the stale disk (persisting it is later work)",
     STICKY="TRUE", RESTARTLOSS="TRUE")
-lr_("ref_lag", ["LatchHoldsUntilCut"], "PROVISIONAL v8: v7 known residual reference (pull inside the async push window)", LAG="TRUE")
+lr_("ref_lag", ["LatchHoldsUntilCut"],
+    "residual pin (expected V; a fix flips it): PROVISIONAL v8: v7 known residual, a pull inside the async push window", LAG="TRUE")
+# F1/F2 fork barrier (C3 ef5b24cc; remote/fork_barrier.rs, sync.rs:208-243, fork.rs:121/:147)
+LRF = "PROVISIONAL v8: F1/F2 fork child"
+lr_("fork", ["ForkPutNotLast"] + LRG + ["W_NoLateRegistration", "W_NoRepost"],
+    LRF + ", code shape: fork_barrier wait + late-registration re-upsert", FORK="TRUE")
+lr_("mut_forkNoBarrier", ["ForkPutNotLast", "LatchHoldsUntilCut"],
+    LRF + ", model of pre-ef5b24cc code: no barrier (F1/F2 red at 6f54f353)", FORK="TRUE", BAR='"none"')
+lr_("mut_forkNoRepost", ["ForkPutNotLast", "LatchHoldsUntilCut"],
+    LRF + ", mutant: bounded wait without the late-PUT re-post (plan section 2 F, edit 1 dropped)", FORK="TRUE", BAR='"noRepost"')
+lr_("res_forkExitEarly", ["ForkPutNotLast", "LatchHoldsUntilCut"],
+    "residual pin (expected V; a fix flips it): " + LRF + ": the child's sync_task exits (rx closed, sync.rs:244) before the late registration lands, so the re-upsert never runs",
+    FORK="TRUE", EXITEARLY="TRUE")
+lr_("res_forkXPull", ["ForkPutNotLast", "LatchHoldsUntilCut"],
+    "residual pin (expected V; a fix flips it): " + LRF + ": another machine pulls the child while the late registration is in flight; the barrier is process-local (fork_barrier.rs:20-21)",
+    FORK="TRUE", XPULL="TRUE")
