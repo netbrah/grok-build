@@ -2587,7 +2587,8 @@ async fn latch_safety_harness_actor_pause_and_failing_latch_write() {
     assert_eq!(
         storage.load_session(&info).await.unwrap().summary.native_form_latch,
         Some(latch),
-        "the injected failure was consumed and the flush's D1 retry wrote the latch"
+        // R-lrs-h1 (harness-lead): after D1 the contract is "injected failure, then the retried write lands"
+        "the injected failure was consumed and the flush's D1 retry wrote the latch (R-lrs-h1)"
     );
 
     actor
