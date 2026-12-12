@@ -1014,3 +1014,218 @@ async fn latch_safety_r1_resident_unpin_posts_once_from_actor_with_live_latch() 
     assert_one_actor_post_with_live_latch(&fx, info.id.0.as_ref(), "unpin").await;
     drop(fx.sync);
 }
+
+/// Latch replace-safety R2/R3 fixture: a writeback agent with NO resident handle (dormant session). The local
+/// summary carries `local_latch`; the loopback backend is seeded with `remote_metadata`.
+struct LatchSafetyDormant {
+    agent: crate::agent::mvp_agent::MvpAgent,
+    mock: crate::remote::pull::tests::MockBackendServer,
+    _backend_url: EnvGuard,
+    _auth_dir: tempfile::TempDir,
+}
+
+async fn latch_safety_dormant(
+    info: &Info,
+    local_latch: Option<crate::session::persistence::NativeFormLatch>,
+    remote_metadata: serde_json::Value,
+) -> LatchSafetyDormant {
+    use crate::agent::config::Config as AgentConfig;
+    use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+    use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
+
+    let storage = JsonlStorageAdapter::new();
+    let mut summary = storage.load_summary(info).await.unwrap();
+    summary.native_form_latch = local_latch;
+    storage.write_summary_sync(info, &summary).unwrap();
+
+    let mock = crate::remote::pull::tests::MockBackendServer::start().await;
+    mock.seed(info.id.0.as_ref(), remote_metadata);
+    let backend_url = EnvGuard::set("GROK_CODE_BACKEND_URL", mock.url());
+    let auth_dir = tempfile::tempdir().unwrap();
+    let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+    let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = crate::agent::mvp_agent::MvpAgent::new(
+        GatewaySender::new(gateway_tx),
+        &AgentConfig::default(),
+        auth_manager,
+        None,
+        None,
+    )
+    .expect("valid test config");
+    agent
+        .storage_mode
+        .set(crate::config::StorageMode::Writeback);
+    assert!(agent.resident_handle(&info.id).is_none());
+    LatchSafetyDormant {
+        agent,
+        mock,
+        _backend_url: backend_url,
+        _auth_dir: auth_dir,
+    }
+}
+
+async fn latch_safety_seed(cwd: &str, id: &str, pinned: bool) -> Info {
+    let info = Info {
+        id: acp::SessionId::new(id),
+        cwd: cwd.to_owned(),
+    };
+    seed_session(&info).await;
+    if pinned {
+        JsonlStorageAdapter::new()
+            .update_session_title(&info, "Pinned".into())
+            .await
+            .unwrap();
+    }
+    info
+}
+
+const LATCH_SAFETY_REMOTE_LATCH: &str = r#"{"d2_sent_since_cut":true,"thinking_cut_after_item":7}"#;
+
+fn latch_safety_remote() -> serde_json::Value {
+    serde_json::from_str(LATCH_SAFETY_REMOTE_LATCH).unwrap()
+}
+
+fn latch_safety_stale_false() -> Option<crate::session::persistence::NativeFormLatch> {
+    Some(crate::session::persistence::NativeFormLatch {
+        d2_sent_since_cut: false,
+        thinking_cut_after_item: None,
+    })
+}
+
+/// R2: a dormant rename of a stale local copy (Some(false)) must carry the remote latch through.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_rename_stale_local_keeps_remote_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-rename";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-rename", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    drive_rename(&fx.agent, info.id.0.as_ref(), "R2 title", cwd)
+        .await
+        .expect("dormant rename must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(latch_safety_remote()),
+        "a dormant rename must not replace the remote latch with the stale local Some(false)"
+    );
+}
+
+/// R2: the same for a dormant unpin.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_unpin_stale_local_keeps_remote_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-unpin";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-unpin", true).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    drive_reset(&fx.agent, info.id.0.as_ref(), cwd, serde_json::json!({}))
+        .await
+        .expect("dormant unpin must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(latch_safety_remote()),
+        "a dormant unpin must not replace the remote latch with the stale local Some(false)"
+    );
+}
+
+/// R3: a legacy dormant session (no local latch) must not erase the remote latch.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r3_legacy_dormant_rename_keeps_remote_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r3-legacy";
+    let info = latch_safety_seed(cwd, "latch-safety-r3-legacy", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    drive_rename(&fx.agent, info.id.0.as_ref(), "R3 title", cwd)
+        .await
+        .expect("dormant rename must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(latch_safety_remote()),
+        "a legacy dormant rename (local None) must not erase the remote latch"
+    );
+}
+
+/// R3 pin (green before and after): with no remote latch, a legacy dormant rename leaves it absent.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r3_legacy_dormant_rename_without_remote_latch_stays_absent() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r3-absent";
+    let info = latch_safety_seed(cwd, "latch-safety-r3-absent", false).await;
+    let fx = latch_safety_dormant(&info, None, serde_json::json!({ "cwd": cwd })).await;
+    drive_rename(&fx.agent, info.id.0.as_ref(), "R3 absent", cwd)
+        .await
+        .expect("dormant rename must succeed");
+    assert_eq!(fx.mock.save_count(info.id.0.as_ref()), 1, "the rename still posts");
+    assert_eq!(fx.mock.stored_latch(info.id.0.as_ref()), None);
+}
+
+/// R2: if the remote latch cannot be read, the dormant writer skips the metadata write and surfaces the error;
+/// it never sends None in place of the unread latch.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_rename_get_fails_skips_metadata_and_errors() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-getfail";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-getfail", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    fx.mock.fail_get(info.id.0.as_ref());
+    let result = drive_rename(&fx.agent, info.id.0.as_ref(), "R2 getfail", cwd).await;
+    let saves = fx.mock.save_count(info.id.0.as_ref());
+    let upserts = fx.mock.upsert_count(info.id.0.as_ref());
+    println!("LATCH_SAFETY_R2_GETFAIL ok={} saves={saves} upserts={upserts}", result.is_ok());
+    assert_eq!(
+        (saves, upserts),
+        (0, 0),
+        "no metadata write may be sent when the remote latch could not be read"
+    );
+    assert_eq!(fx.mock.stored_latch(info.id.0.as_ref()), Some(latch_safety_remote()));
+    assert!(result.is_err(), "the failed read must surface as an error");
+    let summary = JsonlStorageAdapter::new().load_summary(&info).await.unwrap();
+    assert_eq!(summary.display_title(), "R2 getfail", "the local rename still lands");
+}
+
+/// R2: a malformed remote latch is carried through raw, never replaced by None.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_rename_malformed_remote_latch_is_carried_raw() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-malformed";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-malformed", false).await;
+    let malformed = serde_json::json!({ "d2_sent_since_cut": "yes" });
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": malformed.clone() }),
+    )
+    .await;
+    drive_rename(&fx.agent, info.id.0.as_ref(), "R2 malformed", cwd)
+        .await
+        .expect("dormant rename must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(malformed),
+        "a malformed remote latch must be carried through verbatim"
+    );
+}
