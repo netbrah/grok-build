@@ -201,6 +201,46 @@ mod from_summary_tests {
     use crate::session::info::Info;
     use crate::session::persistence::Summary;
 
+    /// N2: `native_form_latch` and `native_form_latch_raw` both serialize as `nativeFormLatch`; `from_summary` must never set both
+    /// (a duplicate key in the body is undefined on the backend), whichever way the summary holds them.
+    #[test]
+    fn from_summary_never_sets_both_latch_fields_and_serializes_one_key() {
+        use crate::session::persistence::NativeFormLatch;
+        let info = Info {
+            id: acp::SessionId::new("export-latch-single"),
+            cwd: "/tmp".into(),
+        };
+        let parsed = NativeFormLatch {
+            d2_sent_since_cut: true,
+            thinking_cut_after_item: Some(3),
+        };
+        let raw = serde_json::json!({ "unexpected": "shape" });
+        for (latch, raw_latch, expect_parsed, expect_raw) in [
+            (None, None, false, false),
+            (Some(parsed), None, true, false),
+            (None, Some(raw.clone()), false, true),
+            // Both held on the summary: the parsed latch wins and the raw one is dropped.
+            (Some(parsed), Some(raw.clone()), true, false),
+        ] {
+            let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+            summary.native_form_latch = latch;
+            summary.native_form_latch_raw = raw_latch;
+            let meta = ExportedMetadata::from_summary(&summary);
+            assert_eq!(meta.native_form_latch.is_some(), expect_parsed);
+            assert_eq!(meta.native_form_latch_raw.is_some(), expect_raw);
+            assert!(
+                meta.native_form_latch.is_none() || meta.native_form_latch_raw.is_none(),
+                "never both set"
+            );
+            let text = serde_json::to_string(&meta).unwrap();
+            assert_eq!(
+                text.matches("\"nativeFormLatch\"").count(),
+                usize::from(expect_parsed || expect_raw),
+                "exactly one nativeFormLatch key when a latch is present: {text}"
+            );
+        }
+    }
+
     #[test]
     fn from_summary_title_uses_display_title_not_stale_session_summary() {
         let info = Info {
