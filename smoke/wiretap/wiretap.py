@@ -197,6 +197,13 @@ B64_LONE = re.compile(r"[A-Za-z0-9+_\-/]{40,}={0,2}")
 SHAPE_RULES = (("jwt-shape", JWT_SHAPE), ("sk-shape", SK_SHAPE),
                ("base64-blob-shape", B64_AFTER_SCHEME))
 ERROR_SHAPE_FIELDS = {"param", "message"}
+PROVIDER_CIPHERTEXT_FIELDS = {
+    ("encrypted_content", "reasoning"),
+    ("encrypted_content", "compaction"),
+    ("signature", "thinking"),
+    ("signature", "signature_delta"),
+    ("data", "redacted_thinking"),
+}
 
 
 def _mask_json(value):
@@ -221,7 +228,7 @@ def scrub_text(text, values):
     return out
 
 
-def scrub_string(value, values, shape_fields=False):
+def scrub_string(value, values, shape_fields=False, exact_only=False):
     """Scrub one JSON string leaf: exact content (stripped) becomes the
     triple, a secret inside a longer span is replaced in place."""
     if not isinstance(value, str):
@@ -232,6 +239,13 @@ def scrub_string(value, values, shape_fields=False):
             continue
         if stripped == strip_credential_scheme(secret):
             return _mask_value(value)
+    if exact_only:
+        out = value
+        for secret in values:
+            for form in (secret, strip_credential_scheme(secret)):
+                if len(form) >= 8 and form in out:
+                    out = out.replace(form, _mask_json(secret))
+        return out
     for _name, pattern in SHAPE_RULES:
         if pattern.search(value):
             return _mask_value(value)
@@ -247,11 +261,15 @@ def scrub_json(node, values, key=None):
     `message` / `type` / `code` are what the cases assert on and survive
     byte-for-byte."""
     if isinstance(node, dict):
-        auth_error = str(node.get("type") or "") == "auth_error"
+        node_type = str(node.get("type") or "")
+        auth_error = node_type == "auth_error"
         out = {}
         for k, v in node.items():
             if auth_error and k == "param" and isinstance(v, str):
                 out[k] = _mask_value(v)
+            elif (isinstance(v, str)
+                  and (k, node_type) in PROVIDER_CIPHERTEXT_FIELDS):
+                out[k] = scrub_string(v, values, exact_only=True)
             else:
                 out[k] = scrub_json(v, values, key=k)
         return out
@@ -280,14 +298,43 @@ def scrub_frame(text, values):
         return text
     try:
         parsed = json.loads(text)
-    except Exception:
+    except ValueError:
         parsed = None
     if isinstance(parsed, (dict, list)):
         cleaned = scrub_json(parsed, values)
         if cleaned == parsed:
             return text
         return json.dumps(cleaned)
-    return scrub_text(text, values)
+
+    lines = text.split("\n")
+    data_indices = [i for i, line in enumerate(lines) if line.startswith("data:")]
+    if not data_indices:
+        return scrub_text(text, values)
+    data = []
+    for i in data_indices:
+        part = lines[i][5:].removesuffix("\r")
+        data.append(part[1:] if part.startswith(" ") else part)
+    try:
+        parsed = json.loads("\n".join(data))
+    except ValueError:
+        return scrub_text(text, values)
+    if not isinstance(parsed, (dict, list)):
+        return scrub_text(text, values)
+    cleaned = scrub_json(parsed, values)
+    changed = cleaned != parsed
+    first = data_indices[0]
+    out = []
+    for i, line in enumerate(lines):
+        if i not in data_indices:
+            out.append(scrub_text(line, values))
+        elif not changed:
+            out.append(line)
+        elif i == first:
+            prefix = "data: " if line.startswith("data: ") else "data:"
+            ending = "\r" if line.endswith("\r") else ""
+            out.append(prefix + json.dumps(cleaned, separators=(",", ":"),
+                                           ensure_ascii=False) + ending)
+    return "\n".join(out)
 
 
 def mask_headers(headers, ambient_key: str, secret_values=None):
