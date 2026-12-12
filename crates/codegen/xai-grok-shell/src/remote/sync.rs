@@ -88,7 +88,21 @@ impl RemoteSync {
         client: BackendClient,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(sync_task(session_id, metadata, client, rx));
+        tokio::spawn(sync_task(session_id, metadata, client, None, rx));
+        Self { tx }
+    }
+
+    /// Like [`RemoteSync::new`], for the sync of the persistence actor registered under `generation`
+    /// (`session::persistence::register_legacy_sync`). Once a newer actor registers for the session, this sync's
+    /// message flushes carry no metadata and no upsert (M1): the newer actor owns the session row.
+    pub(crate) fn new_fenced(
+        session_id: String,
+        metadata: ExportedMetadata,
+        client: BackendClient,
+        generation: Option<u64>,
+    ) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(sync_task(session_id, metadata, client, generation, rx));
         Self { tx }
     }
 
@@ -158,10 +172,12 @@ fn apply_native_form_latch(
     metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
 }
 
+/// Posts the pending messages. `metadata: None` is the superseded flush (M1): the request omits the `metadata`
+/// key entirely (never `null`), so the backend keeps the stored value, and the session-row upsert is skipped.
 async fn do_flush(
     client: &BackendClient,
     session_id: &str,
-    metadata: &ExportedMetadata,
+    metadata: Option<&ExportedMetadata>,
     pending: &mut Vec<acp::SessionNotification>,
 ) -> bool {
     if pending.is_empty() {
@@ -174,7 +190,7 @@ async fn do_flush(
         .collect();
 
     match client
-        .save_session_data(session_id, &messages, Some(metadata))
+        .save_session_data(session_id, &messages, metadata)
         .await
     {
         Ok(()) => {
@@ -182,9 +198,10 @@ async fn do_flush(
             pending.clear();
 
             // Link session to agent so the relay can route requests to it.
-            if let Err(e) = client
-                .upsert_session(session_id, metadata, &agent_id())
-                .await
+            if let Some(metadata) = metadata
+                && let Err(e) = client
+                    .upsert_session(session_id, metadata, &agent_id())
+                    .await
             {
                 tracing::warn!(error = %e, "Writeback: failed to upsert session");
             }
@@ -237,8 +254,15 @@ async fn sync_task(
     session_id: String,
     mut metadata: ExportedMetadata,
     client: BackendClient,
+    fence: Option<u64>,
     mut rx: mpsc::UnboundedReceiver<SyncMsg>,
 ) {
+    // M1: evaluated when a flush runs, so a flush queued before the reattach but run after it is fenced too.
+    let superseded = || {
+        fence.is_some_and(|generation| {
+            crate::session::persistence::legacy_sync_superseded(&session_id, generation)
+        })
+    };
     let mut pending: Vec<acp::SessionNotification> = Vec::new();
     // A fork child writes only after its fork registration lands; if the bounded wait expires, the live metadata
     // is re-upserted once the late registration finishes (remote/fork_barrier.rs)
@@ -288,7 +312,8 @@ async fn sync_task(
                     );
 
                     metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                    if !do_flush(&client, &session_id, &metadata, &mut pending).await {
+                    let live = (!superseded()).then_some(&metadata);
+                    if !do_flush(&client, &session_id, live, &mut pending).await {
                         let dropped = pending.drain(0..DROP_BATCH_SIZE.min(pending.len())).count();
                         tracing::error!(
                             dropped = dropped,
@@ -300,7 +325,8 @@ async fn sync_task(
             }
             SyncMsg::Flush => {
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                do_flush(&client, &session_id, &metadata, &mut pending).await;
+                let live = (!superseded()).then_some(&metadata);
+                do_flush(&client, &session_id, live, &mut pending).await;
             }
             SyncMsg::SetTitle { title, is_manual } => {
                 metadata.title = Some(title);
