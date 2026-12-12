@@ -1,137 +1,139 @@
-# PROVISIONAL pr75 v8 @726a9b94 (pending the dormant-share latch_carry change); CI jar 28db9aef; cfg	verdict	generated/distinct/depth
-NP_over_perRow_demote__F2Safe	P	119816/7542/14
-NP_over_perRow_demote__LatchHoldsUntilCut	P	119816/7542/14
-NP_over_perRow_demote__MB_NoWireStaged	P	119816/7542/14
-NP_over_perRow_demote__NoCutoverRefusal	P	119816/7542/14
-NP_over_perRow_demote__NoD2UnderSelected	P	119816/7542/14
-NP_over_perRow_demote__NoInvalidRaw	P	119816/7542/14
-NP_over_perRow_demote__NoInventedId	P	119816/7542/14
-NP_over_perRow_demote__NoMixedSend	P	119816/7542/14
-NP_over_perRow_demote__NoRawOnInactive	P	119816/7542/14
-NP_over_perRow_demote__NoSilentLatchLoss	P	119816/7542/14
-NP_over_perRow_demote__ProdInactive	V	62/17/2
-NP_over_perRow_demote__SelectedOnlyMessages	P	119816/7542/14
-NP_over_perRow_demote__W_NoCliHist	V	160/29/2
-NP_over_perRow_demote__W_NoDemote	V	447/71/3
-NP_over_perRow_demote__W_NoFlip	V	1512/199/4
-NP_over_perRow_demote__W_NoForcedInactive	V	1488/190/4
-NP_over_perRow_demote__W_NoLatchedEmptyHist	V	346/45/3
-NP_over_perRow_demote__W_NoReentry	V	5935/658/5
-NP_over_perRow_demote__W_NoReleaseAfterCut	V	4799/513/5
-NP_over_perRow_demote__W_NoSelectedRaw	V	422/63/3
-NP_over_perRow_demote_nocompact__F2Safe	P	35016/2108/10
-NP_over_perRow_demote_nocompact__LatchHoldsUntilCut	P	35016/2108/10
-NP_over_perRow_demote_nocompact__NoSilentLatchLoss	P	35016/2108/10
-NP_over_perRow_demote_nocompact__W_NoDemote	V	446/71/3
-NP_over_perRow_demote_nocompact__W_NoForcedInactive	V	1477/189/4
-NP_over_perRow_demote_nocompact__W_NoLatchedEmptyHist	V	346/45/3
-NP_over_perRow_demote_nocompact__W_NoReentry	P	35016/2108/10
-NP_over_perRow_demote_nocompact__W_NoReleaseAfterCut	P	35016/2108/10
-NP_over_perRow_leave__F2Safe	V	447/71/3
-NP_over_perRow_leave__LatchHoldsUntilCut	P	124436/7796/14
-NP_over_perRow_leave__MB_NoWireStaged	P	124436/7796/14
-NP_over_perRow_leave__NoCutoverRefusal	P	124436/7796/14
-NP_over_perRow_leave__NoD2UnderSelected	P	124436/7796/14
-NP_over_perRow_leave__NoInvalidRaw	V	447/71/3
-NP_over_perRow_leave__NoInventedId	P	124436/7796/14
-NP_over_perRow_leave__NoMixedSend	P	124436/7796/14
-NP_over_perRow_leave__NoRawOnInactive	P	124436/7796/14
-NP_over_perRow_leave__NoSilentLatchLoss	P	124436/7796/14
-NP_over_perRow_leave__ProdInactive	V	62/17/2
-NP_over_perRow_leave__SelectedOnlyMessages	P	124436/7796/14
-NP_over_perRow_leave__W_NoCliHist	V	160/29/2
-NP_over_perRow_leave__W_NoDemote	V	1488/192/4
-NP_over_perRow_leave__W_NoFlip	V	1512/201/4
-NP_over_perRow_leave__W_NoForcedInactive	V	1488/192/4
-NP_over_perRow_leave__W_NoLatchedEmptyHist	V	346/45/3
-NP_over_perRow_leave__W_NoReentry	V	12267/1185/6
-NP_over_perRow_leave__W_NoReleaseAfterCut	V	4849/532/5
-NP_over_perRow_leave__W_NoSelectedRaw	V	422/63/3
-NP_over_perRow_refuse__F2Safe	P	121340/7574/14
-NP_over_perRow_refuse__LatchHoldsUntilCut	P	121340/7574/14
-NP_over_perRow_refuse__MB_NoWireStaged	P	121340/7574/14
-NP_over_perRow_refuse__NoCutoverRefusal	V	447/71/3
-NP_over_perRow_refuse__NoD2UnderSelected	P	121340/7574/14
-NP_over_perRow_refuse__NoInvalidRaw	P	121340/7574/14
-NP_over_perRow_refuse__NoInventedId	P	121340/7574/14
-NP_over_perRow_refuse__NoMixedSend	P	121340/7574/14
-NP_over_perRow_refuse__NoRawOnInactive	P	121340/7574/14
-NP_over_perRow_refuse__NoSilentLatchLoss	P	121340/7574/14
-NP_over_perRow_refuse__ProdInactive	V	62/17/2
-NP_over_perRow_refuse__SelectedOnlyMessages	P	121340/7574/14
-NP_over_perRow_refuse__W_NoCliHist	V	160/29/2
-NP_over_perRow_refuse__W_NoDemote	V	1488/189/4
-NP_over_perRow_refuse__W_NoFlip	V	1512/198/4
-NP_over_perRow_refuse__W_NoForcedInactive	V	1488/189/4
-NP_over_perRow_refuse__W_NoLatchedEmptyHist	V	346/45/3
-NP_over_perRow_refuse__W_NoReentry	V	11799/1134/6
-NP_over_perRow_refuse__W_NoReleaseAfterCut	V	4774/512/5
-NP_over_perRow_refuse__W_NoSelectedRaw	V	422/63/3
-NP_over_perRow_rewrite__F2Safe	V	447/71/3
-NP_over_perRow_rewrite__LatchHoldsUntilCut	P	124436/7796/14
-NP_over_perRow_rewrite__MB_NoWireStaged	P	124436/7796/14
-NP_over_perRow_rewrite__NoCutoverRefusal	P	124436/7796/14
-NP_over_perRow_rewrite__NoD2UnderSelected	P	124436/7796/14
-NP_over_perRow_rewrite__NoInvalidRaw	V	447/71/3
-NP_over_perRow_rewrite__NoInventedId	P	124436/7796/14
-NP_over_perRow_rewrite__NoMixedSend	P	124436/7796/14
-NP_over_perRow_rewrite__NoRawOnInactive	P	124436/7796/14
-NP_over_perRow_rewrite__NoSilentLatchLoss	P	124436/7796/14
-NP_over_perRow_rewrite__ProdInactive	V	62/17/2
-NP_over_perRow_rewrite__SelectedOnlyMessages	P	124436/7796/14
-NP_over_perRow_rewrite__W_NoCliHist	V	160/29/2
-NP_over_perRow_rewrite__W_NoDemote	V	1488/192/4
-NP_over_perRow_rewrite__W_NoFlip	V	1512/201/4
-NP_over_perRow_rewrite__W_NoForcedInactive	V	1488/192/4
-NP_over_perRow_rewrite__W_NoLatchedEmptyHist	V	346/45/3
-NP_over_perRow_rewrite__W_NoReentry	V	12267/1185/6
-NP_over_perRow_rewrite__W_NoReleaseAfterCut	V	4849/532/5
-NP_over_perRow_rewrite__W_NoSelectedRaw	V	422/63/3
-LRS_codeSticky__LatchHoldsUntilCut	P	3325/277/8
-LRS_codeSticky__NoSilentLatchLoss	P	3325/277/8
-LRS_codeSticky__RawKept	P	3325/277/8
-LRS_codeSticky__SharePostsOnce	P	3325/277/8
-LRS_codeSticky__W_NoUpgradeOwingDisk	V	25/15/2
-LRS_code__LatchHoldsUntilCut	P	2833/245/7
-LRS_code__NoSilentLatchLoss	P	2833/245/7
-LRS_code__RawKept	P	2833/245/7
-LRS_code__SharePostsOnce	P	2833/245/7
-LRS_code__W_NoForcedInactive	V	32/18/3
-LRS_code__W_NoOverForced	P	2833/245/7
-LRS_code__W_NoRawRemote	V	0/0/-
-LRS_code__W_NoShare	V	11/7/2
-LRS_fork__ForkPutNotLast	P	11725/1004/10
-LRS_fork__LatchHoldsUntilCut	P	11725/1004/10
-LRS_fork__NoSilentLatchLoss	P	11725/1004/10
-LRS_fork__RawKept	P	11725/1004/10
-LRS_fork__SharePostsOnce	P	11725/1004/10
-LRS_fork__W_NoLateRegistration	V	7/6/2
-LRS_fork__W_NoRepost	V	37/24/3
-LRS_mut_d1NoOverlay__LatchHoldsUntilCut	V	1456/230/5
-LRS_mut_d1NoRetry__LatchHoldsUntilCut	V	1470/238/6
-LRS_mut_d1None__LatchHoldsUntilCut	V	1432/217/5
-LRS_mut_dormDisk__LatchHoldsUntilCut	V	3378/450/6
-LRS_mut_dormDisk__RawKept	V	21/13/2
-LRS_mut_forkNoBarrier__ForkPutNotLast	V	36/25/3
-LRS_mut_forkNoBarrier__LatchHoldsUntilCut	V	2512/421/6
-LRS_mut_forkNoRepost__ForkPutNotLast	V	156/79/4
-LRS_mut_forkNoRepost__LatchHoldsUntilCut	V	4884/701/7
-LRS_mut_p1Drop__RawKept	V	124/43/3
-LRS_mut_r1FallbackDisk__LatchHoldsUntilCut	V	2137/317/6
-LRS_mut_r1FallbackDisk__RawKept	V	22/14/2
-LRS_mut_shareDisk__LatchHoldsUntilCut	V	1563/291/6
-LRS_mut_shareDisk__SharePostsOnce	V	11/7/2
-LRS_over__LatchHoldsUntilCut	P	3719/291/9
-LRS_over__NoSilentLatchLoss	P	3719/291/9
-LRS_over__RawKept	P	3719/291/9
-LRS_over__SharePostsOnce	P	3719/291/9
-LRS_over__W_NoForcedInactive	V	34/20/3
-LRS_over__W_NoOverForced	V	408/93/4
-LRS_ref_lag__LatchHoldsUntilCut	V	223/66/4
-LRS_res_d1RestartLoss__LatchHoldsUntilCut	V	1608/238/6
-LRS_res_dormRace__LatchHoldsUntilCut	V	4812/590/7
-LRS_res_dormRace__W_NoRaceInFlight	V	10/7/2
-LRS_res_forkExitEarly__ForkPutNotLast	V	705/233/5
-LRS_res_forkExitEarly__LatchHoldsUntilCut	V	9101/1226/8
-LRS_res_forkXPull__ForkPutNotLast	V	689/214/5
-LRS_res_forkXPull__LatchHoldsUntilCut	V	9677/1115/8
+NP_over_perRow_demote__F2Safe	0	No error has been found	119816/7542/14
+NP_over_perRow_demote__LatchHoldsUntilCut	0	No error has been found	119816/7542/14
+NP_over_perRow_demote__MB_NoWireStaged	0	No error has been found	119816/7542/14
+NP_over_perRow_demote__NoCutoverRefusal	0	No error has been found	119816/7542/14
+NP_over_perRow_demote__NoD2UnderSelected	0	No error has been found	119816/7542/14
+NP_over_perRow_demote__NoInvalidRaw	0	No error has been found	119816/7542/14
+NP_over_perRow_demote__NoInventedId	0	No error has been found	119816/7542/14
+NP_over_perRow_demote__NoMixedSend	0	No error has been found	119816/7542/14
+NP_over_perRow_demote__NoRawOnInactive	0	No error has been found	119816/7542/14
+NP_over_perRow_demote__NoSilentLatchLoss	0	No error has been found	119816/7542/14
+NP_over_perRow_demote__ProdInactive	0	Invariant is violated	62/17/2
+NP_over_perRow_demote__SelectedOnlyMessages	0	No error has been found	119816/7542/14
+NP_over_perRow_demote__W_NoCliHist	0	Invariant is violated	160/29/2
+NP_over_perRow_demote__W_NoDemote	0	Invariant is violated	447/71/3
+NP_over_perRow_demote__W_NoFlip	0	Invariant is violated	1512/199/4
+NP_over_perRow_demote__W_NoForcedInactive	0	Invariant is violated	1488/190/4
+NP_over_perRow_demote__W_NoLatchedEmptyHist	0	Invariant is violated	346/45/3
+NP_over_perRow_demote__W_NoReentry	0	Invariant is violated	5935/658/5
+NP_over_perRow_demote__W_NoReleaseAfterCut	0	Invariant is violated	4799/513/5
+NP_over_perRow_demote__W_NoSelectedRaw	0	Invariant is violated	422/63/3
+NP_over_perRow_demote_nocompact__F2Safe	0	No error has been found	35016/2108/10
+NP_over_perRow_demote_nocompact__LatchHoldsUntilCut	0	No error has been found	35016/2108/10
+NP_over_perRow_demote_nocompact__NoSilentLatchLoss	0	No error has been found	35016/2108/10
+NP_over_perRow_demote_nocompact__W_NoDemote	0	Invariant is violated	446/71/3
+NP_over_perRow_demote_nocompact__W_NoForcedInactive	0	Invariant is violated	1477/189/4
+NP_over_perRow_demote_nocompact__W_NoLatchedEmptyHist	0	Invariant is violated	346/45/3
+NP_over_perRow_demote_nocompact__W_NoReentry	0	No error has been found	35016/2108/10
+NP_over_perRow_demote_nocompact__W_NoReleaseAfterCut	0	No error has been found	35016/2108/10
+NP_over_perRow_leave__F2Safe	0	Invariant is violated	447/71/3
+NP_over_perRow_leave__LatchHoldsUntilCut	0	No error has been found	124436/7796/14
+NP_over_perRow_leave__MB_NoWireStaged	0	No error has been found	124436/7796/14
+NP_over_perRow_leave__NoCutoverRefusal	0	No error has been found	124436/7796/14
+NP_over_perRow_leave__NoD2UnderSelected	0	No error has been found	124436/7796/14
+NP_over_perRow_leave__NoInvalidRaw	0	Invariant is violated	447/71/3
+NP_over_perRow_leave__NoInventedId	0	No error has been found	124436/7796/14
+NP_over_perRow_leave__NoMixedSend	0	No error has been found	124436/7796/14
+NP_over_perRow_leave__NoRawOnInactive	0	No error has been found	124436/7796/14
+NP_over_perRow_leave__NoSilentLatchLoss	0	No error has been found	124436/7796/14
+NP_over_perRow_leave__ProdInactive	0	Invariant is violated	62/17/2
+NP_over_perRow_leave__SelectedOnlyMessages	0	No error has been found	124436/7796/14
+NP_over_perRow_leave__W_NoCliHist	0	Invariant is violated	160/29/2
+NP_over_perRow_leave__W_NoDemote	0	Invariant is violated	1488/192/4
+NP_over_perRow_leave__W_NoFlip	0	Invariant is violated	1512/201/4
+NP_over_perRow_leave__W_NoForcedInactive	0	Invariant is violated	1488/192/4
+NP_over_perRow_leave__W_NoLatchedEmptyHist	0	Invariant is violated	346/45/3
+NP_over_perRow_leave__W_NoReentry	0	Invariant is violated	12267/1185/6
+NP_over_perRow_leave__W_NoReleaseAfterCut	0	Invariant is violated	4849/532/5
+NP_over_perRow_leave__W_NoSelectedRaw	0	Invariant is violated	422/63/3
+NP_over_perRow_refuse__F2Safe	0	No error has been found	121340/7574/14
+NP_over_perRow_refuse__LatchHoldsUntilCut	0	No error has been found	121340/7574/14
+NP_over_perRow_refuse__MB_NoWireStaged	0	No error has been found	121340/7574/14
+NP_over_perRow_refuse__NoCutoverRefusal	0	Invariant is violated	447/71/3
+NP_over_perRow_refuse__NoD2UnderSelected	0	No error has been found	121340/7574/14
+NP_over_perRow_refuse__NoInvalidRaw	0	No error has been found	121340/7574/14
+NP_over_perRow_refuse__NoInventedId	0	No error has been found	121340/7574/14
+NP_over_perRow_refuse__NoMixedSend	0	No error has been found	121340/7574/14
+NP_over_perRow_refuse__NoRawOnInactive	0	No error has been found	121340/7574/14
+NP_over_perRow_refuse__NoSilentLatchLoss	0	No error has been found	121340/7574/14
+NP_over_perRow_refuse__ProdInactive	0	Invariant is violated	62/17/2
+NP_over_perRow_refuse__SelectedOnlyMessages	0	No error has been found	121340/7574/14
+NP_over_perRow_refuse__W_NoCliHist	0	Invariant is violated	160/29/2
+NP_over_perRow_refuse__W_NoDemote	0	Invariant is violated	1488/189/4
+NP_over_perRow_refuse__W_NoFlip	0	Invariant is violated	1512/198/4
+NP_over_perRow_refuse__W_NoForcedInactive	0	Invariant is violated	1488/189/4
+NP_over_perRow_refuse__W_NoLatchedEmptyHist	0	Invariant is violated	346/45/3
+NP_over_perRow_refuse__W_NoReentry	0	Invariant is violated	11799/1134/6
+NP_over_perRow_refuse__W_NoReleaseAfterCut	0	Invariant is violated	4774/512/5
+NP_over_perRow_refuse__W_NoSelectedRaw	0	Invariant is violated	422/63/3
+NP_over_perRow_rewrite__F2Safe	0	Invariant is violated	447/71/3
+NP_over_perRow_rewrite__LatchHoldsUntilCut	0	No error has been found	124436/7796/14
+NP_over_perRow_rewrite__MB_NoWireStaged	0	No error has been found	124436/7796/14
+NP_over_perRow_rewrite__NoCutoverRefusal	0	No error has been found	124436/7796/14
+NP_over_perRow_rewrite__NoD2UnderSelected	0	No error has been found	124436/7796/14
+NP_over_perRow_rewrite__NoInvalidRaw	0	Invariant is violated	447/71/3
+NP_over_perRow_rewrite__NoInventedId	0	No error has been found	124436/7796/14
+NP_over_perRow_rewrite__NoMixedSend	0	No error has been found	124436/7796/14
+NP_over_perRow_rewrite__NoRawOnInactive	0	No error has been found	124436/7796/14
+NP_over_perRow_rewrite__NoSilentLatchLoss	0	No error has been found	124436/7796/14
+NP_over_perRow_rewrite__ProdInactive	0	Invariant is violated	62/17/2
+NP_over_perRow_rewrite__SelectedOnlyMessages	0	No error has been found	124436/7796/14
+NP_over_perRow_rewrite__W_NoCliHist	0	Invariant is violated	160/29/2
+NP_over_perRow_rewrite__W_NoDemote	0	Invariant is violated	1488/192/4
+NP_over_perRow_rewrite__W_NoFlip	0	Invariant is violated	1512/201/4
+NP_over_perRow_rewrite__W_NoForcedInactive	0	Invariant is violated	1488/192/4
+NP_over_perRow_rewrite__W_NoLatchedEmptyHist	0	Invariant is violated	346/45/3
+NP_over_perRow_rewrite__W_NoReentry	0	Invariant is violated	12267/1185/6
+NP_over_perRow_rewrite__W_NoReleaseAfterCut	0	Invariant is violated	4849/532/5
+NP_over_perRow_rewrite__W_NoSelectedRaw	0	Invariant is violated	422/63/3
+LRS_codeSticky__LatchHoldsUntilCut	0	No error has been found	3325/277/8
+LRS_codeSticky__NoSilentLatchLoss	0	No error has been found	3325/277/8
+LRS_codeSticky__RawKept	0	No error has been found	3325/277/8
+LRS_codeSticky__SharePostsOnce	0	No error has been found	3325/277/8
+LRS_codeSticky__W_NoUpgradeOwingDisk	0	Invariant is violated	25/15/2
+LRS_code__LatchHoldsUntilCut	0	No error has been found	2833/245/7
+LRS_code__NoSilentLatchLoss	0	No error has been found	2833/245/7
+LRS_code__RawKept	0	No error has been found	2833/245/7
+LRS_code__SharePostsOnce	0	No error has been found	2833/245/7
+LRS_code__W_NoForcedInactive	0	Invariant is violated	32/18/3
+LRS_code__W_NoOverForced	0	No error has been found	2833/245/7
+LRS_code__W_NoRawRemote	0	Invariant is violated	0/0/-
+LRS_code__W_NoShare	0	Invariant is violated	11/7/2
+LRS_fork__ForkPutNotLast	0	No error has been found	12649/1206/11
+LRS_fork__LatchHoldsUntilCut	0	No error has been found	12649/1206/11
+LRS_fork__NoSilentLatchLoss	0	No error has been found	12649/1206/11
+LRS_fork__RawKept	0	No error has been found	12649/1206/11
+LRS_fork__SharePostsOnce	0	No error has been found	12649/1206/11
+LRS_fork__W_NoExit	0	Invariant is violated	739/217/5
+LRS_fork__W_NoLateRegistration	0	Invariant is violated	7/6/2
+LRS_fork__W_NoRepost	0	Invariant is violated	37/24/3
+LRS_mut_d1NoOverlay__LatchHoldsUntilCut	0	Invariant is violated	1456/230/5
+LRS_mut_d1NoRetry__LatchHoldsUntilCut	0	Invariant is violated	1470/238/6
+LRS_mut_d1None__LatchHoldsUntilCut	0	Invariant is violated	1432/217/5
+LRS_mut_dormDisk__LatchHoldsUntilCut	0	Invariant is violated	3378/450/6
+LRS_mut_dormDisk__RawKept	0	Invariant is violated	21/13/2
+LRS_mut_forkExitEarly__ForkPutNotLast	0	Invariant is violated	705/233/5
+LRS_mut_forkExitEarly__LatchHoldsUntilCut	0	Invariant is violated	9101/1226/8
+LRS_mut_forkNoBarrier__ForkPutNotLast	0	Invariant is violated	36/25/3
+LRS_mut_forkNoBarrier__LatchHoldsUntilCut	0	Invariant is violated	2512/421/6
+LRS_mut_forkNoRepost__ForkPutNotLast	0	Invariant is violated	156/79/4
+LRS_mut_forkNoRepost__LatchHoldsUntilCut	0	Invariant is violated	5156/830/7
+LRS_mut_p1Drop__RawKept	0	Invariant is violated	124/43/3
+LRS_mut_r1FallbackDisk__LatchHoldsUntilCut	0	Invariant is violated	2137/317/6
+LRS_mut_r1FallbackDisk__RawKept	0	Invariant is violated	22/14/2
+LRS_mut_shareDisk__LatchHoldsUntilCut	0	Invariant is violated	1563/291/6
+LRS_mut_shareDisk__SharePostsOnce	0	Invariant is violated	11/7/2
+LRS_over__LatchHoldsUntilCut	0	No error has been found	3719/291/9
+LRS_over__NoSilentLatchLoss	0	No error has been found	3719/291/9
+LRS_over__RawKept	0	No error has been found	3719/291/9
+LRS_over__SharePostsOnce	0	No error has been found	3719/291/9
+LRS_over__W_NoForcedInactive	0	Invariant is violated	34/20/3
+LRS_over__W_NoOverForced	0	Invariant is violated	408/93/4
+LRS_res_asyncLag__LatchHoldsUntilCut	0	Invariant is violated	223/66/4
+LRS_res_d1RestartLoss__LatchHoldsUntilCut	0	Invariant is violated	1608/238/6
+LRS_res_dormRace__LatchHoldsUntilCut	0	Invariant is violated	4812/590/7
+LRS_res_dormRace__W_NoRaceInFlight	0	Invariant is violated	10/7/2
+LRS_res_forkRepostFail__ForkPutNotLast	0	Invariant is violated	679/214/5
+LRS_res_forkRepostFail__LatchHoldsUntilCut	0	Invariant is violated	6298/1007/7
+LRS_res_forkXPull__ForkPutNotLast	0	Invariant is violated	689/214/5
+LRS_res_forkXPull__LatchHoldsUntilCut	0	Invariant is violated	9948/1205/8

@@ -19,7 +19,7 @@
 (* remote latch was replaced by a write the live session did not author.    *)
 EXTENDS Naturals
 
-CONSTANTS DORM, SHARE, P1, D1, FAIL, STICKY, RESTARTLOSS, OVER, LAG, FORK, BAR, EXITEARLY, XPULL
+CONSTANTS DORM, SHARE, P1, D1, FAIL, STICKY, RESTARTLOSS, OVER, LAG, FORK, BAR, EXITEARLY, XPULL, REPOSTFAIL
 \* DORM: dormant rename/unpin/share writer (no resident actor on this machine)
 \*   "carry" R-8.1a fix 8b949531: metadata_with_remote_latch (remote/latch_carry.rs:27-54) GETs and posts the remote
 \*           latch verbatim, omitted if absent, Err (skip write) on read failure; atomic here (no interleaving)
@@ -47,12 +47,16 @@ ASSUME SHARE \in {"routed", "fallbackDisk", "disk"}
 \*              and re-upserts its live metadata once the late registration finishes (sync.rs:226-243)
 \*   "noRepost" mutant: the bounded wait without the late-PUT re-post (plan edit 1 dropped)
 \*   "none"     mutant, pre-ef5b24cc: no barrier (the F1/F2 red tests at 6f54f353)
-\* EXITEARLY: the child's sync_task ends (rx closed, sync.rs:244 `else { break }`) while the late registration is still
-\*   pending, so its re-upsert never runs (code finding, residual pin)
+\* EXITEARLY (R-lrs-f1): FALSE = the fix, the child's sync task (or an exit hook) stays alive until the late registration
+\*   PUT resolves and then re-upserts if one is owed; it may only end after that. TRUE = the pre-fix shape, today's
+\*   sync.rs:244 `else { break }`: the task ends on rx close while the registration is still pending, so the
+\*   re-upsert never runs (mutant LRS_mut_forkExitEarly).
+\* REPOSTFAIL: the late re-upsert fails and only warns (sync.rs:240); the owed re-post is consumed with no write and the
+\*   child does not mark itself dirty, so the copy-time latch stays until the next flush (residual pin LRS_res_forkRepostFail).
 \* XPULL: another machine pulls the child while the registration is still in flight (possible after a late wait: the
 \*   child's own upsert created the backend session). fork_barrier's PENDING map is process-local (fork_barrier.rs:20-21),
 \*   so the new copy's sync does not wait and the late copy-time PUT replaces its latch (residual pin; same class as M1)
-ASSUME FORK \in BOOLEAN /\ BAR \in {"wait", "noRepost", "none"} /\ EXITEARLY \in BOOLEAN /\ XPULL \in BOOLEAN
+ASSUME FORK \in BOOLEAN /\ BAR \in {"wait", "noRepost", "none"} /\ EXITEARLY \in BOOLEAN /\ XPULL \in BOOLEAN /\ REPOSTFAIL \in BOOLEAN
 \* P1: "raw" fix 8ff127bc: pull keeps a malformed latch raw (pull.rs:157-168), ExportedMetadata re-emits it while the
 \*   parsed latch is None (export.rs:119-127, :149-153), apply_native_form_latch clears it (sync.rs:157);
 \*   "drop" mutant, pre-8ff127bc: malformed -> None, and the next flush omits the field
@@ -217,10 +221,14 @@ RegLand == /\ FORK /\ reg = "pending" /\ reg' = "landed" /\ cp' = cp
            /\ dirty' = (dirty \/ (syn = "late" /\ BAR = "wait"))
            /\ FKeep
 \* the select arm `finished(done) => None` then upsert of the task-owned metadata (sync.rs:228-243)
-Repost == /\ repost /\ SyncUp /\ Write(task, TRUE) /\ repost' = FALSE /\ dirty' = FALSE
+Repost == /\ repost /\ SyncUp
+          /\ \/ Write(task, TRUE) /\ repost' = FALSE /\ dirty' = FALSE
+             \/ REPOSTFAIL /\ repost' = FALSE /\ dirty' = FALSE /\ UNCHANGED <<rem, rawErased, lastReg, childWrote>>
           /\ UNCHANGED <<reg, cp, syn>> /\ FKeep
-\* EXITEARLY: the child's FIFO closes while the late registration is pending; the loop breaks (sync.rs:244)
-SyncExit == /\ EXITEARLY /\ syn = "late" /\ reg = "pending" /\ syn' = "gone"
+\* the child's FIFO closes. EXITEARLY: while the late registration is pending the loop breaks (sync.rs:244). Fix: the task
+\* only ends once the registration landed and no re-upsert is owed (any owed re-post ran first)
+SyncExit == /\ FORK /\ syn = "late" /\ syn' = "gone"
+            /\ IF EXITEARLY THEN reg = "pending" ELSE reg = "landed" /\ ~repost
             /\ UNCHANGED <<reg, cp, repost, rem, rawErased, dirty>> /\ UNCHANGED GV /\ FKeep
 
 Next == LatchSet \/ Compact \/ Turn \/ Flush \/ Upgrade \/ Pull \/ LocalResume \/ Dormant \/ ShareResident \/ Foreign
@@ -246,4 +254,5 @@ W_NoShare == posts = 0
 W_NoRaceInFlight == dg = "idle"
 W_NoLateRegistration == syn # "late"
 W_NoRepost == ~repost
+W_NoExit == syn # "gone"
 =============================================================================
