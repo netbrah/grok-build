@@ -6,8 +6,8 @@ os.makedirs("cfg", exist_ok=True)
 for f in os.listdir("cfg"):
     if f.endswith(".cfg"): os.remove(os.path.join("cfg", f))
 
-def w(name, consts, invs, spec="INIT Init\nNEXT Next"):
-    body = "CONSTANTS\n" + "".join(f"  {k} = {v}\n" for k, v in consts) + spec + "\nINVARIANTS " + " ".join(invs) + "\nCHECK_DEADLOCK FALSE\n"
+def w(name, consts, invs, spec="INIT Init\nNEXT Next", hdr=None):
+    body = (f"\\* {hdr}\n" if hdr else "") + "CONSTANTS\n" + "".join(f"  {k} = {v}\n" for k, v in consts) + spec + "\nINVARIANTS " + " ".join(invs) + "\nCHECK_DEADLOCK FALSE\n"
     open(f"cfg/{name}.cfg", "w").write(body)
 
 # ---- StaleHistoryRetry (SHR): C1 / C2 / R2-2 on the kp ladder --------------------------------
@@ -45,15 +45,57 @@ for site3, r22, flt in itertools.product(["own", "stored", "poststrip", "apex"],
 NPI = ["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive", "F2Safe", "NoMixedSend", "NoD2UnderSelected",
        "NoInvalidRaw", "NoInventedId", "NoRawOnInactive", "NoCutoverRefusal",
        "W_NoDemote", "W_NoSelectedRaw", "W_NoReentry", "W_NoFlip", "W_NoCliHist"]
-def np_(tag, mode, cut, hm="split", proj="TRUE", comp="TRUE", mt=4, invs=NPI, side="off"):
-    for inv in invs:
+# NP_XTRA (kpih pr75 v3, ruling 8.1): checked on every NP shape
+NP_XTRA = ["LatchHoldsUntilCut", "W_NoForcedInactive", "W_NoReleaseAfterCut", "NoSilentLatchLoss", "W_NoLatchedEmptyHist"]
+# COMPACT_RELEASE (pr75 v4) follows comp: on in every shape that compacts, off in the no-compaction shapes
+def np_(tag, mode, cut, hm="split", proj="TRUE", comp="TRUE", mt=4, invs=NPI, side="off", resume="carry", pullsrc="session", derive="TRUE", store="explicit", dpersist="TRUE", legacy="FALSE", hdr=None):
+    for inv in list(invs) + [x for x in NP_XTRA if x not in invs]:
         w(f"NP_{tag}__{inv}", [("MODE", f'"{mode}"'), ("CUT", f'"{cut}"'), ("HISTMODEL", f'"{hm}"'),
-          ("INACTIVE_PROJECT", proj), ("COMPACT_DROPS_CLI", comp), ("MaxTurns", mt), ("SIDEARM", f'"{side}"')],
-          ["TypeOK", inv])
+          ("INACTIVE_PROJECT", proj), ("COMPACT_DROPS_CLI", comp), ("MaxTurns", mt), ("SIDEARM", f'"{side}"'),
+          ("RESUME", f'"{resume}"'),
+          ("COMPACT_RELEASE", comp),
+          ("PULLSRC", f'"{pullsrc}"'), ("DERIVE", derive),
+          ("STORE", f'"{store}"'), ("DERIVE_PERSIST", dpersist), ("LEGACY_OWES", legacy)],
+          ["TypeOK", inv], hdr=hdr)
 for cut in ["leave", "rewrite", "refuse", "demote"]:
     np_(f"perRow_{cut}", "perRow", cut)
     np_(f"perRow_{cut}_whole", "perRow", cut, hm="whole", invs=["F2Safe", "NoMixedSend", "NoD2UnderSelected", "W_NoCliHist"])
 np_("perRow_demote_nocompact", "perRow", "demote", comp="FALSE", invs=["F2Safe", "W_NoReentry", "W_NoDemote"])
+# negative control (kpih pr75, ruling 8.1), kept after lab #158 C2 as a mutant pin: model of pre-C2 code (RESUME=pull regression).
+# the no-latch resume gap (remote/pull.rs:175 -> spawn.rs:1547-1551)
+# re-enters Selected without a compaction once the switch drop has emptied Discovery. Must violate.
+np_("neg_resumeNoLatch", "perRow", "demote", comp="FALSE", invs=["W_NoReentry"], resume="pull", hdr="model of pre-C2 code (RESUME=pull regression); mutant pin kept after lab #158 C2")
+np_("neg_resumeNoLatch_leave", "perRow", "leave", comp="FALSE", invs=["W_NoReentry"], resume="pull", hdr="model of pre-C2 code (RESUME=pull regression); mutant pin kept after lab #158 C2")
+# v5: a fork child's backend registration carries no latch (fork.rs:175-191@55cc75b0a), so pulling a fork loses it even with
+# RESUME = carry. Must violate LatchHoldsUntilCut (a gap per HL ruling, fixed in EL's C3b).
+# v5.1: HL ruled the backend fork registration must carry the source latch (EL's C3b). The two pre-C3b shapes stay as
+# mutant pins (cfg header "model of pre-C3b code", expected V); the post-C3b shapes PULLSRC = "forkCarry" expect P.
+np_("neg_forkPullNoLatch", "perRow", "leave", invs=["W_NoReentry"], pullsrc="fork", hdr="model of pre-C3b code: fork-child pull, backend registration carries no latch (fork.rs:175-191@55cc75b0a); PULLSRC=fork; mutant pin kept after EL C3b")
+np_("neg_forkPullNoLatch_demote", "perRow", "demote", invs=["W_NoReentry"], pullsrc="fork", hdr="model of pre-C3b code: fork-child pull, backend registration carries no latch (fork.rs:175-191@55cc75b0a); PULLSRC=fork; mutant pin kept after EL C3b")
+np_("forkCarry_leave", "perRow", "leave", invs=["W_NoReentry"], pullsrc="forkCarry", hdr="post-C3b: fork-child pull, fork_export_metadata carries the source latch (fork.rs:170-196, EL C3b); PULLSRC=forkCarry")
+np_("forkCarry_demote", "perRow", "demote", invs=["W_NoReentry"], pullsrc="forkCarry", hdr="post-C3b: fork-child pull, fork_export_metadata carries the source latch (fork.rs:170-196, EL C3b); PULLSRC=forkCarry")
+# v6/v7 (HL): at 22b443bb a LocalResume derive (stored latch None, latch derived from Discovery) was not persisted or pushed: the only
+# writers were turn.rs:3711-3713 and compaction.rs:3481-3483, and the derived latch only filled the actor mutex. C3c (dfb7236b) writes it
+# through in load_light (persistence.rs:3547-3562), so STORE=explicit DERIVE_PERSIST=TRUE is now the default shape of every np_ cfg. derive -> Pull (fresh dir, latch None) -> Turn reaches Selected with no compaction.
+# STORE = explicit tracks what summary.json / the remote hold. neg = pre-C3c pin (V), writeThrough = post-C3c arm (P).
+np_("live_perRow_leave", "perRow", "leave", invs=["W_NoReentry"], store="live")
+np_("live_perRow_demote", "perRow", "demote", invs=["W_NoReentry"], store="live")
+np_("neg_deriveNoPersist", "perRow", "leave", invs=["W_NoReentry"], store="explicit", dpersist="FALSE",
+    hdr="model of pre-C3c code: LocalResume derive is not persisted or pushed (persistence.rs:1289-1303 resolve_initial is pure, spawn.rs:1547-1583 only fills the actor mutex @22b443bb); STORE=explicit DERIVE_PERSIST=FALSE; mutant pin kept after C3c")
+np_("neg_deriveNoPersist_demote", "perRow", "demote", invs=["W_NoReentry"], store="explicit", dpersist="FALSE",
+    hdr="model of pre-C3c code: LocalResume derive is not persisted or pushed (persistence.rs:1289-1303 resolve_initial is pure, spawn.rs:1547-1583 only fills the actor mutex @22b443bb); STORE=explicit DERIVE_PERSIST=FALSE; mutant pin kept after C3c")
+np_("deriveWriteThrough_leave", "perRow", "leave", invs=["W_NoReentry"], store="explicit", dpersist="TRUE",
+    hdr="post-C3c: LocalResume derive writes the derived latch through (summary.json and remote); STORE=explicit DERIVE_PERSIST=TRUE")
+np_("deriveWriteThrough_demote", "perRow", "demote", invs=["W_NoReentry"], store="explicit", dpersist="TRUE",
+    hdr="post-C3c: LocalResume derive writes the derived latch through (summary.json and remote); STORE=explicit DERIVE_PERSIST=TRUE")
+# v7 (HL): known residual in post-C3c code, pinned as V, not a fix. A fork of a never-reopened legacy session copies a None latch
+# (copy.rs:596-601) and registers it as None (fork.rs:175-194); the child has no derive until its first load_light (persistence.rs:3547-3561),
+# so a pull before that drops the latch the derive would have given. Same state as any unopened legacy session (stored none, hist with
+# Discovery, latch not yet derived), plus LEGACY_OWES so the loss counts.
+np_("neg_forkLegacyUnopened", "perRow", "leave", invs=["W_NoReentry"], pullsrc="forkCarry", legacy="TRUE",
+    hdr="known residual in post-C3c code: fork of a never-reopened legacy session copies a None latch (copy.rs:596-601) and registers it None (fork.rs:175-194); a pull before the child's first load_light (persistence.rs:3547-3561) drops the owed latch; LEGACY_OWES=TRUE; V pin, not a fix")
+np_("neg_forkLegacyUnopened_demote", "perRow", "demote", invs=["W_NoReentry"], pullsrc="forkCarry", legacy="TRUE",
+    hdr="known residual in post-C3c code: fork of a never-reopened legacy session copies a None latch (copy.rs:596-601) and registers it None (fork.rs:175-194); a pull before the child's first load_light (persistence.rs:3547-3561) drops the owed latch; LEGACY_OWES=TRUE; V pin, not a fix")
 np_("perRow_demote_big", "perRow", "demote", mt=6, invs=["F2Safe", "MB_NoWireStaged", "SelectedOnlyMessages"])
 np_("constSelected_leave", "constSelected", "leave", invs=["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive"])
 np_("constInactive_leave", "constInactive", "leave", invs=["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive", "F2Safe", "W_NoCliHist"])

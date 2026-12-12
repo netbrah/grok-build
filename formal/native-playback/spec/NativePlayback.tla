@@ -14,9 +14,35 @@
 (*                   switch_projection.rs:227-246; read once turn.rs:2990-  *)
 (*                   3011; wire_staged arm gone (turn.rs:5032-5070)         *)
 (* History is persisted NEUTRAL: Discovery{item} serialises item.raw        *)
-(*   (conversation.rs:320, tool_search.rs:526-530; jsonl/mod.rs:724), the   *)
-(*   switch projection does not touch Discovery (projection.rs:180-191,     *)
-(*   257-306). Kinds (tool_search.rs:253-268):                              *)
+(*   (conversation.rs:320, tool_search.rs:526-530; jsonl/mod.rs:724).       *)
+(* Switch (@55cc75b0, hosted-search merge 30564358): the persisted switch   *)
+(*   projection DROPS the foreign hosted tool-search family from stored     *)
+(*   history as ForeignHostedToolSearch (projection.rs:306-316, family      *)
+(*   rule :360-371; persisted by actor/mutations.rs:1628-1662). Messages    *)
+(*   target drops Call/Output, Responses target drops server kinds, Chat    *)
+(*   Completions keeps both. Keyed on the target only, as in the code.      *)
+(* Form latch (ruling 8 / 8.1, kp-u4): once an Inactive primary request     *)
+(*   carries any Discovery item the session stays Inactive until its first  *)
+(*   compaction that leaves no Discovery (set turn.rs:3684-3698, read       *)
+(*   switch_projection.rs:887-891, cleared compaction.rs:3463-3478). A      *)
+(*   resume carries the persisted latch (RESUME = "carry"); RESUME =        *)
+(*   "pull" is the code gap @55cc75b0: remote pull writes no latch          *)
+(*   (remote/pull.rs:175@55cc75b0; C2: :189) and resolve_initial re-derives it from Discovery  *)
+(*   presence (spawn.rs:1547-1551, persistence.rs:1327-1341). FormLatch.tla *)
+(*   owns the latch's own properties; here it only gates re-entry.          *)
+(* Pull vs LocalResume (v5): a pull rebuilds chat_history.jsonl from        *)
+(*   updates.jsonl alone (remote/pull.rs:105 -> storage/mod.rs:288; the      *)
+(*   reducer has no discovery-bearing arm, :266-287 doc), so a pulled copy  *)
+(*   has hist = {}; a local resume keeps chat_history, so it keeps          *)
+(*   Discovery and restores the summary latch (a pre-port summary or a      *)
+(*   re-pull over a local Discovery cache, which the A-26 guard refuses to  *)
+(*   overwrite :349-370, derives it from hist, persistence.rs:1327-1341).   *)
+(*   PULLSRC = "fork": the pulled session is a fork child whose backend     *)
+(*   registration carries no latch (fork.rs:175-191@55cc75b0); the local fork copy   *)
+(*   carries it (jsonl/copy.rs:596), so only the pull of a fork loses it.   *)
+(*   "forkCarry" = after EL's C3b the fork registration carries the source   *)
+(*   latch, so a fork pull carries it like an ordinary session pull.         *)
+(* Kinds (tool_search.rs:253-268):                                          *)
 (*   "srv"    ServerToolUse/ToolSearchToolResult whose raw round-trips      *)
 (*   "srvBad" server kind whose raw does not round-trip (messages.rs:       *)
 (*            1368-1383 -> ContentBlock::Unknown, the encoder refusal gate) *)
@@ -36,11 +62,12 @@
 (*   model only ALLOWS it (planRef).                                        *)
 EXTENDS Naturals
 
-CONSTANTS MODE, CUT, HISTMODEL, INACTIVE_PROJECT, COMPACT_DROPS_CLI, MaxTurns, SIDEARM
+CONSTANTS MODE, CUT, HISTMODEL, INACTIVE_PROJECT, COMPACT_DROPS_CLI, MaxTurns, SIDEARM, RESUME, COMPACT_RELEASE, PULLSRC, DERIVE,
+          STORE, DERIVE_PERSIST, LEGACY_OWES
 ASSUME MODE \in {"constInactive", "constSelected", "perRow"}
 ASSUME CUT \in {"leave", "rewrite", "refuse", "demote"}
 ASSUME HISTMODEL \in {"split", "whole"}
-ASSUME INACTIVE_PROJECT \in BOOLEAN /\ COMPACT_DROPS_CLI \in BOOLEAN
+ASSUME INACTIVE_PROJECT \in BOOLEAN /\ COMPACT_DROPS_CLI \in BOOLEAN /\ COMPACT_RELEASE \in BOOLEAN
 \* SIDEARM (side-call arm, apex ruling 6 @f34b2ac:109-126, EL kp-port-b, PR #28 gate 7b):
 \*   "off"       no side calls (all pre-7b cfgs; state counts unchanged)
 \*   "r2"        prepare_side_call pins has_searchable=false -> Inactive (side_call.rs:227-235);
@@ -49,6 +76,33 @@ ASSUME INACTIVE_PROJECT \in BOOLEAN /\ COMPACT_DROPS_CLI \in BOOLEAN
 \*   "f8live"    mutant: f8d726aa's Selected refusal (side_call.rs:139-143@f8d726aa) on a live entry
 \*   "rawMut"    mutant: a Selected side call sends server-kind discovery raw
 ASSUME SIDEARM \in {"off", "r2", "r2live", "f8live", "rawMut"}
+\* RESUME: "carry" = a resume restores the persisted latch (ruling 8.1, the fixed behaviour);
+\*   "pull" = negative control for the no-latch resume gap (remote/pull.rs:175@55cc75b0 -> spawn.rs:1547-1551; pre-C2)
+ASSUME RESUME \in {"carry", "pull"}
+\* PULLSRC: "session" = Pull of an ordinary session (latch from the pulled metadata: carried under RESUME = "carry");
+\*   "fork" = Pull of a fork child registered by fork.rs:175-191@55cc75b0, whose ExportedMetadata has no latch (pre-C3b mutant pin)
+\*   "forkCarry" = the same pull after EL's C3b: fork_export_metadata (fork.rs:170-196) carries the source latch (v5.1; code shape at 22b443bb)
+ASSUME PULLSRC \in {"session", "fork", "forkCarry"}
+\* DERIVE: LocalResume may derive the latch from hist (pre-port summary, or a re-pull over a local Discovery cache)
+ASSUME DERIVE \in BOOLEAN
+\* STORE (v6): "explicit" (v7: the normal shape) = `stored` tracks what summary.json / the remote session actually hold:
+\*   "ok" = Some(live latch) written by the writers (turn.rs:3711-3713 on a set, compaction.rs:3481-3483 on a clear, each via
+\*   persist_native_form_latch -> PersistenceMsg::NativeFormLatch, persistence.rs:2594-2601; and, at C3c, the load_light
+\*   write-through, persistence.rs:3547-3562), "none" = a pre-port summary with no latch.
+\*   "live" = the v5 shape (the persisted/pushed latch always equals the live latch, `stored` stays "ok"); kept as NP_live_*.
+\* DERIVE_PERSIST: does a LocalResume derive (stored None, latch derived from Discovery, resolve_initial persistence.rs:1327-1341)
+\*   write the derived latch through? TRUE = C3c (load_light stores it in the summary before init_remote_sync and sends
+\*   PersistenceMsg::NativeFormLatch, persistence.rs:3547-3562; v7 normal shape); FALSE = pre-C3c code at 22b443bb
+\*   (resolve_initial is pure, the derived latch only filled the actor mutex, spawn.rs:1583): the mutant pin.
+ASSUME STORE \in {"live", "explicit"}
+ASSUME DERIVE_PERSIST \in BOOLEAN
+\* LEGACY_OWES (v7): a legacy session (stored None) that already holds Discovery is owed the latch that the first load_light derive
+\*   would give it (resolve_initial None arm, persistence.rs:1327-1341). With LEGACY_OWES, a Pull of such a session before any
+\*   LocalResume ran drops the owed latch: the ghost latchedSinceCut is set at the Pull, so the loss is a violation. This is the known
+\*   post-C3c residual (HL, v7): a fork copies a None source latch (copy.rs:596-601) and registers it as None (fork.rs:175-194), so a
+\*   pull before the child's first load_light reaches Selected; the same holds for any unopened legacy session. FALSE for every cfg
+\*   except NP_neg_forkLegacyUnopened{,_demote}.
+ASSUME LEGACY_OWES \in BOOLEAN
 
 Backends == {"msgs", "resp", "cc"}
 Rows == [b : Backends, sst : BOOLEAN]
@@ -57,8 +111,15 @@ Outs == {"none", "ok", "refused_wire_staged", "refused_plan", "refused_cutover"}
 NoSend == [raw |-> FALSE, d2 |-> FALSE, bad |-> FALSE, rawInactive |-> FALSE]
 
 VARIABLES row, lastB, hist, lastMode, lastOut, send, demoted, everDemoted, reentered,
-          srvEnc, flipped, turns, side
-vars == <<row, lastB, hist, lastMode, lastOut, send, demoted, everDemoted, reentered, srvEnc, flipped, turns, side>>
+          srvEnc, flipped, turns, side, latched, latchedSinceCut, forced, escaped,
+          latchedEver, cutSinceLatch, released, stored
+vars == <<row, lastB, hist, lastMode, lastOut, send, demoted, everDemoted, reentered, srvEnc, flipped, turns, side,
+          latched, latchedSinceCut, forced, escaped, latchedEver, cutSinceLatch, released, stored>>
+\* ghosts (ruling 8.1): latchedSinceCut = a latch was set and no compaction has cleared it since
+\*   (a no-latch Pull does NOT clear it); forced = this turn's Selected vote was forced Inactive
+\*   by the latch; escaped = some turn ran Selected while latchedSinceCut held.
+\* ghosts (pr75 v4): latchedEver = a latch was ever set; cutSinceLatch = a compaction ran after the
+\*   latest latch set; released = a turn ran Selected with latchedEver /\ cutSinceLatch.
 NoSide == [n |-> 0, entry |-> "none", out |-> "none", tsItem |-> FALSE, d2 |-> FALSE, hadDisc |-> FALSE]
 
 TypeOK ==
@@ -67,11 +128,16 @@ TypeOK ==
   /\ send \in [raw : BOOLEAN, d2 : BOOLEAN, bad : BOOLEAN, rawInactive : BOOLEAN]
   /\ {demoted, everDemoted, reentered, flipped} \subseteq BOOLEAN
   /\ srvEnc \in {"none", "raw", "d2"} /\ turns \in 0..MaxTurns
+  /\ {latched, latchedSinceCut, forced, escaped, latchedEver, cutSinceLatch, released} \subseteq BOOLEAN
+  /\ stored \in {"ok", "none"}
 
 Init ==
   /\ row \in Rows /\ lastB = "none" /\ hist = {} /\ lastMode = "none" /\ lastOut = "none" /\ send = NoSend
   /\ demoted = FALSE /\ everDemoted = FALSE /\ reentered = FALSE
   /\ srvEnc = "none" /\ flipped = FALSE /\ turns = 0 /\ side = NoSide
+  /\ latched = FALSE /\ latchedSinceCut = FALSE /\ forced = FALSE /\ escaped = FALSE
+  /\ latchedEver = FALSE /\ cutSinceLatch = FALSE /\ released = FALSE
+  /\ stored \in (IF STORE = "explicit" THEN {"ok", "none"} ELSE {"ok"})
 
 Selector(r, searchable) ==
   CASE MODE = "constInactive" -> "Inactive"
@@ -79,9 +145,11 @@ Selector(r, searchable) ==
     [] OTHER -> IF r.b = "msgs" /\ r.sst /\ searchable THEN "Selected" ELSE "Inactive"
 
 Blocking(h) == h \cap {"cli", "srvBad"} # {}
-\* apex's demote predicate is one more selector input
+\* apex's demote predicate is one more selector input; the form latch wins first
+\* (settle_native_mode returns Inactive before reading history, switch_projection.rs:887-891)
 ModeOf(r, searchable, h) ==
-  IF CUT = "demote" /\ Selector(r, searchable) = "Selected" /\ Blocking(h)
+  IF Selector(r, searchable) = "Selected" /\ latched THEN "Inactive"
+  ELSE IF CUT = "demote" /\ Selector(r, searchable) = "Selected" /\ Blocking(h)
     THEN "Inactive" ELSE Selector(r, searchable)
 
 EncodeSel(h) == [raw |-> h \cap {"srv", "minted"} # {}, d2 |-> "cli" \in h,
@@ -92,14 +160,70 @@ EncodeInact(h) == [raw |-> FALSE, d2 |-> h # {}, bad |-> FALSE,
 \* the kind a search in this turn writes
 Written(md, r, k) == IF HISTMODEL = "whole" /\ md = "Inactive" THEN "cli" ELSE k
 
+\* a model switch persists the projection of stored history for the target row (projection.rs:306-316)
+Foreign(b) == CASE b = "msgs" -> {"cli"} [] b = "resp" -> {"srv", "srvBad", "minted"} [] OTHER -> {}
 Switch ==
-  /\ \E r \in Rows : r # row /\ row' = r
-  /\ UNCHANGED <<lastB, hist, lastMode, lastOut, send, demoted, everDemoted, reentered, srvEnc, flipped, turns, side>>
+  /\ \E r \in Rows : r # row /\ row' = r /\ hist' = hist \ Foreign(r.b)
+  /\ UNCHANGED <<lastB, lastMode, lastOut, send, demoted, everDemoted, reentered, srvEnc, flipped, turns, side,
+                 latched, latchedSinceCut, forced, escaped, latchedEver, cutSinceLatch, released, stored>>
 
-\* compaction (F10) drops client-kind items only if it does (open: hs-u4 keeps hosted items)
+\* compaction (F10). Two arms:
+\*   partial (COMPACT_DROPS_CLI): drops client-kind items only (open: hs-u4 keeps hosted items)
+\*   release (COMPACT_RELEASE, pr75 v4): an idle compaction installs summary-only history. The primary
+\*     path builds from state_context.for_compaction() (compaction.rs:2978), whose recent_messages is
+\*     empty (xai-chat-state compaction_utils.rs:906), and re-appends only LIVE pending Discovery groups
+\*     (retain_live_pending_discovery_items, compaction.rs:1680-1716, 3044-3045), which do not exist
+\*     between model turns. So no Discovery survives and the latch clears (compaction.rs:3131 ->
+\*     3463-3478). Enabled whenever there is Discovery or a latch; manual /compact runs at any idle point.
+CompactCommit(h) ==
+  /\ hist' = h
+  /\ latched' = (latched /\ h # {})      \* clears only when no Discovery survives (compaction.rs:3463-3478)
+  /\ latchedSinceCut' = latched'          \* a compaction is the only cut
+  /\ cutSinceLatch' = latchedEver
+  /\ stored' = IF latched' # latched THEN "ok" ELSE stored   \* a clear is persisted and pushed (compaction.rs:3481-3483)
+  /\ UNCHANGED <<row, lastB, lastMode, lastOut, send, demoted, everDemoted, reentered, srvEnc, flipped, turns, side,
+                 forced, escaped, latchedEver, released>>
 Compact ==
-  /\ COMPACT_DROPS_CLI /\ "cli" \in hist /\ hist' = hist \ {"cli"}
-  /\ UNCHANGED <<row, lastB, lastMode, lastOut, send, demoted, everDemoted, reentered, srvEnc, flipped, turns, side>>
+  \/ COMPACT_DROPS_CLI /\ "cli" \in hist /\ CompactCommit(hist \ {"cli"})
+  \/ COMPACT_RELEASE /\ (hist # {} \/ latched) /\ CompactCommit({})
+
+\* Pull (remote/pull.rs:105 -> storage/mod.rs:288): history is rebuilt from updates only, which emits zero
+\* discovery rows, so hist = {}. The latch comes from the pulled summary: "carry" = C2 behaviour (carried even
+\* with hist = {}), otherwise (pre-C2) write_summary wrote None (pull.rs:175@55cc75b0; C2 parses the remote latch, pull.rs:157-163/:189) and resolve_initial finds no Discovery.
+\* A fork child's backend registration has no latch at 55cc75b0 (fork.rs:175-191; C3b: fork_export_metadata, fork.rs:170-196), so PULLSRC = "fork" never carries it
+\* (model of pre-C3b code). With C3b the registration carries the source latch: PULLSRC = "forkCarry" carries it under
+\* RESUME = "carry", the same as an ordinary session pull.
+\* The ghosts are NOT touched: the pulled copy is the same (or the inheriting, ruling 9) session.
+Pull ==
+  LET carried == RESUME = "carry" /\ PULLSRC \in {"session", "forkCarry"} /\ stored = "ok" IN
+  /\ hist' = {}
+  /\ latched' = IF carried THEN latched ELSE FALSE
+  \* explicit store: the pulled summary holds the remote latch only if the remote had one ("ok"); otherwise None
+  /\ stored' = IF STORE = "live" THEN stored ELSE IF carried THEN "ok" ELSE "none"
+  /\ latchedSinceCut' = (latchedSinceCut \/ (LEGACY_OWES /\ stored = "none" /\ hist # {} /\ ~latched))
+  /\ UNCHANGED <<row, lastB, lastMode, lastOut, send, demoted, everDemoted, reentered, srvEnc, flipped, turns, side,
+                 forced, escaped, latchedEver, cutSinceLatch, released>>
+
+\* LocalResume: chat_history is kept, so hist is unchanged. The summary latch is restored (a stutter); with DERIVE
+\* a summary with no latch (pre-port, or re-pull over a local Discovery cache) derives it from hist
+\* (persistence.rs:1327-1341): latched iff Discovery present. A session that already latched and has hist = {}
+\* cannot have a latch-less summary (every post-port write carries it), so the derive arm needs hist # {}.
+\* STORE = "explicit": stored "ok" restores the saved latch verbatim (Some(saved) => saved); stored "none" re-derives it from the
+\* loaded history (resolve_initial None arm), in memory only unless DERIVE_PERSIST.
+LocalResume ==
+  /\ hist' = hist
+  /\ IF STORE = "live"
+       THEN /\ \/ latched' = latched
+               \/ DERIVE /\ hist # {} /\ latched' = TRUE
+            /\ stored' = stored
+       ELSE /\ latched' = IF stored = "ok" THEN latched ELSE hist # {}
+            \* load_light stores and pushes a derived latch only when it is set (`.filter(d2_sent_since_cut)`), so a derive over no Discovery leaves None
+            /\ stored' = IF stored = "none" /\ DERIVE_PERSIST /\ hist # {} THEN "ok" ELSE stored
+  /\ latchedSinceCut' = (latchedSinceCut \/ latched')
+  /\ latchedEver' = (latchedEver \/ latched')
+  /\ cutSinceLatch' = (cutSinceLatch /\ ~(latched' /\ ~latched))
+  /\ UNCHANGED <<row, lastB, lastMode, lastOut, send, demoted, everDemoted, reentered, srvEnc, flipped, turns, side,
+                 forced, escaped, released>>
 
 TurnWith(searchable, searched, bad, planRef) ==
   LET sel == Selector(row, searchable)
@@ -115,6 +239,15 @@ TurnWith(searchable, searched, bad, planRef) ==
       senc == IF "srv" \notin hist THEN srvEnc ELSE IF md = "Selected" THEN "raw" ELSE "d2"
   IN
   /\ turns < MaxTurns /\ turns' = turns + 1 /\ lastMode' = md /\ lastB' = row.b /\ UNCHANGED <<row, side>>
+  \* an Inactive request carrying any Discovery latches the session (turn.rs:3684-3698)
+  /\ latched' = (latched \/ (md = "Inactive" /\ hist # {}))
+  /\ stored' = IF latched' # latched THEN "ok" ELSE stored   \* a set is persisted and pushed (turn.rs:3711-3713)
+  /\ latchedSinceCut' = (latchedSinceCut \/ latched')
+  /\ forced' = (sel = "Selected" /\ latched)
+  /\ escaped' = (escaped \/ (md = "Selected" /\ latchedSinceCut))
+  /\ latchedEver' = (latchedEver \/ latched')
+  /\ cutSinceLatch' = (cutSinceLatch /\ ~(latched' /\ ~latched))
+  /\ released' = (released \/ (md = "Selected" /\ latchedEver /\ cutSinceLatch))
   /\ demoted' = dem /\ everDemoted' = (everDemoted \/ dem)
   /\ IF md = "Selected" /\ MODE = "constSelected" /\ row.b # "msgs"
        THEN /\ lastOut' = "refused_wire_staged" /\ send' = NoSend
@@ -153,9 +286,10 @@ SideCall ==
      IN side' = [n |-> side.n + 1, entry |-> entry, out |-> o, tsItem |-> ts,
                  d2 |-> (o = "ok" /\ entry = "Inactive" /\ disc), hadDisc |-> disc]
   /\ UNCHANGED <<row, lastB, hist, lastMode, lastOut, send, demoted, everDemoted, reentered,
-                 srvEnc, flipped, turns>>
+                 srvEnc, flipped, turns, latched, latchedSinceCut, forced, escaped,
+                 latchedEver, cutSinceLatch, released, stored>>
 
-Next == Turn \/ Switch \/ Compact \/ SideCall
+Next == Turn \/ Switch \/ Compact \/ SideCall \/ Pull \/ LocalResume
 Spec == Init /\ [][Next]_vars
 
 \* ---- switch_projection / 11-25 -----------------------------------------------
@@ -173,7 +307,21 @@ F2Safe == NoMixedSend /\ NoD2UnderSelected /\ NoInvalidRaw /\ NoInventedId /\ No
 \* ---- witnesses (expected VIOLATED where noted) ---------------------------------
 W_NoDemote == ~demoted                      \* demote fires
 W_NoSelectedRaw == ~(lastMode = "Selected" /\ send.raw)   \* raw replay of srv history happens
-W_NoReentry == ~reentered                   \* Selected again after a demote
+\* ruling 8.1 safety: no Selected turn while a latch is set with no compaction since
+LatchHoldsUntilCut == ~escaped
+\* a latch set with no compaction since is still set: only Compact clears it (compaction.rs:3463-3478)
+NoSilentLatchLoss == latchedSinceCut => latched
+\* reachability: a latch outlives its Discovery (a carried latch after Pull, or a switch drop); only Compact may then clear it
+W_NoLatchedEmptyHist == ~(latched /\ hist = {})
+\* Selected again after a demote, or Selected while latched since the last cut (8.1: only after a compaction)
+\* WITNESS, not a gate on carry shapes: LatchHoldsUntilCut is the 8.1 safety property. V on every perRow CUT that
+\* compacts (the legitimate post-cut release); P only where nothing compacts.
+W_NoReentry == ~reentered /\ LatchHoldsUntilCut
+\* a Selected vote forced Inactive by the form latch (turn.rs:3684-3698, switch_projection.rs:887-891);
+\* fires under every CUT policy, it is real code behaviour
+W_NoForcedInactive == ~forced
+\* reachability (ruling 8.1 release): Selected after a latch was set and a compaction ran since
+W_NoReleaseAfterCut == ~released
 W_NoFlip == ~flipped                        \* the same srv items sent D2 in one turn, raw in another
 W_NoCliHist == "cli" \notin hist
 \* ---- side calls (PR #28 gate 7b) ------------------------------------------------
