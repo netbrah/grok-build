@@ -2938,6 +2938,60 @@ async fn latch_safety_m1_current_actor_flush_still_sends_metadata() {
     drop(handle);
 }
 
+/// R-m1-n4b: `new_with_explicit_dir` actors (subagent child, wake) have no RemoteSync, so registering one for a
+/// session that already has a resident RemoteSync actor (a client session/load of the child) must not fence it.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_m1_explicit_dir_registration_does_not_fence_resident_actor() {
+    let fx = M1Reattach::start("latch-safety-m1-explicit-dir").await;
+    let resident = fx.open().await;
+    let target_dir = tempfile::tempdir().unwrap();
+    let _explicit = new_with_explicit_dir(
+        &fx.info,
+        target_dir.path().join("child-session"),
+        default_model_id(),
+        OaiCompatClient::new(xai_grok_sampler::SamplerConfig::default()).unwrap(),
+        "test".to_owned(),
+        ExplicitSessionOpen::New {
+            identity: None,
+            next_trace_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    let latch = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(6),
+    };
+    resident.tx.send(PersistenceMsg::NativeFormLatch(latch)).unwrap();
+    resident
+        .tx
+        .send(PersistenceMsg::Update(neutral_update(&fx.info, "resident actor message")))
+        .unwrap();
+    flush_ack(&resident).await.unwrap();
+    let probe = fx.sid.clone();
+    let landed = fx
+        .mock
+        .wait_until(std::time::Duration::from_secs(5), move |m| {
+            m.raw_save_bodies(&probe)
+                .iter()
+                .any(|b| b["messages"].as_array().is_some_and(|m| !m.is_empty()))
+        })
+        .await;
+    let posts = fx.message_posts();
+    println!(
+        "LATCH_SAFETY_M1_N4B stored={:?} posts={posts:?}",
+        fx.mock.stored_latch(&fx.sid)
+    );
+    assert!(landed, "the resident actor's flush posts its message");
+    assert!(
+        posts[0]["metadata"].is_object(),
+        "the resident actor is not superseded by an explicit-dir registration, so its flush carries metadata: {posts:?}"
+    );
+    fx.wait_stored_latch(latch).await;
+    drop(resident);
+}
+
 /// R-m1-a: every message kind the sync task drains.
 #[derive(Clone, Copy, Debug)]
 enum M1Kind {
