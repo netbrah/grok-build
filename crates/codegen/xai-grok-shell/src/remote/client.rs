@@ -54,7 +54,9 @@ impl Drop for TestBackendBaseUrlGuard {
     }
 }
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Connect timeout of the default backend client.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const GROK_CODE_WEB_URL: &str = "https://grok.com";
 
 pub fn share_url(permission_id: &str) -> String {
@@ -352,7 +354,7 @@ impl BackendClient {
     fn build_default_client() -> reqwest::Client {
         xai_grok_extra_ca::build_reqwest_client(|builder| {
             builder
-                .connect_timeout(Duration::from_secs(10))
+                .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(DEFAULT_TIMEOUT)
         })
         .unwrap_or_else(|e| {
