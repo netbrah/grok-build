@@ -6,6 +6,7 @@ const FORK_LOG: &str = "xai_fork";
 use crate::session::export::ExportedMetadata;
 use crate::session::info::Info;
 use crate::session::storage::{CopySessionOptions, JsonlStorageAdapter};
+#[cfg(not(test))]
 use crate::util::grok_home::grok_home;
 use agent_client_protocol as acp;
 use std::io;
@@ -59,6 +60,9 @@ pub async fn fork_session(
 ) -> io::Result<ForkSessionResponse> {
     let t0 = std::time::Instant::now();
 
+    #[cfg(test)]
+    let root_dir = crate::session::persistence::effective_grok_home();
+    #[cfg(not(test))]
     let root_dir = grok_home();
     let storage = JsonlStorageAdapter::with_root(root_dir.clone());
 
@@ -171,6 +175,13 @@ async fn sync_forked_session_to_backend(
     session_agent_id: Option<&str>,
     auth_manager: std::sync::Arc<xai_grok_login::AuthManager>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(test)]
+    let client = match crate::remote::client::test_backend_base_url_override() {
+        Some(url) => BackendClient::with_base_url(url),
+        None => BackendClient::new(),
+    }
+    .with_auth_manager(auth_manager);
+    #[cfg(not(test))]
     let client = BackendClient::new().with_auth_manager(auth_manager);
     let metadata = ExportedMetadata {
         title: None, // The title is generated later when the session runs
