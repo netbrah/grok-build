@@ -3241,3 +3241,64 @@ async fn latch_safety_m1_superseded_sync_omits_metadata_for_every_drained_kind()
     async fn latch_safety_m1_superseded_fork_exit_reupsert_carries_no_metadata() {
         latch_safety_m1_fork_reupsert_after_supersede("exit", true).await;
     }
+
+/// S-m1-2: register A, register B (the newer actor), then drop B. A's flush must still omit metadata: being
+/// superseded is decided by the highest generation ever registered, not by the newer actor still being alive.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_m1_superseded_stays_superseded_after_newer_actor_exits() {
+    let fx = M1Reattach::start("latch-safety-m1-newer-exited").await;
+    let stored = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(11),
+    };
+    let stored_json = Some(serde_json::to_value(stored).unwrap());
+    let sid = fx.sid.clone();
+    let (old_tx, _old_rx) = mpsc::unbounded_channel();
+    let (new_tx, _new_rx) = mpsc::unbounded_channel();
+    let old_registration = register_legacy_sync(&fx.info, &old_tx);
+    let new_registration = register_legacy_sync(&fx.info, &new_tx);
+    drop(new_registration);
+    let summary = Summary::new(&fx.info, default_model_id()).unwrap();
+    fx.mock.seed(
+        &sid,
+        serde_json::json!({ "nativeFormLatch": serde_json::to_value(stored).unwrap() }),
+    );
+    let sync = RemoteSync::new_fenced(
+        sid.clone(),
+        crate::session::export::ExportedMetadata::from_summary(&summary),
+        crate::remote::BackendClient::with_base_url(fx.mock.url())
+            .with_auth_manager(fx.auth_manager.clone()),
+        Some(old_registration.generation()),
+    );
+    sync.queue(notification(&fx.info, "old actor tail"));
+    sync.flush();
+    let probe = sid.clone();
+    assert!(
+        fx.mock
+            .wait_until(std::time::Duration::from_secs(5), move |m| {
+                !m.raw_save_bodies(&probe).is_empty()
+            })
+            .await,
+        "A's flush posts its message"
+    );
+    let _ = fx
+        .mock
+        .wait_until(std::time::Duration::from_millis(300), |_| false)
+        .await;
+    let saves = fx.mock.raw_save_bodies(&sid);
+    println!(
+        "LATCH_SAFETY_M1_NEWER_EXITED saves={saves:?} stored={:?}",
+        fx.mock.stored_latch(&sid)
+    );
+    assert!(
+        saves.iter().all(|b| b.get("metadata").is_none()),
+        "A is still superseded after B exited, so its flush must omit metadata: {saves:?}"
+    );
+    assert_eq!(
+        fx.mock.stored_latch(&sid),
+        stored_json,
+        "the newer actor's stored latch must survive"
+    );
+    drop(sync);
+}
