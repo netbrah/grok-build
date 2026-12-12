@@ -1,5 +1,5 @@
 ---------------------------- MODULE LatchReplace ----------------------------
-(* pr75 v8 FINAL, code 86e281ba (citations re-checked at 86e281ba):          *)
+(* pr75 v8 FINAL, code 33ea6267 (citations re-checked at 33ea6267):          *)
 (* who may write the backend nativeFormLatch. The backend REPLACES metadata  *)
 (* on every PUT/POST (PLAN.md section 0 probe), so the last writer wins.     *)
 (* Paths: crates/codegen/xai-grok-shell/src/ at 726a9b94.                    *)
@@ -29,7 +29,7 @@ CONSTANTS DORM, SHARE, P1, D1, FAIL, STICKY, RESTARTLOSS, OVER, LAG, FORK, BAR, 
 ASSUME DORM \in {"carry", "race", "disk"}
 \* SHARE: share of a RESIDENT writeback session
 \*   actor path (all values but "disk"): PersistenceMsg::ShareToBackend (persistence.rs:2754-2764) -> RemoteSync::share ->
-\*           SyncMsg::Share (sync.rs:338-364): one upsert+save with the task-owned (live) metadata, in the FIFO
+\*           SyncMsg::Share (sync.rs:361-387): one upsert+save with the task-owned (live) metadata, in the FIFO
 \*   "routed"       ruling R-lrs-r1 (TARGET, EL changing code now): when the actor channel fails or there is no sync, a
 \*                  resident writeback session takes the dormant path through latch_carry (remote latch verbatim, or
 \*                  skip + error); never a raw disk post
@@ -41,20 +41,22 @@ ASSUME DORM \in {"carry", "race", "disk"}
 \*                  one process: the channel closed while the sync task still drains, so its last latch POST can fall between
 \*                  the GET and the POST, which writes back the older remote value (same TOCTOU as DORM "race")
 ASSUME SHARE \in {"routed", "routedRace", "fallbackDisk", "disk"}
-\* EXITBOUND (S3 / R-lrs-f1d, plan-only at 86e281ba): the FIFO-close wait (sync.rs:253-256) gets its own bound, then warn + exit:
+\* EXITBOUND (S3 / R-lrs-f1d, 88ab361e): the FIFO-close wait is a tokio timeout EXIT_WAIT = 80s (fork_barrier.rs:22-39) around the whole
+\*   registration future (incl. auth_header_map, client.rs:511) in reupsert_when_registration_finishes (sync.rs:212-234, called :278);
+\*   on expiry: warn and exit, no re-upsert (sync.rs:227-231). Nondeterministic here (any time while pending), so 80s vs 30s does not matter:
 \*   SyncExit may also fire while the registration PUT is still in flight (reg "pending"), with no re-post; the PUT can land later
-\* ADMIN (S2): resident rename/unpin. "off" = not modeled (every cfg before the checkpoint); "none" = 86e281ba: the actor path
-\*   (ManualTitleRenamed / SetTitle in the FIFO, session_admin.rs:143-153) and, with a closed channel, the send error is ignored
-\*   and no remote post is made (session_admin.rs:146-148, :176 skips residents); "routed" = S2 (plan-only): a closed channel
-\*   falls back through latch_carry like share; "disk" = mutant: the fallback posts the disk summary
+\* ADMIN (S2): resident rename/unpin. "off" = not modeled (the share/fork cfgs); "none" = 86e281ba (historical: a closed channel posted
+\*   nothing); "routed" = code at 33ea6267 (dadfd09f): the actor path when the actor took the message (actor_took_it,
+\*   session_admin.rs:143-153 rename, :261-268 unpin), else the dormant write through latch_carry, and an unreadable remote
+\*   latch errors with no write (:177-213 rename, :283-321 unpin); "disk" = mutant: the fallback posts the disk summary
 ASSUME EXITBOUND \in BOOLEAN /\ ADMIN \in {"off", "none", "routed", "disk"}
 \* FORK (F1/F2, C3 ef5b24cc): the modeled session is a fork child whose backend registration (one upsert = PUT
 \*   /sessions/{id}, fork.rs:204-238, upsert :231) runs in a spawned task with the COPY-TIME latch cp (fork.rs:126-147,
 \*   cp = result.native_form_latch); the body is fixed when sent. BAR:
 \*   "wait"     code: fork_barrier::begin before the spawn (fork.rs:121), guard dropped when the task ends (:147, or on
-\*              unwind/cancel via Drop, fork_barrier.rs:42-53); the child's sync_task waits for it before its first
-\*              message (sync.rs:219-235, wait fork_barrier.rs:64-75, REGISTRATION_WAIT 5s :18); on expiry it syncs anyway
-\*              and re-upserts its live metadata once the late registration finishes (sync.rs:237-249)
+\*              unwind/cancel via Drop, fork_barrier.rs:69-80; the map lock tolerates poison, :44-50, N1); the child's sync_task waits for it before its first
+\*              message (sync.rs:243-259, wait fork_barrier.rs:91-102, REGISTRATION_WAIT 5s :20); on expiry it syncs anyway
+\*              and re-upserts its live metadata once the late registration finishes (sync.rs:261-273)
 \*   "noRepost" mutant: the bounded wait without the late-PUT re-post (plan edit 1 dropped)
 \*   "none"     mutant, pre-ef5b24cc: no barrier (the F1/F2 red tests at 6f54f353)
 \* EXITEARLY (R-lrs-f1): FALSE = the fix, the child's sync task (or an exit hook) stays alive until the late registration
@@ -67,8 +69,8 @@ ASSUME EXITBOUND \in BOOLEAN /\ ADMIN \in {"off", "none", "routed", "disk"}
 \*   (reg "timedOut" -> "landed"). FALSE = the unbounded-until-resolved fix (LRS_fork). Residual pin LRS_res_forkRegTimeout.
 \* INITSHAPE: restricts the fork child's initial (copy-time latch, live latch) to one shape for per-shape analysis: N0 = (None, F),
 \*   N1 = (None, T: derived from the copied Discovery), F0 = (Some(F), F), T1 = (Some(T), T); "any" = all four (every committed cfg).
-\* WAITEXP: how the child's own 5s barrier wait (REGISTRATION_WAIT, fork_barrier.rs:18) orders against the registration PUT's client timeout
-\*   (30s per request, client.rs:57/:512): "free" = unordered (over-approximation, the gating pin LRS_res_forkRegTimeout); "early" = the code
+\* WAITEXP: how the child's own 5s barrier wait (REGISTRATION_WAIT, fork_barrier.rs:20) orders against the registration PUT's client timeout
+\*   (30s per request, client.rs:57/:514): "free" = unordered (over-approximation, the gating pin LRS_res_forkRegTimeout); "early" = the code
 \*   (5s < 30s): by the time the PUT errors the wait has already expired, so the child syncs "late"; "never" = REGISTRATION_WAIT raised
 \*   beyond the client timeout (+ HOLD), so the wait never expires first (the only shape where holding the barrier can matter).
 \* Exploratory variants (v8 r5, NOT gating until HL rules on reg-timeout; replace semantics, no conditional write, so a PUT whose
@@ -84,7 +86,7 @@ ASSUME EXITBOUND \in BOOLEAN /\ ADMIN \in {"off", "none", "routed", "disk"}
 \* REPOSTFAIL: the late re-upsert fails and only warns (sync.rs:207-209); the owed re-post is consumed with no write and the
 \*   child does not mark itself dirty, so the copy-time latch stays until the next flush (residual pin LRS_res_forkRepostFail).
 \* XPULL: another machine pulls the child while the registration is still in flight (possible after a late wait: the
-\*   child's own upsert created the backend session). fork_barrier's PENDING map is process-local (fork_barrier.rs:20-21),
+\*   child's own upsert created the backend session). fork_barrier's PENDING map is process-local (fork_barrier.rs:41-42),
 \*   so the new copy's sync does not wait and the late copy-time PUT replaces its latch (residual pin; same class as M1)
 ASSUME FORK \in BOOLEAN /\ BAR \in {"wait", "noRepost", "none"} /\ EXITEARLY \in BOOLEAN /\ XPULL \in BOOLEAN /\ REPOSTFAIL \in BOOLEAN /\ REGTIMEOUT \in BOOLEAN /\ REGERROWED \in BOOLEAN /\ REGCAS \in BOOLEAN
          /\ INITSHAPE \in {"any", "N0", "N1", "F0", "T1"} /\ WAITEXP \in {"free", "early", "never"} /\ HOLD \in 0..2 /\ LANDMAX \in 0..99
@@ -259,7 +261,7 @@ Foreign == /\ OVER /\ wb /\ Exists /\ ~L /\ Write("T", TRUE)   \* a well-formed 
 
 \* ---- F1/F2 fork barrier ----
 FKeep == UNCHANGED <<L, owed, disk, unp, task, wb, histDisc, dg, escaped, forced, overForced, posts>>
-\* REGISTRATION_WAIT expires with the registration still pending (sync.rs:228-234): the child syncs anyway. (HOLD variants assume the
+\* REGISTRATION_WAIT expires with the registration still pending (sync.rs:252-258): the child syncs anyway. (HOLD variants assume the
 \* second deadline is within REGISTRATION_WAIT; a longer hold is capped by this 5s wait, which would need raising too.)
 Timeout == /\ FORK /\ BAR # "none" /\ WAITEXP # "never" /\ syn = "wait" /\ reg = "pending" /\ syn' = "late"
            /\ UNCHANGED <<reg, cp, repost, rem, rawErased, dirty, tt, held>> /\ UNCHANGED GV /\ FKeep
@@ -297,12 +299,12 @@ Release == /\ held /\ tt - 1 >= HOLD /\ held' = FALSE
            /\ UNCHANGED <<reg, cp, rem, rawErased, tt>> /\ UNCHANGED GV /\ FKeep
 Tick == /\ (HOLD > 0 \/ LANDMAX < 99) /\ tt >= 1 /\ tt < 4 /\ tt' = tt + 1
         /\ UNCHANGED <<reg, cp, syn, repost, held, rem, rawErased, dirty>> /\ UNCHANGED GV /\ FKeep
-\* the select arm `finished(done) => None` then upsert of the task-owned metadata (sync.rs:238-249, reupsert_after_late_registration :201-210)
+\* the select arm `finished(done) => None` then upsert of the task-owned metadata (sync.rs:262-273, reupsert_after_late_registration :201-210)
 Repost == /\ repost /\ SyncUp
           /\ \/ Write(task, TRUE) /\ repost' = FALSE /\ dirty' = FALSE
              \/ REPOSTFAIL /\ repost' = FALSE /\ dirty' = FALSE /\ UNCHANGED <<rem, rawErased, lastReg, childWrote>>
           /\ UNCHANGED <<reg, cp, syn, tt, held>> /\ FKeep
-\* the child's FIFO closes. EXITEARLY: while the late registration is pending the loop breaks (pre-fix sync.rs:244 @cd6f3b74). Fix (86e281ba, sync.rs:250-258): the task
+\* the child's FIFO closes. EXITEARLY: while the late registration is pending the loop breaks (pre-fix sync.rs:244 @cd6f3b74). Fix (86e281ba; 33ea6267 sync.rs:274-281): the task
 \* only ends once the registration landed and no re-upsert is owed (any owed re-post ran first)
 SyncExit == /\ FORK /\ ~held /\ syn = "late" /\ syn' = "gone"
             /\ IF EXITEARLY THEN reg = "pending"

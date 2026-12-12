@@ -1,0 +1,4 @@
+LRS_forkExitBoundOnly__LatchHoldsUntilCut	any	25354	2515	232	284	456	2515	232	284	456
+LRS_fork__LatchHoldsUntilCut	any	17884	1647	0	0	0	1647	0	0	0
+LRS_mut_forkExitEarly__LatchHoldsUntilCut	any	24384	2331	232	284	456	2331	232	284	456
+LRS_res_forkRegTimeout__LatchHoldsUntilCut	any	42159	4182	232	534	706	4182	232	534	706

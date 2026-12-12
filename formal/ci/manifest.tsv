@@ -499,10 +499,6 @@ NativePlayback	cfg/NP_over_perRow_rewrite__F2Safe.cfg	V	fast	-
 NativePlayback	cfg/NP_over_perRow_rewrite__LatchHoldsUntilCut.cfg	P	fast	7796
 NativePlayback	cfg/NP_over_perRow_rewrite__NoSilentLatchLoss.cfg	P	fast	7796
 NativePlayback	cfg/NP_over_perRow_rewrite__W_NoForcedInactive.cfg	V	fast	-
-LatchReplace	cfg/LRS_codeAdminNow__LatchHoldsUntilCut.cfg	P	fast	245
-LatchReplace	cfg/LRS_codeAdminNow__NoSilentLatchLoss.cfg	P	fast	245
-LatchReplace	cfg/LRS_codeAdminNow__RawKept.cfg	P	fast	245
-LatchReplace	cfg/LRS_codeAdminNow__SharePostsOnce.cfg	P	fast	245
 LatchReplace	cfg/LRS_codeAdmin__LatchHoldsUntilCut.cfg	P	fast	245
 LatchReplace	cfg/LRS_codeAdmin__NoSilentLatchLoss.cfg	P	fast	245
 LatchReplace	cfg/LRS_codeAdmin__RawKept.cfg	P	fast	245

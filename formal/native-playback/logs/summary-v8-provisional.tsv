@@ -86,10 +86,6 @@ NP_over_perRow_rewrite__W_NoLatchedEmptyHist	0	Invariant is violated	346/45/3
 NP_over_perRow_rewrite__W_NoReentry	0	Invariant is violated	12267/1185/6
 NP_over_perRow_rewrite__W_NoReleaseAfterCut	0	Invariant is violated	4849/532/5
 NP_over_perRow_rewrite__W_NoSelectedRaw	0	Invariant is violated	422/63/3
-LRS_codeAdminNow__LatchHoldsUntilCut	0	No error has been found	3221/245/7
-LRS_codeAdminNow__NoSilentLatchLoss	0	No error has been found	3221/245/7
-LRS_codeAdminNow__RawKept	0	No error has been found	3221/245/7
-LRS_codeAdminNow__SharePostsOnce	0	No error has been found	3221/245/7
 LRS_codeAdmin__LatchHoldsUntilCut	0	No error has been found	3609/245/7
 LRS_codeAdmin__NoSilentLatchLoss	0	No error has been found	3609/245/7
 LRS_codeAdmin__RawKept	0	No error has been found	3609/245/7

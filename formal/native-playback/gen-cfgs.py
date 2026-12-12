@@ -395,9 +395,8 @@ lr_("forkOver", ["ForkPutNotLast", "LatchHoldsUntilCut", "PutLastUnwrittenSound"
 lr_("res_localFallbackRace", ["LatchHoldsUntilCut", "W_NoRaceInFlight"],
     "residual pin (expected V; a fix flips it): v8 checkpoint @86e281ba: N5, the resident share fallback's latch_carry GET and POST straddle the draining sync task's last latch POST in the same process (share.rs:165-201 -> :117-146, latch_carry.rs:27-54)",
     SHARE='"routedRace"')
-LRA = "v8 checkpoint @86e281ba: S2 resident rename/unpin"
-lr_("codeAdmin", LRG, LRA + " (plan-only): a closed channel falls back through latch_carry like share", ADMIN='"routed"')
-lr_("codeAdminNow", LRG, LRA + " at 86e281ba: a closed channel posts nothing (session_admin.rs:143-153, :176)", ADMIN='"none"')
+LRA = "v8 final @33ea6267: S2 resident rename/unpin"
+lr_("codeAdmin", LRG, LRA + " code shape at 33ea6267 (dadfd09f): actor path when the actor took the message, else latch_carry; unreadable latch = error, no write (session_admin.rs:143-153/:177-213, :261-268/:283-321)", ADMIN='"routed"')
 lr_("mut_adminDisk", ["LatchHoldsUntilCut"], LRA + " mutant: the closed-channel fallback posts the disk summary", ADMIN='"disk"')
 # ---- v8 r5 EXPLORATORY (not in the manifest, not gating until HL rules on reg-timeout) ------------------------------
 # Baseline (gating pin): LRS_res_forkRegTimeout, WAITEXP=free. The variants are evaluated under the two wait/timeout orderings:
