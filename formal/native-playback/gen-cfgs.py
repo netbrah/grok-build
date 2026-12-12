@@ -337,7 +337,7 @@ print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
 # routed fallback), P1 raw, D1 retry/overlay, F1/F2 fork barrier. "residual pin" rows are gate rows expecting V, so a fix
 # that flips one shows as a verdict change.
 LRB = dict(DORM='"carry"', SHARE='"routed"', P1='"raw"', D1='"fix"', FAIL="TRUE", STICKY="FALSE", RESTARTLOSS="FALSE",
-           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE", REPOSTFAIL="FALSE", REGTIMEOUT="FALSE", REGERROWED="FALSE", HOLD=0, LANDMAX=99, REGCAS="FALSE", WAITEXP='"free"', INITSHAPE='"any"', EXITBOUND="FALSE", ADMIN='"off"', M1='"off"')
+           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE", REPOSTFAIL="FALSE", REGTIMEOUT="FALSE", REGERROWED="FALSE", HOLD=0, LANDMAX=99, REGCAS="FALSE", WAITEXP='"free"', INITSHAPE='"any"', EXITBOUND="FALSE", ADMIN='"off"', M1='"off"', FENCE='"high"', REGFENCE="TRUE")
 def lr_(tag, invs, hdr, **kw):
     c = dict(LRB); c.update(kw)
     for inv in invs:
@@ -407,6 +407,17 @@ lr_("mut_m1SendValue", ["LatchHoldsUntilCut"], LRM + " mutant: the superseded fl
 lr_("mut_m1SendNull", ["LatchHoldsUntilCut"], LRM + " mutant: the superseded flush still sends metadata, as null (the backend wipes)", M1='"null"')
 # exploratory (not in the manifest): the fix sends null instead of omitting the key; all properties, to report what it violates
 lr_("m1NullWipe", LRG, "EXPLORATORY: " + LRM + " sends metadata: null instead of omitting it; the backend wipes", M1='"null"')
+# ---- M1 r6 @8db470f2 (PROVISIONAL): the superseded-actor fence, NewerExits, the late fork-registration re-upsert kind ----
+LR6 = "M1 r6 PROVISIONAL @8db470f2: "
+FZ = dict(M1='"fenced"')
+lr_("m1FenceHigh", LRG + ["W_NoNewerExitPending"], LR6 + "the fence keys on a never-removed high-water generation (EL's planned fix); the newer actor may exit with the superseded flush pending", FENCE='"high"', **FZ)
+lr_("mut_m1FenceLive", ["LatchHoldsUntilCut", "NoSilentLatchLoss"], LR6 + "mutant = code at 8db470f2: the fence keys on the live registry entry (persistence.rs:4244-4255), so it flips back once the newer actor ends", FENCE='"live"', **FZ)
+FK = dict(FORK="TRUE", **FZ)
+lr_("m1RegFence", ["LatchHoldsUntilCut", "NoSilentLatchLoss", "ForkPutNotLast", "W_NoSupRepostPending"], LR6 + "fork child: the superseded task's late registration re-upsert (sync.rs:303-306, :311-312) is fenced, high-water fence", FENCE='"high"', REGFENCE="TRUE", **FK)
+lr_("mut_m1RegUnfenced", ["LatchHoldsUntilCut", "NoSilentLatchLoss"], LR6 + "mutant = code at 8db470f2: the late registration re-upsert of a superseded fork child is not fenced", FENCE='"high"', REGFENCE="FALSE", **FK)
+lr_("mut_m1RegLive", ["LatchHoldsUntilCut"], LR6 + "mutant: the late registration re-upsert is fenced but by the live-entry fence", FENCE='"live"', REGFENCE="TRUE", **FK)
+# interaction with LRS_res_forkRegTimeout: the same residual shape (client timeout + EXITBOUND) with M1 fenced, both fences on
+lr_("m1RegTimeoutFenced", ["ForkPutNotLast", "LatchHoldsUntilCut"], LR6 + "EXPLORATORY: the forkRegTimeout residual (REGTIMEOUT, EXITBOUND) together with the fenced M1 fork variant", FENCE='"high"', REGFENCE="TRUE", REGTIMEOUT="TRUE", EXITBOUND="TRUE", **FK)
 # ---- v8 r5 EXPLORATORY (not in the manifest, not gating until HL rules on reg-timeout) ------------------------------
 # Baseline (gating pin): LRS_res_forkRegTimeout, WAITEXP=free. The variants are evaluated under the two wait/timeout orderings:
 #   _wE  WAITEXP=early: the code, REGISTRATION_WAIT 5s expires before the 30s client timeout (fork_barrier.rs:18, client.rs:57/:499)

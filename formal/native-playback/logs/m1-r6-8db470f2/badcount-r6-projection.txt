@@ -1,0 +1,5 @@
+projection onto the pre-M1 variables (sup, supR, nwr, tt, held dropped); base = LRS_res_forkRegTimeout (M1 off), fenced = LRS_m1RegTimeoutFenced
+reachable: base 4182 fenced 4662 base-subset-of-fenced True new-in-fenced 480 missing 0
+LHUC-bad: base 232 fenced 272 base-subset-of-fenced True new-in-fenced 40 missing 0
+FPNL-bad: base 534 fenced 590 base-subset-of-fenced True new-in-fenced 56 missing 0
+either: base 706 fenced 802 base-subset-of-fenced True new-in-fenced 96 missing 0

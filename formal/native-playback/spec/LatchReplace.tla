@@ -1,5 +1,5 @@
 ---------------------------- MODULE LatchReplace ----------------------------
-(* pr75 v8 FINAL, code 33ea6267; M1 draft (PROVISIONAL) cited at 8e52a916:  *)
+(* pr75 v8 FINAL, code 33ea6267; M1 draft (PROVISIONAL) 8e52a916, r6 8db470f2 *)
 (* who may write the backend nativeFormLatch. The backend REPLACES metadata  *)
 (* on every PUT/POST (PLAN.md section 0 probe), so the last writer wins.     *)
 (* Paths: crates/codegen/xai-grok-shell/src/ at 726a9b94.                    *)
@@ -19,7 +19,7 @@
 (* remote latch was replaced by a write the live session did not author.    *)
 EXTENDS Naturals
 
-CONSTANTS DORM, SHARE, P1, D1, FAIL, STICKY, RESTARTLOSS, OVER, LAG, FORK, BAR, EXITEARLY, XPULL, REPOSTFAIL, REGTIMEOUT, REGERROWED, HOLD, LANDMAX, REGCAS, WAITEXP, INITSHAPE, EXITBOUND, ADMIN, M1
+CONSTANTS DORM, SHARE, P1, D1, FAIL, STICKY, RESTARTLOSS, OVER, LAG, FORK, BAR, EXITEARLY, XPULL, REPOSTFAIL, REGTIMEOUT, REGERROWED, HOLD, LANDMAX, REGCAS, WAITEXP, INITSHAPE, EXITBOUND, ADMIN, M1, FENCE, REGFENCE
 \* DORM: dormant rename/unpin/share writer (no resident actor on this machine)
 \*   "carry" R-8.1a fix 8b949531: metadata_with_remote_latch (remote/latch_carry.rs:27-54) GETs and posts the remote
 \*           latch verbatim, omitted if absent, Err (skip write) on read failure; atomic here (no interleaving)
@@ -63,7 +63,15 @@ ASSUME EXITBOUND \in BOOLEAN /\ ADMIN \in {"off", "none", "routed", "disk"}
 \*   "omit" planned fix: a superseded flush omits the metadata key; the backend keeps the stored metadata (HL's probe report)
 \*   "null" a superseded flush sends metadata: null; the backend wipes the stored metadata (= no latch, "N"). Mutant
 \*          LRS_mut_m1SendNull, and the exploratory null-wipe variant LRS_m1NullWipe
-ASSUME M1 \in {"off", "send", "omit", "null"}
+\*   "fenced" (r6, 8db470f2) the fix as coded: a superseded task's drained messages omit the metadata key only while FENCE says superseded
+\*          (sync.rs `superseded()` = persistence.rs:4244-4255 `legacy_sync_superseded`); otherwise the task posts as "send" does. Adds
+\*          `NewerExits` and, in a fork child, the late-registration re-upsert kind `SupRepost`
+\* FENCE (M1 = "fenced"): "live" = the code at 8db470f2: superseded iff the newest registry entry's generation is higher; the entry is removed when the
+\*   newer actor ends (persistence.rs:4220-4234 Drop; absent reads false, :4254), so the fence flips back; mutant LRS_mut_m1FenceLive.
+\*   "high" = EL's planned never-removed per-session high-water generation: once superseded, always superseded
+\* REGFENCE (M1 = "fenced", fork child): the late fork-registration re-upsert from a superseded task (sync.rs:303-306, :311-312 -> :229-237)
+\*   is fenced like the rest (TRUE: it posts nothing; FALSE = 8db470f2, it upserts the task-owned metadata, unfenced)
+ASSUME M1 \in {"off", "send", "omit", "null", "fenced"} /\ FENCE \in {"live", "high"} /\ REGFENCE \in BOOLEAN
 \* FORK (F1/F2, C3 ef5b24cc): the modeled session is a fork child whose backend registration (one upsert = PUT
 \*   /sessions/{id}, fork.rs:204-238, upsert :231) runs in a spawned task with the COPY-TIME latch cp (fork.rs:126-147,
 \*   cp = result.native_form_latch); the body is fixed when sent. BAR:
@@ -124,14 +132,14 @@ ASSUME {FAIL, STICKY, RESTARTLOSS, OVER, LAG} \subseteq BOOLEAN
 
 Lat == {"T", "F", "N", "R"}
 VARIABLES L, owed, disk, unp, task, rem, wb, dirty, histDisc, dg, escaped, forced, overForced, rawErased, posts,
-          reg, cp, syn, repost, tt, held, lastReg, childWrote, sup
+          reg, cp, syn, repost, tt, held, lastReg, childWrote, sup, supR, nwr
 \* fork: reg = registration "none" | "pending" | "landed"; cp = its copy-time body; syn = child sync_task "wait" (barrier) |
 \*   "late" (wait expired) | "run" | "gone"; repost = re-upsert owed after a late registration; ghosts lastReg = the last
 \*   backend write was the registration, childWrote = the live sync has written
-FV == <<reg, cp, syn, repost, tt, held, sup>>
+FV == <<reg, cp, syn, repost, tt, held, sup, supR, nwr>>
 GV == <<lastReg, childWrote>>
 vars == <<L, owed, disk, unp, task, rem, wb, dirty, histDisc, dg, escaped, forced, overForced, rawErased, posts,
-          reg, cp, syn, repost, tt, held, lastReg, childWrote, sup>>
+          reg, cp, syn, repost, tt, held, lastReg, childWrote, sup, supR, nwr>>
 SyncUp == syn \in {"run", "late"}
 Exists == reg \in {"none", "landed"} \/ childWrote          \* the backend session exists (registered, or created by the child's upsert)
 
@@ -146,14 +154,14 @@ TypeOK == /\ L \in BOOLEAN /\ owed \in BOOLEAN /\ disk \in Lat /\ unp \in {"none
           /\ task \in Lat \cup {"off"} /\ rem \in Lat /\ wb \in BOOLEAN /\ dirty \in BOOLEAN /\ histDisc \in BOOLEAN
           /\ dg \in Lat \cup {"idle"} /\ posts \in 0..2
           /\ reg \in {"none", "pending", "timedOut", "landed"} /\ cp \in Lat /\ syn \in {"wait", "late", "run", "gone"} /\ repost \in BOOLEAN /\ tt \in 0..4 /\ held \in BOOLEAN
-          /\ sup \in Lat \cup {"none"}
+          /\ sup \in Lat \cup {"none"} /\ supR \in Lat \cup {"none"} /\ nwr \in BOOLEAN
 
 \* a session starts writeback (rem = task, possibly a raw remote under P1) or Local (not on the backend yet)
 \* FORK: a fork child, just copied. The copy-time PUT sends the SOURCE session's latch cp (fork.rs:127/:136/:199, result.native_form_latch):
 \* N only when the source had none, else Some(F) / Some(T). The child's live latch L may differ: with cp = N the child derives it from the
 \* copied Discovery (load_light write-through), so L is TRUE or FALSE; with cp = T / F it is the copied value. Registration pending,
 \* no backend session yet. F1 = (cp N, L T), F2 = child clears later; (cp N, L F), (cp F, L F), (cp T, L T) start in agreement.
-Init == /\ unp = "none" /\ dg = "idle" /\ sup = "none"
+Init == /\ unp = "none" /\ dg = "idle" /\ sup = "none" /\ supR = "none" /\ nwr = TRUE
         /\ escaped = FALSE /\ forced = FALSE /\ overForced = FALSE /\ rawErased = FALSE /\ posts = 0
         /\ repost = FALSE /\ lastReg = FALSE /\ childWrote = FALSE /\ tt = 0 /\ held = FALSE
         /\ IF FORK
@@ -211,7 +219,7 @@ Upgrade == /\ ~wb /\ wb' = TRUE
 \* so load_light derives nothing. A malformed latch parses to None (pull.rs:157-168); P1 keeps it raw.
 \* A Pull of a fork child needs the backend session; the pulled copy gets a fresh sync with no pending registration
 \* (the old machine's sync and any re-post it owed: M1; a pending superseded flush (sup, M1 # "off") stays free to land after a Pull).
-Pull == /\ wb /\ (LAG \/ ~dirty) /\ Exists /\ (XPULL \/ reg \notin {"pending"}) /\ UNCHANGED <<tt, held, sup>> /\ reg' = reg /\ cp' = cp /\ syn' = "run" /\ repost' = FALSE
+Pull == /\ wb /\ (LAG \/ ~dirty) /\ Exists /\ (XPULL \/ reg \notin {"pending"}) /\ UNCHANGED <<tt, held, sup, supR, nwr>> /\ reg' = reg /\ cp' = cp /\ syn' = "run" /\ repost' = FALSE
         /\ L' = Parsed(rem)
         /\ LET kept == IF rem = "R" /\ P1 = "drop" THEN "N" ELSE rem IN disk' = kept /\ task' = kept
         /\ unp' = "none" /\ histDisc' = FALSE /\ dirty' = FALSE
@@ -275,7 +283,7 @@ Foreign == /\ OVER /\ wb /\ Exists /\ ~L /\ Write("T", TRUE)   \* a well-formed 
            /\ UNCHANGED <<L, owed, disk, unp, task, wb, dirty, histDisc, dg, escaped, forced, overForced, posts>> /\ UNCHANGED FV
 
 \* ---- F1/F2 fork barrier ----
-FKeep == UNCHANGED <<L, owed, disk, unp, task, wb, histDisc, dg, escaped, forced, overForced, posts, sup>>
+FKeep == UNCHANGED <<L, owed, disk, unp, task, wb, histDisc, dg, escaped, forced, overForced, posts, sup, supR, nwr>>
 \* REGISTRATION_WAIT expires with the registration still pending (sync.rs:252-258): the child syncs anyway. (HOLD variants assume the
 \* second deadline is within REGISTRATION_WAIT; a longer hold is capped by this 5s wait, which would need raising too.)
 Timeout == /\ FORK /\ BAR # "none" /\ WAITEXP # "never" /\ syn = "wait" /\ reg = "pending" /\ syn' = "late"
@@ -329,24 +337,43 @@ SyncExit == /\ FORK /\ ~held /\ syn = "late" /\ syn' = "gone"
 
 \* ---- M1: reattach while the old actor can still post (PROVISIONAL) ----
 \* the new actor loads the disk summary (load_light: Some(saved) kept, None/raw derived from Discovery and written through) and
-\* displaces the old one, whose task-owned latch is the pending exit-flush body if anything is pending. D1 (unp) and fork
-\* registrations are excluded here (M1 scope: a plain resident writeback session)
-Reattach == /\ M1 # "off" /\ wb /\ Exists /\ syn = "run" /\ reg \in {"none", "landed"} /\ unp = "none" /\ sup = "none"
+\* displaces the old one, whose task-owned latch is the pending exit-flush body if anything is pending. D1 (unp) is excluded.
+\* Plain: a resident writeback session. Fork variant (M1 = "fenced", r6): the old task is a late fork child (syn = "late"), the registration
+\* has not finished, and the old task may also owe the late-registration re-upsert (supR, sync.rs:303-306 / :311-312); the new actor's own sync
+\* stays "late" with its own owed re-post (the existing repost machinery)
+Reattach == /\ M1 # "off" /\ wb /\ Exists /\ unp = "none" /\ sup = "none" /\ supR = "none"
+            /\ \/ syn = "run" /\ reg \in {"none", "landed"} /\ supR' = "none"
+               \/ M1 = "fenced" /\ FORK /\ syn = "late" /\ reg \in {"pending", "timedOut"} /\ supR' \in {task, "none"}
             /\ sup' \in {task, "none"}
             /\ LET l == IF disk \in {"T", "F"} THEN disk = "T" ELSE histDisc
                    d2 == IF disk \in {"N", "R"} /\ l THEN "T" ELSE disk
                IN /\ L' = l /\ disk' = d2 /\ task' = d2 /\ dirty' = (dirty \/ d2 # disk)
-            /\ UNCHANGED <<owed, unp, rem, wb, histDisc, dg, escaped, forced, overForced, rawErased, posts>> /\ UNCHANGED <<reg, cp, syn, repost, tt, held>> /\ UNCHANGED GV
+            /\ UNCHANGED <<owed, unp, rem, wb, histDisc, dg, escaped, forced, overForced, rawErased, posts>> /\ UNCHANGED <<reg, cp, syn, repost, tt, held, nwr>> /\ UNCHANGED GV
+\* r6: does the fence fire for a superseded task's message now? "high": always; "live": only while the newer actor's registry entry exists
+Fenced == FENCE = "high" \/ nwr
 \* the superseded actor's exit flush lands (any time after the reattach): "send" its stale latch, "omit" nothing about metadata,
-\* "null" a wipe. It is not the live session's write (live = FALSE)
+\* "null" a wipe, "fenced" omit if the fence fires else the stale post. It is not the live session's write (live = FALSE)
 SupFlush == /\ sup # "none" /\ sup' = "none"
             /\ CASE M1 = "send" -> Write(sup, FALSE)
                  [] M1 = "null" -> Write("N", FALSE)
+                 [] M1 = "fenced" /\ ~Fenced -> Write(sup, FALSE)
                  [] OTHER       -> UNCHANGED <<rem, rawErased, lastReg, childWrote>>
-            /\ UNCHANGED <<L, owed, disk, unp, task, wb, dirty, histDisc, dg, escaped, forced, overForced, posts>> /\ UNCHANGED <<reg, cp, syn, repost, tt, held>>
+            /\ UNCHANGED <<L, owed, disk, unp, task, wb, dirty, histDisc, dg, escaped, forced, overForced, posts>> /\ UNCHANGED <<reg, cp, syn, repost, tt, held, supR, nwr>>
+\* r6: the superseded fork child's late-registration re-upsert, once the registration has finished (the barrier is released): REGFENCE = FALSE posts
+\* its task-owned metadata (upsert_session, sync.rs:229-237), TRUE is fenced (and then also subject to FENCE)
+SupRepost == /\ M1 = "fenced" /\ supR # "none" /\ reg \in {"landed", "timedOut"} /\ supR' = "none"
+             /\ IF REGFENCE /\ Fenced THEN UNCHANGED <<rem, rawErased, lastReg, childWrote>> ELSE Write(supR, FALSE)
+             /\ UNCHANGED <<L, owed, disk, unp, task, wb, dirty, histDisc, dg, escaped, forced, overForced, posts>> /\ UNCHANGED <<reg, cp, syn, repost, tt, held, sup, nwr>>
+\* r6: the newer actor ends while a superseded flush is still pending: its registry entry is removed (persistence.rs:4220-4234), and its own exit flush
+\* may post the task-owned metadata first
+NewerExits == /\ M1 = "fenced" /\ nwr /\ (sup # "none" \/ supR # "none") /\ nwr' = FALSE
+              /\ IF SyncUp /\ wb THEN \/ Write(task, TRUE) /\ dirty' = FALSE
+                                    \/ UNCHANGED <<rem, rawErased, lastReg, childWrote, dirty>>
+                 ELSE UNCHANGED <<rem, rawErased, lastReg, childWrote, dirty>>
+              /\ UNCHANGED <<L, owed, disk, unp, task, wb, histDisc, dg, escaped, forced, overForced, posts>> /\ UNCHANGED <<reg, cp, syn, repost, tt, held, sup, supR>>
 
 Next == LatchSet \/ Compact \/ Turn \/ Flush \/ Upgrade \/ Pull \/ LocalResume \/ Dormant \/ ShareResident \/ ResidentAdmin \/ Foreign
-        \/ Timeout \/ RegLand \/ RegTimeout \/ Release \/ Tick \/ Repost \/ SyncExit \/ Reattach \/ SupFlush
+        \/ Timeout \/ RegLand \/ RegTimeout \/ Release \/ Tick \/ Repost \/ SyncExit \/ Reattach \/ SupFlush \/ SupRepost \/ NewerExits
 Spec == Init /\ [][Next]_vars
 
 \* ---- gating (ruling 8.1 safety, the same property as NativePlayback) ----
@@ -383,6 +410,8 @@ W_NoRepost == ~repost
 W_NoExit == syn # "gone"
 \* witness: childWrote = FALSE and the copy-time PUT is the last backend write is reachable
 W_NoSupPending == sup = "none"                   \* M1: a reattach left a superseded flush owed
+W_NoNewerExitPending == nwr    \* r6: the newer actor ended with a superseded flush owed
+W_NoSupRepostPending == supR = "none"
 W_NoStaleSup == ~(sup # "none" /\ sup # task)    \* M1: ... and its body differs from the live task latch
 W_NoPutLastUnwritten == ~(lastReg /\ ~childWrote)
 =============================================================================
