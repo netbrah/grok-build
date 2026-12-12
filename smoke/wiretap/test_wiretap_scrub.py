@@ -19,8 +19,8 @@ PROVIDER_FIELDS = (("reasoning", "encrypted_content"),
                    ("redacted_thinking", "data"))
 
 
-def sse(node):
-    return "event: response.output_item.done\ndata: " + json.dumps(node)
+def sse(node, event="response.output_item.done"):
+    return "event: " + event + "\ndata: " + json.dumps(node)
 
 
 def payload(frame):
@@ -38,12 +38,22 @@ def mask(value):
             "len": len(value)}
 
 
+def provider_payloads(node):
+    return (("item", {"item": node}),
+            ("response.output", {"response": {"output": [node]}}),
+            ("output", {"output": [node]}),
+            ("content_block", {"content_block": node}),
+            ("delta", {"delta": node}),
+            ("message.content", {"message": {"content": [node]}}),
+            ("content", {"content": [node]}))
+
+
 class StructuralSseTests(unittest.TestCase):
     def test_t1_reasoning_ciphertext(self):
-        node = {"type": "response.output_item.done",
-                "item": {"type": "reasoning",
-                         "encrypted_content": CIPHERTEXT}}
-        self.assertEqual(payload(wiretap.scrub_frame(sse(node), ())), node)
+        for kind, field in PROVIDER_FIELDS[:2]:
+            for path, node in provider_payloads({"type": kind, field: CIPHERTEXT}):
+                with self.subTest(kind=kind, path=path):
+                    self.assertEqual(wiretap.scrub_frame(sse(node), ()), sse(node))
 
     def test_t2_exact_secret_in_delta(self):
         frame = sse({"delta": "before " + SECRET + " after"})
@@ -62,15 +72,19 @@ class StructuralSseTests(unittest.TestCase):
         self.assertEqual(wiretap.scrub_frame(frame, ()), frame)
 
     def test_t5_exact_secret_in_ciphertext(self):
-        node = {"type": "reasoning", "encrypted_content": SECRET}
-        self.assertEqual(payload(wiretap.scrub_frame(sse(node), (SECRET,))),
-                         {"type": "reasoning", "encrypted_content": mask(SECRET)})
+        for kind, field in PROVIDER_FIELDS:
+            nodes = provider_payloads({"type": kind, field: SECRET})
+            expected = provider_payloads({"type": kind, field: mask(SECRET)})
+            for (path, node), (_, result) in zip(nodes, expected):
+                with self.subTest(kind=kind, path=path):
+                    self.assertEqual(payload(wiretap.scrub_frame(sse(node), (SECRET,))),
+                                     result)
 
     def test_t6_anthropic_ciphertext(self):
         for kind, field in PROVIDER_FIELDS[2:]:
-            with self.subTest(kind=kind):
-                node = {"type": kind, field: CIPHERTEXT}
-                self.assertEqual(payload(wiretap.scrub_frame(sse(node), ())), node)
+            for path, node in provider_payloads({"type": kind, field: CIPHERTEXT}):
+                with self.subTest(kind=kind, path=path):
+                    self.assertEqual(wiretap.scrub_frame(sse(node), ()), sse(node))
 
     def test_t8_nonprovider_key_collisions(self):
         nodes = ({"type": "tool_use", "input": {"signature": SECRET}},
@@ -83,14 +97,14 @@ class StructuralSseTests(unittest.TestCase):
 
     def test_t9_embedded_exact_in_provider_fields(self):
         for kind, field in PROVIDER_FIELDS:
-            with self.subTest(kind=kind):
-                node = {"type": kind, field: "prefix:" + SECRET + ":suffix"}
-                cleaned = wiretap.scrub_frame(sse(node), (SECRET,))
-                self.assertNotIn(SECRET, cleaned)
-                self.assertEqual(payload(cleaned),
-                                 {"type": kind,
-                                  field: "prefix:" + json.dumps(mask(SECRET), sort_keys=True)
-                                  + ":suffix"})
+            nodes = provider_payloads({"type": kind, field: "prefix:" + SECRET + ":suffix"})
+            replacement = "prefix:" + json.dumps(mask(SECRET), sort_keys=True) + ":suffix"
+            expected = provider_payloads({"type": kind, field: replacement})
+            for (path, node), (_, result) in zip(nodes, expected):
+                with self.subTest(kind=kind, path=path):
+                    cleaned = wiretap.scrub_frame(sse(node), (SECRET,))
+                    self.assertNotIn(SECRET, cleaned)
+                    self.assertEqual(payload(cleaned), result)
 
     def test_t10_crlf_changed_payload(self):
         prefix = 'event: delta\r\n: comment\r\nid: 17\r\n'
@@ -130,13 +144,42 @@ class StructuralSseTests(unittest.TestCase):
             frame = sse(node)
             self.assertEqual(wiretap.scrub_frame(frame, (SECRET,)), frame)
 
+    def test_t15_touched_unicode_separator(self):
+        text = "before\u2028after"
+        node = {"delta": SECRET, "text": text}
+        frame = "event: delta\ndata: " + json.dumps(node, ensure_ascii=False)
+        cleaned = wiretap.scrub_frame(frame, ())
+        self.assertEqual(payload(cleaned), {"delta": mask(SECRET), "text": text})
+        self.assertIn(text, cleaned)
+
 
 class RawSseTests(unittest.TestCase):
     def test_t7_handler_capture_preserves_ciphertext(self):
         node = {"type": "response.output_item.done",
                 "item": {"type": "reasoning",
                          "encrypted_content": CIPHERTEXT}}
-        frame = sse(node)
+        result = self.assert_capture(node, node)
+        self.assertEqual(result["item"]["encrypted_content"], CIPHERTEXT)
+
+    def test_t14_tool_input_type_spoofing(self):
+        inputs = ({"type": "thinking", "signature": SECRET},
+                  [{"type": "reasoning", "encrypted_content": SECRET}])
+        expected_inputs = ({"type": "thinking", "signature": mask(SECRET)},
+                           [{"type": "reasoning", "encrypted_content": mask(SECRET)}])
+        for value, expected_input in zip(inputs, expected_inputs):
+            node = {"type": "content_block_start", "content_block": {
+                "type": "tool_use", "name": "echo", "input": value}}
+            expected = {**node, "content_block": {
+                **node["content_block"], "input": expected_input}}
+            with self.subTest(input_type=type(value).__name__, mode="direct"):
+                cleaned = wiretap.scrub_frame(sse(node, event="content_block_start"), ())
+                self.assertEqual(payload(cleaned), expected)
+                self.assertNotIn(SECRET, cleaned)
+            with self.subTest(input_type=type(value).__name__, mode="pipeline"):
+                self.assert_capture(node, expected, event="content_block_start")
+
+    def assert_capture(self, node, expected, event="response.output_item.done"):
+        frame = sse(node, event=event)
         stream = (frame + "\n\ndata: [DONE]\n\n").encode()
         captured = threading.Event()
 
@@ -189,12 +232,11 @@ class RawSseTests(unittest.TestCase):
                 frames = [record["frame"] for record in records if "frame" in record]
                 self.assertEqual(len(frames), 2)
                 injected = [entry for entry in frames
-                            if entry.startswith("event: response.output_item.done\n")]
+                            if entry.startswith("event: " + event + "\n")]
                 self.assertEqual(len(injected), 1)
-                self.assertEqual(payload(injected[0]), node)
-                self.assertEqual(payload(injected[0])["item"]["encrypted_content"],
-                                 CIPHERTEXT)
+                self.assertEqual(payload(injected[0]), expected)
                 self.assertEqual(frames[1], "data: [DONE]")
+                return payload(injected[0])
             finally:
                 connection.close()
                 for server in (tap, upstream):
