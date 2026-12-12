@@ -3466,7 +3466,7 @@ pub(crate) async fn new_with_explicit_dir(
     }
 
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
-    let legacy_sync_registration = register_legacy_sync(&info, &handle.tx);
+    let legacy_sync_registration = register_legacy_sync_without_remote(&info, &handle.tx);
     let legacy_sync_generation = legacy_sync_registration.generation();
 
     let info_clone = info.clone();
@@ -4262,9 +4262,28 @@ pub(crate) fn legacy_sync_superseded(session: &str, generation: u64) -> bool {
         .unwrap_or(false)
 }
 
+/// Registration for an actor that owns a `RemoteSync` (`new`, `load_light`): it raises the session's high-water
+/// generation, so every older actor's sync task is fenced.
 fn register_legacy_sync(
     info: &Info,
     sender: &mpsc::UnboundedSender<PersistenceMsg>,
+) -> LegacySyncRegistration {
+    register_legacy_sync_inner(info, sender, true)
+}
+
+/// Registration for an actor with no `RemoteSync` (`new_with_explicit_dir`): it takes the channel slot but does not
+/// raise the high-water generation, so a resident `RemoteSync` actor stays live (R-m1-n4b).
+fn register_legacy_sync_without_remote(
+    info: &Info,
+    sender: &mpsc::UnboundedSender<PersistenceMsg>,
+) -> LegacySyncRegistration {
+    register_legacy_sync_inner(info, sender, false)
+}
+
+fn register_legacy_sync_inner(
+    info: &Info,
+    sender: &mpsc::UnboundedSender<PersistenceMsg>,
+    fences_older: bool,
 ) -> LegacySyncRegistration {
     let session = info.id.to_string();
     // The generation is taken under the lock, so registrations insert in generation order (N-m1-1).
@@ -4273,13 +4292,14 @@ fn register_legacy_sync(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let generation = LEGACY_SYNC_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut high = LEGACY_SYNC_HIGH_WATER
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let highest = high.entry(session.clone()).or_insert(generation);
-    *highest = (*highest).max(generation);
-    drop(high);
+    if fences_older {
+        let mut high = LEGACY_SYNC_HIGH_WATER
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let highest = high.entry(session.clone()).or_insert(generation);
+        *highest = (*highest).max(generation);
+    }
     channels.insert(session.clone(), (generation, sender.downgrade()));
     LegacySyncRegistration {
         session,
