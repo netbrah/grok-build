@@ -18,7 +18,11 @@ thread_local! {
 
 #[cfg(test)]
 pub(crate) fn test_backend_base_url_override() -> Option<String> {
-    TEST_BACKEND_BASE_URL_OVERRIDE.with(|slot| slot.borrow().clone())
+    let url = TEST_BACKEND_BASE_URL_OVERRIDE.with(|slot| slot.borrow().clone());
+    if url.is_none() {
+        crate::session::persistence::assert_seam_read_on_guard_thread("the backend base-url seam");
+    }
+    url
 }
 
 #[cfg(test)]
@@ -30,6 +34,9 @@ pub(crate) struct TestBackendBaseUrlGuard {
 #[cfg(test)]
 impl TestBackendBaseUrlGuard {
     pub(crate) fn set(url: impl Into<String>) -> Self {
+        crate::session::persistence::assert_guard_runtime_is_current_thread(
+            "the backend base-url seam",
+        );
         let prev =
             TEST_BACKEND_BASE_URL_OVERRIDE.with(|slot| slot.borrow_mut().replace(url.into()));
         Self {

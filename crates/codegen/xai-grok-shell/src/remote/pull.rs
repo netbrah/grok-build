@@ -1524,9 +1524,10 @@ mod tests {
         use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected;
         use xai_grok_test_support::MockInferenceServer;
 
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
         pull_latch_helpers::with_row_selector_opt_in(|| {
             pull_latch_helpers::block_on_session(move || {
-                pull_latch_helpers::current_thread_local(async move {
+                pull_latch_helpers::guarded_current_thread_local(async move {
                     let info = Info {
                         id: agent_client_protocol::SessionId::new("kpu4-c3-ctrl"),
                         cwd: "/tmp".into(),
@@ -1657,9 +1658,10 @@ mod tests {
         };
         use xai_grok_test_support::MockInferenceServer;
 
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
         pull_latch_helpers::with_row_selector_opt_in(|| {
             pull_latch_helpers::block_on_session(move || {
-                pull_latch_helpers::current_thread_local(async move {
+                pull_latch_helpers::guarded_current_thread_local(async move {
                     let info = Info {
                         id: agent_client_protocol::SessionId::new("kpu4-c3-a"),
                         cwd: "/tmp".into(),
@@ -1887,9 +1889,10 @@ mod tests {
         };
         use xai_grok_test_support::MockInferenceServer;
 
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
         pull_latch_helpers::with_row_selector_opt_in(|| {
             pull_latch_helpers::block_on_session(move || {
-                pull_latch_helpers::current_thread_local(async move {
+                pull_latch_helpers::guarded_current_thread_local(async move {
                     let info = Info {
                         id: agent_client_protocol::SessionId::new("kpu4-c3-b"),
                         cwd: "/tmp".into(),
@@ -2043,9 +2046,10 @@ mod tests {
         use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
         use xai_grok_test_support::MockInferenceServer;
 
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
         pull_latch_helpers::with_row_selector_opt_in(|| {
             pull_latch_helpers::block_on_session(move || {
-                pull_latch_helpers::current_thread_local(async move {
+                pull_latch_helpers::guarded_current_thread_local(async move {
                     let info = Info {
                         id: agent_client_protocol::SessionId::new("kpu4-c3-b-legacy"),
                         cwd: "/tmp".into(),
@@ -2269,9 +2273,10 @@ mod tests {
         use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
         use xai_grok_test_support::MockInferenceServer;
 
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
         pull_latch_helpers::with_row_selector_opt_in(|| {
             pull_latch_helpers::block_on_session(move || {
-                pull_latch_helpers::current_thread_local(async move {
+                pull_latch_helpers::guarded_current_thread_local(async move {
                     let info = Info {
                         id: agent_client_protocol::SessionId::new("kpu4-c3-s1"),
                         cwd: "/tmp".into(),
@@ -2448,6 +2453,47 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "multi_thread runtime")]
+    fn kpu4_c3_n7_seam_guard_refuses_multi_thread_runtime() {
+        let home = tempfile::tempdir().unwrap();
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _guard = crate::session::persistence::TestGrokHomeGuard::set(home.path());
+            });
+    }
+
+    #[test]
+    fn kpu4_c3_n7_seam_read_off_the_guard_thread_panics() {
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
+        pull_latch_helpers::guarded_current_thread_local(async move {
+            let _guard = crate::session::persistence::TestGrokHomeGuard::set(&home_path);
+            assert_eq!(
+                crate::session::persistence::effective_grok_home(),
+                home_path
+            );
+            let off_thread =
+                tokio::task::spawn_blocking(crate::session::persistence::effective_grok_home).await;
+            assert!(
+                off_thread.as_ref().is_err_and(|e| e.is_panic()),
+                "a grok home read from the guarded runtime's blocking pool must panic, got {off_thread:?}"
+            );
+            let off_thread_url =
+                tokio::task::spawn_blocking(crate::remote::client::test_backend_base_url_override)
+                    .await;
+            assert!(
+                off_thread_url.as_ref().is_err_and(|e| e.is_panic()),
+                "a backend base-url read from the guarded runtime's blocking pool must panic"
+            );
+        });
+    }
+
+    #[test]
     #[serial_test::serial]
     fn kpu4_c3_c_writeback_compact_clears_pushed_latch_reenters_selected() {
         use crate::sampling::ConversationItem;
@@ -2460,9 +2506,10 @@ mod tests {
         use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected;
         use xai_grok_test_support::MockInferenceServer;
 
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
         pull_latch_helpers::with_row_selector_opt_in(|| {
             pull_latch_helpers::block_on_session(move || {
-                pull_latch_helpers::current_thread_local(async move {
+                pull_latch_helpers::guarded_current_thread_local(async move {
                     let info = Info {
                         id: agent_client_protocol::SessionId::new("kpu4-c3-c"),
                         cwd: "/tmp".into(),
@@ -2621,9 +2668,10 @@ mod tests {
         };
         use xai_grok_test_support::MockInferenceServer;
 
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
         pull_latch_helpers::with_row_selector_opt_in(|| {
             pull_latch_helpers::block_on_session(move || {
-                pull_latch_helpers::current_thread_local(async move {
+                pull_latch_helpers::guarded_current_thread_local(async move {
                     let mock_backend = MockBackendServer::start().await;
                     let _backend_guard =
                         crate::remote::client::TestBackendBaseUrlGuard::set(mock_backend.url());
@@ -2869,9 +2917,10 @@ mod tests {
         };
         use xai_grok_test_support::MockInferenceServer;
 
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
         pull_latch_helpers::with_row_selector_opt_in(|| {
             pull_latch_helpers::block_on_session(move || {
-                pull_latch_helpers::current_thread_local(async move {
+                pull_latch_helpers::guarded_current_thread_local(async move {
                     let mock_backend = MockBackendServer::start().await;
                     let _backend_guard =
                         crate::remote::client::TestBackendBaseUrlGuard::set(mock_backend.url());

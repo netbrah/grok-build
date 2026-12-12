@@ -19096,6 +19096,97 @@ pub(crate) mod pull_latch_helpers {
         super::super::length_salvage_tests::current_thread_local(f);
     }
 
+    /// Like `current_thread_local`, but names the runtime's threads so a seam read from its blocking pool panics (persistence::assert_seam_read_on_guard_thread).
+    pub(crate) fn guarded_current_thread_local<F: std::future::Future<Output = ()> + 'static>(
+        f: F,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .thread_name(crate::session::persistence::TEST_GUARDED_RUNTIME_THREAD_NAME)
+            .enable_all()
+            .build()
+            .expect("guarded test runtime");
+        tokio::task::LocalSet::new().block_on(&rt, f);
+    }
+
+    /// Fails the test if a C3 test leaks into the real grok home: on drop, compares `agent_id` and every
+    /// `sessions/*/kpu4-c3*` entry (size and mtime) against the snapshot taken at arm time.
+    /// Only those paths are watched, so concurrent tests writing their own files cannot trip it.
+    pub(crate) struct RealHomeCanary {
+        root: std::path::PathBuf,
+        before:
+            std::collections::BTreeMap<std::path::PathBuf, (u64, Option<std::time::SystemTime>)>,
+    }
+
+    impl RealHomeCanary {
+        pub(crate) fn arm() -> Self {
+            let root = crate::util::grok_home::grok_home();
+            let before = Self::snapshot(&root);
+            Self { root, before }
+        }
+
+        fn snapshot(
+            root: &std::path::Path,
+        ) -> std::collections::BTreeMap<std::path::PathBuf, (u64, Option<std::time::SystemTime>)>
+        {
+            fn record(
+                path: &std::path::Path,
+                out: &mut std::collections::BTreeMap<
+                    std::path::PathBuf,
+                    (u64, Option<std::time::SystemTime>),
+                >,
+            ) {
+                let Ok(meta) = std::fs::symlink_metadata(path) else {
+                    return;
+                };
+                out.insert(path.to_path_buf(), (meta.len(), meta.modified().ok()));
+                if meta.is_dir()
+                    && let Ok(entries) = std::fs::read_dir(path)
+                {
+                    for entry in entries.flatten() {
+                        record(&entry.path(), out);
+                    }
+                }
+            }
+            let mut out = std::collections::BTreeMap::new();
+            record(&root.join("agent_id"), &mut out);
+            if let Ok(buckets) = std::fs::read_dir(root.join("sessions")) {
+                for bucket in buckets.flatten() {
+                    let Ok(entries) = std::fs::read_dir(bucket.path()) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        if entry.file_name().to_string_lossy().starts_with("kpu4-c3") {
+                            record(&entry.path(), &mut out);
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    impl Drop for RealHomeCanary {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                return;
+            }
+            let after = Self::snapshot(&self.root);
+            let changed: Vec<String> = self
+                .before
+                .keys()
+                .chain(after.keys())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .filter(|path| self.before.get(*path) != after.get(*path))
+                .map(|path| path.display().to_string())
+                .collect();
+            assert!(
+                changed.is_empty(),
+                "REAL_HOME_CANARY: the test changed the real grok home: {changed:?}"
+            );
+        }
+    }
+
     pub(crate) fn messages_discovery_pair_sse(text: &str) -> ScriptedResponse {
         super::messages_discovery_pair_sse(text)
     }
