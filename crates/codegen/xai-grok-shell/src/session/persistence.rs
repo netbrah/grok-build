@@ -1836,6 +1836,9 @@ struct SessionPersistence {
     pending_notification: Option<acp::SessionNotification>,
     rx: mpsc::UnboundedReceiver<PersistenceMsg>,
     remote_sync: Option<RemoteSync>,
+    /// Generation this actor registered under (`register_legacy_sync`); `RemoteSync` compares it with the
+    /// session's newest registered generation to detect that a reattach superseded this actor (M1).
+    legacy_sync_generation: Option<u64>,
     /// Latch replace-safety D1: the last native form latch whose disk write failed (None once disk holds it).
     /// Retried on the next flush and overlaid on the disk summary at the writeback upgrade.
     unpersisted_native_form_latch: Option<NativeFormLatch>,
@@ -2127,6 +2130,7 @@ impl SessionPersistence {
             &persisted.summary,
             StorageMode::Writeback,
             Some(auth_manager),
+            self.legacy_sync_generation,
         ) {
             Ok(Some(remote_sync)) => remote_sync,
             // ZDR team, or nothing to do: leave the session local-only.
@@ -3109,6 +3113,7 @@ fn init_remote_sync(
     summary: &Summary,
     storage_mode: StorageMode,
     auth_manager: Option<Arc<xai_grok_login::AuthManager>>,
+    legacy_sync_generation: Option<u64>,
 ) -> io::Result<Option<RemoteSync>> {
     match storage_mode {
         StorageMode::Local => Ok(None),
@@ -3140,10 +3145,11 @@ fn init_remote_sync(
             let client =
                 crate::remote::BackendClient::new().with_auth_manager(auth_manager.clone());
             let metadata = ExportedMetadata::from_summary(summary);
-            Ok(Some(RemoteSync::new(
+            Ok(Some(RemoteSync::new_fenced(
                 summary.info.id.to_string(),
                 metadata,
                 client,
+                legacy_sync_generation,
             )))
         }
     }
@@ -3325,14 +3331,16 @@ pub(crate) async fn new(
 
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
     let legacy_sync_registration = register_legacy_sync(&info, &handle.tx);
+    let legacy_sync_generation = legacy_sync_registration.generation();
 
     let info_clone = info.clone();
     let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
-    let remote_sync = init_remote_sync(&summary, storage_mode, auth_manager)?;
+    let remote_sync = init_remote_sync(&summary, storage_mode, auth_manager, Some(legacy_sync_generation))?;
     tokio::task::spawn(async move {
         let _legacy_sync_registration = legacy_sync_registration;
         let persistence = SessionPersistence {
             unpersisted_native_form_latch: None,
+            legacy_sync_generation: Some(legacy_sync_generation),
             info: info_clone,
             storage: storage.clone(),
             pending_notification: None,
@@ -3459,6 +3467,7 @@ pub(crate) async fn new_with_explicit_dir(
 
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
     let legacy_sync_registration = register_legacy_sync(&info, &handle.tx);
+    let legacy_sync_generation = legacy_sync_registration.generation();
 
     let info_clone = info.clone();
     let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
@@ -3466,6 +3475,7 @@ pub(crate) async fn new_with_explicit_dir(
         let _legacy_sync_registration = legacy_sync_registration;
         let persistence = SessionPersistence {
             unpersisted_native_form_latch: None,
+            legacy_sync_generation: Some(legacy_sync_generation),
             info: info_clone,
             storage: storage.clone(),
             pending_notification: None,
@@ -3602,6 +3612,7 @@ pub(crate) async fn load_light(
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
     handle.set_loaded_history_pin(chat_pin);
     let legacy_sync_registration = register_legacy_sync(&loaded_info, &handle.tx);
+    let legacy_sync_generation = legacy_sync_registration.generation();
 
     // A pre-port session (no stored latch) whose history carries Discovery resumes latched by
     // derivation (NativeFormLatch::resolve_initial). Store and push that derived latch once:
@@ -3620,7 +3631,12 @@ pub(crate) async fn load_light(
     }
 
     let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
-    let remote_sync = init_remote_sync(&persisted_info.summary, storage_mode, auth_manager)?;
+    let remote_sync = init_remote_sync(
+        &persisted_info.summary,
+        storage_mode,
+        auth_manager,
+        Some(legacy_sync_generation),
+    )?;
 
     let has_title = !persisted_info.summary.display_title().is_empty();
     tokio::task::spawn(async move {
@@ -3637,6 +3653,7 @@ pub(crate) async fn load_light(
         }
         let persistence = SessionPersistence {
             unpersisted_native_form_latch: None,
+            legacy_sync_generation: Some(legacy_sync_generation),
             info: loaded_info,
             storage: storage.clone(),
             pending_notification: None,
@@ -4215,6 +4232,28 @@ impl Drop for LegacySyncRegistration {
         }
     }
 }
+impl LegacySyncRegistration {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// True once a newer actor than the one registered under `generation` has registered for `session` (a reattach
+/// displaced it). Generations only grow, so the answer never flips back; an absent entry (the newer actor already
+/// ended) is not provably superseded and reads as false.
+pub(crate) fn legacy_sync_superseded(session: &str, generation: u64) -> bool {
+    LEGACY_SYNC_CHANNELS
+        .get()
+        .and_then(|channels| {
+            channels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(session)
+                .map(|(newest, _)| *newest > generation)
+        })
+        .unwrap_or(false)
+}
+
 fn register_legacy_sync(
     info: &Info,
     sender: &mpsc::UnboundedSender<PersistenceMsg>,

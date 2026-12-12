@@ -45,6 +45,7 @@ fn test_actor_inner(
     }
     let task = tokio::spawn(
         SessionPersistence {
+            legacy_sync_generation: None,
             unpersisted_native_form_latch: None,
             info,
             storage,
