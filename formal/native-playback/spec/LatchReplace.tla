@@ -1,5 +1,5 @@
 ---------------------------- MODULE LatchReplace ----------------------------
-(* pr75 v8 FINAL, code 33ea6267; M1 draft (PROVISIONAL) 8e52a916, r6 8db470f2 *)
+(* pr75 v8 FINAL, code 33ea6267; M1 @6a0a2fa4 (gating; drafts 8e52a916, 8db470f2, d06068c4 kept as mutants) *)
 (* who may write the backend nativeFormLatch. The backend REPLACES metadata  *)
 (* on every PUT/POST (PLAN.md section 0 probe), so the last writer wins.     *)
 (* Paths: crates/codegen/xai-grok-shell/src/ at 726a9b94.                    *)
@@ -50,7 +50,7 @@ ASSUME SHARE \in {"routed", "routedRace", "fallbackDisk", "disk"}
 \*   session_admin.rs:143-153 rename, :261-268 unpin), else the dormant write through latch_carry, and an unreadable remote
 \*   latch errors with no write (:177-213 rename, :283-321 unpin); "disk" = mutant: the fallback posts the disk summary
 ASSUME EXITBOUND \in BOOLEAN /\ ADMIN \in {"off", "none", "routed", "disk"}
-\* M1 (PROVISIONAL, cited at 8e52a916; was out of scope in v8): reattach on the same process. session/load builds a new actor (its
+\* M1 (anchored at 6a0a2fa4; was out of scope in v8): reattach on the same process. session/load builds a new actor (its
 \*   RemoteSync seeded from the disk summary), then put_resident_for_attach displaces the old resident (agent_ops.rs:5112-5135) and
 \*   only kills its process scope (:5150-5157). The displaced handle is dropped, the old persistence actor leaves its loop and runs
 \*   its exit flush_pending (persistence.rs:2943) -> sync.flush (:2261-2263) -> the OLD sync_task's SyncMsg::Flush (sync.rs:301-304)
@@ -58,9 +58,9 @@ ASSUME EXITBOUND \in BOOLEAN /\ ADMIN \in {"off", "none", "routed", "disk"}
 \*   task-owned latch. do_flush is a no-op when nothing is pending (:167-169), so the stale post is possible, not certain. Under replace
 \*   it can land after the new actor's posts. sup = the superseded task's pending body ("none" = nothing owed).
 \*   "off"  not modeled (every pre-M1 cfg; sup stays "none", state counts unchanged)
-\*   "send" code at 8e52a916: the superseded flush posts its stale metadata (residual pin LRS_res_m1StaleFlush; mutant
-\*          LRS_mut_m1SendValue = the fix not applied to a superseded flush)
-\*   "omit" planned fix: a superseded flush omits the metadata key; the backend keeps the stored metadata (HL's probe report)
+\*   "send" code at 8e52a916: the superseded flush posts its stale metadata (the former residual pin LRS_res_m1StaleFlush, retired
+\*          at 6a0a2fa4; its config is the mutant LRS_mut_m1SendValue = the fix not applied to a superseded flush)
+\*   "omit" code at 6a0a2fa4: a superseded flush omits the metadata key; the backend keeps the stored metadata (HL's probe report)
 \*   "null" a superseded flush sends metadata: null; the backend wipes the stored metadata (= no latch, "N"). Mutant
 \*          LRS_mut_m1SendNull, and the exploratory null-wipe variant LRS_m1NullWipe
 \*   "fenced" (r6, 8db470f2) the fix as coded: a superseded task's drained messages omit the metadata key only while FENCE says superseded
@@ -68,18 +68,18 @@ ASSUME EXITBOUND \in BOOLEAN /\ ADMIN \in {"off", "none", "routed", "disk"}
 \*          `NewerExits` and, in a fork child, the late-registration re-upsert kind `SupRepost`
 \* FENCE (M1 = "fenced"): "live" = the code at 8db470f2: superseded iff the newest registry entry's generation is higher; the entry is removed when the
 \*   newer actor ends (persistence.rs:4220-4234 Drop; absent reads false, :4254), so the fence flips back; mutant LRS_mut_m1FenceLive.
-\*   "high" = EL's planned never-removed per-session high-water generation: once superseded, always superseded
-\* REGFENCE (M1 = "fenced", fork child): the late fork-registration re-upsert from a superseded task (sync.rs:303-306, :311-312 -> :229-237)
+\*   "high" = the code at 6a0a2fa4: a never-removed per-session high-water generation (persistence.rs:4215-4263): once superseded, always superseded
+\* REGFENCE (M1 = "fenced", fork child): the late fork-registration re-upsert from a superseded task (sync.rs:313-317, :322-323 -> :228-242 @6a0a2fa4; :303-306, :311-312 -> :229-237 @8db470f2)
 \*   is fenced like the rest (TRUE: it posts nothing; FALSE = 8db470f2, it upserts the task-owned metadata, unfenced)
 \* EXITCHK (M1 = "fenced", fork child, r7 S-m1-6): the FIFO-close path of the sync task checks superseded() BEFORE its bounded wait for the late registration
-\*   (sync.rs:318-319 @d06068c4: `let live = (!superseded()).then_some(&metadata)` then `reupsert_when_registration_finishes`, which waits up to EXIT_WAIT and
-\*   upserts at :231-241). ExitCheck records that the check passed (xb = the frozen task latch); a Reattach in the wait turns it into an owed supR with xp = TRUE.
-\* RECHECK (EXITCHK): TRUE = the fix, superseded() is read again after the wait (the PUT is fenced like every other kind); FALSE = d06068c4, only the pre-wait check
+\*   (sync.rs:322-323 @6a0a2fa4, :318-319 @d06068c4: `reupsert_when_registration_finishes`, which waits up to EXIT_WAIT and
+\*   upserts, :244-271). ExitCheck records that the check passed (xb = the frozen task latch); a Reattach in the wait turns it into an owed supR with xp = TRUE.
+\* RECHECK (EXITCHK): TRUE = the code at 6a0a2fa4 (sync.rs:262), superseded() is read again after the wait (the PUT is fenced like every other kind); FALSE = d06068c4, only the pre-wait check
 \*   (mutant LRS_mut_m1ExitPreCheck)
 \* NRWAKE / NRBUMP (M1 = "fenced", r7 R-m1-n4b): a subagent wake registers a persistence actor with no RemoteSync (persistence.rs:3469-3470 @d06068c4,
 \*   new_with_explicit_dir, `remote_sync: None`). NRBUMP = TRUE: register_legacy_sync bumps the per-session high-water for it (:4265-4288), so the live
 \*   resident actor's sync task reads superseded() from then on and omits metadata from every drained kind (the model: its live Write is suppressed, ghost blk).
-\*   FALSE = the planned fix: only RemoteSync-capable registrations bump
+\*   FALSE = the code at 6a0a2fa4: only new and load_light (RemoteSync-capable registrations, persistence.rs:3333, :3614) bump; the wake uses register_legacy_sync_without_remote (:3469, :4276-4281)
 ASSUME M1 \in {"off", "send", "omit", "null", "fenced"} /\ FENCE \in {"live", "high"} /\ REGFENCE \in BOOLEAN
 ASSUME {EXITCHK, RECHECK, NRWAKE, NRBUMP} \subseteq BOOLEAN
 \* FORK (F1/F2, C3 ef5b24cc): the modeled session is a fork child whose backend registration (one upsert = PUT
@@ -353,7 +353,7 @@ SyncExit == /\ FORK /\ ~held /\ syn = "late" /\ syn' = "gone"
                     \/ EXITBOUND /\ reg = "pending"
             /\ UNCHANGED <<reg, cp, repost, rem, rawErased, dirty, tt, held>> /\ UNCHANGED GV /\ FKeep
 
-\* ---- M1: reattach while the old actor can still post (PROVISIONAL) ----
+\* ---- M1: reattach while the old actor can still post ----
 \* the new actor loads the disk summary (load_light: Some(saved) kept, None/raw derived from Discovery and written through) and
 \* displaces the old one, whose task-owned latch is the pending exit-flush body if anything is pending. D1 (unp) is excluded.
 \* Plain: a resident writeback session. Fork variant (M1 = "fenced", r6): the old task is a late fork child (syn = "late"), the registration
