@@ -337,7 +337,7 @@ print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
 # routed fallback), P1 raw, D1 retry/overlay, F1/F2 fork barrier. "residual pin" rows are gate rows expecting V, so a fix
 # that flips one shows as a verdict change.
 LRB = dict(DORM='"carry"', SHARE='"routed"', P1='"raw"', D1='"fix"', FAIL="TRUE", STICKY="FALSE", RESTARTLOSS="FALSE",
-           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE")
+           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE", REPOSTFAIL="FALSE")
 def lr_(tag, invs, hdr, **kw):
     c = dict(LRB); c.update(kw)
     for inv in invs:
@@ -364,19 +364,22 @@ lr_("mut_d1NoOverlay", ["LatchHoldsUntilCut"], "PROVISIONAL v8: mutant, D1 witho
 lr_("res_d1RestartLoss", ["LatchHoldsUntilCut"],
     "residual pin (expected V; a fix flips it): PROVISIONAL v8: the D1 pending latch is in memory only; a restart after the exit retry also failed reads the stale disk (persisting it is later work)",
     STICKY="TRUE", RESTARTLOSS="TRUE")
-lr_("ref_lag", ["LatchHoldsUntilCut"],
+lr_("res_asyncLag", ["LatchHoldsUntilCut"],
     "residual pin (expected V; a fix flips it): PROVISIONAL v8: v7 known residual, a pull inside the async push window", LAG="TRUE")
 # F1/F2 fork barrier (C3 ef5b24cc; remote/fork_barrier.rs, sync.rs:208-243, fork.rs:121/:147)
 LRF = "PROVISIONAL v8: F1/F2 fork child"
-lr_("fork", ["ForkPutNotLast"] + LRG + ["W_NoLateRegistration", "W_NoRepost"],
-    LRF + ", code shape: fork_barrier wait + late-registration re-upsert", FORK="TRUE")
+lr_("fork", ["ForkPutNotLast"] + LRG + ["W_NoLateRegistration", "W_NoRepost", "W_NoExit"],
+    LRF + ", code shape: fork_barrier wait + late-registration re-upsert + R-lrs-f1 (sync task stays alive until the late PUT resolves)", FORK="TRUE")
 lr_("mut_forkNoBarrier", ["ForkPutNotLast", "LatchHoldsUntilCut"],
     LRF + ", model of pre-ef5b24cc code: no barrier (F1/F2 red at 6f54f353)", FORK="TRUE", BAR='"none"')
 lr_("mut_forkNoRepost", ["ForkPutNotLast", "LatchHoldsUntilCut"],
     LRF + ", mutant: bounded wait without the late-PUT re-post (plan section 2 F, edit 1 dropped)", FORK="TRUE", BAR='"noRepost"')
-lr_("res_forkExitEarly", ["ForkPutNotLast", "LatchHoldsUntilCut"],
-    "residual pin (expected V; a fix flips it): " + LRF + ": the child's sync_task exits (rx closed, sync.rs:244) before the late registration lands, so the re-upsert never runs",
+lr_("mut_forkExitEarly", ["ForkPutNotLast", "LatchHoldsUntilCut"],
+    LRF + ", model of today's sync.rs:244 (pre R-lrs-f1): the child's sync task breaks on rx close while the late registration is pending, so the re-upsert never runs",
     FORK="TRUE", EXITEARLY="TRUE")
 lr_("res_forkXPull", ["ForkPutNotLast", "LatchHoldsUntilCut"],
     "residual pin (expected V; a fix flips it): " + LRF + ": another machine pulls the child while the late registration is in flight; the barrier is process-local (fork_barrier.rs:20-21)",
     FORK="TRUE", XPULL="TRUE")
+lr_("res_forkRepostFail", ["ForkPutNotLast", "LatchHoldsUntilCut"],
+    "residual pin (expected V; a fix flips it): " + LRF + ": the late re-upsert fails and only warns (sync.rs:240); the copy-time latch stays until the next flush",
+    FORK="TRUE", REPOSTFAIL="TRUE")

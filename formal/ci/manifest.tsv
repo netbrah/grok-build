@@ -1,4 +1,4 @@
-model	cfg	expect	tier	distinct
+model	cfg	expect	tier	distinct	residual
 AnchorRoute	cfg/AR_base_af_bf0_st0_nw0_ua0_ro0_cr0__RewriteLands.cfg	P	fast	3
 AnchorRoute	cfg/AR_base_af_bf0_st0_nw0_ua0_ro0_cr0__RewriteLandsUnlessIndet.cfg	P	fast	3
 AnchorRoute	cfg/ARW_base_af_bf0_st0_nw0_ua0_ro0_cr0__W_FreshStale.cfg	V	fast	-
@@ -512,11 +512,12 @@ LatchReplace	cfg/LRS_code__W_NoForcedInactive.cfg	V	fast	-
 LatchReplace	cfg/LRS_code__W_NoOverForced.cfg	P	fast	245
 LatchReplace	cfg/LRS_code__W_NoRawRemote.cfg	V	fast	-
 LatchReplace	cfg/LRS_code__W_NoShare.cfg	V	fast	-
-LatchReplace	cfg/LRS_fork__ForkPutNotLast.cfg	P	fast	1004
-LatchReplace	cfg/LRS_fork__LatchHoldsUntilCut.cfg	P	fast	1004
-LatchReplace	cfg/LRS_fork__NoSilentLatchLoss.cfg	P	fast	1004
-LatchReplace	cfg/LRS_fork__RawKept.cfg	P	fast	1004
-LatchReplace	cfg/LRS_fork__SharePostsOnce.cfg	P	fast	1004
+LatchReplace	cfg/LRS_fork__ForkPutNotLast.cfg	P	fast	1206
+LatchReplace	cfg/LRS_fork__LatchHoldsUntilCut.cfg	P	fast	1206
+LatchReplace	cfg/LRS_fork__NoSilentLatchLoss.cfg	P	fast	1206
+LatchReplace	cfg/LRS_fork__RawKept.cfg	P	fast	1206
+LatchReplace	cfg/LRS_fork__SharePostsOnce.cfg	P	fast	1206
+LatchReplace	cfg/LRS_fork__W_NoExit.cfg	V	fast	-
 LatchReplace	cfg/LRS_fork__W_NoLateRegistration.cfg	V	fast	-
 LatchReplace	cfg/LRS_fork__W_NoRepost.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_d1NoOverlay__LatchHoldsUntilCut.cfg	V	fast	-
@@ -524,6 +525,8 @@ LatchReplace	cfg/LRS_mut_d1NoRetry__LatchHoldsUntilCut.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_d1None__LatchHoldsUntilCut.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_dormDisk__LatchHoldsUntilCut.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_dormDisk__RawKept.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_forkExitEarly__ForkPutNotLast.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_forkExitEarly__LatchHoldsUntilCut.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_forkNoBarrier__ForkPutNotLast.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_forkNoBarrier__LatchHoldsUntilCut.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_forkNoRepost__ForkPutNotLast.cfg	V	fast	-
@@ -539,11 +542,11 @@ LatchReplace	cfg/LRS_over__RawKept.cfg	P	fast	291
 LatchReplace	cfg/LRS_over__SharePostsOnce.cfg	P	fast	291
 LatchReplace	cfg/LRS_over__W_NoForcedInactive.cfg	V	fast	-
 LatchReplace	cfg/LRS_over__W_NoOverForced.cfg	V	fast	-
-LatchReplace	cfg/LRS_ref_lag__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_asyncLag__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_d1RestartLoss__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_dormRace__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_dormRace__W_NoRaceInFlight.cfg	V	fast	-	residual pin
-LatchReplace	cfg/LRS_res_forkExitEarly__ForkPutNotLast.cfg	V	fast	-	residual pin
-LatchReplace	cfg/LRS_res_forkExitEarly__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_forkRepostFail__ForkPutNotLast.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_forkRepostFail__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_forkXPull__ForkPutNotLast.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_forkXPull__LatchHoldsUntilCut.cfg	V	fast	-	residual pin

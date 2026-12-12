@@ -8,6 +8,7 @@
 #   tlc      TLC on manifest configs, P or V as expected                  (formal/ci/manifest.tsv)
 #   mutants  every kani mutant and every TLC V (mutant/negative) cfg must be killed; a survivor
 #            fails as "vacuous gate"                                      (rows of the two above)
+#   residual LRS_res_* manifest rows must expect V and carry the "residual pin" label (formal/ci/check-residual.py)
 #   anchors  cited code anchors still match the tree, else "re-review model X" (formal/ci/anchors.tsv)
 # fast = tier fast rows; deep = all rows (fast + deep).
 #
@@ -53,6 +54,11 @@ if want tlc; then
 fi
 # shellcheck disable=SC2016
 tr '\n' '\0' < "$tasks" | xargs -0 -P "$JOBS" -I{} bash -c 'IFS=$'"'"'\t'"'"' read -r -a a <<< "$1"; "$2/lib/one.sh" "$3" "${a[@]}"' _ {} "$ci" "$OUT"
+if want tlc; then
+  # residual-pin labels: LRS_res_* rows must expect V and carry the manifest label, and nothing else may
+  if python3 "$ci/check-residual.py" "$ci/manifest.tsv" > "$OUT/logs/residual-check.log" 2>&1; then rv=PASS; else rv="FAIL $(grep -m1 '^FAIL' "$OUT/logs/residual-check.log")"; fi
+  printf 'residual-check manifest\t%s\t%s\t%s\n' "$rv" "$(tail -1 "$OUT/logs/residual-check.log")" "formal/ci/check-residual.py" > "$OUT/r/residual-check.tsv"
+fi
 if want anchors; then
   python3 "$ci/anchors.py" check | while IFS=$'\t' read -r _ model loc v detail; do
     case $v in OK) vv=PASS ;; N/A) vv=N/A ;; *) vv="FAIL $detail" ;; esac
@@ -78,7 +84,7 @@ for r in rows:
 fail = [r for r in rows if r[1].startswith('FAIL')]
 na = sum(1 for r in rows if r[1] == 'N/A')
 kinds = {k: sum(1 for r in rows if r[0].startswith(k)) for k in ('kani', 'tlc', 'anchor')}
-mut = [r for r in rows if 'mutant' in r[0] or '(expect V)' in r[0]]
+mut = [r for r in rows if 'mutant' in r[0] or '(expect V' in r[0]]
 mk = sum(1 for r in mut if r[1] == 'PASS')
 print(f"\ntier {tier}: {len(rows)} checks ({kinds['kani']} kani, {kinds['tlc']} tlc, {kinds['anchor']} anchors), "
       f"{len(fail)} failed, {na} anchors N/A; mutants killed {mk}/{len(mut)}; wall {wall}s, JOBS={jobs}")

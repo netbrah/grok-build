@@ -16,6 +16,7 @@ Exit 0 when every check passes, 1 when any check fails, 2 on usage error or a mi
 | kani harnesses | `kani.tsv` rows with mutant `-` | `cargo kani --harness H` in `formal/kani` reports VERIFIED |
 | TLC configs | `manifest.tsv` | TLC verdict equals `expect` (P = no error, V = invariant or temporal property violated). P rows also need the manifest's `distinct` count to match exactly, so a model edit shows as "model drift" |
 | mutant kill | `kani.tsv` rows with a mutant, and `manifest.tsv` V rows | each mutant gives a counterexample. A surviving mutant or negative config fails as `vacuous gate` |
+| residual pins | `check-residual.py` | `LRS_res_*` manifest rows must expect V and carry column 6 `residual pin`; no other row may carry it. `gen-manifest.py` emits the label from the name |
 | anchor drift | `anchors.tsv` | the cited lines in the checked-out tree still hash to the stored sha256. Otherwise it fails with `moved to A-B; re-review model X` or `text changed; re-review model X` |
 
 Tiers: `fast` runs the rows marked `fast`; `deep` runs every row. Anchors run in both tiers.
