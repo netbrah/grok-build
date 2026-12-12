@@ -512,23 +512,23 @@ LatchReplace	cfg/LRS_code__W_NoForcedInactive.cfg	V	fast	-
 LatchReplace	cfg/LRS_code__W_NoOverForced.cfg	P	fast	245
 LatchReplace	cfg/LRS_code__W_NoRawRemote.cfg	V	fast	-
 LatchReplace	cfg/LRS_code__W_NoShare.cfg	V	fast	-
-LatchReplace	cfg/LRS_forkOver__FPNL_noGuardOnlyHarmless.cfg	P	fast	1374
-LatchReplace	cfg/LRS_forkOver__ForkPutNotLast.cfg	P	fast	1374
-LatchReplace	cfg/LRS_forkOver__LatchHoldsUntilCut.cfg	P	fast	1374
-LatchReplace	cfg/LRS_forkOver__PutLastUnwrittenSound.cfg	P	fast	1374
-LatchReplace	cfg/LRS_forkSticky__FPNL_noGuardOnlyHarmless.cfg	P	fast	1326
-LatchReplace	cfg/LRS_forkSticky__ForkPutNotLast.cfg	P	fast	1326
-LatchReplace	cfg/LRS_forkSticky__LatchHoldsUntilCut.cfg	P	fast	1326
-LatchReplace	cfg/LRS_forkSticky__PutLastUnwrittenSound.cfg	P	fast	1326
+LatchReplace	cfg/LRS_forkOver__FPNL_noGuardOnlyHarmless.cfg	P	fast	1889
+LatchReplace	cfg/LRS_forkOver__ForkPutNotLast.cfg	P	fast	1889
+LatchReplace	cfg/LRS_forkOver__LatchHoldsUntilCut.cfg	P	fast	1889
+LatchReplace	cfg/LRS_forkOver__PutLastUnwrittenSound.cfg	P	fast	1889
+LatchReplace	cfg/LRS_forkSticky__FPNL_noGuardOnlyHarmless.cfg	P	fast	1815
+LatchReplace	cfg/LRS_forkSticky__ForkPutNotLast.cfg	P	fast	1815
+LatchReplace	cfg/LRS_forkSticky__LatchHoldsUntilCut.cfg	P	fast	1815
+LatchReplace	cfg/LRS_forkSticky__PutLastUnwrittenSound.cfg	P	fast	1815
 LatchReplace	cfg/LRS_fork__FPNL_noGuard.cfg	V	fast	-
-LatchReplace	cfg/LRS_fork__FPNL_noGuardOnlyHarmless.cfg	P	fast	1206
-LatchReplace	cfg/LRS_fork__ForkPutNotLast.cfg	P	fast	1206
-LatchReplace	cfg/LRS_fork__LatchHoldsUntilCut.cfg	P	fast	1206
-LatchReplace	cfg/LRS_fork__NoSilentLatchLoss.cfg	P	fast	1206
+LatchReplace	cfg/LRS_fork__FPNL_noGuardOnlyHarmless.cfg	P	fast	1647
+LatchReplace	cfg/LRS_fork__ForkPutNotLast.cfg	P	fast	1647
+LatchReplace	cfg/LRS_fork__LatchHoldsUntilCut.cfg	P	fast	1647
+LatchReplace	cfg/LRS_fork__NoSilentLatchLoss.cfg	P	fast	1647
 LatchReplace	cfg/LRS_fork__PutLastUnwrittenExact.cfg	V	fast	-
-LatchReplace	cfg/LRS_fork__PutLastUnwrittenSound.cfg	P	fast	1206
-LatchReplace	cfg/LRS_fork__RawKept.cfg	P	fast	1206
-LatchReplace	cfg/LRS_fork__SharePostsOnce.cfg	P	fast	1206
+LatchReplace	cfg/LRS_fork__PutLastUnwrittenSound.cfg	P	fast	1647
+LatchReplace	cfg/LRS_fork__RawKept.cfg	P	fast	1647
+LatchReplace	cfg/LRS_fork__SharePostsOnce.cfg	P	fast	1647
 LatchReplace	cfg/LRS_fork__W_NoExit.cfg	V	fast	-
 LatchReplace	cfg/LRS_fork__W_NoLateRegistration.cfg	V	fast	-
 LatchReplace	cfg/LRS_fork__W_NoPutLastUnwritten.cfg	V	fast	-
@@ -562,9 +562,9 @@ LatchReplace	cfg/LRS_res_asyncLag__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_d1RestartLoss__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_dormRace__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_dormRace__W_NoRaceInFlight.cfg	V	fast	-	residual pin
-LatchReplace	cfg/LRS_res_forkExitBound__FPNL_noGuardOnlyHarmless.cfg	V	fast	-	residual pin
-LatchReplace	cfg/LRS_res_forkExitBound__ForkPutNotLast.cfg	V	fast	-	residual pin
-LatchReplace	cfg/LRS_res_forkExitBound__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_forkRegTimeout__FPNL_noGuardOnlyHarmless.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_forkRegTimeout__ForkPutNotLast.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_forkRegTimeout__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_forkRepostFail__ForkPutNotLast.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_forkRepostFail__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_forkXPull__ForkPutNotLast.cfg	V	fast	-	residual pin
