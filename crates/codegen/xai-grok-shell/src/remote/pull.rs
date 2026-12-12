@@ -1285,11 +1285,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// N-m1-5: the raw-body handlers keep the Content-Type check that `axum::Json` applied.
+    fn mock_body_is_json(headers: &axum::http::HeaderMap) -> bool {
+        headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                let mime = v.split(';').next().unwrap_or("").trim();
+                mime == "application/json" || mime.ends_with("+json")
+            })
+    }
+
     async fn mock_upsert_session(
         axum::extract::Path(id): axum::extract::Path<String>,
         axum::extract::State(state): axum::extract::State<MockBackendState>,
+        headers: axum::http::HeaderMap,
         body: axum::body::Bytes,
     ) -> axum::http::StatusCode {
+        if !mock_body_is_json(&headers) {
+            return axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE;
+        }
         let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&body) else {
             return axum::http::StatusCode::BAD_REQUEST;
         };
@@ -1355,8 +1370,12 @@ pub(crate) mod tests {
     async fn mock_save_session_data(
         axum::extract::Path(id): axum::extract::Path<String>,
         axum::extract::State(state): axum::extract::State<MockBackendState>,
+        headers: axum::http::HeaderMap,
         body: axum::body::Bytes,
     ) -> axum::http::StatusCode {
+        if !mock_body_is_json(&headers) {
+            return axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE;
+        }
         let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&body) else {
             return axum::http::StatusCode::BAD_REQUEST;
         };
