@@ -486,6 +486,7 @@ mod tests {
             fork_context_source: None,
             fork_parent_prompt_id: None,
             inherited_prefix_len: None,
+            native_form_latch_raw: None,
             native_form_latch: None,
             hidden: None,
             source_workspace_dir: None,
