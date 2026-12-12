@@ -1455,6 +1455,74 @@ async fn latch_safety_r_lrs_r1_resident_share_fallback_get_fails_errors_without_
     assert!(result.is_err());
 }
 
+/// S2: a resident rename whose actor channel is closed must still reach the backend (via the latch_carry dormant
+/// path), carrying the remote latch, instead of returning success with no remote write.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_s2_resident_rename_closed_actor_falls_back_to_latch_carry() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-s2-rename";
+    let info = latch_safety_seed(cwd, "latch-safety-s2-rename", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, true);
+    drive_rename(&fx.agent, info.id.0.as_ref(), "S2 title", cwd)
+        .await
+        .expect("rename must succeed");
+    let sid = info.id.0.as_ref();
+    println!("LATCH_SAFETY_S2_RENAME saves={} stored={:?}", fx.mock.save_count(sid), fx.mock.stored_latch(sid));
+    assert_eq!(fx.mock.save_count(sid), 1, "the rename must reach the backend once");
+    assert_eq!(fx.mock.stored_latch(sid), Some(latch_safety_remote()));
+}
+
+/// S2: the same for a resident unpin with a closed actor channel.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_s2_resident_unpin_closed_actor_falls_back_to_latch_carry() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-s2-unpin";
+    let info = latch_safety_seed(cwd, "latch-safety-s2-unpin", true).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, true);
+    drive_reset(&fx.agent, info.id.0.as_ref(), cwd, serde_json::json!({}))
+        .await
+        .expect("unpin must succeed");
+    let sid = info.id.0.as_ref();
+    println!("LATCH_SAFETY_S2_UNPIN saves={} stored={:?}", fx.mock.save_count(sid), fx.mock.stored_latch(sid));
+    assert_eq!(fx.mock.save_count(sid), 1, "the unpin must reach the backend once");
+    assert_eq!(fx.mock.stored_latch(sid), Some(latch_safety_remote()));
+}
+
+/// S2: with a closed actor channel and an unreadable remote latch, rename sends no metadata write and errors.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_s2_resident_rename_closed_actor_get_fails_errors_without_write() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-s2-getfail";
+    let info = latch_safety_seed(cwd, "latch-safety-s2-getfail", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, true);
+    fx.mock.fail_get(info.id.0.as_ref());
+    let result = drive_rename(&fx.agent, info.id.0.as_ref(), "S2 getfail", cwd).await;
+    let sid = info.id.0.as_ref();
+    assert_eq!((fx.mock.save_count(sid), fx.mock.upsert_count(sid)), (0, 0));
+    assert!(result.is_err(), "the unreadable remote latch must surface as an error");
+}
+
 /// R-lrs-r1 pin (green before and after): Local storage keeps the direct path, so the local latch is what is sent.
 #[tokio::test]
 #[serial_test::serial]
