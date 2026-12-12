@@ -1836,6 +1836,9 @@ struct SessionPersistence {
     pending_notification: Option<acp::SessionNotification>,
     rx: mpsc::UnboundedReceiver<PersistenceMsg>,
     remote_sync: Option<RemoteSync>,
+    /// Generation this actor registered under (`register_legacy_sync`); `RemoteSync` compares it with the
+    /// session's newest registered generation to detect that a reattach superseded this actor (M1).
+    legacy_sync_generation: Option<u64>,
     /// Latch replace-safety D1: the last native form latch whose disk write failed (None once disk holds it).
     /// Retried on the next flush and overlaid on the disk summary at the writeback upgrade.
     unpersisted_native_form_latch: Option<NativeFormLatch>,
@@ -2127,6 +2130,7 @@ impl SessionPersistence {
             &persisted.summary,
             StorageMode::Writeback,
             Some(auth_manager),
+            self.legacy_sync_generation,
         ) {
             Ok(Some(remote_sync)) => remote_sync,
             // ZDR team, or nothing to do: leave the session local-only.
@@ -3109,6 +3113,7 @@ fn init_remote_sync(
     summary: &Summary,
     storage_mode: StorageMode,
     auth_manager: Option<Arc<xai_grok_login::AuthManager>>,
+    legacy_sync_generation: Option<u64>,
 ) -> io::Result<Option<RemoteSync>> {
     match storage_mode {
         StorageMode::Local => Ok(None),
@@ -3140,10 +3145,11 @@ fn init_remote_sync(
             let client =
                 crate::remote::BackendClient::new().with_auth_manager(auth_manager.clone());
             let metadata = ExportedMetadata::from_summary(summary);
-            Ok(Some(RemoteSync::new(
+            Ok(Some(RemoteSync::new_fenced(
                 summary.info.id.to_string(),
                 metadata,
                 client,
+                legacy_sync_generation,
             )))
         }
     }
@@ -3325,14 +3331,16 @@ pub(crate) async fn new(
 
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
     let legacy_sync_registration = register_legacy_sync(&info, &handle.tx);
+    let legacy_sync_generation = legacy_sync_registration.generation();
 
     let info_clone = info.clone();
     let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
-    let remote_sync = init_remote_sync(&summary, storage_mode, auth_manager)?;
+    let remote_sync = init_remote_sync(&summary, storage_mode, auth_manager, Some(legacy_sync_generation))?;
     tokio::task::spawn(async move {
         let _legacy_sync_registration = legacy_sync_registration;
         let persistence = SessionPersistence {
             unpersisted_native_form_latch: None,
+            legacy_sync_generation: Some(legacy_sync_generation),
             info: info_clone,
             storage: storage.clone(),
             pending_notification: None,
@@ -3458,7 +3466,8 @@ pub(crate) async fn new_with_explicit_dir(
     }
 
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
-    let legacy_sync_registration = register_legacy_sync(&info, &handle.tx);
+    let legacy_sync_registration = register_legacy_sync_without_remote(&info, &handle.tx);
+    let legacy_sync_generation = legacy_sync_registration.generation();
 
     let info_clone = info.clone();
     let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
@@ -3466,6 +3475,7 @@ pub(crate) async fn new_with_explicit_dir(
         let _legacy_sync_registration = legacy_sync_registration;
         let persistence = SessionPersistence {
             unpersisted_native_form_latch: None,
+            legacy_sync_generation: Some(legacy_sync_generation),
             info: info_clone,
             storage: storage.clone(),
             pending_notification: None,
@@ -3602,6 +3612,7 @@ pub(crate) async fn load_light(
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
     handle.set_loaded_history_pin(chat_pin);
     let legacy_sync_registration = register_legacy_sync(&loaded_info, &handle.tx);
+    let legacy_sync_generation = legacy_sync_registration.generation();
 
     // A pre-port session (no stored latch) whose history carries Discovery resumes latched by
     // derivation (NativeFormLatch::resolve_initial). Store and push that derived latch once:
@@ -3620,7 +3631,12 @@ pub(crate) async fn load_light(
     }
 
     let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
-    let remote_sync = init_remote_sync(&persisted_info.summary, storage_mode, auth_manager)?;
+    let remote_sync = init_remote_sync(
+        &persisted_info.summary,
+        storage_mode,
+        auth_manager,
+        Some(legacy_sync_generation),
+    )?;
 
     let has_title = !persisted_info.summary.display_title().is_empty();
     tokio::task::spawn(async move {
@@ -3637,6 +3653,7 @@ pub(crate) async fn load_light(
         }
         let persistence = SessionPersistence {
             unpersisted_native_form_latch: None,
+            legacy_sync_generation: Some(legacy_sync_generation),
             info: loaded_info,
             storage: storage.clone(),
             pending_notification: None,
@@ -4195,6 +4212,11 @@ type LegacySyncChannels =
 static LEGACY_SYNC_CHANNELS: std::sync::OnceLock<std::sync::Mutex<LegacySyncChannels>> =
     std::sync::OnceLock::new();
 static LEGACY_SYNC_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Highest generation ever registered per session. Never removed, so a superseded actor stays superseded after the
+/// newer actor exits (S-m1-2). Guarded by the `LEGACY_SYNC_CHANNELS` lock.
+static LEGACY_SYNC_HIGH_WATER: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::OnceLock::new();
 
 struct LegacySyncRegistration {
     session: String,
@@ -4215,16 +4237,69 @@ impl Drop for LegacySyncRegistration {
         }
     }
 }
+impl LegacySyncRegistration {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// True once a newer actor than the one registered under `generation` has registered for `session` (a reattach
+/// displaced it): `generation` is below the highest generation ever registered for the session. The high-water mark
+/// is never removed, so the answer never flips back when the newer actor exits.
+pub(crate) fn legacy_sync_superseded(session: &str, generation: u64) -> bool {
+    let _channels = LEGACY_SYNC_CHANNELS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    LEGACY_SYNC_HIGH_WATER
+        .get()
+        .and_then(|high| {
+            high.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(session)
+                .map(|highest| generation < *highest)
+        })
+        .unwrap_or(false)
+}
+
+/// Registration for an actor that owns a `RemoteSync` (`new`, `load_light`): it raises the session's high-water
+/// generation, so every older actor's sync task is fenced.
 fn register_legacy_sync(
     info: &Info,
     sender: &mpsc::UnboundedSender<PersistenceMsg>,
 ) -> LegacySyncRegistration {
+    register_legacy_sync_inner(info, sender, true)
+}
+
+/// Registration for an actor with no `RemoteSync` (`new_with_explicit_dir`): it takes the channel slot but does not
+/// raise the high-water generation, so a resident `RemoteSync` actor stays live (R-m1-n4b).
+fn register_legacy_sync_without_remote(
+    info: &Info,
+    sender: &mpsc::UnboundedSender<PersistenceMsg>,
+) -> LegacySyncRegistration {
+    register_legacy_sync_inner(info, sender, false)
+}
+
+fn register_legacy_sync_inner(
+    info: &Info,
+    sender: &mpsc::UnboundedSender<PersistenceMsg>,
+    fences_older: bool,
+) -> LegacySyncRegistration {
     let session = info.id.to_string();
-    let generation = LEGACY_SYNC_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The generation is taken under the lock, so registrations insert in generation order (N-m1-1).
     let mut channels = LEGACY_SYNC_CHANNELS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let generation = LEGACY_SYNC_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if fences_older {
+        let mut high = LEGACY_SYNC_HIGH_WATER
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let highest = high.entry(session.clone()).or_insert(generation);
+        *highest = (*highest).max(generation);
+    }
     channels.insert(session.clone(), (generation, sender.downgrade()));
     LegacySyncRegistration {
         session,

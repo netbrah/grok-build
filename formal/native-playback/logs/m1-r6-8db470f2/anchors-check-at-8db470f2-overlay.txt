@@ -1,0 +1,92 @@
+anchor	StaleHistoryRetry	crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs:3572-3582	OK	cited at 55cc75b0a
+anchor	StaleHistoryRetry	crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs:3583-3598	OK	cited at 55cc75b0a
+anchor	StaleHistoryRetry	crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs:3599-3599	OK	cited at 55cc75b0a
+anchor	StaleHistoryRetry	crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs:5602-5606	OK	cited at 55cc75b0a
+anchor	StaleHistoryRetry	crates/codegen/xai-chat-state/src/actor/mod.rs:1799-1812	OK	cited at 55cc75b0a
+anchor	StaleHistoryRetry	crates/codegen/xai-chat-state/src/actor/mod.rs:1826-1852	OK	cited at 55cc75b0a
+anchor	StaleHistoryRetry	crates/codegen/xai-chat-state/src/actor/mod.rs:1854-1865	OK	cited at 55cc75b0a
+anchor	StaleHistoryRetry	crates/codegen/xai-chat-state/src/persistence.rs:1728-1736	OK	cited at 5585a8599
+anchor	StaleHistoryRetry	crates/codegen/xai-chat-state/src/persistence.rs:1723-1726	OK	cited at 5585a8599
+anchor	StaleHistoryRetry	crates/codegen/xai-grok-shell/src/session/storage/jsonl/mod.rs:2180-2193	OK	cited at 86e281ba0
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/acp_session_impl/switch_projection.rs:808-827	OK	cited at 25dadd8e6
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/acp_session_tests/native_history_policy_tests.rs:16213-16219	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs:5573-5611	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-sampling-types/src/conversation.rs:336-336	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-sampling-types/src/conversation/tool_search.rs:541-545	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/storage/jsonl/mod.rs:821-821	OK	cited at 86e281ba0
+anchor	NativePlayback	crates/codegen/xai-grok-sampling-types/src/conversation/projection.rs:195-208	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-sampling-types/src/conversation/projection.rs:274-351	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-sampling-types/src/conversation/messages.rs:1602-1626	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-sampling-types/src/conversation/messages.rs:1640-1709	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-sampling-types/src/conversation/messages.rs:1726-1730	OK	cited at 55cc75b0a
+anchor	SiteAgreement	crates/codegen/xai-grok-sampling-types/src/conversation/responses.rs:1416-1424	OK	cited at 55cc75b0a
+anchor	SiteAgreement	crates/codegen/xai-grok-shell/src/session/acp_session_impl/side_call.rs:192-195	OK	cited at 55cc75b0a
+anchor	StaleHistoryRetry	crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs:3239-3270	OK	cited at 55cc75b0a
+anchor	SiteAgreementU3	crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs:3371-3401	OK	cited at 55cc75b0a
+anchor	R23Turn	crates/codegen/xai-grok-shell/src/session/acp_session_impl/switch_projection.rs:723-723	OK	cited at 25dadd8e6
+anchor	R23Turn	crates/codegen/xai-grok-shell/src/session/acp_session_impl/switch_projection.rs:797-797	OK	cited at 25dadd8e6
+anchor	StaleHistoryRetry	crates/codegen/xai-chat-state/src/persistence.rs:1723-1738	OK	cited at 5585a8599
+anchor	StaleHistoryRetry	crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs:5603-5606	OK	cited at 55cc75b0a
+anchor	SpawnWakeN	crates/codegen/xai-grok-shell/src/session/storage/summary_write.rs:441-445	OK	cited at 5585a8599
+anchor	SpawnWakeN	crates/codegen/xai-grok-shell/src/session/storage/summary_write.rs:459-468	OK	cited at 5585a8599
+anchor	kani/wake_count	crates/codegen/xai-grok-shell/src/session/storage/summary_write.rs:441-445	OK	cited at 5585a8599
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs:3684-3698	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/acp_session_impl/switch_projection.rs:887-891	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/compaction.rs:3463-3478	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/persistence.rs:1333-1347	OK	cited at 86e281ba0
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/remote/pull.rs:194-194	OK	cited at 86e281ba0
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/remote/pull.rs:105-107	OK	cited at dfb7236b4
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/storage/mod.rs:266-288	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/storage/mod.rs:353-375	OK	cited at 55cc75b0a
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/fork.rs:174-201	OK	cited at 86e281ba0
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/storage/jsonl/copy.rs:597-602	OK	cited at 86e281ba0
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/remote/pull.rs:157-168	OK	cited at 86e281ba0
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/export.rs:148-148	OK	cited at 86e281ba0
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/persistence.rs:2628-2639	FAIL	moved to 2632-2643; re-review model NativePlayback
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/remote/sync.rs:388-396	FAIL	text changed; re-review model NativePlayback
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/fork.rs:127-138	OK	cited at 86e281ba0
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/acp_session_impl/turn.rs:3711-3713	OK	cited at dfb7236b4
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/compaction.rs:3481-3483	OK	cited at dfb7236b4
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/acp_session_impl/spawn.rs:1547-1551	OK	cited at dfb7236b4
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/acp_session_impl/spawn.rs:1583-1583	OK	cited at dfb7236b4
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/persistence.rs:3606-3623	FAIL	text changed; re-review model NativePlayback
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/session/persistence.rs:3142-3147	FAIL	text changed; re-review model NativePlayback
+anchor	NativePlayback	crates/codegen/xai-grok-shell/src/agent/mvp_agent/session_setup.rs:1042-1059	OK	cited at dfb7236b4
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/latch_carry.rs:27-54	OK	cited at 86e281ba0
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/extensions/share.rs:100-111	OK	cited at 86e281ba0
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/extensions/share.rs:165-201	OK	cited at 86e281ba0
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/extensions/share.rs:117-146	OK	cited at 86e281ba0
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/session/persistence.rs:2754-2764	FAIL	moved to 2758-2768; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:361-387	FAIL	text changed; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/session/persistence.rs:2094-2103	FAIL	moved to 2097-2106; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/session/persistence.rs:2246-2247	FAIL	moved to 2250-2251; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/session/persistence.rs:2121-2125	FAIL	moved to 2124-2128; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/session/persistence.rs:2628-2639	FAIL	moved to 2632-2643; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/session/persistence.rs:2943-2951	FAIL	moved to 2947-2955; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/fork_barrier.rs:19-112	OK	cited at f453558b8
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/session/fork.rs:119-148	OK	cited at 86e281ba0
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:201-210	FAIL	moved to 228-237; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:243-281	FAIL	moved to 277-315; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/client.rs:57-57	OK	cited at 33ea62673
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/client.rs:507-521	OK	cited at 33ea62673
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:212-234	FAIL	moved to 239-261; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/client.rs:59-59	OK	cited at 33ea62673
+anchor	LatchReplace	crates/codegen/xai-grok-http/src/lib.rs:303-304	OK	cited at 33ea62673
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/extensions/session_admin.rs:143-151	OK	cited at f453558b8
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/extensions/session_admin.rs:178-214	OK	cited at f453558b8
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/extensions/session_admin.rs:262-269	OK	cited at f453558b8
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/extensions/session_admin.rs:285-323	OK	cited at f453558b8
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/agent/mvp_agent/agent_ops.rs:5112-5135	OK	cited at 8e52a916e
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/agent/mvp_agent/agent_ops.rs:5150-5157	OK	cited at 8e52a916e
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/session/persistence.rs:2940-2943	FAIL	moved to 2944-2947; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/session/persistence.rs:2261-2263	FAIL	moved to 2265-2267; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:301-304	FAIL	text changed; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:161-199	FAIL	text changed; re-review model LatchReplace
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:175-216	OK	cited at 8db470f20
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:218-226	OK	cited at 8db470f20
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:228-237	OK	cited at 8db470f20
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:267-275	OK	cited at 8db470f20
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:303-306	OK	cited at 8db470f20
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:311-312	OK	cited at 8db470f20
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/remote/sync.rs:336-340	OK	cited at 8db470f20
+anchor	LatchReplace	crates/codegen/xai-grok-shell/src/session/persistence.rs:4220-4255	OK	cited at 8db470f20

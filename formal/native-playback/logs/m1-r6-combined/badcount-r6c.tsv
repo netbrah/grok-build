@@ -1,0 +1,4 @@
+LRS_m1FenceHigh__LatchHoldsUntilCut	any	22929	1673	0	0	0	245	0	0	0
+LRS_m1RegFence__LatchHoldsUntilCut	any	271638	20267	0	0	0	1647	0	0	0
+LRS_m1RegTimeoutFenced__LatchHoldsUntilCut	any	697977	54514	4112	8328	11396	4182	232	534	706
+LRS_res_forkRegTimeout__LatchHoldsUntilCut	any	42159	4182	232	534	706	4182	232	534	706

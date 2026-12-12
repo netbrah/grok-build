@@ -1225,6 +1225,9 @@ pub(crate) mod tests {
         sessions: std::collections::HashMap<String, StoredMockSession>,
         save_calls: Vec<RecordedSaveCall>,
         upsert_calls: Vec<RecordedUpsertCall>,
+        /// Raw request bodies in arrival order, so a test can tell an absent `metadata` key from `metadata:null`.
+        raw_save_bodies: Vec<(String, serde_json::Value)>,
+        raw_upsert_bodies: Vec<(String, serde_json::Value)>,
         holds: std::collections::HashMap<(MockRoute, String), MockHold>,
         get_faults: std::collections::HashSet<String>,
     }
@@ -1282,14 +1285,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// N-m1-5: the raw-body handlers keep the Content-Type check that `axum::Json` applied.
+    fn mock_body_is_json(headers: &axum::http::HeaderMap) -> bool {
+        headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                let mime = v.split(';').next().unwrap_or("").trim();
+                mime == "application/json" || mime.ends_with("+json")
+            })
+    }
+
     async fn mock_upsert_session(
         axum::extract::Path(id): axum::extract::Path<String>,
         axum::extract::State(state): axum::extract::State<MockBackendState>,
-        axum::Json(req): axum::Json<crate::remote::client::UpsertSessionRequest>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
     ) -> axum::http::StatusCode {
+        if !mock_body_is_json(&headers) {
+            return axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE;
+        }
+        let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return axum::http::StatusCode::BAD_REQUEST;
+        };
+        let Ok(req) =
+            serde_json::from_value::<crate::remote::client::UpsertSessionRequest>(raw.clone())
+        else {
+            return axum::http::StatusCode::UNPROCESSABLE_ENTITY;
+        };
         pass_mock_hold(&state, MockRoute::Upsert, &id).await;
         {
             let mut inner = state.inner.lock().unwrap();
+            inner.raw_upsert_bodies.push((id.clone(), raw));
             inner.upsert_calls.push(RecordedUpsertCall {
                 session_id: id.clone(),
                 request: req.clone(),
@@ -1343,11 +1370,23 @@ pub(crate) mod tests {
     async fn mock_save_session_data(
         axum::extract::Path(id): axum::extract::Path<String>,
         axum::extract::State(state): axum::extract::State<MockBackendState>,
-        axum::Json(req): axum::Json<crate::remote::client::SaveDataRequest>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
     ) -> axum::http::StatusCode {
+        if !mock_body_is_json(&headers) {
+            return axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE;
+        }
+        let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return axum::http::StatusCode::BAD_REQUEST;
+        };
+        let Ok(req) = serde_json::from_value::<crate::remote::client::SaveDataRequest>(raw.clone())
+        else {
+            return axum::http::StatusCode::UNPROCESSABLE_ENTITY;
+        };
         pass_mock_hold(&state, MockRoute::Save, &id).await;
         {
             let mut inner = state.inner.lock().unwrap();
+            inner.raw_save_bodies.push((id.clone(), raw));
             inner.save_calls.push(RecordedSaveCall {
                 session_id: id.clone(),
                 messages_len: req.messages.len(),
@@ -1610,6 +1649,28 @@ pub(crate) mod tests {
                 .iter()
                 .filter(|c| c.session_id == session_id)
                 .count()
+        }
+
+        /// Raw JSON bodies of every `POST /sessions/{id}/data` for the session, in arrival order.
+        pub(crate) fn raw_save_bodies(&self, session_id: &str) -> Vec<serde_json::Value> {
+            let inner = self.state.inner.lock().unwrap();
+            inner
+                .raw_save_bodies
+                .iter()
+                .filter(|(id, _)| id == session_id)
+                .map(|(_, body)| body.clone())
+                .collect()
+        }
+
+        /// Raw JSON bodies of every `PUT /sessions/{id}` for the session, in arrival order.
+        pub(crate) fn raw_upsert_bodies(&self, session_id: &str) -> Vec<serde_json::Value> {
+            let inner = self.state.inner.lock().unwrap();
+            inner
+                .raw_upsert_bodies
+                .iter()
+                .filter(|(id, _)| id == session_id)
+                .map(|(_, body)| body.clone())
+                .collect()
         }
 
         pub(crate) fn save_count(&self, session_id: &str) -> usize {

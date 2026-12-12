@@ -50,6 +50,7 @@ The longest fast-tier tasks are the kani K6 mutant (about 66 s) and h2 (about 49
 
 ## adding to the manifest
 - **A TLC config.** Add `model<TAB>cfg<TAB>P|V<TAB>fast|deep<TAB>distinct` to `manifest.tsv`. `cfg` is relative to `formal/native-playback/`. `distinct` is the receipt's distinct count for P rows, `-` for V rows. Keep fast rows under about 20k distinct states. Every new invariant needs at least one V row (a mutant or negative config) that kills it.
+- **Notes.** `manifest-notes.tsv` (`cfg prefix<TAB>note`) records why a gating row is a code shape or a mutant, with its code lines and premise. It is documentation only; no gate reads it.
 - **Regenerating from receipts.** `./gen-manifest.py > manifest.tsv` proposes rows from `formal/native-playback/logs/**/*.tsv`: per model up to 2 P and 1 V fast rows (distinct at most 20000), and up to 8 P and 6 V deep rows (distinct at most 400000). It keeps a row only when every receipt agrees on its verdict and its P count. It skips names listed in `manifest-exclude.tsv` (name, reason).
 - **A kani kernel.** Put the kernel copy under `formal/kani/kernel/`, the harnesses in the sidecar, and `mutants/Kn.patch` (at least 5). Then add `kani.tsv` rows `id  harness  mutant|-  VERIFIED|CEX  tier`. Each mutant row names its cheapest killing harness.
 - **An anchor.** Add a row with sha256 `-`, then run `python3 formal/ci/anchors.py seed`.

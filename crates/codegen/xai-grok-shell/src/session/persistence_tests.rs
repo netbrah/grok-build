@@ -45,6 +45,7 @@ fn test_actor_inner(
     }
     let task = tokio::spawn(
         SessionPersistence {
+            legacy_sync_generation: None,
             unpersisted_native_form_latch: None,
             info,
             storage,
@@ -2713,4 +2714,661 @@ async fn latch_safety_d1_failed_disk_latch_then_upgrade_keeps_live_latch() {
         "the first metadata-bearing POST carries the in-memory latch"
     );
     actor.stop().await;
+}
+
+/// M1 fixture: real persistence actors for one session over the replacing loopback mock.
+/// `open` is the reattach step: every call builds a fresh actor through `new`, which registers it as the session's newest actor.
+struct M1Reattach {
+    mock: crate::remote::pull::tests::MockBackendServer,
+    info: Info,
+    sid: String,
+    auth_manager: Arc<xai_grok_login::AuthManager>,
+    _backend: crate::remote::client::TestBackendBaseUrlGuard,
+    _home: TestGrokHomeGuard,
+    _auth_dir: tempfile::TempDir,
+    _home_dir: tempfile::TempDir,
+}
+
+impl M1Reattach {
+    async fn start(session: &str) -> Self {
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = TestGrokHomeGuard::set(home_dir.path());
+        let mock = crate::remote::pull::tests::MockBackendServer::start().await;
+        let backend = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
+        let auth_dir = tempfile::tempdir().unwrap();
+        let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+        let info = Info {
+            id: acp::SessionId::new(session),
+            cwd: "/test".into(),
+        };
+        Self {
+            mock,
+            sid: info.id.to_string(),
+            info,
+            auth_manager,
+            _backend: backend,
+            _home: home,
+            _auth_dir: auth_dir,
+            _home_dir: home_dir,
+        }
+    }
+
+    async fn open(&self) -> PersistenceHandle {
+        let deps = SessionDeps {
+            sampling_client: crate::sampling::Client::new(
+                xai_grok_sampler::SamplerConfig::default(),
+            )
+            .unwrap(),
+            storage_mode: crate::config::StorageMode::Writeback,
+            auth_manager: Some(self.auth_manager.clone()),
+            relay_sync: None,
+            gateway: None,
+            session_summary_model: "test".into(),
+            registry_title_sync: None,
+            search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
+            session_kind: None,
+        };
+        let (handle, _identity) = new(&self.info, default_model_id(), deps).await.unwrap();
+        handle
+    }
+
+    async fn wait_stored_latch(&self, latch: NativeFormLatch) {
+        let want = Some(serde_json::to_value(latch).unwrap());
+        let sid = self.sid.clone();
+        assert!(
+            self.mock
+                .wait_until(std::time::Duration::from_secs(5), move |m| {
+                    m.stored_latch(&sid) == want
+                })
+                .await,
+            "the backend should hold {latch:?}, holds {:?}",
+            self.mock.stored_latch(&self.sid)
+        );
+    }
+
+    /// The raw bodies of the POSTs that carried messages.
+    fn message_posts(&self) -> Vec<serde_json::Value> {
+        self.mock
+            .raw_save_bodies(&self.sid)
+            .into_iter()
+            .filter(|b| b["messages"].as_array().is_some_and(|m| !m.is_empty()))
+            .collect()
+    }
+}
+
+struct M1Outcome {
+    fx: M1Reattach,
+    new_latch: NativeFormLatch,
+    upserts_before_old_flush: usize,
+    new_handle: PersistenceHandle,
+}
+
+/// Reattach, then the displaced actor's final flush: the old actor (stale latch) holds one unflushed message
+/// when its handle drops, after the new actor has pushed the new latch.
+async fn m1_reattach_then_old_actor_flushes(session: &str) -> M1Outcome {
+    let fx = M1Reattach::start(session).await;
+    let old = fx.open().await;
+    let new_handle = fx.open().await;
+    let new_latch = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(9),
+    };
+    new_handle
+        .tx
+        .send(PersistenceMsg::NativeFormLatch(new_latch))
+        .unwrap();
+    flush_ack(&new_handle).await.unwrap();
+    fx.wait_stored_latch(new_latch).await;
+    // Let the new actor's own writes settle before the old one flushes.
+    let _ = fx
+        .mock
+        .wait_until(std::time::Duration::from_millis(300), |_| false)
+        .await;
+    let upserts_before_old_flush = fx.mock.upsert_count(&fx.sid);
+
+    old.tx
+        .send(PersistenceMsg::Update(neutral_update(&fx.info, "old actor tail")))
+        .unwrap();
+    drop(old);
+    let probe = fx.sid.clone();
+    assert!(
+        fx.mock
+            .wait_until(std::time::Duration::from_secs(5), move |m| {
+                m.raw_save_bodies(&probe)
+                    .iter()
+                    .any(|b| b["messages"].as_array().is_some_and(|m| !m.is_empty()))
+            })
+            .await,
+        "the displaced actor's final flush must still post its message"
+    );
+    let _ = fx
+        .mock
+        .wait_until(std::time::Duration::from_millis(300), |_| false)
+        .await;
+    M1Outcome {
+        fx,
+        new_latch,
+        upserts_before_old_flush,
+        new_handle,
+    }
+}
+
+/// M1 (test 1): after a reattach the displaced actor's final flush must not regress the stored latch.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_m1_displaced_actor_late_flush_cannot_regress_latch() {
+    let out = m1_reattach_then_old_actor_flushes("latch-safety-m1-regress").await;
+    println!(
+        "LATCH_SAFETY_M1 stored={:?} message_posts={:?}",
+        out.fx.mock.stored_latch(&out.fx.sid),
+        out.fx.message_posts()
+    );
+    assert_eq!(
+        out.fx.mock.stored_latch(&out.fx.sid),
+        Some(serde_json::to_value(out.new_latch).unwrap()),
+        "the superseded actor's flush must leave the new actor's latch in place"
+    );
+    drop(out.new_handle);
+}
+
+/// M1 (test 2): the superseded flush body has no `metadata` key at all (never `metadata:null`), still carries its
+/// messages, and sends no PUT upsert.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_m1_superseded_flush_body_has_no_metadata_key() {
+    let out = m1_reattach_then_old_actor_flushes("latch-safety-m1-body").await;
+    let posts = out.fx.message_posts();
+    println!("LATCH_SAFETY_M1_BODY posts={posts:?}");
+    assert_eq!(posts.len(), 1, "exactly the old actor's one message post");
+    let body = posts[0].as_object().expect("body is a JSON object");
+    assert!(
+        !body.contains_key("metadata"),
+        "a superseded flush must omit the metadata key (not null): {body:?}"
+    );
+    assert_eq!(
+        body["messages"].as_array().map(Vec::len),
+        Some(1),
+        "messages still post"
+    );
+    assert_eq!(
+        out.fx.mock.upsert_count(&out.fx.sid),
+        out.upserts_before_old_flush,
+        "a superseded flush must not PUT the session row"
+    );
+    drop(out.new_handle);
+}
+
+/// M1 (test 3, pin): a flush from the newest actor still sends metadata and still upserts.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_m1_current_actor_flush_still_sends_metadata() {
+    let fx = M1Reattach::start("latch-safety-m1-current").await;
+    let handle = fx.open().await;
+    let latch = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(4),
+    };
+    handle.tx.send(PersistenceMsg::NativeFormLatch(latch)).unwrap();
+    handle
+        .tx
+        .send(PersistenceMsg::Update(neutral_update(&fx.info, "current actor message")))
+        .unwrap();
+    flush_ack(&handle).await.unwrap();
+    let probe = fx.sid.clone();
+    assert!(
+        fx.mock
+            .wait_until(std::time::Duration::from_secs(5), move |m| {
+                m.raw_save_bodies(&probe)
+                    .iter()
+                    .any(|b| b["messages"].as_array().is_some_and(|m| !m.is_empty()))
+                    && m.upsert_count(&probe) >= 1
+            })
+            .await,
+        "the current actor's flush posts its message and upserts"
+    );
+    let posts = fx.message_posts();
+    println!("LATCH_SAFETY_M1_CURRENT posts={posts:?}");
+    let metadata = &posts[0]["metadata"];
+    assert!(metadata.is_object(), "a current actor's flush carries metadata: {posts:?}");
+    assert_eq!(
+        fx.mock.stored_latch(&fx.sid),
+        Some(serde_json::to_value(latch).unwrap())
+    );
+    drop(handle);
+}
+
+/// R-m1-n4b: `new_with_explicit_dir` actors (subagent child, wake) have no RemoteSync, so registering one for a
+/// session that already has a resident RemoteSync actor (a client session/load of the child) must not fence it.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_m1_explicit_dir_registration_does_not_fence_resident_actor() {
+    let fx = M1Reattach::start("latch-safety-m1-explicit-dir").await;
+    let resident = fx.open().await;
+    let target_dir = tempfile::tempdir().unwrap();
+    let _explicit = new_with_explicit_dir(
+        &fx.info,
+        target_dir.path().join("child-session"),
+        default_model_id(),
+        OaiCompatClient::new(xai_grok_sampler::SamplerConfig::default()).unwrap(),
+        "test".to_owned(),
+        ExplicitSessionOpen::New {
+            identity: None,
+            next_trace_turn: None,
+        },
+    )
+    .await
+    .unwrap();
+    let latch = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(6),
+    };
+    resident.tx.send(PersistenceMsg::NativeFormLatch(latch)).unwrap();
+    resident
+        .tx
+        .send(PersistenceMsg::Update(neutral_update(&fx.info, "resident actor message")))
+        .unwrap();
+    flush_ack(&resident).await.unwrap();
+    let probe = fx.sid.clone();
+    let landed = fx
+        .mock
+        .wait_until(std::time::Duration::from_secs(5), move |m| {
+            m.raw_save_bodies(&probe)
+                .iter()
+                .any(|b| b["messages"].as_array().is_some_and(|m| !m.is_empty()))
+        })
+        .await;
+    let posts = fx.message_posts();
+    println!(
+        "LATCH_SAFETY_M1_N4B stored={:?} posts={posts:?}",
+        fx.mock.stored_latch(&fx.sid)
+    );
+    assert!(landed, "the resident actor's flush posts its message");
+    assert!(
+        posts[0]["metadata"].is_object(),
+        "the resident actor is not superseded by an explicit-dir registration, so its flush carries metadata: {posts:?}"
+    );
+    fx.wait_stored_latch(latch).await;
+    drop(resident);
+}
+
+/// R-m1-a: every message kind the sync task drains.
+#[derive(Clone, Copy, Debug)]
+enum M1Kind {
+    Flush,
+    EmergencyFlush,
+    SetTitle,
+    ClearTitle,
+    SetModelId,
+    SetAgentId,
+    SetNativeFormLatch,
+    Share,
+}
+
+const M1_KINDS: [M1Kind; 8] = [
+    M1Kind::Flush,
+    M1Kind::EmergencyFlush,
+    M1Kind::SetTitle,
+    M1Kind::ClearTitle,
+    M1Kind::SetModelId,
+    M1Kind::SetAgentId,
+    M1Kind::SetNativeFormLatch,
+    M1Kind::Share,
+];
+
+/// Drives one `kind` through a real `RemoteSync` that holds a STALE latch over a backend that already stores
+/// `stored_latch`. `superseded` registers a newer actor for the session first. Returns the raw (saves, upserts) bodies.
+async fn m1_drive(
+    fx: &M1Reattach,
+    kind: M1Kind,
+    superseded: bool,
+    stored_latch: NativeFormLatch,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let sid = format!("{}-{kind:?}-{superseded}", fx.sid);
+    let info = Info {
+        id: acp::SessionId::new(sid.clone()),
+        cwd: "/test".into(),
+    };
+    let (old_tx, _old_rx) = mpsc::unbounded_channel();
+    let (new_tx, _new_rx) = mpsc::unbounded_channel();
+    let old_registration = register_legacy_sync(&info, &old_tx);
+    let _new_registration = superseded.then(|| register_legacy_sync(&info, &new_tx));
+    let summary = Summary::new(&info, default_model_id()).unwrap();
+    fx.mock.seed(
+        &sid,
+        serde_json::json!({ "nativeFormLatch": serde_json::to_value(stored_latch).unwrap() }),
+    );
+    let sync = RemoteSync::new_fenced(
+        sid.clone(),
+        crate::session::export::ExportedMetadata::from_summary(&summary),
+        crate::remote::BackendClient::with_base_url(fx.mock.url())
+            .with_auth_manager(fx.auth_manager.clone()),
+        Some(old_registration.generation()),
+    );
+    let note = |i: usize| notification(&info, &format!("m1 {i}"));
+    match kind {
+        M1Kind::Flush => {
+            sync.queue(note(0));
+            sync.flush();
+        }
+        // sync.rs MAX_PENDING is 512: the 513th queued notification finds the buffer full.
+        M1Kind::EmergencyFlush => (0..513).for_each(|i| sync.queue(note(i))),
+        M1Kind::SetTitle => sync.set_manual_title("renamed".into()),
+        M1Kind::ClearTitle => sync.clear_title(),
+        M1Kind::SetModelId => sync.set_model_id("other-model".into()),
+        M1Kind::SetAgentId => sync.set_agent_id("ag1.other".into()),
+        M1Kind::SetNativeFormLatch => sync.set_native_form_latch(NativeFormLatch {
+            d2_sent_since_cut: false,
+            thinking_cut_after_item: None,
+        }),
+        M1Kind::Share => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let messages = vec![crate::session::export::ExportedMessage::from_notification(
+                &note(0),
+            )];
+            sync.share(messages, tx);
+            assert_eq!(rx.await.unwrap(), Ok(()), "share resolves");
+        }
+    }
+    // Quiet period: lets every write this message triggers land (and a suppressed write fail to).
+    let _ = fx
+        .mock
+        .wait_until(std::time::Duration::from_millis(600), |_| false)
+        .await;
+    (fx.mock.raw_save_bodies(&sid), fx.mock.raw_upsert_bodies(&sid))
+}
+
+/// R-m1-a: once superseded, every message kind the sync task drains posts with no metadata key at all and leaves the
+/// newer actor's stored latch alone; the same kinds from a current task still carry metadata (control rows).
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_m1_superseded_sync_omits_metadata_for_every_drained_kind() {
+    let fx = M1Reattach::start("latch-safety-m1-table").await;
+    let stored = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(11),
+    };
+    let stored_json = Some(serde_json::to_value(stored).unwrap());
+    let mut violations = Vec::new();
+    for kind in M1_KINDS {
+        let (saves, upserts) = m1_drive(&fx, kind, true, stored).await;
+        println!("LATCH_SAFETY_M1_TABLE superseded {kind:?} saves={} upserts={}", saves.len(), upserts.len());
+        for body in &saves {
+            if body.get("metadata").is_some() {
+                violations.push(format!("{kind:?}: superseded POST carries metadata: {body}"));
+            }
+        }
+        for body in &upserts {
+            if body["session"].get("metadata").is_some() {
+                violations.push(format!("{kind:?}: superseded PUT carries metadata: {body}"));
+            }
+        }
+        let sid = format!("{}-{kind:?}-true", fx.sid);
+        if fx.mock.stored_latch(&sid) != stored_json {
+            violations.push(format!(
+                "{kind:?}: stored latch regressed to {:?}",
+                fx.mock.stored_latch(&sid)
+            ));
+        }
+        // What a superseded task still does (R-m1-b): messages still post; explicit title changes still PUT the title.
+        let want = match kind {
+            M1Kind::Flush | M1Kind::EmergencyFlush => (1, 0),
+            M1Kind::SetTitle | M1Kind::ClearTitle => (0, 1),
+            M1Kind::SetModelId | M1Kind::SetAgentId | M1Kind::SetNativeFormLatch => (0, 0),
+            M1Kind::Share => (1, 1),
+        };
+        if (saves.len().min(1), upserts.len()) != want {
+            violations.push(format!(
+                "{kind:?}: expected (saves>=1?, upserts) = {want:?}, got ({}, {})",
+                saves.len(),
+                upserts.len()
+            ));
+        }
+    }
+    // Control rows: a current (not superseded) task still carries metadata, so the table can see a regression.
+    for kind in M1_KINDS {
+        let (saves, upserts) = m1_drive(&fx, kind, false, stored).await;
+        println!("LATCH_SAFETY_M1_TABLE current {kind:?} saves={} upserts={}", saves.len(), upserts.len());
+        if saves.is_empty() {
+            violations.push(format!("{kind:?}: current task posted nothing"));
+        }
+        if saves.iter().any(|b| b.get("metadata").is_none())
+            || upserts.iter().any(|b| b["session"].get("metadata").is_none())
+        {
+            violations.push(format!("{kind:?}: current task omitted metadata"));
+        }
+    }
+    assert!(violations.is_empty(), "M1 table violations:\n{}", violations.join("\n"));
+}
+
+    /// M1 r3: a fork child's registration PUT is parked past the child's registration wait, the child sync (the
+    /// OLD actor, registered under its own generation) posts its own latch, then a newer actor registers for the
+    /// child and writes the new latch. `close_fifo` drops the old sync first (exit-wait site) or leaves it open
+    /// (late-registration site). The parked fork PUT is then released, and the superseded task's re-upsert runs.
+    async fn latch_safety_m1_fork_reupsert_after_supersede(
+        tag: &str,
+        close_fifo: bool,
+        newer_registers_during_wait: bool,
+    ) {
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+        use crate::session::export::ExportedMetadata;
+        use crate::session::info::Info;
+        use crate::session::persistence::{
+            NativeFormLatch, TestGrokHomeGuard, default_model_id,
+        };
+        use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+
+        let home = tempfile::tempdir().unwrap();
+        let _home_guard = TestGrokHomeGuard::set(home.path());
+        let mock = crate::remote::pull::tests::MockBackendServer::start().await;
+        let _backend_guard = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
+        let auth_dir = tempfile::tempdir().unwrap();
+        let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+        let parent_id = format!("latch-safety-m1-{tag}-parent");
+        let child_id = format!("latch-safety-m1-{tag}-child");
+        let old_latch = NativeFormLatch {
+            d2_sent_since_cut: false,
+            thinking_cut_after_item: None,
+        };
+        let new_latch = NativeFormLatch {
+            d2_sent_since_cut: true,
+            thinking_cut_after_item: Some(5),
+        };
+
+        let storage =
+            JsonlStorageAdapter::with_root(crate::session::persistence::effective_grok_home());
+        let source = Info {
+            id: agent_client_protocol::SessionId::new(parent_id.clone()),
+            cwd: "/tmp".into(),
+        };
+        let mut summary = storage.init_session(&source, default_model_id()).await.unwrap();
+        summary.native_form_latch = None;
+        storage.write_summary_sync(&source, &summary).unwrap();
+        mock.hold(crate::remote::pull::tests::MockRoute::Upsert, &child_id);
+        crate::session::fork::fork_session(
+            crate::session::fork::ForkSessionRequest {
+                source_session_id: parent_id.clone(),
+                source_cwd: "/tmp".into(),
+                new_cwd: "/tmp".into(),
+                new_session_id: Some(child_id.clone()),
+                ..Default::default()
+            },
+            "ag1.000001",
+            Some(auth_manager.clone()),
+        )
+        .await
+        .expect("fork_session");
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(5), |m| {
+                m.hold_arrivals(crate::remote::pull::tests::MockRoute::Upsert, &child_id) == 1
+            })
+            .await,
+            "the fork registration PUT must reach the mock and park"
+        );
+        let child = Info {
+            id: agent_client_protocol::SessionId::new(child_id.clone()),
+            cwd: "/tmp".into(),
+        };
+        let child_summary = storage.load_session(&child).await.unwrap().summary;
+
+        let (old_tx, _old_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (new_tx, _new_rx) = tokio::sync::mpsc::unbounded_channel();
+        let old_registration = register_legacy_sync(&child, &old_tx);
+        let client = crate::remote::BackendClient::with_base_url(mock.url())
+            .with_auth_manager(auth_manager.clone());
+        let old_sync = crate::remote::sync::RemoteSync::new_fenced(
+            child_id.clone(),
+            ExportedMetadata::from_summary(&child_summary),
+            crate::remote::BackendClient::with_base_url(mock.url())
+                .with_auth_manager(auth_manager.clone()),
+            Some(old_registration.generation()),
+        );
+        old_sync.set_native_form_latch(old_latch);
+        old_sync.queue(acp::SessionNotification::new(
+            child.id.clone(),
+            acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                acp::ContentBlock::Text(acp::TextContent::new("latch safety child turn")),
+            )),
+        ));
+        old_sync.flush();
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(15), |m| {
+                m.save_count(&child_id) >= 1 && m.upsert_count(&child_id) >= 1
+            })
+            .await,
+            "the old child's own writes land after the registration wait expires"
+        );
+
+        // S-m1-6: the old sync closes first, so it is parked in the exit wait when the newer actor registers.
+        let mut old_sync = Some(old_sync);
+        if newer_registers_during_wait {
+            drop(old_sync.take());
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+
+        // Reattach: a newer actor registers for the child and writes the new latch.
+        let _new_registration = register_legacy_sync(&child, &new_tx);
+        let mut new_metadata = ExportedMetadata::from_summary(&child_summary);
+        new_metadata.native_form_latch = Some(new_latch);
+        client
+            .upsert_session(&child_id, &new_metadata, "ag1.000001")
+            .await
+            .expect("new actor writes its latch");
+        let new_json = Some(serde_json::to_value(new_latch).unwrap());
+        assert_eq!(mock.stored_latch(&child_id), new_json, "precondition: the new latch is stored");
+        let upserts_before = mock.raw_upsert_bodies(&child_id).len();
+
+        if close_fifo && old_sync.is_some() {
+            drop(old_sync.take());
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        mock.release(crate::remote::pull::tests::MockRoute::Upsert, &child_id);
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(5), |m| {
+                m.raw_upsert_bodies(&child_id).len() >= upserts_before + 1
+            })
+            .await,
+            "the late fork PUT must be recorded"
+        );
+        // Quiet period: lets a superseded re-upsert land if the task still sends one.
+        let _ = mock
+            .wait_until(std::time::Duration::from_millis(1500), |_| false)
+            .await;
+        let bodies = mock.raw_upsert_bodies(&child_id);
+        println!(
+            "LATCH_SAFETY_M1_{tag} upserts={} before_release={upserts_before} stored={:?}",
+            bodies.len(),
+            mock.stored_latch(&child_id)
+        );
+        // S-m1-1: the superseded task skips its re-upsert, so only the late fork PUT follows the release.
+        assert_eq!(
+            bodies.len(),
+            upserts_before + 1,
+            "{tag}: a superseded task must not re-upsert after the late fork PUT: {:?}",
+            &bodies[upserts_before..]
+        );
+        drop(old_sync);
+    }
+
+    /// M1 r3, late-registration site: the FIFO stays open while the parked fork PUT lands.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn latch_safety_m1_superseded_late_fork_reupsert_carries_no_metadata() {
+        latch_safety_m1_fork_reupsert_after_supersede("late", false, false).await;
+    }
+
+    /// M1 r3, exit-wait site: the FIFO closes (handle dropped) while the fork PUT is still parked.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn latch_safety_m1_superseded_fork_exit_reupsert_carries_no_metadata() {
+        latch_safety_m1_fork_reupsert_after_supersede("exit", true, false).await;
+    }
+
+    /// S-m1-6: the old sync closes while its fork registration is pending (the exit wait), and the newer actor
+    /// registers during that wait. The fence must be re-checked after the wait, before the re-upsert.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn latch_safety_m1_newer_actor_registered_during_exit_wait_fences_the_reupsert() {
+        latch_safety_m1_fork_reupsert_after_supersede("exitwait", true, true).await;
+    }
+
+/// S-m1-2: register A, register B (the newer actor), then drop B. A's flush must still omit metadata: being
+/// superseded is decided by the highest generation ever registered, not by the newer actor still being alive.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_m1_superseded_stays_superseded_after_newer_actor_exits() {
+    let fx = M1Reattach::start("latch-safety-m1-newer-exited").await;
+    let stored = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(11),
+    };
+    let stored_json = Some(serde_json::to_value(stored).unwrap());
+    let sid = fx.sid.clone();
+    let (old_tx, _old_rx) = mpsc::unbounded_channel();
+    let (new_tx, _new_rx) = mpsc::unbounded_channel();
+    let old_registration = register_legacy_sync(&fx.info, &old_tx);
+    let new_registration = register_legacy_sync(&fx.info, &new_tx);
+    drop(new_registration);
+    let summary = Summary::new(&fx.info, default_model_id()).unwrap();
+    fx.mock.seed(
+        &sid,
+        serde_json::json!({ "nativeFormLatch": serde_json::to_value(stored).unwrap() }),
+    );
+    let sync = RemoteSync::new_fenced(
+        sid.clone(),
+        crate::session::export::ExportedMetadata::from_summary(&summary),
+        crate::remote::BackendClient::with_base_url(fx.mock.url())
+            .with_auth_manager(fx.auth_manager.clone()),
+        Some(old_registration.generation()),
+    );
+    sync.queue(notification(&fx.info, "old actor tail"));
+    sync.flush();
+    let probe = sid.clone();
+    assert!(
+        fx.mock
+            .wait_until(std::time::Duration::from_secs(5), move |m| {
+                !m.raw_save_bodies(&probe).is_empty()
+            })
+            .await,
+        "A's flush posts its message"
+    );
+    let _ = fx
+        .mock
+        .wait_until(std::time::Duration::from_millis(300), |_| false)
+        .await;
+    let saves = fx.mock.raw_save_bodies(&sid);
+    println!(
+        "LATCH_SAFETY_M1_NEWER_EXITED saves={saves:?} stored={:?}",
+        fx.mock.stored_latch(&sid)
+    );
+    assert!(
+        saves.iter().all(|b| b.get("metadata").is_none()),
+        "A is still superseded after B exited, so its flush must omit metadata: {saves:?}"
+    );
+    assert_eq!(
+        fx.mock.stored_latch(&sid),
+        stored_json,
+        "the newer actor's stored latch must survive"
+    );
+    drop(sync);
 }
