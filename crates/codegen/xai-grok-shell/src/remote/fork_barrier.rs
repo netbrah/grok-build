@@ -8,6 +8,8 @@
 //!    [`REGISTRATION_WAIT`], so a slow backend cannot stall the child).
 //! 2. If that wait expires, the sync task re-upserts its live metadata once the registration finishes, because
 //!    only a write that starts after the registration completed is ordered after it.
+//! 3. If the sync task's FIFO closes first, it waits for the late registration at most [`EXIT_WAIT`] and then exits
+//!    with a warning (residual `LRS_res_forkRegTimeout`).
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
