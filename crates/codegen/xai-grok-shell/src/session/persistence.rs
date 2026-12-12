@@ -4212,6 +4212,11 @@ type LegacySyncChannels =
 static LEGACY_SYNC_CHANNELS: std::sync::OnceLock<std::sync::Mutex<LegacySyncChannels>> =
     std::sync::OnceLock::new();
 static LEGACY_SYNC_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Highest generation ever registered per session. Never removed, so a superseded actor stays superseded after the
+/// newer actor exits (S-m1-2). Guarded by the `LEGACY_SYNC_CHANNELS` lock.
+static LEGACY_SYNC_HIGH_WATER: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::OnceLock::new();
 
 struct LegacySyncRegistration {
     session: String,
@@ -4239,17 +4244,20 @@ impl LegacySyncRegistration {
 }
 
 /// True once a newer actor than the one registered under `generation` has registered for `session` (a reattach
-/// displaced it). Generations only grow, so the answer never flips back; an absent entry (the newer actor already
-/// ended) is not provably superseded and reads as false.
+/// displaced it): `generation` is below the highest generation ever registered for the session. The high-water mark
+/// is never removed, so the answer never flips back when the newer actor exits.
 pub(crate) fn legacy_sync_superseded(session: &str, generation: u64) -> bool {
-    LEGACY_SYNC_CHANNELS
+    let _channels = LEGACY_SYNC_CHANNELS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    LEGACY_SYNC_HIGH_WATER
         .get()
-        .and_then(|channels| {
-            channels
-                .lock()
+        .and_then(|high| {
+            high.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(session)
-                .map(|(newest, _)| *newest > generation)
+                .map(|highest| generation < *highest)
         })
         .unwrap_or(false)
 }
@@ -4259,11 +4267,19 @@ fn register_legacy_sync(
     sender: &mpsc::UnboundedSender<PersistenceMsg>,
 ) -> LegacySyncRegistration {
     let session = info.id.to_string();
-    let generation = LEGACY_SYNC_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The generation is taken under the lock, so registrations insert in generation order (N-m1-1).
     let mut channels = LEGACY_SYNC_CHANNELS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let generation = LEGACY_SYNC_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut high = LEGACY_SYNC_HIGH_WATER
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let highest = high.entry(session.clone()).or_insert(generation);
+    *highest = (*highest).max(generation);
+    drop(high);
     channels.insert(session.clone(), (generation, sender.downgrade()));
     LegacySyncRegistration {
         session,
