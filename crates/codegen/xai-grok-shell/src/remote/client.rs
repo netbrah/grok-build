@@ -424,15 +424,28 @@ impl BackendClient {
         session: &ExportedSession,
         agent_id: &str,
     ) -> Result<String, BackendError> {
-        self.upsert_session(&session.session_id, &session.metadata, agent_id)
-            .await?;
+        self.share_session_with_metadata(session, serde_json::to_value(&session.metadata).ok(), agent_id)
+            .await
+    }
+
+    /// [`Self::share_session`] with the metadata body supplied by the caller (a dormant share passes the body from
+    /// `remote::latch_carry`, so the remote latch is not replaced by the local copy).
+    pub(crate) async fn share_session_with_metadata(
+        &self,
+        session: &ExportedSession,
+        metadata_body: Option<serde_json::Value>,
+        agent_id: &str,
+    ) -> Result<String, BackendError> {
+        self.upsert_session_value(
+            &session.session_id,
+            &session.metadata,
+            metadata_body.clone(),
+            agent_id,
+        )
+        .await?;
 
         match self
-            .save_session_data(
-                &session.session_id,
-                &session.messages,
-                Some(&session.metadata),
-            )
+            .save_session_data_value(&session.session_id, &session.messages, metadata_body)
             .await
         {
             Ok(()) => {}
@@ -511,6 +524,19 @@ impl BackendClient {
         metadata: &ExportedMetadata,
         agent_id: &str,
     ) -> Result<(), BackendError> {
+        self.upsert_session_value(session_id, metadata, serde_json::to_value(metadata).ok(), agent_id)
+            .await
+    }
+
+    /// Like [`Self::upsert_session`] with the metadata body already serialized (e.g. carrying a raw remote latch);
+    /// `metadata` still supplies the row title and cwd.
+    pub(crate) async fn upsert_session_value(
+        &self,
+        session_id: &str,
+        metadata: &ExportedMetadata,
+        metadata_body: Option<serde_json::Value>,
+        agent_id: &str,
+    ) -> Result<(), BackendError> {
         let url = format!("{}/sessions/{}", self.base_url, session_id);
 
         let request = UpsertSessionRequest {
@@ -518,7 +544,7 @@ impl BackendClient {
                 title: metadata.title.clone(),
                 cwd: Some(metadata.cwd.clone()),
                 status: Some("active".to_string()),
-                metadata: serde_json::to_value(metadata).ok(),
+                metadata: metadata_body,
             },
             agent_id: agent_id.to_string(),
         };
