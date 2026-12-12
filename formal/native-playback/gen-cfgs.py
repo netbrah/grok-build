@@ -337,11 +337,11 @@ print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
 # routed fallback), P1 raw, D1 retry/overlay, F1/F2 fork barrier. "residual pin" rows are gate rows expecting V, so a fix
 # that flips one shows as a verdict change.
 LRB = dict(DORM='"carry"', SHARE='"routed"', P1='"raw"', D1='"fix"', FAIL="TRUE", STICKY="FALSE", RESTARTLOSS="FALSE",
-           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE", REPOSTFAIL="FALSE", REGTIMEOUT="FALSE", REGERROWED="FALSE", HOLD=0, LANDMAX=99, REGCAS="FALSE", WAITEXP='"free"', INITSHAPE='"any"', EXITBOUND="FALSE", ADMIN='"off"')
+           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE", REPOSTFAIL="FALSE", REGTIMEOUT="FALSE", REGERROWED="FALSE", HOLD=0, LANDMAX=99, REGCAS="FALSE", WAITEXP='"free"', INITSHAPE='"any"', EXITBOUND="FALSE", ADMIN='"off"', M1='"off"')
 def lr_(tag, invs, hdr, **kw):
     c = dict(LRB); c.update(kw)
     for inv in invs:
-        w(f"LRS_{tag}__{inv}", list(c.items()), ["TypeOK", inv], hdr=hdr)
+        w(f"LRS_{tag}__{inv}", list(c.items()), ["TypeOK", inv], hdr=hdr.rstrip())
 LRG = ["LatchHoldsUntilCut", "NoSilentLatchLoss", "RawKept", "SharePostsOnce"]
 LRC = "PROVISIONAL v8: target code shape (726a9b94 + R-lrs-r1 routed share fallback): R-8.1a carry, R1 actor share, P1 raw, D1 retry+overlay"
 lr_("code", LRG + ["W_NoForcedInactive", "W_NoOverForced", "W_NoRawRemote", "W_NoShare"], LRC)
@@ -398,6 +398,15 @@ lr_("res_localFallbackRace", ["LatchHoldsUntilCut", "W_NoRaceInFlight"],
 LRA = "v8 final @33ea6267: S2 resident rename/unpin"
 lr_("codeAdmin", LRG, LRA + " code shape at 33ea6267 (dadfd09f): actor path when the actor took the message, else latch_carry; unreadable latch = error, no write (session_admin.rs:143-153/:177-213, :261-268/:283-321)", ADMIN='"routed"')
 lr_("mut_adminDisk", ["LatchHoldsUntilCut"], LRA + " mutant: the closed-channel fallback posts the disk summary", ADMIN='"disk"')
+# ---- M1 (PROVISIONAL, cited at 8e52a916; anchors to be re-pinned to engineering-lead/latch-m1) ----
+# reattach while the displaced actor's exit flush can still post (persistence.rs:2943 -> :2261-2263 -> sync.rs:301-304 -> do_flush :161-199)
+LRM = "M1 PROVISIONAL @8e52a916: reattach, the superseded actor's exit flush"
+lr_("res_m1StaleFlush", ["LatchHoldsUntilCut", "NoSilentLatchLoss"], "residual pin (expected V; the M1 fix flips it): " + LRM + " posts its stale task-owned latch (code at 8e52a916)", M1='"send"')
+lr_("m1Omit", LRG + ["W_NoSupPending", "W_NoStaleSup"], LRM + " omits the metadata key (planned fix); the backend keeps the stored metadata", M1='"omit"')
+lr_("mut_m1SendValue", ["LatchHoldsUntilCut"], LRM + " mutant: the superseded flush still sends its metadata value", M1='"send"')
+lr_("mut_m1SendNull", ["LatchHoldsUntilCut"], LRM + " mutant: the superseded flush still sends metadata, as null (the backend wipes)", M1='"null"')
+# exploratory (not in the manifest): the fix sends null instead of omitting the key; all properties, to report what it violates
+lr_("m1NullWipe", LRG, "EXPLORATORY: " + LRM + " sends metadata: null instead of omitting it; the backend wipes", M1='"null"')
 # ---- v8 r5 EXPLORATORY (not in the manifest, not gating until HL rules on reg-timeout) ------------------------------
 # Baseline (gating pin): LRS_res_forkRegTimeout, WAITEXP=free. The variants are evaluated under the two wait/timeout orderings:
 #   _wE  WAITEXP=early: the code, REGISTRATION_WAIT 5s expires before the 30s client timeout (fork_barrier.rs:18, client.rs:57/:499)
