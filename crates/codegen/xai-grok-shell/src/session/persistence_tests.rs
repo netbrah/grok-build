@@ -2714,3 +2714,198 @@ async fn latch_safety_d1_failed_disk_latch_then_upgrade_keeps_live_latch() {
     );
     actor.stop().await;
 }
+
+/// M1 fixture: real persistence actors for one session over the replacing loopback mock.
+/// `open` is the reattach step: every call builds a fresh actor through `new`, which registers it as the session's newest actor.
+struct M1Reattach {
+    mock: crate::remote::pull::tests::MockBackendServer,
+    info: Info,
+    sid: String,
+    auth_manager: Arc<xai_grok_login::AuthManager>,
+    _backend: crate::remote::client::TestBackendBaseUrlGuard,
+    _home: TestGrokHomeGuard,
+    _auth_dir: tempfile::TempDir,
+    _home_dir: tempfile::TempDir,
+}
+
+impl M1Reattach {
+    async fn start(session: &str) -> Self {
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = TestGrokHomeGuard::set(home_dir.path());
+        let mock = crate::remote::pull::tests::MockBackendServer::start().await;
+        let backend = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
+        let auth_dir = tempfile::tempdir().unwrap();
+        let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+        let info = Info {
+            id: acp::SessionId::new(session),
+            cwd: "/test".into(),
+        };
+        Self {
+            mock,
+            sid: info.id.to_string(),
+            info,
+            auth_manager,
+            _backend: backend,
+            _home: home,
+            _auth_dir: auth_dir,
+            _home_dir: home_dir,
+        }
+    }
+
+    async fn open(&self) -> PersistenceHandle {
+        let deps = SessionDeps {
+            sampling_client: crate::sampling::Client::new(
+                xai_grok_sampler::SamplerConfig::default(),
+            )
+            .unwrap(),
+            storage_mode: crate::config::StorageMode::Writeback,
+            auth_manager: Some(self.auth_manager.clone()),
+            relay_sync: None,
+            gateway: None,
+            session_summary_model: "test".into(),
+            registry_title_sync: None,
+            search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
+            session_kind: None,
+        };
+        let (handle, _identity) = new(&self.info, default_model_id(), deps).await.unwrap();
+        handle
+    }
+
+    async fn wait_stored_latch(&self, latch: NativeFormLatch) {
+        let want = Some(serde_json::to_value(latch).unwrap());
+        let sid = self.sid.clone();
+        assert!(
+            self.mock
+                .wait_until(std::time::Duration::from_secs(5), move |m| {
+                    m.stored_latch(&sid) == want
+                })
+                .await,
+            "the backend should hold {latch:?}, holds {:?}",
+            self.mock.stored_latch(&self.sid)
+        );
+    }
+
+    /// The raw bodies of the POSTs that carried messages.
+    fn message_posts(&self) -> Vec<serde_json::Value> {
+        self.mock
+            .raw_save_bodies(&self.sid)
+            .into_iter()
+            .filter(|b| b["messages"].as_array().is_some_and(|m| !m.is_empty()))
+            .collect()
+    }
+}
+
+struct M1Outcome {
+    fx: M1Reattach,
+    new_latch: NativeFormLatch,
+    upserts_before_old_flush: usize,
+    new_handle: PersistenceHandle,
+}
+
+/// Reattach, then the displaced actor's final flush: the old actor (stale latch) holds one unflushed message
+/// when its handle drops, after the new actor has pushed the new latch.
+async fn m1_reattach_then_old_actor_flushes(session: &str) -> M1Outcome {
+    let fx = M1Reattach::start(session).await;
+    let old = fx.open().await;
+    let new_handle = fx.open().await;
+    let new_latch = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(9),
+    };
+    new_handle
+        .tx
+        .send(PersistenceMsg::NativeFormLatch(new_latch))
+        .unwrap();
+    flush_ack(&new_handle).await.unwrap();
+    fx.wait_stored_latch(new_latch).await;
+    // Let the new actor's own writes settle before the old one flushes.
+    let _ = fx
+        .mock
+        .wait_until(std::time::Duration::from_millis(300), |_| false)
+        .await;
+    let upserts_before_old_flush = fx.mock.upsert_count(&fx.sid);
+
+    old.tx
+        .send(PersistenceMsg::Update(neutral_update(&fx.info, "old actor tail")))
+        .unwrap();
+    drop(old);
+    let probe = fx.sid.clone();
+    assert!(
+        fx.mock
+            .wait_until(std::time::Duration::from_secs(5), move |m| {
+                m.raw_save_bodies(&probe)
+                    .iter()
+                    .any(|b| b["messages"].as_array().is_some_and(|m| !m.is_empty()))
+            })
+            .await,
+        "the displaced actor's final flush must still post its message"
+    );
+    let _ = fx
+        .mock
+        .wait_until(std::time::Duration::from_millis(300), |_| false)
+        .await;
+    M1Outcome {
+        fx,
+        new_latch,
+        upserts_before_old_flush,
+        new_handle,
+    }
+}
+
+/// M1 (test 1): after a reattach the displaced actor's final flush must not regress the stored latch.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_m1_displaced_actor_late_flush_cannot_regress_latch() {
+    let out = m1_reattach_then_old_actor_flushes("latch-safety-m1-regress").await;
+    println!(
+        "LATCH_SAFETY_M1 stored={:?} message_posts={:?}",
+        out.fx.mock.stored_latch(&out.fx.sid),
+        out.fx.message_posts()
+    );
+    assert_eq!(
+        out.fx.mock.stored_latch(&out.fx.sid),
+        Some(serde_json::to_value(out.new_latch).unwrap()),
+        "the superseded actor's flush must leave the new actor's latch in place"
+    );
+    drop(out.new_handle);
+}
+
+/// M1 (test 3, pin): a flush from the newest actor still sends metadata and still upserts.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_m1_current_actor_flush_still_sends_metadata() {
+    let fx = M1Reattach::start("latch-safety-m1-current").await;
+    let handle = fx.open().await;
+    let latch = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(4),
+    };
+    handle.tx.send(PersistenceMsg::NativeFormLatch(latch)).unwrap();
+    handle
+        .tx
+        .send(PersistenceMsg::Update(neutral_update(&fx.info, "current actor message")))
+        .unwrap();
+    flush_ack(&handle).await.unwrap();
+    let probe = fx.sid.clone();
+    assert!(
+        fx.mock
+            .wait_until(std::time::Duration::from_secs(5), move |m| {
+                m.raw_save_bodies(&probe)
+                    .iter()
+                    .any(|b| b["messages"].as_array().is_some_and(|m| !m.is_empty()))
+                    && m.upsert_count(&probe) >= 1
+            })
+            .await,
+        "the current actor's flush posts its message and upserts"
+    );
+    let posts = fx.message_posts();
+    println!("LATCH_SAFETY_M1_CURRENT posts={posts:?}");
+    let metadata = &posts[0]["metadata"];
+    assert!(metadata.is_object(), "a current actor's flush carries metadata: {posts:?}");
+    assert_eq!(
+        fx.mock.stored_latch(&fx.sid),
+        Some(serde_json::to_value(latch).unwrap())
+    );
+    drop(handle);
+}
