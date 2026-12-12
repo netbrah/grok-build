@@ -215,6 +215,16 @@ async fn do_flush(
     }
 }
 
+/// A superseded task's explicit title change: PUT the row title with no `metadata` key (`metadata_body: None`).
+async fn upsert_title_only(client: &BackendClient, session_id: &str, metadata: &ExportedMetadata) {
+    if let Err(e) = client
+        .upsert_session_value(session_id, metadata, None, &agent_id())
+        .await
+    {
+        tracing::warn!(error = %e, "Writeback: failed to upsert superseded session title");
+    }
+}
+
 /// Re-posts the live metadata once a late fork registration has finished. A failure only warns (documented residual).
 async fn reupsert_after_late_registration(
     client: &BackendClient,
@@ -332,7 +342,10 @@ async fn sync_task(
                 metadata.title = Some(title);
                 metadata.title_is_manual = is_manual.then_some(true);
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                if let Err(e) = client
+                if superseded() {
+                    // M1: the rename itself is the one session-row field this task may still own; send it without metadata.
+                    upsert_title_only(&client, &session_id, &metadata).await;
+                } else if let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await
                 {
@@ -351,7 +364,9 @@ async fn sync_task(
                 metadata.title = Some(String::new());
                 metadata.title_is_manual = Some(false);
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                if let Err(e) = client
+                if superseded() {
+                    upsert_title_only(&client, &session_id, &metadata).await;
+                } else if let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await
                 {
@@ -367,7 +382,8 @@ async fn sync_task(
             SyncMsg::SetModelId(id) => {
                 metadata.model_id = Some(id);
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                if let Err(e) = client
+                if !superseded()
+                    && let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await
                 {
@@ -377,7 +393,8 @@ async fn sync_task(
             SyncMsg::SetAgentId(id) => {
                 metadata.agent_id = Some(id);
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-                if let Err(e) = client
+                if !superseded()
+                    && let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await
                 {
@@ -389,13 +406,20 @@ async fn sync_task(
                 respond_to,
             } => {
                 metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                // M1: a superseded share still publishes (the user asked for it) but without metadata.
+                let live = (!superseded()).then_some(&metadata);
                 let result = match client
-                    .upsert_session(&session_id, &metadata, &agent_id())
+                    .upsert_session_value(
+                        &session_id,
+                        &metadata,
+                        live.and_then(|m| serde_json::to_value(m).ok()),
+                        &agent_id(),
+                    )
                     .await
                 {
                     Err(e) => Err(e.to_string()),
                     Ok(()) => match client
-                        .save_session_data(&session_id, &messages, Some(&metadata))
+                        .save_session_data(&session_id, &messages, live)
                         .await
                     {
                         Ok(()) => Ok(()),
@@ -413,7 +437,8 @@ async fn sync_task(
             }
             SyncMsg::SetNativeFormLatch(latch) => {
                 apply_native_form_latch(&mut metadata, latch);
-                if let Err(e) = client
+                if !superseded()
+                    && let Err(e) = client
                     .save_session_data(&session_id, &[], Some(&metadata))
                     .await
                 {
