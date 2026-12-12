@@ -3295,4 +3295,239 @@ mod tests {
             "the released upsert replaces the stored latch"
         );
     }
+
+    /// Seeds a fork source under the current GROK_HOME, forks it while the child's registration PUT is held at
+    /// the mock, and returns the child's RemoteSync built the way `init_remote_sync` builds it: from the child's
+    /// disk summary (`ExportedMetadata::from_summary`).
+    async fn latch_safety_fork_with_held_put(
+        mock: &MockBackendServer,
+        auth_manager: std::sync::Arc<xai_grok_login::AuthManager>,
+        parent_id: &str,
+        child_id: &str,
+        source_latch: Option<crate::session::persistence::NativeFormLatch>,
+    ) -> crate::remote::sync::RemoteSync {
+        use crate::session::export::ExportedMetadata;
+        use crate::session::fork::{ForkSessionRequest, fork_session};
+        use crate::session::info::Info;
+        use crate::session::persistence::default_model_id;
+        use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+
+        let storage =
+            JsonlStorageAdapter::with_root(crate::session::persistence::effective_grok_home());
+        let source = Info {
+            id: agent_client_protocol::SessionId::new(parent_id),
+            cwd: "/tmp".into(),
+        };
+        let mut summary = storage.init_session(&source, default_model_id()).await.unwrap();
+        summary.native_form_latch = source_latch;
+        storage.write_summary_sync(&source, &summary).unwrap();
+
+        mock.hold(MockRoute::Upsert, child_id);
+        fork_session(
+            ForkSessionRequest {
+                source_session_id: parent_id.to_owned(),
+                source_cwd: "/tmp".into(),
+                new_cwd: "/tmp".into(),
+                new_session_id: Some(child_id.to_owned()),
+                ..Default::default()
+            },
+            "ag1.000001",
+            Some(auth_manager.clone()),
+        )
+        .await
+        .expect("fork_session");
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(5), |m| {
+                m.hold_arrivals(MockRoute::Upsert, child_id) == 1
+            })
+            .await,
+            "the fork registration PUT must reach the mock and park"
+        );
+
+        let child = Info {
+            id: agent_client_protocol::SessionId::new(child_id),
+            cwd: "/tmp".into(),
+        };
+        let child_summary = storage.load_session(&child).await.unwrap().summary;
+        assert_eq!(
+            child_summary.native_form_latch, source_latch,
+            "the child's disk latch is the copy-time latch"
+        );
+        let client = crate::remote::BackendClient::with_base_url(mock.url())
+            .with_auth_manager(auth_manager);
+        crate::remote::sync::RemoteSync::new(
+            child_id.to_owned(),
+            ExportedMetadata::from_summary(&child_summary),
+            client,
+        )
+    }
+
+    fn latch_safety_child_update(child_id: &str) -> agent_client_protocol::SessionNotification {
+        agent_client_protocol::SessionNotification::new(
+            agent_client_protocol::SessionId::new(child_id),
+            agent_client_protocol::SessionUpdate::UserMessageChunk(
+                agent_client_protocol::ContentChunk::new(agent_client_protocol::ContentBlock::Text(
+                    agent_client_protocol::TextContent::new("latch safety child turn"),
+                )),
+            ),
+        )
+    }
+
+    /// Shared body for F1/F2: the child authors `live` and flushes while the fork PUT (carrying the copy-time
+    /// `source_latch`) is parked; the PUT is then released. The live session is the latch owner, so the stored
+    /// latch must end as `live`.
+    async fn latch_safety_fork_put_vs_child_first_post(
+        tag: &str,
+        source_latch: Option<crate::session::persistence::NativeFormLatch>,
+        live: crate::session::persistence::NativeFormLatch,
+    ) {
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+        use crate::session::persistence::TestGrokHomeGuard;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home_guard = TestGrokHomeGuard::set(home.path());
+        let mock = MockBackendServer::start().await;
+        let _backend_guard = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
+        let auth_dir = tempfile::tempdir().unwrap();
+        let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+        let parent_id = format!("latch-safety-{tag}-parent");
+        let child_id = format!("latch-safety-{tag}-child");
+
+        let sync = latch_safety_fork_with_held_put(
+            &mock,
+            auth_manager,
+            &parent_id,
+            &child_id,
+            source_latch,
+        )
+        .await;
+        sync.set_native_form_latch(live);
+        sync.queue(latch_safety_child_update(&child_id));
+        sync.flush();
+
+        // Give an unordered child its chance to post while the fork PUT is still parked.
+        let child_posted_early = mock
+            .wait_until(std::time::Duration::from_millis(500), |m| {
+                m.upsert_count(&child_id) >= 1
+            })
+            .await;
+        mock.release(MockRoute::Upsert, &child_id);
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(5), |m| {
+                m.upsert_count(&child_id) >= 2 && m.save_count(&child_id) >= 1
+            })
+            .await,
+            "both the fork PUT and the child's upsert must land"
+        );
+        let stored = mock.stored_latch(&child_id);
+        println!(
+            "LATCH_SAFETY_{tag} child_posted_while_put_parked={child_posted_early} upserts={} saves={} stored={stored:?}",
+            mock.upsert_count(&child_id),
+            mock.save_count(&child_id)
+        );
+        assert_eq!(
+            stored,
+            Some(serde_json::to_value(live).unwrap()),
+            "{tag}: the fork registration PUT (copy-time latch {source_latch:?}) must not replace the child's live latch"
+        );
+        drop(sync);
+    }
+
+    /// F1: pre-port source (no latch). The child derives Some(true) and posts it before the fork PUT lands.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn latch_safety_f1_fork_put_after_child_post_keeps_live_true() {
+        latch_safety_fork_put_vs_child_first_post(
+            "F1",
+            None,
+            crate::session::persistence::NativeFormLatch {
+                d2_sent_since_cut: true,
+                thinking_cut_after_item: None,
+            },
+        )
+        .await;
+    }
+
+    /// F2: the source was latched (copy-time Some(true, cut 5)); the child compacts and authors Some(false)
+    /// before the fork PUT lands. The stale PUT must not re-latch it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn latch_safety_f2_fork_put_after_child_post_keeps_live_false() {
+        latch_safety_fork_put_vs_child_first_post(
+            "F2",
+            Some(crate::session::persistence::NativeFormLatch {
+                d2_sent_since_cut: true,
+                thinking_cut_after_item: Some(5),
+            }),
+            crate::session::persistence::NativeFormLatch {
+                d2_sent_since_cut: false,
+                thinking_cut_after_item: None,
+            },
+        )
+        .await;
+    }
+
+    /// F timeout: the fork PUT is parked past the child's registration wait, so the child posts first; when the
+    /// late PUT finally lands, the child's live latch must still be what the backend ends with.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn latch_safety_f_timeout_late_fork_put_after_wait_expiry_keeps_live_latch() {
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+        use crate::session::persistence::{NativeFormLatch, TestGrokHomeGuard};
+
+        let home = tempfile::tempdir().unwrap();
+        let _home_guard = TestGrokHomeGuard::set(home.path());
+        let mock = MockBackendServer::start().await;
+        let _backend_guard = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
+        let auth_dir = tempfile::tempdir().unwrap();
+        let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+        let parent_id = "latch-safety-ft-parent";
+        let child_id = "latch-safety-ft-child";
+        let live = NativeFormLatch {
+            d2_sent_since_cut: true,
+            thinking_cut_after_item: None,
+        };
+
+        let sync =
+            latch_safety_fork_with_held_put(&mock, auth_manager, parent_id, child_id, None).await;
+        sync.set_native_form_latch(live);
+        sync.queue(latch_safety_child_update(child_id));
+        sync.flush();
+
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(15), |m| {
+                m.save_count(child_id) >= 1 && m.upsert_count(child_id) >= 1
+            })
+            .await,
+            "the child must not wait forever on a parked fork PUT"
+        );
+        assert_eq!(
+            mock.hold_arrivals(MockRoute::Upsert, child_id),
+            2,
+            "the child's upsert arrives while the fork PUT is still parked"
+        );
+        mock.release(MockRoute::Upsert, child_id);
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(5), |m| m.upsert_count(child_id) >= 2)
+                .await,
+            "the late fork PUT lands"
+        );
+        let expected = Some(serde_json::to_value(live).unwrap());
+        let converged = mock
+            .wait_until(std::time::Duration::from_secs(3), |m| {
+                m.stored_latch(child_id) == expected
+            })
+            .await;
+        let stored = mock.stored_latch(child_id);
+        println!(
+            "LATCH_SAFETY_FT upserts={} saves={} stored={stored:?}",
+            mock.upsert_count(child_id),
+            mock.save_count(child_id)
+        );
+        assert!(
+            converged,
+            "a fork PUT that lands after the registration wait expired must not leave the child's live latch replaced (stored {stored:?})"
+        );
+        drop(sync);
+    }
 }
