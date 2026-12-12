@@ -26,7 +26,9 @@ if [ "$kind" = tlc ]; then
     else v="FAIL expected $expect got $got"; fi
   elif [ "$got" = P ] && [ "$want" != - ] && [ "${d:-}" != "$want" ]; then v="FAIL model drift (distinct ${d:-?}, manifest $want)"
   else v=PASS; fi
-  emit "tlc $model $name (expect $expect)" "$v" "$det" "$cmd" "$id"
+  # residual pins: the LRS_res_ name prefix (formal/ci/check-residual.py) marks an expect-V row a fix is meant to flip
+  lab="expect $expect"; case $name in LRS_res_*) lab="expect $expect, residual pin" ;; esac
+  emit "tlc $model $name ($lab)" "$v" "$det" "$cmd" "$id"
 else
   id=$1 harness=$2 mutant=$3 expect=$4
   w=$(mktemp -d); mkdir -p "$w/formal"; (cd "$kani/.." && tar --exclude=./kani/target -cf - kani) | tar -xf - -C "$w/formal"

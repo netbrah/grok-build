@@ -300,12 +300,18 @@ pub fn shared_client() -> reqwest::Client {
         .clone()
 }
 
+/// How many times [`with_auth_retry`] re-sends a request after a 401 (so a request is attempted at most `1 + this` times).
+pub const AUTH_RETRY_MAX_RETRIES: u32 = 1;
+
 pub fn with_auth_retry(
     client: reqwest::Client,
     credentials: std::sync::Arc<dyn xai_grok_auth::AuthCredentialProvider>,
 ) -> reqwest_middleware::ClientWithMiddleware {
     reqwest_middleware::ClientBuilder::new(client)
-        .with(xai_grok_auth::AuthRetryMiddleware::new(credentials, 1))
+        .with(xai_grok_auth::AuthRetryMiddleware::new(
+            credentials,
+            AUTH_RETRY_MAX_RETRIES,
+        ))
         .build()
 }
 

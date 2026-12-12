@@ -1,6 +1,8 @@
 //! Remote storage client for the backend.
 pub mod agent;
 pub(crate) mod chat_models_client;
+pub(crate) mod fork_barrier;
+pub(crate) mod latch_carry;
 pub mod client;
 pub mod conversations_client;
 pub(crate) mod model_source;

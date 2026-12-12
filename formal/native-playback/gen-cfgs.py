@@ -48,14 +48,14 @@ NPI = ["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive", "F2Safe", "NoM
 # NP_XTRA (kpih pr75 v3, ruling 8.1): checked on every NP shape
 NP_XTRA = ["LatchHoldsUntilCut", "W_NoForcedInactive", "W_NoReleaseAfterCut", "NoSilentLatchLoss", "W_NoLatchedEmptyHist"]
 # COMPACT_RELEASE (pr75 v4) follows comp: on in every shape that compacts, off in the no-compaction shapes
-def np_(tag, mode, cut, hm="split", proj="TRUE", comp="TRUE", mt=4, invs=NPI, side="off", resume="carry", pullsrc="session", derive="TRUE", store="explicit", dpersist="TRUE", legacy="FALSE", hdr=None):
+def np_(tag, mode, cut, hm="split", proj="TRUE", comp="TRUE", mt=4, invs=NPI, side="off", resume="carry", pullsrc="session", derive="TRUE", store="explicit", dpersist="TRUE", legacy="FALSE", over="FALSE", hdr=None):
     for inv in list(invs) + [x for x in NP_XTRA if x not in invs]:
         w(f"NP_{tag}__{inv}", [("MODE", f'"{mode}"'), ("CUT", f'"{cut}"'), ("HISTMODEL", f'"{hm}"'),
           ("INACTIVE_PROJECT", proj), ("COMPACT_DROPS_CLI", comp), ("MaxTurns", mt), ("SIDEARM", f'"{side}"'),
           ("RESUME", f'"{resume}"'),
           ("COMPACT_RELEASE", comp),
           ("PULLSRC", f'"{pullsrc}"'), ("DERIVE", derive),
-          ("STORE", f'"{store}"'), ("DERIVE_PERSIST", dpersist), ("LEGACY_OWES", legacy)],
+          ("STORE", f'"{store}"'), ("DERIVE_PERSIST", dpersist), ("LEGACY_OWES", legacy), ("OVERLATCH", over)],
           ["TypeOK", inv], hdr=hdr)
 for cut in ["leave", "rewrite", "refuse", "demote"]:
     np_(f"perRow_{cut}", "perRow", cut)
@@ -96,6 +96,14 @@ np_("neg_forkLegacyUnopened", "perRow", "leave", invs=["W_NoReentry"], pullsrc="
     hdr="known residual in post-C3c code: fork of a never-reopened legacy session copies a None latch (copy.rs:596-601) and registers it None (fork.rs:175-194); a pull before the child's first load_light (persistence.rs:3547-3561) drops the owed latch; LEGACY_OWES=TRUE; V pin, not a fix")
 np_("neg_forkLegacyUnopened_demote", "perRow", "demote", invs=["W_NoReentry"], pullsrc="forkCarry", legacy="TRUE",
     hdr="known residual in post-C3c code: fork of a never-reopened legacy session copies a None latch (copy.rs:596-601) and registers it None (fork.rs:175-194); a pull before the child's first load_light (persistence.rs:3547-3561) drops the owed latch; LEGACY_OWES=TRUE; V pin, not a fix")
+# v8 (PROVISIONAL @726a9b94, pending EL's dormant-share change): ruling R-8.1a. A dormant writer carries the remote latch
+# verbatim (remote/latch_carry.rs:27-54), so a stale Some(true) can outlive the live clear; over-latching may cost only
+# W_NoForcedInactive. Every NP property on each perRow cut with OVERLATCH on; diff against the perRow_* rows.
+for cut in ["leave", "rewrite", "refuse", "demote"]:
+    np_(f"over_perRow_{cut}", "perRow", cut, over="TRUE",
+        hdr="PROVISIONAL v8 @726a9b94: R-8.1a over-latching (dormant writer carries a stale-true remote latch verbatim); OVERLATCH=TRUE")
+np_("over_perRow_demote_nocompact", "perRow", "demote", comp="FALSE", invs=["F2Safe", "W_NoReentry", "W_NoDemote"], over="TRUE",
+    hdr="PROVISIONAL v8 @726a9b94: R-8.1a over-latching, no compaction; OVERLATCH=TRUE")
 np_("perRow_demote_big", "perRow", "demote", mt=6, invs=["F2Safe", "MB_NoWireStaged", "SelectedOnlyMessages"])
 np_("constSelected_leave", "constSelected", "leave", invs=["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive"])
 np_("constInactive_leave", "constInactive", "leave", invs=["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive", "F2Safe", "W_NoCliHist"])
@@ -323,3 +331,89 @@ for f3, f3n in [("FALSE", "strict"), ("TRUE", "fam3")]:
        h1="TRUE", side="TRUE", fam3=f3, pol="nextSend", pend="impl", sidehook="TRUE", invs=Q3I)
 
 print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
+
+# ---- LatchReplace (LRS): pr75 v8, PROVISIONAL @726a9b94 (pending EL's final tip) --------------------
+# who may write the backend nativeFormLatch under replace semantics: R-8.1a dormant carry, R1 resident share (R-lrs-r1
+# routed fallback), P1 raw, D1 retry/overlay, F1/F2 fork barrier. "residual pin" rows are gate rows expecting V, so a fix
+# that flips one shows as a verdict change.
+LRB = dict(DORM='"carry"', SHARE='"routed"', P1='"raw"', D1='"fix"', FAIL="TRUE", STICKY="FALSE", RESTARTLOSS="FALSE",
+           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE", REPOSTFAIL="FALSE", REGTIMEOUT="FALSE", REGERROWED="FALSE", HOLD=0, LANDMAX=99, REGCAS="FALSE", WAITEXP='"free"', INITSHAPE='"any"', EXITBOUND="FALSE", ADMIN='"off"')
+def lr_(tag, invs, hdr, **kw):
+    c = dict(LRB); c.update(kw)
+    for inv in invs:
+        w(f"LRS_{tag}__{inv}", list(c.items()), ["TypeOK", inv], hdr=hdr)
+LRG = ["LatchHoldsUntilCut", "NoSilentLatchLoss", "RawKept", "SharePostsOnce"]
+LRC = "PROVISIONAL v8: target code shape (726a9b94 + R-lrs-r1 routed share fallback): R-8.1a carry, R1 actor share, P1 raw, D1 retry+overlay"
+lr_("code", LRG + ["W_NoForcedInactive", "W_NoOverForced", "W_NoRawRemote", "W_NoShare"], LRC)
+lr_("codeSticky", LRG + ["W_NoUpgradeOwingDisk"], LRC + "; D1 retry may fail too", STICKY="TRUE")
+lr_("over", LRG + ["W_NoForcedInactive", "W_NoOverForced"],
+    "PROVISIONAL v8: R-8.1a over-latching (a stale-true remote carried verbatim) costs only the forced-Inactive witnesses", OVER="TRUE")
+lr_("res_dormRace", ["LatchHoldsUntilCut", "W_NoRaceInFlight"],
+    "residual pin (expected V; a fix flips it): PROVISIONAL v8: cross-machine GET-to-POST race of the dormant latch carry (latch_carry.rs:6-7), not closable client-side", DORM='"race"')
+lr_("mut_dormDisk", ["LatchHoldsUntilCut", "RawKept"], "PROVISIONAL v8: model of pre-8b949531 code (dormant writer posts its disk latch)", DORM='"disk"')
+lr_("mut_shareDisk", ["LatchHoldsUntilCut", "SharePostsOnce"],
+    "PROVISIONAL v8: model of pre-c2a7d066 code (resident share posts the disk summary directly)", SHARE='"disk"')
+lr_("mut_r1FallbackDisk", ["LatchHoldsUntilCut", "RawKept"],
+    "PROVISIONAL v8: model of 726a9b94 code before R-lrs-r1: actor channel failure / no sync falls back to the direct disk share (share.rs:145-158 -> :113-124)",
+    SHARE='"fallbackDisk"')
+lr_("mut_p1Drop", ["RawKept"], "PROVISIONAL v8: model of pre-8ff127bc code (malformed remote latch dropped to None)", P1='"drop"')
+lr_("mut_d1None", ["LatchHoldsUntilCut"], "PROVISIONAL v8: model of pre-726a9b94 code (failed latch disk write forgotten)", D1='"none"')
+lr_("mut_d1NoRetry", ["LatchHoldsUntilCut"], "PROVISIONAL v8: mutant, D1 without the flush_pending retry", D1='"noRetry"')
+lr_("mut_d1NoOverlay", ["LatchHoldsUntilCut"], "PROVISIONAL v8: mutant, D1 without the upgrade_to_writeback overlay (retry may fail)",
+    D1='"noOverlay"', STICKY="TRUE")
+lr_("res_d1RestartLoss", ["LatchHoldsUntilCut"],
+    "residual pin (expected V; a fix flips it): PROVISIONAL v8: the D1 pending latch is in memory only; a restart after the exit retry also failed reads the stale disk (persisting it is later work)",
+    STICKY="TRUE", RESTARTLOSS="TRUE")
+lr_("res_asyncLag", ["LatchHoldsUntilCut"],
+    "residual pin (expected V; a fix flips it): PROVISIONAL v8: v7 known residual, a pull inside the async push window", LAG="TRUE")
+# F1/F2 fork barrier (C3 ef5b24cc; remote/fork_barrier.rs, sync.rs:208-243, fork.rs:121/:147)
+LRF = "PROVISIONAL v8: F1/F2 fork child"
+lr_("fork", ["ForkPutNotLast"] + LRG + ["W_NoLateRegistration", "W_NoRepost", "W_NoExit", "W_NoPutLastUnwritten", "PutLastUnwrittenSound", "PutLastUnwrittenExact", "FPNL_noGuard", "FPNL_noGuardOnlyHarmless"],
+    LRF + ", code shape: fork_barrier wait + late-registration re-upsert + R-lrs-f1 (sync task stays alive until the late PUT resolves)", FORK="TRUE")
+lr_("mut_forkNoBarrier", ["ForkPutNotLast", "LatchHoldsUntilCut", "FPNL_noGuardOnlyHarmless"],
+    LRF + ", model of pre-ef5b24cc code: no barrier (F1/F2 red at 6f54f353)", FORK="TRUE", BAR='"none"')
+lr_("mut_forkNoRepost", ["ForkPutNotLast", "LatchHoldsUntilCut", "FPNL_noGuardOnlyHarmless"],
+    LRF + ", mutant: bounded wait without the late-PUT re-post (plan section 2 F, edit 1 dropped)", FORK="TRUE", BAR='"noRepost"')
+lr_("mut_forkExitEarly", ["ForkPutNotLast", "LatchHoldsUntilCut", "FPNL_noGuardOnlyHarmless"],
+    LRF + ", model of today's sync.rs:244 (pre R-lrs-f1): the child's sync task breaks on rx close while the late registration is pending, so the re-upsert never runs",
+    FORK="TRUE", EXITEARLY="TRUE")
+lr_("res_forkXPull", ["ForkPutNotLast", "LatchHoldsUntilCut"],
+    "residual pin (expected V; a fix flips it): " + LRF + ": another machine pulls the child while the late registration is in flight; the barrier is process-local (fork_barrier.rs:20-21)",
+    FORK="TRUE", XPULL="TRUE")
+lr_("res_forkRepostFail", ["ForkPutNotLast", "LatchHoldsUntilCut"],
+    "residual pin (expected V; a fix flips it): " + LRF + ": the late re-upsert fails and only warns (sync.rs:240); the copy-time latch stays until the next flush",
+    FORK="TRUE", REPOSTFAIL="TRUE")
+lr_("res_forkRegTimeout", ["ForkPutNotLast", "LatchHoldsUntilCut", "FPNL_noGuardOnlyHarmless"],
+    "residual pin (expected V; a fix flips it): " + LRF + ", R-lrs-f1b: the registration is bounded only by the HTTP client's request timeout on the PUT, which releases the barrier; a PUT that timed out client-side can still land server-side later; checkpoint @86e281ba: plus S3/R-lrs-f1d (plan-only) the bounded FIFO-close wait expiring while the PUT is in flight (EXITBOUND)",
+    FORK="TRUE", REGTIMEOUT="TRUE", EXITBOUND="TRUE")
+# the same guard checks on the other fork shapes: sticky D1 retry, and with a foreign stale-true latch
+lr_("forkSticky", ["ForkPutNotLast", "LatchHoldsUntilCut", "PutLastUnwrittenSound", "FPNL_noGuardOnlyHarmless"],
+    LRF + ", code shape plus a sticky D1 retry (guard checks)", FORK="TRUE", STICKY="TRUE")
+lr_("forkOver", ["ForkPutNotLast", "LatchHoldsUntilCut", "PutLastUnwrittenSound", "FPNL_noGuardOnlyHarmless"],
+    LRF + ", code shape plus over-latching (guard checks)", FORK="TRUE", OVER="TRUE")
+# ---- v8 checkpoint @86e281ba (HL steering: N5, S2) ----
+lr_("res_localFallbackRace", ["LatchHoldsUntilCut", "W_NoRaceInFlight"],
+    "residual pin (expected V; a fix flips it): v8 checkpoint @86e281ba: N5, the resident share fallback's latch_carry GET and POST straddle the draining sync task's last latch POST in the same process (share.rs:165-201 -> :117-146, latch_carry.rs:27-54)",
+    SHARE='"routedRace"')
+LRA = "v8 final @33ea6267: S2 resident rename/unpin"
+lr_("codeAdmin", LRG, LRA + " code shape at 33ea6267 (dadfd09f): actor path when the actor took the message, else latch_carry; unreadable latch = error, no write (session_admin.rs:143-153/:177-213, :261-268/:283-321)", ADMIN='"routed"')
+lr_("mut_adminDisk", ["LatchHoldsUntilCut"], LRA + " mutant: the closed-channel fallback posts the disk summary", ADMIN='"disk"')
+# ---- v8 r5 EXPLORATORY (not in the manifest, not gating until HL rules on reg-timeout) ------------------------------
+# Baseline (gating pin): LRS_res_forkRegTimeout, WAITEXP=free. The variants are evaluated under the two wait/timeout orderings:
+#   _wE  WAITEXP=early: the code, REGISTRATION_WAIT 5s expires before the 30s client timeout (fork_barrier.rs:18, client.rs:57/:499)
+#   _wN  WAITEXP=never: REGISTRATION_WAIT raised beyond the client timeout + HOLD, so the barrier can still be held at the PUT error
+# (a) RegErrOwed, (b) RegErrHold (HOLD steps; LANDMAX = the PUT lands within that many steps or never), CAS = hypothetical
+LRX = "EXPLORATORY v8 r5 (not gating): " + LRF + ", reg-PUT client timeout: "
+XP = ["ForkPutNotLast", "LatchHoldsUntilCut"]
+for wt, wx in (("wE", "early"), ("wN", "never")):
+    W = f' [WAITEXP={wx}] '
+    kw = dict(FORK="TRUE", REGTIMEOUT="TRUE", WAITEXP=f'"{wx}"')
+    lr_(f"forkRegBase_{wt}", XP, LRX + "baseline (= LRS_res_forkRegTimeout at r5, before EXITBOUND)" + W, **kw)
+    lr_(f"forkRegErrOwed_{wt}", XP, LRX + "(a) the guard sets the re-upsert owed on a PUT error" + W, REGERROWED="TRUE", **kw)
+    for h in (1, 2):
+        lr_(f"forkRegErrHold_h{h}_{wt}", XP, LRX + f"(b) barrier held HOLD={h} more steps, then released as in (a); the PUT may land any later time" + W, REGERROWED="TRUE", HOLD=h, **kw)
+    for h, l in ((1, 1), (2, 1), (2, 2)):
+        lr_(f"forkRegErrHold_h{h}_land{l}_{wt}", XP, LRX + f"(b) HOLD={h}, and the PUT lands within {l} steps or never (assumption; safe iff HOLD > LANDMAX)" + W, REGERROWED="TRUE", HOLD=h, LANDMAX=l, **kw)
+lr_("forkExitBoundOnly", XP, LRX.replace("reg-PUT client timeout: ", "") + "S3/R-lrs-f1d alone: the bounded FIFO-close wait expires while the PUT is in flight (no client timeout modeled)", FORK="TRUE", EXITBOUND="TRUE")
+lr_("forkRegCAS", XP, LRX + "HYPOTHETICAL conditional registration PUT (If-Match): a late land after the child wrote is rejected. Reality: the client has no conditional write and backend CAS is unknown", FORK="TRUE", REGTIMEOUT="TRUE", REGCAS="TRUE")
+lr_("forkRegCAS_noBarrier", XP, LRX + "HYPOTHETICAL conditional registration PUT, and no barrier at all", FORK="TRUE", REGTIMEOUT="TRUE", REGCAS="TRUE", BAR='"none"')
