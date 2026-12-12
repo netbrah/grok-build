@@ -1,5 +1,5 @@
 ---------------------------- MODULE LatchReplace ----------------------------
-(* pr75 v8 (PROVISIONAL, code 726a9b94, pending EL's dormant-share change):  *)
+(* pr75 v8 FINAL, code 86e281ba (citations re-checked at 86e281ba):          *)
 (* who may write the backend nativeFormLatch. The backend REPLACES metadata  *)
 (* on every PUT/POST (PLAN.md section 0 probe), so the last writer wins.     *)
 (* Paths: crates/codegen/xai-grok-shell/src/ at 726a9b94.                    *)
@@ -19,7 +19,7 @@
 (* remote latch was replaced by a write the live session did not author.    *)
 EXTENDS Naturals
 
-CONSTANTS DORM, SHARE, P1, D1, FAIL, STICKY, RESTARTLOSS, OVER, LAG, FORK, BAR, EXITEARLY, XPULL, REPOSTFAIL, REGTIMEOUT, REGERROWED, HOLD, LANDMAX, REGCAS, WAITEXP, INITSHAPE
+CONSTANTS DORM, SHARE, P1, D1, FAIL, STICKY, RESTARTLOSS, OVER, LAG, FORK, BAR, EXITEARLY, XPULL, REPOSTFAIL, REGTIMEOUT, REGERROWED, HOLD, LANDMAX, REGCAS, WAITEXP, INITSHAPE, EXITBOUND, ADMIN
 \* DORM: dormant rename/unpin/share writer (no resident actor on this machine)
 \*   "carry" R-8.1a fix 8b949531: metadata_with_remote_latch (remote/latch_carry.rs:27-54) GETs and posts the remote
 \*           latch verbatim, omitted if absent, Err (skip write) on read failure; atomic here (no interleaving)
@@ -28,8 +28,8 @@ CONSTANTS DORM, SHARE, P1, D1, FAIL, STICKY, RESTARTLOSS, OVER, LAG, FORK, BAR, 
 \*   "disk"  mutant, pre-8b949531: posts ExportedMetadata::from_summary(stale disk) (session_admin.rs at 6f54f353)
 ASSUME DORM \in {"carry", "race", "disk"}
 \* SHARE: share of a RESIDENT writeback session
-\*   actor path (all values but "disk"): PersistenceMsg::ShareToBackend (persistence.rs:2754-2762) -> RemoteSync::share ->
-\*           SyncMsg::Share (sync.rs:324-345): one upsert+save with the task-owned (live) metadata, in the FIFO
+\*   actor path (all values but "disk"): PersistenceMsg::ShareToBackend (persistence.rs:2754-2764) -> RemoteSync::share ->
+\*           SyncMsg::Share (sync.rs:338-364): one upsert+save with the task-owned (live) metadata, in the FIFO
 \*   "routed"       ruling R-lrs-r1 (TARGET, EL changing code now): when the actor channel fails or there is no sync, a
 \*                  resident writeback session takes the dormant path through latch_carry (remote latch verbatim, or
 \*                  skip + error); never a raw disk post
@@ -37,19 +37,29 @@ ASSUME DORM \in {"carry", "race", "disk"}
 \*                  and share.rs:113-124 posts ExportedMetadata::from_summary(disk); a failing actor may not have
 \*                  applied its last latch, so disk may hold the previous value
 \*   "disk"         mutant, pre-c2a7d066: the actor's post plus a direct disk share that lands last
-ASSUME SHARE \in {"routed", "fallbackDisk", "disk"}
+\*   "routedRace"   (N5, residual pin LRS_res_localFallbackRace) the routed fallback's latch_carry GET and POST as two steps in
+\*                  one process: the channel closed while the sync task still drains, so its last latch POST can fall between
+\*                  the GET and the POST, which writes back the older remote value (same TOCTOU as DORM "race")
+ASSUME SHARE \in {"routed", "routedRace", "fallbackDisk", "disk"}
+\* EXITBOUND (S3 / R-lrs-f1d, plan-only at 86e281ba): the FIFO-close wait (sync.rs:253-256) gets its own bound, then warn + exit:
+\*   SyncExit may also fire while the registration PUT is still in flight (reg "pending"), with no re-post; the PUT can land later
+\* ADMIN (S2): resident rename/unpin. "off" = not modeled (every cfg before the checkpoint); "none" = 86e281ba: the actor path
+\*   (ManualTitleRenamed / SetTitle in the FIFO, session_admin.rs:143-153) and, with a closed channel, the send error is ignored
+\*   and no remote post is made (session_admin.rs:146-148, :176 skips residents); "routed" = S2 (plan-only): a closed channel
+\*   falls back through latch_carry like share; "disk" = mutant: the fallback posts the disk summary
+ASSUME EXITBOUND \in BOOLEAN /\ ADMIN \in {"off", "none", "routed", "disk"}
 \* FORK (F1/F2, C3 ef5b24cc): the modeled session is a fork child whose backend registration (one upsert = PUT
 \*   /sessions/{id}, fork.rs:204-238, upsert :231) runs in a spawned task with the COPY-TIME latch cp (fork.rs:126-147,
 \*   cp = result.native_form_latch); the body is fixed when sent. BAR:
 \*   "wait"     code: fork_barrier::begin before the spawn (fork.rs:121), guard dropped when the task ends (:147, or on
 \*              unwind/cancel via Drop, fork_barrier.rs:42-53); the child's sync_task waits for it before its first
-\*              message (sync.rs:208-224, wait fork_barrier.rs:64-75, REGISTRATION_WAIT 5s :18); on expiry it syncs anyway
-\*              and re-upserts its live metadata once the late registration finishes (sync.rs:226-243)
+\*              message (sync.rs:219-235, wait fork_barrier.rs:64-75, REGISTRATION_WAIT 5s :18); on expiry it syncs anyway
+\*              and re-upserts its live metadata once the late registration finishes (sync.rs:237-249)
 \*   "noRepost" mutant: the bounded wait without the late-PUT re-post (plan edit 1 dropped)
 \*   "none"     mutant, pre-ef5b24cc: no barrier (the F1/F2 red tests at 6f54f353)
 \* EXITEARLY (R-lrs-f1): FALSE = the fix, the child's sync task (or an exit hook) stays alive until the late registration
 \*   PUT resolves and then re-upserts if one is owed; it may only end after that. TRUE = the pre-fix shape, today's
-\*   sync.rs:244 `else { break }`: the task ends on rx close while the registration is still pending, so the
+\*   pre-fix sync.rs:244 @cd6f3b74 `else { break }`: the task ends on rx close while the registration is still pending, so the
 \*   re-upsert never runs (mutant LRS_mut_forkExitEarly).
 \* REGTIMEOUT (R-lrs-f1b): the sync task's exit is bounded only by the HTTP client's request timeout on the registration PUT
 \*   (no extra exit timer). The PUT then resolves client-side as an error (fork.rs:147 drops the guard, the barrier finishes), the task
@@ -58,7 +68,7 @@ ASSUME SHARE \in {"routed", "fallbackDisk", "disk"}
 \* INITSHAPE: restricts the fork child's initial (copy-time latch, live latch) to one shape for per-shape analysis: N0 = (None, F),
 \*   N1 = (None, T: derived from the copied Discovery), F0 = (Some(F), F), T1 = (Some(T), T); "any" = all four (every committed cfg).
 \* WAITEXP: how the child's own 5s barrier wait (REGISTRATION_WAIT, fork_barrier.rs:18) orders against the registration PUT's client timeout
-\*   (30s per request, client.rs:57/:499): "free" = unordered (over-approximation, the gating pin LRS_res_forkRegTimeout); "early" = the code
+\*   (30s per request, client.rs:57/:512): "free" = unordered (over-approximation, the gating pin LRS_res_forkRegTimeout); "early" = the code
 \*   (5s < 30s): by the time the PUT errors the wait has already expired, so the child syncs "late"; "never" = REGISTRATION_WAIT raised
 \*   beyond the client timeout (+ HOLD), so the wait never expires first (the only shape where holding the barrier can matter).
 \* Exploratory variants (v8 r5, NOT gating until HL rules on reg-timeout; replace semantics, no conditional write, so a PUT whose
@@ -71,7 +81,7 @@ ASSUME SHARE \in {"routed", "fallbackDisk", "disk"}
 \*     assumption). Safe iff HOLD > LANDMAX, a bound the client does not have today.
 \*   REGCAS (hypothetical, EL is checking backend support): the registration PUT is conditional (If-Match on the version it read) and a
 \*     late land after the child wrote is rejected.
-\* REPOSTFAIL: the late re-upsert fails and only warns (sync.rs:240); the owed re-post is consumed with no write and the
+\* REPOSTFAIL: the late re-upsert fails and only warns (sync.rs:207-209); the owed re-post is consumed with no write and the
 \*   child does not mark itself dirty, so the copy-time latch stays until the next flush (residual pin LRS_res_forkRepostFail).
 \* XPULL: another machine pulls the child while the registration is still in flight (possible after a late wait: the
 \*   child's own upsert created the backend session). fork_barrier's PENDING map is process-local (fork_barrier.rs:20-21),
@@ -87,7 +97,7 @@ ASSUME P1 \in {"raw", "drop"}
 \*   before init_remote_sync; "noRetry" / "noOverlay" mutants drop one half; "none" = pre-726a9b94
 ASSUME D1 \in {"fix", "noRetry", "noOverlay", "none"}
 \* FAIL: a latch disk write may fail (update_native_form_latch Err). STICKY: the D1 retry may fail too (warn, stays pending,
-\*   persistence.rs:2104); without STICKY the retry succeeds (transient fault). unp lives in memory only, so a restart
+\*   persistence.rs:2101); without STICKY the retry succeeds (transient fault). unp lives in memory only, so a restart
 \*   whose exit flush_pending retry also failed loses it: LocalResume then reads the stale disk. That restart loss is
 \*   excluded unless RESTARTLOSS (a residual pin; D1 does not claim to cover it).
 \* OVER: a foreign stale-true remote latch may appear (another machine's stale write carried verbatim); probes R-8.1a's
@@ -221,14 +231,27 @@ Dormant ==
 \* predate the latch the actor is about to apply (the paused-actor test), i.e. hold the previous value
 ShareResident ==
   /\ wb /\ Exists /\ syn # "gone" /\ UNCHANGED FV
-  /\ \/ SHARE # "disk" /\ SyncUp /\ Write(task, TRUE) /\ posts' = 1                  \* actor path
+  /\ \/ SHARE # "disk" /\ SyncUp /\ Write(task, TRUE) /\ posts' = 1 /\ UNCHANGED dg   \* actor path
      \* actor channel failed / no sync (R-lrs-r1): routed through latch_carry, carry verbatim or skip + error
-     \/ SHARE = "routed" /\ Write(rem, FALSE) /\ posts' = 1
-     \/ SHARE = "routed" /\ posts' = 0 /\ UNCHANGED <<rem, rawErased>> /\ UNCHANGED GV
+     \/ SHARE = "routed" /\ Write(rem, FALSE) /\ posts' = 1 /\ UNCHANGED dg
+     \/ SHARE \in {"routed", "routedRace"} /\ posts' = 0 /\ UNCHANGED <<rem, rawErased, dg>> /\ UNCHANGED GV
+     \* N5: the same carry, GET then POST, with the draining sync task free to post in between
+     \/ SHARE = "routedRace" /\ dg = "idle" /\ dg' = rem /\ posts' = posts /\ UNCHANGED <<rem, rawErased>> /\ UNCHANGED GV
+     \/ SHARE = "routedRace" /\ dg # "idle" /\ Write(dg, FALSE) /\ dg' = "idle" /\ posts' = 1
      \* 726a9b94: the same failure falls back to the direct disk share
-     \/ SHARE = "fallbackDisk" /\ \E v \in {disk, B(~L)} : Write(v, FALSE) /\ posts' = 1
-     \/ SHARE = "disk" /\ \E v \in {disk, B(~L)} : Write(v, FALSE) /\ posts' = 2
-  /\ UNCHANGED <<L, owed, disk, unp, task, wb, dirty, histDisc, dg, escaped, forced, overForced>>
+     \/ SHARE = "fallbackDisk" /\ \E v \in {disk, B(~L)} : Write(v, FALSE) /\ posts' = 1 /\ UNCHANGED dg
+     \/ SHARE = "disk" /\ \E v \in {disk, B(~L)} : Write(v, FALSE) /\ posts' = 2 /\ UNCHANGED dg
+  /\ UNCHANGED <<L, owed, disk, unp, task, wb, dirty, histDisc, escaped, forced, overForced>>
+
+\* S2: resident rename/unpin (ADMIN # "off"). Actor path: the title change goes through the FIFO and the sync posts its
+\* task-owned (live) metadata. Closed channel: "none" posts nothing, "routed" carries the remote latch (or skips on a
+\* failed read), "disk" posts the disk summary (which may predate the latch the actor was about to apply)
+ResidentAdmin ==
+  /\ ADMIN # "off" /\ wb /\ Exists /\ syn # "gone" /\ UNCHANGED FV
+  /\ \/ SyncUp /\ Write(task, TRUE)
+     \/ ADMIN = "routed" /\ Write(rem, FALSE)
+     \/ ADMIN = "disk" /\ \E v \in {disk, B(~L)} : Write(v, FALSE)
+  /\ UNCHANGED <<L, owed, disk, unp, task, wb, dirty, histDisc, dg, escaped, forced, overForced, posts>>
 
 \* OVER: a stale-true remote latch the live session did not author (carried verbatim by a dormant writer)
 Foreign == /\ OVER /\ wb /\ Exists /\ ~L /\ Write("T", TRUE)   \* a well-formed latch some live session once authored, now stale
@@ -236,7 +259,7 @@ Foreign == /\ OVER /\ wb /\ Exists /\ ~L /\ Write("T", TRUE)   \* a well-formed 
 
 \* ---- F1/F2 fork barrier ----
 FKeep == UNCHANGED <<L, owed, disk, unp, task, wb, histDisc, dg, escaped, forced, overForced, posts>>
-\* REGISTRATION_WAIT expires with the registration still pending (sync.rs:217-223): the child syncs anyway. (HOLD variants assume the
+\* REGISTRATION_WAIT expires with the registration still pending (sync.rs:228-234): the child syncs anyway. (HOLD variants assume the
 \* second deadline is within REGISTRATION_WAIT; a longer hold is capped by this 5s wait, which would need raising too.)
 Timeout == /\ FORK /\ BAR # "none" /\ WAITEXP # "never" /\ syn = "wait" /\ reg = "pending" /\ syn' = "late"
            /\ UNCHANGED <<reg, cp, repost, rem, rawErased, dirty, tt, held>> /\ UNCHANGED GV /\ FKeep
@@ -274,18 +297,20 @@ Release == /\ held /\ tt - 1 >= HOLD /\ held' = FALSE
            /\ UNCHANGED <<reg, cp, rem, rawErased, tt>> /\ UNCHANGED GV /\ FKeep
 Tick == /\ (HOLD > 0 \/ LANDMAX < 99) /\ tt >= 1 /\ tt < 4 /\ tt' = tt + 1
         /\ UNCHANGED <<reg, cp, syn, repost, held, rem, rawErased, dirty>> /\ UNCHANGED GV /\ FKeep
-\* the select arm `finished(done) => None` then upsert of the task-owned metadata (sync.rs:228-243)
+\* the select arm `finished(done) => None` then upsert of the task-owned metadata (sync.rs:238-249, reupsert_after_late_registration :201-210)
 Repost == /\ repost /\ SyncUp
           /\ \/ Write(task, TRUE) /\ repost' = FALSE /\ dirty' = FALSE
              \/ REPOSTFAIL /\ repost' = FALSE /\ dirty' = FALSE /\ UNCHANGED <<rem, rawErased, lastReg, childWrote>>
           /\ UNCHANGED <<reg, cp, syn, tt, held>> /\ FKeep
-\* the child's FIFO closes. EXITEARLY: while the late registration is pending the loop breaks (sync.rs:244). Fix: the task
+\* the child's FIFO closes. EXITEARLY: while the late registration is pending the loop breaks (pre-fix sync.rs:244 @cd6f3b74). Fix (86e281ba, sync.rs:250-258): the task
 \* only ends once the registration landed and no re-upsert is owed (any owed re-post ran first)
 SyncExit == /\ FORK /\ ~held /\ syn = "late" /\ syn' = "gone"
-            /\ IF EXITEARLY THEN reg = "pending" ELSE reg \in (IF REGTIMEOUT THEN {"landed", "timedOut"} ELSE {"landed"}) /\ ~repost
+            /\ IF EXITEARLY THEN reg = "pending"
+               ELSE \/ reg \in (IF REGTIMEOUT THEN {"landed", "timedOut"} ELSE {"landed"}) /\ ~repost
+                    \/ EXITBOUND /\ reg = "pending"
             /\ UNCHANGED <<reg, cp, repost, rem, rawErased, dirty, tt, held>> /\ UNCHANGED GV /\ FKeep
 
-Next == LatchSet \/ Compact \/ Turn \/ Flush \/ Upgrade \/ Pull \/ LocalResume \/ Dormant \/ ShareResident \/ Foreign
+Next == LatchSet \/ Compact \/ Turn \/ Flush \/ Upgrade \/ Pull \/ LocalResume \/ Dormant \/ ShareResident \/ ResidentAdmin \/ Foreign
         \/ Timeout \/ RegLand \/ RegTimeout \/ Release \/ Tick \/ Repost \/ SyncExit
 Spec == Init /\ [][Next]_vars
 

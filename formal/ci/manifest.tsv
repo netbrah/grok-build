@@ -499,6 +499,14 @@ NativePlayback	cfg/NP_over_perRow_rewrite__F2Safe.cfg	V	fast	-
 NativePlayback	cfg/NP_over_perRow_rewrite__LatchHoldsUntilCut.cfg	P	fast	7796
 NativePlayback	cfg/NP_over_perRow_rewrite__NoSilentLatchLoss.cfg	P	fast	7796
 NativePlayback	cfg/NP_over_perRow_rewrite__W_NoForcedInactive.cfg	V	fast	-
+LatchReplace	cfg/LRS_codeAdminNow__LatchHoldsUntilCut.cfg	P	fast	245
+LatchReplace	cfg/LRS_codeAdminNow__NoSilentLatchLoss.cfg	P	fast	245
+LatchReplace	cfg/LRS_codeAdminNow__RawKept.cfg	P	fast	245
+LatchReplace	cfg/LRS_codeAdminNow__SharePostsOnce.cfg	P	fast	245
+LatchReplace	cfg/LRS_codeAdmin__LatchHoldsUntilCut.cfg	P	fast	245
+LatchReplace	cfg/LRS_codeAdmin__NoSilentLatchLoss.cfg	P	fast	245
+LatchReplace	cfg/LRS_codeAdmin__RawKept.cfg	P	fast	245
+LatchReplace	cfg/LRS_codeAdmin__SharePostsOnce.cfg	P	fast	245
 LatchReplace	cfg/LRS_codeSticky__LatchHoldsUntilCut.cfg	P	fast	277
 LatchReplace	cfg/LRS_codeSticky__NoSilentLatchLoss.cfg	P	fast	277
 LatchReplace	cfg/LRS_codeSticky__RawKept.cfg	P	fast	277
@@ -533,6 +541,7 @@ LatchReplace	cfg/LRS_fork__W_NoExit.cfg	V	fast	-
 LatchReplace	cfg/LRS_fork__W_NoLateRegistration.cfg	V	fast	-
 LatchReplace	cfg/LRS_fork__W_NoPutLastUnwritten.cfg	V	fast	-
 LatchReplace	cfg/LRS_fork__W_NoRepost.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_adminDisk__LatchHoldsUntilCut.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_d1NoOverlay__LatchHoldsUntilCut.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_d1NoRetry__LatchHoldsUntilCut.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_d1None__LatchHoldsUntilCut.cfg	V	fast	-
@@ -569,3 +578,5 @@ LatchReplace	cfg/LRS_res_forkRepostFail__ForkPutNotLast.cfg	V	fast	-	residual pi
 LatchReplace	cfg/LRS_res_forkRepostFail__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_forkXPull__ForkPutNotLast.cfg	V	fast	-	residual pin
 LatchReplace	cfg/LRS_res_forkXPull__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_localFallbackRace__LatchHoldsUntilCut.cfg	V	fast	-	residual pin
+LatchReplace	cfg/LRS_res_localFallbackRace__W_NoRaceInFlight.cfg	V	fast	-	residual pin
