@@ -2937,3 +2937,152 @@ async fn latch_safety_m1_current_actor_flush_still_sends_metadata() {
     );
     drop(handle);
 }
+
+/// R-m1-a: every message kind the sync task drains.
+#[derive(Clone, Copy, Debug)]
+enum M1Kind {
+    Flush,
+    EmergencyFlush,
+    SetTitle,
+    ClearTitle,
+    SetModelId,
+    SetAgentId,
+    SetNativeFormLatch,
+    Share,
+}
+
+const M1_KINDS: [M1Kind; 8] = [
+    M1Kind::Flush,
+    M1Kind::EmergencyFlush,
+    M1Kind::SetTitle,
+    M1Kind::ClearTitle,
+    M1Kind::SetModelId,
+    M1Kind::SetAgentId,
+    M1Kind::SetNativeFormLatch,
+    M1Kind::Share,
+];
+
+/// Drives one `kind` through a real `RemoteSync` that holds a STALE latch over a backend that already stores
+/// `stored_latch`. `superseded` registers a newer actor for the session first. Returns the raw (saves, upserts) bodies.
+async fn m1_drive(
+    fx: &M1Reattach,
+    kind: M1Kind,
+    superseded: bool,
+    stored_latch: NativeFormLatch,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let sid = format!("{}-{kind:?}-{superseded}", fx.sid);
+    let info = Info {
+        id: acp::SessionId::new(sid.clone()),
+        cwd: "/test".into(),
+    };
+    let (old_tx, _old_rx) = mpsc::unbounded_channel();
+    let (new_tx, _new_rx) = mpsc::unbounded_channel();
+    let old_registration = register_legacy_sync(&info, &old_tx);
+    let _new_registration = superseded.then(|| register_legacy_sync(&info, &new_tx));
+    let summary = Summary::new(&info, default_model_id()).unwrap();
+    fx.mock.seed(
+        &sid,
+        serde_json::json!({ "nativeFormLatch": serde_json::to_value(stored_latch).unwrap() }),
+    );
+    let sync = RemoteSync::new_fenced(
+        sid.clone(),
+        crate::session::export::ExportedMetadata::from_summary(&summary),
+        crate::remote::BackendClient::with_base_url(fx.mock.url())
+            .with_auth_manager(fx.auth_manager.clone()),
+        Some(old_registration.generation()),
+    );
+    let note = |i: usize| notification(&info, &format!("m1 {i}"));
+    match kind {
+        M1Kind::Flush => {
+            sync.queue(note(0));
+            sync.flush();
+        }
+        // sync.rs MAX_PENDING is 512: the 513th queued notification finds the buffer full.
+        M1Kind::EmergencyFlush => (0..513).for_each(|i| sync.queue(note(i))),
+        M1Kind::SetTitle => sync.set_manual_title("renamed".into()),
+        M1Kind::ClearTitle => sync.clear_title(),
+        M1Kind::SetModelId => sync.set_model_id("other-model".into()),
+        M1Kind::SetAgentId => sync.set_agent_id("ag1.other".into()),
+        M1Kind::SetNativeFormLatch => sync.set_native_form_latch(NativeFormLatch {
+            d2_sent_since_cut: false,
+            thinking_cut_after_item: None,
+        }),
+        M1Kind::Share => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let messages = vec![crate::session::export::ExportedMessage::from_notification(
+                &note(0),
+            )];
+            sync.share(messages, tx);
+            assert_eq!(rx.await.unwrap(), Ok(()), "share resolves");
+        }
+    }
+    // Quiet period: lets every write this message triggers land (and a suppressed write fail to).
+    let _ = fx
+        .mock
+        .wait_until(std::time::Duration::from_millis(600), |_| false)
+        .await;
+    (fx.mock.raw_save_bodies(&sid), fx.mock.raw_upsert_bodies(&sid))
+}
+
+/// R-m1-a: once superseded, every message kind the sync task drains posts with no metadata key at all and leaves the
+/// newer actor's stored latch alone; the same kinds from a current task still carry metadata (control rows).
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_m1_superseded_sync_omits_metadata_for_every_drained_kind() {
+    let fx = M1Reattach::start("latch-safety-m1-table").await;
+    let stored = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(11),
+    };
+    let stored_json = Some(serde_json::to_value(stored).unwrap());
+    let mut violations = Vec::new();
+    for kind in M1_KINDS {
+        let (saves, upserts) = m1_drive(&fx, kind, true, stored).await;
+        println!("LATCH_SAFETY_M1_TABLE superseded {kind:?} saves={} upserts={}", saves.len(), upserts.len());
+        for body in &saves {
+            if body.get("metadata").is_some() {
+                violations.push(format!("{kind:?}: superseded POST carries metadata: {body}"));
+            }
+        }
+        for body in &upserts {
+            if body["session"].get("metadata").is_some() {
+                violations.push(format!("{kind:?}: superseded PUT carries metadata: {body}"));
+            }
+        }
+        let sid = format!("{}-{kind:?}-true", fx.sid);
+        if fx.mock.stored_latch(&sid) != stored_json {
+            violations.push(format!(
+                "{kind:?}: stored latch regressed to {:?}",
+                fx.mock.stored_latch(&sid)
+            ));
+        }
+        // What a superseded task still does (R-m1-b): messages still post; explicit title changes still PUT the title.
+        let want = match kind {
+            M1Kind::Flush | M1Kind::EmergencyFlush => (1, 0),
+            M1Kind::SetTitle | M1Kind::ClearTitle => (0, 1),
+            M1Kind::SetModelId | M1Kind::SetAgentId | M1Kind::SetNativeFormLatch => (0, 0),
+            M1Kind::Share => (1, 1),
+        };
+        if (saves.len().min(1), upserts.len()) != want {
+            violations.push(format!(
+                "{kind:?}: expected (saves>=1?, upserts) = {want:?}, got ({}, {})",
+                saves.len(),
+                upserts.len()
+            ));
+        }
+    }
+    // Control rows: a current (not superseded) task still carries metadata, so the table can see a regression.
+    for kind in M1_KINDS {
+        let (saves, upserts) = m1_drive(&fx, kind, false, stored).await;
+        println!("LATCH_SAFETY_M1_TABLE current {kind:?} saves={} upserts={}", saves.len(), upserts.len());
+        if saves.is_empty() {
+            violations.push(format!("{kind:?}: current task posted nothing"));
+        }
+        if saves.iter().any(|b| b.get("metadata").is_none())
+            || upserts.iter().any(|b| b["session"].get("metadata").is_none())
+        {
+            violations.push(format!("{kind:?}: current task omitted metadata"));
+        }
+    }
+    assert!(violations.is_empty(), "M1 table violations:\n{}", violations.join("\n"));
+}
