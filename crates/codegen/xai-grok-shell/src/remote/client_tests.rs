@@ -1454,3 +1454,54 @@ fn row_swap_search_observation_matrix() {
         }
     }
 }
+
+/// Never-null pins (M1 probe: `metadata: null` WIPES stored backend metadata, an omitted key keeps it).
+/// Every request body the client sends with optional session metadata must omit the key when it is None.
+/// Audit at 6f54f353: the only such bodies are SaveDataRequest (POST /sessions/{id}/data, client.rs:289-293)
+/// and UpsertSessionRequest.session: SessionUpdate (PUT /sessions/{id}, client.rs:297-312); share/export send
+/// through both (client.rs:422-436). Both carry skip_serializing_if = "Option::is_none".
+#[test]
+fn never_null_save_data_request_omits_absent_metadata() {
+    let body = serde_json::to_value(super::SaveDataRequest {
+        messages: Vec::new(),
+        metadata: None,
+    })
+    .unwrap();
+    let obj = body.as_object().expect("object body");
+    assert!(
+        !obj.contains_key("metadata"),
+        "POST /data must omit metadata when None (null wipes it): {body}"
+    );
+}
+
+#[test]
+fn never_null_upsert_session_request_omits_absent_metadata() {
+    let body = serde_json::to_value(super::UpsertSessionRequest {
+        session: super::SessionUpdate {
+            title: None,
+            cwd: None,
+            status: None,
+            metadata: None,
+        },
+        agent_id: "ag1.000001".into(),
+    })
+    .unwrap();
+    let session = body
+        .get("session")
+        .and_then(|s| s.as_object())
+        .expect("session object");
+    assert!(
+        !session.contains_key("metadata"),
+        "PUT /sessions/{{id}} must omit metadata when None (null wipes it): {body}"
+    );
+}
+
+/// The request-building paths: save_session_data(None) and save_session_data_value(None) both build a
+/// SaveDataRequest with metadata None, and ExportedMetadata always serializes to an object, never null.
+#[test]
+fn never_null_exported_metadata_serializes_to_object() {
+    let metadata: crate::session::export::ExportedMetadata =
+        serde_json::from_value(serde_json::json!({ "cwd": "/tmp" })).unwrap();
+    let value = serde_json::to_value(&metadata).unwrap();
+    assert!(value.is_object(), "ExportedMetadata must never serialize to null: {value}");
+}
