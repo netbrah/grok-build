@@ -216,8 +216,21 @@ async fn reupsert_when_registration_finishes(
     session_id: &str,
     metadata: &ExportedMetadata,
 ) {
-    crate::remote::fork_barrier::finished(&mut done).await;
-    reupsert_after_late_registration(client, session_id, metadata).await;
+    // S3: bounded (fork_barrier::EXIT_WAIT) so a registration that never finishes cannot keep the task alive forever
+    // This expiry is the LRS_res_forkRegTimeout shape: the live metadata is not re-upserted and the task exits
+    match tokio::time::timeout(
+        crate::remote::fork_barrier::EXIT_WAIT,
+        crate::remote::fork_barrier::finished(&mut done),
+    )
+    .await
+    {
+        Ok(()) => reupsert_after_late_registration(client, session_id, metadata).await,
+        Err(_) => tracing::warn!(
+            session_id = %session_id,
+            wait_secs = crate::remote::fork_barrier::EXIT_WAIT.as_secs(),
+            "Writeback: fork registration still pending at exit; giving up without re-upsert (live latch may be replaced)"
+        ),
+    }
 }
 
 async fn sync_task(
