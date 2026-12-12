@@ -2557,6 +2557,9 @@ impl SessionPersistence {
                     if let Err(e) = self.storage.update_native_form_latch(&self.info, latch).await {
                         tracing::warn!(?e, "failed to write native form latch");
                     }
+                    if let Some(sync) = &self.remote_sync {
+                        sync.set_native_form_latch(latch);
+                    }
                 }
                 PersistenceMsg::GoalModeState(state) => {
                     if let Err(e) = self.storage.write_goal_mode_state(&self.info, &state).await {
