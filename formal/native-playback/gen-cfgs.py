@@ -337,7 +337,7 @@ print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
 # routed fallback), P1 raw, D1 retry/overlay, F1/F2 fork barrier. "residual pin" rows are gate rows expecting V, so a fix
 # that flips one shows as a verdict change.
 LRB = dict(DORM='"carry"', SHARE='"routed"', P1='"raw"', D1='"fix"', FAIL="TRUE", STICKY="FALSE", RESTARTLOSS="FALSE",
-           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE", REPOSTFAIL="FALSE", REGTIMEOUT="FALSE", REGERROWED="FALSE", HOLD=0, LANDMAX=99, REGCAS="FALSE", WAITEXP='"free"', INITSHAPE='"any"', EXITBOUND="FALSE", ADMIN='"off"', M1='"off"', FENCE='"high"', REGFENCE="TRUE")
+           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE", REPOSTFAIL="FALSE", REGTIMEOUT="FALSE", REGERROWED="FALSE", HOLD=0, LANDMAX=99, REGCAS="FALSE", WAITEXP='"free"', INITSHAPE='"any"', EXITBOUND="FALSE", ADMIN='"off"', M1='"off"', FENCE='"high"', REGFENCE="TRUE", EXITCHK="FALSE", RECHECK="TRUE", NRWAKE="FALSE", NRBUMP="FALSE")
 def lr_(tag, invs, hdr, **kw):
     c = dict(LRB); c.update(kw)
     for inv in invs:
@@ -418,6 +418,20 @@ lr_("mut_m1RegUnfenced", ["LatchHoldsUntilCut", "NoSilentLatchLoss"], LR6 + "mut
 lr_("mut_m1RegLive", ["LatchHoldsUntilCut"], LR6 + "mutant: the late registration re-upsert is fenced but by the live-entry fence", FENCE='"live"', REGFENCE="TRUE", **FK)
 # interaction with LRS_res_forkRegTimeout: the same residual shape (client timeout + EXITBOUND) with M1 fenced, both fences on
 lr_("m1RegTimeoutFenced", ["ForkPutNotLast", "LatchHoldsUntilCut"], LR6 + "EXPLORATORY: the forkRegTimeout residual (REGTIMEOUT, EXITBOUND) together with the fenced M1 fork variant", FENCE='"high"', REGFENCE="TRUE", REGTIMEOUT="TRUE", EXITBOUND="TRUE", **FK)
+# ---- M1 r7 @d06068c4 (PROVISIONAL): S-m1-6 exit-path pre-wait check, R-m1-n4b non-remote registration bump ----
+LR7 = "M1 r7 PROVISIONAL @d06068c4: "
+lr_("m1ExitRecheck", ["LatchHoldsUntilCut", "NoSilentLatchLoss", "ForkPutNotLast", "W_NoExitCheckArmed", "W_NoExitWaitReattach"],
+    LR7 + "S-m1-6 fix shape: the FIFO-close exit path checks superseded() before the wait and again after it (EL re-checks after the wait); a reattach during the wait is fenced",
+    FENCE='"high"', REGFENCE="TRUE", EXITCHK="TRUE", RECHECK="TRUE", **FK)
+lr_("mut_m1ExitPreCheck", ["LatchHoldsUntilCut", "NoSilentLatchLoss", "ForkPutNotLast"],
+    LR7 + "mutant = code at d06068c4 (sync.rs:318-319): only the pre-wait superseded() check on the FIFO-close exit path, a reattach during the wait does not stop the re-upsert",
+    FENCE='"high"', REGFENCE="TRUE", EXITCHK="TRUE", RECHECK="FALSE", **FK)
+lr_("m1WakeFixed", ["LatchHoldsUntilCut", "NoSilentLatchLoss", "LiveNeverFenced", "W_NoLivePostAfterWake"],
+    LR7 + "R-m1-n4b fix shape: a subagent wake (no RemoteSync) registers without bumping the high-water, so the live resident actor still posts",
+    FENCE='"high"', NRWAKE="TRUE", NRBUMP="FALSE", **FZ)
+lr_("mut_m1WakeBump", ["LiveNeverFenced", "LatchHoldsUntilCut", "NoSilentLatchLoss"],
+    LR7 + "mutant = code at d06068c4 (persistence.rs:3469-3470, :4265-4288): the non-remote wake registration bumps the high-water and fences the live resident actor for good",
+    FENCE='"high"', NRWAKE="TRUE", NRBUMP="TRUE", **FZ)
 # ---- v8 r5 EXPLORATORY (not in the manifest, not gating until HL rules on reg-timeout) ------------------------------
 # Baseline (gating pin): LRS_res_forkRegTimeout, WAITEXP=free. The variants are evaluated under the two wait/timeout orderings:
 #   _wE  WAITEXP=early: the code, REGISTRATION_WAIT 5s expires before the 30s client timeout (fork_barrier.rs:18, client.rs:57/:499)

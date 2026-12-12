@@ -598,3 +598,17 @@ LatchReplace	cfg/LRS_m1RegFence__W_NoSupRepostPending.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_m1RegUnfenced__LatchHoldsUntilCut.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_m1RegUnfenced__NoSilentLatchLoss.cfg	V	fast	-
 LatchReplace	cfg/LRS_mut_m1RegLive__LatchHoldsUntilCut.cfg	V	fast	-
+LatchReplace	cfg/LRS_m1ExitRecheck__LatchHoldsUntilCut.cfg	P	deep	34431
+LatchReplace	cfg/LRS_m1ExitRecheck__NoSilentLatchLoss.cfg	P	deep	34431
+LatchReplace	cfg/LRS_m1ExitRecheck__ForkPutNotLast.cfg	P	deep	34431
+LatchReplace	cfg/LRS_m1ExitRecheck__W_NoExitCheckArmed.cfg	V	fast	-
+LatchReplace	cfg/LRS_m1ExitRecheck__W_NoExitWaitReattach.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_m1ExitPreCheck__LatchHoldsUntilCut.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_m1ExitPreCheck__NoSilentLatchLoss.cfg	V	fast	-
+LatchReplace	cfg/LRS_m1WakeFixed__LatchHoldsUntilCut.cfg	P	fast	4521
+LatchReplace	cfg/LRS_m1WakeFixed__NoSilentLatchLoss.cfg	P	fast	4521
+LatchReplace	cfg/LRS_m1WakeFixed__LiveNeverFenced.cfg	P	fast	4521
+LatchReplace	cfg/LRS_m1WakeFixed__W_NoLivePostAfterWake.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_m1WakeBump__LiveNeverFenced.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_m1WakeBump__LatchHoldsUntilCut.cfg	V	fast	-
+LatchReplace	cfg/LRS_mut_m1WakeBump__NoSilentLatchLoss.cfg	V	fast	-
