@@ -1015,6 +1015,60 @@ async fn latch_safety_r1_resident_unpin_posts_once_from_actor_with_live_latch() 
     drop(fx.sync);
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r1_resident_share_posts_once_from_actor_with_live_latch() {
+    use crate::session::storage::SessionUpdate;
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r1-share";
+    let info = Info {
+        id: acp::SessionId::new("latch-safety-r1-share"),
+        cwd: cwd.to_owned(),
+    };
+    seed_session(&info).await;
+    JsonlStorageAdapter::new()
+        .append_update(
+            &info,
+            &SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
+                info.id.clone(),
+                acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("share me")),
+                )),
+            ))),
+        )
+        .await
+        .unwrap();
+    let fx = latch_safety_resident(&info).await;
+    fx.agent.auth_manager.hot_swap(xai_grok_login::GrokAuth {
+        auth_mode: xai_grok_login::AuthMode::Oidc,
+        oidc_issuer: Some("https://auth.x.ai".to_string()),
+        key: "writeback-test-token".into(),
+        user_id: "user-1".into(),
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        ..xai_grok_login::GrokAuth::default()
+    });
+    let _no_network = crate::extensions::share::no_network::engage();
+    let params = serde_json::json!({ "session_id": info.id.0.as_ref() });
+    let raw = serde_json::value::to_raw_value(&params).unwrap();
+    let response = {
+        use acp::Agent as _;
+        fx.agent
+            .ext_method(acp::ExtRequest::new(
+                "x.ai/share_session",
+                std::sync::Arc::from(raw),
+            ))
+            .await
+    };
+    let response = response.expect("share must succeed");
+    assert!(
+        response.0.get().contains("perm-latch-safety-r1-share"),
+        "share returns the backend share URL: {}",
+        response.0.get()
+    );
+    assert_one_actor_post_with_live_latch(&fx, info.id.0.as_ref(), "share").await;
+    drop(fx.sync);
+}
+
 /// Latch replace-safety R2/R3 fixture: a writeback agent with NO resident handle (dormant session). The local
 /// summary carries `local_latch`; the loopback backend is seeded with `remote_metadata`.
 struct LatchSafetyDormant {

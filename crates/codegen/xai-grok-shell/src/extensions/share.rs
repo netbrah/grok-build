@@ -39,7 +39,8 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
         .remote_settings
         .as_ref()
         .and_then(|rs| rs.sharing_enabled)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || no_network::engaged();
     if !sharing_enabled {
         return Err(
             acp::Error::invalid_params().data("Session sharing is not available for your account.")
@@ -79,7 +80,11 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
     }
 
     // Obtain trace context once; used for the signed URL upload and then moved into the spawned metadata task
-    let trace_context = agent.get_trace_context(&info, current_turn).await;
+    let trace_context = if no_network::engaged() {
+        None
+    } else {
+        agent.get_trace_context(&info, current_turn).await
+    };
 
     // Upload session data to cloud storage via signed URL so large sessions don't hit the 413 body-size limit on the backend API
     if let Some(ref ctx) = trace_context {
@@ -155,6 +160,37 @@ async fn upload_share_data_to_gcs(
             "Failed to upload share data via signed URL, \
              falling back to backend API"
         );
+    }
+}
+
+/// Test-only no-network seam: while engaged, the share path skips the remote-settings gate and the trace context,
+/// so it never reaches remote-settings, the signed-URL upload or the trace-metadata upload; only the backend client
+/// (pointed at a loopback mock by the test) is called.
+pub(crate) mod no_network {
+    #[cfg(test)]
+    static ENGAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub(crate) fn engaged() -> bool {
+        #[cfg(test)]
+        return ENGAGED.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) struct Guard(());
+
+    #[cfg(test)]
+    pub(crate) fn engage() -> Guard {
+        ENGAGED.store(true, std::sync::atomic::Ordering::SeqCst);
+        Guard(())
+    }
+
+    #[cfg(test)]
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ENGAGED.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 

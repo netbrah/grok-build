@@ -1448,6 +1448,12 @@ pub(crate) mod tests {
                     "/sessions/{id}/data",
                     axum::routing::post(mock_save_session_data).get(mock_load_session_data),
                 )
+                .route(
+                    "/sessions/{id}/share",
+                    axum::routing::post(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+                        axum::Json(serde_json::json!({ "permissionId": format!("perm-{id}") }))
+                    }),
+                )
                 .with_state(state.clone());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
