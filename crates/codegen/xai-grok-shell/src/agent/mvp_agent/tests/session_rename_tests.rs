@@ -1372,6 +1372,111 @@ async fn latch_safety_r2_dormant_share_no_remote_session_sends_local() {
     );
 }
 
+/// Registers a resident handle whose persistence channel is `closed` (receiver dropped) or answers
+/// `ShareToBackend` with "no RemoteSync" (`None`), the two fallbacks of the resident share path.
+fn latch_safety_resident_without_sync(fx: &LatchSafetyDormant, info: &Info, closed: bool) {
+    let (persistence_tx, mut persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+    if closed {
+        drop(persistence_rx);
+    } else {
+        tokio::spawn(async move {
+            while let Some(msg) = persistence_rx.recv().await {
+                if let PersistenceMsg::ShareToBackend { respond_to, .. } = msg {
+                    let _ = respond_to.send(None);
+                }
+            }
+        });
+    }
+    let mut handle = make_test_handle("test-model", false, None);
+    handle.persistence_tx = persistence_tx;
+    handle.info = info.clone();
+    fx.agent.insert_resident(&info.id, handle);
+}
+
+/// R-lrs-r1: a resident writeback share whose actor channel is closed must not fall back to a direct disk post.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r_lrs_r1_resident_share_closed_actor_carries_remote_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-lrs-r1-closed";
+    let info = latch_safety_seed(cwd, "latch-safety-lrs-r1-closed", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, true);
+    latch_safety_drive_share(&fx, &info).await.expect("share must succeed");
+    println!("LATCH_SAFETY_LRS_R1_CLOSED stored={:?}", fx.mock.stored_latch(info.id.0.as_ref()));
+    assert_eq!(fx.mock.stored_latch(info.id.0.as_ref()), Some(latch_safety_remote()));
+}
+
+/// R-lrs-r1: a resident writeback share whose actor has no RemoteSync must not fall back to a direct disk post.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r_lrs_r1_resident_share_actor_without_sync_carries_remote_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-lrs-r1-nosync";
+    let info = latch_safety_seed(cwd, "latch-safety-lrs-r1-nosync", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, false);
+    latch_safety_drive_share(&fx, &info).await.expect("share must succeed");
+    assert_eq!(fx.mock.stored_latch(info.id.0.as_ref()), Some(latch_safety_remote()));
+}
+
+/// R-lrs-r1: the fallback obeys the same read-failure rule: no metadata write, an error.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r_lrs_r1_resident_share_fallback_get_fails_errors_without_write() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-lrs-r1-getfail";
+    let info = latch_safety_seed(cwd, "latch-safety-lrs-r1-getfail", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, true);
+    fx.mock.fail_get(info.id.0.as_ref());
+    let result = latch_safety_drive_share(&fx, &info).await;
+    let (saves, upserts) = (
+        fx.mock.save_count(info.id.0.as_ref()),
+        fx.mock.upsert_count(info.id.0.as_ref()),
+    );
+    println!("LATCH_SAFETY_LRS_R1_GETFAIL ok={} saves={saves} upserts={upserts}", result.is_ok());
+    assert_eq!((saves, upserts), (0, 0));
+    assert!(result.is_err());
+}
+
+/// R-lrs-r1 pin (green before and after): Local storage keeps the direct path, so the local latch is what is sent.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r_lrs_r1_local_storage_share_keeps_direct_path() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-lrs-r1-local";
+    let info = latch_safety_seed(cwd, "latch-safety-lrs-r1-local", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    fx.agent.storage_mode.set(crate::config::StorageMode::Local);
+    latch_safety_drive_share(&fx, &info).await.expect("share must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(serde_json::to_value(latch_safety_stale_false().unwrap()).unwrap()),
+        "Local storage is unchanged: the direct path sends the local latch"
+    );
+}
+
 /// R2 (share): if the remote latch cannot be read, the share sends no metadata write and returns an error.
 #[tokio::test]
 #[serial_test::serial]
