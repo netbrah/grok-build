@@ -40,6 +40,14 @@ pub(crate) const EXIT_WAIT: Duration = Duration::from_secs(
 static PENDING: LazyLock<Mutex<HashMap<String, watch::Sender<bool>>>> =
     LazyLock::new(Default::default);
 
+/// Locks the map, ignoring poison: the map stays consistent (every critical section is a single insert, get or remove),
+/// and a panic here would abort the process when it happens inside `Registration::drop` during unwinding.
+fn pending() -> std::sync::MutexGuard<'static, HashMap<String, watch::Sender<bool>>> {
+    PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Held by the fork registration task; dropping it (success, error or panic) marks the registration finished.
 pub(crate) struct Registration {
     session_id: String,
@@ -49,9 +57,7 @@ pub(crate) struct Registration {
 /// Records a pending registration for `session_id`. Call before spawning the registration task.
 pub(crate) fn begin(session_id: &str) -> Registration {
     let (done, _) = watch::channel(false);
-    PENDING
-        .lock()
-        .unwrap()
+    pending()
         .insert(session_id.to_owned(), done.clone());
     Registration {
         session_id: session_id.to_owned(),
@@ -62,7 +68,7 @@ pub(crate) fn begin(session_id: &str) -> Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         let _ = self.done.send(true);
-        let mut pending = PENDING.lock().unwrap();
+        let mut pending = pending();
         if pending
             .get(&self.session_id)
             .is_some_and(|current| current.same_channel(&self.done))
@@ -82,7 +88,7 @@ pub(crate) enum Wait {
 
 /// Waits up to `limit` for a pending registration of `session_id`.
 pub(crate) async fn wait(session_id: &str, limit: Duration) -> Wait {
-    let Some(mut done) = PENDING.lock().unwrap().get(session_id).map(watch::Sender::subscribe)
+    let Some(mut done) = pending().get(session_id).map(watch::Sender::subscribe)
     else {
         return Wait::Clear;
     };
@@ -113,7 +119,7 @@ mod tests {
         let waiter = wait("fork-barrier-finish", Duration::from_secs(5));
         let (outcome, ()) = tokio::join!(waiter, async { drop(registration) });
         assert!(matches!(outcome, Wait::Clear));
-        assert!(!PENDING.lock().unwrap().contains_key("fork-barrier-finish"));
+        assert!(!pending().contains_key("fork-barrier-finish"));
     }
 
     /// N1: a panic while the map lock is held must not make `begin`, `wait` or `Registration::drop` panic
