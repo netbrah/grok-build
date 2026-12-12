@@ -540,11 +540,26 @@ impl BackendClient {
         messages: &[ExportedMessage],
         metadata: Option<&ExportedMetadata>,
     ) -> Result<(), BackendError> {
+        self.save_session_data_value(
+            session_id,
+            messages,
+            metadata.and_then(|m| serde_json::to_value(m).ok()),
+        )
+        .await
+    }
+
+    /// Like [`Self::save_session_data`] with metadata already serialized (e.g. carrying a raw remote latch).
+    pub(crate) async fn save_session_data_value(
+        &self,
+        session_id: &str,
+        messages: &[ExportedMessage],
+        metadata: Option<serde_json::Value>,
+    ) -> Result<(), BackendError> {
         let url = format!("{}/sessions/{}/data", self.base_url, session_id);
 
         let request = SaveDataRequest {
             messages: messages.to_vec(),
-            metadata: metadata.and_then(|m| serde_json::to_value(m).ok()),
+            metadata,
         };
 
         let response = self
