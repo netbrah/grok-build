@@ -3522,6 +3522,59 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// P1: a malformed remote latch must survive a pull (local latch None) and the next flush: the stored value may be
+    /// replaced only by a well-formed latch the live session authored. Drives the open-on-miss chain: pull into a
+    /// fresh GROK_HOME, the RemoteSync snapshot from the hydrated summary (persistence.rs init), then queue+flush.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn latch_safety_p1_malformed_remote_latch_survives_pull_and_flush() {
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+        use crate::session::persistence::TestGrokHomeGuard;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home_guard = TestGrokHomeGuard::set(home.path());
+        let mock = MockBackendServer::start().await;
+        let _backend_guard = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
+        let auth_dir = tempfile::tempdir().unwrap();
+        let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+        let id = "latch-safety-p1";
+        let raw = serde_json::json!({ "d2_sent_since_cut": "yes" });
+        mock.seed(
+            id,
+            serde_json::json!({ "cwd": "/tmp/latch-safety-p1", "nativeFormLatch": raw.clone() }),
+        );
+        let client = crate::remote::BackendClient::with_base_url(mock.url())
+            .with_auth_manager(auth_manager);
+
+        let crate::remote::PullResult::Hydrated(info) = crate::remote::pull_session_to_local(id, &client).await.unwrap() else {
+            panic!("seeded session must hydrate");
+        };
+        let summary: crate::session::persistence::Summary = serde_json::from_slice(
+            &std::fs::read(crate::session::persistence::session_dir(&info).join("summary.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(summary.native_form_latch, None, "the local latch stays None (no oracle change)");
+
+        let sync = crate::remote::sync::RemoteSync::new(
+            id.to_owned(),
+            crate::session::export::ExportedMetadata::from_summary(&summary),
+            client,
+        );
+        sync.queue(latch_safety_child_update(id));
+        sync.flush();
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(5), |m| {
+                m.save_count(id) >= 1 && m.upsert_count(id) >= 1
+            })
+            .await,
+            "the flush lands"
+        );
+        let (saves, upserts) = mock.metadata_latches_since(id, 0, 0);
+        println!("LATCH_SAFETY_P1 saves={saves:?} upserts={upserts:?} stored={:?}", mock.stored_latch(id));
+        assert_eq!(mock.stored_latch(id), Some(raw), "the malformed remote latch is echoed back raw");
+        drop(sync);
+    }
+
     /// F timeout: the fork PUT is parked past the child's registration wait, so the child posts first; when the
     /// late PUT finally lands, the child's live latch must still be what the backend ends with.
     #[tokio::test]
