@@ -521,6 +521,18 @@ pub(crate) async fn run_dispatcher(
             .buf
             .keys()
             .any(|(_, k)| matches!(k, McpClientEventKind::ConfigRemoved));
+        let catalog_changed = win.buf.keys().any(|(_, kind)| {
+            matches!(
+                kind,
+                McpClientEventKind::ToolsChanged
+                    | McpClientEventKind::Ready
+                    | McpClientEventKind::TransportClosed
+                    | McpClientEventKind::ConfigRemoved
+            )
+        });
+        if catalog_changed {
+            mcp_state.lock().await.note_tool_catalog_changed();
+        }
 
         // Classify each configured server's transport (single lock).
         // `http_servers` decides recover-in-place vs evict; `transport_map` feeds the disconnect telemetry below `recoverable_http_servers` excludes disabled names so it stays in lockstep with the recovery gate.

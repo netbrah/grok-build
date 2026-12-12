@@ -302,6 +302,8 @@ impl SessionActor {
             binding.config.supports_search_tool,
             &request.tools,
         ));
+        request.tool_search = binding.config.tool_search;
+        request.responses_dialect = binding.config.responses_dialect;
         // Same post-strip vote and history demote as the primary turn (n9).
         // The request carries no items, so the demote reads the actor's history.
         let vote = super::switch_projection::vote_native_history(
@@ -321,6 +323,8 @@ impl SessionActor {
             tools: request.tools,
             hosted_tools: self.hosted_tools_for_turn(),
             search_admission: request.search_admission,
+            tool_search: request.tool_search,
+            responses_dialect: binding.config.responses_dialect,
         })
     }
 
@@ -1229,6 +1233,7 @@ impl SessionActor {
             .with_tools(tool_surface.tools);
         request.hosted_tools = tool_surface.hosted_tools;
         request.search_admission = tool_surface.search_admission;
+        request.tool_search = tool_surface.tool_search;
         request.max_output_tokens = sampling_config.max_completion_tokens;
         request.reasoning_effort = sampling_config.reasoning_effort;
         request.x_grok_session_id = Some(self.session_info.id.0.to_string());
@@ -1795,6 +1800,7 @@ impl SessionActor {
         }
     }
 
+    // Use the current model/cache tier so projection matches the next turn's request.
     async fn projected_caps_ok(
         &self,
         history: &[ConversationItem],
@@ -1812,7 +1818,7 @@ impl SessionActor {
     }
 
     /// apex-ayl.89 (C1-lite): the fail-loud contract for a pre-install
-    /// per-item cap failure — nothing is persisted, nothing replaced.
+    /// request-limit failure — nothing is persisted, nothing replaced.
     /// The ordering below is BINDING (fix-pass 1 M1): on the AUTO trigger
     /// the `AutoCompactFailed` notification goes out BEFORE the sticky
     /// suppression store — the `run_compact_only` Err arm's
@@ -1830,14 +1836,13 @@ impl SessionActor {
         tracing::error!(
             session_id = %self.session_info.id,
             error = %e,
-            "compaction: candidate history violates the wire per-item cap — \
+            "compaction: candidate history violates the wire request limits — \
              install rejected, session not compacted"
         );
         let detail = format!(
-            "compaction produced a history that violates the wire per-item cap \
-             ({e}); session not compacted — rewind to before compaction (reliable \
-             escape); retry /compact only if the overage was coalescing — an \
-             intrinsic over-cap piece re-fails deterministically"
+            "compaction produced a history that violates the wire request limits \
+             ({e}); session not compacted — rewind to before compaction; \
+             reduce the candidate size before retrying /compact"
         );
         let acp_error = acp::Error::internal_error().data(detail);
         if auto_trigger {
@@ -2755,6 +2760,7 @@ impl SessionActor {
             || self
                 .models_manager
                 .model_supports_search_tool(self.current_model_id().await.as_str())
+            || self.hosted_namespace_withholds_bridge().await
         {
             None
         } else {
@@ -3181,6 +3187,7 @@ impl SessionActor {
             .toolset()
             .tool_name_for_kind(xai_grok_tools::types::tool::ToolKind::UseTool)
             .is_some()
+            && !self.hosted_namespace_withholds_bridge().await
             && let Some(hint) = self.rendered_mcp_hint().await
         {
             self.push_system_reminder_with_tag(&hint, self.reminder_wrapper_tag());
@@ -4961,6 +4968,8 @@ mod binding_tests {
             description: Some("stub MCP tool".into()),
             parameters: schema,
             exposure: ToolExposure::Immediate,
+
+            namespace: None,
         }];
         let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;
         assert_eq!(

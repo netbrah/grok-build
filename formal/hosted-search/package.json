@@ -1,0 +1,13 @@
+{
+  "name": "formal-hosted-search",
+  "private": true,
+  "type": "module",
+  "description": "hs-u2..u4 contracts: fast-check properties over a spec reference model, and a trace checker for captured request bodies",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node checker/run-all.mjs"
+  },
+  "devDependencies": {
+    "fast-check": "4.11.0"
+  }
+}

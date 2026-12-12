@@ -5414,7 +5414,7 @@ fn native_direct_mcp_recorded_updates_use_use_tool_block() {
                         None
                     });
             let RenderBlock::ToolCall(ToolCallBlock::UseTool(control)) =
-                tool_call_to_block(&bridge, None)
+                tool_call_to_block(&bridge, None, &SubagentLabelRegistry::default())
             else {
                 panic!("bridge control must use UseTool");
             };
@@ -5565,12 +5565,12 @@ fn native_direct_mcp_identity_arguments_and_failures_match_bridge() {
                 .raw_input(Some(serde_json::json!({"variant":"UseTool","tool_name":"server__run","tool_input":args})))
                 .raw_output(tc.raw_output.clone());
                 let RenderBlock::ToolCall(ToolCallBlock::UseTool(native)) =
-                    tool_call_to_block(&tc, None)
+                    tool_call_to_block(&tc, None, &SubagentLabelRegistry::default())
                 else {
                     panic!("native matrix route {route} must use UseTool");
                 };
                 let RenderBlock::ToolCall(ToolCallBlock::UseTool(control)) =
-                    tool_call_to_block(&bridge, None)
+                    tool_call_to_block(&bridge, None, &SubagentLabelRegistry::default())
                 else {
                     panic!("bridge control");
                 };
@@ -5593,7 +5593,7 @@ fn native_direct_mcp_identity_arguments_and_failures_match_bridge() {
             .meta(identity.as_object().cloned())
             .raw_input(Some(raw));
             let RenderBlock::ToolCall(ToolCallBlock::UseTool(block)) =
-                tool_call_to_block(&eager, None)
+                tool_call_to_block(&eager, None, &SubagentLabelRegistry::default())
             else {
                 panic!("trusted eager metadata must use UseTool");
             };
@@ -5623,7 +5623,7 @@ fn native_direct_mcp_identity_arguments_and_failures_match_bridge() {
     .content(vec![acp::ToolCallContent::Content(acp::Content::new(
         acp::ContentBlock::Text(acp::TextContent::new("authoritative content")),
     ))]);
-    let RenderBlock::ToolCall(ToolCallBlock::UseTool(native)) = tool_call_to_block(&tc, None)
+    let RenderBlock::ToolCall(ToolCallBlock::UseTool(native)) = tool_call_to_block(&tc, None, &SubagentLabelRegistry::default())
     else {
         panic!("metadata-only content route");
     };
@@ -5635,7 +5635,7 @@ fn native_direct_mcp_identity_arguments_and_failures_match_bridge() {
 fn native_display_preserves_non_mcp_and_bridge_routes() {
     let ordinary = acp::ToolCall::new(acp::ToolCallId::new(Arc::from("ordinary")), "server__tool");
     assert!(matches!(
-        tool_call_to_block(&ordinary, None),
+        tool_call_to_block(&ordinary, None, &SubagentLabelRegistry::default()),
         RenderBlock::ToolCall(ToolCallBlock::Other(_))
     ));
     let grep = ordinary
@@ -5643,7 +5643,7 @@ fn native_display_preserves_non_mcp_and_bridge_routes() {
         .kind(acp::ToolKind::Search)
         .raw_input(Some(serde_json::json!({"pattern":"needle"})));
     assert!(matches!(
-        tool_call_to_block(&grep, None),
+        tool_call_to_block(&grep, None, &SubagentLabelRegistry::default()),
         RenderBlock::ToolCall(ToolCallBlock::Search(_))
     ));
     for variant in ["WebSearch", "XSearch"] {
@@ -5651,7 +5651,7 @@ fn native_display_preserves_non_mcp_and_bridge_routes() {
             serde_json::json!({"variant":variant,"query":"needle"}),
         ));
         assert!(matches!(
-            tool_call_to_block(&web, None),
+            tool_call_to_block(&web, None, &SubagentLabelRegistry::default()),
             RenderBlock::ToolCall(ToolCallBlock::WebSearch(_))
         ));
     }
@@ -5659,19 +5659,19 @@ fn native_display_preserves_non_mcp_and_bridge_routes() {
         .clone()
         .raw_input(Some(serde_json::json!({"target_directory":"/tmp"})));
     assert!(matches!(
-        tool_call_to_block(&list, None),
+        tool_call_to_block(&list, None, &SubagentLabelRegistry::default()),
         RenderBlock::ToolCall(ToolCallBlock::ListDir(_))
     ));
     let search = ordinary.clone().raw_input(Some(
         serde_json::json!({"variant":"SearchTool","query":"needle"}),
     ));
     assert!(matches!(
-        tool_call_to_block(&search, None),
+        tool_call_to_block(&search, None, &SubagentLabelRegistry::default()),
         RenderBlock::ToolCall(ToolCallBlock::IntegrationSearch(_))
     ));
     let bridge = ordinary.clone().raw_input(Some(serde_json::json!({"variant":"UseTool","tool_name":"server__tool","tool_input":{"query":"needle"}})));
     assert!(matches!(
-        tool_call_to_block(&bridge, None),
+        tool_call_to_block(&bridge, None, &SubagentLabelRegistry::default()),
         RenderBlock::ToolCall(ToolCallBlock::UseTool(_))
     ));
     for output in [
@@ -5679,15 +5679,50 @@ fn native_display_preserves_non_mcp_and_bridge_routes() {
         serde_json::json!({"type":"Dynamic","value":{"key":1}}),
     ] {
         assert!(matches!(
-            tool_call_to_block(&ordinary.clone().raw_output(Some(output)), None),
+            tool_call_to_block(&ordinary.clone().raw_output(Some(output)), None, &SubagentLabelRegistry::default()),
             RenderBlock::ToolCall(ToolCallBlock::Other(_))
         ));
     }
     let unsupported = ordinary.meta(serde_json::json!({"x.ai/tool":{"version":2,"name":"server__tool","kind":"other","namespace":"mcp","label":"Tool","read_only":false}}).as_object().cloned());
     assert!(matches!(
-        tool_call_to_block(&unsupported, None),
+        tool_call_to_block(&unsupported, None, &SubagentLabelRegistry::default()),
         RenderBlock::ToolCall(ToolCallBlock::Other(_))
     ));
+}
+
+#[test]
+fn regex_native_search_card_renders_the_pattern() {
+    let pattern = r"^fleet__storage_(volume_size|snapshot_create)$";
+    let updates = [
+        serde_json::json!({
+            "sessionUpdate":"tool_call", "toolCallId":"srvtoolu_regex_card",
+            "title":format!("Tool search regex: {pattern:?}"), "kind":"search",
+            "status":"in_progress", "rawInput":{"pattern":pattern,"limit":2},
+            "_meta":{"tool_search":true}
+        }),
+        serde_json::json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":"srvtoolu_regex_card",
+            "status":"completed", "rawOutput":{"result_count":1,"status":"completed"}
+        }),
+    ];
+    let mut tracker = AcpUpdateTracker::new();
+    let mut scrollback = ScrollbackState::new();
+    for (index, update) in updates.into_iter().enumerate() {
+        tracker.handle_update(
+            serde_json::from_value(update).unwrap(),
+            &NotificationMeta::from_json(None),
+            &mut scrollback,
+        );
+        assert_eq!(scrollback.len(), 1);
+        let entry = scrollback.get(0).unwrap();
+        assert_eq!(entry.is_running, index == 0);
+        let RenderBlock::ToolCall(ToolCallBlock::IntegrationSearch(block)) = &entry.block else {
+            panic!("native regex search must render a search card");
+        };
+        assert_eq!(block.query, pattern);
+        assert_eq!(block.limit, Some(2));
+        assert!(block.copy_text().starts_with(&format!("query: {pattern}\n")));
+    }
 }
 
 #[test]
@@ -5805,12 +5840,12 @@ fn native_search_grouped_results_preserve_bridge_render_and_copy() {
                     .unwrap(),
                 ));
                 let RenderBlock::ToolCall(ToolCallBlock::IntegrationSearch(native)) =
-                    tool_call_to_block(&native, None)
+                    tool_call_to_block(&native, None, &SubagentLabelRegistry::default())
                 else {
                     panic!("native grouped search route");
                 };
                 let RenderBlock::ToolCall(ToolCallBlock::IntegrationSearch(bridge)) =
-                    tool_call_to_block(&bridge, None)
+                    tool_call_to_block(&bridge, None, &SubagentLabelRegistry::default())
                 else {
                     panic!("bridge grouped search route");
                 };
@@ -5926,7 +5961,7 @@ fn native_search_grouped_results_preserve_bridge_render_and_copy() {
                 .cloned();
         }
         let RenderBlock::ToolCall(ToolCallBlock::Search(block)) =
-            tool_call_to_block(&ordinary, None)
+            tool_call_to_block(&ordinary, None, &SubagentLabelRegistry::default())
         else {
             panic!("generic Search collision must remain grep");
         };

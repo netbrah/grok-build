@@ -382,6 +382,7 @@ impl JsonlStorageAdapter {
             },
         );
         let minted_agent_id = target_summary.agent_id.clone();
+        let child_native_form_latch = target_summary.native_form_latch;
         let summary_bytes = serde_json::to_vec_pretty(&target_summary).map_err(invalid_data)?;
         std::fs::write(self.summary_file(target_info), summary_bytes)?;
 
@@ -508,6 +509,7 @@ impl JsonlStorageAdapter {
             announcement_state_copied,
             compaction_segments_copied,
             compaction_checkpoints_copied,
+            native_form_latch: child_native_form_latch,
         })
     }
 

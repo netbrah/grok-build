@@ -231,7 +231,8 @@ pub fn response_to_conversation_items(
 /// Those bytes are model-visible, not inert storage: all three rows the bake
 /// advertises on are `model_family: "codex"`
 /// (`xai-grok-models/default_models.json:365`, `:420`, `:528`), and the Codex replay
-/// arm splices `raw()` verbatim into every later request (`conversation.rs:2713`).
+/// arm splices [`tool_search::ToolSearchItem::responses_replay_value`] (the
+/// input-param allow-list, not `raw()`).
 /// `responses_tests::the_codex_splice_replays_the_provider_item_key_set` therefore
 /// diffs the spliced key set against the provider's own item on every pass; what a
 /// diff cannot prove is acceptance — this lane made no provider call, so replaying a
@@ -429,6 +430,7 @@ fn enforce_discovery_pair_law(
 
 impl From<&ConversationRequest> for rs::CreateResponse {
     fn from(req: &ConversationRequest) -> Self {
+        debug_assert_namespaced_tools_are_codex(req);
         let input = build_responses_input(req);
         let tools = build_responses_tools(req);
 
@@ -438,8 +440,21 @@ impl From<&ConversationRequest> for rs::CreateResponse {
             ConversationToolChoice::Required => {
                 rs::ToolChoiceParam::Option(rs::ToolChoiceOptions::Required)
             }
+            // No production caller sends Function: the turn sends None
+            // (`request_builder.rs`), titles send Required on Responses, and
+            // compaction sends Auto or None. ToolChoiceFunction carries only a
+            // name, and a forced namespace member is rejected as not found, so
+            // an emitted member is sent as `required` instead of eager-loaded.
             ConversationToolChoice::Function(name) => {
-                rs::ToolChoiceParam::Function(rs::ToolChoiceFunction { name: name.clone() })
+                if request_emits_member_catalog_key(req, name) {
+                    tracing::warn!(
+                        member = %name,
+                        "tool_choice names a deferred MCP namespace member; sending required"
+                    );
+                    rs::ToolChoiceParam::Option(rs::ToolChoiceOptions::Required)
+                } else {
+                    rs::ToolChoiceParam::Function(rs::ToolChoiceFunction { name: name.clone() })
+                }
             }
         });
 
@@ -762,8 +777,9 @@ pub(super) fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<r
         // The placeholder is the bounded `text_summary()` (§6.7), so a dialect that
         // deliberately splices nothing (the Xai row class — no wire evidence) still
         // tells the model that tools were loaded instead of losing the turn. On a
-        // splicing dialect this exact slot is replaced by `raw()` before the request
-        // leaves, so the placeholder never reaches a row that accepts the real item.
+        // splicing dialect a Responses call or output replaces this slot with
+        // `responses_replay_value()`. Messages kinds, and every other dialect,
+        // leave the placeholder in place.
         ConversationItem::Discovery { item } => vec![rs::InputItem::EasyMessage(
             rs::EasyInputMessage {
                 r#type: rs::MessageType::Message,
@@ -811,36 +827,182 @@ fn content_parts_to_easy_input_content(parts: &[ContentPart]) -> rs::EasyInputCo
 /// route, or an admitted route with no deferred tool — emits `defer_loading: None`,
 /// which serializes to no key, so those routes stay byte-identical to the
 /// pre-lowering output (plan scope rule).
-fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
-    let admitted = req.search_admission.is_some_and(SearchAdmission::admitted);
-    let tools: Vec<rs::Tool> = req
-        .tools
+fn lowers_responses_defer(
+    admission: Option<SearchAdmission>,
+    tool_search: crate::ToolSearchMode,
+) -> bool {
+    // Responses `server` keeps the admission bit false so the client-shaped
+    // declaration is not emitted. Defer still lowers on that mode.
+    admission.is_some_and(SearchAdmission::admitted) || tool_search == crate::ToolSearchMode::Server
+}
+
+/// Function tools that reach the Responses `tools` array.
+/// Hosted-name collisions are dropped, then `defer_loading` is lowered.
+/// `log_collisions` is set only by [`build_responses_tools`], so a request
+/// that also asks whether that list carries `defer_loading` does not warn twice.
+fn member_wire_name(spec: &ToolSpec) -> String {
+    // Catalog key is `<server>__<tool>`. `qualify_mcp_tool_name` rejects `__`
+    // in either segment via `parse_mcp_qualified_name`, so this first-delimiter
+    // split is unambiguous on an admitted key.
+    spec.name
+        .split_once(crate::FLAT_TOOL_NAME_DELIMITER)
+        .map(|(_, tool)| tool.to_owned())
+        .unwrap_or_else(|| spec.name.clone())
+}
+
+fn namespace_member_param(spec: &ToolSpec, lowers_defer: bool) -> rs::NamespaceToolParamTool {
+    rs::NamespaceToolParamTool::Function(rs::FunctionToolParam {
+        name: member_wire_name(spec),
+        description: spec.description.clone(),
+        parameters: Some(spec.parameters.clone()),
+        strict: None,
+        defer_loading: (lowers_defer && spec.exposure == ToolExposure::Deferred).then_some(true),
+        r#async: None,
+        output_schema: None,
+        allowed_callers: None,
+    })
+}
+
+fn flat_function_tool(spec: &ToolSpec, lowers_defer: bool) -> rs::Tool {
+    rs::Tool::Function(rs::FunctionTool {
+        name: spec.name.clone(),
+        description: spec.description.clone(),
+        parameters: Some(spec.parameters.clone()),
+        strict: None,
+        defer_loading: (lowers_defer && spec.exposure == ToolExposure::Deferred).then_some(true),
+        r#async: None,
+        output_schema: None,
+        allowed_callers: None,
+    })
+}
+
+/// Namespaced specs are not judged by bare name. A catalog-key collision is a
+/// guard: selection already kept the member inside its namespace.
+fn hosted_name_collision(spec: &ToolSpec, hosted_tools: &[HostedTool]) -> bool {
+    let catalog_collision = hosted_tools.iter().any(|hosted| hosted.wire_name() == spec.name);
+    if spec.namespace.is_some() {
+        debug_assert!(
+            !catalog_collision,
+            "collision filter dropped a namespaced spec"
+        );
+        return false;
+    }
+    catalog_collision
+}
+
+fn emitted_responses_function_tools(
+    tools: &[ToolSpec],
+    hosted_tools: &[HostedTool],
+    admission: Option<SearchAdmission>,
+    tool_search: crate::ToolSearchMode,
+    log_collisions: bool,
+) -> Vec<rs::Tool> {
+    let lowers_defer = lowers_responses_defer(admission, tool_search);
+    let kept: Vec<&ToolSpec> = tools
         .iter()
-        .filter(|t| {
-            let collides = req.hosted_tools.iter().any(|h| h.wire_name() == t.name);
-            if collides {
+        .filter(|spec| {
+            let collides = hosted_name_collision(spec, hosted_tools);
+            if collides && log_collisions {
                 tracing::warn!(
-                    tool = %t.name,
+                    tool = %spec.name,
                     "dropping function tool that collides with a backend-hosted tool"
                 );
             }
             !collides
         })
-        .map(|t| {
-            rs::Tool::Function(rs::FunctionTool {
-                name: t.name.clone(),
-                description: t.description.clone(),
-                parameters: Some(t.parameters.clone()),
-                strict: None,
-                defer_loading: (admitted && t.exposure == ToolExposure::Deferred).then_some(true),
-                r#async: None,
-                output_schema: None,
-                allowed_callers: None,
-            })
-        })
         .collect();
+    let mut emitted_namespaces = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for spec in &kept {
+        if let Some(namespace) = &spec.namespace {
+            if !emitted_namespaces.insert(namespace.clone()) {
+                continue;
+            }
+            let members: Vec<&ToolSpec> = kept
+                .iter()
+                .copied()
+                .filter(|member| member.namespace.as_deref() == Some(namespace.as_str()))
+                .collect();
+            tracing::debug!(
+                namespace = %namespace,
+                members = members.len(),
+                "mcp namespace member count"
+            );
+            let server = namespace
+                .strip_prefix(crate::MCP_NAMESPACE_PREFIX)
+                .unwrap_or(namespace.as_str());
+            out.push(rs::Tool::Namespace(rs::NamespaceToolParam {
+                name: namespace.clone(),
+                description: crate::namespace_tools_description(server),
+                tools: members
+                    .iter()
+                    .map(|member| namespace_member_param(member, lowers_defer))
+                    .collect(),
+            }));
+        } else {
+            out.push(flat_function_tool(spec, lowers_defer));
+        }
+    }
+    out
+}
 
-    tools
+fn namespace_member_defers(tool: &rs::NamespaceToolParamTool) -> bool {
+    match tool {
+        rs::NamespaceToolParamTool::Function(function) => function.defer_loading == Some(true),
+        rs::NamespaceToolParamTool::Custom(custom) => custom.defer_loading == Some(true),
+    }
+}
+
+/// True when the emitted list, after the collision drop and the deferral
+/// lowering, contains `defer_loading: true` on a top-level function or on a
+/// namespace member.
+pub(super) fn emitted_list_carries_defer_loading(emitted: &[rs::Tool]) -> bool {
+    emitted.iter().any(|tool| match tool {
+        rs::Tool::Function(function) => function.defer_loading == Some(true),
+        rs::Tool::Namespace(namespace) => namespace.tools.iter().any(namespace_member_defers),
+        _ => false,
+    })
+}
+
+/// A namespaced tool on a request that is not marked Codex is a bug: selection
+/// sets `ToolSpec::namespace` only for an eligible Codex row, and the request
+/// writers copy that row's dialect.
+pub fn debug_assert_namespaced_tools_are_codex(req: &ConversationRequest) {
+    if req.tools.iter().any(|tool| tool.namespace.is_some()) {
+        debug_assert!(
+            req.responses_dialect == Some(crate::ResponsesReplayDialect::Codex),
+            "namespaced MCP tools require responses_dialect Codex"
+        );
+    }
+}
+
+fn request_emits_member_catalog_key(req: &ConversationRequest, name: &str) -> bool {
+    req.mcp_namespace_defer_eligible()
+        && req.tools.iter().any(|tool| {
+            tool.namespace.is_some() && tool.name == name && !hosted_name_collision(tool, &req.hosted_tools)
+        })
+}
+
+pub(super) fn server_declares_hosted_tool_search(
+    tools: &[ToolSpec],
+    hosted_tools: &[HostedTool],
+    admission: Option<SearchAdmission>,
+    tool_search: crate::ToolSearchMode,
+) -> bool {
+    let emitted =
+        emitted_responses_function_tools(tools, hosted_tools, admission, tool_search, false);
+    emitted_list_carries_defer_loading(&emitted)
+}
+
+fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
+    debug_assert_namespaced_tools_are_codex(req);
+    emitted_responses_function_tools(
+        &req.tools,
+        &req.hosted_tools,
+        req.search_admission,
+        req.tool_search,
+        true,
+    )
 }
 
 /// Every hosted tool as a raw JSON entry, which the sampler client splices into the serialized `tools` array.
@@ -866,8 +1028,9 @@ pub fn extra_tool_entries(hosted_tools: &[HostedTool]) -> Vec<serde_json::Value>
 /// `responses_tests::unadmitted_route_entries_stay_byte_identical`.
 ///
 /// This is the one place the declaration is assembled for a route, which is why ruling
-/// `map/RULINGS-o1o5.md` §D5 puts the `execution` choice here. It is
-/// `ToolSearchExecution::Client` and it must stay so: the live strict row `gpt-5.6-sol` (Azure
+/// `map/RULINGS-o1o5.md` §D5 puts the `execution` choice here. The admitted
+/// (non-`Server`) branch is `ToolSearchExecution::Client` and it must stay so:
+/// the live strict row `gpt-5.6-sol` (Azure
 /// through the proxy) answers `execution: "server"` with **400** whenever the entry carries a
 /// `description` or `parameters`, and `tool_search_declaration_entry` emits both, so an
 /// `execution: Server` pairing below would 400 every request on that row, and no type prevents
@@ -913,7 +1076,22 @@ pub fn extra_tool_entries(hosted_tools: &[HostedTool]) -> Vec<serde_json::Value>
 pub fn extra_tool_entries_for_route(
     hosted_tools: &[HostedTool],
     admission: Option<SearchAdmission>,
+    tool_search: crate::ToolSearchMode,
+    tools: &[ToolSpec],
 ) -> Vec<serde_json::Value> {
+    // Responses `server` emits the bare declaration when the emitted function
+    // list carries `defer_loading`. The admission bit stays false so this is
+    // not the client shape. Zero deferred tools: hosted entries only.
+    if tool_search == crate::ToolSearchMode::Server {
+        let declaration = server_declares_hosted_tool_search(
+            tools,
+            hosted_tools,
+            admission,
+            tool_search,
+        )
+        .then(hosted_tool_search_declaration);
+        return extra_tool_entries_with_declaration(hosted_tools, declaration);
+    }
     if !admission.is_some_and(SearchAdmission::admitted) {
         return extra_tool_entries_with_declaration(hosted_tools, None);
     }
@@ -926,6 +1104,59 @@ pub fn extra_tool_entries_for_route(
             TOOL_SEARCH_DEFAULT_LIMIT,
         )),
     )
+}
+
+/// Exactly `{"type":"tool_search"}`.
+///
+/// Do not build this with [`tool_search_declaration_entry`] and
+/// `ToolSearchExecution::Server`. That builder always adds `description` and
+/// `parameters`, and a server entry carrying either is the measured 400.
+pub(super) fn hosted_tool_search_declaration() -> serde_json::Value {
+    serde_json::json!({ "type": TOOL_SEARCH_DECLARATION_TYPE })
+}
+
+/// Serialized Responses body: typed `CreateResponse` plus the hosted-tool
+/// channel, with a `tool_search` declaration hoisted to `tools[0]`.
+///
+/// The hoist matches `splice_extra_tool_entries` (`xai-grok-sampler` client)
+/// and the Selected-plan rebuild in `native_search_history::checked_responses`.
+/// First-party hosted 200s have put this entry last; `tools[0]` is what this
+/// tree emits and is unproven on a live hosted POST until hs-live.
+pub(super) fn responses_route_body(req: &ConversationRequest) -> serde_json::Value {
+    let mut body = serde_json::to_value(rs::CreateResponse::from(req))
+        .expect("CreateResponse serializes");
+    let extras =
+        extra_tool_entries_for_route(
+            &req.hosted_tools,
+            req.search_admission,
+            req.tool_search,
+            &req.tools,
+        );
+    splice_responses_extra_tools(&mut body, extras);
+    body
+}
+
+/// Same partition as the sampler splice: `type == tool_search` at index 0,
+/// every other extra entry appended.
+pub fn splice_responses_extra_tools(
+    request_body: &mut serde_json::Value,
+    entries: Vec<serde_json::Value>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let (declarations, hosted): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
+        entry.get("type").and_then(serde_json::Value::as_str) == Some(TOOL_SEARCH_DECLARATION_TYPE)
+    });
+    if let Some(tools) = request_body.get_mut("tools").and_then(|v| v.as_array_mut()) {
+        tools.splice(0..0, declarations);
+        tools.extend(hosted);
+        return;
+    }
+    let tools = serde_json::Value::Array(declarations.into_iter().chain(hosted).collect());
+    if let Some(object) = request_body.as_object_mut() {
+        object.insert("tools".to_owned(), tools);
+    }
 }
 
 // ─── Hosted `tool_search` declaration ───────────────────────────────────────
@@ -1308,4 +1539,21 @@ pub(super) fn extra_tool_entries_with_declaration(
         });
     }
     entries
+}
+
+#[cfg(test)]
+mod member_wire_name_tests {
+    use super::*;
+
+    #[test]
+    fn member_wire_name_splits_a_valid_catalog_key() {
+        let spec = ToolSpec {
+            name: "foo__bar".into(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::Immediate,
+            namespace: None,
+        };
+        assert_eq!(member_wire_name(&spec), "bar");
+    }
 }

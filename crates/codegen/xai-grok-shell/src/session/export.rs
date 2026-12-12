@@ -108,6 +108,14 @@ pub struct ExportedMetadata {
     /// `ClearTitle` writes `Some(false)` so a merge-style backend drops a prior pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_is_manual: Option<bool>,
+    /// Persisted session form latch (`kp-u4`, Ruling 8.1); omitted when `None`.
+    #[serde(
+        rename = "nativeFormLatch",
+        alias = "native_form_latch",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
 }
 
 impl ExportedMetadata {
@@ -128,6 +136,7 @@ impl ExportedMetadata {
             fork_context_source: None,
             subagent_depth: None,
             title_is_manual: summary.manual_title_opt().is_some().then_some(true),
+            native_form_latch: summary.native_form_latch,
         }
     }
 }
@@ -330,11 +339,66 @@ mod from_summary_tests {
             fork_context_source: None,
             subagent_depth: None,
             title_is_manual: Some(true),
+            native_form_latch: None,
         };
         let json = serde_json::to_value(&meta).unwrap();
         assert_eq!(json.get("title_is_manual"), Some(&serde_json::json!(true)));
         let back: ExportedMetadata = serde_json::from_value(json).unwrap();
         assert_eq!(back.title_is_manual, Some(true));
         assert_eq!(back.title.as_deref(), Some("Pinned"));
+    }
+
+    #[test]
+    fn native_form_latch_omitted_when_none_and_serialized_camel_case_when_some() {
+        use crate::session::persistence::NativeFormLatch;
+
+        let info = Info {
+            id: acp::SessionId::new("export-latch"),
+            cwd: "/tmp".into(),
+        };
+        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
+        summary.native_form_latch = None;
+
+        let meta_none = ExportedMetadata::from_summary(&summary);
+        assert_eq!(meta_none.native_form_latch, None);
+        let json_none = serde_json::to_value(&meta_none).unwrap();
+        assert!(
+            json_none.get("nativeFormLatch").is_none(),
+            "None native_form_latch must be omitted: {json_none}"
+        );
+        assert!(json_none.get("native_form_latch").is_none());
+
+        let latch = NativeFormLatch {
+            d2_sent_since_cut: true,
+            thinking_cut_after_item: Some(4),
+        };
+        summary.native_form_latch = Some(latch);
+        let meta_some = ExportedMetadata::from_summary(&summary);
+        assert_eq!(meta_some.native_form_latch, Some(latch));
+        let json_some = serde_json::to_value(&meta_some).unwrap();
+        assert_eq!(
+            json_some.get("nativeFormLatch"),
+            Some(&serde_json::json!({
+                "d2_sent_since_cut": true,
+                "thinking_cut_after_item": 4
+            }))
+        );
+        assert!(json_some.get("native_form_latch").is_none());
+
+        let round_tripped: ExportedMetadata = serde_json::from_value(json_some).unwrap();
+        assert_eq!(round_tripped.native_form_latch, Some(latch));
+
+        let alias_json = serde_json::json!({
+            "cwd": "/tmp",
+            "native_form_latch": { "d2_sent_since_cut": false }
+        });
+        let from_alias: ExportedMetadata = serde_json::from_value(alias_json).unwrap();
+        assert_eq!(
+            from_alias.native_form_latch,
+            Some(NativeFormLatch {
+                d2_sent_since_cut: false,
+                thinking_cut_after_item: None,
+            })
+        );
     }
 }

@@ -2479,6 +2479,8 @@ mod tests {
                 supports_search_tool: true,
                 has_searchable_tools: true,
             }),
+            xai_grok_sampling_types::ToolSearchMode::Off,
+            &[],
         );
         let declaration = entries
             .iter()

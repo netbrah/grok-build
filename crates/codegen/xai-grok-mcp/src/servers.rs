@@ -460,6 +460,9 @@ pub struct McpState {
     init_owner: std::sync::Weak<()>,
     init_signal: std::sync::Arc<tokio::sync::Notify>,
     generation: Generation,
+    /// Bumped on connect, reconnect, `tools/list_changed`, and disconnect.
+    /// Drop notices fire once per value, not once per request.
+    tool_catalog_generation: u64,
     event_writer: xai_grok_session_events::EventWriter,
     /// Sender wired by the session actor to its `StatusDispatcher` task.
     /// Intentionally `None` in subagent-pool / shared-pool snapshots ([`SharedMcpPool`]), where the **parent** session owns the notification flow.
@@ -494,6 +497,7 @@ impl McpState {
             init_owner: std::sync::Weak::new(),
             init_signal: std::sync::Arc::new(tokio::sync::Notify::new()),
             generation: Generation::current(),
+            tool_catalog_generation: 1,
             event_writer: xai_grok_session_events::EventWriter::noop(),
             client_event_tx: None,
             elicitation_job_tx: None,
@@ -678,6 +682,19 @@ impl McpState {
 
     pub fn current_generation(&self) -> Generation {
         self.generation.clone()
+    }
+
+    /// The MCP tool-list generation. Starts at 1. `0` is reserved for an
+    /// unstamped candidate snapshot.
+    #[must_use]
+    pub fn tool_catalog_generation(&self) -> u64 {
+        self.tool_catalog_generation
+    }
+
+    /// Connect, reconnect, `tools/list_changed`, and disconnect each advance
+    /// this counter even when the tool bytes are unchanged.
+    pub fn note_tool_catalog_changed(&mut self) {
+        self.tool_catalog_generation = self.tool_catalog_generation.saturating_add(1);
     }
 
     /// Forgets every piece of per-server state, so a removed or changed server leaves nothing stale behind.
@@ -4559,6 +4576,7 @@ impl McpClient {
             }
         }
 
+        mcp_state.lock().await.note_tool_catalog_changed();
         Ok(registrations)
     }
 

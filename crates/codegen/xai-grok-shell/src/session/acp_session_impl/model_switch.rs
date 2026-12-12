@@ -115,6 +115,7 @@ impl SessionActor {
         let row_supports_search_tool = self
             .models_manager
             .model_supports_search_tool(&sampling_config.model);
+        let row_tool_search = self.models_manager.model_tool_search(&sampling_config.model);
         let replacement_config = xai_grok_sampling_types::SamplingConfig {
             base_url: sampling_config.base_url.clone(),
             mtls_cert_dir: sampling_config.mtls_cert_dir.clone(),
@@ -144,11 +145,20 @@ impl SessionActor {
             disable_parallel_tool_use: sampling_config.disable_parallel_tool_use,
             tool_cache_breakpoint: sampling_config.tool_cache_breakpoint,
             supports_search_tool: row_supports_search_tool,
+            tool_search: row_tool_search,
+            tool_search_variants: sampling_config.tool_search_variants.clone(),
             // MGW F1 (apex-ayl.115): the config-selected server-tool
             // surface rides the sampler carrier (F2 carrier precedent).
             server_tools: sampling_config.server_tools.clone(),
             mcp_servers: sampling_config.mcp_servers.clone(),
             mcp_toolset_server: sampling_config.mcp_toolset_server.clone(),
+            responses_dialect: Some(
+                xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
+                    self.models_manager
+                        .model_family(&sampling_config.model)
+                        .as_deref(),
+                ),
+            ),
         };
         let existing = self.chat_state_handle.get_credentials().await;
         let session_key = self
@@ -409,6 +419,12 @@ impl SessionActor {
         cfg.supports_search_tool = self
             .models_manager
             .model_supports_search_tool(cfg.model.as_str());
+        cfg.responses_dialect = Some(
+            xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
+                self.models_manager.model_family(cfg.model.as_str()).as_deref(),
+            ),
+        );
+        cfg.tool_search_variants = self.models_manager.model_tool_search_variants(&cfg.model);
         #[cfg(test)]
         {
             let updated = EFFORT_PAIR_PROBE.with(|probe| probe.borrow_mut().take());
@@ -464,6 +480,8 @@ impl SessionActor {
                         reasoning_effort: Some(cfg.reasoning_effort),
                         ultra_wire_effort: Some(cfg.ultra_wire_effort),
                         supports_search_tool: Some(cfg.supports_search_tool),
+                        responses_dialect: Some(cfg.responses_dialect),
+                        tool_search_variants: Some(cfg.tool_search_variants),
                         ..Default::default()
                     },
                 )

@@ -145,11 +145,18 @@ pub(crate) fn chat_state_sampling_config(
         disable_parallel_tool_use: sampling_config.disable_parallel_tool_use,
         tool_cache_breakpoint: sampling_config.tool_cache_breakpoint,
         supports_search_tool: models_manager.model_supports_search_tool(&sampling_config.model),
+        tool_search: models_manager.model_tool_search(&sampling_config.model),
+        tool_search_variants: sampling_config.tool_search_variants.clone(),
         // MGW F1 (apex-ayl.115): the config-selected server-tool surface
         // rides the sampler carrier (F2 carrier precedent).
         server_tools: sampling_config.server_tools.clone(),
         mcp_servers: sampling_config.mcp_servers.clone(),
         mcp_toolset_server: sampling_config.mcp_toolset_server.clone(),
+        responses_dialect: Some(
+            xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
+                sampling_config.model_family.as_deref(),
+            ),
+        ),
     }
 }
 /// Prefer the model-resolved config; the separate argument remains for legacy spawn call sites.
@@ -3422,6 +3429,8 @@ mod boot_search_admission_tests {
             description: Some("a tool".to_owned()),
             parameters: serde_json::json!({ "type": "object" }),
             exposure: xai_grok_sampling_types::ToolExposure::default(),
+
+            namespace: None,
         }]
     }
 
@@ -3466,6 +3475,8 @@ mod boot_search_admission_tests {
         let entries = xai_grok_sampling_types::extra_tool_entries_for_route(
             &request.hosted_tools,
             request.search_admission,
+            request.tool_search,
+            &request.tools,
         );
         assert_eq!(
             entries
@@ -3530,6 +3541,8 @@ mod boot_search_admission_tests {
                 serde_json::to_string(&xai_grok_sampling_types::extra_tool_entries_for_route(
                     &request.hosted_tools,
                     request.search_admission,
+                    request.tool_search,
+                    &request.tools,
                 ))
                 .expect("entries serialize");
             assert!(

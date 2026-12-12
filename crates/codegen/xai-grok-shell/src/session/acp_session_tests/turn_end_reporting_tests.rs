@@ -1189,6 +1189,7 @@ fn register_snapshot_fixture(
         description: Some(tool.description.into()),
         parameters: schema.clone(),
         exposure: xai_grok_sampling_types::ToolExposure::Immediate,
+        namespace: None,
     };
     actor
         .agent
@@ -1251,6 +1252,8 @@ async fn fork_snapshot_and_children_exclude_registered_mcp() {
             description: Some("Return your final answer as JSON matching the required schema. Call this exactly once, at the end.".into()),
             parameters: serde_json::json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}),
             exposure: ToolExposure::Immediate,
+
+            namespace: None,
         };
         for (flag, is_subagent) in [(true, true), (false, true), (true, false), (false, false)] {
             let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("snapshot-child")]).await.unwrap();

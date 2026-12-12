@@ -59,6 +59,7 @@ mod tests {
             fork_context_source: None,
             subagent_depth: None,
             title_is_manual: None,
+            native_form_latch: None,
         };
 
         let sync = RemoteSync::new(
