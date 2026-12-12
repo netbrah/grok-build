@@ -1523,6 +1523,29 @@ async fn latch_safety_s2_resident_rename_closed_actor_get_fails_errors_without_w
     assert!(result.is_err(), "the unreadable remote latch must surface as an error");
 }
 
+/// R5-N4: the unpin counterpart of the rename get-fail test. With a closed actor channel and an unreadable remote
+/// latch, unpin sends no metadata write and errors.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_s2_resident_unpin_closed_actor_get_fails_errors_without_write() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-s2-unpin-getfail";
+    let info = latch_safety_seed(cwd, "latch-safety-s2-unpin-getfail", true).await;
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, true);
+    fx.mock.fail_get(info.id.0.as_ref());
+    let result = drive_reset(&fx.agent, info.id.0.as_ref(), cwd, serde_json::json!({})).await;
+    let sid = info.id.0.as_ref();
+    println!("LATCH_SAFETY_S2_UNPIN_GETFAIL saves={} upserts={} err={}", fx.mock.save_count(sid), fx.mock.upsert_count(sid), result.is_err());
+    assert_eq!((fx.mock.save_count(sid), fx.mock.upsert_count(sid)), (0, 0));
+    assert!(result.is_err(), "the unreadable remote latch must surface as an error");
+}
+
 /// R-lrs-r1 pin (green before and after): Local storage keeps the direct path, so the local latch is what is sent.
 #[tokio::test]
 #[serial_test::serial]
