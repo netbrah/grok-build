@@ -1220,6 +1220,7 @@ pub(crate) mod tests {
         save_calls: Vec<RecordedSaveCall>,
         upsert_calls: Vec<RecordedUpsertCall>,
         holds: std::collections::HashMap<(MockRoute, String), MockHold>,
+        get_faults: std::collections::HashSet<String>,
     }
 
     /// A backend write route the latch replace-safety tests can hold.
@@ -1407,6 +1408,13 @@ pub(crate) mod tests {
     ) -> axum::response::Response {
         use axum::response::IntoResponse;
         let inner = state.inner.lock().unwrap();
+        if inner.get_faults.contains(&id) {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": "injected load failure" })),
+            )
+                .into_response();
+        }
         let Some(stored) = inner.sessions.get(&id) else {
             return (
                 axum::http::StatusCode::NOT_FOUND,
@@ -1554,6 +1562,16 @@ pub(crate) mod tests {
             if let Some(hold) = hold {
                 hold.gate.close();
             }
+        }
+
+        /// Makes every GET /sessions/{id}/data for `session_id` fail with 500.
+        pub(crate) fn fail_get(&self, session_id: &str) {
+            self.state
+                .inner
+                .lock()
+                .unwrap()
+                .get_faults
+                .insert(session_id.to_owned());
         }
 
         /// Stores remote metadata for `session_id` as if an earlier writer had put it there.
