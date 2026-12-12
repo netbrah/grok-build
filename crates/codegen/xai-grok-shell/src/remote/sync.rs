@@ -198,6 +198,17 @@ async fn do_flush(
     }
 }
 
+/// Re-posts the live metadata once a late fork registration has finished. A failure only warns (documented residual).
+async fn reupsert_after_late_registration(
+    client: &BackendClient,
+    session_id: &str,
+    metadata: &ExportedMetadata,
+) {
+    if let Err(e) = client.upsert_session(session_id, metadata, &agent_id()).await {
+        tracing::warn!(error = %e, "Writeback: failed to re-upsert after late fork registration");
+    }
+}
+
 async fn sync_task(
     session_id: String,
     mut metadata: ExportedMetadata,
@@ -233,15 +244,18 @@ async fn sync_task(
         };
         let Some(msg) = next else {
             late_registration = None;
-            if let Err(e) = client
-                .upsert_session(&session_id, &metadata, &agent_id())
-                .await
-            {
-                tracing::warn!(error = %e, "Writeback: failed to re-upsert after late fork registration");
-            }
+            reupsert_after_late_registration(&client, &session_id, &metadata).await;
             continue;
         };
-        let Some(msg) = msg else { break };
+        let Some(msg) = msg else {
+            // R-lrs-f1: the FIFO closed while the late fork registration PUT is still in flight. Stay alive until it
+            // resolves and re-upsert, or the stale copy-time PUT can land last and drop the live latch.
+            if let Some(mut done) = late_registration.take() {
+                crate::remote::fork_barrier::finished(&mut done).await;
+                reupsert_after_late_registration(&client, &session_id, &metadata).await;
+            }
+            break;
+        };
         match msg {
             SyncMsg::Queue(n) => {
                 if pending.len() >= MAX_PENDING {
