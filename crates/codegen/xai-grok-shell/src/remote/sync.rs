@@ -183,8 +183,43 @@ async fn sync_task(
     mut rx: mpsc::UnboundedReceiver<SyncMsg>,
 ) {
     let mut pending: Vec<acp::SessionNotification> = Vec::new();
+    // A fork child writes only after its fork registration lands; if the bounded wait expires, the live metadata
+    // is re-upserted once the late registration finishes (remote/fork_barrier.rs)
+    let mut late_registration = match crate::remote::fork_barrier::wait(
+        &session_id,
+        crate::remote::fork_barrier::REGISTRATION_WAIT,
+    )
+    .await
+    {
+        crate::remote::fork_barrier::Wait::Clear => None,
+        crate::remote::fork_barrier::Wait::Expired(done) => {
+            tracing::warn!(
+                session_id = %session_id,
+                "Writeback: fork registration still pending; syncing now and re-upserting after it lands"
+            );
+            Some(done)
+        }
+    };
 
-    while let Some(msg) = rx.recv().await {
+    loop {
+        let next = match late_registration.as_mut() {
+            Some(done) => tokio::select! {
+                () = crate::remote::fork_barrier::finished(done) => None,
+                msg = rx.recv() => Some(msg),
+            },
+            None => Some(rx.recv().await),
+        };
+        let Some(msg) = next else {
+            late_registration = None;
+            if let Err(e) = client
+                .upsert_session(&session_id, &metadata, &agent_id())
+                .await
+            {
+                tracing::warn!(error = %e, "Writeback: failed to re-upsert after late fork registration");
+            }
+            continue;
+        };
+        let Some(msg) = msg else { break };
         match msg {
             SyncMsg::Queue(n) => {
                 if pending.len() >= MAX_PENDING {
