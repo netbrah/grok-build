@@ -1836,6 +1836,9 @@ struct SessionPersistence {
     pending_notification: Option<acp::SessionNotification>,
     rx: mpsc::UnboundedReceiver<PersistenceMsg>,
     remote_sync: Option<RemoteSync>,
+    /// Latch replace-safety D1: the last native form latch whose disk write failed (None once disk holds it).
+    /// Retried on the next flush and overlaid on the disk summary at the writeback upgrade.
+    unpersisted_native_form_latch: Option<NativeFormLatch>,
     /// True only for sessions created this run (not resumed); gates the writeback backfill so a resumed, already-synced session isn't re-sent.
     created_fresh: bool,
     /// WebSocket-based relay sync for real-time session sharing.
@@ -2091,19 +2094,35 @@ impl SessionPersistence {
     /// Enable writeback for a session created `Local` before settings resolved.
     /// Build the sync and (for a fresh session) backfill its local-only history.
     /// No-op once syncing, so a repeat upgrade is harmless.
+    /// D1: retry a native form latch disk write that failed earlier (best-effort; stays pending on failure).
+    async fn retry_native_form_latch_write(&mut self) {
+        let Some(latch) = self.unpersisted_native_form_latch else {
+            return;
+        };
+        match self.storage.update_native_form_latch(&self.info, latch).await {
+            Ok(()) => self.unpersisted_native_form_latch = None,
+            Err(e) => tracing::warn!(?e, "native form latch disk write retry failed"),
+        }
+    }
+
     async fn upgrade_to_writeback(&mut self, auth_manager: Arc<xai_grok_login::AuthManager>) {
         if self.remote_sync.is_some() {
             return;
         }
         // Flush the merge-pending notification so the backfill re-reads it.
         let _ = self.flush_pending().await;
-        let persisted = match self.storage.load_session(&self.info).await {
+        let mut persisted = match self.storage.load_session(&self.info).await {
             Ok(persisted) => persisted,
             Err(error) => {
                 tracing::warn!(%error, "writeback upgrade: failed to load session for backfill");
                 return;
             }
         };
+        // D1: the disk summary misses a latch whose write failed; the sync must start from the in-memory one.
+        if let Some(latch) = self.unpersisted_native_form_latch {
+            persisted.summary.native_form_latch = Some(latch);
+            persisted.summary.native_form_latch_raw = None;
+        }
         let remote_sync = match init_remote_sync(
             &persisted.summary,
             StorageMode::Writeback,
@@ -2225,6 +2244,7 @@ impl SessionPersistence {
     /// Flush any pending merged ACP notification to disk and remote sync.
     /// A no-op drain must not clear the disk-full latch.
     async fn flush_pending(&mut self) -> io::Result<()> {
+        self.retry_native_form_latch_write().await;
         let result = match self.drain_pending().await {
             Ok(()) => Ok(()),
             // JSONL reached the page cache; `write_update` already dirtied updates so the barrier sync retries fsync
@@ -2606,8 +2626,12 @@ impl SessionPersistence {
                     }
                 }
                 PersistenceMsg::NativeFormLatch(latch) => {
-                    if let Err(e) = self.storage.update_native_form_latch(&self.info, latch).await {
-                        tracing::warn!(?e, "failed to write native form latch");
+                    match self.storage.update_native_form_latch(&self.info, latch).await {
+                        Ok(()) => self.unpersisted_native_form_latch = None,
+                        Err(e) => {
+                            tracing::warn!(?e, "failed to write native form latch; retrying on the next flush");
+                            self.unpersisted_native_form_latch = Some(latch);
+                        }
                     }
                     if let Some(sync) = &self.remote_sync {
                         sync.set_native_form_latch(latch);
@@ -3300,6 +3324,7 @@ pub(crate) async fn new(
     tokio::task::spawn(async move {
         let _legacy_sync_registration = legacy_sync_registration;
         let persistence = SessionPersistence {
+            unpersisted_native_form_latch: None,
             info: info_clone,
             storage: storage.clone(),
             pending_notification: None,
@@ -3432,6 +3457,7 @@ pub(crate) async fn new_with_explicit_dir(
     tokio::task::spawn(async move {
         let _legacy_sync_registration = legacy_sync_registration;
         let persistence = SessionPersistence {
+            unpersisted_native_form_latch: None,
             info: info_clone,
             storage: storage.clone(),
             pending_notification: None,
@@ -3602,6 +3628,7 @@ pub(crate) async fn load_light(
             summary_gen.mark_done();
         }
         let persistence = SessionPersistence {
+            unpersisted_native_form_latch: None,
             info: loaded_info,
             storage: storage.clone(),
             pending_notification: None,

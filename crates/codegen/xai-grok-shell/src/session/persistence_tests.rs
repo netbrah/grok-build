@@ -45,6 +45,7 @@ fn test_actor_inner(
     }
     let task = tokio::spawn(
         SessionPersistence {
+            unpersisted_native_form_latch: None,
             info,
             storage,
             pending_notification: None,
@@ -2585,8 +2586,8 @@ async fn latch_safety_harness_actor_pause_and_failing_latch_write() {
     assert_eq!(failures_left.load(Ordering::SeqCst), 0);
     assert_eq!(
         storage.load_session(&info).await.unwrap().summary.native_form_latch,
-        before,
-        "the injected failure must leave the disk latch unchanged"
+        Some(latch),
+        "the injected failure was consumed and the flush's D1 retry wrote the latch"
     );
 
     actor
