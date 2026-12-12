@@ -2091,9 +2091,6 @@ impl SessionPersistence {
         }
     }
 
-    /// Enable writeback for a session created `Local` before settings resolved.
-    /// Build the sync and (for a fresh session) backfill its local-only history.
-    /// No-op once syncing, so a repeat upgrade is harmless.
     /// D1: retry a native form latch disk write that failed earlier (best-effort; stays pending on failure).
     async fn retry_native_form_latch_write(&mut self) {
         let Some(latch) = self.unpersisted_native_form_latch else {
@@ -2105,6 +2102,9 @@ impl SessionPersistence {
         }
     }
 
+    /// Enable writeback for a session created `Local` before settings resolved.
+    /// Build the sync and (for a fresh session) backfill its local-only history.
+    /// No-op once syncing, so a repeat upgrade is harmless.
     async fn upgrade_to_writeback(&mut self, auth_manager: Arc<xai_grok_login::AuthManager>) {
         if self.remote_sync.is_some() {
             return;
@@ -2941,6 +2941,14 @@ impl SessionPersistence {
         }
 
         let _ = self.flush_pending().await;
+        // R-lrs-d1: a latch whose disk write still fails at exit is lost on restart (documented residual).
+        if let Some(latch) = self.unpersisted_native_form_latch {
+            tracing::warn!(
+                session_id = %self.info.id,
+                ?latch,
+                "native form latch never reached disk before the persistence actor exited; it is lost on restart"
+            );
+        }
     }
 
     async fn copy_session_dir_to_memory(&self) -> anyhow::Result<SessionStateCopy> {
