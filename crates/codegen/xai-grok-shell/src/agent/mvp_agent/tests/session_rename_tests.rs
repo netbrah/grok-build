@@ -858,3 +858,159 @@ async fn reset_already_auto_is_idempotent_and_skips_persistence_msg() {
     assert_eq!(summary.display_title(), "Auto");
     assert!(!summary.title_is_manual);
 }
+
+/// Latch replace-safety R1 fixture: a writeback agent whose resident session is driven by a stand-in persistence
+/// actor that forwards ManualTitleRenamed/ResetTitleToAuto to a real RemoteSync, exactly as persistence.rs does.
+/// The RemoteSync holds the live latch; the disk summary holds a stale one (None). The backend is the loopback mock.
+struct LatchSafetyResident {
+    agent: crate::agent::mvp_agent::MvpAgent,
+    mock: crate::remote::pull::tests::MockBackendServer,
+    sync: crate::remote::sync::RemoteSync,
+    live: crate::session::persistence::NativeFormLatch,
+    _backend_url: EnvGuard,
+    _auth_dir: tempfile::TempDir,
+}
+
+async fn latch_safety_resident(info: &Info) -> LatchSafetyResident {
+    use crate::agent::config::Config as AgentConfig;
+    use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+    use crate::session::export::ExportedMetadata;
+    use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
+
+    let storage = JsonlStorageAdapter::new();
+    let mut summary = storage.load_summary(info).await.unwrap();
+    summary.native_form_latch = None;
+    storage.write_summary_sync(info, &summary).unwrap();
+
+    let mock = crate::remote::pull::tests::MockBackendServer::start().await;
+    let backend_url = EnvGuard::set("GROK_CODE_BACKEND_URL", mock.url());
+    let auth_dir = tempfile::tempdir().unwrap();
+    let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+    let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = crate::agent::mvp_agent::MvpAgent::new(
+        GatewaySender::new(gateway_tx),
+        &AgentConfig::default(),
+        auth_manager.clone(),
+        None,
+        None,
+    )
+    .expect("valid test config");
+    agent
+        .storage_mode
+        .set(crate::config::StorageMode::Writeback);
+    assert!(agent.is_writeback_storage());
+    assert!(agent.current_auth().is_some_and(|a| !a.is_zdr_team()));
+
+    let sync = crate::remote::sync::RemoteSync::new(
+        info.id.to_string(),
+        ExportedMetadata::from_summary(&summary),
+        crate::remote::BackendClient::with_base_url(mock.url()).with_auth_manager(auth_manager),
+    );
+    let live = crate::session::persistence::NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(3),
+    };
+    sync.set_native_form_latch(live);
+    let sid = info.id.to_string();
+    assert!(
+        mock.wait_until(std::time::Duration::from_secs(5), |m| m.save_count(&sid) == 1)
+            .await,
+        "the live latch reaches the backend before the operation"
+    );
+
+    let (persistence_tx, mut persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+    let actor_sync = sync.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = persistence_rx.recv().await {
+            match msg {
+                PersistenceMsg::ManualTitleRenamed(title) => actor_sync.set_manual_title(title),
+                PersistenceMsg::ResetTitleToAuto => actor_sync.clear_title(),
+                _ => {}
+            }
+        }
+    });
+    let mut handle = make_test_handle("test-model", false, None);
+    handle.persistence_tx = persistence_tx;
+    handle.info = info.clone();
+    agent.insert_resident(&info.id, handle);
+
+    LatchSafetyResident {
+        agent,
+        mock,
+        sync,
+        live,
+        _backend_url: backend_url,
+        _auth_dir: auth_dir,
+    }
+}
+
+/// Asserts the R1 contract after one resident operation: exactly one metadata post (the actor's save+upsert pair),
+/// every metadata-bearing write carries the live latch, and the backend ends with it.
+async fn assert_one_actor_post_with_live_latch(fx: &LatchSafetyResident, sid: &str, op: &str) {
+    assert!(
+        fx.mock
+            .wait_until(std::time::Duration::from_secs(5), |m| {
+                m.save_count(sid) >= 2 && m.upsert_count(sid) >= 1
+            })
+            .await,
+        "{op}: the actor's save+upsert must land"
+    );
+    // Let any further writer land before counting.
+    let _ = fx
+        .mock
+        .wait_until(std::time::Duration::from_millis(300), |m| m.save_count(sid) >= 3)
+        .await;
+    let (saves, upserts) = fx.mock.metadata_latches_since(sid, 1, 0);
+    let live = Some(serde_json::to_value(fx.live).unwrap());
+    println!("LATCH_SAFETY_R1 op={op} saves={saves:?} upserts={upserts:?}");
+    assert_eq!(
+        (saves.len(), upserts.len()),
+        (1, 1),
+        "{op}: exactly one metadata post (the actor's save+upsert), got saves={saves:?} upserts={upserts:?}"
+    );
+    assert!(
+        saves.iter().chain(upserts.iter()).all(|l| *l == live),
+        "{op}: every metadata-bearing write must carry the live latch {live:?}, got saves={saves:?} upserts={upserts:?}"
+    );
+    assert_eq!(fx.mock.stored_latch(sid), live, "{op}: backend ends with the live latch");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r1_resident_rename_posts_once_from_actor_with_live_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r1-rename";
+    let info = Info {
+        id: acp::SessionId::new("latch-safety-r1-rename"),
+        cwd: cwd.to_owned(),
+    };
+    seed_session(&info).await;
+    let fx = latch_safety_resident(&info).await;
+    drive_rename(&fx.agent, info.id.0.as_ref(), "R1 manual", cwd)
+        .await
+        .expect("rename must succeed");
+    assert_one_actor_post_with_live_latch(&fx, info.id.0.as_ref(), "rename").await;
+    drop(fx.sync);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r1_resident_unpin_posts_once_from_actor_with_live_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r1-unpin";
+    let info = Info {
+        id: acp::SessionId::new("latch-safety-r1-unpin"),
+        cwd: cwd.to_owned(),
+    };
+    seed_session(&info).await;
+    JsonlStorageAdapter::new()
+        .update_session_title(&info, "Pinned".into())
+        .await
+        .unwrap();
+    let fx = latch_safety_resident(&info).await;
+    drive_reset(&fx.agent, info.id.0.as_ref(), cwd, serde_json::json!({}))
+        .await
+        .expect("unpin must succeed");
+    assert_one_actor_post_with_live_latch(&fx, info.id.0.as_ref(), "unpin").await;
+    drop(fx.sync);
+}
