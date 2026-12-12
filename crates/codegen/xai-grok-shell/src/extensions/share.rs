@@ -114,15 +114,11 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
     // The `save_session_data` call may fail with 413 for very large sessions; that is acceptable because the data is already in cloud storage
     let client = BackendClient::new().with_auth_manager(agent.auth_manager.clone());
     let agent_id = agent_id();
-    // Dormant writeback session (latch replace-safety R2/R3, Ruling R-8.1a): carry the remote latch through
-    // instead of replacing it with the local copy. A failed remote read sends no metadata write and errors out.
-    // Resident sessions without a RemoteSync and Local-storage sessions have no live remote writer and keep the
-    // direct path unchanged.
-    let carried = if agent.is_writeback_storage()
-        && agent
-            .resident_handle(&acp::SessionId::new(request.session_id.clone()))
-            .is_none()
-    {
+    // Writeback session reaching the direct path (latch replace-safety R2/R3 and R-lrs-r1, Ruling R-8.1a): a
+    // dormant session, or a resident one whose actor channel closed or has no RemoteSync, must not post its disk
+    // copy. Carry the remote latch through instead; a failed remote read sends no metadata write and errors out.
+    // Only Local storage keeps the direct disk path (ZDR teams were rejected above).
+    let carried = if agent.is_writeback_storage() {
         let body = crate::remote::latch_carry::metadata_with_remote_latch(
             &client,
             &request.session_id,
