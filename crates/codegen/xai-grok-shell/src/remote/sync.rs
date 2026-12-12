@@ -453,6 +453,24 @@ mod tests {
         drop(held);
     }
 
+    /// N2: applying a live latch drops a carried raw latch, so the two never both serialize under `nativeFormLatch`.
+    #[test]
+    fn apply_native_form_latch_clears_the_raw_passthrough() {
+        let summary = test_summary("sync-latch-raw-clear", None);
+        let mut metadata = ExportedMetadata::from_summary(&summary);
+        metadata.native_form_latch_raw = Some(serde_json::json!({ "unexpected": "shape" }));
+        apply_native_form_latch(
+            &mut metadata,
+            NativeFormLatch {
+                d2_sent_since_cut: true,
+                thinking_cut_after_item: None,
+            },
+        );
+        assert!(metadata.native_form_latch.is_some() && metadata.native_form_latch_raw.is_none());
+        let text = serde_json::to_string(&metadata).unwrap();
+        assert_eq!(text.matches("\"nativeFormLatch\"").count(), 1, "{text}");
+    }
+
     #[test]
     fn set_native_form_latch_updates_and_clears_metadata() {
         let summary = test_summary("sync-latch-update", None);
