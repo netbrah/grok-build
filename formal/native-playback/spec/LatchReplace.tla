@@ -365,12 +365,13 @@ SupRepost == /\ M1 = "fenced" /\ supR # "none" /\ reg \in {"landed", "timedOut"}
              /\ IF REGFENCE /\ Fenced THEN UNCHANGED <<rem, rawErased, lastReg, childWrote>> ELSE Write(supR, FALSE)
              /\ UNCHANGED <<L, owed, disk, unp, task, wb, dirty, histDisc, dg, escaped, forced, overForced, posts>> /\ UNCHANGED <<reg, cp, syn, repost, tt, held, sup, nwr>>
 \* r6: the newer actor ends while a superseded flush is still pending: its registry entry is removed (persistence.rs:4220-4234), and its own exit flush
-\* may post the task-owned metadata first
+\* may post the task-owned metadata first. The exit flush_pending retries the D1 latch write first (persistence.rs:2250-2251 @8db470f2, as Flush does),
+\* so `Retry` is part of the step; without it the step posted with a failed latch write still owed (a model artifact, fixed in the r6 combined trace)
 NewerExits == /\ M1 = "fenced" /\ nwr /\ (sup # "none" \/ supR # "none") /\ nwr' = FALSE
               /\ IF SyncUp /\ wb THEN \/ Write(task, TRUE) /\ dirty' = FALSE
                                     \/ UNCHANGED <<rem, rawErased, lastReg, childWrote, dirty>>
                  ELSE UNCHANGED <<rem, rawErased, lastReg, childWrote, dirty>>
-              /\ UNCHANGED <<L, owed, disk, unp, task, wb, histDisc, dg, escaped, forced, overForced, posts>> /\ UNCHANGED <<reg, cp, syn, repost, tt, held, sup, supR>>
+              /\ Retry /\ UNCHANGED <<L, owed, task, wb, histDisc, dg, escaped, forced, overForced, posts>> /\ UNCHANGED <<reg, cp, syn, repost, tt, held, sup, supR>>
 
 Next == LatchSet \/ Compact \/ Turn \/ Flush \/ Upgrade \/ Pull \/ LocalResume \/ Dormant \/ ShareResident \/ ResidentAdmin \/ Foreign
         \/ Timeout \/ RegLand \/ RegTimeout \/ Release \/ Tick \/ Repost \/ SyncExit \/ Reattach \/ SupFlush \/ SupRepost \/ NewerExits
