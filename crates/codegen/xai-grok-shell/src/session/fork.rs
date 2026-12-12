@@ -116,6 +116,9 @@ pub async fn fork_session(
     // Spawning keeps the network round-trip (~200-400ms) off the critical path
     if let Some(am) = auth_manager {
         let sid = new_session_id.clone();
+        // The child's RemoteSync waits on this before its first write, so this copy-time registration cannot
+        // replace the child's live metadata (see remote/fork_barrier.rs)
+        let registration = crate::remote::fork_barrier::begin(&sid);
         let cwd = request.new_cwd.clone();
         let parent = request.source_session_id.clone();
         let model = request.new_model_id.clone();
@@ -141,6 +144,7 @@ pub async fn fork_session(
                     "Failed to register forked session with backend (background)"
                 );
             }
+            drop(registration);
         });
     }
 
