@@ -116,6 +116,22 @@ mod tests {
         assert!(!PENDING.lock().unwrap().contains_key("fork-barrier-finish"));
     }
 
+    /// N1: a panic while the map lock is held must not make `begin`, `wait` or `Registration::drop` panic
+    /// (a panic inside `drop` while unwinding aborts the process).
+    #[tokio::test]
+    async fn poisoned_map_lock_does_not_break_begin_wait_or_drop() {
+        let poisoner = std::thread::spawn(|| {
+            let _guard = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            panic!("poison the fork barrier map");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(PENDING.is_poisoned(), "the test must actually poison the lock");
+        let registration = begin("fork-barrier-poisoned");
+        let waiter = wait("fork-barrier-poisoned", Duration::from_secs(5));
+        let (outcome, ()) = tokio::join!(waiter, async { drop(registration) });
+        assert!(matches!(outcome, Wait::Clear));
+    }
+
     #[tokio::test]
     async fn expired_wait_fires_when_late_registration_finishes() {
         let registration = begin("fork-barrier-late");
