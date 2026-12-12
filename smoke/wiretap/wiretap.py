@@ -204,6 +204,16 @@ PROVIDER_CIPHERTEXT_FIELDS = {
     ("signature", "signature_delta"),
     ("data", "redacted_thinking"),
 }
+# None marks an array element; JSON object keys are strings.
+PROVIDER_CIPHERTEXT_PATHS = {
+    ("item",),
+    ("response", "output", None),
+    ("output", None),
+    ("content_block",),
+    ("delta",),
+    ("message", "content", None),
+    ("content", None),
+}
 
 
 def _mask_json(value):
@@ -254,7 +264,7 @@ def scrub_string(value, values, shape_fields=False, exact_only=False):
     return scrub_text(value, values)
 
 
-def scrub_json(node, values, key=None):
+def scrub_json(node, values, key=None, path=()):
     """Walk a parsed response body. Rule 3 is the blunt one: for an
     `error.type == "auth_error"` the whole `error.param` is replaced, because
     that field is where the proxy echoes the caller's own credential back.
@@ -268,13 +278,14 @@ def scrub_json(node, values, key=None):
             if auth_error and k == "param" and isinstance(v, str):
                 out[k] = _mask_value(v)
             elif (isinstance(v, str)
+                  and path in PROVIDER_CIPHERTEXT_PATHS
                   and (k, node_type) in PROVIDER_CIPHERTEXT_FIELDS):
                 out[k] = scrub_string(v, values, exact_only=True)
             else:
-                out[k] = scrub_json(v, values, key=k)
+                out[k] = scrub_json(v, values, key=k, path=path + (k,))
         return out
     if isinstance(node, list):
-        return [scrub_json(v, values, key=key) for v in node]
+        return [scrub_json(v, values, key=key, path=path + (None,)) for v in node]
     if isinstance(node, str):
         return scrub_string(node, values,
                             shape_fields=(key in ERROR_SHAPE_FIELDS))
