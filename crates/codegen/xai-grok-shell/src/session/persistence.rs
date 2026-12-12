@@ -422,6 +422,12 @@ pub enum PersistenceMsg {
     /// `/rename --auto`: reset [`crate::session::summary::SummaryGenerator`] so the next content chunk regenerates.
     /// Storage is already cleared by the ext handler; remote stores stay untouched until the fresh auto title is adopted.
     ResetTitleToAuto,
+    /// Resident share (latch replace-safety R1): forwarded to `RemoteSync::share` so the share's metadata is the
+    /// live one, ordered in the sync FIFO. Replies `None` when this session has no RemoteSync (Local/ZDR).
+    ShareToBackend {
+        messages: Vec<crate::session::export::ExportedMessage>,
+        respond_to: tokio::sync::oneshot::Sender<Option<tokio::sync::oneshot::Receiver<Result<(), String>>>>,
+    },
     /// Per-turn dashboard summary as `(text, prompt_id)`.
     /// Replaces (`Some`) or clears (`None`, on conversation rewind) the previous one in `summary.json`.
     LastTurnSummary(Option<(String, String)>),
@@ -1419,6 +1425,11 @@ pub struct Summary {
     /// `None` on pre-port sessions (resume conservatively latches if Discovery is present).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_form_latch: Option<NativeFormLatch>,
+    /// Latch replace-safety P1: a remote `nativeFormLatch` that failed to parse at pull, kept raw so the next
+    /// metadata write echoes it back instead of omitting it (the backend replace would erase it). Set only while
+    /// `native_form_latch` is None; the first latch the live session authors supersedes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_form_latch_raw: Option<serde_json::Value>,
     /// Visibility override. `None` means the default for `session_kind`, `Some` is explicit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
@@ -1553,6 +1564,7 @@ impl Summary {
             fork_context_source: None,
             fork_parent_prompt_id: None,
             inherited_prefix_len: None,
+            native_form_latch_raw: None,
             native_form_latch: Some(NativeFormLatch::default()),
             hidden: None,
             source_workspace_dir: None,
@@ -1824,6 +1836,9 @@ struct SessionPersistence {
     pending_notification: Option<acp::SessionNotification>,
     rx: mpsc::UnboundedReceiver<PersistenceMsg>,
     remote_sync: Option<RemoteSync>,
+    /// Latch replace-safety D1: the last native form latch whose disk write failed (None once disk holds it).
+    /// Retried on the next flush and overlaid on the disk summary at the writeback upgrade.
+    unpersisted_native_form_latch: Option<NativeFormLatch>,
     /// True only for sessions created this run (not resumed); gates the writeback backfill so a resumed, already-synced session isn't re-sent.
     created_fresh: bool,
     /// WebSocket-based relay sync for real-time session sharing.
@@ -2076,6 +2091,17 @@ impl SessionPersistence {
         }
     }
 
+    /// D1: retry a native form latch disk write that failed earlier (best-effort; stays pending on failure).
+    async fn retry_native_form_latch_write(&mut self) {
+        let Some(latch) = self.unpersisted_native_form_latch else {
+            return;
+        };
+        match self.storage.update_native_form_latch(&self.info, latch).await {
+            Ok(()) => self.unpersisted_native_form_latch = None,
+            Err(e) => tracing::warn!(?e, "native form latch disk write retry failed"),
+        }
+    }
+
     /// Enable writeback for a session created `Local` before settings resolved.
     /// Build the sync and (for a fresh session) backfill its local-only history.
     /// No-op once syncing, so a repeat upgrade is harmless.
@@ -2085,13 +2111,18 @@ impl SessionPersistence {
         }
         // Flush the merge-pending notification so the backfill re-reads it.
         let _ = self.flush_pending().await;
-        let persisted = match self.storage.load_session(&self.info).await {
+        let mut persisted = match self.storage.load_session(&self.info).await {
             Ok(persisted) => persisted,
             Err(error) => {
                 tracing::warn!(%error, "writeback upgrade: failed to load session for backfill");
                 return;
             }
         };
+        // D1: the disk summary misses a latch whose write failed; the sync must start from the in-memory one.
+        if let Some(latch) = self.unpersisted_native_form_latch {
+            persisted.summary.native_form_latch = Some(latch);
+            persisted.summary.native_form_latch_raw = None;
+        }
         let remote_sync = match init_remote_sync(
             &persisted.summary,
             StorageMode::Writeback,
@@ -2213,6 +2244,7 @@ impl SessionPersistence {
     /// Flush any pending merged ACP notification to disk and remote sync.
     /// A no-op drain must not clear the disk-full latch.
     async fn flush_pending(&mut self) -> io::Result<()> {
+        self.retry_native_form_latch_write().await;
         let result = match self.drain_pending().await {
             Ok(()) => Ok(()),
             // JSONL reached the page cache; `write_update` already dirtied updates so the barrier sync retries fsync
@@ -2311,6 +2343,8 @@ impl SessionPersistence {
         // The constructors fire the t=0 touch, so this starts at now().
         let mut last_worktree_touch = std::time::Instant::now();
         while let Some(msg) = self.rx.recv().await {
+            #[cfg(test)]
+            actor_pause::maybe_pause(&self.info.id.to_string(), &msg).await;
             if last_worktree_touch.elapsed() >= WORKTREE_TOUCH_INTERVAL {
                 last_worktree_touch = std::time::Instant::now();
                 // Detached on purpose: opportunistic refresh, no ordering need.
@@ -2592,8 +2626,12 @@ impl SessionPersistence {
                     }
                 }
                 PersistenceMsg::NativeFormLatch(latch) => {
-                    if let Err(e) = self.storage.update_native_form_latch(&self.info, latch).await {
-                        tracing::warn!(?e, "failed to write native form latch");
+                    match self.storage.update_native_form_latch(&self.info, latch).await {
+                        Ok(()) => self.unpersisted_native_form_latch = None,
+                        Err(e) => {
+                            tracing::warn!(?e, "failed to write native form latch; retrying on the next flush");
+                            self.unpersisted_native_form_latch = Some(latch);
+                        }
                     }
                     if let Some(sync) = &self.remote_sync {
                         sync.set_native_form_latch(latch);
@@ -2712,6 +2750,17 @@ impl SessionPersistence {
                     if let Some(sync) = &self.remote_sync {
                         sync.clear_title();
                     }
+                }
+                PersistenceMsg::ShareToBackend {
+                    messages,
+                    respond_to,
+                } => {
+                    let reply = self.remote_sync.as_ref().map(|sync| {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        sync.share(messages, tx);
+                        rx
+                    });
+                    let _ = respond_to.send(reply);
                 }
                 PersistenceMsg::LastTurnSummary(summary) => {
                     if let Err(e) = self
@@ -2892,6 +2941,14 @@ impl SessionPersistence {
         }
 
         let _ = self.flush_pending().await;
+        // R-lrs-d1: a latch whose disk write still fails at exit is lost on restart (documented residual).
+        if let Some(latch) = self.unpersisted_native_form_latch {
+            tracing::warn!(
+                session_id = %self.info.id,
+                ?latch,
+                "native form latch never reached disk before the persistence actor exited; it is lost on restart"
+            );
+        }
     }
 
     async fn copy_session_dir_to_memory(&self) -> anyhow::Result<SessionStateCopy> {
@@ -3275,6 +3332,7 @@ pub(crate) async fn new(
     tokio::task::spawn(async move {
         let _legacy_sync_registration = legacy_sync_registration;
         let persistence = SessionPersistence {
+            unpersisted_native_form_latch: None,
             info: info_clone,
             storage: storage.clone(),
             pending_notification: None,
@@ -3407,6 +3465,7 @@ pub(crate) async fn new_with_explicit_dir(
     tokio::task::spawn(async move {
         let _legacy_sync_registration = legacy_sync_registration;
         let persistence = SessionPersistence {
+            unpersisted_native_form_latch: None,
             info: info_clone,
             storage: storage.clone(),
             pending_notification: None,
@@ -3577,6 +3636,7 @@ pub(crate) async fn load_light(
             summary_gen.mark_done();
         }
         let persistence = SessionPersistence {
+            unpersisted_native_form_latch: None,
             info: loaded_info,
             storage: storage.clone(),
             pending_notification: None,
@@ -3728,6 +3788,10 @@ fn classify_remote_delete(
         Err(e) => Err(DeleteSessionError::Remote(e)),
     }
 }
+
+#[cfg(test)]
+#[path = "persistence_actor_pause.rs"]
+pub(crate) mod actor_pause;
 
 #[cfg(test)]
 #[path = "persistence_tests.rs"]

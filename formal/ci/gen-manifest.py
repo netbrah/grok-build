@@ -7,7 +7,9 @@ then picks per module:
   fast: up to 2 P rows and 1 V row with distinct <= FAST_MAX (smallest first, distinct invariants)
   deep: up to DEEP_P P rows and DEEP_V V rows with distinct <= DEEP_MAX, spread over sizes
 Rows listed in manifest-exclude.tsv (name<TAB>reason) are skipped. Output on stdout:
-  model  cfg  expect  tier  distinct
+  model  cfg  expect  tier  distinct  [residual]
+Residual pins are named LRS_res_*; every such V row (distinct <= FAST_MAX) is always kept in the fast tier and gets the
+column 6 label "residual pin" derived from the name (check-residual.py enforces it).
 `distinct` is the receipt's distinct-state count for P rows (the gate checks it; '-' skips).
 usage: ./gen-manifest.py > manifest.tsv
 """
@@ -18,7 +20,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 np_dir = os.path.join(here, '..', 'native-playback')
 PREFIX = {'NP': 'NativePlayback', 'SHR': 'StaleHistoryRetry', 'SA': 'SiteAgreement', 'RT': 'R23Turn',
           'FL': 'FormLatch', 'FC': 'CipherSwitch', 'OH': 'OwnerHelper', 'SW': 'SettleWait',
-          'SWK': 'SpawnWake1', 'SWK2': 'SpawnWake'}
+          'SWK': 'SpawnWake1', 'SWK2': 'SpawnWake', 'LRS': 'LatchReplace'}
 
 
 def verdict(res):
@@ -118,14 +120,16 @@ def main():
                 break
         return out
 
-    print('model\tcfg\texpect\ttier\tdistinct')
+    print('model\tcfg\texpect\ttier\tdistinct\tresidual')
     for m in sorted(by):
         P = [r for r in by[m] if r[3] == 'P']; V = [r for r in by[m] if r[3] == 'V']
         fast = pick(P, 2, FAST_MAX, False) + pick(V, 1, FAST_MAX, False)
+        fast += [r for r in V if r[1].startswith('LRS_res_') and r[4] <= FAST_MAX and r not in fast]
         deep = [r for r in pick(P, DEEP_P, DEEP_MAX, True) + pick(V, DEEP_V, DEEP_MAX, True) if r not in fast]
         for tier, rs in (('fast', fast), ('deep', deep)):
             for (mm, name, cfg, v, d) in rs:
-                print(f"{mm}\t{cfg}\t{v}\t{tier}\t{d if v == 'P' else '-'}")
+                res = '\tresidual pin' if name.startswith('LRS_res_') else ''
+                print(f"{mm}\t{cfg}\t{v}\t{tier}\t{d if v == 'P' else '-'}{res}")
 
 
 if __name__ == '__main__':

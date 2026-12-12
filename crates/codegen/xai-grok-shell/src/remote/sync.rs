@@ -39,6 +39,12 @@ enum SyncMsg {
     SetModelId(String),
     SetAgentId(String),
     SetNativeFormLatch(crate::session::persistence::NativeFormLatch),
+    /// Resident share (latch replace-safety R1): the backend replaces metadata on every write, so the share's
+    /// upsert+save must carry this task's live metadata and run inside its FIFO, never a disk copy from outside.
+    Share {
+        messages: Vec<ExportedMessage>,
+        respond_to: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
 }
 
 #[derive(Clone)]
@@ -128,11 +134,27 @@ impl RemoteSync {
     }
 }
 
+impl RemoteSync {
+    /// Shares through this task (see [`SyncMsg::Share`]); resolves after the upsert+save, `Err` if the task is gone.
+    pub(crate) fn share(
+        &self,
+        messages: Vec<ExportedMessage>,
+        respond_to: tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) {
+        if let Err(mpsc::error::SendError(SyncMsg::Share { respond_to, .. })) =
+            self.tx.send(SyncMsg::Share { messages, respond_to })
+        {
+            let _ = respond_to.send(Err("writeback sync task has stopped".to_owned()));
+        }
+    }
+}
+
 fn apply_native_form_latch(
     metadata: &mut ExportedMetadata,
     latch: crate::session::persistence::NativeFormLatch,
 ) {
     metadata.native_form_latch = Some(latch);
+    metadata.native_form_latch_raw = None;
     metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
 }
 
@@ -176,6 +198,41 @@ async fn do_flush(
     }
 }
 
+/// Re-posts the live metadata once a late fork registration has finished. A failure only warns (documented residual).
+async fn reupsert_after_late_registration(
+    client: &BackendClient,
+    session_id: &str,
+    metadata: &ExportedMetadata,
+) {
+    if let Err(e) = client.upsert_session(session_id, metadata, &agent_id()).await {
+        tracing::warn!(error = %e, "Writeback: failed to re-upsert after late fork registration");
+    }
+}
+
+/// FIFO-close path: waits for the late fork registration, then re-upserts the live metadata.
+async fn reupsert_when_registration_finishes(
+    mut done: tokio::sync::watch::Receiver<bool>,
+    client: &BackendClient,
+    session_id: &str,
+    metadata: &ExportedMetadata,
+) {
+    // S3: bounded (fork_barrier::EXIT_WAIT) so a registration that never finishes cannot keep the task alive forever
+    // This expiry is the LRS_res_forkRegTimeout shape: the live metadata is not re-upserted and the task exits
+    match tokio::time::timeout(
+        crate::remote::fork_barrier::EXIT_WAIT,
+        crate::remote::fork_barrier::finished(&mut done),
+    )
+    .await
+    {
+        Ok(()) => reupsert_after_late_registration(client, session_id, metadata).await,
+        Err(_) => tracing::warn!(
+            session_id = %session_id,
+            wait_secs = crate::remote::fork_barrier::EXIT_WAIT.as_secs(),
+            "Writeback: fork registration still pending at exit; giving up without re-upsert (live latch may be replaced)"
+        ),
+    }
+}
+
 async fn sync_task(
     session_id: String,
     mut metadata: ExportedMetadata,
@@ -183,8 +240,45 @@ async fn sync_task(
     mut rx: mpsc::UnboundedReceiver<SyncMsg>,
 ) {
     let mut pending: Vec<acp::SessionNotification> = Vec::new();
+    // A fork child writes only after its fork registration lands; if the bounded wait expires, the live metadata
+    // is re-upserted once the late registration finishes (remote/fork_barrier.rs)
+    let mut late_registration = match crate::remote::fork_barrier::wait(
+        &session_id,
+        crate::remote::fork_barrier::REGISTRATION_WAIT,
+    )
+    .await
+    {
+        crate::remote::fork_barrier::Wait::Clear => None,
+        crate::remote::fork_barrier::Wait::Expired(done) => {
+            tracing::warn!(
+                session_id = %session_id,
+                "Writeback: fork registration still pending; syncing now and re-upserting after it lands"
+            );
+            Some(done)
+        }
+    };
 
-    while let Some(msg) = rx.recv().await {
+    loop {
+        let next = match late_registration.as_mut() {
+            Some(done) => tokio::select! {
+                () = crate::remote::fork_barrier::finished(done) => None,
+                msg = rx.recv() => Some(msg),
+            },
+            None => Some(rx.recv().await),
+        };
+        let Some(msg) = next else {
+            late_registration = None;
+            reupsert_after_late_registration(&client, &session_id, &metadata).await;
+            continue;
+        };
+        let Some(msg) = msg else {
+            // R-lrs-f1: the FIFO closed while the late fork registration PUT is still in flight. Stay alive until it
+            // resolves and re-upsert, or the stale copy-time PUT can land last and drop the live latch.
+            if let Some(done) = late_registration.take() {
+                reupsert_when_registration_finishes(done, &client, &session_id, &metadata).await;
+            }
+            break;
+        };
         match msg {
             SyncMsg::Queue(n) => {
                 if pending.len() >= MAX_PENDING {
@@ -264,6 +358,33 @@ async fn sync_task(
                     tracing::warn!(?e, "Writeback: failed to sync agent_id to backend");
                 }
             }
+            SyncMsg::Share {
+                messages,
+                respond_to,
+            } => {
+                metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                let result = match client
+                    .upsert_session(&session_id, &metadata, &agent_id())
+                    .await
+                {
+                    Err(e) => Err(e.to_string()),
+                    Ok(()) => match client
+                        .save_session_data(&session_id, &messages, Some(&metadata))
+                        .await
+                    {
+                        Ok(()) => Ok(()),
+                        // Same as BackendClient::share_session: a 413 is fine, the data already went to GCS
+                        Err(crate::remote::client::BackendError::RequestFailed {
+                            status: 413, ..
+                        }) => {
+                            tracing::warn!(session_id = %session_id, "Writeback: share save returned 413");
+                            Ok(())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    },
+                };
+                let _ = respond_to.send(result);
+            }
             SyncMsg::SetNativeFormLatch(latch) => {
                 apply_native_form_latch(&mut metadata, latch);
                 if let Err(e) = client
@@ -291,6 +412,70 @@ mod tests {
         let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
         summary.native_form_latch = latch;
         summary
+    }
+
+    /// S3: the exit-time wait for a late fork registration is bounded by the value derived in `fork_barrier::EXIT_WAIT`.
+    #[test]
+    fn s3_exit_wait_is_derived_from_the_client_constants() {
+        assert_eq!(
+            crate::remote::fork_barrier::EXIT_WAIT,
+            std::time::Duration::from_secs(80),
+            "(1 + AUTH_RETRY_MAX_RETRIES) x DEFAULT_TIMEOUT + CONNECT_TIMEOUT + slack"
+        );
+    }
+
+    /// S3: a registration that never finishes must not keep a closing sync task alive forever. The paused clock
+    /// auto-advances; the outer timeout is longer than `EXIT_WAIT`, so only a missing bound can trip it.
+    #[tokio::test(start_paused = true)]
+    async fn s3_exit_wait_expires_without_reupsert_when_registration_never_finishes() {
+        // The registration future hangs before any HTTP timeout applies: the stand-in for a hung token refresh in
+        // `auth_header_map().await` (client.rs send_with_auth), which runs before the per-request `.timeout(DEFAULT_TIMEOUT)`
+        // is attached. The guard is only dropped when the task ends, so `finished` alone would wait forever.
+        let held = crate::remote::fork_barrier::begin("sync-s3-never-finishes");
+        let hung_registration = tokio::spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
+        let crate::remote::fork_barrier::Wait::Expired(done) = crate::remote::fork_barrier::wait(
+            "sync-s3-never-finishes",
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        else {
+            panic!("the registration is held, so the wait must expire");
+        };
+        let client = BackendClient::new();
+        let summary = test_summary("sync-s3-never-finishes", None);
+        let metadata = ExportedMetadata::from_summary(&summary);
+        let outer = crate::remote::fork_barrier::EXIT_WAIT + std::time::Duration::from_secs(60);
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            outer,
+            reupsert_when_registration_finishes(done, &client, "sync-s3-never-finishes", &metadata),
+        )
+        .await;
+        println!("LATCH_SAFETY_S3 elapsed={:?} bounded={}", start.elapsed(), result.is_ok());
+        assert!(result.is_ok(), "the exit-time wait must be bounded by EXIT_WAIT");
+        assert!(start.elapsed() <= crate::remote::fork_barrier::EXIT_WAIT + std::time::Duration::from_secs(1));
+        hung_registration.abort();
+    }
+
+    /// N2: applying a live latch drops a carried raw latch, so the two never both serialize under `nativeFormLatch`.
+    #[test]
+    fn apply_native_form_latch_clears_the_raw_passthrough() {
+        let summary = test_summary("sync-latch-raw-clear", None);
+        let mut metadata = ExportedMetadata::from_summary(&summary);
+        metadata.native_form_latch_raw = Some(serde_json::json!({ "unexpected": "shape" }));
+        apply_native_form_latch(
+            &mut metadata,
+            NativeFormLatch {
+                d2_sent_since_cut: true,
+                thinking_cut_after_item: None,
+            },
+        );
+        assert!(metadata.native_form_latch.is_some() && metadata.native_form_latch_raw.is_none());
+        let text = serde_json::to_string(&metadata).unwrap();
+        assert_eq!(text.matches("\"nativeFormLatch\"").count(), 1, "{text}");
     }
 
     #[test]

@@ -858,3 +858,766 @@ async fn reset_already_auto_is_idempotent_and_skips_persistence_msg() {
     assert_eq!(summary.display_title(), "Auto");
     assert!(!summary.title_is_manual);
 }
+
+/// Latch replace-safety R1 fixture: a writeback agent whose resident session is driven by a stand-in persistence
+/// actor that forwards ManualTitleRenamed/ResetTitleToAuto/ShareToBackend to a real RemoteSync, exactly as persistence.rs does.
+/// The RemoteSync holds the live latch; the disk summary holds a stale one (None). The backend is the loopback mock.
+struct LatchSafetyResident {
+    agent: crate::agent::mvp_agent::MvpAgent,
+    mock: crate::remote::pull::tests::MockBackendServer,
+    sync: crate::remote::sync::RemoteSync,
+    live: crate::session::persistence::NativeFormLatch,
+    _backend_url: EnvGuard,
+    _auth_dir: tempfile::TempDir,
+}
+
+async fn latch_safety_resident(info: &Info) -> LatchSafetyResident {
+    use crate::agent::config::Config as AgentConfig;
+    use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+    use crate::session::export::ExportedMetadata;
+    use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
+
+    let storage = JsonlStorageAdapter::new();
+    let mut summary = storage.load_summary(info).await.unwrap();
+    summary.native_form_latch = None;
+    storage.write_summary_sync(info, &summary).unwrap();
+
+    let mock = crate::remote::pull::tests::MockBackendServer::start().await;
+    let backend_url = EnvGuard::set("GROK_CODE_BACKEND_URL", mock.url());
+    let auth_dir = tempfile::tempdir().unwrap();
+    let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+    let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = crate::agent::mvp_agent::MvpAgent::new(
+        GatewaySender::new(gateway_tx),
+        &AgentConfig::default(),
+        auth_manager.clone(),
+        None,
+        None,
+    )
+    .expect("valid test config");
+    agent
+        .storage_mode
+        .set(crate::config::StorageMode::Writeback);
+    assert!(agent.is_writeback_storage());
+    assert!(agent.current_auth().is_some_and(|a| !a.is_zdr_team()));
+
+    let sync = crate::remote::sync::RemoteSync::new(
+        info.id.to_string(),
+        ExportedMetadata::from_summary(&summary),
+        crate::remote::BackendClient::with_base_url(mock.url()).with_auth_manager(auth_manager),
+    );
+    let live = crate::session::persistence::NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(3),
+    };
+    sync.set_native_form_latch(live);
+    let sid = info.id.to_string();
+    assert!(
+        mock.wait_until(std::time::Duration::from_secs(5), |m| m.save_count(&sid) == 1)
+            .await,
+        "the live latch reaches the backend before the operation"
+    );
+
+    let (persistence_tx, mut persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+    let actor_sync = sync.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = persistence_rx.recv().await {
+            match msg {
+                PersistenceMsg::ManualTitleRenamed(title) => actor_sync.set_manual_title(title),
+                PersistenceMsg::ResetTitleToAuto => actor_sync.clear_title(),
+                PersistenceMsg::ShareToBackend {
+                    messages,
+                    respond_to,
+                } => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    actor_sync.share(messages, tx);
+                    let _ = respond_to.send(Some(rx));
+                }
+                _ => {}
+            }
+        }
+    });
+    let mut handle = make_test_handle("test-model", false, None);
+    handle.persistence_tx = persistence_tx;
+    handle.info = info.clone();
+    agent.insert_resident(&info.id, handle);
+
+    LatchSafetyResident {
+        agent,
+        mock,
+        sync,
+        live,
+        _backend_url: backend_url,
+        _auth_dir: auth_dir,
+    }
+}
+
+/// Asserts the R1 contract after one resident operation: exactly one metadata post (the actor's save+upsert pair),
+/// every metadata-bearing write carries the live latch, and the backend ends with it.
+async fn assert_one_actor_post_with_live_latch(fx: &LatchSafetyResident, sid: &str, op: &str) {
+    assert!(
+        fx.mock
+            .wait_until(std::time::Duration::from_secs(5), |m| {
+                m.save_count(sid) >= 2 && m.upsert_count(sid) >= 1
+            })
+            .await,
+        "{op}: the actor's save+upsert must land"
+    );
+    // Let any further writer land before counting.
+    let _ = fx
+        .mock
+        .wait_until(std::time::Duration::from_millis(300), |m| m.save_count(sid) >= 3)
+        .await;
+    let (saves, upserts) = fx.mock.metadata_latches_since(sid, 1, 0);
+    let live = Some(serde_json::to_value(fx.live).unwrap());
+    println!("LATCH_SAFETY_R1 op={op} saves={saves:?} upserts={upserts:?}");
+    assert_eq!(
+        (saves.len(), upserts.len()),
+        (1, 1),
+        "{op}: exactly one metadata post (the actor's save+upsert), got saves={saves:?} upserts={upserts:?}"
+    );
+    assert!(
+        saves.iter().chain(upserts.iter()).all(|l| *l == live),
+        "{op}: every metadata-bearing write must carry the live latch {live:?}, got saves={saves:?} upserts={upserts:?}"
+    );
+    assert_eq!(fx.mock.stored_latch(sid), live, "{op}: backend ends with the live latch");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r1_resident_rename_posts_once_from_actor_with_live_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r1-rename";
+    let info = Info {
+        id: acp::SessionId::new("latch-safety-r1-rename"),
+        cwd: cwd.to_owned(),
+    };
+    seed_session(&info).await;
+    let fx = latch_safety_resident(&info).await;
+    drive_rename(&fx.agent, info.id.0.as_ref(), "R1 manual", cwd)
+        .await
+        .expect("rename must succeed");
+    assert_one_actor_post_with_live_latch(&fx, info.id.0.as_ref(), "rename").await;
+    drop(fx.sync);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r1_resident_unpin_posts_once_from_actor_with_live_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r1-unpin";
+    let info = Info {
+        id: acp::SessionId::new("latch-safety-r1-unpin"),
+        cwd: cwd.to_owned(),
+    };
+    seed_session(&info).await;
+    JsonlStorageAdapter::new()
+        .update_session_title(&info, "Pinned".into())
+        .await
+        .unwrap();
+    let fx = latch_safety_resident(&info).await;
+    drive_reset(&fx.agent, info.id.0.as_ref(), cwd, serde_json::json!({}))
+        .await
+        .expect("unpin must succeed");
+    assert_one_actor_post_with_live_latch(&fx, info.id.0.as_ref(), "unpin").await;
+    drop(fx.sync);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r1_resident_share_posts_once_from_actor_with_live_latch() {
+    use crate::session::storage::SessionUpdate;
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r1-share";
+    let info = Info {
+        id: acp::SessionId::new("latch-safety-r1-share"),
+        cwd: cwd.to_owned(),
+    };
+    seed_session(&info).await;
+    JsonlStorageAdapter::new()
+        .append_update(
+            &info,
+            &SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
+                info.id.clone(),
+                acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("share me")),
+                )),
+            ))),
+        )
+        .await
+        .unwrap();
+    let fx = latch_safety_resident(&info).await;
+    fx.agent.auth_manager.hot_swap(xai_grok_login::GrokAuth {
+        auth_mode: xai_grok_login::AuthMode::Oidc,
+        oidc_issuer: Some("https://auth.x.ai".to_string()),
+        key: "writeback-test-token".into(),
+        user_id: "user-1".into(),
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        ..xai_grok_login::GrokAuth::default()
+    });
+    let _no_network = crate::extensions::share::no_network::engage();
+    let params = serde_json::json!({ "session_id": info.id.0.as_ref() });
+    let raw = serde_json::value::to_raw_value(&params).unwrap();
+    let response = {
+        use acp::Agent as _;
+        fx.agent
+            .ext_method(acp::ExtRequest::new(
+                "x.ai/share_session",
+                std::sync::Arc::from(raw),
+            ))
+            .await
+    };
+    let response = response.expect("share must succeed");
+    assert!(
+        response.0.get().contains("perm-latch-safety-r1-share"),
+        "share returns the backend share URL: {}",
+        response.0.get()
+    );
+    assert_one_actor_post_with_live_latch(&fx, info.id.0.as_ref(), "share").await;
+    drop(fx.sync);
+}
+
+/// Latch replace-safety R2/R3 fixture: a writeback agent with NO resident handle (dormant session). The local
+/// summary carries `local_latch`; the loopback backend is seeded with `remote_metadata`.
+struct LatchSafetyDormant {
+    agent: crate::agent::mvp_agent::MvpAgent,
+    mock: crate::remote::pull::tests::MockBackendServer,
+    _backend_url: EnvGuard,
+    _auth_dir: tempfile::TempDir,
+}
+
+async fn latch_safety_dormant(
+    info: &Info,
+    local_latch: Option<crate::session::persistence::NativeFormLatch>,
+    remote_metadata: serde_json::Value,
+) -> LatchSafetyDormant {
+    use crate::agent::config::Config as AgentConfig;
+    use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+    use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
+
+    let storage = JsonlStorageAdapter::new();
+    let mut summary = storage.load_summary(info).await.unwrap();
+    summary.native_form_latch = local_latch;
+    storage.write_summary_sync(info, &summary).unwrap();
+
+    let mock = crate::remote::pull::tests::MockBackendServer::start().await;
+    // Null remote metadata = no remote session at all (the backend answers 404)
+    if !remote_metadata.is_null() {
+        mock.seed(info.id.0.as_ref(), remote_metadata);
+    }
+    let backend_url = EnvGuard::set("GROK_CODE_BACKEND_URL", mock.url());
+    let auth_dir = tempfile::tempdir().unwrap();
+    let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+    let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent = crate::agent::mvp_agent::MvpAgent::new(
+        GatewaySender::new(gateway_tx),
+        &AgentConfig::default(),
+        auth_manager,
+        None,
+        None,
+    )
+    .expect("valid test config");
+    agent
+        .storage_mode
+        .set(crate::config::StorageMode::Writeback);
+    assert!(agent.resident_handle(&info.id).is_none());
+    LatchSafetyDormant {
+        agent,
+        mock,
+        _backend_url: backend_url,
+        _auth_dir: auth_dir,
+    }
+}
+
+async fn latch_safety_seed(cwd: &str, id: &str, pinned: bool) -> Info {
+    let info = Info {
+        id: acp::SessionId::new(id),
+        cwd: cwd.to_owned(),
+    };
+    seed_session(&info).await;
+    if pinned {
+        JsonlStorageAdapter::new()
+            .update_session_title(&info, "Pinned".into())
+            .await
+            .unwrap();
+    }
+    info
+}
+
+const LATCH_SAFETY_REMOTE_LATCH: &str = r#"{"d2_sent_since_cut":true,"thinking_cut_after_item":7}"#;
+
+fn latch_safety_remote() -> serde_json::Value {
+    serde_json::from_str(LATCH_SAFETY_REMOTE_LATCH).unwrap()
+}
+
+fn latch_safety_stale_false() -> Option<crate::session::persistence::NativeFormLatch> {
+    Some(crate::session::persistence::NativeFormLatch {
+        d2_sent_since_cut: false,
+        thinking_cut_after_item: None,
+    })
+}
+
+/// R2: a dormant rename of a stale local copy (Some(false)) must carry the remote latch through.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_rename_stale_local_keeps_remote_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-rename";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-rename", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    drive_rename(&fx.agent, info.id.0.as_ref(), "R2 title", cwd)
+        .await
+        .expect("dormant rename must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(latch_safety_remote()),
+        "a dormant rename must not replace the remote latch with the stale local Some(false)"
+    );
+}
+
+/// R2: the same for a dormant unpin.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_unpin_stale_local_keeps_remote_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-unpin";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-unpin", true).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    drive_reset(&fx.agent, info.id.0.as_ref(), cwd, serde_json::json!({}))
+        .await
+        .expect("dormant unpin must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(latch_safety_remote()),
+        "a dormant unpin must not replace the remote latch with the stale local Some(false)"
+    );
+}
+
+/// R3: a legacy dormant session (no local latch) must not erase the remote latch.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r3_legacy_dormant_rename_keeps_remote_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r3-legacy";
+    let info = latch_safety_seed(cwd, "latch-safety-r3-legacy", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    drive_rename(&fx.agent, info.id.0.as_ref(), "R3 title", cwd)
+        .await
+        .expect("dormant rename must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(latch_safety_remote()),
+        "a legacy dormant rename (local None) must not erase the remote latch"
+    );
+}
+
+/// R3 pin (green before and after): with no remote latch, a legacy dormant rename leaves it absent.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r3_legacy_dormant_rename_without_remote_latch_stays_absent() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r3-absent";
+    let info = latch_safety_seed(cwd, "latch-safety-r3-absent", false).await;
+    let fx = latch_safety_dormant(&info, None, serde_json::json!({ "cwd": cwd })).await;
+    drive_rename(&fx.agent, info.id.0.as_ref(), "R3 absent", cwd)
+        .await
+        .expect("dormant rename must succeed");
+    assert_eq!(fx.mock.save_count(info.id.0.as_ref()), 1, "the rename still posts");
+    assert_eq!(fx.mock.stored_latch(info.id.0.as_ref()), None);
+}
+
+/// Seeds a one-message dormant session and drives `x.ai/share_session` with the no-network seam engaged.
+async fn latch_safety_drive_share(
+    fx: &LatchSafetyDormant,
+    info: &Info,
+) -> Result<acp::ExtResponse, acp::Error> {
+    use crate::session::storage::SessionUpdate;
+    JsonlStorageAdapter::new()
+        .append_update(
+            info,
+            &SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
+                info.id.clone(),
+                acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("share me")),
+                )),
+            ))),
+        )
+        .await
+        .unwrap();
+    fx.agent.auth_manager.hot_swap(xai_grok_login::GrokAuth {
+        auth_mode: xai_grok_login::AuthMode::Oidc,
+        oidc_issuer: Some("https://auth.x.ai".to_string()),
+        key: "writeback-test-token".into(),
+        user_id: "user-1".into(),
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        ..xai_grok_login::GrokAuth::default()
+    });
+    let _no_network = crate::extensions::share::no_network::engage();
+    let params = serde_json::json!({ "session_id": info.id.0.as_ref() });
+    let raw = serde_json::value::to_raw_value(&params).unwrap();
+    use acp::Agent as _;
+    fx.agent
+        .ext_method(acp::ExtRequest::new(
+            "x.ai/share_session",
+            std::sync::Arc::from(raw),
+        ))
+        .await
+}
+
+/// R2 (share): a dormant share of a stale local copy (Some(false)) must carry the remote latch through.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_share_stale_local_keeps_remote_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-share";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-share", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_drive_share(&fx, &info).await.expect("dormant share must succeed");
+    println!("LATCH_SAFETY_R2_SHARE stored={:?}", fx.mock.stored_latch(info.id.0.as_ref()));
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(latch_safety_remote()),
+        "a dormant share must not replace the remote latch with the stale local Some(false)"
+    );
+}
+
+/// R3 (share): a legacy dormant session (no local latch) must not erase the remote latch by sharing.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r3_legacy_dormant_share_keeps_remote_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r3-share";
+    let info = latch_safety_seed(cwd, "latch-safety-r3-share", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_drive_share(&fx, &info).await.expect("dormant share must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(latch_safety_remote()),
+        "a legacy dormant share (local None) must not erase the remote latch"
+    );
+}
+
+/// R2 (share): a malformed remote latch is carried through raw by a dormant share.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_share_malformed_remote_latch_is_carried_raw() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-share-malformed";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-share-malformed", false).await;
+    let malformed = serde_json::json!({ "d2_sent_since_cut": "yes" });
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": malformed.clone() }),
+    )
+    .await;
+    latch_safety_drive_share(&fx, &info).await.expect("dormant share must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(malformed),
+        "a malformed remote latch must be carried through verbatim by share"
+    );
+}
+
+/// R2 (share): the remote session exists without a latch; the dormant share omits the latch (never authors one).
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_share_remote_without_latch_stays_absent() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-share-absent";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-share-absent", false).await;
+    let fx = latch_safety_dormant(&info, latch_safety_stale_false(), serde_json::json!({ "cwd": cwd })).await;
+    latch_safety_drive_share(&fx, &info).await.expect("dormant share must succeed");
+    assert_eq!(fx.mock.stored_latch(info.id.0.as_ref()), None);
+}
+
+/// R2 (share) pin: no remote session (404) falls back to the local metadata, as for rename.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_share_no_remote_session_sends_local() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-share-404";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-share-404", false).await;
+    let fx = latch_safety_dormant(&info, latch_safety_stale_false(), serde_json::Value::Null).await;
+    latch_safety_drive_share(&fx, &info).await.expect("dormant share must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(serde_json::to_value(latch_safety_stale_false().unwrap()).unwrap()),
+        "with no remote session there is nothing to regress: the local latch is sent"
+    );
+}
+
+/// Registers a resident handle whose persistence channel is `closed` (receiver dropped) or answers
+/// `ShareToBackend` with "no RemoteSync" (`None`), the two fallbacks of the resident share path.
+fn latch_safety_resident_without_sync(fx: &LatchSafetyDormant, info: &Info, closed: bool) {
+    let (persistence_tx, mut persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+    if closed {
+        drop(persistence_rx);
+    } else {
+        tokio::spawn(async move {
+            while let Some(msg) = persistence_rx.recv().await {
+                if let PersistenceMsg::ShareToBackend { respond_to, .. } = msg {
+                    let _ = respond_to.send(None);
+                }
+            }
+        });
+    }
+    let mut handle = make_test_handle("test-model", false, None);
+    handle.persistence_tx = persistence_tx;
+    handle.info = info.clone();
+    fx.agent.insert_resident(&info.id, handle);
+}
+
+/// R-lrs-r1: a resident writeback share whose actor channel is closed must not fall back to a direct disk post.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r_lrs_r1_resident_share_closed_actor_carries_remote_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-lrs-r1-closed";
+    let info = latch_safety_seed(cwd, "latch-safety-lrs-r1-closed", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, true);
+    latch_safety_drive_share(&fx, &info).await.expect("share must succeed");
+    println!("LATCH_SAFETY_LRS_R1_CLOSED stored={:?}", fx.mock.stored_latch(info.id.0.as_ref()));
+    assert_eq!(fx.mock.stored_latch(info.id.0.as_ref()), Some(latch_safety_remote()));
+}
+
+/// R-lrs-r1: a resident writeback share whose actor has no RemoteSync must not fall back to a direct disk post.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r_lrs_r1_resident_share_actor_without_sync_carries_remote_latch() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-lrs-r1-nosync";
+    let info = latch_safety_seed(cwd, "latch-safety-lrs-r1-nosync", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, false);
+    latch_safety_drive_share(&fx, &info).await.expect("share must succeed");
+    assert_eq!(fx.mock.stored_latch(info.id.0.as_ref()), Some(latch_safety_remote()));
+}
+
+/// R-lrs-r1: the fallback obeys the same read-failure rule: no metadata write, an error.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r_lrs_r1_resident_share_fallback_get_fails_errors_without_write() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-lrs-r1-getfail";
+    let info = latch_safety_seed(cwd, "latch-safety-lrs-r1-getfail", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, true);
+    fx.mock.fail_get(info.id.0.as_ref());
+    let result = latch_safety_drive_share(&fx, &info).await;
+    let (saves, upserts) = (
+        fx.mock.save_count(info.id.0.as_ref()),
+        fx.mock.upsert_count(info.id.0.as_ref()),
+    );
+    println!("LATCH_SAFETY_LRS_R1_GETFAIL ok={} saves={saves} upserts={upserts}", result.is_ok());
+    assert_eq!((saves, upserts), (0, 0));
+    assert!(result.is_err());
+}
+
+/// S2: a resident rename whose actor channel is closed must still reach the backend (via the latch_carry dormant
+/// path), carrying the remote latch, instead of returning success with no remote write.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_s2_resident_rename_closed_actor_falls_back_to_latch_carry() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-s2-rename";
+    let info = latch_safety_seed(cwd, "latch-safety-s2-rename", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, true);
+    drive_rename(&fx.agent, info.id.0.as_ref(), "S2 title", cwd)
+        .await
+        .expect("rename must succeed");
+    let sid = info.id.0.as_ref();
+    println!("LATCH_SAFETY_S2_RENAME saves={} stored={:?}", fx.mock.save_count(sid), fx.mock.stored_latch(sid));
+    assert_eq!(fx.mock.save_count(sid), 1, "the rename must reach the backend once");
+    assert_eq!(fx.mock.stored_latch(sid), Some(latch_safety_remote()));
+}
+
+/// S2: the same for a resident unpin with a closed actor channel.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_s2_resident_unpin_closed_actor_falls_back_to_latch_carry() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-s2-unpin";
+    let info = latch_safety_seed(cwd, "latch-safety-s2-unpin", true).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, true);
+    drive_reset(&fx.agent, info.id.0.as_ref(), cwd, serde_json::json!({}))
+        .await
+        .expect("unpin must succeed");
+    let sid = info.id.0.as_ref();
+    println!("LATCH_SAFETY_S2_UNPIN saves={} stored={:?}", fx.mock.save_count(sid), fx.mock.stored_latch(sid));
+    assert_eq!(fx.mock.save_count(sid), 1, "the unpin must reach the backend once");
+    assert_eq!(fx.mock.stored_latch(sid), Some(latch_safety_remote()));
+}
+
+/// S2: with a closed actor channel and an unreadable remote latch, rename sends no metadata write and errors.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_s2_resident_rename_closed_actor_get_fails_errors_without_write() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-s2-getfail";
+    let info = latch_safety_seed(cwd, "latch-safety-s2-getfail", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    latch_safety_resident_without_sync(&fx, &info, true);
+    fx.mock.fail_get(info.id.0.as_ref());
+    let result = drive_rename(&fx.agent, info.id.0.as_ref(), "S2 getfail", cwd).await;
+    let sid = info.id.0.as_ref();
+    assert_eq!((fx.mock.save_count(sid), fx.mock.upsert_count(sid)), (0, 0));
+    assert!(result.is_err(), "the unreadable remote latch must surface as an error");
+}
+
+/// R-lrs-r1 pin (green before and after): Local storage keeps the direct path, so the local latch is what is sent.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r_lrs_r1_local_storage_share_keeps_direct_path() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-lrs-r1-local";
+    let info = latch_safety_seed(cwd, "latch-safety-lrs-r1-local", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        latch_safety_stale_false(),
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    fx.agent.storage_mode.set(crate::config::StorageMode::Local);
+    latch_safety_drive_share(&fx, &info).await.expect("share must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(serde_json::to_value(latch_safety_stale_false().unwrap()).unwrap()),
+        "Local storage is unchanged: the direct path sends the local latch"
+    );
+}
+
+/// R2 (share): if the remote latch cannot be read, the share sends no metadata write and returns an error.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_share_get_fails_skips_metadata_and_errors() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-share-getfail";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-share-getfail", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    fx.mock.fail_get(info.id.0.as_ref());
+    let result = latch_safety_drive_share(&fx, &info).await;
+    let saves = fx.mock.save_count(info.id.0.as_ref());
+    let upserts = fx.mock.upsert_count(info.id.0.as_ref());
+    println!("LATCH_SAFETY_R2_SHARE_GETFAIL ok={} saves={saves} upserts={upserts}", result.is_ok());
+    assert_eq!((saves, upserts), (0, 0), "no metadata write when the remote latch could not be read");
+    assert_eq!(fx.mock.stored_latch(info.id.0.as_ref()), Some(latch_safety_remote()));
+    assert!(result.is_err(), "the failed read must surface as a share error");
+}
+
+/// R2: if the remote latch cannot be read, the dormant writer skips the metadata write and surfaces the error;
+/// it never sends None in place of the unread latch.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_rename_get_fails_skips_metadata_and_errors() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-getfail";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-getfail", false).await;
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": latch_safety_remote() }),
+    )
+    .await;
+    fx.mock.fail_get(info.id.0.as_ref());
+    let result = drive_rename(&fx.agent, info.id.0.as_ref(), "R2 getfail", cwd).await;
+    let saves = fx.mock.save_count(info.id.0.as_ref());
+    let upserts = fx.mock.upsert_count(info.id.0.as_ref());
+    println!("LATCH_SAFETY_R2_GETFAIL ok={} saves={saves} upserts={upserts}", result.is_ok());
+    assert_eq!(
+        (saves, upserts),
+        (0, 0),
+        "no metadata write may be sent when the remote latch could not be read"
+    );
+    assert_eq!(fx.mock.stored_latch(info.id.0.as_ref()), Some(latch_safety_remote()));
+    assert!(result.is_err(), "the failed read must surface as an error");
+    let summary = JsonlStorageAdapter::new().load_summary(&info).await.unwrap();
+    assert_eq!(summary.display_title(), "R2 getfail", "the local rename still lands");
+}
+
+/// R2: a malformed remote latch is carried through raw, never replaced by None.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_r2_dormant_rename_malformed_remote_latch_is_carried_raw() {
+    let _home = isolate_grok_home();
+    let cwd = "/tmp/latch-safety-r2-malformed";
+    let info = latch_safety_seed(cwd, "latch-safety-r2-malformed", false).await;
+    let malformed = serde_json::json!({ "d2_sent_since_cut": "yes" });
+    let fx = latch_safety_dormant(
+        &info,
+        None,
+        serde_json::json!({ "cwd": cwd, "nativeFormLatch": malformed.clone() }),
+    )
+    .await;
+    drive_rename(&fx.agent, info.id.0.as_ref(), "R2 malformed", cwd)
+        .await
+        .expect("dormant rename must succeed");
+    assert_eq!(
+        fx.mock.stored_latch(info.id.0.as_ref()),
+        Some(malformed),
+        "a malformed remote latch must be carried through verbatim"
+    );
+}

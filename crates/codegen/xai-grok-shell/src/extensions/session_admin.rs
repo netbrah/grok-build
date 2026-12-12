@@ -140,10 +140,14 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
 
     // Resident sessions own RemoteSync inside the persistence actor
     // Route via that FIFO channel so a racing auto-title SetTitle cannot overtake
-    if let Some(handle) = agent.resident_handle(&session_id) {
-        let _ = handle
+    let resident = agent.resident_handle(&session_id);
+    // True only when the actor took the message: a resident session whose channel is closed has no RemoteSync to post, so it falls back to the dormant remote write below (S2)
+    let mut actor_took_it = false;
+    if let Some(handle) = resident {
+        actor_took_it = handle
             .persistence_tx
-            .send(PersistenceMsg::ManualTitleRenamed(title.clone()));
+            .send(PersistenceMsg::ManualTitleRenamed(title.clone()))
+            .is_ok();
         // Freeze the auto title refresh so an in-flight one can't flip the user's title and no later refresh fights it
         // The actor persists the frozen watermark
         let _ = handle
@@ -167,7 +171,11 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
     // Send a SessionSummaryGenerated notification so the TUI updates its title
     notify_session_title(agent, session_id, &title).await;
 
-    if agent.is_writeback_storage()
+    // Dormant sessions (or a resident one whose actor channel is closed) only: a live actor already posts the title with its live metadata (SetTitle),
+    // and a second post built from the disk summary would replace the live nativeFormLatch on the backend
+    let mut remote_error = None;
+    if !actor_took_it
+        && agent.is_writeback_storage()
         && let Some(auth) = agent.current_auth()
         && !auth.is_zdr_team()
     {
@@ -178,12 +186,29 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
         metadata.title = Some(title.clone());
         metadata.title_is_manual = Some(true);
         metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-        if let Err(e) = BackendClient::new()
-            .with_auth_manager(agent.auth_manager.clone())
-            .save_session_data(&req.session_id, &[], Some(&metadata))
-            .await
+        let client = BackendClient::new().with_auth_manager(agent.auth_manager.clone());
+        // Dormant writer: carry the remote latch through (Ruling R-8.1a, remote/latch_carry.rs)
+        match crate::remote::latch_carry::metadata_with_remote_latch(
+            &client,
+            &req.session_id,
+            &metadata,
+        )
+        .await
         {
-            tracing::warn!(?e, session_id = %req.session_id, "failed to sync renamed title to backend");
+            Ok(metadata) => {
+                if let Err(e) = client
+                    .save_session_data_value(&req.session_id, &[], Some(metadata))
+                    .await
+                {
+                    tracing::warn!(?e, session_id = %req.session_id, "failed to sync renamed title to backend");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(?e, session_id = %req.session_id, "rename: remote metadata unreadable; backend not updated");
+                remote_error = Some(format!(
+                    "renamed locally, but the backend was not updated (remote metadata unreadable: {e})"
+                ));
+            }
         }
     }
 
@@ -196,6 +221,9 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
 
     tracing::info!(session_id = %req.session_id, %title, "Session renamed");
 
+    if let Some(message) = remote_error {
+        return Err(acp::Error::internal_error().data(message));
+    }
     to_raw_response(&serde_json::json!({ "success": true }))
 }
 
@@ -227,9 +255,16 @@ async fn reset_session_title_to_auto(
         acp::Error::internal_error().data(format!("failed to reset session title: {e}"))
     })?;
 
+    let mut remote_error = None;
     if cleared {
-        if let Some(handle) = agent.resident_handle(&session_id_acp) {
-            let _ = handle.persistence_tx.send(PersistenceMsg::ResetTitleToAuto);
+        let resident = agent.resident_handle(&session_id_acp);
+        // True only when the actor took the message (S2): a closed channel falls back to the dormant remote write below
+        let mut actor_took_it = false;
+        if let Some(handle) = resident {
+            actor_took_it = handle
+                .persistence_tx
+                .send(PersistenceMsg::ResetTitleToAuto)
+                .is_ok();
             // Reopen the auto title refresh so it can re-title from the whole conversation now that the manual pin is gone
             // The actor persists the reopened watermark
             let _ = handle
@@ -244,7 +279,9 @@ async fn reset_session_title_to_auto(
         }
         // Non-resident sessions have no persistence actor / RemoteSync.
         // Mirror the rename writeback path so a dormant unpin cannot leave the remote pin for a later pull to restore
-        if agent.is_writeback_storage()
+        // Resident sessions whose actor took the message are skipped: their actor's ClearTitle already posts with the live metadata
+        if !actor_took_it
+            && agent.is_writeback_storage()
             && let Some(auth) = agent.current_auth()
             && !auth.is_zdr_team()
         {
@@ -255,16 +292,31 @@ async fn reset_session_title_to_auto(
             metadata.title = Some(String::new());
             metadata.title_is_manual = Some(false);
             metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
-            if let Err(e) = BackendClient::new()
-                .with_auth_manager(agent.auth_manager.clone())
-                .save_session_data(session_id, &[], Some(&metadata))
-                .await
+            let client = BackendClient::new().with_auth_manager(agent.auth_manager.clone());
+            // Dormant writer: carry the remote latch through (Ruling R-8.1a, remote/latch_carry.rs)
+            match crate::remote::latch_carry::metadata_with_remote_latch(
+                &client, session_id, &metadata,
+            )
+            .await
             {
-                tracing::warn!(
-                    ?e,
-                    session_id = %session_id,
-                    "failed to clear remote title on unpin"
-                );
+                Ok(metadata) => {
+                    if let Err(e) = client
+                        .save_session_data_value(session_id, &[], Some(metadata))
+                        .await
+                    {
+                        tracing::warn!(
+                            ?e,
+                            session_id = %session_id,
+                            "failed to clear remote title on unpin"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(?e, session_id = %session_id, "unpin: remote metadata unreadable; backend not updated");
+                    remote_error = Some(format!(
+                        "unpinned locally, but the backend was not updated (remote metadata unreadable: {e})"
+                    ));
+                }
             }
         }
         // `titleIsManual: false` is distinct from absent meta (absent means a racing auto title)
@@ -285,6 +337,9 @@ async fn reset_session_title_to_auto(
 
     tracing::info!(session_id = %session_id, cleared, "Session title reset to auto");
 
+    if let Some(message) = remote_error {
+        return Err(acp::Error::internal_error().data(message));
+    }
     to_raw_response(&serde_json::json!({ "success": true }))
 }
 

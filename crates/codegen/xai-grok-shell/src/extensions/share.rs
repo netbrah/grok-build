@@ -39,7 +39,8 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
         .remote_settings
         .as_ref()
         .and_then(|rs| rs.sharing_enabled)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || no_network::engaged();
     if !sharing_enabled {
         return Err(
             acp::Error::invalid_params().data("Session sharing is not available for your account.")
@@ -79,7 +80,11 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
     }
 
     // Obtain trace context once; used for the signed URL upload and then moved into the spawned metadata task
-    let trace_context = agent.get_trace_context(&info, current_turn).await;
+    let trace_context = if no_network::engaged() {
+        None
+    } else {
+        agent.get_trace_context(&info, current_turn).await
+    };
 
     // Upload session data to cloud storage via signed URL so large sessions don't hit the 413 body-size limit on the backend API
     if let Some(ref ctx) = trace_context {
@@ -92,13 +97,53 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
         .await;
     }
 
+    // Resident session (latch replace-safety R1): the live RemoteSync does the upsert+save with its own metadata,
+    // inside its FIFO; the disk-built metadata above would replace the live nativeFormLatch with a stale one.
+    // A resident session without a RemoteSync (Local/ZDR) has no live remote writer and takes the direct path.
+    if let Some(share_url) = share_through_resident_sync(agent, &request.session_id, &exported).await? {
+        if let Some(mut ctx) = trace_context {
+            ctx.gcs_config.gcs_prefix = None;
+            tokio::spawn(async move {
+                upload_session_metadata(&ctx, SessionMetadataType::Share).await;
+            });
+        }
+        return to_raw_response(&ShareSessionResponse { share_url });
+    }
+
     // Upload to backend and get share URL.
     // The `save_session_data` call may fail with 413 for very large sessions; that is acceptable because the data is already in cloud storage
     let client = BackendClient::new().with_auth_manager(agent.auth_manager.clone());
     let agent_id = agent_id();
-    let share_url = client
-        .share_session(&exported, &agent_id)
+    // Writeback session reaching the direct path (latch replace-safety R2/R3 and R-lrs-r1, Ruling R-8.1a): a
+    // dormant session, or a resident one whose actor channel closed or has no RemoteSync, must not post its disk
+    // copy. Carry the remote latch through instead; a failed remote read sends no metadata write and errors out.
+    // Only Local storage keeps the direct disk path (ZDR teams were rejected above).
+    let carried = if agent.is_writeback_storage() {
+        let body = crate::remote::latch_carry::metadata_with_remote_latch(
+            &client,
+            &request.session_id,
+            &exported.metadata,
+        )
         .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "Failed to read remote metadata for share");
+            acp::Error::internal_error().data(format!(
+                "Failed to share session: remote metadata unreadable: {}",
+                e
+            ))
+        })?;
+        Some(body)
+    } else {
+        None
+    };
+    let share_url = match carried {
+        Some(body) => {
+            client
+                .share_session_with_metadata(&exported, Some(body), &agent_id)
+                .await
+        }
+        None => client.share_session(&exported, &agent_id).await,
+    }
         .map_err(|e| {
             tracing::error!(error = %e, "Failed to share session with backend");
             acp::Error::internal_error().data(format!("Failed to share session: {}", e))
@@ -114,6 +159,45 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
 
     let response = ShareSessionResponse { share_url };
     to_raw_response(&response)
+}
+
+/// `Ok(None)`: not resident, or resident without a RemoteSync; the caller shares directly.
+async fn share_through_resident_sync(
+    agent: &MvpAgent,
+    session_id: &str,
+    exported: &ExportedSession,
+) -> Result<Option<String>, acp::Error> {
+    let Some(handle) = agent.resident_handle(&acp::SessionId::new(session_id.to_owned())) else {
+        return Ok(None);
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if handle
+        .persistence_tx
+        .send(crate::session::persistence::PersistenceMsg::ShareToBackend {
+            messages: exported.messages.clone(),
+            respond_to: tx,
+        })
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let Ok(Some(synced)) = rx.await else {
+        return Ok(None);
+    };
+    let share_error = |e: String| {
+        tracing::error!(error = %e, "Failed to share session with backend");
+        acp::Error::internal_error().data(format!("Failed to share session: {}", e))
+    };
+    synced
+        .await
+        .map_err(|_| share_error("writeback sync task has stopped".to_owned()))?
+        .map_err(share_error)?;
+    let client = BackendClient::new().with_auth_manager(agent.auth_manager.clone());
+    let link = client
+        .create_share_link(session_id)
+        .await
+        .map_err(|e| share_error(e.to_string()))?;
+    Ok(Some(crate::remote::client::share_url(&link.permission_id)))
 }
 
 /// Upload session messages to cloud storage via signed URL (best-effort).
@@ -155,6 +239,37 @@ async fn upload_share_data_to_gcs(
             "Failed to upload share data via signed URL, \
              falling back to backend API"
         );
+    }
+}
+
+/// Test-only no-network seam: while engaged, the share path skips the remote-settings gate and the trace context,
+/// so it never reaches remote-settings, the signed-URL upload or the trace-metadata upload; only the backend client
+/// (pointed at a loopback mock by the test) is called.
+pub(crate) mod no_network {
+    #[cfg(test)]
+    static ENGAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub(crate) fn engaged() -> bool {
+        #[cfg(test)]
+        return ENGAGED.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) struct Guard(());
+
+    #[cfg(test)]
+    pub(crate) fn engage() -> Guard {
+        ENGAGED.store(true, std::sync::atomic::Ordering::SeqCst);
+        Guard(())
+    }
+
+    #[cfg(test)]
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ENGAGED.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 

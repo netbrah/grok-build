@@ -40,7 +40,11 @@ pub struct JsonlStorageAdapter {
         Option<std::sync::Arc<dyn Fn(&'static str) -> io::Result<()> + Send + Sync>>,
     #[cfg(test)]
     native_durability_log: Option<std::sync::Arc<NativeDurabilityLog>>,
+    #[cfg(test)]
+    native_form_latch_write_probe: Option<std::sync::Arc<LatchWriteProbe>>,
 }
+#[cfg(test)]
+type LatchWriteProbe = dyn Fn() -> io::Result<()> + Send + Sync;
 #[cfg(test)]
 type NativeDurabilityLog = dyn Fn(&'static str, &Path) + Send + Sync;
 #[cfg(test)]
@@ -180,6 +184,15 @@ impl JsonlStorageAdapter {
         self.native_durability_log = Some(std::sync::Arc::new(log));
         self
     }
+    /// Test double for a failing summary write: the probe runs before every native-form-latch patch, and an Err fails that write.
+    #[cfg(test)]
+    pub(crate) fn with_native_form_latch_write_probe(
+        mut self,
+        probe: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.native_form_latch_write_probe = Some(std::sync::Arc::new(probe));
+        self
+    }
     pub fn new() -> Self {
         Self {
             dir_mode: SessionDirMode::FromRoot(crate::util::grok_home::grok_home()),
@@ -195,6 +208,8 @@ impl JsonlStorageAdapter {
             native_projection_probe: None,
             #[cfg(test)]
             native_durability_log: None,
+            #[cfg(test)]
+            native_form_latch_write_probe: None,
         }
     }
     pub fn with_root(root_dir: PathBuf) -> Self {
@@ -212,6 +227,8 @@ impl JsonlStorageAdapter {
             native_projection_probe: None,
             #[cfg(test)]
             native_durability_log: None,
+            #[cfg(test)]
+            native_form_latch_write_probe: None,
         }
     }
     /// Create an adapter that writes directly to `session_dir`, bypassing the `{root}/sessions/{cwd}/{id}/` path computation.
@@ -231,6 +248,8 @@ impl JsonlStorageAdapter {
             native_projection_probe: None,
             #[cfg(test)]
             native_durability_log: None,
+            #[cfg(test)]
+            native_form_latch_write_probe: None,
         }
     }
     #[cfg(test)]
@@ -248,6 +267,8 @@ impl JsonlStorageAdapter {
             native_projection_probe: None,
             #[cfg(test)]
             native_durability_log: None,
+            #[cfg(test)]
+            native_form_latch_write_probe: None,
         }
     }
     /// [`Self::with_update_append_probe`] plus a probe observing (and able to fail) every [`StorageAdapter::sync_session_files_selected`] barrier.
@@ -268,6 +289,8 @@ impl JsonlStorageAdapter {
             native_projection_probe: None,
             #[cfg(test)]
             native_durability_log: None,
+            #[cfg(test)]
+            native_form_latch_write_probe: None,
         }
     }
     /// Fail (or observe) the per-append file barrier after `write_all`.
@@ -1662,6 +1685,10 @@ impl StorageAdapter for JsonlStorageAdapter {
         info: &Info,
         latch: crate::session::persistence::NativeFormLatch,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(probe) = &self.native_form_latch_write_probe {
+            probe()?;
+        }
         self.apply_summary_patch(
             info,
             super::summary_write::SummaryPatch {
