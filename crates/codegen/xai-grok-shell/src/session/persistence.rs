@@ -1425,6 +1425,11 @@ pub struct Summary {
     /// `None` on pre-port sessions (resume conservatively latches if Discovery is present).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_form_latch: Option<NativeFormLatch>,
+    /// Latch replace-safety P1: a remote `nativeFormLatch` that failed to parse at pull, kept raw so the next
+    /// metadata write echoes it back instead of omitting it (the backend replace would erase it). Set only while
+    /// `native_form_latch` is None; the first latch the live session authors supersedes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_form_latch_raw: Option<serde_json::Value>,
     /// Visibility override. `None` means the default for `session_kind`, `Some` is explicit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
@@ -1559,6 +1564,7 @@ impl Summary {
             fork_context_source: None,
             fork_parent_prompt_id: None,
             inherited_prefix_len: None,
+            native_form_latch_raw: None,
             native_form_latch: Some(NativeFormLatch::default()),
             hidden: None,
             source_workspace_dir: None,

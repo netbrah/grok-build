@@ -116,6 +116,15 @@ pub struct ExportedMetadata {
         skip_serializing_if = "Option::is_none"
     )]
     pub native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
+    /// Latch replace-safety P1 passthrough: the raw remote `nativeFormLatch` that did not parse, emitted under the
+    /// same key. Only ever Some while `native_form_latch` is None (from_summary; apply_native_form_latch clears it),
+    /// so the two never both serialize. Never read back: parsing a body fills `native_form_latch` only.
+    #[serde(
+        rename = "nativeFormLatch",
+        skip_deserializing,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub native_form_latch_raw: Option<serde_json::Value>,
 }
 
 impl ExportedMetadata {
@@ -137,6 +146,11 @@ impl ExportedMetadata {
             subagent_depth: None,
             title_is_manual: summary.manual_title_opt().is_some().then_some(true),
             native_form_latch: summary.native_form_latch,
+            native_form_latch_raw: summary
+                .native_form_latch
+                .is_none()
+                .then(|| summary.native_form_latch_raw.clone())
+                .flatten(),
         }
     }
 }
@@ -339,6 +353,7 @@ mod from_summary_tests {
             fork_context_source: None,
             subagent_depth: None,
             title_is_manual: Some(true),
+            native_form_latch_raw: None,
             native_form_latch: None,
         };
         let json = serde_json::to_value(&meta).unwrap();

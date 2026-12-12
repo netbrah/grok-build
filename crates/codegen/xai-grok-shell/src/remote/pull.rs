@@ -155,12 +155,17 @@ pub(crate) mod hydrate {
                 .map(|id| id.as_str().to_owned())
         });
         // Only adopt a parseable native form latch; absent or malformed falls back to None (pre-port semantics).
-        let native_form_latch = meta
+        // A malformed value is kept raw (P1) so the next metadata write echoes it back rather than erasing it.
+        let remote_latch = meta
             .and_then(|m| m.get("nativeFormLatch").or_else(|| m.get("native_form_latch")))
-            .and_then(|v| {
-                serde_json::from_value::<crate::session::persistence::NativeFormLatch>(v.clone())
-                    .ok()
-            });
+            .filter(|v| !v.is_null());
+        let native_form_latch = remote_latch.and_then(|v| {
+            serde_json::from_value::<crate::session::persistence::NativeFormLatch>(v.clone()).ok()
+        });
+        let native_form_latch_raw = native_form_latch
+            .is_none()
+            .then(|| remote_latch.cloned())
+            .flatten();
         let mut summary = Summary {
             info: info.clone(),
             agent_id: remote_agent_id,
@@ -187,6 +192,7 @@ pub(crate) mod hydrate {
             fork_parent_prompt_id: None,
             inherited_prefix_len: None,
             native_form_latch,
+            native_form_latch_raw,
             hidden: None,
             source_workspace_dir: None,
             git_root_dir: None,

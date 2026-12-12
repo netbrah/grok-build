@@ -154,6 +154,7 @@ fn apply_native_form_latch(
     latch: crate::session::persistence::NativeFormLatch,
 ) {
     metadata.native_form_latch = Some(latch);
+    metadata.native_form_latch_raw = None;
     metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
 }
 
