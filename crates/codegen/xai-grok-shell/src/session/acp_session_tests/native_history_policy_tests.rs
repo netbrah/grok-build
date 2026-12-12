@@ -19169,4 +19169,371 @@ pub(crate) mod pull_latch_helpers {
     pub(crate) async fn run_compact_ok(actor: &Arc<SessionActor>, server: &MockInferenceServer) {
         kpu4_run_compact_ok(actor, server).await;
     }
+
+    pub(crate) fn writeback_test_auth_manager(
+        auth_dir: &std::path::Path,
+    ) -> Arc<xai_grok_login::AuthManager> {
+        let mgr = xai_grok_login::AuthManager::new(
+            auth_dir,
+            xai_grok_login::GrokComConfig::default(),
+        );
+        mgr.hot_swap(xai_grok_login::GrokAuth {
+            key: "writeback-test-token".into(),
+            user_id: "user-1".into(),
+            email: None,
+            coding_data_retention_opt_out: false,
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            ..xai_grok_login::GrokAuth::default()
+        });
+        Arc::new(mgr)
+    }
+
+    pub(crate) struct WritebackPullTestSession {
+        landed_info: crate::session::info::Info,
+        actor: Option<Arc<SessionActor>>,
+        persistence: Option<crate::session::persistence::PersistenceHandle>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+        _models: tempfile::TempDir,
+    }
+
+    impl Drop for WritebackPullTestSession {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    impl WritebackPullTestSession {
+        fn session_deps(
+            auth_manager: Arc<xai_grok_login::AuthManager>,
+        ) -> crate::session::persistence::SessionDeps {
+            crate::session::persistence::SessionDeps {
+                sampling_client: crate::sampling::Client::new(
+                    xai_grok_sampler::SamplerConfig::default(),
+                )
+                .unwrap(),
+                storage_mode: crate::config::StorageMode::Writeback,
+                auth_manager: Some(auth_manager),
+                relay_sync: None,
+                gateway: None,
+                session_summary_model: "test".into(),
+                registry_title_sync: None,
+                search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
+                session_kind: None,
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn build_from_persistence(
+            server: &MockInferenceServer,
+            auth_manager: Arc<xai_grok_login::AuthManager>,
+            info: crate::session::info::Info,
+            persistence: crate::session::persistence::PersistenceHandle,
+            history: Vec<ConversationItem>,
+            resumed_latch: crate::session::persistence::NativeFormLatch,
+            resumed_prefix_len: Option<usize>,
+            is_resumed: bool,
+            ensure_system_head: bool,
+        ) -> Self {
+            let landed_info = info.clone();
+            let config = xai_grok_sampler::SamplerConfig {
+                base_url: server.url(),
+                model: "test".into(),
+                api_key: Some("test-key".into()),
+                api_backend: xai_grok_sampler::ApiBackend::Messages,
+                max_completion_tokens: Some(4096),
+                max_retries: Some(0),
+                ..Default::default()
+            };
+            let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let gateway_task = tokio::task::spawn_local(async move {
+                while let Some(message) = gateway_rx.recv().await {
+                    if let xai_acp_lib::AcpClientMessage::SessionNotification(args) = message {
+                        let _ = args.response_tx.send(Ok(()));
+                    }
+                }
+            });
+            let (mut actor, mut event_rx) = create_test_actor_with_chat_persistence(
+                0,
+                256_000,
+                85,
+                gateway_tx,
+                persistence.tx.clone(),
+                Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(
+                    persistence.tx.clone(),
+                )),
+            )
+            .await;
+            if is_resumed {
+                let chat_config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                let (events, _events_rx) = tokio::sync::mpsc::unbounded_channel();
+                actor.chat_state_handle = xai_chat_state::ChatStateActor::spawn(
+                    history,
+                    chat_config,
+                    Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(
+                        persistence.tx.clone(),
+                    )),
+                    events,
+                    tokio_util::sync::CancellationToken::new(),
+                );
+            }
+            actor.session_info = info;
+            actor.auth_manager = Some(auth_manager);
+            *actor.native_form_latch.lock() = resumed_latch;
+            if let Some(prefix_len) = resumed_prefix_len {
+                actor.startup_hints.inherited_prefix_len = Some(prefix_len);
+            }
+            actor.max_retries = 0;
+            actor.transient_retry_enabled = false;
+            actor.memory.flush_config.enabled = false;
+            actor.memory.dream_config.enabled = false;
+            actor.memory.save_on_end = false;
+
+            let (manager, models) = manager_with_entries();
+            let mut entry = entry_with_search_flag("test", true);
+            entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            manager.insert_test_entry("test", entry);
+            manager.set_current_model_id(acp::ModelId::new("test"));
+            actor.models_manager = manager;
+
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.base_url = server.url();
+            sampling.model = "test".into();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            sampling.supports_search_tool = true;
+            sampling.max_completion_tokens = Some(4096);
+            sampling.max_retries = Some(0);
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let mut credentials = actor.chat_state_handle.get_credentials().await;
+            credentials.api_key = Some("test-key".into());
+            actor.chat_state_handle.update_credentials(credentials);
+
+            let (sampler_tx, mut sampler_rx) = tokio::sync::mpsc::unbounded_channel();
+            actor.sampler_handle = xai_grok_sampler::SamplerActor::spawn(
+                config,
+                xai_grok_sampler::RetryPolicy {
+                    max_retries: 0,
+                    ..Default::default()
+                },
+                sampler_tx,
+            );
+            let actor = Arc::new(actor);
+            let sampler_actor = actor.clone();
+            let sampler_task = tokio::task::spawn_local(async move {
+                while let Some(event) = sampler_rx.recv().await {
+                    sampler_actor.handle_sampling_event(event).await;
+                }
+            });
+            let event_actor = actor.clone();
+            let event_task = tokio::task::spawn_local(async move {
+                let mut replay_buffer = crate::agent::update_chunk_merge::ReplayBuffer::new(
+                    event_actor.buffering_settings.clone(),
+                );
+                while let Some(event) = event_rx.recv().await {
+                    match event {
+                        SessionEvent::Notification(notification) => {
+                            if let Some((first, second)) = replay_buffer.consume_chunk(notification)
+                            {
+                                event_actor.emit_buffered(first).await;
+                                if let Some(second) = second {
+                                    event_actor.emit_buffered(second).await;
+                                }
+                            }
+                        }
+                        SessionEvent::FlushReplay { respond_to } => {
+                            if let Some(notification) = replay_buffer.flush() {
+                                event_actor.emit_buffered(notification).await;
+                            }
+                            if let Some(tx) = respond_to {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                }
+            });
+
+            if ensure_system_head {
+                let mut conversation = actor.chat_state_handle.get_conversation().await;
+                if !matches!(conversation.first(), Some(ConversationItem::System(_))) {
+                    conversation.insert(0, ConversationItem::system("c3 resumed system prompt"));
+                    assert!(
+                        actor
+                            .chat_state_handle
+                            .replace_conversation_guarded_acked(conversation)
+                            .await,
+                        "resumed writeback session must install System head"
+                    );
+                    actor.native_form_latch.lock().shift_for_insert(0);
+                }
+            }
+            kpu4_restore_searchable_tools(&actor).await;
+            kpu4_configure_messages_row(&actor, server, "test").await;
+
+            Self {
+                landed_info,
+                actor: Some(actor),
+                persistence: Some(persistence),
+                tasks: vec![gateway_task, sampler_task, event_task],
+                _models: models,
+            }
+        }
+
+        pub(crate) async fn open_new(
+            server: &MockInferenceServer,
+            auth_manager: Arc<xai_grok_login::AuthManager>,
+            info: crate::session::info::Info,
+        ) -> Self {
+            let (persistence, _) = crate::session::persistence::new(
+                &info,
+                acp::ModelId::new("test"),
+                Self::session_deps(auth_manager.clone()),
+            )
+            .await
+            .expect("persistence::new writeback");
+            Self::build_from_persistence(
+                server,
+                auth_manager,
+                info,
+                persistence,
+                Vec::new(),
+                Default::default(),
+                None,
+                false,
+                false,
+            )
+            .await
+        }
+
+        pub(crate) async fn open_existing(
+            server: &MockInferenceServer,
+            auth_manager: Arc<xai_grok_login::AuthManager>,
+            info: crate::session::info::Info,
+            pull_client: Option<&crate::remote::BackendClient>,
+            ensure_system_head: bool,
+        ) -> (Self, crate::session::persistence::Summary) {
+            let (persisted, persistence) = crate::session::persistence::load_light(
+                &info,
+                pull_client,
+                true,
+                Self::session_deps(auth_manager.clone()),
+            )
+            .await
+            .expect("persistence::load_light writeback");
+            let latch = crate::session::persistence::NativeFormLatch::resolve_initial(
+                persisted.summary.native_form_latch,
+                &persisted.chat_history,
+            );
+            let prefix_len = persisted.summary.inherited_prefix_len;
+            let summary = persisted.summary;
+            let session = Self::build_from_persistence(
+                server,
+                auth_manager,
+                info,
+                persistence,
+                persisted.chat_history,
+                latch,
+                prefix_len,
+                true,
+                ensure_system_head,
+            )
+            .await;
+            (session, summary)
+        }
+
+        pub(crate) async fn pull_and_resume(
+            server: &MockInferenceServer,
+            auth_manager: Arc<xai_grok_login::AuthManager>,
+            info: crate::session::info::Info,
+            backend_url: &str,
+        ) -> (Self, crate::session::persistence::Summary) {
+            let client = crate::remote::BackendClient::with_base_url(backend_url)
+                .with_auth_manager(auth_manager.clone());
+            let pull_res = crate::remote::pull_session_to_local(&info.id.0, &client)
+                .await
+                .expect("pull_session_to_local");
+            let crate::remote::PullResult::Hydrated(pulled_info) = pull_res else {
+                panic!("expected PullResult::Hydrated, got {pull_res:?}");
+            };
+            Self::open_existing(server, auth_manager, pulled_info, Some(&client), true).await
+        }
+
+        pub(crate) fn actor(&self) -> &Arc<SessionActor> {
+            self.actor
+                .as_ref()
+                .expect("WritebackPullTestSession not shut down")
+        }
+
+        pub(crate) fn queue_acp_update(&self, text: &str) {
+            let notification = acp::SessionNotification::new(
+                self.actor().session_info.id.clone(),
+                acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new(text)),
+                )),
+            );
+            self.persistence
+                .as_ref()
+                .expect("WritebackPullTestSession not shut down")
+                .tx
+                .send(PersistenceMsg::Update(
+                    crate::session::storage::SessionUpdate::Acp(Box::new(notification)),
+                ))
+                .expect("persistence alive");
+        }
+
+        pub(crate) async fn flush_persistence(&self) {
+            let _ =
+                crate::session::replay_events::flush_replay_actor(&self.actor().event_tx).await;
+            let (respond_to, ack) = tokio::sync::oneshot::channel();
+            self.persistence
+                .as_ref()
+                .expect("WritebackPullTestSession not shut down")
+                .tx
+                .send(PersistenceMsg::FlushAndAck { respond_to })
+                .expect("persistence alive");
+            ack.await
+                .expect("flush ack recv")
+                .expect("flush ack ok");
+        }
+
+        /// Shuts the session down, then asserts the phase landed in `home`: the session dir sits under the phase's guarded home and holds `summary.json` and `updates.jsonl`. Call it with the phase's `TestGrokHomeGuard` still set.
+        pub(crate) async fn shutdown_in(self, home: &std::path::Path) {
+            let info = self.landed_info.clone();
+            self.shutdown().await;
+            let dir = crate::session::persistence::session_dir(&info);
+            assert!(
+                dir.starts_with(home),
+                "session dir {} must sit under the phase's guarded home {}",
+                dir.display(),
+                home.display()
+            );
+            for file in ["summary.json", "updates.jsonl"] {
+                assert!(
+                    dir.join(file).is_file(),
+                    "{file} must land in the phase's guarded session dir {}",
+                    dir.display()
+                );
+            }
+        }
+        pub(crate) async fn shutdown(mut self) {
+            let weak_tx = self.persistence.as_ref().map(|p| p.tx.downgrade());
+            for task in self.tasks.drain(..) {
+                task.abort();
+                let _ = task.await;
+            }
+            self.actor.take();
+            self.persistence.take();
+            if let Some(weak_tx) = weak_tx {
+                for _ in 0..64 {
+                    if weak_tx.strong_count() == 0 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
 }

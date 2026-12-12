@@ -9,6 +9,44 @@ use xai_grok_sampling_types::{MODEL_NOTICE_META_KEY, ModelNotice};
 
 const GROK_CODE_BACKEND_URL: &str = "https://code.grok.com";
 
+#[cfg(test)]
+thread_local! {
+    /// Thread-scoped on purpose: a test that sets the guard redirects only the code running on its own thread (its current-thread runtime), so no other test, serial or not, can observe the override.
+    static TEST_BACKEND_BASE_URL_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_backend_base_url_override() -> Option<String> {
+    TEST_BACKEND_BASE_URL_OVERRIDE.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) struct TestBackendBaseUrlGuard {
+    prev: Option<String>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl TestBackendBaseUrlGuard {
+    pub(crate) fn set(url: impl Into<String>) -> Self {
+        let prev =
+            TEST_BACKEND_BASE_URL_OVERRIDE.with(|slot| slot.borrow_mut().replace(url.into()));
+        Self {
+            prev,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestBackendBaseUrlGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        TEST_BACKEND_BASE_URL_OVERRIDE.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const GROK_CODE_WEB_URL: &str = "https://grok.com";
 

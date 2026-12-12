@@ -446,7 +446,61 @@ pub enum PersistenceMsg {
     },
 }
 
+#[cfg(not(test))]
 pub use xai_grok_shared::session::session_dir;
+#[cfg(test)]
+thread_local! {
+    /// Thread-scoped on purpose: a test that sets the guard redirects only the code running on its own thread (its current-thread runtime), so no other test, serial or not, can observe the override.
+    static TEST_GROK_HOME_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_grok_home_override() -> Option<PathBuf> {
+    TEST_GROK_HOME_OVERRIDE.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+pub(crate) struct TestGrokHomeGuard {
+    prev: Option<PathBuf>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl TestGrokHomeGuard {
+    pub(crate) fn set(path: &Path) -> Self {
+        let prev =
+            TEST_GROK_HOME_OVERRIDE.with(|slot| slot.borrow_mut().replace(path.to_path_buf()));
+        Self {
+            prev,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestGrokHomeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        TEST_GROK_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn effective_grok_home() -> PathBuf {
+    match test_grok_home_override() {
+        Some(home) => home,
+        None => grok_home(),
+    }
+}
+
+#[cfg(test)]
+pub fn session_dir(info: &Info) -> PathBuf {
+    match test_grok_home_override() {
+        Some(home) => session_dir_in(&home, info),
+        None => xai_grok_shared::session::session_dir(info),
+    }
+}
 
 type RelocationResult<T> = crate::session::storage::relocation::Result<T>;
 type SummaryReader = fn(&Path) -> RelocationResult<Summary>;
@@ -981,6 +1035,9 @@ fn resumed_session_sandbox_profile_in_root(
 /// Owner-only and durable session dir for writers that bypass `init_session` (chat-kind, pre-init fork stamp).
 /// A later occupied `init_session` will not re-sync the encoded-cwd direntry.
 pub fn ensure_owner_only_session_dir(info: &Info) -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    return ensure_owner_only_session_dir_in(&effective_grok_home(), info);
+    #[cfg(not(test))]
     ensure_owner_only_session_dir_in(&grok_home(), info)
 }
 
@@ -1027,6 +1084,9 @@ fn session_dir_in(grok_home: &Path, info: &Info) -> PathBuf {
 /// Creates the prompts subdirectory if it doesn't exist.
 /// Path format: `{session_dir}/prompts/prompt_{prompt_index}.txt`
 pub(crate) fn get_prompt_file_path(info: &Info, prompt_index: usize) -> PathBuf {
+    #[cfg(test)]
+    return get_prompt_file_path_in(&effective_grok_home(), info, prompt_index);
+    #[cfg(not(test))]
     get_prompt_file_path_in(&grok_home(), info, prompt_index)
 }
 
@@ -2972,6 +3032,13 @@ fn init_remote_sync(
                 );
             }
             tracing::info!("Writeback mode enabled, syncing to backend");
+            #[cfg(test)]
+            let client = match crate::remote::client::test_backend_base_url_override() {
+                Some(url) => crate::remote::BackendClient::with_base_url(url),
+                None => crate::remote::BackendClient::new(),
+            }
+            .with_auth_manager(auth_manager.clone());
+            #[cfg(not(test))]
             let client =
                 crate::remote::BackendClient::new().with_auth_manager(auth_manager.clone());
             let metadata = ExportedMetadata::from_summary(summary);
@@ -3127,6 +3194,9 @@ pub(crate) async fn new(
         search_index,
         session_kind,
     } = deps;
+    #[cfg(test)]
+    let root_dir = effective_grok_home();
+    #[cfg(not(test))]
     let root_dir = grok_home();
     let storage = JsonlStorageAdapter::with_root(root_dir);
     storage.reopen_native_durable(info).await;
@@ -3381,6 +3451,9 @@ pub(crate) async fn load_light(
         search_index,
         session_kind: _,
     } = deps;
+    #[cfg(test)]
+    let root_dir = effective_grok_home();
+    #[cfg(not(test))]
     let root_dir = grok_home();
     let storage = JsonlStorageAdapter::with_root(root_dir.clone());
 
