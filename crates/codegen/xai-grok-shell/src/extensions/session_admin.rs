@@ -140,7 +140,9 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
 
     // Resident sessions own RemoteSync inside the persistence actor
     // Route via that FIFO channel so a racing auto-title SetTitle cannot overtake
-    if let Some(handle) = agent.resident_handle(&session_id) {
+    let resident = agent.resident_handle(&session_id);
+    let is_resident = resident.is_some();
+    if let Some(handle) = resident {
         let _ = handle
             .persistence_tx
             .send(PersistenceMsg::ManualTitleRenamed(title.clone()));
@@ -167,7 +169,10 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
     // Send a SessionSummaryGenerated notification so the TUI updates its title
     notify_session_title(agent, session_id, &title).await;
 
-    if agent.is_writeback_storage()
+    // Dormant sessions only: a resident session's actor already posts the title with its live metadata (SetTitle),
+    // and a second post built from the disk summary would replace the live nativeFormLatch on the backend
+    if !is_resident
+        && agent.is_writeback_storage()
         && let Some(auth) = agent.current_auth()
         && !auth.is_zdr_team()
     {
@@ -228,7 +233,9 @@ async fn reset_session_title_to_auto(
     })?;
 
     if cleared {
-        if let Some(handle) = agent.resident_handle(&session_id_acp) {
+        let resident = agent.resident_handle(&session_id_acp);
+        let is_resident = resident.is_some();
+        if let Some(handle) = resident {
             let _ = handle.persistence_tx.send(PersistenceMsg::ResetTitleToAuto);
             // Reopen the auto title refresh so it can re-title from the whole conversation now that the manual pin is gone
             // The actor persists the reopened watermark
@@ -244,7 +251,9 @@ async fn reset_session_title_to_auto(
         }
         // Non-resident sessions have no persistence actor / RemoteSync.
         // Mirror the rename writeback path so a dormant unpin cannot leave the remote pin for a later pull to restore
-        if agent.is_writeback_storage()
+        // Resident sessions are skipped: their actor's ClearTitle already posts with the live metadata
+        if !is_resident
+            && agent.is_writeback_storage()
             && let Some(auth) = agent.current_auth()
             && !auth.is_zdr_team()
         {
