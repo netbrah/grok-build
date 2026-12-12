@@ -3086,3 +3086,155 @@ async fn latch_safety_m1_superseded_sync_omits_metadata_for_every_drained_kind()
     }
     assert!(violations.is_empty(), "M1 table violations:\n{}", violations.join("\n"));
 }
+
+    /// M1 r3: a fork child's registration PUT is parked past the child's registration wait, the child sync (the
+    /// OLD actor, registered under its own generation) posts its own latch, then a newer actor registers for the
+    /// child and writes the new latch. `close_fifo` drops the old sync first (exit-wait site) or leaves it open
+    /// (late-registration site). The parked fork PUT is then released, and the superseded task's re-upsert runs.
+    async fn latch_safety_m1_fork_reupsert_after_supersede(tag: &str, close_fifo: bool) {
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+        use crate::session::export::ExportedMetadata;
+        use crate::session::info::Info;
+        use crate::session::persistence::{
+            NativeFormLatch, TestGrokHomeGuard, default_model_id,
+        };
+        use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+
+        let home = tempfile::tempdir().unwrap();
+        let _home_guard = TestGrokHomeGuard::set(home.path());
+        let mock = crate::remote::pull::tests::MockBackendServer::start().await;
+        let _backend_guard = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
+        let auth_dir = tempfile::tempdir().unwrap();
+        let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+        let parent_id = format!("latch-safety-m1-{tag}-parent");
+        let child_id = format!("latch-safety-m1-{tag}-child");
+        let old_latch = NativeFormLatch {
+            d2_sent_since_cut: false,
+            thinking_cut_after_item: None,
+        };
+        let new_latch = NativeFormLatch {
+            d2_sent_since_cut: true,
+            thinking_cut_after_item: Some(5),
+        };
+
+        let storage =
+            JsonlStorageAdapter::with_root(crate::session::persistence::effective_grok_home());
+        let source = Info {
+            id: agent_client_protocol::SessionId::new(parent_id.clone()),
+            cwd: "/tmp".into(),
+        };
+        let mut summary = storage.init_session(&source, default_model_id()).await.unwrap();
+        summary.native_form_latch = None;
+        storage.write_summary_sync(&source, &summary).unwrap();
+        mock.hold(crate::remote::pull::tests::MockRoute::Upsert, &child_id);
+        crate::session::fork::fork_session(
+            crate::session::fork::ForkSessionRequest {
+                source_session_id: parent_id.clone(),
+                source_cwd: "/tmp".into(),
+                new_cwd: "/tmp".into(),
+                new_session_id: Some(child_id.clone()),
+                ..Default::default()
+            },
+            "ag1.000001",
+            Some(auth_manager.clone()),
+        )
+        .await
+        .expect("fork_session");
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(5), |m| {
+                m.hold_arrivals(crate::remote::pull::tests::MockRoute::Upsert, &child_id) == 1
+            })
+            .await,
+            "the fork registration PUT must reach the mock and park"
+        );
+        let child = Info {
+            id: agent_client_protocol::SessionId::new(child_id.clone()),
+            cwd: "/tmp".into(),
+        };
+        let child_summary = storage.load_session(&child).await.unwrap().summary;
+
+        let (old_tx, _old_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (new_tx, _new_rx) = tokio::sync::mpsc::unbounded_channel();
+        let old_registration = register_legacy_sync(&child, &old_tx);
+        let client = crate::remote::BackendClient::with_base_url(mock.url())
+            .with_auth_manager(auth_manager.clone());
+        let old_sync = crate::remote::sync::RemoteSync::new_fenced(
+            child_id.clone(),
+            ExportedMetadata::from_summary(&child_summary),
+            crate::remote::BackendClient::with_base_url(mock.url())
+                .with_auth_manager(auth_manager.clone()),
+            Some(old_registration.generation()),
+        );
+        old_sync.set_native_form_latch(old_latch);
+        old_sync.queue(acp::SessionNotification::new(
+            child.id.clone(),
+            acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                acp::ContentBlock::Text(acp::TextContent::new("latch safety child turn")),
+            )),
+        ));
+        old_sync.flush();
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(15), |m| {
+                m.save_count(&child_id) >= 1 && m.upsert_count(&child_id) >= 1
+            })
+            .await,
+            "the old child's own writes land after the registration wait expires"
+        );
+
+        // Reattach: a newer actor registers for the child and writes the new latch.
+        let _new_registration = register_legacy_sync(&child, &new_tx);
+        let mut new_metadata = ExportedMetadata::from_summary(&child_summary);
+        new_metadata.native_form_latch = Some(new_latch);
+        client
+            .upsert_session(&child_id, &new_metadata, "ag1.000001")
+            .await
+            .expect("new actor writes its latch");
+        let new_json = Some(serde_json::to_value(new_latch).unwrap());
+        assert_eq!(mock.stored_latch(&child_id), new_json, "precondition: the new latch is stored");
+        let upserts_before = mock.raw_upsert_bodies(&child_id).len();
+
+        let old_sync = if close_fifo {
+            drop(old_sync);
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            None
+        } else {
+            Some(old_sync)
+        };
+        mock.release(crate::remote::pull::tests::MockRoute::Upsert, &child_id);
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(5), |m| {
+                m.raw_upsert_bodies(&child_id).len() >= upserts_before + 2
+            })
+            .await,
+            "the late fork PUT and the superseded task's re-upsert must both be recorded"
+        );
+        let _ = mock
+            .wait_until(std::time::Duration::from_millis(300), |_| false)
+            .await;
+        let bodies = mock.raw_upsert_bodies(&child_id);
+        let reupsert = bodies.last().cloned().unwrap();
+        println!(
+            "LATCH_SAFETY_M1_{tag} upserts={} stored={:?} last={reupsert}",
+            bodies.len(),
+            mock.stored_latch(&child_id)
+        );
+        assert!(
+            reupsert["session"].get("metadata").is_none(),
+            "{tag}: a superseded task's late fork re-upsert must carry no metadata key: {reupsert}"
+        );
+        drop(old_sync);
+    }
+
+    /// M1 r3, late-registration site: the FIFO stays open while the parked fork PUT lands.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn latch_safety_m1_superseded_late_fork_reupsert_carries_no_metadata() {
+        latch_safety_m1_fork_reupsert_after_supersede("late", false).await;
+    }
+
+    /// M1 r3, exit-wait site: the FIFO closes (handle dropped) while the fork PUT is still parked.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn latch_safety_m1_superseded_fork_exit_reupsert_carries_no_metadata() {
+        latch_safety_m1_fork_reupsert_after_supersede("exit", true).await;
+    }
