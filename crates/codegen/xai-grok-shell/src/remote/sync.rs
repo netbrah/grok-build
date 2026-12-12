@@ -428,7 +428,14 @@ mod tests {
     /// auto-advances; the outer timeout is longer than `EXIT_WAIT`, so only a missing bound can trip it.
     #[tokio::test(start_paused = true)]
     async fn s3_exit_wait_expires_without_reupsert_when_registration_never_finishes() {
+        // The registration future hangs before any HTTP timeout applies: the stand-in for a hung token refresh in
+        // `auth_header_map().await` (client.rs send_with_auth), which runs before the per-request `.timeout(DEFAULT_TIMEOUT)`
+        // is attached. The guard is only dropped when the task ends, so `finished` alone would wait forever.
         let held = crate::remote::fork_barrier::begin("sync-s3-never-finishes");
+        let hung_registration = tokio::spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
         let crate::remote::fork_barrier::Wait::Expired(done) = crate::remote::fork_barrier::wait(
             "sync-s3-never-finishes",
             std::time::Duration::from_millis(1),
@@ -450,7 +457,7 @@ mod tests {
         println!("LATCH_SAFETY_S3 elapsed={:?} bounded={}", start.elapsed(), result.is_ok());
         assert!(result.is_ok(), "the exit-time wait must be bounded by EXIT_WAIT");
         assert!(start.elapsed() <= crate::remote::fork_barrier::EXIT_WAIT + std::time::Duration::from_secs(1));
-        drop(held);
+        hung_registration.abort();
     }
 
     /// N2: applying a live latch drops a carried raw latch, so the two never both serialize under `nativeFormLatch`.
