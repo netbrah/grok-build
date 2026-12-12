@@ -188,6 +188,7 @@ async fn sync_forked_session_to_backend(
         fork_context_source: None,
         subagent_depth: None,
         title_is_manual: None,
+        native_form_latch: None,
     };
 
     client

@@ -147,6 +147,13 @@ pub(crate) mod hydrate {
                 .and_then(xai_message_delivery_core::AgentId::parse)
                 .map(|id| id.as_str().to_owned())
         });
+        // Only adopt a parseable native form latch; absent or malformed falls back to None (pre-port semantics).
+        let native_form_latch = meta
+            .and_then(|m| m.get("nativeFormLatch").or_else(|| m.get("native_form_latch")))
+            .and_then(|v| {
+                serde_json::from_value::<crate::session::persistence::NativeFormLatch>(v.clone())
+                    .ok()
+            });
         let mut summary = Summary {
             info: info.clone(),
             agent_id: remote_agent_id,
@@ -172,7 +179,7 @@ pub(crate) mod hydrate {
             fork_context_source: None,
             fork_parent_prompt_id: None,
             inherited_prefix_len: None,
-            native_form_latch: None,
+            native_form_latch,
             hidden: None,
             source_workspace_dir: None,
             git_root_dir: None,
@@ -1095,5 +1102,88 @@ mod tests {
                 });
             });
         });
+    }
+
+    #[test]
+    fn hydrate_round_trips_native_form_latch_from_export_and_handles_absent_or_malformed() {
+        use crate::session::export::ExportedMetadata;
+        use crate::session::info::Info;
+        use crate::session::persistence::{NativeFormLatch, Summary};
+
+        let info = Info {
+            id: agent_client_protocol::SessionId::new("latch-round-trip"),
+            cwd: "/tmp".into(),
+        };
+
+        // Latched round-trip through ExportedMetadata::from_summary + write_to_dir.
+        let mut latched_summary =
+            Summary::new(&info, agent_client_protocol::ModelId::new("test-model")).unwrap();
+        let latched = NativeFormLatch {
+            d2_sent_since_cut: true,
+            thinking_cut_after_item: Some(3),
+        };
+        latched_summary.native_form_latch = Some(latched);
+        let latched_json =
+            serde_json::to_value(ExportedMetadata::from_summary(&latched_summary)).unwrap();
+        assert_eq!(
+            hydrate_summary(None, Some(latched_json)).native_form_latch,
+            Some(latched)
+        );
+
+        // Post-port clear round-trip (Some(false, None) must stay Some rather than collapsing to None).
+        let mut clear_summary =
+            Summary::new(&info, agent_client_protocol::ModelId::new("test-model")).unwrap();
+        let clear = NativeFormLatch {
+            d2_sent_since_cut: false,
+            thinking_cut_after_item: None,
+        };
+        clear_summary.native_form_latch = Some(clear);
+        let clear_json =
+            serde_json::to_value(ExportedMetadata::from_summary(&clear_summary)).unwrap();
+        assert_eq!(
+            hydrate_summary(None, Some(clear_json)).native_form_latch,
+            Some(clear)
+        );
+
+        // Snake-case fallback also parses.
+        assert_eq!(
+            hydrate_summary(
+                None,
+                Some(serde_json::json!({
+                    "native_form_latch": { "d2_sent_since_cut": true }
+                })),
+            )
+            .native_form_latch,
+            Some(NativeFormLatch {
+                d2_sent_since_cut: true,
+                thinking_cut_after_item: None,
+            })
+        );
+
+        // Absent or null metadata/key falls back to None.
+        assert_eq!(hydrate_summary(None, None).native_form_latch, None);
+        assert_eq!(
+            hydrate_summary(None, Some(serde_json::json!({}))).native_form_latch,
+            None
+        );
+        assert_eq!(
+            hydrate_summary(None, Some(serde_json::json!({ "nativeFormLatch": null })))
+                .native_form_latch,
+            None
+        );
+
+        // Malformed values fall back to None without panicking.
+        for bad in [
+            serde_json::json!({ "nativeFormLatch": "bad" }),
+            serde_json::json!({ "nativeFormLatch": 42 }),
+            serde_json::json!({ "nativeFormLatch": { "d2_sent_since_cut": "yes" } }),
+            serde_json::json!({ "nativeFormLatch": { "thinking_cut_after_item": -1 } }),
+        ] {
+            assert_eq!(
+                hydrate_summary(None, Some(bad.clone())).native_form_latch,
+                None,
+                "malformed nativeFormLatch must yield None: {bad}"
+            );
+        }
     }
 }
