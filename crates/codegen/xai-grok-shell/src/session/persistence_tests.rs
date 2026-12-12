@@ -2522,3 +2522,79 @@ async fn stamp_session_identity_falls_back_to_snapshot_when_disk_has_none() {
     assert_eq!(on_disk.agent_id.as_deref(), Some("ag1.c0ffee"));
     assert_eq!(on_disk.attempt_id, Some(stamped.attempt_id));
 }
+
+/// Harness pin for the latch replace-safety tests: the actor pause parks a NativeFormLatch before it is applied,
+/// and the failing-write probe makes exactly one latch patch fail while later ones land.
+#[tokio::test]
+async fn latch_safety_harness_actor_pause_and_failing_latch_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let info = Info {
+        id: acp::SessionId::new("latch-safety-harness-pause"),
+        cwd: "/test".into(),
+    };
+    let failures_left = Arc::new(AtomicUsize::new(1));
+    let probe_failures = failures_left.clone();
+    let storage = Arc::new(
+        JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf())
+            .with_native_form_latch_write_probe(move || {
+                if probe_failures
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    Err(io::Error::other("test fault: native form latch write"))
+                } else {
+                    Ok(())
+                }
+            }),
+    );
+    storage
+        .init_session(&info, default_model_id())
+        .await
+        .unwrap();
+    let before = storage.load_session(&info).await.unwrap().summary.native_form_latch;
+    let latch = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(4),
+    };
+    assert_ne!(before, Some(latch));
+
+    let actor = test_actor(info.clone(), storage.clone());
+    let pause = super::actor_pause::arm(
+        &info.id.to_string(),
+        super::actor_pause::PauseBefore::NativeFormLatch,
+    );
+    actor
+        .handle
+        .tx
+        .send(PersistenceMsg::NativeFormLatch(latch))
+        .unwrap();
+    pause.reached.await.expect("actor parks before NativeFormLatch");
+    assert_eq!(
+        storage.load_session(&info).await.unwrap().summary.native_form_latch,
+        before,
+        "a parked NativeFormLatch must not have touched disk"
+    );
+    pause.release.send(()).unwrap();
+    flush_ack(&actor.handle).await.unwrap();
+    assert_eq!(failures_left.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        storage.load_session(&info).await.unwrap().summary.native_form_latch,
+        before,
+        "the injected failure must leave the disk latch unchanged"
+    );
+
+    actor
+        .handle
+        .tx
+        .send(PersistenceMsg::NativeFormLatch(latch))
+        .unwrap();
+    flush_ack(&actor.handle).await.unwrap();
+    assert_eq!(
+        storage.load_session(&info).await.unwrap().summary.native_form_latch,
+        Some(latch),
+        "once the probe passes, the latch write lands"
+    );
+    actor.stop().await;
+}

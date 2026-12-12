@@ -467,3 +467,53 @@ fn run_shell_child_passes_parent_compaction_pins_into_spawn() {
         "run_shell_child must not hard-pin two-pass off at the spawn site"
     );
 }
+/// Pins the latch replace-safety PLAN answer to Q1: UpgradeToWriteback goes only to resident sessions
+/// (`for_each_resident`), and subagent children are never installed as resident, so the upgrade never reaches
+/// them and their persistence keeps `remote_sync: None`. If a child ever becomes resident, this fails and the
+/// child-latch upload question must be re-traced.
+#[test]
+fn subagent_child_is_never_resident_so_upgrade_skips_it() {
+    let child_spawn_src = include_str!("../../subagent/handle_request.rs");
+    let subagent_spawn_src = include_str!("../subagent_spawn.rs");
+    assert!(
+        child_spawn_src.contains("session::spawn_session_on_thread("),
+        "children must spawn through spawn_session_on_thread"
+    );
+    assert!(
+        child_spawn_src.contains("session::persistence::new_with_explicit_dir("),
+        "child persistence must come from new_with_explicit_dir"
+    );
+    for src in [child_spawn_src, subagent_spawn_src] {
+        for installer in [
+            "install_resident",
+            "put_resident",
+            "spawn_and_register_session",
+        ] {
+            assert!(
+                !src.contains(installer),
+                "subagent spawn must not register children as resident (found {installer})"
+            );
+        }
+    }
+
+    let agent_ops_src = include_str!("../agent_ops.rs");
+    let upgrade_at = agent_ops_src
+        .find("PersistenceMsg::UpgradeToWriteback")
+        .expect("agent_ops sends UpgradeToWriteback");
+    let upgrade_window = &agent_ops_src[upgrade_at.saturating_sub(800)..upgrade_at];
+    assert!(
+        upgrade_window.contains("for_each_resident"),
+        "UpgradeToWriteback must only reach resident sessions"
+    );
+
+    let persistence_src = include_str!("../../../session/persistence.rs");
+    let explicit_at = persistence_src
+        .find("pub(crate) async fn new_with_explicit_dir(")
+        .expect("new_with_explicit_dir exists");
+    let explicit_body = &persistence_src[explicit_at..];
+    let explicit_end = explicit_body.find("\n}\n").expect("fn end");
+    assert!(
+        explicit_body[..explicit_end].contains("remote_sync: None"),
+        "explicit-dir (child) persistence must start without remote sync"
+    );
+}
