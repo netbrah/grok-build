@@ -3091,7 +3091,11 @@ async fn latch_safety_m1_superseded_sync_omits_metadata_for_every_drained_kind()
     /// OLD actor, registered under its own generation) posts its own latch, then a newer actor registers for the
     /// child and writes the new latch. `close_fifo` drops the old sync first (exit-wait site) or leaves it open
     /// (late-registration site). The parked fork PUT is then released, and the superseded task's re-upsert runs.
-    async fn latch_safety_m1_fork_reupsert_after_supersede(tag: &str, close_fifo: bool) {
+    async fn latch_safety_m1_fork_reupsert_after_supersede(
+        tag: &str,
+        close_fifo: bool,
+        newer_registers_during_wait: bool,
+    ) {
         use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
         use crate::session::export::ExportedMetadata;
         use crate::session::info::Info;
@@ -3181,6 +3185,13 @@ async fn latch_safety_m1_superseded_sync_omits_metadata_for_every_drained_kind()
             "the old child's own writes land after the registration wait expires"
         );
 
+        // S-m1-6: the old sync closes first, so it is parked in the exit wait when the newer actor registers.
+        let mut old_sync = Some(old_sync);
+        if newer_registers_during_wait {
+            drop(old_sync.take());
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+
         // Reattach: a newer actor registers for the child and writes the new latch.
         let _new_registration = register_legacy_sync(&child, &new_tx);
         let mut new_metadata = ExportedMetadata::from_summary(&child_summary);
@@ -3193,13 +3204,10 @@ async fn latch_safety_m1_superseded_sync_omits_metadata_for_every_drained_kind()
         assert_eq!(mock.stored_latch(&child_id), new_json, "precondition: the new latch is stored");
         let upserts_before = mock.raw_upsert_bodies(&child_id).len();
 
-        let old_sync = if close_fifo {
-            drop(old_sync);
+        if close_fifo && old_sync.is_some() {
+            drop(old_sync.take());
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            None
-        } else {
-            Some(old_sync)
-        };
+        }
         mock.release(crate::remote::pull::tests::MockRoute::Upsert, &child_id);
         assert!(
             mock.wait_until(std::time::Duration::from_secs(5), |m| {
@@ -3232,14 +3240,22 @@ async fn latch_safety_m1_superseded_sync_omits_metadata_for_every_drained_kind()
     #[tokio::test]
     #[serial_test::serial]
     async fn latch_safety_m1_superseded_late_fork_reupsert_carries_no_metadata() {
-        latch_safety_m1_fork_reupsert_after_supersede("late", false).await;
+        latch_safety_m1_fork_reupsert_after_supersede("late", false, false).await;
     }
 
     /// M1 r3, exit-wait site: the FIFO closes (handle dropped) while the fork PUT is still parked.
     #[tokio::test]
     #[serial_test::serial]
     async fn latch_safety_m1_superseded_fork_exit_reupsert_carries_no_metadata() {
-        latch_safety_m1_fork_reupsert_after_supersede("exit", true).await;
+        latch_safety_m1_fork_reupsert_after_supersede("exit", true, false).await;
+    }
+
+    /// S-m1-6: the old sync closes while its fork registration is pending (the exit wait), and the newer actor
+    /// registers during that wait. The fence must be re-checked after the wait, before the re-upsert.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn latch_safety_m1_newer_actor_registered_during_exit_wait_fences_the_reupsert() {
+        latch_safety_m1_fork_reupsert_after_supersede("exitwait", true, true).await;
     }
 
 /// S-m1-2: register A, register B (the newer actor), then drop B. A's flush must still omit metadata: being
