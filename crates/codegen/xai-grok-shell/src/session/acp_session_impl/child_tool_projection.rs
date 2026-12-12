@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use xai_grok_sampling_types::ToolSpec;
 use xai_grok_tools::implementations::grok_build::V2_COLLABORATION_TOOL_NAMES;
 use xai_grok_tools::types::tool::ToolKind;
@@ -68,6 +70,9 @@ pub struct ToolSpecBundle {
         >,
     >,
     pub(crate) messages_variant: Option<Box<Self>>,
+    /// Catalog keys that selection treats as MCP members. Empty means every
+    /// spec is a non-MCP tool, so an eligible row will not stamp namespaces.
+    pub(crate) mcp_membership: BTreeSet<String>,
 }
 
 fn same_spec(left: &ToolSpec, right: &ToolSpec) -> bool {
@@ -94,7 +99,16 @@ impl ToolSpecBundle {
             companion: Some(companion),
             native_inputs: None,
             messages_variant: None,
+            mcp_membership: BTreeSet::new(),
         }
+    }
+
+    pub(crate) fn with_mcp_membership(mut self, membership: BTreeSet<String>) -> Self {
+        if let Some(variant) = self.messages_variant.as_mut() {
+            variant.mcp_membership.clone_from(&membership);
+        }
+        self.mcp_membership = membership;
+        self
     }
 
     pub(crate) fn with_messages_variant(mut self, variant: Self) -> Self {

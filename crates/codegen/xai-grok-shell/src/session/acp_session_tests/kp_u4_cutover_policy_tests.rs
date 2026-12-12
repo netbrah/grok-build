@@ -1643,12 +1643,14 @@ fn kpu4_side_call_does_not_set_form_latch() {
                     hosted_tools: Vec::new(),
                     model: setup.binding.config.model.clone(),
                     supports_search_tool: setup.binding.config.supports_search_tool,
+                    tool_search_variants: None,
                     reasoning_effort: setup.binding.config.reasoning_effort,
                     ultra_wire_effort: setup.binding.config.ultra_wire_effort,
                     backend: setup.binding.config.api_backend.clone(),
                     conv_id: "kpu4-sc-aux".into(),
                     req_id: "kpu4-sc-aux-req".into(),
                     pending_switch: None,
+                    responses_dialect: None,
                 });
 
                 // Turn 2: must STILL be Selected (side call did not latch the session).

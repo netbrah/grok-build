@@ -41,7 +41,14 @@ pub async fn pull_session_to_local(
     };
     let dir = crate::session::persistence::session_dir(&info);
     // Create the owner-only `<encoded-cwd>` dir up front (best-effort)
-    if let Err(e) = crate::util::grok_home::ensure_sessions_cwd_dir(cwd) {
+    #[cfg(test)]
+    let ensure_cwd_res = crate::util::grok_home::ensure_sessions_cwd_dir_in(
+        &crate::session::persistence::effective_grok_home(),
+        cwd,
+    );
+    #[cfg(not(test))]
+    let ensure_cwd_res = crate::util::grok_home::ensure_sessions_cwd_dir(cwd);
+    if let Err(e) = ensure_cwd_res {
         tracing::warn!(?e, "failed to ensure sessions cwd dir for pulled session");
     }
 
@@ -147,6 +154,13 @@ pub(crate) mod hydrate {
                 .and_then(xai_message_delivery_core::AgentId::parse)
                 .map(|id| id.as_str().to_owned())
         });
+        // Only adopt a parseable native form latch; absent or malformed falls back to None (pre-port semantics).
+        let native_form_latch = meta
+            .and_then(|m| m.get("nativeFormLatch").or_else(|| m.get("native_form_latch")))
+            .and_then(|v| {
+                serde_json::from_value::<crate::session::persistence::NativeFormLatch>(v.clone())
+                    .ok()
+            });
         let mut summary = Summary {
             info: info.clone(),
             agent_id: remote_agent_id,
@@ -172,7 +186,7 @@ pub(crate) mod hydrate {
             fork_context_source: None,
             fork_parent_prompt_id: None,
             inherited_prefix_len: None,
-            native_form_latch: None,
+            native_form_latch,
             hidden: None,
             source_workspace_dir: None,
             git_root_dir: None,
@@ -743,5 +757,2353 @@ mod tests {
             summary.manual_title_opt().as_deref(),
             Some(expected.as_str())
         );
+    }
+
+    fn item_kinds(items: &[crate::sampling::ConversationItem]) -> Vec<&'static str> {
+        use crate::sampling::ConversationItem;
+        items
+            .iter()
+            .map(|item| match item {
+                ConversationItem::System(_) => "System",
+                ConversationItem::User(_) => "User",
+                ConversationItem::Assistant(_) => "Assistant",
+                ConversationItem::ToolResult(_) => "ToolResult",
+                ConversationItem::BackendToolCall(_) => "BackendToolCall",
+                ConversationItem::Reasoning(_) => "Reasoning",
+                ConversationItem::Discovery { .. } => "Discovery",
+            })
+            .collect()
+    }
+
+    fn build_load_response(
+        exported: crate::session::export::ExportedSession,
+    ) -> crate::remote::client::LoadDataResponse {
+        let metadata = serde_json::to_value(&exported.metadata).unwrap();
+        let messages = exported
+            .messages
+            .into_iter()
+            .enumerate()
+            .map(|(idx, msg)| LoadedMessage {
+                id: format!("msg-{idx}"),
+                content: msg.content,
+                timestamp: msg.timestamp,
+            })
+            .collect();
+        crate::remote::client::LoadDataResponse {
+            messages: Some(messages),
+            session: Some(crate::remote::client::SessionInfo {
+                session_id: exported.session_id,
+                title: exported.metadata.title,
+                cwd: Some(exported.metadata.cwd),
+                status: Some("active".into()),
+                created_at: exported.metadata.created_at,
+                updated_at: exported.metadata.updated_at,
+                metadata: Some(metadata),
+            }),
+        }
+    }
+
+    #[test]
+    fn kpu4_f2b_pull_after_switch_drop_stays_inactive() {
+        use crate::sampling::ConversationItem;
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers::{
+            self, PullTestSession,
+        };
+        use crate::session::export::{ExportedMetadata, ExportedSession};
+        use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+        use xai_grok_sampling_types::ApiBackend;
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{
+            Inactive, Selected,
+        };
+        use xai_grok_test_support::MockInferenceServer;
+
+        pull_latch_helpers::with_row_selector_opt_in(|| {
+            pull_latch_helpers::block_on_session(|| {
+                pull_latch_helpers::current_thread_local(async {
+                    let server = MockInferenceServer::start().await.expect("mock server");
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_discovery_pair_sse("f2b seed search"),
+                    );
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_stop_sse("f2b inactive d2"),
+                    );
+
+                    let session = PullTestSession::new_stale(&server).await;
+                    session
+                        .actor()
+                        .chat_state_handle
+                        .push_user_message_and_ack(ConversationItem::system("f2b system prompt"))
+                        .await;
+
+                    // Turn 1: Selected Messages search writes a server-kind Discovery.
+                    pull_latch_helpers::reset_selection_counts();
+                    let t1 = pull_latch_helpers::run_prompt(
+                        session.actor(),
+                        "kpu4 f2b seed",
+                        "kpu4-f2b-seed",
+                    )
+                    .await;
+                    pull_latch_helpers::assert_turn_ok(&t1, "f2b seed sends");
+                    assert_eq!(
+                        pull_latch_helpers::last_primary_requirement(),
+                        Some(Selected),
+                        "f2b turn 1 must settle Selected"
+                    );
+                    assert!(
+                        session
+                            .actor()
+                            .chat_state_handle
+                            .get_conversation()
+                            .await
+                            .iter()
+                            .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+                        "f2b turn 1 must record Discovery"
+                    );
+
+                    // Turn 2: Inactive carrying Discovery sets live d2_sent_since_cut = true.
+                    pull_latch_helpers::set_bridge_only(session.actor()).await;
+                    pull_latch_helpers::reset_selection_counts();
+                    let t2 = pull_latch_helpers::run_prompt(
+                        session.actor(),
+                        "kpu4 f2b inactive",
+                        "kpu4-f2b-inactive",
+                    )
+                    .await;
+                    pull_latch_helpers::assert_turn_ok(&t2, "f2b inactive sends");
+                    assert_eq!(
+                        pull_latch_helpers::last_primary_requirement(),
+                        Some(Inactive),
+                        "f2b turn 2 must settle Inactive"
+                    );
+                    assert!(
+                        session.actor().native_form_latch.lock().d2_sent_since_cut,
+                        "f2b turn 2 must set live d2_sent_since_cut"
+                    );
+
+                    let before_switch_kinds =
+                        item_kinds(&session.actor().chat_state_handle.get_conversation().await);
+
+                    // Cross-backend switch drop: Messages -> Responses -> Messages.
+                    pull_latch_helpers::restore_searchable_tools(session.actor()).await;
+                    pull_latch_helpers::switch_to_backend(
+                        session.actor(),
+                        "gpt-5.4",
+                        ApiBackend::Responses,
+                        false,
+                        &server.url(),
+                    )
+                    .await;
+                    pull_latch_helpers::switch_to_backend(
+                        session.actor(),
+                        "test",
+                        ApiBackend::Messages,
+                        true,
+                        &server.url(),
+                    )
+                    .await;
+
+                    let after_switch_conv = session.actor().chat_state_handle.get_conversation().await;
+                    let after_switch_kinds = item_kinds(&after_switch_conv);
+                    assert!(
+                        !after_switch_conv
+                            .iter()
+                            .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+                        "cross-backend switch drop must remove Discovery"
+                    );
+                    assert!(
+                        session.actor().native_form_latch.lock().d2_sent_since_cut,
+                        "live latch must remain true after switch drop"
+                    );
+
+                    // Step 2: Flush, export, hydrate into a fresh directory, load, and resume.
+                    let live_latch = *session.actor().native_form_latch.lock();
+                    let info = session.actor().session_info.clone();
+                    session.flush_persistence().await;
+
+                    let persisted =
+                        JsonlStorageAdapter::with_explicit_session_dir(session.dir_path().to_path_buf())
+                            .load_session(&info)
+                            .await
+                            .unwrap();
+                    assert_eq!(
+                        persisted.summary.native_form_latch,
+                        Some(live_latch),
+                        "persisted summary must carry live latch"
+                    );
+
+                    let exported = ExportedSession::from_persisted_data(&info, &persisted);
+                    assert_eq!(
+                        serde_json::to_value(&exported.metadata).unwrap(),
+                        serde_json::to_value(&ExportedMetadata::from_summary(&persisted.summary))
+                            .unwrap()
+                    );
+                    let load_response = build_load_response(exported);
+
+                    drop(session);
+                    tokio::task::yield_now().await;
+
+                    let fresh_dir = tempfile::tempdir().unwrap();
+                    super::hydrate::write_to_dir(fresh_dir.path(), &load_response).unwrap();
+                    let hydrated =
+                        JsonlStorageAdapter::with_explicit_session_dir(fresh_dir.path().to_path_buf())
+                            .load_session(&info)
+                            .await
+                            .unwrap();
+                    let after_hydrate_kinds = item_kinds(&hydrated.chat_history);
+                    let hydrated_has_discovery = hydrated
+                        .chat_history
+                        .iter()
+                        .any(|item| matches!(item, ConversationItem::Discovery { .. }));
+
+                    let resumed = PullTestSession::resume_from_dir(&server, fresh_dir, info).await;
+
+                    // Step 3: Next Messages turn on the pulled/resumed copy must stay Inactive.
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_stop_sse("f2b pulled turn"),
+                    );
+                    pull_latch_helpers::reset_selection_counts();
+                    let pulled_turn = pull_latch_helpers::run_prompt(
+                        resumed.actor(),
+                        "kpu4 f2b pulled turn",
+                        "kpu4-f2b-pulled",
+                    )
+                    .await;
+                    pull_latch_helpers::assert_turn_ok(&pulled_turn, "f2b pulled turn sends");
+
+                    let pulled_requirement = pull_latch_helpers::last_primary_requirement();
+                    println!(
+                        "KPU4_F2B_DIAG before_switch={before_switch_kinds:?} after_switch={after_switch_kinds:?} after_hydrate={after_hydrate_kinds:?} hydrated_has_discovery={hydrated_has_discovery} hydrated_native_form_latch={:?} pulled_requirement={pulled_requirement:?}",
+                        hydrated.summary.native_form_latch
+                    );
+
+                    assert_eq!(
+                        pulled_requirement,
+                        Some(Inactive),
+                        "KPU4_F2B_PULL_AFTER_SWITCH_DROP_STAYS_INACTIVE: pulled session after switch drop must settle Inactive"
+                    );
+                    assert_eq!(
+                        hydrated.summary.native_form_latch,
+                        Some(live_latch),
+                        "hydrated summary.json must preserve native_form_latch"
+                    );
+                    assert!(live_latch.d2_sent_since_cut);
+
+                    // One compaction clears the latch so the following turn is Selected.
+                    pull_latch_helpers::run_compact_ok(resumed.actor(), &server).await;
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_stop_sse("f2b post compact"),
+                    );
+                    pull_latch_helpers::reset_selection_counts();
+                    let post_compact = pull_latch_helpers::run_prompt(
+                        resumed.actor(),
+                        "kpu4 f2b post compact",
+                        "kpu4-f2b-compact",
+                    )
+                    .await;
+                    pull_latch_helpers::assert_turn_ok(&post_compact, "f2b post compact sends");
+                    assert_eq!(
+                        pull_latch_helpers::last_primary_requirement(),
+                        Some(Selected),
+                        "KPU4_F2B_PULL_COMPACT_CLEARS_LATCH: turn after compaction must settle Selected"
+                    );
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn kpu4_f2b_pull_without_discovery_stays_selected() {
+        use crate::sampling::ConversationItem;
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers::{
+            self, PullTestSession,
+        };
+        use crate::session::export::{ExportedMetadata, ExportedSession};
+        use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected;
+        use xai_grok_test_support::MockInferenceServer;
+
+        pull_latch_helpers::with_row_selector_opt_in(|| {
+            pull_latch_helpers::block_on_session(|| {
+                pull_latch_helpers::current_thread_local(async {
+                    let server = MockInferenceServer::start().await.expect("mock server");
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_stop_sse("f2b ctrl t1"),
+                    );
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_stop_sse("f2b ctrl t2"),
+                    );
+
+                    let session = PullTestSession::new_stale(&server).await;
+                    session
+                        .actor()
+                        .chat_state_handle
+                        .push_user_message_and_ack(ConversationItem::system(
+                            "f2b ctrl system prompt",
+                        ))
+                        .await;
+
+                    pull_latch_helpers::reset_selection_counts();
+                    let t1 = pull_latch_helpers::run_prompt(
+                        session.actor(),
+                        "kpu4 f2b ctrl t1",
+                        "kpu4-f2b-ctrl-1",
+                    )
+                    .await;
+                    pull_latch_helpers::assert_turn_ok(&t1, "f2b ctrl t1 sends");
+                    assert_eq!(
+                        pull_latch_helpers::last_primary_requirement(),
+                        Some(Selected),
+                        "ctrl turn 1 must settle Selected"
+                    );
+                    assert!(
+                        !session.actor().native_form_latch.lock().d2_sent_since_cut,
+                        "ctrl session without Discovery must keep d2_sent_since_cut = false"
+                    );
+
+                    let info = session.actor().session_info.clone();
+                    session.flush_persistence().await;
+                    let persisted =
+                        JsonlStorageAdapter::with_explicit_session_dir(session.dir_path().to_path_buf())
+                            .load_session(&info)
+                            .await
+                            .unwrap();
+                    let exported = ExportedSession::from_persisted_data(&info, &persisted);
+                    assert_eq!(
+                        serde_json::to_value(&exported.metadata).unwrap(),
+                        serde_json::to_value(&ExportedMetadata::from_summary(&persisted.summary))
+                            .unwrap()
+                    );
+                    let load_response = build_load_response(exported);
+
+                    drop(session);
+                    tokio::task::yield_now().await;
+
+                    let fresh_dir = tempfile::tempdir().unwrap();
+                    super::hydrate::write_to_dir(fresh_dir.path(), &load_response).unwrap();
+                    let _hydrated =
+                        JsonlStorageAdapter::with_explicit_session_dir(fresh_dir.path().to_path_buf())
+                            .load_session(&info)
+                            .await
+                            .unwrap();
+                    let resumed = PullTestSession::resume_from_dir(&server, fresh_dir, info).await;
+
+                    pull_latch_helpers::reset_selection_counts();
+                    let t2 = pull_latch_helpers::run_prompt(
+                        resumed.actor(),
+                        "kpu4 f2b ctrl t2",
+                        "kpu4-f2b-ctrl-2",
+                    )
+                    .await;
+                    pull_latch_helpers::assert_turn_ok(&t2, "f2b ctrl t2 sends");
+                    assert_eq!(
+                        pull_latch_helpers::last_primary_requirement(),
+                        Some(Selected),
+                        "KPU4_F2B_PULL_NO_DISCOVERY_SELECTED: pulled control session without Discovery must settle Selected"
+                    );
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn hydrate_round_trips_native_form_latch_from_export_and_handles_absent_or_malformed() {
+        use crate::session::export::ExportedMetadata;
+        use crate::session::info::Info;
+        use crate::session::persistence::{NativeFormLatch, Summary};
+
+        let info = Info {
+            id: agent_client_protocol::SessionId::new("latch-round-trip"),
+            cwd: "/tmp".into(),
+        };
+
+        // Latched round-trip through ExportedMetadata::from_summary + write_to_dir.
+        let mut latched_summary =
+            Summary::new(&info, agent_client_protocol::ModelId::new("test-model")).unwrap();
+        let latched = NativeFormLatch {
+            d2_sent_since_cut: true,
+            thinking_cut_after_item: Some(3),
+        };
+        latched_summary.native_form_latch = Some(latched);
+        let latched_json =
+            serde_json::to_value(ExportedMetadata::from_summary(&latched_summary)).unwrap();
+        assert_eq!(
+            hydrate_summary(None, Some(latched_json)).native_form_latch,
+            Some(latched)
+        );
+
+        // Post-port clear round-trip (Some(false, None) must stay Some rather than collapsing to None).
+        let mut clear_summary =
+            Summary::new(&info, agent_client_protocol::ModelId::new("test-model")).unwrap();
+        let clear = NativeFormLatch {
+            d2_sent_since_cut: false,
+            thinking_cut_after_item: None,
+        };
+        clear_summary.native_form_latch = Some(clear);
+        let clear_json =
+            serde_json::to_value(ExportedMetadata::from_summary(&clear_summary)).unwrap();
+        assert_eq!(
+            hydrate_summary(None, Some(clear_json)).native_form_latch,
+            Some(clear)
+        );
+
+        // Snake-case fallback also parses.
+        assert_eq!(
+            hydrate_summary(
+                None,
+                Some(serde_json::json!({
+                    "native_form_latch": { "d2_sent_since_cut": true }
+                })),
+            )
+            .native_form_latch,
+            Some(NativeFormLatch {
+                d2_sent_since_cut: true,
+                thinking_cut_after_item: None,
+            })
+        );
+
+        // Absent or null metadata/key falls back to None.
+        assert_eq!(hydrate_summary(None, None).native_form_latch, None);
+        assert_eq!(
+            hydrate_summary(None, Some(serde_json::json!({}))).native_form_latch,
+            None
+        );
+        assert_eq!(
+            hydrate_summary(None, Some(serde_json::json!({ "nativeFormLatch": null })))
+                .native_form_latch,
+            None
+        );
+
+        // Malformed values fall back to None without panicking.
+        for bad in [
+            serde_json::json!({ "nativeFormLatch": "bad" }),
+            serde_json::json!({ "nativeFormLatch": 42 }),
+            serde_json::json!({ "nativeFormLatch": { "d2_sent_since_cut": "yes" } }),
+            serde_json::json!({ "nativeFormLatch": { "thinking_cut_after_item": -1 } }),
+        ] {
+            assert_eq!(
+                hydrate_summary(None, Some(bad.clone())).native_form_latch,
+                None,
+                "malformed nativeFormLatch must yield None: {bad}"
+            );
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedSaveCall {
+        session_id: String,
+        #[allow(dead_code)]
+        messages_len: usize,
+        metadata: Option<serde_json::Value>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedUpsertCall {
+        session_id: String,
+        request: crate::remote::client::UpsertSessionRequest,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct StoredMockSession {
+        info: Option<crate::remote::client::SessionInfo>,
+        messages: Vec<crate::remote::client::LoadedMessage>,
+    }
+
+    #[derive(Default)]
+    struct MockBackendInner {
+        sessions: std::collections::HashMap<String, StoredMockSession>,
+        save_calls: Vec<RecordedSaveCall>,
+        upsert_calls: Vec<RecordedUpsertCall>,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockBackendState {
+        inner: std::sync::Arc<std::sync::Mutex<MockBackendInner>>,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    struct MockBackendServer {
+        url: String,
+        state: MockBackendState,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockBackendServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn mock_upsert_session(
+        axum::extract::Path(id): axum::extract::Path<String>,
+        axum::extract::State(state): axum::extract::State<MockBackendState>,
+        axum::Json(req): axum::Json<crate::remote::client::UpsertSessionRequest>,
+    ) -> axum::http::StatusCode {
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.upsert_calls.push(RecordedUpsertCall {
+                session_id: id.clone(),
+                request: req.clone(),
+            });
+            let entry = inner.sessions.entry(id.clone()).or_default();
+            let mut info = entry
+                .info
+                .take()
+                .unwrap_or(crate::remote::client::SessionInfo {
+                    session_id: id.clone(),
+                    title: None,
+                    cwd: None,
+                    status: None,
+                    created_at: None,
+                    updated_at: None,
+                    metadata: None,
+                });
+            info.session_id = id;
+            if let Some(title) = req.session.title {
+                info.title = Some(title);
+            }
+            if let Some(cwd) = req.session.cwd {
+                info.cwd = Some(cwd);
+            }
+            if let Some(status) = req.session.status {
+                info.status = Some(status);
+            }
+            if let Some(metadata) = req.session.metadata {
+                if info.created_at.is_none() {
+                    info.created_at = metadata
+                        .get("createdAt")
+                        .or_else(|| metadata.get("created_at"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                }
+                if info.updated_at.is_none() {
+                    info.updated_at = metadata
+                        .get("updatedAt")
+                        .or_else(|| metadata.get("updated_at"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                }
+                info.metadata = Some(metadata);
+            }
+            entry.info = Some(info);
+        }
+        state.notify.notify_waiters();
+        axum::http::StatusCode::OK
+    }
+
+    async fn mock_save_session_data(
+        axum::extract::Path(id): axum::extract::Path<String>,
+        axum::extract::State(state): axum::extract::State<MockBackendState>,
+        axum::Json(req): axum::Json<crate::remote::client::SaveDataRequest>,
+    ) -> axum::http::StatusCode {
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.save_calls.push(RecordedSaveCall {
+                session_id: id.clone(),
+                messages_len: req.messages.len(),
+                metadata: req.metadata.clone(),
+            });
+            let entry = inner.sessions.entry(id.clone()).or_default();
+            for msg in req.messages {
+                let idx = entry.messages.len();
+                entry
+                    .messages
+                    .push(crate::remote::client::LoadedMessage {
+                        id: format!("msg-{idx}"),
+                        content: msg.content,
+                        timestamp: msg.timestamp,
+                    });
+            }
+            if let Some(meta) = req.metadata {
+                let mut info = entry
+                    .info
+                    .take()
+                    .unwrap_or(crate::remote::client::SessionInfo {
+                        session_id: id.clone(),
+                        title: None,
+                        cwd: None,
+                        status: Some("active".into()),
+                        created_at: None,
+                        updated_at: None,
+                        metadata: None,
+                    });
+                info.session_id = id;
+                if info.cwd.is_none() {
+                    info.cwd = meta.get("cwd").and_then(|v| v.as_str()).map(str::to_owned);
+                }
+                if info.title.is_none() {
+                    info.title = meta
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                }
+                if info.created_at.is_none() {
+                    info.created_at = meta
+                        .get("createdAt")
+                        .or_else(|| meta.get("created_at"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                }
+                info.updated_at = meta
+                    .get("updatedAt")
+                    .or_else(|| meta.get("updated_at"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .or(info.updated_at);
+                info.metadata = Some(meta);
+                entry.info = Some(info);
+            }
+        }
+        state.notify.notify_waiters();
+        axum::http::StatusCode::OK
+    }
+
+    async fn mock_load_session_data(
+        axum::extract::Path(id): axum::extract::Path<String>,
+        axum::extract::State(state): axum::extract::State<MockBackendState>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let inner = state.inner.lock().unwrap();
+        let Some(stored) = inner.sessions.get(&id) else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": "session not found" })),
+            )
+                .into_response();
+        };
+        let Some(info) = stored.info.clone() else {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": "session info not found" })),
+            )
+                .into_response();
+        };
+        (
+            axum::http::StatusCode::OK,
+            axum::Json(crate::remote::client::LoadDataResponse {
+                messages: Some(stored.messages.clone()),
+                session: Some(info),
+            }),
+        )
+            .into_response()
+    }
+
+    impl MockBackendServer {
+        async fn start() -> Self {
+            let state = MockBackendState::default();
+            let app = axum::Router::new()
+                .route("/sessions/{id}", axum::routing::put(mock_upsert_session))
+                .route(
+                    "/sessions/{id}/data",
+                    axum::routing::post(mock_save_session_data).get(mock_load_session_data),
+                )
+                .with_state(state.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback mock backend");
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self {
+                url: format!("http://127.0.0.1:{port}"),
+                state,
+                handle,
+            }
+        }
+
+        fn url(&self) -> &str {
+            &self.url
+        }
+
+        async fn wait_for_upserts(&self, session_id: &str, expected_count: usize) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let notified = self.state.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let count = {
+                    let inner = self.state.inner.lock().unwrap();
+                    inner
+                        .upsert_calls
+                        .iter()
+                        .filter(|c| c.session_id == session_id)
+                        .count()
+                };
+                if count >= expected_count {
+                    return;
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for {expected_count} upsert_calls for {session_id} (saw {count})"
+                );
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(remaining) => {
+                        let final_count = self
+                            .state
+                            .inner
+                            .lock()
+                            .unwrap()
+                            .upsert_calls
+                            .iter()
+                            .filter(|c| c.session_id == session_id)
+                            .count();
+                        assert!(
+                            final_count >= expected_count,
+                            "timed out waiting for {expected_count} upsert_calls for {session_id} (saw {final_count})"
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn last_save_latch(&self, session_id: &str) -> Option<serde_json::Value> {
+            let inner = self.state.inner.lock().unwrap();
+            inner
+                .save_calls
+                .iter()
+                .rev()
+                .find(|c| c.session_id == session_id)
+                .and_then(|c| c.metadata.as_ref())
+                .and_then(|m| {
+                    m.get("nativeFormLatch")
+                        .or_else(|| m.get("native_form_latch"))
+                        .cloned()
+                })
+        }
+
+        fn last_upsert_latch(&self, session_id: &str) -> Option<serde_json::Value> {
+            let inner = self.state.inner.lock().unwrap();
+            inner
+                .upsert_calls
+                .iter()
+                .rev()
+                .find(|c| c.session_id == session_id)
+                .and_then(|c| c.request.session.metadata.as_ref())
+                .and_then(|m| {
+                    m.get("nativeFormLatch")
+                        .or_else(|| m.get("native_form_latch"))
+                        .cloned()
+                })
+        }
+
+        fn stored_latch(&self, session_id: &str) -> Option<serde_json::Value> {
+            let inner = self.state.inner.lock().unwrap();
+            inner
+                .sessions
+                .get(session_id)
+                .and_then(|s| s.info.as_ref())
+                .and_then(|i| i.metadata.as_ref())
+                .and_then(|m| {
+                    m.get("nativeFormLatch")
+                        .or_else(|| m.get("native_form_latch"))
+                        .cloned()
+                })
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kpu4_c3_writeback_unlatched_control_stays_selected() {
+        use crate::sampling::ConversationItem;
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers::{
+            self, WritebackPullTestSession,
+        };
+        use crate::session::info::Info;
+        use crate::session::persistence::{
+            NativeFormLatch, TestGrokHomeGuard,
+        };
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected;
+        use xai_grok_test_support::MockInferenceServer;
+
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
+        pull_latch_helpers::with_row_selector_opt_in(|| {
+            pull_latch_helpers::block_on_session(move || {
+                pull_latch_helpers::guarded_current_thread_local(async move {
+                    let info = Info {
+                        id: agent_client_protocol::SessionId::new("kpu4-c3-ctrl"),
+                        cwd: "/tmp".into(),
+                    };
+                    let mock_backend = MockBackendServer::start().await;
+                    let _backend_guard =
+                        crate::remote::client::TestBackendBaseUrlGuard::set(mock_backend.url());
+                    let parent_home = tempfile::tempdir().unwrap();
+                    let pull_home = tempfile::tempdir().unwrap();
+
+                    {
+                        let _home_guard = TestGrokHomeGuard::set(parent_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("c3 ctrl t1"),
+                        );
+                        let session = WritebackPullTestSession::open_new(
+                            &server,
+                            auth_manager,
+                            info.clone(),
+                        )
+                        .await;
+                        session
+                            .actor()
+                            .chat_state_handle
+                            .push_user_message_and_ack(ConversationItem::system(
+                                "c3 ctrl system prompt",
+                            ))
+                            .await;
+
+                        pull_latch_helpers::reset_selection_counts();
+                        let t1 = pull_latch_helpers::run_prompt(
+                            session.actor(),
+                            "kpu4 c3 ctrl t1",
+                            "kpu4-c3-ctrl-1",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&t1, "c3 ctrl t1 sends");
+                        assert_eq!(
+                            pull_latch_helpers::last_primary_requirement(),
+                            Some(Selected),
+                            "unlatched writeback control turn 1 must settle Selected"
+                        );
+                        assert!(
+                            !session.actor().native_form_latch.lock().d2_sent_since_cut,
+                            "unlatched control must keep d2_sent_since_cut = false"
+                        );
+
+                        session.flush_persistence().await;
+                        mock_backend.wait_for_upserts(&info.id.0, 1).await;
+                        session.shutdown_in(parent_home.path()).await;
+                    }
+
+                    let pushed_latch = mock_backend.last_save_latch(&info.id.0);
+                    let stored_latch = mock_backend.stored_latch(&info.id.0);
+                    assert_eq!(
+                        pushed_latch
+                            .as_ref()
+                            .and_then(|v| v.get("d2_sent_since_cut"))
+                            .and_then(|v| v.as_bool()),
+                        Some(false),
+                        "unlatched control must push d2_sent_since_cut=false, got {pushed_latch:?}"
+                    );
+                    assert_eq!(stored_latch, pushed_latch);
+
+                    {
+                        let _home_guard = TestGrokHomeGuard::set(pull_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("c3 ctrl t2"),
+                        );
+                        let (resumed, hydrated_summary) =
+                            WritebackPullTestSession::pull_and_resume(
+                                &server,
+                                auth_manager,
+                                info,
+                                mock_backend.url(),
+                            )
+                            .await;
+                        assert_eq!(
+                            hydrated_summary.native_form_latch,
+                            Some(NativeFormLatch {
+                                d2_sent_since_cut: false,
+                                thinking_cut_after_item: None,
+                            })
+                        );
+
+                        pull_latch_helpers::reset_selection_counts();
+                        let t2 = pull_latch_helpers::run_prompt(
+                            resumed.actor(),
+                            "kpu4 c3 ctrl t2",
+                            "kpu4-c3-ctrl-2",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&t2, "c3 ctrl t2 sends");
+                        assert_eq!(
+                            pull_latch_helpers::last_primary_requirement(),
+                            Some(Selected),
+                            "unlatched writeback control pulled copy must settle Selected"
+                        );
+                        resumed.shutdown_in(pull_home.path()).await;
+                    }
+                });
+            });
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kpu4_c3_a_writeback_switch_drop_pushed_latch_stays_inactive() {
+        use crate::sampling::ConversationItem;
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers::{
+            self, WritebackPullTestSession,
+        };
+        use crate::session::info::Info;
+        use crate::session::persistence::TestGrokHomeGuard;
+        use xai_grok_sampling_types::ApiBackend;
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{
+            Inactive, Selected,
+        };
+        use xai_grok_test_support::MockInferenceServer;
+
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
+        pull_latch_helpers::with_row_selector_opt_in(|| {
+            pull_latch_helpers::block_on_session(move || {
+                pull_latch_helpers::guarded_current_thread_local(async move {
+                    let info = Info {
+                        id: agent_client_protocol::SessionId::new("kpu4-c3-a"),
+                        cwd: "/tmp".into(),
+                    };
+                    let mock_backend = MockBackendServer::start().await;
+                    let _backend_guard =
+                        crate::remote::client::TestBackendBaseUrlGuard::set(mock_backend.url());
+                    let parent_home = tempfile::tempdir().unwrap();
+                    let pull_home = tempfile::tempdir().unwrap();
+
+                    let live_latch = {
+                        let _home_guard = TestGrokHomeGuard::set(parent_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_discovery_pair_sse("c3a seed search"),
+                        );
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("c3a inactive d2"),
+                        );
+
+                        let session = WritebackPullTestSession::open_new(
+                            &server,
+                            auth_manager,
+                            info.clone(),
+                        )
+                        .await;
+                        session
+                            .actor()
+                            .chat_state_handle
+                            .push_user_message_and_ack(ConversationItem::system(
+                                "c3a system prompt",
+                            ))
+                            .await;
+
+                        pull_latch_helpers::reset_selection_counts();
+                        let t1 = pull_latch_helpers::run_prompt(
+                            session.actor(),
+                            "kpu4 c3a seed",
+                            "kpu4-c3a-seed",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&t1, "c3a seed sends");
+                        assert_eq!(
+                            pull_latch_helpers::last_primary_requirement(),
+                            Some(Selected),
+                            "c3a turn 1 must settle Selected"
+                        );
+                        assert!(
+                            session
+                                .actor()
+                                .chat_state_handle
+                                .get_conversation()
+                                .await
+                                .iter()
+                                .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+                            "c3a turn 1 must record Discovery"
+                        );
+
+                        pull_latch_helpers::set_bridge_only(session.actor()).await;
+                        pull_latch_helpers::reset_selection_counts();
+                        let t2 = pull_latch_helpers::run_prompt(
+                            session.actor(),
+                            "kpu4 c3a inactive",
+                            "kpu4-c3a-inactive",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&t2, "c3a inactive sends");
+                        assert_eq!(
+                            pull_latch_helpers::last_primary_requirement(),
+                            Some(Inactive),
+                            "c3a turn 2 must settle Inactive"
+                        );
+                        assert!(
+                            session.actor().native_form_latch.lock().d2_sent_since_cut,
+                            "c3a turn 2 must set live d2_sent_since_cut"
+                        );
+
+                        pull_latch_helpers::restore_searchable_tools(session.actor()).await;
+                        pull_latch_helpers::switch_to_backend(
+                            session.actor(),
+                            "gpt-5.4",
+                            ApiBackend::Responses,
+                            false,
+                            &server.url(),
+                        )
+                        .await;
+                        pull_latch_helpers::switch_to_backend(
+                            session.actor(),
+                            "test",
+                            ApiBackend::Messages,
+                            true,
+                            &server.url(),
+                        )
+                        .await;
+                        assert!(
+                            !session
+                                .actor()
+                                .chat_state_handle
+                                .get_conversation()
+                                .await
+                                .iter()
+                                .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+                            "cross-backend switch drop must remove Discovery"
+                        );
+                        assert!(session.actor().native_form_latch.lock().d2_sent_since_cut);
+
+                        let live_latch = *session.actor().native_form_latch.lock();
+                        session.queue_acp_update("c3a post-switch flush");
+                        session.flush_persistence().await;
+                        mock_backend.wait_for_upserts(&info.id.0, 1).await;
+                        session.shutdown_in(parent_home.path()).await;
+                        live_latch
+                    };
+
+                    let pushed_latch = mock_backend.last_save_latch(&info.id.0);
+                    let stored_latch = mock_backend.stored_latch(&info.id.0);
+
+                    let (hydrated_latch, pulled_req, pulled_turn, post_compact_req) = {
+                        let _home_guard = TestGrokHomeGuard::set(pull_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+                        let (resumed, hydrated_summary) =
+                            WritebackPullTestSession::pull_and_resume(
+                                &server,
+                                auth_manager,
+                                info,
+                                mock_backend.url(),
+                            )
+                            .await;
+                        let hydrated_latch = hydrated_summary.native_form_latch;
+
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("c3a pulled turn"),
+                        );
+                        pull_latch_helpers::reset_selection_counts();
+                        let pulled_turn = pull_latch_helpers::run_prompt(
+                            resumed.actor(),
+                            "kpu4 c3a pulled",
+                            "kpu4-c3a-pulled",
+                        )
+                        .await;
+                        let pulled_req = pull_latch_helpers::last_primary_requirement();
+
+                        let post_compact_req = if pulled_turn.is_ok() {
+                            pull_latch_helpers::run_compact_ok(resumed.actor(), &server).await;
+                            server.enqueue_response(
+                                "/v1/messages",
+                                pull_latch_helpers::messages_stop_sse("c3a post compact"),
+                            );
+                            pull_latch_helpers::reset_selection_counts();
+                            let post_compact = pull_latch_helpers::run_prompt(
+                                resumed.actor(),
+                                "kpu4 c3a post compact",
+                                "kpu4-c3a-compact",
+                            )
+                            .await;
+                            pull_latch_helpers::assert_turn_ok(
+                                &post_compact,
+                                "c3a post compact sends",
+                            );
+                            pull_latch_helpers::last_primary_requirement()
+                        } else {
+                            None
+                        };
+                        resumed.shutdown_in(pull_home.path()).await;
+                        (hydrated_latch, pulled_req, pulled_turn, post_compact_req)
+                    };
+
+                    let pulled_err = pulled_turn.as_ref().err().map(|e| e.to_string());
+                    println!(
+                        "KPU4_C3_A_DIAG live_latch={live_latch:?} pushed_latch={pushed_latch:?} stored_latch={stored_latch:?} hydrated_latch={hydrated_latch:?} pulled_req={pulled_req:?} pulled_err={pulled_err:?} post_compact_req={post_compact_req:?}"
+                    );
+
+                    assert_eq!(
+                        pushed_latch
+                            .as_ref()
+                            .and_then(|v| v.get("d2_sent_since_cut"))
+                            .and_then(|v| v.as_bool()),
+                        Some(true),
+                        "pushed metadata must carry live d2_sent_since_cut=true, got {pushed_latch:?} (pulled_req={pulled_req:?})"
+                    );
+                    assert_eq!(
+                        stored_latch
+                            .as_ref()
+                            .and_then(|v| v.get("d2_sent_since_cut"))
+                            .and_then(|v| v.as_bool()),
+                        Some(true),
+                        "stored backend metadata must carry live d2_sent_since_cut=true, got {stored_latch:?}"
+                    );
+                    assert_eq!(
+                        pulled_req,
+                        Some(Inactive),
+                        "pulled writeback session after switch drop must settle Inactive"
+                    );
+                    pull_latch_helpers::assert_turn_ok(&pulled_turn, "c3a pulled sends");
+                    assert_eq!(
+                        post_compact_req,
+                        Some(Selected),
+                        "c3a turn after compaction must settle Selected"
+                    );
+                });
+            });
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kpu4_c3_b_writeback_no_switch_pushed_latch_stays_inactive() {
+        use crate::sampling::ConversationItem;
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers::{
+            self, WritebackPullTestSession,
+        };
+        use crate::session::info::Info;
+        use crate::session::persistence::TestGrokHomeGuard;
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{
+            Inactive, Selected,
+        };
+        use xai_grok_test_support::MockInferenceServer;
+
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
+        pull_latch_helpers::with_row_selector_opt_in(|| {
+            pull_latch_helpers::block_on_session(move || {
+                pull_latch_helpers::guarded_current_thread_local(async move {
+                    let info = Info {
+                        id: agent_client_protocol::SessionId::new("kpu4-c3-b"),
+                        cwd: "/tmp".into(),
+                    };
+                    let mock_backend = MockBackendServer::start().await;
+                    let _backend_guard =
+                        crate::remote::client::TestBackendBaseUrlGuard::set(mock_backend.url());
+                    let parent_home = tempfile::tempdir().unwrap();
+                    let pull_home = tempfile::tempdir().unwrap();
+
+                    let live_latch = {
+                        let _home_guard = TestGrokHomeGuard::set(parent_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_discovery_pair_sse("c3b seed search"),
+                        );
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("c3b inactive d2"),
+                        );
+
+                        let session = WritebackPullTestSession::open_new(
+                            &server,
+                            auth_manager,
+                            info.clone(),
+                        )
+                        .await;
+                        session
+                            .actor()
+                            .chat_state_handle
+                            .push_user_message_and_ack(ConversationItem::system(
+                                "c3b system prompt",
+                            ))
+                            .await;
+
+                        pull_latch_helpers::reset_selection_counts();
+                        let t1 = pull_latch_helpers::run_prompt(
+                            session.actor(),
+                            "kpu4 c3b seed",
+                            "kpu4-c3b-seed",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&t1, "c3b seed sends");
+                        assert_eq!(
+                            pull_latch_helpers::last_primary_requirement(),
+                            Some(Selected),
+                            "c3b turn 1 must settle Selected"
+                        );
+
+                        pull_latch_helpers::set_bridge_only(session.actor()).await;
+                        pull_latch_helpers::reset_selection_counts();
+                        let t2 = pull_latch_helpers::run_prompt(
+                            session.actor(),
+                            "kpu4 c3b inactive",
+                            "kpu4-c3b-inactive",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&t2, "c3b inactive sends");
+                        assert_eq!(
+                            pull_latch_helpers::last_primary_requirement(),
+                            Some(Inactive),
+                            "c3b turn 2 must settle Inactive"
+                        );
+                        assert!(
+                            session.actor().native_form_latch.lock().d2_sent_since_cut,
+                            "c3b turn 2 must set live d2_sent_since_cut"
+                        );
+
+                        let live_latch = *session.actor().native_form_latch.lock();
+                        session.flush_persistence().await;
+                        mock_backend.wait_for_upserts(&info.id.0, 1).await;
+                        session.shutdown_in(parent_home.path()).await;
+                        live_latch
+                    };
+
+                    let pushed_latch = mock_backend.last_save_latch(&info.id.0);
+                    let stored_latch = mock_backend.stored_latch(&info.id.0);
+
+                    let (hydrated_latch, pulled_req, pulled_turn) = {
+                        let _home_guard = TestGrokHomeGuard::set(pull_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+                        let (resumed, hydrated_summary) =
+                            WritebackPullTestSession::pull_and_resume(
+                                &server,
+                                auth_manager,
+                                info,
+                                mock_backend.url(),
+                            )
+                            .await;
+                        let hydrated_latch = hydrated_summary.native_form_latch;
+
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("c3b pulled turn"),
+                        );
+                        pull_latch_helpers::reset_selection_counts();
+                        let pulled_turn = pull_latch_helpers::run_prompt(
+                            resumed.actor(),
+                            "kpu4 c3b pulled",
+                            "kpu4-c3b-pulled",
+                        )
+                        .await;
+                        let pulled_req = pull_latch_helpers::last_primary_requirement();
+                        resumed.shutdown_in(pull_home.path()).await;
+                        (hydrated_latch, pulled_req, pulled_turn)
+                    };
+
+                    let pulled_err = pulled_turn.as_ref().err().map(|e| e.to_string());
+                    println!(
+                        "KPU4_C3_B_DIAG live_latch={live_latch:?} pushed_latch={pushed_latch:?} stored_latch={stored_latch:?} hydrated_latch={hydrated_latch:?} pulled_req={pulled_req:?} pulled_err={pulled_err:?}"
+                    );
+
+                    assert_eq!(
+                        pulled_req,
+                        Some(Inactive),
+                        "pulled writeback session without switch must settle Inactive (pushed_latch={pushed_latch:?})"
+                    );
+                    pull_latch_helpers::assert_turn_ok(&pulled_turn, "c3b pulled sends");
+                    assert_eq!(
+                        pushed_latch
+                            .as_ref()
+                            .and_then(|v| v.get("d2_sent_since_cut"))
+                            .and_then(|v| v.as_bool()),
+                        Some(true),
+                        "pushed metadata must carry live d2_sent_since_cut=true, got {pushed_latch:?}"
+                    );
+                });
+            });
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kpu4_c3_b_legacy_cache_repull_reaches_a26_gate_stays_inactive() {
+        use crate::sampling::ConversationItem;
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers::{
+            self, WritebackPullTestSession,
+        };
+        use crate::session::info::Info;
+        use crate::session::persistence::TestGrokHomeGuard;
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{
+            Inactive, Selected,
+        };
+        use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
+        use xai_grok_test_support::MockInferenceServer;
+
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
+        pull_latch_helpers::with_row_selector_opt_in(|| {
+            pull_latch_helpers::block_on_session(move || {
+                pull_latch_helpers::guarded_current_thread_local(async move {
+                    let info = Info {
+                        id: agent_client_protocol::SessionId::new("kpu4-c3-b-legacy"),
+                        cwd: "/tmp".into(),
+                    };
+                    let mock_backend = MockBackendServer::start().await;
+                    let _backend_guard =
+                        crate::remote::client::TestBackendBaseUrlGuard::set(mock_backend.url());
+                    let parent_home = tempfile::tempdir().unwrap();
+                    let pull_home = tempfile::tempdir().unwrap();
+
+                    let live_latch = {
+                        let _home_guard = TestGrokHomeGuard::set(parent_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_discovery_pair_sse("c3b legacy seed"),
+                        );
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("c3b legacy inactive d2"),
+                        );
+                        let session = WritebackPullTestSession::open_new(
+                            &server,
+                            auth_manager,
+                            info.clone(),
+                        )
+                        .await;
+                        session
+                            .actor()
+                            .chat_state_handle
+                            .push_user_message_and_ack(ConversationItem::system(
+                                "c3b legacy system prompt",
+                            ))
+                            .await;
+
+                        pull_latch_helpers::reset_selection_counts();
+                        let t1 = pull_latch_helpers::run_prompt(
+                            session.actor(),
+                            "kpu4 c3b legacy seed",
+                            "kpu4-c3b-legacy-seed",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&t1, "c3b legacy seed sends");
+                        assert_eq!(
+                            pull_latch_helpers::last_primary_requirement(),
+                            Some(Selected),
+                            "c3b legacy turn 1 must settle Selected"
+                        );
+
+                        pull_latch_helpers::set_bridge_only(session.actor()).await;
+                        pull_latch_helpers::reset_selection_counts();
+                        let t2 = pull_latch_helpers::run_prompt(
+                            session.actor(),
+                            "kpu4 c3b legacy inactive",
+                            "kpu4-c3b-legacy-inactive",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&t2, "c3b legacy inactive sends");
+                        assert_eq!(
+                            pull_latch_helpers::last_primary_requirement(),
+                            Some(Inactive),
+                            "c3b legacy turn 2 must settle Inactive"
+                        );
+                        assert!(
+                            session.actor().native_form_latch.lock().d2_sent_since_cut,
+                            "c3b legacy turn 2 must set live d2_sent_since_cut"
+                        );
+                        let live_latch = *session.actor().native_form_latch.lock();
+                        session.flush_persistence().await;
+                        mock_backend.wait_for_upserts(&info.id.0, 1).await;
+                        session.shutdown_in(parent_home.path()).await;
+                        live_latch
+                    };
+
+                    let pushed_latch = mock_backend.last_save_latch(&info.id.0);
+
+                    let _home_guard = TestGrokHomeGuard::set(pull_home.path());
+                    let auth_dir = tempfile::tempdir().unwrap();
+                    let auth_manager =
+                        pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                    let client = crate::remote::BackendClient::with_base_url(mock_backend.url())
+                        .with_auth_manager(auth_manager.clone());
+
+                    let first = crate::remote::pull_session_to_local(&info.id.0, &client)
+                        .await
+                        .expect("first pull into a fresh dir");
+                    let crate::remote::PullResult::Hydrated(pulled_info) = first else {
+                        panic!("expected PullResult::Hydrated, got {first:?}");
+                    };
+                    let dir = crate::session::persistence::session_dir(&pulled_info);
+                    assert!(
+                        !dir.join("native_history").exists(),
+                        "the first pull must leave no native-authority files, so the re-pull \
+                         reaches the A-26 gate and not the native-authority guard"
+                    );
+
+                    let chat_path = dir.join("chat_history.jsonl");
+                    let rebuilt = std::fs::read_to_string(&chat_path).expect("rebuilt cache");
+                    let mut lines: Vec<String> = rebuilt
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    let call = serde_json::json!({
+                        "type": "tool_search_call",
+                        "id": "tsc_c3b_legacy",
+                        "call_id": "call_C3B_LEGACY",
+                        "status": "completed",
+                        "execution": "client",
+                        "arguments": { "query": "crm order management", "limit": 8 }
+                    });
+                    let output = serde_json::json!({
+                        "type": "tool_search_output",
+                        "id": "tso_c3b_legacy",
+                        "call_id": "call_C3B_LEGACY",
+                        "status": "completed",
+                        "execution": "client",
+                        "tools": [{
+                            "type": "namespace",
+                            "name": "mcp__ratchet_fixture",
+                            "tools": [{ "type": "function", "name": "crm_fixture_tool_00" }]
+                        }]
+                    });
+                    let pair: Vec<String> = [call, output]
+                        .into_iter()
+                        .map(|raw| {
+                            serde_json::to_string(&ConversationItem::Discovery {
+                                item: ToolSearchItem::from_wire(raw)
+                                    .expect("fixture is a tool_search item"),
+                            })
+                            .expect("discovery row serialises")
+                        })
+                        .collect();
+                    let at = lines.len().min(1);
+                    for (i, row) in pair.into_iter().enumerate() {
+                        lines.insert(at + i, row);
+                    }
+                    let legacy = format!("{}\n", lines.join("\n"));
+                    std::fs::write(&chat_path, &legacy).expect("write legacy cache");
+
+                    let second = crate::remote::pull_session_to_local(&info.id.0, &client).await;
+                    let second_err = second.as_ref().err().map(|e| e.to_string());
+                    let cache_kept = std::fs::read_to_string(&chat_path).ok().as_deref()
+                        == Some(legacy.as_str());
+
+                    let server = MockInferenceServer::start().await.expect("mock server");
+                    let (resumed, hydrated_summary) = WritebackPullTestSession::open_existing(
+                        &server,
+                        auth_manager,
+                        pulled_info,
+                        Some(&client),
+                        true,
+                    )
+                    .await;
+                    let hydrated_latch = hydrated_summary.native_form_latch;
+                    let final_latch = *resumed.actor().native_form_latch.lock();
+
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_stop_sse("c3b legacy pulled turn"),
+                    );
+                    pull_latch_helpers::reset_selection_counts();
+                    let pulled_turn = pull_latch_helpers::run_prompt(
+                        resumed.actor(),
+                        "kpu4 c3b legacy pulled",
+                        "kpu4-c3b-legacy-pulled",
+                    )
+                    .await;
+                    let pulled_req = pull_latch_helpers::last_primary_requirement();
+                    resumed.shutdown_in(pull_home.path()).await;
+
+                    let pulled_err = pulled_turn.as_ref().err().map(|e| e.to_string());
+                    println!(
+                        "KPU4_C3_B_LEGACY_DIAG live_latch={live_latch:?} pushed_latch={pushed_latch:?} second_pull_ok={} second_pull_err={second_err:?} a26_cache_kept={cache_kept} hydrated_latch={hydrated_latch:?} final_latch={final_latch:?} pulled_req={pulled_req:?} pulled_err={pulled_err:?}",
+                        second.is_ok(),
+                    );
+
+                    assert!(
+                        second.is_ok(),
+                        "the re-pull over a legacy cache must succeed (not the native-authority guard): {second_err:?}"
+                    );
+                    assert!(
+                        cache_kept,
+                        "the A-26 gate must refuse to publish over the on-disk Discovery rows"
+                    );
+                    assert_eq!(
+                        hydrated_latch.map(|latch| latch.d2_sent_since_cut),
+                        Some(true),
+                        "the pulled summary must carry the pushed latch d2_sent_since_cut=true; the \
+                         client-kind Discovery row alone forces Inactive (switch_projection.rs:555-556), \
+                         so only this assert makes the test latch-sensitive (hydrated_latch={hydrated_latch:?})"
+                    );
+                    pull_latch_helpers::assert_turn_ok(&pulled_turn, "c3b legacy pulled sends");
+                    assert_eq!(
+                        pulled_req,
+                        Some(Inactive),
+                        "a latched session re-pulled over a legacy cache must settle Inactive \
+                         (pushed_latch={pushed_latch:?}, hydrated_latch={hydrated_latch:?})"
+                    );
+                });
+            });
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kpu4_c3_s1_resume_derived_latch_is_pushed_and_pull_stays_inactive_until_compaction() {
+        use crate::sampling::ConversationItem;
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers::{
+            self, WritebackPullTestSession,
+        };
+        use crate::session::info::Info;
+        use crate::session::persistence::TestGrokHomeGuard;
+        use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{
+            Inactive, Selected,
+        };
+        use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
+        use xai_grok_test_support::MockInferenceServer;
+
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
+        pull_latch_helpers::with_row_selector_opt_in(|| {
+            pull_latch_helpers::block_on_session(move || {
+                pull_latch_helpers::guarded_current_thread_local(async move {
+                    let info = Info {
+                        id: agent_client_protocol::SessionId::new("kpu4-c3-s1"),
+                        cwd: "/tmp".into(),
+                    };
+                    let mock_backend = MockBackendServer::start().await;
+                    let _backend_guard =
+                        crate::remote::client::TestBackendBaseUrlGuard::set(mock_backend.url());
+                    let parent_home = tempfile::tempdir().unwrap();
+                    let pull_home = tempfile::tempdir().unwrap();
+
+                    let (disk_latch_before_resume, resumed_live_latch) = {
+                        let _home_guard = TestGrokHomeGuard::set(parent_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+
+                        // A pre-port session: Discovery in its history and no stored latch.
+                        let storage =
+                            JsonlStorageAdapter::with_root(parent_home.path().to_path_buf());
+                        storage
+                            .init_session(&info, agent_client_protocol::ModelId::new("test"))
+                            .await
+                            .unwrap();
+                        let discovery = |raw: serde_json::Value| ConversationItem::Discovery {
+                            item: ToolSearchItem::from_wire(raw)
+                                .expect("fixture is a tool_search item"),
+                        };
+                        for item in [
+                            ConversationItem::system("s1 system prompt"),
+                            ConversationItem::user("s1 prior user"),
+                            discovery(serde_json::json!({
+                                "type": "tool_search_call",
+                                "id": "tsc_s1",
+                                "call_id": "call_S1",
+                                "status": "completed",
+                                "execution": "client",
+                                "arguments": { "query": "crm order management", "limit": 8 }
+                            })),
+                            discovery(serde_json::json!({
+                                "type": "tool_search_output",
+                                "id": "tso_s1",
+                                "call_id": "call_S1",
+                                "status": "completed",
+                                "execution": "client",
+                                "tools": [{
+                                    "type": "namespace",
+                                    "name": "mcp__ratchet_fixture",
+                                    "tools": [{ "type": "function", "name": "crm_fixture_tool_00" }]
+                                }]
+                            })),
+                            ConversationItem::assistant("s1 prior assistant"),
+                        ] {
+                            storage.append_chat_message(&info, &item).await.unwrap();
+                        }
+                        let summary_path =
+                            crate::session::persistence::session_dir(&info).join("summary.json");
+                        let mut summary: serde_json::Value = serde_json::from_slice(
+                            &std::fs::read(&summary_path).expect("seeded summary"),
+                        )
+                        .unwrap();
+                        summary
+                            .as_object_mut()
+                            .expect("summary object")
+                            .remove("native_form_latch");
+                        std::fs::write(&summary_path, serde_json::to_vec(&summary).unwrap())
+                            .unwrap();
+                        let disk_latch_before_resume = storage
+                            .load_summary(&info)
+                            .await
+                            .ok()
+                            .and_then(|summary| summary.native_form_latch);
+
+                        let (session, _) = WritebackPullTestSession::open_existing(
+                            &server,
+                            auth_manager,
+                            info.clone(),
+                            None,
+                            false,
+                        )
+                        .await;
+                        let resumed_live_latch = *session.actor().native_form_latch.lock();
+                        session.queue_acp_update("s1 resumed");
+                        session.flush_persistence().await;
+                        mock_backend.wait_for_upserts(&info.id.0, 1).await;
+                        session.shutdown_in(parent_home.path()).await;
+                        (disk_latch_before_resume, resumed_live_latch)
+                    };
+
+                    let stored_latch = mock_backend.stored_latch(&info.id.0);
+
+                    let (hydrated_latch, pulled_req, post_compact_req) = {
+                        let _home_guard = TestGrokHomeGuard::set(pull_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+                        let (resumed, hydrated_summary) =
+                            WritebackPullTestSession::pull_and_resume(
+                                &server,
+                                auth_manager,
+                                info,
+                                mock_backend.url(),
+                            )
+                            .await;
+                        let hydrated_latch = hydrated_summary.native_form_latch;
+
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("s1 pulled turn"),
+                        );
+                        pull_latch_helpers::reset_selection_counts();
+                        let pulled_turn = pull_latch_helpers::run_prompt(
+                            resumed.actor(),
+                            "kpu4 s1 pulled",
+                            "kpu4-c3-s1-pulled",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&pulled_turn, "s1 pulled sends");
+                        let pulled_req = pull_latch_helpers::last_primary_requirement();
+
+                        pull_latch_helpers::run_compact_ok(resumed.actor(), &server).await;
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("s1 post compact"),
+                        );
+                        pull_latch_helpers::reset_selection_counts();
+                        let post_compact = pull_latch_helpers::run_prompt(
+                            resumed.actor(),
+                            "kpu4 s1 post compact",
+                            "kpu4-c3-s1-post",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&post_compact, "s1 post compact sends");
+                        let post_compact_req = pull_latch_helpers::last_primary_requirement();
+                        resumed.shutdown_in(pull_home.path()).await;
+                        (hydrated_latch, pulled_req, post_compact_req)
+                    };
+
+                    println!(
+                        "KPU4_C3_S1_DIAG disk_latch_before_resume={disk_latch_before_resume:?} resumed_live_latch={resumed_live_latch:?} stored_latch={stored_latch:?} hydrated_latch={hydrated_latch:?} pulled_req={pulled_req:?} post_compact_req={post_compact_req:?}"
+                    );
+
+                    assert_eq!(
+                        disk_latch_before_resume, None,
+                        "precondition: a pre-port session stores no latch"
+                    );
+                    assert!(
+                        resumed_live_latch.d2_sent_since_cut,
+                        "precondition: resume derives the latch from the Discovery rows"
+                    );
+                    assert_eq!(
+                        stored_latch
+                            .as_ref()
+                            .and_then(|v| v.get("d2_sent_since_cut"))
+                            .and_then(|v| v.as_bool()),
+                        Some(true),
+                        "the latch derived at resume must be pushed, got {stored_latch:?} (pulled_req={pulled_req:?})"
+                    );
+                    assert_eq!(
+                        pulled_req,
+                        Some(Inactive),
+                        "a fresh-dir pull of a resume-derived latched session must settle Inactive \
+                         (hydrated_latch={hydrated_latch:?})"
+                    );
+                    assert_eq!(
+                        post_compact_req,
+                        Some(Selected),
+                        "compaction clears the latch, so the next turn re-enters Selected"
+                    );
+                });
+            });
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "multi_thread runtime")]
+    fn kpu4_c3_n7_seam_guard_refuses_multi_thread_runtime() {
+        let home = tempfile::tempdir().unwrap();
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _guard = crate::session::persistence::TestGrokHomeGuard::set(home.path());
+            });
+    }
+
+    #[test]
+    fn kpu4_c3_n7_seam_read_off_the_guard_thread_panics() {
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_path_buf();
+        pull_latch_helpers::guarded_current_thread_local(async move {
+            let _guard = crate::session::persistence::TestGrokHomeGuard::set(&home_path);
+            assert_eq!(
+                crate::session::persistence::effective_grok_home(),
+                home_path
+            );
+            let off_thread =
+                tokio::task::spawn_blocking(crate::session::persistence::effective_grok_home).await;
+            assert!(
+                off_thread.as_ref().is_err_and(|e| e.is_panic()),
+                "a grok home read from the guarded runtime's blocking pool must panic, got {off_thread:?}"
+            );
+            let off_thread_url =
+                tokio::task::spawn_blocking(crate::remote::client::test_backend_base_url_override)
+                    .await;
+            assert!(
+                off_thread_url.as_ref().is_err_and(|e| e.is_panic()),
+                "a backend base-url read from the guarded runtime's blocking pool must panic"
+            );
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kpu4_c3_c_writeback_compact_clears_pushed_latch_reenters_selected() {
+        use crate::sampling::ConversationItem;
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers::{
+            self, WritebackPullTestSession,
+        };
+        use crate::session::info::Info;
+        use crate::session::persistence::{NativeFormLatch, TestGrokHomeGuard};
+        use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected;
+        use xai_grok_test_support::MockInferenceServer;
+
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
+        pull_latch_helpers::with_row_selector_opt_in(|| {
+            pull_latch_helpers::block_on_session(move || {
+                pull_latch_helpers::guarded_current_thread_local(async move {
+                    let info = Info {
+                        id: agent_client_protocol::SessionId::new("kpu4-c3-c"),
+                        cwd: "/tmp".into(),
+                    };
+                    let mock_backend = MockBackendServer::start().await;
+                    let _backend_guard =
+                        crate::remote::client::TestBackendBaseUrlGuard::set(mock_backend.url());
+                    let parent_home = tempfile::tempdir().unwrap();
+                    let pull_home = tempfile::tempdir().unwrap();
+
+                    let live_latch = {
+                        let _home_guard = TestGrokHomeGuard::set(parent_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+
+                        let storage =
+                            JsonlStorageAdapter::with_root(parent_home.path().to_path_buf());
+                        storage
+                            .init_session(&info, agent_client_protocol::ModelId::new("test"))
+                            .await
+                            .unwrap();
+                        storage
+                            .update_native_form_latch(
+                                &info,
+                                NativeFormLatch {
+                                    d2_sent_since_cut: true,
+                                    thinking_cut_after_item: None,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        for item in [
+                            ConversationItem::system("c3c system prompt"),
+                            ConversationItem::user("c3c prior user"),
+                            ConversationItem::assistant("c3c prior assistant"),
+                        ] {
+                            storage.append_chat_message(&info, &item).await.unwrap();
+                        }
+
+                        let (session, initial_summary) =
+                            WritebackPullTestSession::open_existing(
+                                &server,
+                                auth_manager,
+                                info.clone(),
+                                None,
+                                false,
+                            )
+                            .await;
+                        assert_eq!(
+                            initial_summary.native_form_latch,
+                            Some(NativeFormLatch {
+                                d2_sent_since_cut: true,
+                                thinking_cut_after_item: None,
+                            })
+                        );
+
+                        session.queue_acp_update("c3c initial latched");
+                        session.flush_persistence().await;
+                        mock_backend.wait_for_upserts(&info.id.0, 1).await;
+
+                        pull_latch_helpers::run_compact_ok(session.actor(), &server).await;
+                        assert!(
+                            !session.actor().native_form_latch.lock().d2_sent_since_cut,
+                            "compaction must clear live d2_sent_since_cut"
+                        );
+
+                        let live_latch = *session.actor().native_form_latch.lock();
+                        session.queue_acp_update("c3c post compact");
+                        session.flush_persistence().await;
+                        mock_backend.wait_for_upserts(&info.id.0, 2).await;
+                        session.shutdown_in(parent_home.path()).await;
+                        live_latch
+                    };
+
+                    let pushed_after_compact = mock_backend.last_save_latch(&info.id.0);
+                    let stored_after_compact = mock_backend.stored_latch(&info.id.0);
+
+                    let (hydrated_latch, pulled_req) = {
+                        let _home_guard = TestGrokHomeGuard::set(pull_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+                        let (resumed, hydrated_summary) =
+                            WritebackPullTestSession::pull_and_resume(
+                                &server,
+                                auth_manager,
+                                info,
+                                mock_backend.url(),
+                            )
+                            .await;
+                        let hydrated_latch = hydrated_summary.native_form_latch;
+
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("c3c pulled after compact"),
+                        );
+                        pull_latch_helpers::reset_selection_counts();
+                        let pulled_turn = pull_latch_helpers::run_prompt(
+                            resumed.actor(),
+                            "kpu4 c3c pulled",
+                            "kpu4-c3-c-pulled",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&pulled_turn, "c3c pulled sends");
+                        let pulled_req = pull_latch_helpers::last_primary_requirement();
+                        resumed.shutdown_in(pull_home.path()).await;
+                        (hydrated_latch, pulled_req)
+                    };
+
+                    println!(
+                        "KPU4_C3_C_DIAG live_latch={live_latch:?} pushed_after_compact={pushed_after_compact:?} stored_after_compact={stored_after_compact:?} hydrated_latch={hydrated_latch:?} pulled_req={pulled_req:?}"
+                    );
+
+                    assert_eq!(
+                        pushed_after_compact
+                            .as_ref()
+                            .and_then(|v| v.get("d2_sent_since_cut"))
+                            .and_then(|v| v.as_bool()),
+                        Some(false),
+                        "post-compaction flush must push cleared d2_sent_since_cut=false, got {pushed_after_compact:?} (pulled_req={pulled_req:?})"
+                    );
+                    assert_eq!(
+                        stored_after_compact
+                            .as_ref()
+                            .and_then(|v| v.get("d2_sent_since_cut"))
+                            .and_then(|v| v.as_bool()),
+                        Some(false),
+                        "stored backend metadata must carry cleared d2_sent_since_cut=false, got {stored_after_compact:?}"
+                    );
+                    assert_eq!(
+                        pulled_req,
+                        Some(Selected),
+                        "pulled session after compaction must re-enter Selected"
+                    );
+                });
+            });
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kpu4_c3_d_fork_child_pulled_stays_inactive() {
+        use crate::sampling::ConversationItem;
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers::{
+            self, WritebackPullTestSession,
+        };
+        use crate::session::fork::{ForkSessionRequest, fork_session};
+        use crate::session::info::Info;
+        use crate::session::persistence::TestGrokHomeGuard;
+        use xai_grok_sampling_types::ApiBackend;
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{
+            Inactive, Selected,
+        };
+        use xai_grok_test_support::MockInferenceServer;
+
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
+        pull_latch_helpers::with_row_selector_opt_in(|| {
+            pull_latch_helpers::block_on_session(move || {
+                pull_latch_helpers::guarded_current_thread_local(async move {
+                    let mock_backend = MockBackendServer::start().await;
+                    let _backend_guard =
+                        crate::remote::client::TestBackendBaseUrlGuard::set(mock_backend.url());
+                    let mut pulled_results = Vec::new();
+
+                    for variant in ["b_style_no_switch", "a_style_switch_drop"] {
+                        let switch_drop = variant == "a_style_switch_drop";
+                        let parent_id = format!("kpu4-c3-d-parent-{variant}");
+                        let child_id = format!("kpu4-c3-d-child-{variant}");
+                        let parent_home = tempfile::tempdir().unwrap();
+                        let pull_home = tempfile::tempdir().unwrap();
+
+                        let (local_child_latch, local_child_settle) = {
+                            let _home_guard = TestGrokHomeGuard::set(parent_home.path());
+                            let auth_dir = tempfile::tempdir().unwrap();
+                            let auth_manager =
+                                pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                            let server = MockInferenceServer::start().await.expect("mock server");
+                            server.enqueue_response(
+                                "/v1/messages",
+                                pull_latch_helpers::messages_discovery_pair_sse("c3d seed search"),
+                            );
+                            server.enqueue_response(
+                                "/v1/messages",
+                                pull_latch_helpers::messages_stop_sse("c3d inactive d2"),
+                            );
+
+                            let parent_info = Info {
+                                id: agent_client_protocol::SessionId::new(parent_id.clone()),
+                                cwd: "/tmp".into(),
+                            };
+                            let parent = WritebackPullTestSession::open_new(
+                                &server,
+                                auth_manager.clone(),
+                                parent_info.clone(),
+                            )
+                            .await;
+                            parent
+                                .actor()
+                                .chat_state_handle
+                                .push_user_message_and_ack(ConversationItem::system(
+                                    "c3d system prompt",
+                                ))
+                                .await;
+
+                            pull_latch_helpers::reset_selection_counts();
+                            let t1 = pull_latch_helpers::run_prompt(
+                                parent.actor(),
+                                "kpu4 c3d seed",
+                                "kpu4-c3d-seed",
+                            )
+                            .await;
+                            pull_latch_helpers::assert_turn_ok(&t1, "c3d seed sends");
+                            assert_eq!(
+                                pull_latch_helpers::last_primary_requirement(),
+                                Some(Selected)
+                            );
+
+                            pull_latch_helpers::set_bridge_only(parent.actor()).await;
+                            pull_latch_helpers::reset_selection_counts();
+                            let t2 = pull_latch_helpers::run_prompt(
+                                parent.actor(),
+                                "kpu4 c3d inactive",
+                                "kpu4-c3d-inactive",
+                            )
+                            .await;
+                            pull_latch_helpers::assert_turn_ok(&t2, "c3d inactive sends");
+                            assert_eq!(
+                                pull_latch_helpers::last_primary_requirement(),
+                                Some(Inactive)
+                            );
+                            assert!(parent.actor().native_form_latch.lock().d2_sent_since_cut);
+
+                            if switch_drop {
+                                pull_latch_helpers::restore_searchable_tools(parent.actor()).await;
+                                pull_latch_helpers::switch_to_backend(
+                                    parent.actor(),
+                                    "gpt-5.4",
+                                    ApiBackend::Responses,
+                                    false,
+                                    &server.url(),
+                                )
+                                .await;
+                                pull_latch_helpers::switch_to_backend(
+                                    parent.actor(),
+                                    "test",
+                                    ApiBackend::Messages,
+                                    true,
+                                    &server.url(),
+                                )
+                                .await;
+                                parent.queue_acp_update("c3d post-switch flush");
+                            }
+
+                            parent.flush_persistence().await;
+                            mock_backend.wait_for_upserts(&parent_id, 1).await;
+                            parent.shutdown_in(parent_home.path()).await;
+
+                            let fork_resp = fork_session(
+                                ForkSessionRequest {
+                                    source_session_id: parent_id.clone(),
+                                    source_cwd: parent_info.cwd.clone(),
+                                    new_cwd: parent_info.cwd.clone(),
+                                    new_session_id: Some(child_id.clone()),
+                                    ..Default::default()
+                                },
+                                "ag1.000001",
+                                Some(auth_manager.clone()),
+                            )
+                            .await
+                            .expect("fork_session");
+                            mock_backend
+                                .wait_for_upserts(&fork_resp.new_session_id, 1)
+                                .await;
+
+                            let child_info = Info {
+                                id: agent_client_protocol::SessionId::new(fork_resp.new_session_id),
+                                cwd: parent_info.cwd,
+                            };
+                            server.enqueue_response(
+                                "/v1/messages",
+                                pull_latch_helpers::messages_stop_sse("c3d local child"),
+                            );
+                            let (local_child, local_summary) =
+                                WritebackPullTestSession::open_existing(
+                                    &server,
+                                    auth_manager,
+                                    child_info,
+                                    None,
+                                    false,
+                                )
+                                .await;
+                            assert_eq!(
+                                local_summary
+                                    .native_form_latch
+                                    .as_ref()
+                                    .map(|l| l.d2_sent_since_cut),
+                                Some(true),
+                                "local fork child ({variant}) summary must carry d2_sent_since_cut=true"
+                            );
+                            pull_latch_helpers::reset_selection_counts();
+                            let local_turn = pull_latch_helpers::run_prompt(
+                                local_child.actor(),
+                                "kpu4 c3d local child",
+                                "kpu4-c3d-local",
+                            )
+                            .await;
+                            pull_latch_helpers::assert_turn_ok(
+                                &local_turn,
+                                "c3d local child sends",
+                            );
+                            let local_child_settle =
+                                pull_latch_helpers::last_primary_requirement();
+                            local_child.shutdown_in(parent_home.path()).await;
+                            (local_summary.native_form_latch, local_child_settle)
+                        };
+
+                        let parent_pushed_latch = mock_backend.last_save_latch(&parent_id);
+                        let child_pushed_latch = mock_backend.last_upsert_latch(&child_id);
+
+                        let (pulled_child_latch, pulled_child_settle) = {
+                            let _home_guard = TestGrokHomeGuard::set(pull_home.path());
+                            let auth_dir = tempfile::tempdir().unwrap();
+                            let auth_manager =
+                                pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                            let server = MockInferenceServer::start().await.expect("mock server");
+                            let child_info = Info {
+                                id: agent_client_protocol::SessionId::new(child_id.clone()),
+                                cwd: "/tmp".into(),
+                            };
+                            server.enqueue_response(
+                                "/v1/messages",
+                                pull_latch_helpers::messages_stop_sse("c3d pulled child"),
+                            );
+                            let (pulled_child, pulled_summary) =
+                                WritebackPullTestSession::pull_and_resume(
+                                    &server,
+                                    auth_manager,
+                                    child_info,
+                                    mock_backend.url(),
+                                )
+                                .await;
+                            pull_latch_helpers::reset_selection_counts();
+                            let pulled_turn = pull_latch_helpers::run_prompt(
+                                pulled_child.actor(),
+                                "kpu4 c3d pulled child",
+                                "kpu4-c3d-pulled",
+                            )
+                            .await;
+                            pull_latch_helpers::assert_turn_ok(
+                                &pulled_turn,
+                                "c3d pulled child sends",
+                            );
+                            let pulled_child_settle =
+                                pull_latch_helpers::last_primary_requirement();
+                            pulled_child.shutdown_in(pull_home.path()).await;
+                            (pulled_summary.native_form_latch, pulled_child_settle)
+                        };
+
+                        println!(
+                            "KPU4_C3_D_MEASURE variant={variant} parent_pushed_latch={parent_pushed_latch:?} child_pushed_latch={child_pushed_latch:?} local_child_latch={local_child_latch:?} local_child_settle={local_child_settle:?} pulled_child_latch={pulled_child_latch:?} pulled_child_settle={pulled_child_settle:?}"
+                        );
+                        assert_eq!(
+                            local_child_settle,
+                            Some(Inactive),
+                            "local fork child ({variant}) must settle Inactive"
+                        );
+                        pulled_results.push((variant, child_pushed_latch, pulled_child_settle));
+                    }
+
+                    for (variant, child_pushed_latch, pulled_child_settle) in pulled_results {
+                        assert_eq!(
+                            child_pushed_latch
+                                .as_ref()
+                                .and_then(|v| v.get("d2_sent_since_cut"))
+                                .and_then(|v| v.as_bool()),
+                            Some(true),
+                            "fork child ({variant}) upsert metadata must carry d2_sent_since_cut=true, got {child_pushed_latch:?}"
+                        );
+                        assert_eq!(
+                            pulled_child_settle,
+                            Some(Inactive),
+                            "pulled fork child ({variant}) must match local fork child Inactive (RED: fork.rs:191 hardcodes native_form_latch: None)"
+                        );
+                    }
+                });
+            });
+        });
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn kpu4_c3_d_fork_child_pull_stays_inactive_until_compaction() {
+        use crate::sampling::ConversationItem;
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers::{
+            self, WritebackPullTestSession,
+        };
+        use crate::session::fork::{ForkSessionRequest, fork_session};
+        use crate::session::info::Info;
+        use crate::session::persistence::TestGrokHomeGuard;
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{
+            Inactive, Selected,
+        };
+        use xai_grok_test_support::MockInferenceServer;
+
+        let _canary = pull_latch_helpers::RealHomeCanary::arm();
+        pull_latch_helpers::with_row_selector_opt_in(|| {
+            pull_latch_helpers::block_on_session(move || {
+                pull_latch_helpers::guarded_current_thread_local(async move {
+                    let mock_backend = MockBackendServer::start().await;
+                    let _backend_guard =
+                        crate::remote::client::TestBackendBaseUrlGuard::set(mock_backend.url());
+                    let parent_home = tempfile::tempdir().unwrap();
+                    let pull_home = tempfile::tempdir().unwrap();
+                    let parent_id = "kpu4-c3-d-compact-parent";
+                    let child_id = "kpu4-c3-d-compact-child";
+
+                    {
+                        let _home_guard = TestGrokHomeGuard::set(parent_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_discovery_pair_sse(
+                                "c3d compact seed search",
+                            ),
+                        );
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("c3d compact inactive d2"),
+                        );
+
+                        let parent_info = Info {
+                            id: agent_client_protocol::SessionId::new(parent_id),
+                            cwd: "/tmp".into(),
+                        };
+                        let parent = WritebackPullTestSession::open_new(
+                            &server,
+                            auth_manager.clone(),
+                            parent_info.clone(),
+                        )
+                        .await;
+                        parent
+                            .actor()
+                            .chat_state_handle
+                            .push_user_message_and_ack(ConversationItem::system(
+                                "c3d compact system prompt",
+                            ))
+                            .await;
+
+                        pull_latch_helpers::reset_selection_counts();
+                        let t1 = pull_latch_helpers::run_prompt(
+                            parent.actor(),
+                            "kpu4 c3d compact seed",
+                            "kpu4-c3d-compact-seed",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&t1, "c3d compact seed sends");
+                        assert_eq!(
+                            pull_latch_helpers::last_primary_requirement(),
+                            Some(Selected)
+                        );
+
+                        pull_latch_helpers::set_bridge_only(parent.actor()).await;
+                        pull_latch_helpers::reset_selection_counts();
+                        let t2 = pull_latch_helpers::run_prompt(
+                            parent.actor(),
+                            "kpu4 c3d compact inactive",
+                            "kpu4-c3d-compact-inactive",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(&t2, "c3d compact inactive sends");
+                        assert_eq!(
+                            pull_latch_helpers::last_primary_requirement(),
+                            Some(Inactive)
+                        );
+                        assert!(parent.actor().native_form_latch.lock().d2_sent_since_cut);
+
+                        parent.flush_persistence().await;
+                        mock_backend.wait_for_upserts(parent_id, 1).await;
+                        parent.shutdown_in(parent_home.path()).await;
+
+                        let fork_resp = fork_session(
+                            ForkSessionRequest {
+                                source_session_id: parent_id.to_string(),
+                                source_cwd: parent_info.cwd.clone(),
+                                new_cwd: parent_info.cwd,
+                                new_session_id: Some(child_id.to_string()),
+                                ..Default::default()
+                            },
+                            "ag1.000001",
+                            Some(auth_manager),
+                        )
+                        .await
+                        .expect("fork_session");
+                        mock_backend
+                            .wait_for_upserts(&fork_resp.new_session_id, 1)
+                            .await;
+                    }
+
+                    let child_pushed_latch = mock_backend.last_upsert_latch(child_id);
+
+                    let (pulled_child_latch, pulled_req, post_compact_req) = {
+                        let _home_guard = TestGrokHomeGuard::set(pull_home.path());
+                        let auth_dir = tempfile::tempdir().unwrap();
+                        let auth_manager =
+                            pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+                        let server = MockInferenceServer::start().await.expect("mock server");
+                        let child_info = Info {
+                            id: agent_client_protocol::SessionId::new(child_id),
+                            cwd: "/tmp".into(),
+                        };
+
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("c3d compact pulled child"),
+                        );
+                        let (pulled_child, pulled_summary) =
+                            WritebackPullTestSession::pull_and_resume(
+                                &server,
+                                auth_manager,
+                                child_info,
+                                mock_backend.url(),
+                            )
+                            .await;
+                        let pulled_child_latch = pulled_summary.native_form_latch;
+
+                        pull_latch_helpers::reset_selection_counts();
+                        let pulled_turn = pull_latch_helpers::run_prompt(
+                            pulled_child.actor(),
+                            "kpu4 c3d compact pulled",
+                            "kpu4-c3d-compact-pulled",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(
+                            &pulled_turn,
+                            "c3d compact pulled child sends",
+                        );
+                        let pulled_req = pull_latch_helpers::last_primary_requirement();
+
+                        pull_latch_helpers::run_compact_ok(pulled_child.actor(), &server).await;
+                        assert!(
+                            !pulled_child.actor().native_form_latch.lock().d2_sent_since_cut,
+                            "compaction on pulled fork child must clear live d2_sent_since_cut"
+                        );
+
+                        server.enqueue_response(
+                            "/v1/messages",
+                            pull_latch_helpers::messages_stop_sse("c3d compact post compact"),
+                        );
+                        pull_latch_helpers::reset_selection_counts();
+                        let post_compact = pull_latch_helpers::run_prompt(
+                            pulled_child.actor(),
+                            "kpu4 c3d compact post compact",
+                            "kpu4-c3d-compact-post",
+                        )
+                        .await;
+                        pull_latch_helpers::assert_turn_ok(
+                            &post_compact,
+                            "c3d compact post compact sends",
+                        );
+                        let post_compact_req = pull_latch_helpers::last_primary_requirement();
+                        pulled_child.shutdown_in(pull_home.path()).await;
+                        (pulled_child_latch, pulled_req, post_compact_req)
+                    };
+
+                    println!(
+                        "KPU4_C3_D_COMPACT_DIAG child_pushed_latch={child_pushed_latch:?} pulled_child_latch={pulled_child_latch:?} pulled_req={pulled_req:?} post_compact_req={post_compact_req:?}"
+                    );
+
+                    assert_eq!(
+                        child_pushed_latch
+                            .as_ref()
+                            .and_then(|v| v.get("d2_sent_since_cut"))
+                            .and_then(|v| v.as_bool()),
+                        Some(true),
+                        "fork child upsert metadata must carry d2_sent_since_cut=true, got {child_pushed_latch:?} (pulled_req={pulled_req:?})"
+                    );
+                    assert_eq!(
+                        pulled_req,
+                        Some(Inactive),
+                        "pulled fork child must stay Inactive before compaction"
+                    );
+                    assert_eq!(
+                        post_compact_req,
+                        Some(Selected),
+                        "pulled fork child must re-enter Selected after compaction"
+                    );
+                });
+            });
+        });
     }
 }

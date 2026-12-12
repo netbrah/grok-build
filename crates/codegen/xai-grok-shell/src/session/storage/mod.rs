@@ -953,6 +953,8 @@ pub struct CopySessionResult {
     /// Number of `compaction_checkpoints/{uuid}.json` files copied for the checkpoint records retained in the copied updates.
     /// `0` when no records survive the copy or their files are missing from the source.
     pub compaction_checkpoints_copied: usize,
+    /// Native form latch written into the child's forked summary, if any.
+    pub native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
 }
 
 /// Options for copying session data during fork

@@ -13,6 +13,51 @@ fn classifier_request_fits_context(input_tokens: u64, context_window: u64) -> bo
     input_tokens <= context_window.saturating_sub(CLASSIFIER_REQUEST_TOKEN_RESERVE)
 }
 
+/// Fail-closed row used when transport capture misses. `responses_dialect` stays
+/// `None` (ineligible). A catalog family on the empty model id must not fill it.
+pub(super) fn uncaptured_transport_sampling_config(
+    models_manager: &crate::agent::remote_config::ModelsManager,
+) -> xai_grok_sampling_types::SamplingConfig {
+    xai_grok_sampling_types::SamplingConfig {
+        base_url: String::new(),
+        mtls_cert_dir: None,
+        model: String::new(),
+        max_completion_tokens: None,
+        temperature: None,
+        top_p: None,
+        max_retries: None,
+        rate_limit_retry_threshold: None,
+        api_backend: Default::default(),
+        extra_headers: Default::default(),
+        conversation_group_id: None,
+        query_params: Default::default(),
+        env_http_headers: Default::default(),
+        context_window: std::num::NonZeroU64::new(256_000).expect("window"),
+        max_request_bytes: None,
+        reasoning_effort: None,
+        reasoning_summary: None,
+        ultra_wire_effort: None,
+        stream_tool_calls: None,
+        cache_ttl: None,
+        thinking_replay: None,
+        top_k: None,
+        stop_sequences: None,
+        disable_parallel_tool_use: None,
+        tool_cache_breakpoint: None,
+        // apex-waj.35: the row this fallback names is the empty id above, so the flag is
+        // read for that id — `model_supports_search_tool` answers false for any id that
+        // is not a catalog row (the un-admitted route), and it stays a derivation rather
+        // than a literal if a row is ever keyed on an empty model.
+        supports_search_tool: models_manager.model_supports_search_tool(""),
+        tool_search: models_manager.model_tool_search(""),
+        tool_search_variants: None,
+        server_tools: None,
+        mcp_servers: None,
+        mcp_toolset_server: None,
+        responses_dialect: None,
+    }
+}
+
 /// Per-prompt cap on the Length tool-call salvage streak. Matches the agent implementation's `MAX_RETRY_ITERATIONS`.
 pub(super) const MAX_OUTPUT_TOKEN_LIMIT_RETRIES: u32 = 5;
 
@@ -349,12 +394,25 @@ pub(super) enum BridgeDeclarationSource {
 #[derive(Clone)]
 pub(super) struct BridgeDeclarationProjection {
     pub(super) bundle: ToolSpecBundle,
-    mcp_membership: std::collections::BTreeSet<String>,
+    pub(super) mcp_membership: std::collections::BTreeSet<String>,
     appended: Vec<ToolSpec>,
     appended_native_entries: Vec<
         Option<xai_grok_sampling_types::conversation::native_search_history::NativeEligibleEntry>,
     >,
     source: BridgeDeclarationSource,
+    /// MCP tool-list generation copied from the session. `0` means unstamped.
+    catalog_generation: u64,
+}
+
+/// A Responses request on a Codex-dialect `server` row that carries namespaced (C3)
+/// members: the bridge (`search_tool`/`use_tool`) is withheld from the wire.
+pub(super) fn bridge_withhold_eligible(
+    request: &ConversationRequest,
+    backend: &xai_grok_sampling_types::ApiBackend,
+) -> bool {
+    *backend == xai_grok_sampling_types::ApiBackend::Responses
+        && request.mcp_namespace_defer_eligible()
+        && request.tools.iter().any(|tool| tool.namespace.is_some())
 }
 
 impl BridgeDeclarationProjection {
@@ -368,6 +426,7 @@ impl BridgeDeclarationProjection {
             appended: Vec::new(),
             appended_native_entries: Vec::new(),
             source: BridgeDeclarationSource::Prepared,
+            catalog_generation: 0,
         }
     }
 
@@ -378,6 +437,7 @@ impl BridgeDeclarationProjection {
             appended: Vec::new(),
             appended_native_entries: Vec::new(),
             source: BridgeDeclarationSource::Fork,
+            catalog_generation: 0,
         }
     }
 
@@ -400,6 +460,12 @@ impl BridgeDeclarationProjection {
             .collect()
     }
 
+    #[must_use]
+    pub(super) fn with_catalog_generation(mut self, generation: u64) -> Self {
+        self.catalog_generation = generation;
+        self
+    }
+
     pub(super) fn append_structured_output(&mut self, schema: serde_json::Value) {
         let declaration = ToolSpec {
             name: "StructuredOutput".to_string(),
@@ -410,6 +476,8 @@ impl BridgeDeclarationProjection {
             ),
             parameters: schema,
             exposure: xai_grok_sampling_types::ToolExposure::default(),
+
+            namespace: None,
         };
         let entry = Self::checked_native_entry(
             self.bundle.specs.len() + self.appended.len(),
@@ -450,9 +518,14 @@ impl BridgeDeclarationProjection {
     }
 
     pub(super) fn candidates(&self) -> xai_chat_state::NativeToolCandidates {
-        let candidates = self.candidates_for_bundle(&self.bundle);
+        let candidates = self
+            .candidates_for_bundle(&self.bundle)
+            .with_catalog_generation(self.catalog_generation);
         if let Some(variant) = &self.bundle.messages_variant {
-            candidates.with_messages_variant(self.candidates_for_bundle(variant))
+            candidates.with_messages_variant(
+                self.candidates_for_bundle(variant)
+                    .with_catalog_generation(self.catalog_generation),
+            )
         } else {
             candidates
         }
@@ -530,12 +603,12 @@ impl SessionActor {
         )
     }
 
-    pub(super) fn project_bridge_declarations(
+    /// Site-3-only projection for auxiliary calls that retain the bridge
+    /// declarations (Messages, ChatCompletions, un-admitted Responses).
+    pub(super) fn project_auxiliary_site3_only(
         &self,
         request: &mut ConversationRequest,
         backend: &xai_grok_sampling_types::ApiBackend,
-        supports_search_tool: bool,
-        projection: &BridgeDeclarationProjection,
         stored: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
     ) -> Result<(), crate::sampling::error::SamplingError> {
         let admitted = request
@@ -588,22 +661,38 @@ impl SessionActor {
                 xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
             );
         }
+        Ok(())
+    }
+
+    pub(super) fn project_bridge_declarations(
+        &self,
+        request: &mut ConversationRequest,
+        backend: &xai_grok_sampling_types::ApiBackend,
+        supports_search_tool: bool,
+        projection: &BridgeDeclarationProjection,
+        stored: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
+    ) -> Result<(), crate::sampling::error::SamplingError> {
+        self.project_auxiliary_site3_only(request, backend, stored)?;
+        let admitted = request
+            .search_admission
+            .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted);
         if *backend == xai_grok_sampling_types::ApiBackend::ChatCompletions && admitted {
             tracing::debug!(
                 "Chat Completions native admission is unsupported; bridge declarations retained"
             );
         }
-        if !admitted
-            || !matches!(
-                backend,
-                xai_grok_sampling_types::ApiBackend::Responses
-                    | xai_grok_sampling_types::ApiBackend::Messages
-            )
-            || (*backend == xai_grok_sampling_types::ApiBackend::Messages
-                && !request
-                    .tools
-                    .iter()
-                    .any(|tool| tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred))
+        let eligible_withhold = bridge_withhold_eligible(request, backend);
+        if !eligible_withhold
+            && (!admitted
+                || !matches!(
+                    backend,
+                    xai_grok_sampling_types::ApiBackend::Responses
+                        | xai_grok_sampling_types::ApiBackend::Messages
+                )
+                || (*backend == xai_grok_sampling_types::ApiBackend::Messages
+                    && !request.tools.iter().any(|tool| {
+                        tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred
+                    })))
         {
             return Ok(());
         }
@@ -632,29 +721,31 @@ impl SessionActor {
                 && ["search_tool", "use_tool"].contains(&name)
                 && !request.tools.iter().any(|tool| tool.name == name)
         };
-        let selected: Vec<_> = bundle
-            .specs
-            .iter()
-            .zip(&companion.coordinates)
-            .filter(|(spec, _)| {
-                *backend == xai_grok_sampling_types::ApiBackend::Messages
-                    || !projection.mcp_membership.contains(&spec.name)
-            })
-            .filter(|(spec, _)| !dropped_by_build(&spec.name))
-            .map(|(_, coordinate)| Some(companion.inventory[*coordinate].2))
-            .chain(projection.appended.iter().map(|_| None))
-            .collect();
         // Selection reads only these captured row fields; preparation owns all schemas and identities.
-        let expected: Vec<_> = projection
-            .candidates()
-            .select_for_row(&xai_grok_sampling_types::SamplingConfig {
-                api_backend: backend.clone(),
-                supports_search_tool: admitted,
-                ..Default::default()
-            })
-            .into_iter()
-            .filter(|spec| !dropped_by_build(&spec.name))
-            .collect();
+        // Name-budget and namespace-collision drops shrink this list. Kinds follow it,
+        // so a dropped member is not an identity mismatch.
+        let mut expected =
+            projection
+                .candidates()
+                .select_for_row(&xai_grok_sampling_types::SamplingConfig {
+                    api_backend: backend.clone(),
+                    supports_search_tool: admitted,
+                    tool_search: request.tool_search,
+                    responses_dialect: request.responses_dialect,
+                    ..Default::default()
+                });
+        expected.retain(|spec| !dropped_by_build(&spec.name));
+        let kind_for = |name: &str| {
+            bundle
+                .specs
+                .iter()
+                .zip(&companion.coordinates)
+                .find(|(spec, _)| spec.name == name)
+                .and_then(|(_, coordinate)| {
+                    companion.inventory.get(*coordinate).map(|entry| entry.2)
+                })
+        };
+        let selected: Vec<_> = expected.iter().map(|spec| kind_for(&spec.name)).collect();
         if request.tools.len() != selected.len()
             || request.tools.len() != expected.len()
             || request
@@ -666,6 +757,7 @@ impl SessionActor {
                         || actual.description != expected.description
                         || actual.parameters != expected.parameters
                         || actual.exposure != expected.exposure
+                        || actual.namespace != expected.namespace
                 })
         {
             return Err(invalid_identity());
@@ -828,7 +920,7 @@ impl SessionActor {
         (prepared, mcp_wait_ms)
     }
 
-    fn native_tools_from_inventory(
+    pub(super) fn native_tools_from_inventory(
         &self,
         inventory: child_tool_projection::ToolIdentityInventory,
     ) -> PreparedTurnTools {
@@ -1354,41 +1446,7 @@ impl SessionActor {
             .capture_transport_binding()
             .await
             .unwrap_or_else(|| xai_chat_state::RequestTransportBinding {
-                config: xai_grok_sampling_types::SamplingConfig {
-                    base_url: String::new(),
-                    mtls_cert_dir: None,
-                    model: String::new(),
-                    max_completion_tokens: None,
-                    temperature: None,
-                    top_p: None,
-                    max_retries: None,
-                    rate_limit_retry_threshold: None,
-                    api_backend: Default::default(),
-                    extra_headers: Default::default(),
-                    conversation_group_id: None,
-                    query_params: Default::default(),
-                    env_http_headers: Default::default(),
-                    context_window: std::num::NonZeroU64::new(256_000).unwrap(),
-                    max_request_bytes: None,
-                    reasoning_effort: None,
-                    reasoning_summary: None,
-                    ultra_wire_effort: None,
-                    stream_tool_calls: None,
-                    cache_ttl: None,
-                    thinking_replay: None,
-                    top_k: None,
-                    stop_sequences: None,
-                    disable_parallel_tool_use: None,
-                    tool_cache_breakpoint: None,
-                    // apex-waj.35: the row this fallback names is the empty id above, so the flag is
-                    // read for that id — `model_supports_search_tool` answers false for any id that
-                    // is not a catalog row (the un-admitted route), and it stays a derivation rather
-                    // than a literal if a row is ever keyed on an empty model.
-                    supports_search_tool: self.models_manager.model_supports_search_tool(""),
-                    server_tools: None,
-                    mcp_servers: None,
-                    mcp_toolset_server: None,
-                },
+                config: uncaptured_transport_sampling_config(&self.models_manager),
                 credentials: Default::default(),
             })
     }
@@ -1625,6 +1683,7 @@ impl SessionActor {
             stop_sequences: cfg.stop_sequences.clone(),
             disable_parallel_tool_use: cfg.disable_parallel_tool_use,
             tool_cache_breakpoint: cfg.tool_cache_breakpoint,
+            tool_search_variants: cfg.tool_search_variants.clone(),
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,

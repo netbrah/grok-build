@@ -138,6 +138,8 @@ impl ChatStateActor {
             tools: tool_definitions,
             hosted_tools: vec![],
             search_admission,
+            tool_search: self.state.sampling_config.tool_search,
+            tool_search_variants: self.state.sampling_config.tool_search_variants.clone(),
             native_eligible_inputs: None,
             tool_choice: None,
             // MGW F5 (apex-ayl.114): row-resolved tool control threads onto
@@ -186,6 +188,7 @@ impl ChatStateActor {
             encoded: None,
             native_history: None,
             native_bound_preparation: None,
+            responses_dialect: self.state.sampling_config.responses_dialect,
         };
         // The relation is only trustworthy if what the seams predicted is what
         // the builder actually emitted, so the finished request is the check.

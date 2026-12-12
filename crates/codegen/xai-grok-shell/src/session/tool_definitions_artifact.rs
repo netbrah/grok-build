@@ -61,8 +61,14 @@ fn write_tool_definitions_bytes(dir: &Path, bytes: &[u8]) -> io::Result<()> {
 ///
 /// Any `io::Error` from creating the directory or writing the file; a blocking-task join failure surfaces as `Other`.
 async fn write_tool_definitions_artifact(info: Info, bytes: Vec<u8>) -> io::Result<()> {
+    // Resolve the grok home on the calling thread and hand the path to the blocking pool.
+    // The cfg(test) home seam is thread-local, so a blocking-pool thread would miss it; in production both reads return the same OnceLock value.
+    #[cfg(test)]
+    let grok_home = crate::session::persistence::effective_grok_home();
+    #[cfg(not(test))]
+    let grok_home = crate::util::grok_home::grok_home();
     tokio::task::spawn_blocking(move || {
-        let dir = crate::session::persistence::ensure_owner_only_session_dir(&info)?;
+        let dir = crate::session::persistence::ensure_owner_only_session_dir_in(&grok_home, &info)?;
         write_tool_definitions_bytes(&dir, &bytes)
     })
     .await

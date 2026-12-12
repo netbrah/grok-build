@@ -2110,18 +2110,7 @@ async fn forked_prefix_released_under_pressure_and_stays_released() {
         })
         .await;
 }
-/// The pathological case, rewritten for apex-ayl.89 (C1-lite): a
-/// candidate whose system prompt alone exceeds the per-item cap used to
-/// be installed silently — the session then bricks on EVERY subsequent
-/// turn (the N3 local rejection hits the system block pre-HTTP, so the
-/// old "compaction succeeds, session continues" expectation WAS the
-/// silent-brick defect class). Under the validate-before-install guard
-/// (Sites A/B) the same candidate now fails LOUD before anything is
-/// persisted or replaced: AUTO is suppressed stickily, the live
-/// conversation stays untouched, NO checkpoint is persisted (Site A
-/// fires first), and the manual trigger surfaces the Err through the
-/// slash path WITHOUT an AutoCompactFailed notification (manual is
-/// suppression-exempt — the notification is the AUTO-trigger contract).
+/// A system prefix exceeding the body limit must not replace or checkpoint history.
 #[tokio::test(flavor = "current_thread")]
 async fn over_cap_system_candidate_fails_loud_and_suppresses_auto() {
     use crate::session::compaction_config::SUPPRESS_STICKY;
@@ -2131,10 +2120,7 @@ async fn over_cap_system_candidate_fails_loud_and_suppresses_auto() {
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
-            // Cap-agnostic: (MAX+1) est tokens + JSON overhead — over the
-            // per-item cap at any cap value (apex-ayl.47 bump made the
-            // old 150_000-char literal sub-cap at 100_000).
-            let huge_system = compactn3_over_cap_text(0);
+            let huge_system = compaction_over_body_limit_text(0);
             let conv = vec![
                 ConversationItem::system(huge_system),
                 ConversationItem::user("q"),
@@ -2160,7 +2146,7 @@ async fn over_cap_system_candidate_fails_loud_and_suppresses_auto() {
             let result = actor.run_compact().await;
             assert!(
                 result.is_err(),
-                "an over-cap candidate (system prompt alone over the per-item cap) \
+                "an over-cap candidate (system prompt alone over the encoded-body limit) \
                  must fail LOUD at install — nothing may be installed (C1-lite, apex-ayl.89): \
                  {result:?}"
             );
@@ -2721,13 +2707,38 @@ async fn xw_orphan_compact_model_bound_400_arms_strip_retry() {
 // apex-ayl.89 (COMPACT-N3-1) — C1-lite RED phase
 // ============================================================================
 
-/// apex-ayl.89 (cap-agnostic): over-cap content sized FROM the constant
-/// `MAX_MODEL_CONTEXT_ITEM_TOKENS` (self-adjusting — never a hardcoded
-/// cap number). At any cap value this is (MAX+1) tokens + slack.
-fn compactn3_over_cap_text(slack: usize) -> String {
+#[tokio::test(flavor = "current_thread")]
+async fn responses_compaction_installs_a_150k_estimate_item() {
+    tokio::task::LocalSet::new().run_until(async {
+        let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+        let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+        let actor = Arc::new(create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await);
+        let server = xai_grok_test_support::MockInferenceServer::start().await.unwrap();
+        let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+        cfg.base_url = server.url();
+        cfg.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+        actor.chat_state_handle.update_sampling_config(cfg);
+        server.set_response("s".repeat(600));
+        let query = format!("large-real-query {}", "q".repeat(150_000 * 4));
+        actor.chat_state_handle.replace_conversation(vec![
+            ConversationItem::system("sys"), ConversationItem::user(query.clone()),
+            ConversationItem::assistant("ok"),
+        ]);
+        actor.run_compact_only(AutoCompactTriggerInfo {
+            tokens_used: 180_000, context_window: 200_000, percentage: 90, reason_override: None,
+        }, false).await.expect("a large item below the request body cap must install after Responses compaction");
+        let history = actor.chat_state_handle.get_conversation().await;
+        assert!(history.iter().any(|item| item.text_content().contains(&query)));
+        let checkpoint = std::iter::from_fn(|| persistence_rx.try_recv().ok())
+            .any(|message| matches!(message, PersistenceMsg::CompactionCheckpoint(_)));
+        assert!(checkpoint, "the accepted large candidate is persisted");
+    }).await;
+}
+
+fn compaction_over_body_limit_text(slack: usize) -> String {
     "x".repeat(
-        (xai_grok_sampling_types::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS + 1) as usize
-            * 4
+        xai_grok_sampling_types::request_validation::MAX_ENCODED_MESSAGES_REQUEST_BYTES as usize
+            + 1
             + slack,
     )
 }
@@ -2740,7 +2751,7 @@ fn compactn3_over_cap_text(slack: usize) -> String {
 /// WAS emitted with the actionable cap message (fix-pass 1 M1 ordering:
 /// the notification goes out BEFORE the sticky store, else the
 /// run_compact_only Err arm's `!is_suppressed()` gate silences it).
-async fn compactn3_assert_caps_loud_fail(
+async fn compaction_assert_limits_loud_fail(
     actor: &Arc<SessionActor>,
     persistence_rx: &mut mpsc::UnboundedReceiver<PersistenceMsg>,
     seed_len: usize,
@@ -2786,7 +2797,7 @@ async fn compactn3_assert_caps_loud_fail(
             PersistenceMsg::Update(SessionUpdate::Xai(notif)) => {
                 if let XaiSessionUpdate::AutoCompactFailed { error } = &notif.update {
                     assert!(
-                        error.contains("violates the wire per-item cap"),
+                        error.contains("violates the wire request limits"),
                         "the notification must carry the actionable cap message: {error}"
                     );
                     assert!(
@@ -2809,17 +2820,9 @@ async fn compactn3_assert_caps_loud_fail(
     );
 }
 
-/// apex-ayl.89 (RED 3b): apply path — a candidate history that fails the
-/// per-item caps (a single over-cap REAL item; C3c never truncates or
-/// splits real items) ⇒ `run_compact_inner` returns Err, the
-/// conversation is NOT replaced, NO checkpoint is persisted, AUTO is
-/// suppressed stickily, and the AutoCompactFailed notification is
-/// emitted.
-///
-/// PRE-CUT: no guard — the over-cap history is silently installed (the
-/// brick) and `run_compact_only` returns Ok ⇒ this test fails.
+/// An oversized protected query is rejected before replacement/checkpoint persistence.
 #[tokio::test(flavor = "current_thread")]
-async fn compactn3_red3b_over_cap_real_item_loud_fail() {
+async fn compaction_over_body_limit_real_item_loud_fail() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -2837,25 +2840,17 @@ async fn compactn3_red3b_over_cap_real_item_loud_fail() {
             server.set_response("s".repeat(600));
             actor.chat_state_handle.replace_conversation(vec![
                 ConversationItem::system("sys"),
-                ConversationItem::user(compactn3_over_cap_text(4)),
+                ConversationItem::user(compaction_over_body_limit_text(4)),
                 ConversationItem::assistant("ok"),
             ]);
-            compactn3_assert_caps_loud_fail(&actor, &mut persistence_rx, 3).await;
+            compaction_assert_limits_loud_fail(&actor, &mut persistence_rx, 3).await;
         })
         .await;
 }
 
-/// apex-ayl.89 (RED 6b): apply path — repeated same-class: the session
-/// has NO real user turn, so the producer emits its two CM items
-/// (prefix + summary) ADJACENT; same class ⇒ merged under C3c into ONE
-/// over-cap message ⇒ Site A fails LOUD (auto notification + sticky +
-/// Err). PRE-CUT: silent brick — the installed history rejects the next
-/// turn locally. The summary (the rig-controllable CM) carries the
-/// over-cap size from the constant; the exact 2×(MAX/2+1)*4 shape is
-/// pinned at the helper level (RED 6a) — the producer's prefix CM is
-/// template-rendered and not size-controllable in this rig.
+/// Same-class summary metadata exceeding the body limit must not be installed.
 #[tokio::test(flavor = "current_thread")]
-async fn compactn3_red6b_same_class_cm_run_loud_fail() {
+async fn compaction_over_body_limit_same_class_cm_loud_fail() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -2871,22 +2866,19 @@ async fn compactn3_red6b_same_class_cm_run_loud_fail() {
             actor.chat_state_handle.update_sampling_config(cfg);
             // The summary CM carries the over-cap size (same-class merge
             // with the small prefix CM ⇒ the coalesced run exceeds the cap).
-            server.set_response(compactn3_over_cap_text(4));
+            server.set_response(compaction_over_body_limit_text(4));
             actor.chat_state_handle.replace_conversation(vec![
                 ConversationItem::system("sys"),
                 ConversationItem::system_reminder("reminder"),
             ]);
-            compactn3_assert_caps_loud_fail(&actor, &mut persistence_rx, 2).await;
+            compaction_assert_limits_loud_fail(&actor, &mut persistence_rx, 2).await;
         })
         .await;
 }
 
-/// apex-ayl.89 (RED 3a): the guard helper itself — a single over-cap
-/// REAL item sized from the constant (`compactn3_over_cap_text`) ⇒
-/// `projected_caps_ok` fails with `ItemTokenLimitExceeded`. PRE-CUT: the
-/// helper does not exist ⇒ compile failure = RED.
+/// The projected install guard rejects a single item exceeding the body limit.
 #[tokio::test(flavor = "current_thread")]
-async fn compactn3_red3a_projected_caps_ok_rejects_over_cap_real_item() {
+async fn compaction_over_body_limit_projected_guard_rejects_real_item() {
     use xai_grok_sampling_types::request_validation::RequestValidationError;
     let local = tokio::task::LocalSet::new();
     local
@@ -2896,29 +2888,23 @@ async fn compactn3_red3a_projected_caps_ok_rejects_over_cap_real_item() {
             let actor =
                 Arc::new(create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await);
             let err = actor
-                .projected_caps_ok(&[ConversationItem::user(compactn3_over_cap_text(4))])
+                .projected_caps_ok(&[ConversationItem::user(compaction_over_body_limit_text(4))])
                 .await
                 .expect_err(
                     "a single over-cap real item must fail the projected caps check \
                      (C3c never truncates or splits real items)",
                 );
             assert!(
-                matches!(err, RequestValidationError::ItemTokenLimitExceeded { .. }),
-                "the failure must be the N3 per-item cap: {err}"
+                matches!(err, RequestValidationError::EncodedBodyTooLarge { .. }),
+                "the failure must be the encoded-body limit: {err}"
             );
         })
         .await;
 }
 
-/// apex-ayl.89 (RED 6a): the same-class shape at the helper level — two
-/// CM items each `(MAX/2 + 1) * 4` bytes (each sub-cap alone). Same class
-/// ⇒ C3c keeps them merged (same-class merging is kept by design) ⇒ the
-/// coalesced item exceeds the cap ⇒ `projected_caps_ok` fails loud. This
-/// is the guardrail's value beyond the pinned shape: the over-cap
-/// residual of a same-class run is C1-lite's job, never a silent brick.
-/// PRE-CUT: the helper does not exist ⇒ compile failure = RED.
+/// Coalescing same-class metadata cannot bypass the encoded-body limit.
 #[tokio::test(flavor = "current_thread")]
-async fn compactn3_red6a_same_class_cm_merge_over_cap() {
+async fn compaction_over_body_limit_same_class_cm_merge() {
     use xai_grok_sampling_types::request_validation::RequestValidationError;
     use xai_grok_sampling_types::{ConversationRequest, build_messages_request};
     let local = tokio::task::LocalSet::new();
@@ -2928,17 +2914,17 @@ async fn compactn3_red6a_same_class_cm_merge_over_cap() {
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
             let actor =
                 Arc::new(create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await);
-            let piece = (xai_grok_sampling_types::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS
-                / 2
-                + 1) as usize
-                * 4;
+            let piece =
+                (xai_grok_sampling_types::request_validation::MAX_ENCODED_MESSAGES_REQUEST_BYTES
+                    / 2
+                    + 1) as usize;
             let items = vec![
                 ConversationItem::system("sys"),
                 ConversationItem::user_meta("m".repeat(piece)),
                 ConversationItem::user_meta("n".repeat(piece)),
             ];
             // Same class ⇒ one merged user message (C3c keeps same-class
-            // merging); the merged estimate is over the per-item cap.
+            // merging); the merged estimate is over the encoded-body limit.
             let projected = build_messages_request(&ConversationRequest {
                 items: items.clone(),
                 model: Some("claude-sonnet-5".to_string()),
@@ -2954,12 +2940,12 @@ async fn compactn3_red6a_same_class_cm_merge_over_cap() {
                 "same-class CM items must project as ONE merged user message"
             );
             let err = actor.projected_caps_ok(&items).await.expect_err(
-                "the coalesced same-class CM run exceeds the per-item cap — \
+                "the coalesced same-class CM run exceeds the encoded-body limit — \
                      the install must be rejected (C1-lite)",
             );
             assert!(
-                matches!(err, RequestValidationError::ItemTokenLimitExceeded { .. }),
-                "the failure must be the N3 per-item cap: {err}"
+                matches!(err, RequestValidationError::EncodedBodyTooLarge { .. }),
+                "the failure must be the encoded-body limit: {err}"
             );
         })
         .await;

@@ -69,6 +69,7 @@ pub(crate) struct AuxCall {
     pub(crate) hosted_tools: Vec<xai_grok_sampling_types::HostedTool>,
     pub(crate) model: String,
     pub(crate) supports_search_tool: bool,
+    pub(crate) tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
     /// Must match the main turn's, or the prompt differs before the conversation history even starts.
     pub(crate) reasoning_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
     /// apex-ayl.86 (SDD §3.6 fill directive, review-fix m-1): the shell-resolved wire tier for ultra; `None` lets egress fall back to wire "max" (I9).
@@ -81,6 +82,15 @@ pub(crate) struct AuxCall {
     /// `parent_cached_request` is sync, so this is how the armed target reaches it.
     /// `None` leaves the copied items untouched.
     pub(crate) pending_switch: Option<super::switch_projection::SwitchTarget>,
+    /// Copied from the bound row. `None` is ineligible for namespace deferral.
+    pub(crate) responses_dialect: Option<xai_grok_sampling_types::ResponsesReplayDialect>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set when an auxiliary projection returns `Err` and the tools are kept.
+    pub(crate) static AUX_BRIDGE_PROJECTION_FAILED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Shared setup for a recap-style side-call; see [`SessionActor::prepare_side_call`].
@@ -174,7 +184,7 @@ impl SessionActor {
             session_id.clone()
         };
         let bundle = call.tools.into_for_backend(&call.backend);
-        // Admission uses the captured installed flag and the pre-strip tool surface
+        // Admission uses the captured installed flag and the pre-selection tool surface
         // (unlike the primary turn, which strips before `for_row`). On a bridge-only
         // Messages+sst surface `search_admission.admitted()` stays true here while
         // `stored` resolves Inactive; mode parity (`kpn9_mode_parity`) is parity of
@@ -183,8 +193,21 @@ impl SessionActor {
             call.supports_search_tool,
             &bundle.specs,
         ));
-        let tools = bundle.specs.clone();
-        let native_eligible_inputs = bundle.native_inputs.clone();
+        let tool_search = self.models_manager.model_tool_search(&call.model);
+        let membership = bundle.mcp_membership.clone();
+        let (tools, native_eligible_inputs, _) =
+            xai_chat_state::NativeToolCandidates::with_mcp_membership(
+                bundle.specs.clone(),
+                membership.clone(),
+            )
+            .with_native_inputs(bundle.native_inputs.clone())
+            .select_with_drops(&xai_grok_sampling_types::SamplingConfig {
+                api_backend: call.backend.clone(),
+                supports_search_tool: call.supports_search_tool,
+                tool_search,
+                responses_dialect: call.responses_dialect,
+                ..Default::default()
+            });
         // Same post-strip vote, form-latch gate (ruling 8), and history demote
         // as the primary turn (n9), over the parent history this call replays.
         // Side calls read the latch for mode parity and never mutate it.
@@ -192,7 +215,7 @@ impl SessionActor {
         let vote = super::switch_projection::vote_native_history(
             &call.backend,
             call.supports_search_tool,
-            &bundle.specs,
+            &tools,
             |spec| spec.name.as_str(),
         );
         let stored = if vote.needs_history() && latch_snapshot.d2_sent_since_cut {
@@ -200,7 +223,7 @@ impl SessionActor {
         } else {
             vote.settle(&call.items)
         };
-        let projection = BridgeDeclarationProjection::prepared(bundle, Default::default());
+        let projection = BridgeDeclarationProjection::prepared(bundle, membership);
         // Request-local only. Armed marker required; the store and the marker stay as they are.
         let items = match call.pending_switch.as_ref() {
             Some(target) => super::switch_projection::project_request_items(call.items, target),
@@ -212,7 +235,10 @@ impl SessionActor {
             tools,
             hosted_tools: call.hosted_tools,
             search_admission,
+            tool_search_variants: call.tool_search_variants,
             native_eligible_inputs,
+            tool_search,
+            responses_dialect: call.responses_dialect,
             model: Some(call.model),
             temperature: None,
             // Effort changes the prompt ahead of the conversation history, so dropping it here would share no prefix with the main turn.
@@ -232,7 +258,15 @@ impl SessionActor {
         };
         #[cfg(test)]
         tests::record_auxiliary_build(&request);
-        if let Err(error) =
+        // Auxiliary calls project bridge declarations on rows that withhold the
+        // bridge (Responses, Codex dialect, `server` search, namespaced members)
+        // AND on admitted Responses calls (`responses_btw_bridge_cutover`).
+        // All other auxiliary calls run only site-3 observation/projection so
+        // Messages side calls keep `search_tool`/`use_tool` (#37 / F2).
+        let bridge_projection_result = if bridge_withhold_eligible(&request, &call.backend)
+            || (call.backend == xai_grok_sampling_types::ApiBackend::Responses
+                && search_admission.is_some_and(xai_grok_sampling_types::SearchAdmission::admitted))
+        {
             self.project_bridge_declarations(
                 &mut request,
                 &call.backend,
@@ -240,7 +274,13 @@ impl SessionActor {
                 &projection,
                 stored,
             )
+        } else {
+            self.project_auxiliary_site3_only(&mut request, &call.backend, stored)
+        };
+        if let Err(error) = bridge_projection_result
         {
+            #[cfg(test)]
+            AUX_BRIDGE_PROJECTION_FAILED.with(|failed| failed.set(true));
             tracing::error!(%error, "auxiliary bridge projection failed; retaining selected tools");
         }
         request
@@ -299,33 +339,23 @@ impl SessionActor {
             None,
             child_tool_projection::ChildMessagingGrant::Ungranted,
         ) {
+            let membership = projection.mcp_membership.clone();
             return projection
                 .bundle
-                .into_for_backend(&binding.config.api_backend);
+                .into_for_backend(&binding.config.api_backend)
+                .with_mcp_membership(membership);
         }
         let (prepared, _) = self.prepare_native_tool_candidates_timed().await;
         let prepared = prepared.for_backend(&binding.config.api_backend);
-        let bundle = self.prepared_tool_bundle(prepared);
-        let (selected, inputs) = xai_chat_state::NativeToolCandidates::with_mcp_membership(
-            bundle.specs.clone(),
-            prepared
-                .mcp_specs
-                .iter()
-                .map(|spec| spec.name.clone())
-                .collect(),
-        )
-        .with_native_inputs(bundle.native_inputs.clone())
-        .select_with_identity(&binding.config);
-        // The selector retains the builtin prefix and keeps or drops the entire MCP suffix.
-        let coordinates = bundle
-            .companion
-            .expect("prepared_tool_bundle constructs its identity companion")
-            .coordinates;
-        ToolSpecBundle::from_selected(
-            prepared.inventory.clone(),
-            coordinates.into_iter().zip(selected),
-        )
-        .with_native_inputs(inputs)
+        let membership = prepared
+            .mcp_specs
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect();
+        // Selection runs in `parent_cached_request` against this membership, so a
+        // partial name-budget drop keeps the identity companion aligned.
+        self.prepared_tool_bundle(prepared)
+            .with_mcp_membership(membership)
     }
 
     /// Build the cache-aligned request for a recap-style side-call via [`Self::parent_cached_request`].
@@ -348,12 +378,14 @@ impl SessionActor {
                 hosted_tools,
                 model: setup.model.clone(),
                 supports_search_tool: setup.binding.config.supports_search_tool,
+                tool_search_variants: setup.binding.config.tool_search_variants.clone(),
                 reasoning_effort: setup.reasoning_effort,
                 ultra_wire_effort: setup.ultra_wire_effort,
                 backend: setup.client.api_backend(),
                 conv_id: x_grok_conv_id,
                 req_id: x_grok_req_id,
                 pending_switch: setup.pending_switch().cloned(),
+                responses_dialect: setup.binding.config.responses_dialect,
             },
             setup.history_entry(),
         )
@@ -478,12 +510,14 @@ pub(super) mod tests {
             hosted_tools: Vec::new(),
             model: model.to_owned(),
             supports_search_tool: true,
+            tool_search_variants: None,
             reasoning_effort: None,
             ultra_wire_effort: None,
             backend: crate::sampling::ApiBackend::Responses,
             conv_id: "aux-conv".to_owned(),
             req_id: "aux-req".to_owned(),
             pending_switch: None,
+            responses_dialect: None,
         }
     }
 
@@ -898,12 +932,14 @@ pub(super) mod tests {
                     hosted_tools: Vec::new(),
                     model: fixture.a.config.model.clone(),
                     supports_search_tool: fixture.a.config.supports_search_tool,
+                    tool_search_variants: fixture.a.config.tool_search_variants.clone(),
                     reasoning_effort: fixture.a.config.reasoning_effort,
                     ultra_wire_effort: fixture.a.config.ultra_wire_effort,
                     backend: crate::sampling::ApiBackend::Messages,
                     conv_id: "aux-conv".into(),
                     req_id: "aux-req".into(),
                     pending_switch: None,
+                    responses_dialect: fixture.a.config.responses_dialect,
                 };
                 let legacy = actor.parent_cached_request(call());
                 let inactive = actor
@@ -1197,6 +1233,8 @@ pub(super) mod tests {
                 description: Some(description.into()),
                 parameters: schema,
                 exposure: xai_grok_sampling_types::ToolExposure::Deferred,
+
+                namespace: None,
             });
         }
         specs.reverse();
@@ -2067,21 +2105,40 @@ pub(super) mod tests {
         use crate::session::acp_session::side_call::tests::AuxiliaryGuard;
         for (scenario, installed_backend, flag) in parent_golden_variants() {
             let mut fixture = parent_golden_fixture(backend.clone()).await;
+            let live = parent_golden_live_binding(&fixture, scenario, installed_backend, flag);
             let actor = std::sync::Arc::get_mut(&mut fixture.actor).unwrap();
             actor.turn_summary_enabled = true;
             actor.title_refresh_enabled = true;
             let registry = parent_golden_registry(actor);
-            let selected = if matches!(surface, "title" | "turn-summary") {
-                Vec::new()
+            // `prepare_side_call_tool_specs` stopped selecting in 737042bb: it returns the
+            // pre-selection surface, and `parent_cached_request` selects and then projects
+            // the bridge declarations. Admission is taken from the pre-selection surface;
+            // the expected wire tools come from `parent_cached_request` itself on the
+            // same inputs, built before the observation guard so it records nothing.
+            let (unselected, selected) = if matches!(surface, "title" | "turn-summary") {
+                (Vec::new(), Vec::new())
             } else {
-                actor
-                    .prepare_side_call_tool_specs(&fixture.binding)
-                    .await
-                    .specs
+                let bundle = actor.prepare_side_call_tool_specs(&fixture.binding).await;
+                let expected = actor.parent_cached_request(AuxCall {
+                    items: Vec::new(),
+                    tools: bundle.clone(),
+                    hosted_tools: actor.hosted_tools_for_turn(),
+                    model: fixture.binding.config.model.clone(),
+                    // production reads the captured setup binding (recap.rs:132), not the live row
+                    supports_search_tool: fixture.binding.config.supports_search_tool,
+                    tool_search_variants: fixture.binding.config.tool_search_variants.clone(),
+                    reasoning_effort: live.config.reasoning_effort,
+                    ultra_wire_effort: live.config.ultra_wire_effort,
+                    backend: fixture.binding.config.api_backend.clone(),
+                    conv_id: "parent-golden-expected".into(),
+                    req_id: "parent-golden-expected".into(),
+                    pending_switch: None,
+                    responses_dialect: fixture.binding.config.responses_dialect,
+                });
+                (bundle.specs, expected.tools)
             };
             let original_admission =
-                xai_grok_sampling_types::SearchAdmission::for_row(true, &selected);
-            let live = parent_golden_live_binding(&fixture, scenario, installed_backend, flag);
+                xai_grok_sampling_types::SearchAdmission::for_row(true, &unselected);
             let guard = AuxiliaryGuard::new(live.clone());
             match surface {
                 "btw" => assert_eq!(
@@ -2137,7 +2194,8 @@ pub(super) mod tests {
             }
             assert_eq!(
                 serde_json::to_value(&request.tools).unwrap(),
-                serde_json::to_value(&selected).unwrap()
+                serde_json::to_value(&selected).unwrap(),
+                "{surface}/{scenario}: wire tools"
             );
             assert_eq!(
                 request.search_admission,
@@ -2845,12 +2903,14 @@ pub(super) mod tests {
                         hosted_tools: Vec::new(),
                         model: fixture.a.config.model.clone(),
                         supports_search_tool: fixture.a.config.supports_search_tool,
+                        tool_search_variants: None,
                         reasoning_effort: fixture.a.config.reasoning_effort,
                         ultra_wire_effort: fixture.a.config.ultra_wire_effort,
                         backend: crate::sampling::ApiBackend::Messages,
                         conv_id: "aux-conv".into(),
                         req_id: "aux-req".into(),
                         pending_switch: None,
+                        responses_dialect: None,
                     };
                     let inactive = actor
                         .parent_cached_request_with_history_entry(

@@ -39,13 +39,13 @@
 //!    `thinking_replay`: `None`/default = ON, `"off"` = legacy) selects the
 //!    policy: cap-aware verbatim replay, where the cap drops thinking only
 //!    as an oldest contiguous run of assistant messages before the last real
-//!    user message (over the N3 per-item cap, or no non-thinking block), and
-//!    never inside the open turn; or the LEGACY one-request strip (non-latest
-//!    messages lose all thinking blocks; the latest keeps a block only as a
-//!    verbatim pair; signature-only blocks dropped; `RedactedThinking`
-//!    dropped). Emptied assistant messages are removed in both. R8's
-//!    suppression runs BEFORE this strip (the strip is a superset gate over
-//!    what R8 leaves behind);
+//!    user message (over `MAX_OLDER_THINKING_REPLAY_TOKENS`, or no
+//!    non-thinking block), and never inside the open turn; or the LEGACY
+//!    one-request strip (non-latest messages lose all thinking blocks; the
+//!    latest keeps a block only as a verbatim pair; signature-only blocks
+//!    dropped; `RedactedThinking` dropped). Emptied assistant messages are
+//!    removed in both. R8's suppression runs BEFORE this strip (the strip is a
+//!    superset gate over what R8 leaves behind);
 //! 7. **trailing-assistant repair** (MW-1 D5 stage 6,
 //!    [`repair_trailing_assistant`]) — a history ending on an assistant
 //!    message gets a synthetic user sentinel (`[Awaiting tool result]` /
@@ -273,13 +273,9 @@ pub(crate) fn clean_orphaned_blocks_by_adjacency(messages: &mut Vec<crate::messa
     messages.retain(|m| !matches!(&m.content, MessageContent::Blocks(blocks) if blocks.is_empty()));
 }
 
-/// §3.3.2 (apex-ayl.108.1) — the N3 per-item estimator for assistant
-/// messages, bit-identical to `check_message_tokens` (request_validation.rs)
-/// for image-less items — and assistant items are image-less by construction
-/// (the builder's assistant blocks are Thinking/Text/ToolUse only): the
-/// compact-JSON byte count / BYTES_PER_TOKEN.
+/// Older-thinking replay estimate includes the entire compact JSON, including signatures.
 fn item_token_estimate(msg: &crate::messages::Message) -> u64 {
-    let item_json = serde_json::to_vec(msg).expect("Message serializes (N3's own prelude)");
+    let item_json = serde_json::to_vec(msg).expect("Message serializes");
     xai_token_estimation::estimate_tokens(&String::from_utf8_lossy(&item_json))
 }
 
@@ -308,8 +304,8 @@ fn item_token_estimate(msg: &crate::messages::Message) -> u64 {
 /// The cap drops thinking only as an oldest contiguous run (apex ruling 13).
 /// `k` is the newest assistant message *before the last real user message*
 /// whose thinking would be dropped — the pre-decision item estimate is over
-/// `MAX_MODEL_CONTEXT_ITEM_TOKENS`, or the message has thinking and no
-/// non-thinking block (redacted counts as non-thinking). Every assistant
+/// `MAX_OLDER_THINKING_REPLAY_TOKENS` (`100_000`), or the message has thinking
+/// and no non-thinking block (redacted counts as non-thinking). Every assistant
 /// message at or before `k` loses its `Thinking` blocks. A message after `k`
 /// is not dropped. Items are immutable and `k` only moves forward as history
 /// grows, so "once out, keep out" holds by recomputation.
@@ -318,12 +314,8 @@ fn item_token_estimate(msg: &crate::messages::Message) -> u64 {
 /// the last real user message. That is the whole open turn, every D2 half,
 /// not only the last assistant message. A user message that contains only
 /// `tool_result` blocks is not a real user message, so it does not end the
-/// turn. An open-turn message over the cap is left intact. The N3 gate in
-/// `validate_and_encode_messages_request` (`check_message_tokens`) then
-/// returns `ItemTokenLimitExceeded` when the estimate is strictly over
-/// 100_000. That error is non-retryable; the sampler classifies
-/// `SamplingError::RequestValidation` as terminal and does not send. There
-/// is no second strip.
+/// turn. An open-turn message over the cap is left intact (PR #31 removed the
+/// per-item Messages request rejection).
 ///
 /// `RedactedThinking` still rides on a cap drop (no cap branch for redacted).
 /// R8's suppression runs BEFORE this strip, so a suppressed block never
@@ -428,7 +420,7 @@ fn older_thinking_drop_point(msg: &crate::messages::Message) -> bool {
     if !has_non_thinking {
         return true;
     }
-    item_token_estimate(msg) > crate::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS
+    item_token_estimate(msg) > crate::request_validation::MAX_OLDER_THINKING_REPLAY_TOKENS
 }
 
 fn retain_replayable_thinking(blocks: &mut Vec<crate::messages::ContentBlock>) {
@@ -921,7 +913,7 @@ fn d2_answer_reference_names(item: &tool_search::ToolSearchItem) -> Vec<String> 
 pub(super) struct GeneratedMessagesDeclarations {
     configured: Vec<crate::messages::ToolParam>,
     placeholder: Option<crate::messages::ToolParam>,
-    fallback: Option<crate::messages::ToolParam>,
+    fallbacks: Vec<crate::messages::ToolParam>,
 }
 
 impl GeneratedMessagesDeclarations {
@@ -930,7 +922,7 @@ impl GeneratedMessagesDeclarations {
         let mut names: std::collections::BTreeSet<_> = self
             .configured
             .iter()
-            .chain(self.fallback.iter())
+            .chain(self.fallbacks.iter())
             .filter_map(|tool| match tool {
                 ToolParam::Server(
                     ToolServer::ToolSearchToolBm2520251119 { name, .. }
@@ -950,7 +942,7 @@ pub(super) fn generated_messages_declarations(
     req: &ConversationRequest,
 ) -> GeneratedMessagesDeclarations {
     use crate::messages::{ToolParam, ToolServer};
-    let configured = {
+    let mut configured = {
         let mut emitted = Vec::new();
         // Canonical dated type strings (the config layer resolved family
         // names + soft-refused unknown slugs).
@@ -999,26 +991,67 @@ pub(super) fn generated_messages_declarations(
         input_schema: serde_json::json!({"type":"object","properties":{}}),
         cache_control: None, defer_loading: Some(true),
     }));
-    let fallback = (admitted
-        && !configured.iter().any(|tool| {
+    let fallbacks = if admitted {
+        if let Some(variants) = &req.tool_search_variants {
+            // An explicit list owns the native search subset, not other server tools.
+            configured.retain(|tool| {
+                !matches!(
+                    tool,
+                    ToolParam::Server(
+                        ToolServer::ToolSearchToolBm2520251119 { .. }
+                            | ToolServer::ToolSearchToolRegex20251119 { .. }
+                    )
+                )
+            });
+            variants
+                .as_slice()
+                .iter()
+                .map(|variant| {
+                    ToolParam::Server(match variant {
+                        crate::ToolSearchVariant::Bm25 => {
+                            ToolServer::ToolSearchToolBm2520251119 {
+                                name: "tool_search_tool_bm25".to_owned(),
+                                allowed_callers: None,
+                                cache_control: None,
+                                defer_loading: None,
+                                strict: None,
+                            }
+                        }
+                        crate::ToolSearchVariant::Regex => {
+                            ToolServer::ToolSearchToolRegex20251119 {
+                                name: "tool_search_tool_regex".to_owned(),
+                                allowed_callers: None,
+                                cache_control: None,
+                                defer_loading: None,
+                                strict: None,
+                            }
+                        }
+                    })
+                })
+                .collect()
+        } else if !configured.iter().any(|tool| {
             matches!(
                 tool,
                 ToolParam::Server(ToolServer::ToolSearchToolBm2520251119 { .. })
             )
-        }))
-    .then(|| {
-        ToolParam::Server(ToolServer::ToolSearchToolBm2520251119 {
-            name: "tool_search_tool_bm25".to_owned(),
-            allowed_callers: None,
-            cache_control: None,
-            defer_loading: None,
-            strict: None,
-        })
-    });
+        }) {
+            vec![ToolParam::Server(ToolServer::ToolSearchToolBm2520251119 {
+                name: "tool_search_tool_bm25".to_owned(),
+                allowed_callers: None,
+                cache_control: None,
+                defer_loading: None,
+                strict: None,
+            })]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     GeneratedMessagesDeclarations {
         configured,
         placeholder,
-        fallback,
+        fallbacks,
     }
 }
 
@@ -1109,11 +1142,23 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             && req.model.as_deref() == Some(context.capture().target.model.as_str())
             && req.search_admission == Some(context.capture().original_admission)
     });
+    // F3/W01: a lone `server_tool_use` followed by user text is a 400 on this
+    // Selected Messages path (ant-harness q4, harness-lab
+    // swarm/kp-port-b/HANDOFF-ant-harness-r2.md @49fa775a) — the only path that
+    // emits a raw `ServerToolUse` block. Drop it from the encoder's local copy
+    // only; stored history is untouched. `user_text_follows` is false because
+    // any user text is already in `items`; an empty trailing assistant turn
+    // still counts (this encoder would close it with a `[Continue]` sentinel).
+    // A pending block whose following user turn is tool_result-only is kept (q1).
+    let mut items = req.items.clone();
+    if native_messages_selected {
+        super::drop_lone_server_tool_uses(&mut items, false);
+    }
     let mut native_calls = std::collections::BTreeSet::new();
     let mut native_answers = std::collections::BTreeSet::new();
     let mut native_invalid_join = false;
     if native_messages_selected {
-        for retained in &req.items {
+        for retained in &items {
             let ConversationItem::Discovery { item } = retained else {
                 continue;
             };
@@ -1138,10 +1183,12 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     let native_live_pending =
         native_messages_selected && native_calls.iter().any(|id| !native_answers.contains(id));
     // A live handoff must retain every original client obligation for the encoder.
+    // Use the local `items` (already F3-dropped when Selected) so a now-unpending
+    // history still gets adjacency cleanup.
     let items = if native_live_pending {
-        req.items.clone()
+        items
     } else {
-        clean_orphaned_items(&req.items)
+        clean_orphaned_items(&items)
     };
 
     // D2 Materialise (apex-waj.36 cut 1; SPEC-W2 R-0/R-1/R-5): the /messages
@@ -1435,7 +1482,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     let input = tool_call_input(&tc.arguments, &tc.name);
                     pending_assistant.push(ContentBlock::ToolUse {
                         id: sanitize_tool_call_id(&tc.id),
-                        name: tc.name.clone(),
+                        name: crate::project_stored_tool_call_name(tc.namespace.as_deref(), &tc.name),
                         input,
                         caller: None,
                         cache_control: None,
@@ -1516,7 +1563,40 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             // the names are G-16's reason, the split is G-20's — never a stub
             // declaration, never an invented id.
             ConversationItem::Discovery { item } => {
-                flush_user(&mut pending_user, &mut messages);
+                // Parallel search answers share the user message after their call batch.
+                let continues_d2_result_batch = !native_messages_selected
+                    && !no_current_tool_surface
+                    && matches!(
+                        item.kind(),
+                        tool_search::ToolSearchKind::Output
+                            | tool_search::ToolSearchKind::ToolSearchToolResult
+                    )
+                    && item_idx
+                        .checked_sub(1)
+                        .and_then(|previous| items.get(previous))
+                        .is_some_and(|previous| {
+                            matches!(previous, ConversationItem::Discovery { item: prior }
+                                if matches!(prior.kind(), tool_search::ToolSearchKind::Output
+                                    | tool_search::ToolSearchKind::ToolSearchToolResult))
+                        })
+                    && pending_assistant.is_empty()
+                    && !pending_user.is_empty()
+                    && item.call_id().is_some_and(|id| {
+                        pending_user.iter().all(|block| {
+                            matches!(block, ContentBlock::ToolResult { tool_use_id, .. }
+                                if tool_use_id.as_str() != id)
+                        }) && messages.last().is_some_and(|message| {
+                            matches!(message.role, MessageRole::Assistant)
+                                && matches!(&message.content, MessageContent::Blocks(blocks)
+                                if blocks.iter().any(|block| {
+                                    matches!(block, ContentBlock::ToolUse { id: emitted, .. }
+                                        if emitted.as_str() == id)
+                                }))
+                        })
+                    });
+                if !continues_d2_result_batch {
+                    flush_user(&mut pending_user, &mut messages);
+                }
                 pending_user_cm = false;
                 pending_user_class = None;
                 if native_messages_selected
@@ -1603,28 +1683,46 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                         // ANSWER half: the tool_result with the
                         // tool_reference list.
                         let names = d2_answer_reference_names(item);
-                        let backed =
-                            !names.is_empty() && names.iter().all(|n| d2_declared.contains(n));
+                        let native_answer =
+                            item.kind() == tool_search::ToolSearchKind::ToolSearchToolResult;
+                        let backed = !names.is_empty()
+                            && if native_answer {
+                                names.iter().any(|n| d2_declared.contains(n))
+                            } else {
+                                names.iter().all(|n| d2_declared.contains(n))
+                            };
                         let paired_id = (backed)
                             .then(|| item.call_id().map(str::to_owned))
                             .flatten()
                             .filter(|id| {
-                                // The call half must have emitted the
-                                // matching tool_use into the CURRENT
-                                // assistant buffer — otherwise the
-                                // tool_result is an orphan the adjacency
-                                // pass strips (G-20), so degrade instead.
-                                pending_assistant.iter().any(|b| {
-                                    matches!(
-                                        b,
-                                        ContentBlock::ToolUse {
-                                            id: emitted, ..
-                                        } if emitted == id
-                                    )
-                                })
+                                // Match the open assistant buffer or its adjacent result batch.
+                                continues_d2_result_batch
+                                    || pending_assistant.iter().any(|b| {
+                                        matches!(
+                                            b,
+                                            ContentBlock::ToolUse {
+                                                id: emitted, ..
+                                            } if emitted == id
+                                        )
+                                    })
                             });
                         match paired_id {
                             Some(tool_use_id) => {
+                                let names = if native_answer {
+                                    let (names, dropped_names): (Vec<_>, Vec<_>) = names
+                                        .into_iter()
+                                        .partition(|name| d2_declared.contains(name));
+                                    if !dropped_names.is_empty() {
+                                        tracing::warn!(
+                                            n_dropped = dropped_names.len(),
+                                            ?dropped_names,
+                                            "D2 discovery answer references filtered"
+                                        );
+                                    }
+                                    names
+                                } else {
+                                    names
+                                };
                                 // Close the assistant message carrying the
                                 // tool_use BEFORE the tool_result opens, so
                                 // the pair is adjacent whatever item follows
@@ -1653,6 +1751,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                                      400 guard — no stub declaration, no \
                                      invented id)"
                                 );
+                                flush_user(&mut pending_user, &mut messages);
                                 pending_assistant.push(ContentBlock::Text {
                                     text: item.text_summary(),
                                     citations: crate::presence::WirePresence::missing(),
@@ -1960,10 +2059,8 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             );
         }
         mapped.extend(emitted_server_tools);
-        // The fallback retains its position after configured server tools and client cache markers.
-        if let Some(fallback) = generated.fallback {
-            mapped.push(fallback);
-        }
+        // The fallback(s) retain their position after configured server tools and client cache markers.
+        mapped.extend(generated.fallbacks);
         if mapped.is_empty() {
             None
         } else {

@@ -4,6 +4,9 @@ use serde_json::Value;
 use std::num::NonZeroU64;
 
 mod model_notice;
+mod tool_search_variants;
+
+pub use self::tool_search_variants::{ToolSearchVariant, ToolSearchVariants};
 
 pub use self::model_notice::{
     MODEL_NOTICE_META_KEY, ModelNotice, ModelNoticeSeverity, parse_model_notice_meta,
@@ -1208,6 +1211,96 @@ impl ApiBackend {
     }
 }
 
+/// Per-row tool search mode. This is the only switch.
+///
+/// The backend picks bm25 or regex. The wire shape follows the row's
+/// [`ApiBackend`] family, so the enum does not carry an endpoint class or a
+/// search-implementation variant. `Off` advertises nothing. `Server` is
+/// Anthropic bm25 on Messages and hosted Responses search. `Client` is
+/// today's Responses `execution:"client"` declaration. Messages `client`
+/// is rejected at config load; that `tool_reference` arm is unimplemented.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolSearchMode {
+    /// Do not advertise tool search.
+    #[default]
+    Off,
+    /// Server-executed search for this row's wire family.
+    Server,
+    /// Client-executed search. Valid on Responses. Rejected on Messages.
+    Client,
+}
+
+impl ToolSearchMode {
+    /// `supports_search_tool = true` maps to the wire's current behavior.
+    /// False or absent stays [`ToolSearchMode::Off`]. An unset mode never errors.
+    pub fn from_legacy_flag(supports_search_tool: bool, backend: ApiBackend) -> Self {
+        if !supports_search_tool {
+            return Self::Off;
+        }
+        match backend {
+            ApiBackend::Messages => Self::Server,
+            ApiBackend::Responses => Self::Client,
+            // Those wires have no legacy tool_search declaration. Leave the
+            // flag's admission bit alone; the mode stays off.
+            ApiBackend::ChatCompletions | ApiBackend::GenerateContent => Self::Off,
+        }
+    }
+
+    /// Admission bit today's client declaration already reads.
+    ///
+    /// Responses `server` stays false. Opening the bit would emit the client
+    /// shape through `tool_search_declaration_entry`. The request's
+    /// `tool_search` mode selects the bare hosted entry instead. Messages
+    /// `client` stays closed because config load rejects it.
+    pub fn legacy_admission_bit(self, backend: ApiBackend) -> bool {
+        matches!(
+            (self, backend),
+            (Self::Client, ApiBackend::Responses) | (Self::Server, ApiBackend::Messages)
+        )
+    }
+
+    /// Hard error for an explicit mode the wire cannot carry.
+    ///
+    /// Messages `client` is unimplemented (`tool_reference`). Chat Completions
+    /// and Gemini `generateContent` have no tool_search declaration, so any
+    /// explicit value other than `off` is a contradiction. An unset mode never
+    /// reaches this check. A Responses or Messages `server`/`client` pair that
+    /// the wire does carry is allowed here; a user row aimed at an xAI backend
+    /// is not rejected.
+    pub fn reject_unsupported(self, model_id: &str, backend: ApiBackend) -> Result<(), String> {
+        if self == Self::Client && backend == ApiBackend::Messages {
+            return Err(format!(
+                "model.{model_id}.tool_search = \"client\" is not supported on the Messages wire \
+                 (only \"server\" (Anthropic bm25) or \"off\"); the tool_reference client mode is unimplemented"
+            ));
+        }
+        if self != Self::Off
+            && matches!(
+                backend,
+                ApiBackend::ChatCompletions | ApiBackend::GenerateContent
+            )
+        {
+            let wire = match backend {
+                ApiBackend::ChatCompletions => "Chat Completions",
+                ApiBackend::GenerateContent => "Gemini generateContent",
+                _ => "this",
+            };
+            let mode = match self {
+                Self::Server => "server",
+                Self::Client => "client",
+                Self::Off => "off",
+            };
+            return Err(format!(
+                "model.{model_id}.tool_search = \"{mode}\" is not supported on the {wire} wire (only \"off\")"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Stable identifier shared by every model request in one root conversation tree.
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
@@ -1287,6 +1380,20 @@ pub struct SamplingConfig {
     /// and an un-admitted route emits byte-identically to the pre-field body.
     #[serde(default)]
     pub supports_search_tool: bool,
+    /// Per-row [`ToolSearchMode`], copied from the catalog row the same way
+    /// `supports_search_tool` is. `Off` (serde default) keeps a persisted
+    /// config. Responses `server` does not open [`ToolSearchMode::legacy_admission_bit`];
+    /// the request builder copies this onto `ConversationRequest::tool_search`,
+    /// and the Responses encoder emits the bare hosted declaration from that field.
+    #[serde(default)]
+    pub tool_search: ToolSearchMode,
+    /// Catalog `model_family` mapped through [`crate::ResponsesReplayDialect::for_model_family`].
+    /// Not persisted: a resume re-derives it. `None` (the default) is ineligible
+    /// for MCP namespace deferral, including the capture-failure fallback.
+    #[serde(skip)]
+    pub responses_dialect: Option<crate::ResponsesReplayDialect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_search_variants: Option<ToolSearchVariants>,
     /// Config-selected server-tool union members (canonical dated type
     /// strings; the shell row key is the comma-separated STRING
     /// `server_tools`, resolved at config resolution) (MSGW F1, apex-ayl.115).
@@ -1369,6 +1476,9 @@ impl Default for SamplingConfig {
             disable_parallel_tool_use: None,
             tool_cache_breakpoint: None,
             supports_search_tool: false,
+            tool_search: ToolSearchMode::Off,
+            responses_dialect: None,
+            tool_search_variants: None,
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
@@ -1388,6 +1498,17 @@ impl Default for SamplingConfig {
             cache_ttl: None,
             thinking_replay: None,
         }
+    }
+}
+
+impl SamplingConfig {
+    /// Eligible rows defer MCP members as typed namespaces and withhold the bridge.
+    /// `None` dialect is ineligible. The model slug is not an input.
+    #[must_use]
+    pub fn mcp_namespace_defer_eligible(&self) -> bool {
+        self.api_backend == ApiBackend::Responses
+            && self.tool_search == ToolSearchMode::Server
+            && self.responses_dialect == Some(crate::ResponsesReplayDialect::Codex)
     }
 }
 

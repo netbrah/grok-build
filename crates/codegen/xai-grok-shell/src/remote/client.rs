@@ -9,6 +9,51 @@ use xai_grok_sampling_types::{MODEL_NOTICE_META_KEY, ModelNotice};
 
 const GROK_CODE_BACKEND_URL: &str = "https://code.grok.com";
 
+#[cfg(test)]
+thread_local! {
+    /// Thread-scoped on purpose: a test that sets the guard redirects only the code running on its own thread (its current-thread runtime), so no other test, serial or not, can observe the override.
+    static TEST_BACKEND_BASE_URL_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_backend_base_url_override() -> Option<String> {
+    let url = TEST_BACKEND_BASE_URL_OVERRIDE.with(|slot| slot.borrow().clone());
+    if url.is_none() {
+        crate::session::persistence::assert_seam_read_on_guard_thread("the backend base-url seam");
+    }
+    url
+}
+
+#[cfg(test)]
+pub(crate) struct TestBackendBaseUrlGuard {
+    prev: Option<String>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl TestBackendBaseUrlGuard {
+    pub(crate) fn set(url: impl Into<String>) -> Self {
+        crate::session::persistence::assert_guard_runtime_is_current_thread(
+            "the backend base-url seam",
+        );
+        let prev =
+            TEST_BACKEND_BASE_URL_OVERRIDE.with(|slot| slot.borrow_mut().replace(url.into()));
+        Self {
+            prev,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestBackendBaseUrlGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        TEST_BACKEND_BASE_URL_OVERRIDE.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const GROK_CODE_WEB_URL: &str = "https://grok.com";
 
@@ -602,9 +647,7 @@ pub struct BakedCapRow {
 
 /// Raw `DefaultModelEntry` fields only (curated values win over the
 /// generated proxy-named aliases). No fold may enter the table.
-pub(crate) fn baked_cap_row_from_entry(
-    row: &crate::models::DefaultModelEntry,
-) -> BakedCapRow {
+pub(crate) fn baked_cap_row_from_entry(row: &crate::models::DefaultModelEntry) -> BakedCapRow {
     BakedCapRow {
         supports_search_tool: row.supports_search_tool,
         context_window: row
@@ -782,6 +825,27 @@ pub(crate) fn parse_remote_model_value(
             _ => None,
         });
     let api_backend = feed_api_backend.clone().unwrap_or_default();
+    let explicit_tool_search = obj
+        .get("toolSearch")
+        .or_else(|| obj.get("tool_search"))
+        .and_then(|value| value.as_str())
+        .and_then(|mode| match mode {
+            "off" => Some(xai_grok_sampling_types::ToolSearchMode::Off),
+            "server" => Some(xai_grok_sampling_types::ToolSearchMode::Server),
+            "client" => Some(xai_grok_sampling_types::ToolSearchMode::Client),
+            _ => None,
+        });
+    let tool_search = explicit_tool_search.unwrap_or_else(|| {
+        xai_grok_sampling_types::ToolSearchMode::from_legacy_flag(
+            supports_search_tool,
+            api_backend.clone(),
+        )
+    });
+    let supports_search_tool = if explicit_tool_search.is_some() {
+        tool_search.legacy_admission_bit(api_backend.clone())
+    } else {
+        supports_search_tool
+    };
     // CATALOG-HYDRATE-1 (apex-93d): raw feed budget observed BEFORE the u32
     // fold into max_completion_tokens (a >u32::MAX feed value keeps its
     // provenance even when the fold drops it). Chain spellings/order
@@ -821,6 +885,7 @@ pub(crate) fn parse_remote_model_value(
         multi_agent_v2,
         strict_responses_input,
         supports_search_tool,
+        tool_search,
         use_responses_lite,
         normalize_content_types: false,
         base_url,
@@ -981,6 +1046,7 @@ pub(crate) fn parse_remote_model_value(
         stop_sequences: None,
         disable_parallel_tool_use: None,
         tools_cache_breakpoint: None,
+        tool_search_variants: None,
         server_tools: None,
         mcp_servers: None,
         mcp_toolset_server: None,

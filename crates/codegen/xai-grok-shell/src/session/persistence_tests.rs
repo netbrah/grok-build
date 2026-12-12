@@ -1431,6 +1431,7 @@ async fn manual_rename_next_flush_does_not_revert_backend_title() {
         fork_context_source: None,
         subagent_depth: None,
         title_is_manual: None,
+        native_form_latch: None,
     };
     let client = BackendClient::with_base_url(server.origin()).with_auth_manager(auth);
     let remote_sync = RemoteSync::new(SESSION_ID.to_owned(), metadata, client);
@@ -1624,6 +1625,7 @@ async fn manual_after_auto_last_flush_is_manual() {
         fork_context_source: None,
         subagent_depth: None,
         title_is_manual: None,
+        native_form_latch: None,
     };
     let client = BackendClient::with_base_url(server.origin()).with_auth_manager(auth);
     let remote_sync = RemoteSync::new(SESSION_ID.to_owned(), metadata, client);
@@ -1733,6 +1735,7 @@ async fn auto_after_committed_manual_emits_no_set_title() {
         fork_context_source: None,
         subagent_depth: None,
         title_is_manual: None,
+        native_form_latch: None,
     };
     let client = BackendClient::with_base_url(server.origin()).with_auth_manager(auth);
     let remote_sync = RemoteSync::new(SESSION_ID.to_owned(), metadata, client);
@@ -1881,6 +1884,7 @@ async fn reset_title_to_auto_then_generated_title_is_adopted() {
         fork_context_source: None,
         subagent_depth: None,
         title_is_manual: Some(true),
+        native_form_latch: None,
     };
     let client = BackendClient::with_base_url(server.origin()).with_auth_manager(auth);
     let remote_sync = RemoteSync::new(SESSION_ID.to_owned(), metadata, client);

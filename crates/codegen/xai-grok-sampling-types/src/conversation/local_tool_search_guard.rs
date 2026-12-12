@@ -187,6 +187,7 @@ mod tests {
                 ConversationItem::tool_result("client_b3_c1", "looked up"),
             ],
             tools: vec![super::super::ToolSpec {
+                namespace: None,
                 name: "alpha__lookup".into(),
                 description: None,
                 parameters: serde_json::json!({"type": "object"}),

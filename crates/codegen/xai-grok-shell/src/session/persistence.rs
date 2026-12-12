@@ -446,7 +446,96 @@ pub enum PersistenceMsg {
     },
 }
 
+#[cfg(not(test))]
 pub use xai_grok_shared::session::session_dir;
+#[cfg(test)]
+thread_local! {
+    /// Thread-scoped on purpose: a test that sets the guard redirects only the code running on its own thread (its current-thread runtime), so no other test, serial or not, can observe the override.
+    static TEST_GROK_HOME_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_grok_home_override() -> Option<PathBuf> {
+    let home = TEST_GROK_HOME_OVERRIDE.with(|slot| slot.borrow().clone());
+    if home.is_none() {
+        assert_seam_read_on_guard_thread("the grok home seam");
+    }
+    home
+}
+
+/// Thread name of the runtime the guarded C3 tests build (`pull_latch_helpers::guarded_current_thread_local`).
+/// tokio names that runtime's blocking-pool threads with it, so a seam read from `spawn_blocking` there is an off-thread read.
+#[cfg(test)]
+pub(crate) const TEST_GUARDED_RUNTIME_THREAD_NAME: &str = "kpu4-guarded-rt";
+
+/// The seams are thread-local: a read on another thread silently misses the guard and reaches the real grok home or backend.
+/// Panic instead when the read comes from a thread of a guarded test's runtime. Threads of other tests carry other names, so they are unaffected.
+#[cfg(test)]
+pub(crate) fn assert_seam_read_on_guard_thread(seam: &str) {
+    if std::thread::current().name() == Some(TEST_GUARDED_RUNTIME_THREAD_NAME) {
+        panic!(
+            "{seam} was read off the guard's thread (a blocking-pool thread of a guarded test runtime); resolve it on the calling thread"
+        );
+    }
+}
+
+/// The seams cannot follow a multi_thread runtime's workers, so refuse to arm a guard there.
+#[cfg(test)]
+pub(crate) fn assert_guard_runtime_is_current_thread(seam: &str) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        assert!(
+            !matches!(
+                handle.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            ),
+            "{seam} guard set on a multi_thread runtime: its worker threads would miss the thread-local override"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestGrokHomeGuard {
+    prev: Option<PathBuf>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+impl TestGrokHomeGuard {
+    pub(crate) fn set(path: &Path) -> Self {
+        assert_guard_runtime_is_current_thread("the grok home seam");
+        let prev =
+            TEST_GROK_HOME_OVERRIDE.with(|slot| slot.borrow_mut().replace(path.to_path_buf()));
+        Self {
+            prev,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestGrokHomeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        TEST_GROK_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn effective_grok_home() -> PathBuf {
+    match test_grok_home_override() {
+        Some(home) => home,
+        None => grok_home(),
+    }
+}
+
+#[cfg(test)]
+pub fn session_dir(info: &Info) -> PathBuf {
+    match test_grok_home_override() {
+        Some(home) => session_dir_in(&home, info),
+        None => xai_grok_shared::session::session_dir(info),
+    }
+}
 
 type RelocationResult<T> = crate::session::storage::relocation::Result<T>;
 type SummaryReader = fn(&Path) -> RelocationResult<Summary>;
@@ -981,11 +1070,17 @@ fn resumed_session_sandbox_profile_in_root(
 /// Owner-only and durable session dir for writers that bypass `init_session` (chat-kind, pre-init fork stamp).
 /// A later occupied `init_session` will not re-sync the encoded-cwd direntry.
 pub fn ensure_owner_only_session_dir(info: &Info) -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    return ensure_owner_only_session_dir_in(&effective_grok_home(), info);
+    #[cfg(not(test))]
     ensure_owner_only_session_dir_in(&grok_home(), info)
 }
 
 /// Inner implementation with an injectable grok home for tests.
-fn ensure_owner_only_session_dir_in(grok_home: &Path, info: &Info) -> std::io::Result<PathBuf> {
+pub(crate) fn ensure_owner_only_session_dir_in(
+    grok_home: &Path,
+    info: &Info,
+) -> std::io::Result<PathBuf> {
     ensure_owner_only_session_dir_in_with(
         grok_home,
         info,
@@ -1027,6 +1122,9 @@ fn session_dir_in(grok_home: &Path, info: &Info) -> PathBuf {
 /// Creates the prompts subdirectory if it doesn't exist.
 /// Path format: `{session_dir}/prompts/prompt_{prompt_index}.txt`
 pub(crate) fn get_prompt_file_path(info: &Info, prompt_index: usize) -> PathBuf {
+    #[cfg(test)]
+    return get_prompt_file_path_in(&effective_grok_home(), info, prompt_index);
+    #[cfg(not(test))]
     get_prompt_file_path_in(&grok_home(), info, prompt_index)
 }
 
@@ -2497,6 +2595,9 @@ impl SessionPersistence {
                     if let Err(e) = self.storage.update_native_form_latch(&self.info, latch).await {
                         tracing::warn!(?e, "failed to write native form latch");
                     }
+                    if let Some(sync) = &self.remote_sync {
+                        sync.set_native_form_latch(latch);
+                    }
                 }
                 PersistenceMsg::GoalModeState(state) => {
                     if let Err(e) = self.storage.write_goal_mode_state(&self.info, &state).await {
@@ -2972,6 +3073,13 @@ fn init_remote_sync(
                 );
             }
             tracing::info!("Writeback mode enabled, syncing to backend");
+            #[cfg(test)]
+            let client = match crate::remote::client::test_backend_base_url_override() {
+                Some(url) => crate::remote::BackendClient::with_base_url(url),
+                None => crate::remote::BackendClient::new(),
+            }
+            .with_auth_manager(auth_manager.clone());
+            #[cfg(not(test))]
             let client =
                 crate::remote::BackendClient::new().with_auth_manager(auth_manager.clone());
             let metadata = ExportedMetadata::from_summary(summary);
@@ -3127,6 +3235,9 @@ pub(crate) async fn new(
         search_index,
         session_kind,
     } = deps;
+    #[cfg(test)]
+    let root_dir = effective_grok_home();
+    #[cfg(not(test))]
     let root_dir = grok_home();
     let storage = JsonlStorageAdapter::with_root(root_dir);
     storage.reopen_native_durable(info).await;
@@ -3381,6 +3492,9 @@ pub(crate) async fn load_light(
         search_index,
         session_kind: _,
     } = deps;
+    #[cfg(test)]
+    let root_dir = effective_grok_home();
+    #[cfg(not(test))]
     let root_dir = grok_home();
     let storage = JsonlStorageAdapter::with_root(root_dir.clone());
 
@@ -3413,7 +3527,7 @@ pub(crate) async fn load_light(
     let rewind_points_file_path = storage.rewind_points_file_path(&loaded_info);
 
     let chat_pin = persisted.chat_pin.take();
-    let persisted_info = PersistedInfo {
+    let mut persisted_info = PersistedInfo {
         summary: persisted.summary,
         chat_history: persisted.chat_history,
         plan_state: persisted.plan_state,
@@ -3429,6 +3543,22 @@ pub(crate) async fn load_light(
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
     handle.set_loaded_history_pin(chat_pin);
     let legacy_sync_registration = register_legacy_sync(&loaded_info, &handle.tx);
+
+    // A pre-port session (no stored latch) whose history carries Discovery resumes latched by
+    // derivation (NativeFormLatch::resolve_initial). Store and push that derived latch once:
+    // a later fresh-dir pull rebuilds with zero Discovery, so the pushed latch is its only carrier.
+    let derived_native_form_latch = match persisted_info.summary.native_form_latch {
+        Some(_) => None,
+        None => Some(NativeFormLatch::resolve_initial(
+            None,
+            &persisted_info.chat_history,
+        ))
+        .filter(|latch| latch.d2_sent_since_cut),
+    };
+    if let Some(latch) = derived_native_form_latch {
+        persisted_info.summary.native_form_latch = Some(latch);
+        let _ = handle.tx.send(PersistenceMsg::NativeFormLatch(latch));
+    }
 
     let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
     let remote_sync = init_remote_sync(&persisted_info.summary, storage_mode, auth_manager)?;

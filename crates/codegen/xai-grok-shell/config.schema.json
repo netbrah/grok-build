@@ -827,6 +827,28 @@
             "null"
           ]
         },
+        "tool_search": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ToolSearchMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per-row tool search mode (`off` | `server` | `client`).\nAbsent inherits the resolved row. An explicit value replaces it and\nis the switch. Messages `client` is rejected at config load.\n`supports_search_tool = true` still maps when this is absent\n(Messages → server, Responses → client)."
+        },
+        "tool_search_variants": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ToolSearchVariants"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ordered Messages native search types: bm25, regex, or both; absent inherits."
+        },
         "tools_cache_breakpoint": {
           "description": "Per-tool cache breakpoint (F5, apex-ayl.114), `off` | `last`.\nAbsent = inherit.",
           "type": [
@@ -3788,6 +3810,16 @@
           ],
           "description": "Row opt-in: per-tool cache breakpoint (F5, apex-ayl.114); the PLURAL\nrow key `tools_cache_breakpoint` (`off` | `last`) resolves to\n`Option<ToolCacheBreakpoint>` at config resolution\n(`off`/absent ⇒ `None`). SINGULAR field — do not unify."
         },
+        "tool_search_variants": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ToolSearchVariants"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "top_k": {
           "description": "Top-k sampling (docs GA L3060); row key `top_k` (u32 scalar),\nresolved by the shell (MGW F2, apex-ayl.113). `None` = absent on the wire.",
           "format": "uint32",
@@ -4490,6 +4522,42 @@
         "last"
       ],
       "type": "string"
+    },
+    "ToolSearchMode": {
+      "description": "Per-row tool search mode. This is the only switch.\n\nThe backend picks bm25 or regex. The wire shape follows the row's\n[`ApiBackend`] family, so the enum does not carry an endpoint class or a\nsearch-implementation variant. `Off` advertises nothing. `Server` is\nAnthropic bm25 on Messages and hosted Responses search. `Client` is\ntoday's Responses `execution:\"client\"` declaration. Messages `client`\nis rejected at config load; that `tool_reference` arm is unimplemented.",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Do not advertise tool search.",
+          "type": "string"
+        },
+        {
+          "const": "server",
+          "description": "Server-executed search for this row's wire family.",
+          "type": "string"
+        },
+        {
+          "const": "client",
+          "description": "Client-executed search. Valid on Responses. Rejected on Messages.",
+          "type": "string"
+        }
+      ]
+    },
+    "ToolSearchVariant": {
+      "enum": [
+        "bm25",
+        "regex"
+      ],
+      "type": "string"
+    },
+    "ToolSearchVariants": {
+      "description": "An ordered, non-empty selection with no repeated search variant.",
+      "items": {
+        "$ref": "#/definitions/ToolSearchVariant"
+      },
+      "maxItems": 2,
+      "minItems": 1,
+      "type": "array"
     },
     "ToolsConfig": {
       "description": "Tool behavior configuration (`[tools]` in config.toml).\nControls cross-cutting tool behavior such as `.gitignore` filtering.",

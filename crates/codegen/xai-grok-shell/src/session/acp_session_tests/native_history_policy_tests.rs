@@ -37,6 +37,16 @@ impl NativeHistorySession {
     async fn new(server: &MockInferenceServer) -> Self {
         Self::with_options(server, 0, NativeAckPolicy::Pass).await
     }
+    async fn new_with_chat_events(
+        server: &MockInferenceServer,
+    ) -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<xai_chat_state::ChatStateEvent>,
+    ) {
+        let (session, rx) =
+            Self::open_with_events(server, 0, NativeAckPolicy::Pass, None, true).await;
+        (session, rx.expect("chat event receiver requested"))
+    }
     async fn with_retries(server: &MockInferenceServer, max_attempts: u32) -> Self {
         Self::with_options(server, max_attempts, NativeAckPolicy::Pass).await
     }
@@ -69,6 +79,20 @@ impl NativeHistorySession {
         policy: NativeAckPolicy,
         resume: Option<(tempfile::TempDir, crate::session::info::Info)>,
     ) -> Self {
+        Self::open_with_events(server, max_attempts, policy, resume, false)
+            .await
+            .0
+    }
+    async fn open_with_events(
+        server: &MockInferenceServer,
+        max_attempts: u32,
+        policy: NativeAckPolicy,
+        resume: Option<(tempfile::TempDir, crate::session::info::Info)>,
+        capture_chat_events: bool,
+    ) -> (
+        Self,
+        Option<tokio::sync::mpsc::UnboundedReceiver<xai_chat_state::ChatStateEvent>>,
+    ) {
         let resumed = resume.is_some();
         let (directory, resumed_info) = match resume {
             Some((directory, info)) => (directory, Some(info)),
@@ -183,9 +207,9 @@ impl NativeHistorySession {
             Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(chat_tx)),
         )
         .await;
-        if resumed {
+        let chat_event_rx = if resumed || capture_chat_events {
             let config = actor.chat_state_handle.get_sampling_config().await.unwrap();
-            let (events, _events) = tokio::sync::mpsc::unbounded_channel();
+            let (events, events_rx) = tokio::sync::mpsc::unbounded_channel();
             actor.chat_state_handle = xai_chat_state::ChatStateActor::spawn(
                 history,
                 config,
@@ -195,7 +219,10 @@ impl NativeHistorySession {
                 events,
                 tokio_util::sync::CancellationToken::new(),
             );
-        }
+            Some(events_rx)
+        } else {
+            None
+        };
         actor.session_info = info;
         *actor.native_form_latch.lock() = resumed_latch;
         if resumed_prefix_len.is_some() {
@@ -258,20 +285,23 @@ impl NativeHistorySession {
                 }
             }
         });
-        Self {
-            actor,
-            persistence,
-            directory,
-            tasks: {
-                tasks.extend([gateway_task, sampler_task]);
-                tasks
+        (
+            Self {
+                actor,
+                persistence,
+                directory,
+                tasks: {
+                    tasks.extend([gateway_task, sampler_task]);
+                    tasks
+                },
+                _models: models,
+                observed,
+                observed_changed,
+                native_end_processed,
+                native_ended,
             },
-            _models: models,
-            observed,
-            observed_changed,
-            native_end_processed,
-            native_ended,
-        }
+            chat_event_rx,
+        )
     }
 
     async fn sample_outcome(&self) -> Result<SamplerTurnOutcome, acp::Error> {
@@ -8960,6 +8990,8 @@ async fn native_history_pin_and_selected_all_kinds() {
             description: Some("candidate under transform".into()),
             parameters: json!({"type":"object","properties":{},"additionalProperties":false}),
             exposure: xai_grok_sampling_types::ToolExposure::Immediate,
+
+            namespace: None,
         }];
         let captured = xai_chat_state::NativeToolCandidates::builtins_only(specs.clone())
             .with_history_entry(inactive_entry.clone())
@@ -8988,7 +9020,7 @@ async fn native_history_pin_and_selected_all_kinds() {
                 "{shape} must retain the captured entry byte-for-byte"
             );
         }
-        let (empty_specs, _identity, _entry) = captured
+        let (empty_specs, _identity, _entry, _generation, _drops) = captured
             .clone()
             .replace_specs_without_identity(Vec::new())
             .select_for_bound_build(
@@ -11853,6 +11885,8 @@ async fn owning_primary_tool_bearing_plan_derives_declaration_identities() {
             name: "S3F_UNTYPED_LATE".into(), description: None,
             parameters: json!({"type":"object","properties":{}}),
             exposure: xai_grok_sampling_types::ToolExposure::default(),
+
+            namespace: None,
         });
         late.native_eligible_inputs = Some(Arc::new(current.with_appended(&late.tools).unwrap()));
         late.invalidate_encoded();
@@ -15435,12 +15469,14 @@ async fn auxiliary_neutral_f_body() {
             hosted_tools: Vec::new(),
             model: "offline".into(),
             supports_search_tool: false,
+            tool_search_variants: None,
             reasoning_effort: None,
             ultra_wire_effort: None,
             backend: crate::sampling::ApiBackend::Messages,
             conv_id: "aux".into(),
             req_id: "aux-1".into(),
             pending_switch: None,
+            responses_dialect: None,
         };
         let selected = xai_chat_state::NativeHistoryEntry::send_only(
             xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
@@ -17999,12 +18035,14 @@ fn kpn9_mode_parity(shape: Kpn9History) {
                     hosted_tools: Vec::new(),
                     model: setup.binding.config.model.clone(),
                     supports_search_tool: setup.binding.config.supports_search_tool,
+                    tool_search_variants: None,
                     reasoning_effort: setup.binding.config.reasoning_effort,
                     ultra_wire_effort: setup.binding.config.ultra_wire_effort,
                     backend: setup.binding.config.api_backend.clone(),
                     conv_id: "kpn9-aux".into(),
                     req_id: "kpn9-aux-request".into(),
                     pending_switch: None,
+                    responses_dialect: None,
                 });
                 let side_call = super::switch_projection::SITE3_MODE_PAIRS
                     .with(|pairs| pairs.borrow().last().map(|(stored, _)| *stored));
@@ -18719,4 +18757,874 @@ fn kpu5_three_rows_two_turns_row_selector_override_unrefused() {
         );
         kpu5_assert_three_rows_two_turns(true);
     });
+}
+
+#[test]
+fn codex_server_eligible_row_drops_129_char_mcp_member_from_wire_and_notices_once() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    use xai_grok_sampling_types::{ApiBackend, ResponsesReplayDialect, SearchAdmission, ToolSearchMode};
+    assert_eq!(
+        super::switch_projection::select_native_history(ApiBackend::Responses, true, true),
+        NativeHistoryRequirement::Inactive,
+        "production selector stays pinned Inactive without ROW_SELECTOR_OPT_IN"
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            for _ in 0..2 {
+                server.enqueue_response(
+                    "/v1/responses",
+                    ScriptedResponse::sse(xai_grok_test_support::sse::responses_api_script_exact(
+                        "resp ok",
+                        "test",
+                    )),
+                );
+            }
+            let (session, mut chat_event_rx) =
+                NativeHistorySession::new_with_chat_events(&server).await;
+            let actor = session.actor.clone();
+            actor.mcp_state.lock().await.finish_init();
+            actor.mcp_state.lock().await.complete_init();
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >()
+                    .with_name("warehouse_lookup"),
+                ])
+                .await,
+            );
+            let over_tool = "c".repeat(121);
+            let over_name = format!("crm__{over_tool}");
+            assert_eq!(
+                xai_grok_sampling_types::hosted_mcp_combined_len("crm", &over_tool),
+                129
+            );
+            let over_name_static: &'static str =
+                Box::leak(over_name.clone().into_boxed_str());
+            let mcp_schema = json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": false
+            });
+            for (tool_key, static_name) in [
+                ("crm__list", "crm__list"),
+                (over_name.as_str(), over_name_static),
+            ] {
+                actor
+                    .agent
+                    .borrow()
+                    .tool_bridge()
+                    .register_mcp_tools(
+                        tool_key.into(),
+                        U5aClientTool {
+                            name: static_name,
+                            kind: xai_grok_tools::types::tool::ToolKind::Other,
+                            executions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        },
+                        Some(mcp_schema.clone()),
+                    )
+                    .expect("register mcp tool");
+            }
+
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = ApiBackend::Responses;
+            sampling.tool_search = ToolSearchMode::Server;
+            sampling.responses_dialect = Some(ResponsesReplayDialect::Codex);
+            sampling.supports_search_tool = true;
+            assert!(sampling.mcp_namespace_defer_eligible());
+            actor.chat_state_handle.update_sampling_config(sampling);
+
+            let mut entry = super::support::entry_with_search_flag("test", true);
+            entry.info.api_backend = ApiBackend::Responses;
+            entry.info.tool_search = ToolSearchMode::Server;
+            entry.info.model_family = Some("codex".into());
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            actor.models_manager.insert_test_entry("test", entry);
+
+            let mut drop_notices = Vec::new();
+            for (turn_idx, (prompt, req_id)) in [
+                ("codex server turn 1", "apex-c-turn-1"),
+                ("codex server turn 2", "apex-c-turn-2"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                actor
+                    .session_turn_active
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                actor
+                    .chat_state_handle
+                    .push_user_message_and_ack(ConversationItem::user(prompt))
+                    .await;
+                let mut prepare = |request: &mut ConversationRequest,
+                                   binding: &xai_chat_state::RequestTransportBinding| {
+                    assert!(
+                        binding.config.mcp_namespace_defer_eligible(),
+                        "turn {} binding must be Codex+Server eligible",
+                        turn_idx + 1
+                    );
+                    assert!(
+                        request.search_admission.is_some_and(SearchAdmission::admitted),
+                        "turn {} request must be search-admitted",
+                        turn_idx + 1
+                    );
+                    assert!(
+                        request.tools.iter().all(|tool| tool.name != over_name),
+                        "turn {} over-budget 129-char MCP member must stay absent from request.tools",
+                        turn_idx + 1
+                    );
+                    assert!(
+                        request.tools.iter().any(|tool| {
+                            tool.name == "crm__list"
+                                && tool.namespace.as_deref() == Some("mcp__crm")
+                        }),
+                        "turn {} kept MCP member crm__list must keep typed mcp__crm namespace",
+                        turn_idx + 1
+                    );
+                    Ok(())
+                };
+                let mut salvage = super::length_salvage::LengthSalvage::new(None);
+                let mut sampling_totals = Default::default();
+                let outcome = actor
+                    .process_conversation_turn_for_native_history_test(
+                        req_id,
+                        None,
+                        None,
+                        None,
+                        &mut salvage,
+                        &mut sampling_totals,
+                        &mut prepare,
+                    )
+                    .await;
+                actor
+                    .session_turn_active
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    outcome.is_ok(),
+                    "turn {} failed: {:?}",
+                    turn_idx + 1,
+                    outcome.err()
+                );
+
+                let mut turn_notices = Vec::new();
+                while let Ok(event) = chat_event_rx.try_recv() {
+                    if let xai_chat_state::ChatStateEvent::McpToolRegistrationFailed {
+                        server_name,
+                        tool_name,
+                        error,
+                    } = event
+                    {
+                        turn_notices.push((server_name, tool_name, error));
+                    }
+                }
+                if turn_idx == 0 {
+                    assert_eq!(
+                        turn_notices.len(),
+                        1,
+                        "turn 1 must emit exactly one drop notice: {turn_notices:?}"
+                    );
+                    assert_eq!(turn_notices[0].0, "crm");
+                    assert_eq!(turn_notices[0].1, over_tool);
+                    assert!(
+                        turn_notices[0].2.contains("129 > 128"),
+                        "unexpected drop reason: {}",
+                        turn_notices[0].2
+                    );
+                } else {
+                    assert!(
+                        turn_notices.is_empty(),
+                        "turn 2 in the same catalog generation must emit 0 new drop notices: {turn_notices:?}"
+                    );
+                }
+                drop_notices.extend(turn_notices);
+            }
+            assert_eq!(drop_notices.len(), 1);
+
+            let sent: Vec<_> = server
+                .requests()
+                .into_iter()
+                .filter(|request| request.path == "/v1/responses")
+                .collect();
+            assert_eq!(sent.len(), 2, "expected 2 /v1/responses requests");
+
+            for (turn_idx, request) in sent.iter().enumerate() {
+                let body = request.body.as_ref().expect("wire body");
+                let tools = body["tools"]
+                    .as_array()
+                    .expect("wire body must carry tools array");
+                assert!(
+                    tools
+                        .iter()
+                        .any(|tool| tool.get("type").and_then(Value::as_str) == Some("tool_search")),
+                    "turn {} wire tools must declare {{\"type\": \"tool_search\"}}: {tools:?}",
+                    turn_idx + 1
+                );
+                assert!(
+                    tools.iter().all(|tool| {
+                        let top_hit = tool
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| name == over_name || name == over_tool);
+                        let nested_hit = tool
+                            .get("tools")
+                            .and_then(Value::as_array)
+                            .is_some_and(|members| {
+                                members.iter().any(|member| {
+                                    member
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|name| name == over_name || name == over_tool)
+                                })
+                            });
+                        !top_hit && !nested_hit
+                    }),
+                    "turn {} wire tools must omit 129-char MCP member: {tools:?}",
+                    turn_idx + 1
+                );
+                let serialized = serde_json::to_string(body).unwrap();
+                assert!(
+                    !serialized.contains(&over_tool) && !serialized.contains(&over_name),
+                    "turn {} serialized body must not contain 129-char MCP member: {serialized}",
+                    turn_idx + 1
+                );
+                let crm_ns = tools
+                    .iter()
+                    .find(|tool| {
+                        tool.get("type").and_then(Value::as_str) == Some("namespace")
+                            && tool.get("name").and_then(Value::as_str) == Some("mcp__crm")
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("turn {} missing typed namespace mcp__crm: {tools:?}", turn_idx + 1)
+                    });
+                let ns_members = crm_ns["tools"]
+                    .as_array()
+                    .expect("mcp__crm namespace must contain tools array");
+                assert!(
+                    ns_members.iter().any(|member| {
+                        member.get("name").and_then(Value::as_str) == Some("list")
+                            && member.get("defer_loading").and_then(Value::as_bool) == Some(true)
+                    }),
+                    "turn {} mcp__crm namespace missing deferred member `list`: {ns_members:?}",
+                    turn_idx + 1
+                );
+                assert!(
+                    tools.iter().all(|tool| {
+                        !matches!(
+                            tool.get("name").and_then(Value::as_str),
+                            Some("search_tool" | "use_tool")
+                        )
+                    }),
+                    "turn {} bridge search_tool/use_tool must be withheld: {tools:?}",
+                    turn_idx + 1
+                );
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+pub(crate) mod pull_latch_helpers {
+    use super::*;
+
+    pub(crate) struct PullTestSession {
+        inner: NativeHistorySession,
+    }
+
+    impl PullTestSession {
+        pub(crate) async fn new_stale(server: &MockInferenceServer) -> Self {
+            Self {
+                inner: stale_history_session(server).await,
+            }
+        }
+
+        /// Resumes from an arbitrary hydrated directory using the exact
+        /// `NativeHistorySession::resume` code path (`open` with `ExplicitSessionOpen::Wake`
+        /// and `NativeFormLatch::resolve_initial`), then installs a `ConversationItem::System`
+        /// head if absent (matching `spawn.rs:1552-1560`, since `rebuild_chat_history` never
+        /// emits `System`, which `kpu4_run_compact_ok` requires at `compaction.rs:2020`).
+        pub(crate) async fn resume_from_dir(
+            server: &MockInferenceServer,
+            dir: tempfile::TempDir,
+            info: crate::session::info::Info,
+        ) -> Self {
+            let inner =
+                NativeHistorySession::open(server, 0, NativeAckPolicy::Pass, Some((dir, info)))
+                    .await;
+            let mut conversation = inner.actor.chat_state_handle.get_conversation().await;
+            if !matches!(conversation.first(), Some(ConversationItem::System(_))) {
+                conversation.insert(0, ConversationItem::system("f2b resumed system prompt"));
+                assert!(
+                    inner
+                        .actor
+                        .chat_state_handle
+                        .replace_conversation_guarded_acked(conversation)
+                        .await,
+                    "resumed pulled session must install System head"
+                );
+                inner.actor.native_form_latch.lock().shift_for_insert(0);
+            }
+            kpu4_restore_searchable_tools(&inner.actor).await;
+            kpu4_configure_messages_row(&inner.actor, server, "test").await;
+            Self { inner }
+        }
+
+        pub(crate) fn actor(&self) -> &Arc<SessionActor> {
+            &self.inner.actor
+        }
+
+        pub(crate) fn dir_path(&self) -> &std::path::Path {
+            self.inner.directory.path()
+        }
+
+        pub(crate) async fn flush_persistence(&self) {
+            kpu4_flush_persistence(&self.inner).await;
+        }
+    }
+
+    pub(crate) fn with_row_selector_opt_in(f: impl FnOnce()) {
+        super::super::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), f);
+    }
+
+    pub(crate) fn block_on_session(f: impl FnOnce() + Send + 'static) {
+        super::super::length_salvage_tests::block_on_session(f);
+    }
+
+    pub(crate) fn current_thread_local<F: std::future::Future<Output = ()> + 'static>(f: F) {
+        super::super::length_salvage_tests::current_thread_local(f);
+    }
+
+    /// Like `current_thread_local`, but names the runtime's threads so a seam read from its blocking pool panics (persistence::assert_seam_read_on_guard_thread).
+    pub(crate) fn guarded_current_thread_local<F: std::future::Future<Output = ()> + 'static>(
+        f: F,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .thread_name(crate::session::persistence::TEST_GUARDED_RUNTIME_THREAD_NAME)
+            .enable_all()
+            .build()
+            .expect("guarded test runtime");
+        tokio::task::LocalSet::new().block_on(&rt, f);
+    }
+
+    /// Fails the test if a C3 test leaks into the real grok home: on drop, compares `agent_id` and every
+    /// `sessions/*/kpu4-c3*` entry (size and mtime) against the snapshot taken at arm time.
+    /// Only those paths are watched, so concurrent tests writing their own files cannot trip it.
+    pub(crate) struct RealHomeCanary {
+        root: std::path::PathBuf,
+        before:
+            std::collections::BTreeMap<std::path::PathBuf, (u64, Option<std::time::SystemTime>)>,
+    }
+
+    impl RealHomeCanary {
+        pub(crate) fn arm() -> Self {
+            let root = crate::util::grok_home::grok_home();
+            let before = Self::snapshot(&root);
+            Self { root, before }
+        }
+
+        fn snapshot(
+            root: &std::path::Path,
+        ) -> std::collections::BTreeMap<std::path::PathBuf, (u64, Option<std::time::SystemTime>)>
+        {
+            fn record(
+                path: &std::path::Path,
+                out: &mut std::collections::BTreeMap<
+                    std::path::PathBuf,
+                    (u64, Option<std::time::SystemTime>),
+                >,
+            ) {
+                let Ok(meta) = std::fs::symlink_metadata(path) else {
+                    return;
+                };
+                out.insert(path.to_path_buf(), (meta.len(), meta.modified().ok()));
+                if meta.is_dir()
+                    && let Ok(entries) = std::fs::read_dir(path)
+                {
+                    for entry in entries.flatten() {
+                        record(&entry.path(), out);
+                    }
+                }
+            }
+            let mut out = std::collections::BTreeMap::new();
+            record(&root.join("agent_id"), &mut out);
+            if let Ok(buckets) = std::fs::read_dir(root.join("sessions")) {
+                for bucket in buckets.flatten() {
+                    let Ok(entries) = std::fs::read_dir(bucket.path()) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        if entry.file_name().to_string_lossy().starts_with("kpu4-c3") {
+                            record(&entry.path(), &mut out);
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    impl Drop for RealHomeCanary {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                return;
+            }
+            let after = Self::snapshot(&self.root);
+            let changed: Vec<String> = self
+                .before
+                .keys()
+                .chain(after.keys())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .filter(|path| self.before.get(*path) != after.get(*path))
+                .map(|path| path.display().to_string())
+                .collect();
+            assert!(
+                changed.is_empty(),
+                "REAL_HOME_CANARY: the test changed the real grok home: {changed:?}"
+            );
+        }
+    }
+
+    pub(crate) fn messages_discovery_pair_sse(text: &str) -> ScriptedResponse {
+        super::messages_discovery_pair_sse(text)
+    }
+
+    pub(crate) fn messages_stop_sse(text: &str) -> ScriptedResponse {
+        super::super::length_salvage_tests::messages_stop_sse(text)
+    }
+
+    pub(crate) async fn run_prompt(
+        actor: &Arc<SessionActor>,
+        prompt: &'static str,
+        id: &'static str,
+    ) -> Result<super::super::types::TurnOutcome, acp::Error> {
+        run_native_history_prompt(actor, prompt, id).await
+    }
+
+    pub(crate) fn assert_turn_ok(
+        outcome: &Result<super::super::types::TurnOutcome, acp::Error>,
+        label: &str,
+    ) {
+        kpu4_assert_ok(outcome, label);
+    }
+
+    pub(crate) async fn switch_to_backend(
+        actor: &Arc<SessionActor>,
+        model: &str,
+        backend: xai_grok_sampling_types::ApiBackend,
+        supports_search_tool: bool,
+        server_url: &str,
+    ) {
+        let mut entry = super::super::support::entry_with_search_flag(model, supports_search_tool);
+        entry.info.api_backend = backend.clone();
+        entry.api_base_url = Some(server_url.to_owned());
+        entry.api_key = Some("test-key".into());
+        actor.models_manager.insert_test_entry(model, entry);
+
+        let cfg = xai_grok_sampler::SamplerConfig {
+            model: model.to_owned(),
+            api_backend: backend,
+            base_url: server_url.to_owned(),
+            api_key: Some("test-key".into()),
+            max_completion_tokens: Some(4096),
+            max_retries: Some(0),
+            ..Default::default()
+        };
+        actor
+            .handle_set_session_model(super::super::support::test_model_switch(cfg))
+            .await
+            .expect("model switch");
+    }
+
+    pub(crate) async fn set_bridge_only(actor: &Arc<SessionActor>) {
+        kpu3_bridge_only(actor).await;
+    }
+
+    pub(crate) async fn restore_searchable_tools(actor: &Arc<SessionActor>) {
+        kpu4_restore_searchable_tools(actor).await;
+    }
+
+    pub(crate) fn reset_selection_counts() {
+        kpu3_reset_counts();
+    }
+
+    pub(crate) fn last_primary_requirement()
+    -> Option<xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement>
+    {
+        super::super::switch_projection::PRIMARY_NATIVE_SELECTIONS
+            .with(|log| log.borrow().last().map(|row| row.requirement))
+    }
+
+    pub(crate) async fn run_compact_ok(actor: &Arc<SessionActor>, server: &MockInferenceServer) {
+        kpu4_run_compact_ok(actor, server).await;
+    }
+
+    pub(crate) fn writeback_test_auth_manager(
+        auth_dir: &std::path::Path,
+    ) -> Arc<xai_grok_login::AuthManager> {
+        let mgr = xai_grok_login::AuthManager::new(
+            auth_dir,
+            xai_grok_login::GrokComConfig::default(),
+        );
+        mgr.hot_swap(xai_grok_login::GrokAuth {
+            key: "writeback-test-token".into(),
+            user_id: "user-1".into(),
+            email: None,
+            coding_data_retention_opt_out: false,
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            ..xai_grok_login::GrokAuth::default()
+        });
+        Arc::new(mgr)
+    }
+
+    pub(crate) struct WritebackPullTestSession {
+        landed_info: crate::session::info::Info,
+        actor: Option<Arc<SessionActor>>,
+        persistence: Option<crate::session::persistence::PersistenceHandle>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+        _models: tempfile::TempDir,
+    }
+
+    impl Drop for WritebackPullTestSession {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    impl WritebackPullTestSession {
+        fn session_deps(
+            auth_manager: Arc<xai_grok_login::AuthManager>,
+        ) -> crate::session::persistence::SessionDeps {
+            crate::session::persistence::SessionDeps {
+                sampling_client: crate::sampling::Client::new(
+                    xai_grok_sampler::SamplerConfig::default(),
+                )
+                .unwrap(),
+                storage_mode: crate::config::StorageMode::Writeback,
+                auth_manager: Some(auth_manager),
+                relay_sync: None,
+                gateway: None,
+                session_summary_model: "test".into(),
+                registry_title_sync: None,
+                search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
+                session_kind: None,
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn build_from_persistence(
+            server: &MockInferenceServer,
+            auth_manager: Arc<xai_grok_login::AuthManager>,
+            info: crate::session::info::Info,
+            persistence: crate::session::persistence::PersistenceHandle,
+            history: Vec<ConversationItem>,
+            resumed_latch: crate::session::persistence::NativeFormLatch,
+            resumed_prefix_len: Option<usize>,
+            is_resumed: bool,
+            ensure_system_head: bool,
+        ) -> Self {
+            let landed_info = info.clone();
+            let config = xai_grok_sampler::SamplerConfig {
+                base_url: server.url(),
+                model: "test".into(),
+                api_key: Some("test-key".into()),
+                api_backend: xai_grok_sampler::ApiBackend::Messages,
+                max_completion_tokens: Some(4096),
+                max_retries: Some(0),
+                ..Default::default()
+            };
+            let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let gateway_task = tokio::task::spawn_local(async move {
+                while let Some(message) = gateway_rx.recv().await {
+                    if let xai_acp_lib::AcpClientMessage::SessionNotification(args) = message {
+                        let _ = args.response_tx.send(Ok(()));
+                    }
+                }
+            });
+            let (mut actor, mut event_rx) = create_test_actor_with_chat_persistence(
+                0,
+                256_000,
+                85,
+                gateway_tx,
+                persistence.tx.clone(),
+                Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(
+                    persistence.tx.clone(),
+                )),
+            )
+            .await;
+            if is_resumed {
+                let chat_config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                let (events, _events_rx) = tokio::sync::mpsc::unbounded_channel();
+                actor.chat_state_handle = xai_chat_state::ChatStateActor::spawn(
+                    history,
+                    chat_config,
+                    Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(
+                        persistence.tx.clone(),
+                    )),
+                    events,
+                    tokio_util::sync::CancellationToken::new(),
+                );
+            }
+            actor.session_info = info;
+            actor.auth_manager = Some(auth_manager);
+            *actor.native_form_latch.lock() = resumed_latch;
+            if let Some(prefix_len) = resumed_prefix_len {
+                actor.startup_hints.inherited_prefix_len = Some(prefix_len);
+            }
+            actor.max_retries = 0;
+            actor.transient_retry_enabled = false;
+            actor.memory.flush_config.enabled = false;
+            actor.memory.dream_config.enabled = false;
+            actor.memory.save_on_end = false;
+
+            let (manager, models) = manager_with_entries();
+            let mut entry = entry_with_search_flag("test", true);
+            entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            manager.insert_test_entry("test", entry);
+            manager.set_current_model_id(acp::ModelId::new("test"));
+            actor.models_manager = manager;
+
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.base_url = server.url();
+            sampling.model = "test".into();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            sampling.supports_search_tool = true;
+            sampling.max_completion_tokens = Some(4096);
+            sampling.max_retries = Some(0);
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let mut credentials = actor.chat_state_handle.get_credentials().await;
+            credentials.api_key = Some("test-key".into());
+            actor.chat_state_handle.update_credentials(credentials);
+
+            let (sampler_tx, mut sampler_rx) = tokio::sync::mpsc::unbounded_channel();
+            actor.sampler_handle = xai_grok_sampler::SamplerActor::spawn(
+                config,
+                xai_grok_sampler::RetryPolicy {
+                    max_retries: 0,
+                    ..Default::default()
+                },
+                sampler_tx,
+            );
+            let actor = Arc::new(actor);
+            let sampler_actor = actor.clone();
+            let sampler_task = tokio::task::spawn_local(async move {
+                while let Some(event) = sampler_rx.recv().await {
+                    sampler_actor.handle_sampling_event(event).await;
+                }
+            });
+            let event_actor = actor.clone();
+            let event_task = tokio::task::spawn_local(async move {
+                let mut replay_buffer = crate::agent::update_chunk_merge::ReplayBuffer::new(
+                    event_actor.buffering_settings.clone(),
+                );
+                while let Some(event) = event_rx.recv().await {
+                    match event {
+                        SessionEvent::Notification(notification) => {
+                            if let Some((first, second)) = replay_buffer.consume_chunk(notification)
+                            {
+                                event_actor.emit_buffered(first).await;
+                                if let Some(second) = second {
+                                    event_actor.emit_buffered(second).await;
+                                }
+                            }
+                        }
+                        SessionEvent::FlushReplay { respond_to } => {
+                            if let Some(notification) = replay_buffer.flush() {
+                                event_actor.emit_buffered(notification).await;
+                            }
+                            if let Some(tx) = respond_to {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                }
+            });
+
+            if ensure_system_head {
+                let mut conversation = actor.chat_state_handle.get_conversation().await;
+                if !matches!(conversation.first(), Some(ConversationItem::System(_))) {
+                    conversation.insert(0, ConversationItem::system("c3 resumed system prompt"));
+                    assert!(
+                        actor
+                            .chat_state_handle
+                            .replace_conversation_guarded_acked(conversation)
+                            .await,
+                        "resumed writeback session must install System head"
+                    );
+                    actor.native_form_latch.lock().shift_for_insert(0);
+                }
+            }
+            kpu4_restore_searchable_tools(&actor).await;
+            kpu4_configure_messages_row(&actor, server, "test").await;
+
+            Self {
+                landed_info,
+                actor: Some(actor),
+                persistence: Some(persistence),
+                tasks: vec![gateway_task, sampler_task, event_task],
+                _models: models,
+            }
+        }
+
+        pub(crate) async fn open_new(
+            server: &MockInferenceServer,
+            auth_manager: Arc<xai_grok_login::AuthManager>,
+            info: crate::session::info::Info,
+        ) -> Self {
+            let (persistence, _) = crate::session::persistence::new(
+                &info,
+                acp::ModelId::new("test"),
+                Self::session_deps(auth_manager.clone()),
+            )
+            .await
+            .expect("persistence::new writeback");
+            Self::build_from_persistence(
+                server,
+                auth_manager,
+                info,
+                persistence,
+                Vec::new(),
+                Default::default(),
+                None,
+                false,
+                false,
+            )
+            .await
+        }
+
+        pub(crate) async fn open_existing(
+            server: &MockInferenceServer,
+            auth_manager: Arc<xai_grok_login::AuthManager>,
+            info: crate::session::info::Info,
+            pull_client: Option<&crate::remote::BackendClient>,
+            ensure_system_head: bool,
+        ) -> (Self, crate::session::persistence::Summary) {
+            let (persisted, persistence) = crate::session::persistence::load_light(
+                &info,
+                pull_client,
+                true,
+                Self::session_deps(auth_manager.clone()),
+            )
+            .await
+            .expect("persistence::load_light writeback");
+            let latch = crate::session::persistence::NativeFormLatch::resolve_initial(
+                persisted.summary.native_form_latch,
+                &persisted.chat_history,
+            );
+            let prefix_len = persisted.summary.inherited_prefix_len;
+            let summary = persisted.summary;
+            let session = Self::build_from_persistence(
+                server,
+                auth_manager,
+                info,
+                persistence,
+                persisted.chat_history,
+                latch,
+                prefix_len,
+                true,
+                ensure_system_head,
+            )
+            .await;
+            (session, summary)
+        }
+
+        pub(crate) async fn pull_and_resume(
+            server: &MockInferenceServer,
+            auth_manager: Arc<xai_grok_login::AuthManager>,
+            info: crate::session::info::Info,
+            backend_url: &str,
+        ) -> (Self, crate::session::persistence::Summary) {
+            let client = crate::remote::BackendClient::with_base_url(backend_url)
+                .with_auth_manager(auth_manager.clone());
+            let pull_res = crate::remote::pull_session_to_local(&info.id.0, &client)
+                .await
+                .expect("pull_session_to_local");
+            let crate::remote::PullResult::Hydrated(pulled_info) = pull_res else {
+                panic!("expected PullResult::Hydrated, got {pull_res:?}");
+            };
+            Self::open_existing(server, auth_manager, pulled_info, Some(&client), true).await
+        }
+
+        pub(crate) fn actor(&self) -> &Arc<SessionActor> {
+            self.actor
+                .as_ref()
+                .expect("WritebackPullTestSession not shut down")
+        }
+
+        pub(crate) fn queue_acp_update(&self, text: &str) {
+            let notification = acp::SessionNotification::new(
+                self.actor().session_info.id.clone(),
+                acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new(text)),
+                )),
+            );
+            self.persistence
+                .as_ref()
+                .expect("WritebackPullTestSession not shut down")
+                .tx
+                .send(PersistenceMsg::Update(
+                    crate::session::storage::SessionUpdate::Acp(Box::new(notification)),
+                ))
+                .expect("persistence alive");
+        }
+
+        pub(crate) async fn flush_persistence(&self) {
+            let _ =
+                crate::session::replay_events::flush_replay_actor(&self.actor().event_tx).await;
+            let (respond_to, ack) = tokio::sync::oneshot::channel();
+            self.persistence
+                .as_ref()
+                .expect("WritebackPullTestSession not shut down")
+                .tx
+                .send(PersistenceMsg::FlushAndAck { respond_to })
+                .expect("persistence alive");
+            ack.await
+                .expect("flush ack recv")
+                .expect("flush ack ok");
+        }
+
+        /// Shuts the session down, then asserts the phase landed in `home`: the session dir sits under the phase's guarded home and holds `summary.json` and `updates.jsonl`. Call it with the phase's `TestGrokHomeGuard` still set.
+        pub(crate) async fn shutdown_in(self, home: &std::path::Path) {
+            let info = self.landed_info.clone();
+            self.shutdown().await;
+            let dir = crate::session::persistence::session_dir(&info);
+            assert!(
+                dir.starts_with(home),
+                "session dir {} must sit under the phase's guarded home {}",
+                dir.display(),
+                home.display()
+            );
+            for file in ["summary.json", "updates.jsonl"] {
+                assert!(
+                    dir.join(file).is_file(),
+                    "{file} must land in the phase's guarded session dir {}",
+                    dir.display()
+                );
+            }
+        }
+        pub(crate) async fn shutdown(mut self) {
+            let weak_tx = self.persistence.as_ref().map(|p| p.tx.downgrade());
+            for task in self.tasks.drain(..) {
+                task.abort();
+                let _ = task.await;
+            }
+            self.actor.take();
+            self.persistence.take();
+            if let Some(weak_tx) = weak_tx {
+                for _ in 0..64 {
+                    if weak_tx.strong_count() == 0 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
 }
