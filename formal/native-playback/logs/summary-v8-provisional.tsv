@@ -86,6 +86,14 @@ NP_over_perRow_rewrite__W_NoLatchedEmptyHist	0	Invariant is violated	346/45/3
 NP_over_perRow_rewrite__W_NoReentry	0	Invariant is violated	12267/1185/6
 NP_over_perRow_rewrite__W_NoReleaseAfterCut	0	Invariant is violated	4849/532/5
 NP_over_perRow_rewrite__W_NoSelectedRaw	0	Invariant is violated	422/63/3
+LRS_codeAdminNow__LatchHoldsUntilCut	0	No error has been found	3221/245/7
+LRS_codeAdminNow__NoSilentLatchLoss	0	No error has been found	3221/245/7
+LRS_codeAdminNow__RawKept	0	No error has been found	3221/245/7
+LRS_codeAdminNow__SharePostsOnce	0	No error has been found	3221/245/7
+LRS_codeAdmin__LatchHoldsUntilCut	0	No error has been found	3609/245/7
+LRS_codeAdmin__NoSilentLatchLoss	0	No error has been found	3609/245/7
+LRS_codeAdmin__RawKept	0	No error has been found	3609/245/7
+LRS_codeAdmin__SharePostsOnce	0	No error has been found	3609/245/7
 LRS_codeSticky__LatchHoldsUntilCut	0	No error has been found	3325/277/8
 LRS_codeSticky__NoSilentLatchLoss	0	No error has been found	3325/277/8
 LRS_codeSticky__RawKept	0	No error has been found	3325/277/8
@@ -120,6 +128,7 @@ LRS_fork__W_NoExit	0	Invariant is violated	1071/303/5
 LRS_fork__W_NoLateRegistration	0	Invariant is violated	9/7/2
 LRS_fork__W_NoPutLastUnwritten	0	Invariant is violated	10/8/2
 LRS_fork__W_NoRepost	0	Invariant is violated	57/32/3
+LRS_mut_adminDisk__LatchHoldsUntilCut	0	Invariant is violated	3796/423/6
 LRS_mut_d1NoOverlay__LatchHoldsUntilCut	0	Invariant is violated	1456/230/5
 LRS_mut_d1NoRetry__LatchHoldsUntilCut	0	Invariant is violated	1470/238/6
 LRS_mut_d1None__LatchHoldsUntilCut	0	Invariant is violated	1432/217/5
@@ -149,10 +158,12 @@ LRS_res_asyncLag__LatchHoldsUntilCut	0	Invariant is violated	223/66/4
 LRS_res_d1RestartLoss__LatchHoldsUntilCut	0	Invariant is violated	1608/238/6
 LRS_res_dormRace__LatchHoldsUntilCut	0	Invariant is violated	4812/590/7
 LRS_res_dormRace__W_NoRaceInFlight	0	Invariant is violated	10/7/2
-LRS_res_forkRegTimeout__FPNL_noGuardOnlyHarmless	0	Invariant is violated	403/154/4
-LRS_res_forkRegTimeout__ForkPutNotLast	0	Invariant is violated	403/154/4
-LRS_res_forkRegTimeout__LatchHoldsUntilCut	0	Invariant is violated	8848/1588/6
+LRS_res_forkRegTimeout__FPNL_noGuardOnlyHarmless	0	Invariant is violated	416/163/4
+LRS_res_forkRegTimeout__ForkPutNotLast	0	Invariant is violated	416/163/4
+LRS_res_forkRegTimeout__LatchHoldsUntilCut	0	Invariant is violated	9379/1776/6
 LRS_res_forkRepostFail__ForkPutNotLast	0	Invariant is violated	1012/301/5
 LRS_res_forkRepostFail__LatchHoldsUntilCut	0	Invariant is violated	6374/1116/6
 LRS_res_forkXPull__ForkPutNotLast	0	Invariant is violated	1022/301/5
 LRS_res_forkXPull__LatchHoldsUntilCut	0	Invariant is violated	12142/1531/7
+LRS_res_localFallbackRace__LatchHoldsUntilCut	0	Invariant is violated	4647/577/7
+LRS_res_localFallbackRace__W_NoRaceInFlight	0	Invariant is violated	13/8/2

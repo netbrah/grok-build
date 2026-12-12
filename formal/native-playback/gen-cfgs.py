@@ -337,7 +337,7 @@ print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
 # routed fallback), P1 raw, D1 retry/overlay, F1/F2 fork barrier. "residual pin" rows are gate rows expecting V, so a fix
 # that flips one shows as a verdict change.
 LRB = dict(DORM='"carry"', SHARE='"routed"', P1='"raw"', D1='"fix"', FAIL="TRUE", STICKY="FALSE", RESTARTLOSS="FALSE",
-           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE", REPOSTFAIL="FALSE", REGTIMEOUT="FALSE", REGERROWED="FALSE", HOLD=0, LANDMAX=99, REGCAS="FALSE", WAITEXP='"free"', INITSHAPE='"any"')
+           OVER="FALSE", LAG="FALSE", FORK="FALSE", BAR='"wait"', EXITEARLY="FALSE", XPULL="FALSE", REPOSTFAIL="FALSE", REGTIMEOUT="FALSE", REGERROWED="FALSE", HOLD=0, LANDMAX=99, REGCAS="FALSE", WAITEXP='"free"', INITSHAPE='"any"', EXITBOUND="FALSE", ADMIN='"off"')
 def lr_(tag, invs, hdr, **kw):
     c = dict(LRB); c.update(kw)
     for inv in invs:
@@ -384,13 +384,21 @@ lr_("res_forkRepostFail", ["ForkPutNotLast", "LatchHoldsUntilCut"],
     "residual pin (expected V; a fix flips it): " + LRF + ": the late re-upsert fails and only warns (sync.rs:240); the copy-time latch stays until the next flush",
     FORK="TRUE", REPOSTFAIL="TRUE")
 lr_("res_forkRegTimeout", ["ForkPutNotLast", "LatchHoldsUntilCut", "FPNL_noGuardOnlyHarmless"],
-    "residual pin (expected V; a fix flips it): " + LRF + ", R-lrs-f1b: the registration is bounded only by the HTTP client's request timeout on the PUT, which releases the barrier; a PUT that timed out client-side can still land server-side later",
-    FORK="TRUE", REGTIMEOUT="TRUE")
+    "residual pin (expected V; a fix flips it): " + LRF + ", R-lrs-f1b: the registration is bounded only by the HTTP client's request timeout on the PUT, which releases the barrier; a PUT that timed out client-side can still land server-side later; checkpoint @86e281ba: plus S3/R-lrs-f1d (plan-only) the bounded FIFO-close wait expiring while the PUT is in flight (EXITBOUND)",
+    FORK="TRUE", REGTIMEOUT="TRUE", EXITBOUND="TRUE")
 # the same guard checks on the other fork shapes: sticky D1 retry, and with a foreign stale-true latch
 lr_("forkSticky", ["ForkPutNotLast", "LatchHoldsUntilCut", "PutLastUnwrittenSound", "FPNL_noGuardOnlyHarmless"],
     LRF + ", code shape plus a sticky D1 retry (guard checks)", FORK="TRUE", STICKY="TRUE")
 lr_("forkOver", ["ForkPutNotLast", "LatchHoldsUntilCut", "PutLastUnwrittenSound", "FPNL_noGuardOnlyHarmless"],
     LRF + ", code shape plus over-latching (guard checks)", FORK="TRUE", OVER="TRUE")
+# ---- v8 checkpoint @86e281ba (HL steering: N5, S2) ----
+lr_("res_localFallbackRace", ["LatchHoldsUntilCut", "W_NoRaceInFlight"],
+    "residual pin (expected V; a fix flips it): v8 checkpoint @86e281ba: N5, the resident share fallback's latch_carry GET and POST straddle the draining sync task's last latch POST in the same process (share.rs:165-201 -> :117-146, latch_carry.rs:27-54)",
+    SHARE='"routedRace"')
+LRA = "v8 checkpoint @86e281ba: S2 resident rename/unpin"
+lr_("codeAdmin", LRG, LRA + " (plan-only): a closed channel falls back through latch_carry like share", ADMIN='"routed"')
+lr_("codeAdminNow", LRG, LRA + " at 86e281ba: a closed channel posts nothing (session_admin.rs:143-153, :176)", ADMIN='"none"')
+lr_("mut_adminDisk", ["LatchHoldsUntilCut"], LRA + " mutant: the closed-channel fallback posts the disk summary", ADMIN='"disk"')
 # ---- v8 r5 EXPLORATORY (not in the manifest, not gating until HL rules on reg-timeout) ------------------------------
 # Baseline (gating pin): LRS_res_forkRegTimeout, WAITEXP=free. The variants are evaluated under the two wait/timeout orderings:
 #   _wE  WAITEXP=early: the code, REGISTRATION_WAIT 5s expires before the 30s client timeout (fork_barrier.rs:18, client.rs:57/:499)
@@ -401,11 +409,12 @@ XP = ["ForkPutNotLast", "LatchHoldsUntilCut"]
 for wt, wx in (("wE", "early"), ("wN", "never")):
     W = f' [WAITEXP={wx}] '
     kw = dict(FORK="TRUE", REGTIMEOUT="TRUE", WAITEXP=f'"{wx}"')
-    lr_(f"forkRegBase_{wt}", XP, LRX + "baseline (same model as LRS_res_forkRegTimeout)" + W, **kw)
+    lr_(f"forkRegBase_{wt}", XP, LRX + "baseline (= LRS_res_forkRegTimeout at r5, before EXITBOUND)" + W, **kw)
     lr_(f"forkRegErrOwed_{wt}", XP, LRX + "(a) the guard sets the re-upsert owed on a PUT error" + W, REGERROWED="TRUE", **kw)
     for h in (1, 2):
         lr_(f"forkRegErrHold_h{h}_{wt}", XP, LRX + f"(b) barrier held HOLD={h} more steps, then released as in (a); the PUT may land any later time" + W, REGERROWED="TRUE", HOLD=h, **kw)
     for h, l in ((1, 1), (2, 1), (2, 2)):
         lr_(f"forkRegErrHold_h{h}_land{l}_{wt}", XP, LRX + f"(b) HOLD={h}, and the PUT lands within {l} steps or never (assumption; safe iff HOLD > LANDMAX)" + W, REGERROWED="TRUE", HOLD=h, LANDMAX=l, **kw)
+lr_("forkExitBoundOnly", XP, LRX.replace("reg-PUT client timeout: ", "") + "S3/R-lrs-f1d alone: the bounded FIFO-close wait expires while the PUT is in flight (no client timeout modeled)", FORK="TRUE", EXITBOUND="TRUE")
 lr_("forkRegCAS", XP, LRX + "HYPOTHETICAL conditional registration PUT (If-Match): a late land after the child wrote is rejected. Reality: the client has no conditional write and backend CAS is unknown", FORK="TRUE", REGTIMEOUT="TRUE", REGCAS="TRUE")
 lr_("forkRegCAS_noBarrier", XP, LRX + "HYPOTHETICAL conditional registration PUT, and no barrier at all", FORK="TRUE", REGTIMEOUT="TRUE", REGCAS="TRUE", BAR='"none"')
