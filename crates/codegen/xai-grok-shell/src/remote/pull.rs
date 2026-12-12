@@ -295,7 +295,7 @@ pub(crate) mod hydrate {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::remote::client::LoadedMessage;
 
     #[test]
@@ -1224,7 +1224,7 @@ mod tests {
 
     /// A backend write route the latch replace-safety tests can hold.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    enum MockRoute {
+    pub(crate) enum MockRoute {
         /// PUT /sessions/{id}
         Upsert,
         /// POST /sessions/{id}/data
@@ -1263,7 +1263,7 @@ mod tests {
         notify: std::sync::Arc<tokio::sync::Notify>,
     }
 
-    struct MockBackendServer {
+    pub(crate) struct MockBackendServer {
         url: String,
         state: MockBackendState,
         handle: tokio::task::JoinHandle<()>,
@@ -1432,7 +1432,7 @@ mod tests {
     }
 
     impl MockBackendServer {
-        async fn start() -> Self {
+        pub(crate) async fn start() -> Self {
             let state = MockBackendState::default();
             let app = axum::Router::new()
                 .route("/sessions/{id}", axum::routing::put(mock_upsert_session))
@@ -1455,7 +1455,7 @@ mod tests {
             }
         }
 
-        fn url(&self) -> &str {
+        pub(crate) fn url(&self) -> &str {
             &self.url
         }
 
@@ -1533,7 +1533,7 @@ mod tests {
                 })
         }
 
-        fn hold(&self, route: MockRoute, session_id: &str) {
+        pub(crate) fn hold(&self, route: MockRoute, session_id: &str) {
             self.state.inner.lock().unwrap().holds.insert(
                 (route, session_id.to_owned()),
                 MockHold {
@@ -1543,7 +1543,7 @@ mod tests {
             );
         }
 
-        fn release(&self, route: MockRoute, session_id: &str) {
+        pub(crate) fn release(&self, route: MockRoute, session_id: &str) {
             let hold = self
                 .state
                 .inner
@@ -1557,7 +1557,7 @@ mod tests {
         }
 
         /// Stores remote metadata for `session_id` as if an earlier writer had put it there.
-        fn seed(&self, session_id: &str, metadata: serde_json::Value) {
+        pub(crate) fn seed(&self, session_id: &str, metadata: serde_json::Value) {
             let mut inner = self.state.inner.lock().unwrap();
             let entry = inner.sessions.entry(session_id.to_owned()).or_default();
             entry.info = Some(crate::remote::client::SessionInfo {
@@ -1571,7 +1571,7 @@ mod tests {
             });
         }
 
-        fn upsert_count(&self, session_id: &str) -> usize {
+        pub(crate) fn upsert_count(&self, session_id: &str) -> usize {
             self.state
                 .inner
                 .lock()
@@ -1582,7 +1582,7 @@ mod tests {
                 .count()
         }
 
-        fn save_count(&self, session_id: &str) -> usize {
+        pub(crate) fn save_count(&self, session_id: &str) -> usize {
             self.state
                 .inner
                 .lock()
@@ -1593,7 +1593,7 @@ mod tests {
                 .count()
         }
 
-        fn hold_arrivals(&self, route: MockRoute, session_id: &str) -> usize {
+        pub(crate) fn hold_arrivals(&self, route: MockRoute, session_id: &str) -> usize {
             self.state
                 .inner
                 .lock()
@@ -1604,7 +1604,7 @@ mod tests {
         }
 
         /// Waits until `ready` holds or `within` passes; returns whether it held.
-        async fn wait_until(
+        pub(crate) async fn wait_until(
             &self,
             within: std::time::Duration,
             ready: impl Fn(&Self) -> bool,
@@ -1628,7 +1628,38 @@ mod tests {
             }
         }
 
-        fn stored_latch(&self, session_id: &str) -> Option<serde_json::Value> {
+        /// The nativeFormLatch of every metadata-bearing save and upsert for `session_id`, skipping the first
+        /// `saves_before` saves and `upserts_before` upserts; `None` entries mean the field was omitted.
+        pub(crate) fn metadata_latches_since(
+            &self,
+            session_id: &str,
+            saves_before: usize,
+            upserts_before: usize,
+        ) -> (Vec<Option<serde_json::Value>>, Vec<Option<serde_json::Value>>) {
+            let latch_of = |m: &serde_json::Value| {
+                m.get("nativeFormLatch")
+                    .or_else(|| m.get("native_form_latch"))
+                    .cloned()
+            };
+            let inner = self.state.inner.lock().unwrap();
+            let saves = inner
+                .save_calls
+                .iter()
+                .filter(|c| c.session_id == session_id)
+                .skip(saves_before)
+                .filter_map(|c| c.metadata.as_ref().map(latch_of))
+                .collect();
+            let upserts = inner
+                .upsert_calls
+                .iter()
+                .filter(|c| c.session_id == session_id)
+                .skip(upserts_before)
+                .filter_map(|c| c.request.session.metadata.as_ref().map(latch_of))
+                .collect();
+            (saves, upserts)
+        }
+
+        pub(crate) fn stored_latch(&self, session_id: &str) -> Option<serde_json::Value> {
             let inner = self.state.inner.lock().unwrap();
             inner
                 .sessions
