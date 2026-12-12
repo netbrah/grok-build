@@ -3644,4 +3644,65 @@ pub(crate) mod tests {
         );
         drop(sync);
     }
+
+    /// R-lrs-f1: the child's FIFO closes (handle dropped) while the late fork registration PUT is still parked. The
+    /// sync task must stay alive until that PUT resolves and then re-upsert its live metadata, otherwise the stale
+    /// copy-time PUT (latch None) lands last and drops the live latch.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn latch_safety_r_lrs_f1_fifo_close_before_late_fork_put_keeps_live_latch() {
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+        use crate::session::persistence::{NativeFormLatch, TestGrokHomeGuard};
+
+        let home = tempfile::tempdir().unwrap();
+        let _home_guard = TestGrokHomeGuard::set(home.path());
+        let mock = MockBackendServer::start().await;
+        let _backend_guard = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
+        let auth_dir = tempfile::tempdir().unwrap();
+        let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+        let parent_id = "latch-safety-lrs-f1-parent";
+        let child_id = "latch-safety-lrs-f1-child";
+        let live = NativeFormLatch {
+            d2_sent_since_cut: true,
+            thinking_cut_after_item: None,
+        };
+
+        let sync =
+            latch_safety_fork_with_held_put(&mock, auth_manager, parent_id, child_id, None).await;
+        sync.set_native_form_latch(live);
+        sync.queue(latch_safety_child_update(child_id));
+        sync.flush();
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(15), |m| {
+                m.save_count(child_id) >= 1 && m.upsert_count(child_id) >= 1
+            })
+            .await,
+            "the child's own writes land after the registration wait expires"
+        );
+        // Close the FIFO while the fork PUT is still parked, and let the task observe it.
+        drop(sync);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        mock.release(MockRoute::Upsert, child_id);
+        assert!(
+            mock.wait_until(std::time::Duration::from_secs(5), |m| m.upsert_count(child_id) >= 2)
+                .await,
+            "the late fork PUT lands"
+        );
+        let expected = Some(serde_json::to_value(live).unwrap());
+        let converged = mock
+            .wait_until(std::time::Duration::from_secs(3), |m| {
+                m.stored_latch(child_id) == expected
+            })
+            .await;
+        let stored = mock.stored_latch(child_id);
+        println!(
+            "LATCH_SAFETY_LRS_F1 upserts={} saves={} stored={stored:?}",
+            mock.upsert_count(child_id),
+            mock.save_count(child_id)
+        );
+        assert!(
+            converged,
+            "a late fork PUT must not be the last writer once the child's FIFO closed (stored {stored:?})"
+        );
+    }
 }
