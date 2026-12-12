@@ -19024,3 +19024,149 @@ fn codex_server_eligible_row_drops_129_char_mcp_member_from_wire_and_notices_onc
         });
     });
 }
+
+#[cfg(test)]
+pub(crate) mod pull_latch_helpers {
+    use super::*;
+
+    pub(crate) struct PullTestSession {
+        inner: NativeHistorySession,
+    }
+
+    impl PullTestSession {
+        pub(crate) async fn new_stale(server: &MockInferenceServer) -> Self {
+            Self {
+                inner: stale_history_session(server).await,
+            }
+        }
+
+        /// Resumes from an arbitrary hydrated directory using the exact
+        /// `NativeHistorySession::resume` code path (`open` with `ExplicitSessionOpen::Wake`
+        /// and `NativeFormLatch::resolve_initial`), then installs a `ConversationItem::System`
+        /// head if absent (matching `spawn.rs:1552-1560`, since `rebuild_chat_history` never
+        /// emits `System`, which `kpu4_run_compact_ok` requires at `compaction.rs:2020`).
+        pub(crate) async fn resume_from_dir(
+            server: &MockInferenceServer,
+            dir: tempfile::TempDir,
+            info: crate::session::info::Info,
+        ) -> Self {
+            let inner =
+                NativeHistorySession::open(server, 0, NativeAckPolicy::Pass, Some((dir, info)))
+                    .await;
+            let mut conversation = inner.actor.chat_state_handle.get_conversation().await;
+            if !matches!(conversation.first(), Some(ConversationItem::System(_))) {
+                conversation.insert(0, ConversationItem::system("f2b resumed system prompt"));
+                assert!(
+                    inner
+                        .actor
+                        .chat_state_handle
+                        .replace_conversation_guarded_acked(conversation)
+                        .await,
+                    "resumed pulled session must install System head"
+                );
+                inner.actor.native_form_latch.lock().shift_for_insert(0);
+            }
+            kpu4_restore_searchable_tools(&inner.actor).await;
+            kpu4_configure_messages_row(&inner.actor, server, "test").await;
+            Self { inner }
+        }
+
+        pub(crate) fn actor(&self) -> &Arc<SessionActor> {
+            &self.inner.actor
+        }
+
+        pub(crate) fn dir_path(&self) -> &std::path::Path {
+            self.inner.directory.path()
+        }
+
+        pub(crate) async fn flush_persistence(&self) {
+            kpu4_flush_persistence(&self.inner).await;
+        }
+    }
+
+    pub(crate) fn with_row_selector_opt_in(f: impl FnOnce()) {
+        super::super::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), f);
+    }
+
+    pub(crate) fn block_on_session(f: impl FnOnce() + Send + 'static) {
+        super::super::length_salvage_tests::block_on_session(f);
+    }
+
+    pub(crate) fn current_thread_local<F: std::future::Future<Output = ()> + 'static>(f: F) {
+        super::super::length_salvage_tests::current_thread_local(f);
+    }
+
+    pub(crate) fn messages_discovery_pair_sse(text: &str) -> ScriptedResponse {
+        super::messages_discovery_pair_sse(text)
+    }
+
+    pub(crate) fn messages_stop_sse(text: &str) -> ScriptedResponse {
+        super::super::length_salvage_tests::messages_stop_sse(text)
+    }
+
+    pub(crate) async fn run_prompt(
+        actor: &Arc<SessionActor>,
+        prompt: &'static str,
+        id: &'static str,
+    ) -> Result<super::super::types::TurnOutcome, acp::Error> {
+        run_native_history_prompt(actor, prompt, id).await
+    }
+
+    pub(crate) fn assert_turn_ok(
+        outcome: &Result<super::super::types::TurnOutcome, acp::Error>,
+        label: &str,
+    ) {
+        kpu4_assert_ok(outcome, label);
+    }
+
+    pub(crate) async fn switch_to_backend(
+        actor: &Arc<SessionActor>,
+        model: &str,
+        backend: xai_grok_sampling_types::ApiBackend,
+        supports_search_tool: bool,
+        server_url: &str,
+    ) {
+        let mut entry = super::super::support::entry_with_search_flag(model, supports_search_tool);
+        entry.info.api_backend = backend.clone();
+        entry.api_base_url = Some(server_url.to_owned());
+        entry.api_key = Some("test-key".into());
+        actor.models_manager.insert_test_entry(model, entry);
+
+        let cfg = xai_grok_sampler::SamplerConfig {
+            model: model.to_owned(),
+            api_backend: backend,
+            base_url: server_url.to_owned(),
+            api_key: Some("test-key".into()),
+            max_completion_tokens: Some(4096),
+            max_retries: Some(0),
+            ..Default::default()
+        };
+        actor
+            .handle_set_session_model(super::super::support::test_model_switch(cfg))
+            .await
+            .expect("model switch");
+    }
+
+    pub(crate) async fn set_bridge_only(actor: &Arc<SessionActor>) {
+        kpu3_bridge_only(actor).await;
+    }
+
+    pub(crate) async fn restore_searchable_tools(actor: &Arc<SessionActor>) {
+        kpu4_restore_searchable_tools(actor).await;
+    }
+
+    pub(crate) fn reset_selection_counts() {
+        kpu3_reset_counts();
+    }
+
+    pub(crate) fn last_primary_requirement()
+    -> Option<xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement>
+    {
+        super::super::switch_projection::PRIMARY_NATIVE_SELECTIONS
+            .with(|log| log.borrow().last().map(|row| row.requirement))
+    }
+
+    pub(crate) async fn run_compact_ok(actor: &Arc<SessionActor>, server: &MockInferenceServer) {
+        kpu4_run_compact_ok(actor, server).await;
+    }
+}

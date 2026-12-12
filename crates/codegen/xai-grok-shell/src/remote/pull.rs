@@ -744,4 +744,356 @@ mod tests {
             Some(expected.as_str())
         );
     }
+
+    fn item_kinds(items: &[crate::sampling::ConversationItem]) -> Vec<&'static str> {
+        use crate::sampling::ConversationItem;
+        items
+            .iter()
+            .map(|item| match item {
+                ConversationItem::System(_) => "System",
+                ConversationItem::User(_) => "User",
+                ConversationItem::Assistant(_) => "Assistant",
+                ConversationItem::ToolResult(_) => "ToolResult",
+                ConversationItem::BackendToolCall(_) => "BackendToolCall",
+                ConversationItem::Reasoning(_) => "Reasoning",
+                ConversationItem::Discovery { .. } => "Discovery",
+            })
+            .collect()
+    }
+
+    fn build_load_response(
+        exported: crate::session::export::ExportedSession,
+    ) -> crate::remote::client::LoadDataResponse {
+        let metadata = serde_json::to_value(&exported.metadata).unwrap();
+        let messages = exported
+            .messages
+            .into_iter()
+            .enumerate()
+            .map(|(idx, msg)| LoadedMessage {
+                id: format!("msg-{idx}"),
+                content: msg.content,
+                timestamp: msg.timestamp,
+            })
+            .collect();
+        crate::remote::client::LoadDataResponse {
+            messages: Some(messages),
+            session: Some(crate::remote::client::SessionInfo {
+                session_id: exported.session_id,
+                title: exported.metadata.title,
+                cwd: Some(exported.metadata.cwd),
+                status: Some("active".into()),
+                created_at: exported.metadata.created_at,
+                updated_at: exported.metadata.updated_at,
+                metadata: Some(metadata),
+            }),
+        }
+    }
+
+    #[test]
+    fn kpu4_f2b_pull_after_switch_drop_stays_inactive() {
+        use crate::sampling::ConversationItem;
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers::{
+            self, PullTestSession,
+        };
+        use crate::session::export::{ExportedMetadata, ExportedSession};
+        use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+        use xai_grok_sampling_types::ApiBackend;
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{
+            Inactive, Selected,
+        };
+        use xai_grok_test_support::MockInferenceServer;
+
+        pull_latch_helpers::with_row_selector_opt_in(|| {
+            pull_latch_helpers::block_on_session(|| {
+                pull_latch_helpers::current_thread_local(async {
+                    let server = MockInferenceServer::start().await.expect("mock server");
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_discovery_pair_sse("f2b seed search"),
+                    );
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_stop_sse("f2b inactive d2"),
+                    );
+
+                    let session = PullTestSession::new_stale(&server).await;
+                    session
+                        .actor()
+                        .chat_state_handle
+                        .push_user_message_and_ack(ConversationItem::system("f2b system prompt"))
+                        .await;
+
+                    // Turn 1: Selected Messages search writes a server-kind Discovery.
+                    pull_latch_helpers::reset_selection_counts();
+                    let t1 = pull_latch_helpers::run_prompt(
+                        session.actor(),
+                        "kpu4 f2b seed",
+                        "kpu4-f2b-seed",
+                    )
+                    .await;
+                    pull_latch_helpers::assert_turn_ok(&t1, "f2b seed sends");
+                    assert_eq!(
+                        pull_latch_helpers::last_primary_requirement(),
+                        Some(Selected),
+                        "f2b turn 1 must settle Selected"
+                    );
+                    assert!(
+                        session
+                            .actor()
+                            .chat_state_handle
+                            .get_conversation()
+                            .await
+                            .iter()
+                            .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+                        "f2b turn 1 must record Discovery"
+                    );
+
+                    // Turn 2: Inactive carrying Discovery sets live d2_sent_since_cut = true.
+                    pull_latch_helpers::set_bridge_only(session.actor()).await;
+                    pull_latch_helpers::reset_selection_counts();
+                    let t2 = pull_latch_helpers::run_prompt(
+                        session.actor(),
+                        "kpu4 f2b inactive",
+                        "kpu4-f2b-inactive",
+                    )
+                    .await;
+                    pull_latch_helpers::assert_turn_ok(&t2, "f2b inactive sends");
+                    assert_eq!(
+                        pull_latch_helpers::last_primary_requirement(),
+                        Some(Inactive),
+                        "f2b turn 2 must settle Inactive"
+                    );
+                    assert!(
+                        session.actor().native_form_latch.lock().d2_sent_since_cut,
+                        "f2b turn 2 must set live d2_sent_since_cut"
+                    );
+
+                    let before_switch_kinds =
+                        item_kinds(&session.actor().chat_state_handle.get_conversation().await);
+
+                    // Cross-backend switch drop: Messages -> Responses -> Messages.
+                    pull_latch_helpers::restore_searchable_tools(session.actor()).await;
+                    pull_latch_helpers::switch_to_backend(
+                        session.actor(),
+                        "gpt-5.4",
+                        ApiBackend::Responses,
+                        false,
+                        &server.url(),
+                    )
+                    .await;
+                    pull_latch_helpers::switch_to_backend(
+                        session.actor(),
+                        "test",
+                        ApiBackend::Messages,
+                        true,
+                        &server.url(),
+                    )
+                    .await;
+
+                    let after_switch_conv = session.actor().chat_state_handle.get_conversation().await;
+                    let after_switch_kinds = item_kinds(&after_switch_conv);
+                    assert!(
+                        !after_switch_conv
+                            .iter()
+                            .any(|item| matches!(item, ConversationItem::Discovery { .. })),
+                        "cross-backend switch drop must remove Discovery"
+                    );
+                    assert!(
+                        session.actor().native_form_latch.lock().d2_sent_since_cut,
+                        "live latch must remain true after switch drop"
+                    );
+
+                    // Step 2: Flush, export, hydrate into a fresh directory, load, and resume.
+                    let live_latch = *session.actor().native_form_latch.lock();
+                    let info = session.actor().session_info.clone();
+                    session.flush_persistence().await;
+
+                    let persisted =
+                        JsonlStorageAdapter::with_explicit_session_dir(session.dir_path().to_path_buf())
+                            .load_session(&info)
+                            .await
+                            .unwrap();
+                    assert_eq!(
+                        persisted.summary.native_form_latch,
+                        Some(live_latch),
+                        "persisted summary must carry live latch"
+                    );
+
+                    let exported = ExportedSession::from_persisted_data(&info, &persisted);
+                    assert_eq!(
+                        serde_json::to_value(&exported.metadata).unwrap(),
+                        serde_json::to_value(&ExportedMetadata::from_summary(&persisted.summary))
+                            .unwrap()
+                    );
+                    let load_response = build_load_response(exported);
+
+                    drop(session);
+                    tokio::task::yield_now().await;
+
+                    let fresh_dir = tempfile::tempdir().unwrap();
+                    super::hydrate::write_to_dir(fresh_dir.path(), &load_response).unwrap();
+                    let hydrated =
+                        JsonlStorageAdapter::with_explicit_session_dir(fresh_dir.path().to_path_buf())
+                            .load_session(&info)
+                            .await
+                            .unwrap();
+                    let after_hydrate_kinds = item_kinds(&hydrated.chat_history);
+                    let hydrated_has_discovery = hydrated
+                        .chat_history
+                        .iter()
+                        .any(|item| matches!(item, ConversationItem::Discovery { .. }));
+
+                    let resumed = PullTestSession::resume_from_dir(&server, fresh_dir, info).await;
+
+                    // Step 3: Next Messages turn on the pulled/resumed copy must stay Inactive.
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_stop_sse("f2b pulled turn"),
+                    );
+                    pull_latch_helpers::reset_selection_counts();
+                    let pulled_turn = pull_latch_helpers::run_prompt(
+                        resumed.actor(),
+                        "kpu4 f2b pulled turn",
+                        "kpu4-f2b-pulled",
+                    )
+                    .await;
+                    pull_latch_helpers::assert_turn_ok(&pulled_turn, "f2b pulled turn sends");
+
+                    let pulled_requirement = pull_latch_helpers::last_primary_requirement();
+                    println!(
+                        "KPU4_F2B_DIAG before_switch={before_switch_kinds:?} after_switch={after_switch_kinds:?} after_hydrate={after_hydrate_kinds:?} hydrated_has_discovery={hydrated_has_discovery} hydrated_native_form_latch={:?} pulled_requirement={pulled_requirement:?}",
+                        hydrated.summary.native_form_latch
+                    );
+
+                    assert_eq!(
+                        pulled_requirement,
+                        Some(Inactive),
+                        "KPU4_F2B_PULL_AFTER_SWITCH_DROP_STAYS_INACTIVE: pulled session after switch drop must settle Inactive"
+                    );
+                    assert_eq!(
+                        hydrated.summary.native_form_latch,
+                        Some(live_latch),
+                        "hydrated summary.json must preserve native_form_latch"
+                    );
+                    assert!(live_latch.d2_sent_since_cut);
+
+                    // One compaction clears the latch so the following turn is Selected.
+                    pull_latch_helpers::run_compact_ok(resumed.actor(), &server).await;
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_stop_sse("f2b post compact"),
+                    );
+                    pull_latch_helpers::reset_selection_counts();
+                    let post_compact = pull_latch_helpers::run_prompt(
+                        resumed.actor(),
+                        "kpu4 f2b post compact",
+                        "kpu4-f2b-compact",
+                    )
+                    .await;
+                    pull_latch_helpers::assert_turn_ok(&post_compact, "f2b post compact sends");
+                    assert_eq!(
+                        pull_latch_helpers::last_primary_requirement(),
+                        Some(Selected),
+                        "KPU4_F2B_PULL_COMPACT_CLEARS_LATCH: turn after compaction must settle Selected"
+                    );
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn kpu4_f2b_pull_without_discovery_stays_selected() {
+        use crate::sampling::ConversationItem;
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers::{
+            self, PullTestSession,
+        };
+        use crate::session::export::{ExportedMetadata, ExportedSession};
+        use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected;
+        use xai_grok_test_support::MockInferenceServer;
+
+        pull_latch_helpers::with_row_selector_opt_in(|| {
+            pull_latch_helpers::block_on_session(|| {
+                pull_latch_helpers::current_thread_local(async {
+                    let server = MockInferenceServer::start().await.expect("mock server");
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_stop_sse("f2b ctrl t1"),
+                    );
+                    server.enqueue_response(
+                        "/v1/messages",
+                        pull_latch_helpers::messages_stop_sse("f2b ctrl t2"),
+                    );
+
+                    let session = PullTestSession::new_stale(&server).await;
+                    session
+                        .actor()
+                        .chat_state_handle
+                        .push_user_message_and_ack(ConversationItem::system(
+                            "f2b ctrl system prompt",
+                        ))
+                        .await;
+
+                    pull_latch_helpers::reset_selection_counts();
+                    let t1 = pull_latch_helpers::run_prompt(
+                        session.actor(),
+                        "kpu4 f2b ctrl t1",
+                        "kpu4-f2b-ctrl-1",
+                    )
+                    .await;
+                    pull_latch_helpers::assert_turn_ok(&t1, "f2b ctrl t1 sends");
+                    assert_eq!(
+                        pull_latch_helpers::last_primary_requirement(),
+                        Some(Selected),
+                        "ctrl turn 1 must settle Selected"
+                    );
+                    assert!(
+                        !session.actor().native_form_latch.lock().d2_sent_since_cut,
+                        "ctrl session without Discovery must keep d2_sent_since_cut = false"
+                    );
+
+                    let info = session.actor().session_info.clone();
+                    session.flush_persistence().await;
+                    let persisted =
+                        JsonlStorageAdapter::with_explicit_session_dir(session.dir_path().to_path_buf())
+                            .load_session(&info)
+                            .await
+                            .unwrap();
+                    let exported = ExportedSession::from_persisted_data(&info, &persisted);
+                    assert_eq!(
+                        serde_json::to_value(&exported.metadata).unwrap(),
+                        serde_json::to_value(&ExportedMetadata::from_summary(&persisted.summary))
+                            .unwrap()
+                    );
+                    let load_response = build_load_response(exported);
+
+                    drop(session);
+                    tokio::task::yield_now().await;
+
+                    let fresh_dir = tempfile::tempdir().unwrap();
+                    super::hydrate::write_to_dir(fresh_dir.path(), &load_response).unwrap();
+                    let _hydrated =
+                        JsonlStorageAdapter::with_explicit_session_dir(fresh_dir.path().to_path_buf())
+                            .load_session(&info)
+                            .await
+                            .unwrap();
+                    let resumed = PullTestSession::resume_from_dir(&server, fresh_dir, info).await;
+
+                    pull_latch_helpers::reset_selection_counts();
+                    let t2 = pull_latch_helpers::run_prompt(
+                        resumed.actor(),
+                        "kpu4 f2b ctrl t2",
+                        "kpu4-f2b-ctrl-2",
+                    )
+                    .await;
+                    pull_latch_helpers::assert_turn_ok(&t2, "f2b ctrl t2 sends");
+                    assert_eq!(
+                        pull_latch_helpers::last_primary_requirement(),
+                        Some(Selected),
+                        "KPU4_F2B_PULL_NO_DISCOVERY_SELECTED: pulled control session without Discovery must settle Selected"
+                    );
+                });
+            });
+        });
+    }
 }
