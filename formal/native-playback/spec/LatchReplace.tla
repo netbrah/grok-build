@@ -19,7 +19,7 @@
 (* remote latch was replaced by a write the live session did not author.    *)
 EXTENDS Naturals
 
-CONSTANTS DORM, SHARE, P1, D1, FAIL, STICKY, RESTARTLOSS, OVER, LAG, FORK, BAR, EXITEARLY, XPULL, REPOSTFAIL
+CONSTANTS DORM, SHARE, P1, D1, FAIL, STICKY, RESTARTLOSS, OVER, LAG, FORK, BAR, EXITEARLY, XPULL, REPOSTFAIL, REGTIMEOUT
 \* DORM: dormant rename/unpin/share writer (no resident actor on this machine)
 \*   "carry" R-8.1a fix 8b949531: metadata_with_remote_latch (remote/latch_carry.rs:27-54) GETs and posts the remote
 \*           latch verbatim, omitted if absent, Err (skip write) on read failure; atomic here (no interleaving)
@@ -51,12 +51,16 @@ ASSUME SHARE \in {"routed", "fallbackDisk", "disk"}
 \*   PUT resolves and then re-upserts if one is owed; it may only end after that. TRUE = the pre-fix shape, today's
 \*   sync.rs:244 `else { break }`: the task ends on rx close while the registration is still pending, so the
 \*   re-upsert never runs (mutant LRS_mut_forkExitEarly).
+\* REGTIMEOUT (R-lrs-f1b): the sync task's exit is bounded only by the HTTP client's request timeout on the registration PUT
+\*   (no extra exit timer). The PUT then resolves client-side as an error (fork.rs:147 drops the guard, the barrier finishes), the task
+\*   may exit once no re-upsert is owed, and the request, already on the wire, can still land server-side later
+\*   (reg "timedOut" -> "landed"). FALSE = the unbounded-until-resolved fix (LRS_fork). Residual pin LRS_res_forkExitBound.
 \* REPOSTFAIL: the late re-upsert fails and only warns (sync.rs:240); the owed re-post is consumed with no write and the
 \*   child does not mark itself dirty, so the copy-time latch stays until the next flush (residual pin LRS_res_forkRepostFail).
 \* XPULL: another machine pulls the child while the registration is still in flight (possible after a late wait: the
 \*   child's own upsert created the backend session). fork_barrier's PENDING map is process-local (fork_barrier.rs:20-21),
 \*   so the new copy's sync does not wait and the late copy-time PUT replaces its latch (residual pin; same class as M1)
-ASSUME FORK \in BOOLEAN /\ BAR \in {"wait", "noRepost", "none"} /\ EXITEARLY \in BOOLEAN /\ XPULL \in BOOLEAN /\ REPOSTFAIL \in BOOLEAN
+ASSUME FORK \in BOOLEAN /\ BAR \in {"wait", "noRepost", "none"} /\ EXITEARLY \in BOOLEAN /\ XPULL \in BOOLEAN /\ REPOSTFAIL \in BOOLEAN /\ REGTIMEOUT \in BOOLEAN
 \* P1: "raw" fix 8ff127bc: pull keeps a malformed latch raw (pull.rs:157-168), ExportedMetadata re-emits it while the
 \*   parsed latch is None (export.rs:119-127, :149-153), apply_native_form_latch clears it (sync.rs:157);
 \*   "drop" mutant, pre-8ff127bc: malformed -> None, and the next flush omits the field
@@ -86,7 +90,7 @@ GV == <<lastReg, childWrote>>
 vars == <<L, owed, disk, unp, task, rem, wb, dirty, histDisc, dg, escaped, forced, overForced, rawErased, posts,
           reg, cp, syn, repost, lastReg, childWrote>>
 SyncUp == syn \in {"run", "late"}
-Exists == reg # "pending" \/ childWrote          \* the backend session exists (registered, or created by the child's upsert)
+Exists == reg \in {"none", "landed"} \/ childWrote          \* the backend session exists (registered, or created by the child's upsert)
 
 B(x) == IF x THEN "T" ELSE "F"
 Parsed(v) == v = "T"                       \* only a well-formed Some(d2=true) latches; F, N and R give FALSE
@@ -98,7 +102,7 @@ Write(v, live) == /\ rem' = v
 TypeOK == /\ L \in BOOLEAN /\ owed \in BOOLEAN /\ disk \in Lat /\ unp \in {"none", "T", "F"}
           /\ task \in Lat \cup {"off"} /\ rem \in Lat /\ wb \in BOOLEAN /\ dirty \in BOOLEAN /\ histDisc \in BOOLEAN
           /\ dg \in Lat \cup {"idle"} /\ posts \in 0..2
-          /\ reg \in {"none", "pending", "landed"} /\ cp \in Lat /\ syn \in {"wait", "late", "run", "gone"} /\ repost \in BOOLEAN
+          /\ reg \in {"none", "pending", "timedOut", "landed"} /\ cp \in Lat /\ syn \in {"wait", "late", "run", "gone"} /\ repost \in BOOLEAN
 
 \* a session starts writeback (rem = task, possibly a raw remote under P1) or Local (not on the backend yet)
 \* FORK: a fork child, just copied (copy.rs carries the source latch: cp, N for a pre-port source), registration pending,
@@ -157,7 +161,7 @@ Upgrade == /\ ~wb /\ wb' = TRUE
 \* so load_light derives nothing. A malformed latch parses to None (pull.rs:157-168); P1 keeps it raw.
 \* A Pull of a fork child needs the backend session; the pulled copy gets a fresh sync with no pending registration
 \* (the old machine's sync and any re-post it owed are M1 territory, out of scope).
-Pull == /\ wb /\ (LAG \/ ~dirty) /\ Exists /\ (XPULL \/ reg # "pending") /\ reg' = reg /\ cp' = cp /\ syn' = "run" /\ repost' = FALSE
+Pull == /\ wb /\ (LAG \/ ~dirty) /\ Exists /\ (XPULL \/ reg \notin {"pending"}) /\ reg' = reg /\ cp' = cp /\ syn' = "run" /\ repost' = FALSE
         /\ L' = Parsed(rem)
         /\ LET kept == IF rem = "R" /\ P1 = "drop" THEN "N" ELSE rem IN disk' = kept /\ task' = kept
         /\ unp' = "none" /\ histDisc' = FALSE /\ dirty' = FALSE
@@ -169,7 +173,7 @@ Pull == /\ wb /\ (LAG \/ ~dirty) /\ Exists /\ (XPULL \/ reg # "pending") /\ reg'
 \* assumed to land (a lost exit flush is the LAG residual)
 \* (a restart while a fork registration is pending is not modeled: reg # "pending")
 LocalResume ==
-  /\ reg # "pending" /\ syn # "gone"
+  /\ reg \in {"none", "landed"} /\ syn # "gone"
   /\ RESTARTLOSS \/ ~(STICKY /\ D1 \in {"fix", "noOverlay"} /\ unp # "none")
   /\ LET d == IF D1 \in {"fix", "noOverlay"} /\ unp # "none" /\ ~(STICKY /\ RESTARTLOSS) THEN unp ELSE disk
          l == IF d \in {"T", "F"} THEN d = "T" ELSE histDisc
@@ -214,12 +218,21 @@ Timeout == /\ FORK /\ BAR # "none" /\ syn = "wait" /\ reg = "pending" /\ syn' = 
            /\ UNCHANGED <<reg, cp, repost, rem, rawErased, dirty>> /\ UNCHANGED GV /\ FKeep
 \* the registration PUT lands with its copy-time body (replace semantics) and the guard drops (fork.rs:147): a waiting
 \* child is released (Wait::Clear); a late one owes one re-upsert (code: "wait"; dropped by "noRepost"; lost if "gone")
-RegLand == /\ FORK /\ reg = "pending" /\ reg' = "landed" /\ cp' = cp
+\* (from "timedOut" the PUT lands server-side after the client gave up: the guard already dropped, so nothing is owed)
+RegLand == /\ FORK /\ reg \in {"pending", "timedOut"} /\ reg' = "landed" /\ cp' = cp
            /\ rem' = cp /\ rawErased' = rawErased /\ lastReg' = TRUE /\ childWrote' = childWrote
-           /\ syn' = IF syn = "wait" THEN "run" ELSE syn
-           /\ repost' = (syn = "late" /\ BAR = "wait")
-           /\ dirty' = (dirty \/ (syn = "late" /\ BAR = "wait"))
+           /\ syn' = IF reg = "pending" /\ syn = "wait" THEN "run" ELSE syn
+           /\ repost' = (reg = "pending" /\ syn = "late" /\ BAR = "wait")
+           /\ dirty' = (dirty \/ (reg = "pending" /\ syn = "late" /\ BAR = "wait"))
            /\ FKeep
+\* the client-side request timeout fires: the registration task ends and the guard drops exactly as on a landing, but nothing
+\* was written (R-lrs-f1b)
+RegTimeout == /\ FORK /\ REGTIMEOUT /\ reg = "pending" /\ reg' = "timedOut" /\ cp' = cp
+              /\ UNCHANGED <<rem, rawErased, lastReg, childWrote>>
+              /\ syn' = IF syn = "wait" THEN "run" ELSE syn
+              /\ repost' = (syn = "late" /\ BAR = "wait")
+              /\ dirty' = (dirty \/ (syn = "late" /\ BAR = "wait"))
+              /\ FKeep
 \* the select arm `finished(done) => None` then upsert of the task-owned metadata (sync.rs:228-243)
 Repost == /\ repost /\ SyncUp
           /\ \/ Write(task, TRUE) /\ repost' = FALSE /\ dirty' = FALSE
@@ -228,11 +241,11 @@ Repost == /\ repost /\ SyncUp
 \* the child's FIFO closes. EXITEARLY: while the late registration is pending the loop breaks (sync.rs:244). Fix: the task
 \* only ends once the registration landed and no re-upsert is owed (any owed re-post ran first)
 SyncExit == /\ FORK /\ syn = "late" /\ syn' = "gone"
-            /\ IF EXITEARLY THEN reg = "pending" ELSE reg = "landed" /\ ~repost
+            /\ IF EXITEARLY THEN reg = "pending" ELSE reg \in (IF REGTIMEOUT THEN {"landed", "timedOut"} ELSE {"landed"}) /\ ~repost
             /\ UNCHANGED <<reg, cp, repost, rem, rawErased, dirty>> /\ UNCHANGED GV /\ FKeep
 
 Next == LatchSet \/ Compact \/ Turn \/ Flush \/ Upgrade \/ Pull \/ LocalResume \/ Dormant \/ ShareResident \/ Foreign
-        \/ Timeout \/ RegLand \/ Repost \/ SyncExit
+        \/ Timeout \/ RegLand \/ RegTimeout \/ Repost \/ SyncExit
 Spec == Init /\ [][Next]_vars
 
 \* ---- gating (ruling 8.1 safety, the same property as NativePlayback) ----
@@ -245,6 +258,18 @@ SharePostsOnce == posts <= 1
 \* F1/F2 barrier: the copy-time registration is never the last backend write after the child's live sync wrote,
 \* unless the child's re-upsert is still owed (and then the live value is dirty, i.e. queued to land after it)
 ForkPutNotLast == ~(lastReg /\ childWrote /\ ~repost)
+\* the guard-free form: the copy-time registration is the last backend write (no childWrote guard, no owed re-post)
+FPNL_noGuard == ~(lastReg /\ ~repost)
+\* what a Pull would rebuild from the remote is the live latch (the truth), or the correct live value is already queued in the
+\* sync FIFO (dirty, the task-owned metadata holds the live latch, the task is alive), so the next write lands it and no Pull
+\* can observe the stale remote before that (Pull needs ~dirty)
+SoundRemote == Parsed(rem) = L \/ (dirty /\ Parsed(task) = L /\ syn # "gone")
+\* (2a) childWrote = FALSE and the copy-time PUT is the last backend write => the remote latch equals the live latch or its equivalent
+PutLastUnwrittenSound == (lastReg /\ ~childWrote) => SoundRemote
+\* (2a') the same without the queued-write disjunct: V on LRS_fork, which shows that disjunct is needed (a latch set whose first write is still queued)
+PutLastUnwrittenExact == (lastReg /\ ~childWrote) => Parsed(rem) = L
+\* (2b) every state that violates the unguarded property is a harmless one (child never wrote, remote sound)
+FPNL_noGuardOnlyHarmless == (lastReg /\ ~repost) => (~childWrote /\ SoundRemote)
 \* ---- witnesses (expected V where reachable) ----
 W_NoForcedInactive == ~forced
 W_NoOverForced == ~overForced
@@ -255,4 +280,6 @@ W_NoRaceInFlight == dg = "idle"
 W_NoLateRegistration == syn # "late"
 W_NoRepost == ~repost
 W_NoExit == syn # "gone"
+\* witness: childWrote = FALSE and the copy-time PUT is the last backend write is reachable
+W_NoPutLastUnwritten == ~(lastReg /\ ~childWrote)
 =============================================================================
