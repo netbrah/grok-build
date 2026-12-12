@@ -2602,3 +2602,113 @@ async fn latch_safety_harness_actor_pause_and_failing_latch_write() {
     );
     actor.stop().await;
 }
+
+/// D1 storage double: the native-form-latch disk write fails `failures` times (usize::MAX = always), then succeeds.
+fn latch_safety_d1_storage(
+    dir: &std::path::Path,
+    failures: usize,
+) -> Arc<JsonlStorageAdapter> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let left = Arc::new(AtomicUsize::new(failures));
+    Arc::new(
+        JsonlStorageAdapter::with_explicit_session_dir(dir.to_path_buf())
+            .with_native_form_latch_write_probe(move || {
+                if left
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    Err(io::Error::other("test fault: native form latch write"))
+                } else {
+                    Ok(())
+                }
+            }),
+    )
+}
+
+/// D1 retry: a failed disk latch write is retried on the next flush, so summary.json eventually holds the latch.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_d1_failed_disk_latch_is_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = Info {
+        id: acp::SessionId::new("latch-safety-d1-retry"),
+        cwd: "/test".into(),
+    };
+    let storage = latch_safety_d1_storage(dir.path(), 1);
+    storage.init_session(&info, default_model_id()).await.unwrap();
+    let latch = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: Some(6),
+    };
+    let actor = test_actor(info.clone(), storage.clone());
+    actor.handle.tx.send(PersistenceMsg::NativeFormLatch(latch)).unwrap();
+    flush_ack(&actor.handle).await.unwrap();
+    let on_disk = storage.load_session(&info).await.unwrap().summary.native_form_latch;
+    println!("LATCH_SAFETY_D1_RETRY on_disk_after_next_flush={on_disk:?}");
+    assert_eq!(on_disk, Some(latch), "the next flush retries the failed latch write");
+    actor.stop().await;
+}
+
+/// D1 upgrade: the session starts Local, the latch flips but its disk write keeps failing; after UpgradeToWriteback
+/// the first metadata-bearing POST must carry the in-memory latch, not the stale disk one.
+#[tokio::test]
+#[serial_test::serial]
+async fn latch_safety_d1_failed_disk_latch_then_upgrade_keeps_live_latch() {
+    use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+    let dir = tempfile::tempdir().unwrap();
+    let info = Info {
+        id: acp::SessionId::new("latch-safety-d1-upgrade"),
+        cwd: "/test".into(),
+    };
+    let sid = info.id.to_string();
+    let storage = latch_safety_d1_storage(dir.path(), usize::MAX);
+    storage.init_session(&info, default_model_id()).await.unwrap();
+    let mock = crate::remote::pull::tests::MockBackendServer::start().await;
+    let _backend = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
+    let auth_dir = tempfile::tempdir().unwrap();
+    let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+    let latch = NativeFormLatch {
+        d2_sent_since_cut: true,
+        thinking_cut_after_item: None,
+    };
+
+    let actor = test_actor(info.clone(), storage.clone());
+    actor.handle.tx.send(PersistenceMsg::NativeFormLatch(latch)).unwrap();
+    flush_ack(&actor.handle).await.unwrap();
+    assert_eq!(
+        storage.load_session(&info).await.unwrap().summary.native_form_latch,
+        Some(NativeFormLatch::default()),
+        "precondition: the disk latch write failed (disk keeps the init-time latch)"
+    );
+    actor
+        .handle
+        .tx
+        .send(PersistenceMsg::UpgradeToWriteback { auth_manager })
+        .unwrap();
+    actor
+        .handle
+        .tx
+        .send(PersistenceMsg::Update(crate::session::storage::SessionUpdate::Acp(Box::new(
+            acp::SessionNotification::new(
+                info.id.clone(),
+                acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("after upgrade")),
+                )),
+            ),
+        ))))
+        .unwrap();
+    flush_ack(&actor.handle).await.unwrap();
+    assert!(
+        mock.wait_until(std::time::Duration::from_secs(5), |m| m.save_count(&sid) >= 1)
+            .await,
+        "the first post after the upgrade lands"
+    );
+    let (saves, upserts) = mock.metadata_latches_since(&sid, 0, 0);
+    println!("LATCH_SAFETY_D1_UPGRADE saves={saves:?} upserts={upserts:?}");
+    assert_eq!(
+        saves.first().cloned().flatten(),
+        Some(serde_json::to_value(latch).unwrap()),
+        "the first metadata-bearing POST carries the in-memory latch"
+    );
+    actor.stop().await;
+}
