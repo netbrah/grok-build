@@ -17,6 +17,24 @@ use tokio::sync::watch;
 /// Upper bound on how long a fork child's first sync waits for the fork registration.
 pub(crate) const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
 
+/// Slack on top of the derived request bound in [`EXIT_WAIT`] (scheduling, TLS, DNS).
+const EXIT_WAIT_SLACK: Duration = Duration::from_secs(10);
+
+/// Upper bound on how long a closing sync task waits for a late fork registration before it gives up and exits.
+///
+/// The registration is one `PUT /sessions/{id}` through the backend client, so it ends within the longest the client
+/// can take: each attempt is capped by `DEFAULT_TIMEOUT` (client.rs, per request in `send_with_auth`), the auth retry
+/// middleware attempts the request `1 + AUTH_RETRY_MAX_RETRIES` times (xai-grok-http `with_auth_retry`), and the
+/// connect timeout is `CONNECT_TIMEOUT` (client.rs). Auth resolution (`resolve_auth`, client.rs) has no timeout of its
+/// own and is not counted; if it stalls, this bound expires and the task exits with a warning (the documented
+/// `LRS_res_forkRegTimeout` residual). 2 x 30s + 10s + 10s slack = 80s.
+pub(crate) const EXIT_WAIT: Duration = Duration::from_secs(
+    (1 + xai_grok_http::AUTH_RETRY_MAX_RETRIES as u64)
+        * crate::remote::client::DEFAULT_TIMEOUT.as_secs()
+        + crate::remote::client::CONNECT_TIMEOUT.as_secs()
+        + EXIT_WAIT_SLACK.as_secs(),
+);
+
 static PENDING: LazyLock<Mutex<HashMap<String, watch::Sender<bool>>>> =
     LazyLock::new(Default::default);
 

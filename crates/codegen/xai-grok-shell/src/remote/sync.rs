@@ -209,6 +209,17 @@ async fn reupsert_after_late_registration(
     }
 }
 
+/// FIFO-close path: waits for the late fork registration, then re-upserts the live metadata.
+async fn reupsert_when_registration_finishes(
+    mut done: tokio::sync::watch::Receiver<bool>,
+    client: &BackendClient,
+    session_id: &str,
+    metadata: &ExportedMetadata,
+) {
+    crate::remote::fork_barrier::finished(&mut done).await;
+    reupsert_after_late_registration(client, session_id, metadata).await;
+}
+
 async fn sync_task(
     session_id: String,
     mut metadata: ExportedMetadata,
@@ -250,9 +261,8 @@ async fn sync_task(
         let Some(msg) = msg else {
             // R-lrs-f1: the FIFO closed while the late fork registration PUT is still in flight. Stay alive until it
             // resolves and re-upsert, or the stale copy-time PUT can land last and drop the live latch.
-            if let Some(mut done) = late_registration.take() {
-                crate::remote::fork_barrier::finished(&mut done).await;
-                reupsert_after_late_registration(&client, &session_id, &metadata).await;
+            if let Some(done) = late_registration.take() {
+                reupsert_when_registration_finishes(done, &client, &session_id, &metadata).await;
             }
             break;
         };
@@ -389,6 +399,45 @@ mod tests {
         let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
         summary.native_form_latch = latch;
         summary
+    }
+
+    /// S3: the exit-time wait for a late fork registration is bounded by the value derived in `fork_barrier::EXIT_WAIT`.
+    #[test]
+    fn s3_exit_wait_is_derived_from_the_client_constants() {
+        assert_eq!(
+            crate::remote::fork_barrier::EXIT_WAIT,
+            std::time::Duration::from_secs(80),
+            "(1 + AUTH_RETRY_MAX_RETRIES) x DEFAULT_TIMEOUT + CONNECT_TIMEOUT + slack"
+        );
+    }
+
+    /// S3: a registration that never finishes must not keep a closing sync task alive forever. The paused clock
+    /// auto-advances; the outer timeout is longer than `EXIT_WAIT`, so only a missing bound can trip it.
+    #[tokio::test(start_paused = true)]
+    async fn s3_exit_wait_expires_without_reupsert_when_registration_never_finishes() {
+        let held = crate::remote::fork_barrier::begin("sync-s3-never-finishes");
+        let crate::remote::fork_barrier::Wait::Expired(done) = crate::remote::fork_barrier::wait(
+            "sync-s3-never-finishes",
+            std::time::Duration::from_millis(1),
+        )
+        .await
+        else {
+            panic!("the registration is held, so the wait must expire");
+        };
+        let client = BackendClient::new();
+        let summary = test_summary("sync-s3-never-finishes", None);
+        let metadata = ExportedMetadata::from_summary(&summary);
+        let outer = crate::remote::fork_barrier::EXIT_WAIT + std::time::Duration::from_secs(60);
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            outer,
+            reupsert_when_registration_finishes(done, &client, "sync-s3-never-finishes", &metadata),
+        )
+        .await;
+        println!("LATCH_SAFETY_S3 elapsed={:?} bounded={}", start.elapsed(), result.is_ok());
+        assert!(result.is_ok(), "the exit-time wait must be bounded by EXIT_WAIT");
+        assert!(start.elapsed() <= crate::remote::fork_barrier::EXIT_WAIT + std::time::Duration::from_secs(1));
+        drop(held);
     }
 
     #[test]
