@@ -241,12 +241,14 @@ async fn reupsert_after_late_registration(
     }
 }
 
-/// FIFO-close path: waits for the late fork registration, then re-upserts the live metadata.
+/// FIFO-close path: waits for the late fork registration, then re-upserts the live metadata. `superseded` is
+/// evaluated after the wait, right before the upsert (S-m1-6): a newer actor can register during the wait.
 async fn reupsert_when_registration_finishes(
     mut done: tokio::sync::watch::Receiver<bool>,
     client: &BackendClient,
     session_id: &str,
-    metadata: Option<&ExportedMetadata>,
+    metadata: &ExportedMetadata,
+    superseded: impl Fn() -> bool,
 ) {
     // S3: bounded (fork_barrier::EXIT_WAIT) so a registration that never finishes cannot keep the task alive forever
     // This expiry is the LRS_res_forkRegTimeout shape: the live metadata is not re-upserted and the task exits
@@ -256,7 +258,10 @@ async fn reupsert_when_registration_finishes(
     )
     .await
     {
-        Ok(()) => reupsert_after_late_registration(client, session_id, metadata).await,
+        Ok(()) => {
+            let live = (!superseded()).then_some(metadata);
+            reupsert_after_late_registration(client, session_id, live).await;
+        }
         Err(_) => tracing::warn!(
             session_id = %session_id,
             wait_secs = crate::remote::fork_barrier::EXIT_WAIT.as_secs(),
@@ -315,8 +320,7 @@ async fn sync_task(
             // R-lrs-f1: the FIFO closed while the late fork registration PUT is still in flight. Stay alive until it
             // resolves and re-upsert, or the stale copy-time PUT can land last and drop the live latch.
             if let Some(done) = late_registration.take() {
-                let live = (!superseded()).then_some(&metadata);
-                reupsert_when_registration_finishes(done, &client, &session_id, live).await;
+                reupsert_when_registration_finishes(done, &client, &session_id, &metadata, &superseded).await;
             }
             break;
         };
@@ -509,7 +513,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             outer,
-            reupsert_when_registration_finishes(done, &client, "sync-s3-never-finishes", Some(&metadata)),
+            reupsert_when_registration_finishes(done, &client, "sync-s3-never-finishes", &metadata, &|| false),
         )
         .await;
         println!("LATCH_SAFETY_S3 elapsed={:?} bounded={}", start.elapsed(), result.is_ok());
