@@ -422,6 +422,12 @@ pub enum PersistenceMsg {
     /// `/rename --auto`: reset [`crate::session::summary::SummaryGenerator`] so the next content chunk regenerates.
     /// Storage is already cleared by the ext handler; remote stores stay untouched until the fresh auto title is adopted.
     ResetTitleToAuto,
+    /// Resident share (latch replace-safety R1): forwarded to `RemoteSync::share` so the share's metadata is the
+    /// live one, ordered in the sync FIFO. Replies `None` when this session has no RemoteSync (Local/ZDR).
+    ShareToBackend {
+        messages: Vec<crate::session::export::ExportedMessage>,
+        respond_to: tokio::sync::oneshot::Sender<Option<tokio::sync::oneshot::Receiver<Result<(), String>>>>,
+    },
     /// Per-turn dashboard summary as `(text, prompt_id)`.
     /// Replaces (`Some`) or clears (`None`, on conversation rewind) the previous one in `summary.json`.
     LastTurnSummary(Option<(String, String)>),
@@ -2714,6 +2720,17 @@ impl SessionPersistence {
                     if let Some(sync) = &self.remote_sync {
                         sync.clear_title();
                     }
+                }
+                PersistenceMsg::ShareToBackend {
+                    messages,
+                    respond_to,
+                } => {
+                    let reply = self.remote_sync.as_ref().map(|sync| {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        sync.share(messages, tx);
+                        rx
+                    });
+                    let _ = respond_to.send(reply);
                 }
                 PersistenceMsg::LastTurnSummary(summary) => {
                     if let Err(e) = self

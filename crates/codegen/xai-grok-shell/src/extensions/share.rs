@@ -97,6 +97,19 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
         .await;
     }
 
+    // Resident session (latch replace-safety R1): the live RemoteSync does the upsert+save with its own metadata,
+    // inside its FIFO; the disk-built metadata above would replace the live nativeFormLatch with a stale one.
+    // A resident session without a RemoteSync (Local/ZDR) has no live remote writer and takes the direct path.
+    if let Some(share_url) = share_through_resident_sync(agent, &request.session_id, &exported).await? {
+        if let Some(mut ctx) = trace_context {
+            ctx.gcs_config.gcs_prefix = None;
+            tokio::spawn(async move {
+                upload_session_metadata(&ctx, SessionMetadataType::Share).await;
+            });
+        }
+        return to_raw_response(&ShareSessionResponse { share_url });
+    }
+
     // Upload to backend and get share URL.
     // The `save_session_data` call may fail with 413 for very large sessions; that is acceptable because the data is already in cloud storage
     let client = BackendClient::new().with_auth_manager(agent.auth_manager.clone());
@@ -119,6 +132,45 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
 
     let response = ShareSessionResponse { share_url };
     to_raw_response(&response)
+}
+
+/// `Ok(None)`: not resident, or resident without a RemoteSync; the caller shares directly.
+async fn share_through_resident_sync(
+    agent: &MvpAgent,
+    session_id: &str,
+    exported: &ExportedSession,
+) -> Result<Option<String>, acp::Error> {
+    let Some(handle) = agent.resident_handle(&acp::SessionId::new(session_id.to_owned())) else {
+        return Ok(None);
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if handle
+        .persistence_tx
+        .send(crate::session::persistence::PersistenceMsg::ShareToBackend {
+            messages: exported.messages.clone(),
+            respond_to: tx,
+        })
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let Ok(Some(synced)) = rx.await else {
+        return Ok(None);
+    };
+    let share_error = |e: String| {
+        tracing::error!(error = %e, "Failed to share session with backend");
+        acp::Error::internal_error().data(format!("Failed to share session: {}", e))
+    };
+    synced
+        .await
+        .map_err(|_| share_error("writeback sync task has stopped".to_owned()))?
+        .map_err(share_error)?;
+    let client = BackendClient::new().with_auth_manager(agent.auth_manager.clone());
+    let link = client
+        .create_share_link(session_id)
+        .await
+        .map_err(|e| share_error(e.to_string()))?;
+    Ok(Some(crate::remote::client::share_url(&link.permission_id)))
 }
 
 /// Upload session messages to cloud storage via signed URL (best-effort).
