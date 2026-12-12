@@ -27,9 +27,10 @@ const EXIT_WAIT_SLACK: Duration = Duration::from_secs(10);
 /// The registration is one `PUT /sessions/{id}` through the backend client, so it ends within the longest the client
 /// can take: each attempt is capped by `DEFAULT_TIMEOUT` (client.rs, per request in `send_with_auth`), the auth retry
 /// middleware attempts the request `1 + AUTH_RETRY_MAX_RETRIES` times (xai-grok-http `with_auth_retry`), and the
-/// connect timeout is `CONNECT_TIMEOUT` (client.rs). Auth resolution (`resolve_auth`, client.rs) has no timeout of its
-/// own and is not counted; if it stalls, this bound expires and the task exits with a warning (the documented
-/// `LRS_res_forkRegTimeout` residual). 2 x 30s + 10s + 10s slack = 80s.
+/// connect timeout is `CONNECT_TIMEOUT` (client.rs). Auth resolution (`auth_header_map().await` at the top of
+/// `send_with_auth`, client.rs) runs before that per-request timeout is attached and has no timeout of its own, so it is
+/// not part of the derivation; this is a wall-clock bound on the whole registration future, and if a hung token refresh
+/// stalls it, the wait expires and the task exits with a warning (the documented `LRS_res_forkRegTimeout` residual). 2 x 30s + 10s + 10s slack = 80s.
 pub(crate) const EXIT_WAIT: Duration = Duration::from_secs(
     (1 + xai_grok_http::AUTH_RETRY_MAX_RETRIES as u64)
         * crate::remote::client::DEFAULT_TIMEOUT.as_secs()
