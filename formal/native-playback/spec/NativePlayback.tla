@@ -63,7 +63,7 @@
 EXTENDS Naturals
 
 CONSTANTS MODE, CUT, HISTMODEL, INACTIVE_PROJECT, COMPACT_DROPS_CLI, MaxTurns, SIDEARM, RESUME, COMPACT_RELEASE, PULLSRC, DERIVE,
-          STORE, DERIVE_PERSIST, LEGACY_OWES
+          STORE, DERIVE_PERSIST, LEGACY_OWES, OVERLATCH
 ASSUME MODE \in {"constInactive", "constSelected", "perRow"}
 ASSUME CUT \in {"leave", "rewrite", "refuse", "demote"}
 ASSUME HISTMODEL \in {"split", "whole"}
@@ -103,6 +103,11 @@ ASSUME DERIVE_PERSIST \in BOOLEAN
 \*   pull before the child's first load_light reaches Selected; the same holds for any unopened legacy session. FALSE for every cfg
 \*   except NP_neg_forkLegacyUnopened{,_demote}.
 ASSUME LEGACY_OWES \in BOOLEAN
+\* OVERLATCH (v8, PROVISIONAL @726a9b94, ruling R-8.1a): only the live session authors the latch; a dormant writer carries the
+\*   remote latch verbatim (remote/latch_carry.rs:27-54), so the remote may hold a stale Some(true) the live session no longer
+\*   holds (stored = "over"). A Pull adopts it (pull.rs:157-168). R-8.1a says over-latching costs only W_NoForcedInactive;
+\*   NP_over_* checks every NP property with it on. FALSE in every other cfg (state counts unchanged).
+ASSUME OVERLATCH \in BOOLEAN
 
 Backends == {"msgs", "resp", "cc"}
 Rows == [b : Backends, sst : BOOLEAN]
@@ -129,7 +134,7 @@ TypeOK ==
   /\ {demoted, everDemoted, reentered, flipped} \subseteq BOOLEAN
   /\ srvEnc \in {"none", "raw", "d2"} /\ turns \in 0..MaxTurns
   /\ {latched, latchedSinceCut, forced, escaped, latchedEver, cutSinceLatch, released} \subseteq BOOLEAN
-  /\ stored \in {"ok", "none"}
+  /\ stored \in {"ok", "none", "over"}
 
 Init ==
   /\ row \in Rows /\ lastB = "none" /\ hist = {} /\ lastMode = "none" /\ lastOut = "none" /\ send = NoSend
@@ -195,14 +200,17 @@ Compact ==
 \* RESUME = "carry", the same as an ordinary session pull.
 \* The ghosts are NOT touched: the pulled copy is the same (or the inheriting, ruling 9) session.
 Pull ==
-  LET carried == RESUME = "carry" /\ PULLSRC \in {"session", "forkCarry"} /\ stored = "ok" IN
+  LET carried == RESUME = "carry" /\ PULLSRC \in {"session", "forkCarry"} /\ stored \in {"ok", "over"} IN
   /\ hist' = {}
-  /\ latched' = IF carried THEN latched ELSE FALSE
+  /\ latched' = IF carried THEN (latched \/ stored = "over") ELSE FALSE
   \* explicit store: the pulled summary holds the remote latch only if the remote had one ("ok"); otherwise None
   /\ stored' = IF STORE = "live" THEN stored ELSE IF carried THEN "ok" ELSE "none"
-  /\ latchedSinceCut' = (latchedSinceCut \/ (LEGACY_OWES /\ stored = "none" /\ hist # {} /\ ~latched))
+  \* v8 OVERLATCH: adopting a stale-true remote latch is a latch set from here on (owed until a cut); only reachable via "over"
+  /\ latchedSinceCut' = (latchedSinceCut \/ (LEGACY_OWES /\ stored = "none" /\ hist # {} /\ ~latched) \/ (latched' /\ ~latched))
+  /\ latchedEver' = (latchedEver \/ latched')
+  /\ cutSinceLatch' = (cutSinceLatch /\ ~(latched' /\ ~latched))
   /\ UNCHANGED <<row, lastB, lastMode, lastOut, send, demoted, everDemoted, reentered, srvEnc, flipped, turns, side,
-                 forced, escaped, latchedEver, cutSinceLatch, released>>
+                 forced, escaped, released>>
 
 \* LocalResume: chat_history is kept, so hist is unchanged. The summary latch is restored (a stutter); with DERIVE
 \* a summary with no latch (pre-port, or re-pull over a local Discovery cache) derives it from hist
@@ -216,7 +224,8 @@ LocalResume ==
        THEN /\ \/ latched' = latched
                \/ DERIVE /\ hist # {} /\ latched' = TRUE
             /\ stored' = stored
-       ELSE /\ latched' = IF stored = "ok" THEN latched ELSE hist # {}
+       \* "over" is a remote-only value: the local summary still holds the live latch
+       ELSE /\ latched' = IF stored \in {"ok", "over"} THEN latched ELSE hist # {}
             \* load_light stores and pushes a derived latch only when it is set (`.filter(d2_sent_since_cut)`), so a derive over no Discovery leaves None
             /\ stored' = IF stored = "none" /\ DERIVE_PERSIST /\ hist # {} THEN "ok" ELSE stored
   /\ latchedSinceCut' = (latchedSinceCut \/ latched')
@@ -289,7 +298,14 @@ SideCall ==
                  srvEnc, flipped, turns, latched, latchedSinceCut, forced, escaped,
                  latchedEver, cutSinceLatch, released, stored>>
 
-Next == Turn \/ Switch \/ Compact \/ SideCall \/ Pull \/ LocalResume
+\* v8 OVERLATCH: a dormant writer carries a stale-true remote latch verbatim while the live latch is clear. It stays until the
+\* next live latch write (over-approximation: the code's next flush would already repair it)
+OverLatch ==
+  /\ OVERLATCH /\ STORE = "explicit" /\ ~latched /\ stored' = "over"
+  /\ UNCHANGED <<row, lastB, hist, lastMode, lastOut, send, demoted, everDemoted, reentered, srvEnc, flipped, turns, side,
+                 latched, latchedSinceCut, forced, escaped, latchedEver, cutSinceLatch, released>>
+
+Next == Turn \/ Switch \/ Compact \/ SideCall \/ Pull \/ LocalResume \/ OverLatch
 Spec == Init /\ [][Next]_vars
 
 \* ---- switch_projection / 11-25 -----------------------------------------------

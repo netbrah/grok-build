@@ -48,14 +48,14 @@ NPI = ["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive", "F2Safe", "NoM
 # NP_XTRA (kpih pr75 v3, ruling 8.1): checked on every NP shape
 NP_XTRA = ["LatchHoldsUntilCut", "W_NoForcedInactive", "W_NoReleaseAfterCut", "NoSilentLatchLoss", "W_NoLatchedEmptyHist"]
 # COMPACT_RELEASE (pr75 v4) follows comp: on in every shape that compacts, off in the no-compaction shapes
-def np_(tag, mode, cut, hm="split", proj="TRUE", comp="TRUE", mt=4, invs=NPI, side="off", resume="carry", pullsrc="session", derive="TRUE", store="explicit", dpersist="TRUE", legacy="FALSE", hdr=None):
+def np_(tag, mode, cut, hm="split", proj="TRUE", comp="TRUE", mt=4, invs=NPI, side="off", resume="carry", pullsrc="session", derive="TRUE", store="explicit", dpersist="TRUE", legacy="FALSE", over="FALSE", hdr=None):
     for inv in list(invs) + [x for x in NP_XTRA if x not in invs]:
         w(f"NP_{tag}__{inv}", [("MODE", f'"{mode}"'), ("CUT", f'"{cut}"'), ("HISTMODEL", f'"{hm}"'),
           ("INACTIVE_PROJECT", proj), ("COMPACT_DROPS_CLI", comp), ("MaxTurns", mt), ("SIDEARM", f'"{side}"'),
           ("RESUME", f'"{resume}"'),
           ("COMPACT_RELEASE", comp),
           ("PULLSRC", f'"{pullsrc}"'), ("DERIVE", derive),
-          ("STORE", f'"{store}"'), ("DERIVE_PERSIST", dpersist), ("LEGACY_OWES", legacy)],
+          ("STORE", f'"{store}"'), ("DERIVE_PERSIST", dpersist), ("LEGACY_OWES", legacy), ("OVERLATCH", over)],
           ["TypeOK", inv], hdr=hdr)
 for cut in ["leave", "rewrite", "refuse", "demote"]:
     np_(f"perRow_{cut}", "perRow", cut)
@@ -96,6 +96,14 @@ np_("neg_forkLegacyUnopened", "perRow", "leave", invs=["W_NoReentry"], pullsrc="
     hdr="known residual in post-C3c code: fork of a never-reopened legacy session copies a None latch (copy.rs:596-601) and registers it None (fork.rs:175-194); a pull before the child's first load_light (persistence.rs:3547-3561) drops the owed latch; LEGACY_OWES=TRUE; V pin, not a fix")
 np_("neg_forkLegacyUnopened_demote", "perRow", "demote", invs=["W_NoReentry"], pullsrc="forkCarry", legacy="TRUE",
     hdr="known residual in post-C3c code: fork of a never-reopened legacy session copies a None latch (copy.rs:596-601) and registers it None (fork.rs:175-194); a pull before the child's first load_light (persistence.rs:3547-3561) drops the owed latch; LEGACY_OWES=TRUE; V pin, not a fix")
+# v8 (PROVISIONAL @726a9b94, pending EL's dormant-share change): ruling R-8.1a. A dormant writer carries the remote latch
+# verbatim (remote/latch_carry.rs:27-54), so a stale Some(true) can outlive the live clear; over-latching may cost only
+# W_NoForcedInactive. Every NP property on each perRow cut with OVERLATCH on; diff against the perRow_* rows.
+for cut in ["leave", "rewrite", "refuse", "demote"]:
+    np_(f"over_perRow_{cut}", "perRow", cut, over="TRUE",
+        hdr="PROVISIONAL v8 @726a9b94: R-8.1a over-latching (dormant writer carries a stale-true remote latch verbatim); OVERLATCH=TRUE")
+np_("over_perRow_demote_nocompact", "perRow", "demote", comp="FALSE", invs=["F2Safe", "W_NoReentry", "W_NoDemote"], over="TRUE",
+    hdr="PROVISIONAL v8 @726a9b94: R-8.1a over-latching, no compaction; OVERLATCH=TRUE")
 np_("perRow_demote_big", "perRow", "demote", mt=6, invs=["F2Safe", "MB_NoWireStaged", "SelectedOnlyMessages"])
 np_("constSelected_leave", "constSelected", "leave", invs=["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive"])
 np_("constInactive_leave", "constInactive", "leave", invs=["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive", "F2Safe", "W_NoCliHist"])
@@ -323,3 +331,32 @@ for f3, f3n in [("FALSE", "strict"), ("TRUE", "fam3")]:
        h1="TRUE", side="TRUE", fam3=f3, pol="nextSend", pend="impl", sidehook="TRUE", invs=Q3I)
 
 print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
+
+# ---- LatchReplace (LRS): pr75 v8, PROVISIONAL @726a9b94 (pending EL's dormant-share change) --------------------
+# who may write the backend nativeFormLatch under replace semantics: R-8.1a dormant carry, R1 resident share, P1 raw, D1 retry/overlay
+LRB = dict(DORM='"carry"', SHARE='"actor"', P1='"raw"', D1='"fix"', FAIL="TRUE", STICKY="FALSE", RESTARTLOSS="FALSE",
+           OVER="FALSE", LAG="FALSE")
+def lr_(tag, invs, hdr, **kw):
+    c = dict(LRB); c.update(kw)
+    for inv in invs:
+        w(f"LRS_{tag}__{inv}", list(c.items()), ["TypeOK", inv], hdr=hdr)
+LRG = ["LatchHoldsUntilCut", "NoSilentLatchLoss", "RawKept", "SharePostsOnce"]
+LRC = "PROVISIONAL v8: code shape at 726a9b94 (R-8.1a carry, R1 actor share, P1 raw, D1 retry+overlay)"
+lr_("code", LRG + ["W_NoForcedInactive", "W_NoOverForced", "W_NoRawRemote", "W_NoShare"], LRC)
+lr_("codeSticky", LRG + ["W_NoUpgradeOwingDisk"], LRC + "; D1 retry may fail too", STICKY="TRUE")
+lr_("over", LRG + ["W_NoForcedInactive", "W_NoOverForced"],
+    "PROVISIONAL v8: R-8.1a over-latching (a stale-true remote carried verbatim) costs only the forced-Inactive witnesses", OVER="TRUE")
+lr_("res_dormRace", ["LatchHoldsUntilCut", "W_NoRaceInFlight"],
+    "PROVISIONAL v8: KNOWN RESIDUAL in 726a9b94, not gated: cross-machine GET-to-POST race of the dormant latch carry (latch_carry.rs:6-7)", DORM='"race"')
+lr_("mut_dormDisk", ["LatchHoldsUntilCut", "RawKept"], "PROVISIONAL v8: model of pre-8b949531 code (dormant writer posts its disk latch)", DORM='"disk"')
+lr_("mut_shareDisk", ["LatchHoldsUntilCut", "SharePostsOnce"],
+    "PROVISIONAL v8: model of pre-c2a7d066 code (resident share posts the disk summary directly)", SHARE='"disk"')
+lr_("mut_p1Drop", ["RawKept"], "PROVISIONAL v8: model of pre-8ff127bc code (malformed remote latch dropped to None)", P1='"drop"')
+lr_("mut_d1None", ["LatchHoldsUntilCut"], "PROVISIONAL v8: model of pre-726a9b94 code (failed latch disk write forgotten)", D1='"none"')
+lr_("mut_d1NoRetry", ["LatchHoldsUntilCut"], "PROVISIONAL v8: mutant, D1 without the flush_pending retry", D1='"noRetry"')
+lr_("mut_d1NoOverlay", ["LatchHoldsUntilCut"], "PROVISIONAL v8: mutant, D1 without the upgrade_to_writeback overlay (retry may fail)",
+    D1='"noOverlay"', STICKY="TRUE")
+lr_("res_d1RestartLoss", ["LatchHoldsUntilCut"],
+    "PROVISIONAL v8: RESIDUAL in 726a9b94: unp is in memory; a restart after the exit retry also failed reads the stale disk",
+    STICKY="TRUE", RESTARTLOSS="TRUE")
+lr_("ref_lag", ["LatchHoldsUntilCut"], "PROVISIONAL v8: v7 known residual reference (pull inside the async push window)", LAG="TRUE")
