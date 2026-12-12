@@ -2311,6 +2311,8 @@ impl SessionPersistence {
         // The constructors fire the t=0 touch, so this starts at now().
         let mut last_worktree_touch = std::time::Instant::now();
         while let Some(msg) = self.rx.recv().await {
+            #[cfg(test)]
+            actor_pause::maybe_pause(&self.info.id.to_string(), &msg).await;
             if last_worktree_touch.elapsed() >= WORKTREE_TOUCH_INTERVAL {
                 last_worktree_touch = std::time::Instant::now();
                 // Detached on purpose: opportunistic refresh, no ordering need.
@@ -3728,6 +3730,10 @@ fn classify_remote_delete(
         Err(e) => Err(DeleteSessionError::Remote(e)),
     }
 }
+
+#[cfg(test)]
+#[path = "persistence_actor_pause.rs"]
+pub(crate) mod actor_pause;
 
 #[cfg(test)]
 #[path = "persistence_tests.rs"]

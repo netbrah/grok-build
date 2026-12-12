@@ -1219,6 +1219,42 @@ mod tests {
         sessions: std::collections::HashMap<String, StoredMockSession>,
         save_calls: Vec<RecordedSaveCall>,
         upsert_calls: Vec<RecordedUpsertCall>,
+        holds: std::collections::HashMap<(MockRoute, String), MockHold>,
+    }
+
+    /// A backend write route the latch replace-safety tests can hold.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum MockRoute {
+        /// PUT /sessions/{id}
+        Upsert,
+        /// POST /sessions/{id}/data
+        Save,
+    }
+
+    /// Parks the first request on one route for one session until released; later requests on that route pass
+    /// straight through (and are counted). The parked request is recorded and applied only after release, so it
+    /// lands after anything that arrived while it was parked.
+    struct MockHold {
+        gate: std::sync::Arc<tokio::sync::Semaphore>,
+        arrived: usize,
+    }
+
+    async fn pass_mock_hold(state: &MockBackendState, route: MockRoute, id: &str) {
+        let gate = {
+            let mut inner = state.inner.lock().unwrap();
+            inner
+                .holds
+                .get_mut(&(route, id.to_owned()))
+                .and_then(|hold| {
+                    hold.arrived += 1;
+                    (hold.arrived == 1).then(|| hold.gate.clone())
+                })
+        };
+        if let Some(gate) = gate {
+            state.notify.notify_waiters();
+            // release() closes the semaphore, which fails the acquire and lets the request through.
+            let _ = gate.acquire().await;
+        }
     }
 
     #[derive(Clone, Default)]
@@ -1244,6 +1280,7 @@ mod tests {
         axum::extract::State(state): axum::extract::State<MockBackendState>,
         axum::Json(req): axum::Json<crate::remote::client::UpsertSessionRequest>,
     ) -> axum::http::StatusCode {
+        pass_mock_hold(&state, MockRoute::Upsert, &id).await;
         {
             let mut inner = state.inner.lock().unwrap();
             inner.upsert_calls.push(RecordedUpsertCall {
@@ -1301,6 +1338,7 @@ mod tests {
         axum::extract::State(state): axum::extract::State<MockBackendState>,
         axum::Json(req): axum::Json<crate::remote::client::SaveDataRequest>,
     ) -> axum::http::StatusCode {
+        pass_mock_hold(&state, MockRoute::Save, &id).await;
         {
             let mut inner = state.inner.lock().unwrap();
             inner.save_calls.push(RecordedSaveCall {
@@ -1493,6 +1531,101 @@ mod tests {
                         .or_else(|| m.get("native_form_latch"))
                         .cloned()
                 })
+        }
+
+        fn hold(&self, route: MockRoute, session_id: &str) {
+            self.state.inner.lock().unwrap().holds.insert(
+                (route, session_id.to_owned()),
+                MockHold {
+                    gate: std::sync::Arc::new(tokio::sync::Semaphore::new(0)),
+                    arrived: 0,
+                },
+            );
+        }
+
+        fn release(&self, route: MockRoute, session_id: &str) {
+            let hold = self
+                .state
+                .inner
+                .lock()
+                .unwrap()
+                .holds
+                .remove(&(route, session_id.to_owned()));
+            if let Some(hold) = hold {
+                hold.gate.close();
+            }
+        }
+
+        /// Stores remote metadata for `session_id` as if an earlier writer had put it there.
+        fn seed(&self, session_id: &str, metadata: serde_json::Value) {
+            let mut inner = self.state.inner.lock().unwrap();
+            let entry = inner.sessions.entry(session_id.to_owned()).or_default();
+            entry.info = Some(crate::remote::client::SessionInfo {
+                session_id: session_id.to_owned(),
+                title: None,
+                cwd: metadata.get("cwd").and_then(|v| v.as_str()).map(str::to_owned),
+                status: Some("active".into()),
+                created_at: None,
+                updated_at: None,
+                metadata: Some(metadata),
+            });
+        }
+
+        fn upsert_count(&self, session_id: &str) -> usize {
+            self.state
+                .inner
+                .lock()
+                .unwrap()
+                .upsert_calls
+                .iter()
+                .filter(|c| c.session_id == session_id)
+                .count()
+        }
+
+        fn save_count(&self, session_id: &str) -> usize {
+            self.state
+                .inner
+                .lock()
+                .unwrap()
+                .save_calls
+                .iter()
+                .filter(|c| c.session_id == session_id)
+                .count()
+        }
+
+        fn hold_arrivals(&self, route: MockRoute, session_id: &str) -> usize {
+            self.state
+                .inner
+                .lock()
+                .unwrap()
+                .holds
+                .get(&(route, session_id.to_owned()))
+                .map_or(0, |hold| hold.arrived)
+        }
+
+        /// Waits until `ready` holds or `within` passes; returns whether it held.
+        async fn wait_until(
+            &self,
+            within: std::time::Duration,
+            ready: impl Fn(&Self) -> bool,
+        ) -> bool {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let notified = self.state.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if ready(self) {
+                    return true;
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return ready(self);
+                }
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(remaining.min(std::time::Duration::from_millis(50))) => {}
+                }
+            }
         }
 
         fn stored_latch(&self, session_id: &str) -> Option<serde_json::Value> {
@@ -3105,5 +3238,61 @@ mod tests {
                 });
             });
         });
+    }
+
+    /// Harness pin for the latch replace-safety tests: seeded metadata is served back, a held upsert is not
+    /// applied until release, and on release it replaces the stored metadata (the live backend's semantics).
+    #[tokio::test]
+    async fn latch_safety_harness_mock_hold_release_and_seed() {
+        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
+        use crate::session::export::ExportedMetadata;
+
+        let mock = MockBackendServer::start().await;
+        let auth_dir = tempfile::tempdir().unwrap();
+        let client = crate::remote::BackendClient::with_base_url(mock.url())
+            .with_auth_manager(pull_latch_helpers::writeback_test_auth_manager(auth_dir.path()));
+        let id = "latch-safety-harness-mock";
+        let seeded = serde_json::json!({ "d2_sent_since_cut": true, "thinking_cut_after_item": 7 });
+        mock.seed(
+            id,
+            serde_json::json!({ "cwd": "/tmp", "nativeFormLatch": seeded.clone() }),
+        );
+        let loaded = client.load_session_data(id).await.expect("seeded session loads");
+        assert_eq!(
+            loaded
+                .session
+                .and_then(|s| s.metadata)
+                .and_then(|m| m.get("nativeFormLatch").cloned()),
+            Some(seeded.clone())
+        );
+
+        let replacement: ExportedMetadata = serde_json::from_value(serde_json::json!({
+            "cwd": "/tmp",
+            "nativeFormLatch": { "d2_sent_since_cut": false },
+        }))
+        .unwrap();
+        mock.hold(MockRoute::Upsert, id);
+        let held_put = client.upsert_session(id, &replacement, "ag1.000001");
+        let observe = async {
+            assert!(
+                mock.wait_until(std::time::Duration::from_secs(5), |m| {
+                    m.hold_arrivals(MockRoute::Upsert, id) == 1
+                })
+                .await,
+                "held upsert must reach the mock"
+            );
+            assert_eq!(mock.upsert_count(id), 0, "a held upsert is not recorded yet");
+            assert_eq!(mock.stored_latch(id), Some(seeded.clone()));
+            mock.release(MockRoute::Upsert, id);
+        };
+        let (put, ()) = tokio::join!(held_put, observe);
+        put.expect("released upsert succeeds");
+        assert_eq!(mock.upsert_count(id), 1);
+        assert_eq!(mock.save_count(id), 0);
+        assert_eq!(
+            mock.stored_latch(id),
+            Some(serde_json::json!({ "d2_sent_since_cut": false })),
+            "the released upsert replaces the stored latch"
+        );
     }
 }
