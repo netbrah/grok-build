@@ -3203,24 +3203,27 @@ async fn latch_safety_m1_superseded_sync_omits_metadata_for_every_drained_kind()
         mock.release(crate::remote::pull::tests::MockRoute::Upsert, &child_id);
         assert!(
             mock.wait_until(std::time::Duration::from_secs(5), |m| {
-                m.raw_upsert_bodies(&child_id).len() >= upserts_before + 2
+                m.raw_upsert_bodies(&child_id).len() >= upserts_before + 1
             })
             .await,
-            "the late fork PUT and the superseded task's re-upsert must both be recorded"
+            "the late fork PUT must be recorded"
         );
+        // Quiet period: lets a superseded re-upsert land if the task still sends one.
         let _ = mock
-            .wait_until(std::time::Duration::from_millis(300), |_| false)
+            .wait_until(std::time::Duration::from_millis(1500), |_| false)
             .await;
         let bodies = mock.raw_upsert_bodies(&child_id);
-        let reupsert = bodies.last().cloned().unwrap();
         println!(
-            "LATCH_SAFETY_M1_{tag} upserts={} stored={:?} last={reupsert}",
+            "LATCH_SAFETY_M1_{tag} upserts={} before_release={upserts_before} stored={:?}",
             bodies.len(),
             mock.stored_latch(&child_id)
         );
-        assert!(
-            reupsert["session"].get("metadata").is_none(),
-            "{tag}: a superseded task's late fork re-upsert must carry no metadata key: {reupsert}"
+        // S-m1-1: the superseded task skips its re-upsert, so only the late fork PUT follows the release.
+        assert_eq!(
+            bodies.len(),
+            upserts_before + 1,
+            "{tag}: a superseded task must not re-upsert after the late fork PUT: {:?}",
+            &bodies[upserts_before..]
         );
         drop(old_sync);
     }
