@@ -39,6 +39,12 @@ enum SyncMsg {
     SetModelId(String),
     SetAgentId(String),
     SetNativeFormLatch(crate::session::persistence::NativeFormLatch),
+    /// Resident share (latch replace-safety R1): the backend replaces metadata on every write, so the share's
+    /// upsert+save must carry this task's live metadata and run inside its FIFO, never a disk copy from outside.
+    Share {
+        messages: Vec<ExportedMessage>,
+        respond_to: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
 }
 
 #[derive(Clone)]
@@ -125,6 +131,21 @@ impl RemoteSync {
         latch: crate::session::persistence::NativeFormLatch,
     ) {
         let _ = self.tx.send(SyncMsg::SetNativeFormLatch(latch));
+    }
+}
+
+impl RemoteSync {
+    /// Shares through this task (see [`SyncMsg::Share`]); resolves after the upsert+save, `Err` if the task is gone.
+    pub(crate) fn share(
+        &self,
+        messages: Vec<ExportedMessage>,
+        respond_to: tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) {
+        if let Err(mpsc::error::SendError(SyncMsg::Share { respond_to, .. })) =
+            self.tx.send(SyncMsg::Share { messages, respond_to })
+        {
+            let _ = respond_to.send(Err("writeback sync task has stopped".to_owned()));
+        }
     }
 }
 
@@ -298,6 +319,33 @@ async fn sync_task(
                 {
                     tracing::warn!(?e, "Writeback: failed to sync agent_id to backend");
                 }
+            }
+            SyncMsg::Share {
+                messages,
+                respond_to,
+            } => {
+                metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                let result = match client
+                    .upsert_session(&session_id, &metadata, &agent_id())
+                    .await
+                {
+                    Err(e) => Err(e.to_string()),
+                    Ok(()) => match client
+                        .save_session_data(&session_id, &messages, Some(&metadata))
+                        .await
+                    {
+                        Ok(()) => Ok(()),
+                        // Same as BackendClient::share_session: a 413 is fine, the data already went to GCS
+                        Err(crate::remote::client::BackendError::RequestFailed {
+                            status: 413, ..
+                        }) => {
+                            tracing::warn!(session_id = %session_id, "Writeback: share save returned 413");
+                            Ok(())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    },
+                };
+                let _ = respond_to.send(result);
             }
             SyncMsg::SetNativeFormLatch(latch) => {
                 apply_native_form_latch(&mut metadata, latch);

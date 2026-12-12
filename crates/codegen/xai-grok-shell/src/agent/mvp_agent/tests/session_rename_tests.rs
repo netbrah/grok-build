@@ -860,7 +860,7 @@ async fn reset_already_auto_is_idempotent_and_skips_persistence_msg() {
 }
 
 /// Latch replace-safety R1 fixture: a writeback agent whose resident session is driven by a stand-in persistence
-/// actor that forwards ManualTitleRenamed/ResetTitleToAuto to a real RemoteSync, exactly as persistence.rs does.
+/// actor that forwards ManualTitleRenamed/ResetTitleToAuto/ShareToBackend to a real RemoteSync, exactly as persistence.rs does.
 /// The RemoteSync holds the live latch; the disk summary holds a stale one (None). The backend is the loopback mock.
 struct LatchSafetyResident {
     agent: crate::agent::mvp_agent::MvpAgent,
@@ -925,6 +925,14 @@ async fn latch_safety_resident(info: &Info) -> LatchSafetyResident {
             match msg {
                 PersistenceMsg::ManualTitleRenamed(title) => actor_sync.set_manual_title(title),
                 PersistenceMsg::ResetTitleToAuto => actor_sync.clear_title(),
+                PersistenceMsg::ShareToBackend {
+                    messages,
+                    respond_to,
+                } => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    actor_sync.share(messages, tx);
+                    let _ = respond_to.send(Some(rx));
+                }
                 _ => {}
             }
         }
