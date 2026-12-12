@@ -457,7 +457,41 @@ thread_local! {
 
 #[cfg(test)]
 fn test_grok_home_override() -> Option<PathBuf> {
-    TEST_GROK_HOME_OVERRIDE.with(|slot| slot.borrow().clone())
+    let home = TEST_GROK_HOME_OVERRIDE.with(|slot| slot.borrow().clone());
+    if home.is_none() {
+        assert_seam_read_on_guard_thread("the grok home seam");
+    }
+    home
+}
+
+/// Thread name of the runtime the guarded C3 tests build (`pull_latch_helpers::guarded_current_thread_local`).
+/// tokio names that runtime's blocking-pool threads with it, so a seam read from `spawn_blocking` there is an off-thread read.
+#[cfg(test)]
+pub(crate) const TEST_GUARDED_RUNTIME_THREAD_NAME: &str = "kpu4-guarded-rt";
+
+/// The seams are thread-local: a read on another thread silently misses the guard and reaches the real grok home or backend.
+/// Panic instead when the read comes from a thread of a guarded test's runtime. Threads of other tests carry other names, so they are unaffected.
+#[cfg(test)]
+pub(crate) fn assert_seam_read_on_guard_thread(seam: &str) {
+    if std::thread::current().name() == Some(TEST_GUARDED_RUNTIME_THREAD_NAME) {
+        panic!(
+            "{seam} was read off the guard's thread (a blocking-pool thread of a guarded test runtime); resolve it on the calling thread"
+        );
+    }
+}
+
+/// The seams cannot follow a multi_thread runtime's workers, so refuse to arm a guard there.
+#[cfg(test)]
+pub(crate) fn assert_guard_runtime_is_current_thread(seam: &str) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        assert!(
+            !matches!(
+                handle.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            ),
+            "{seam} guard set on a multi_thread runtime: its worker threads would miss the thread-local override"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -469,6 +503,7 @@ pub(crate) struct TestGrokHomeGuard {
 #[cfg(test)]
 impl TestGrokHomeGuard {
     pub(crate) fn set(path: &Path) -> Self {
+        assert_guard_runtime_is_current_thread("the grok home seam");
         let prev =
             TEST_GROK_HOME_OVERRIDE.with(|slot| slot.borrow_mut().replace(path.to_path_buf()));
         Self {
