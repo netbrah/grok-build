@@ -9740,6 +9740,140 @@ mod tests {
         );
     }
 
+    /// n17 q5 (ii) widened A (apex HANDOFF-apex-n17-pending.md@bce1e73, formal Q5Wedge v3@663efc6):
+    /// an abandoned, terminal group is omitted under a results tail whose ids answer a newer
+    /// captured response or have no ledger entry (an uncaptured round). Ids of g's own or an older
+    /// response, an empty id, and malformed tails still refuse.
+    #[test]
+    fn n17_q5_widened_a_abandoned_terminal_admits_newer_and_uncaptured_results_tails() {
+        use crate::conversation::projection::NativeHistoryAction;
+        let source = NativeSource {
+            schema_version: 2,
+            lineage: "c2".into(),
+            source_revision: 1,
+            producing_bindings: Vec::new(),
+            responses: Vec::new(),
+            ordered_blocks: Vec::new(),
+            eligible_snapshots: Vec::new(),
+            older_sources: Vec::new(),
+        };
+        let call = json!({"type":"server_tool_use","id":"srvtoolu_c2","name":"tool_search_tool_regex","input":{}});
+        let item = super::super::tool_search::ToolSearchItem::from_wire(call).unwrap();
+        let shape = native_item_shape(&item, NativeIdAuthorship::Provider).unwrap();
+        let coordinate = NativeSourceCoordinate {
+            lineage: "c2".into(),
+            producing_binding: "c2-req".into(),
+            turn: 1,
+            item: 0,
+            response: 0,
+            block: 0,
+            submember: None,
+            occurrence: 0,
+        };
+        let group = NativeValidatedGroup {
+            record: NativeGroupRecord {
+                key: "c2".into(),
+                family: "Messages".into(),
+                execution: "server".into(),
+                origin_ref: NativeBlobRef {
+                    kind: "producing_binding".into(),
+                    byte_len: 2,
+                    digest: "ab".into(),
+                },
+                validated_join: None,
+                keyless_server_fifo: false,
+                members: vec![coordinate.clone()],
+                duplicate_observations: Vec::new(),
+                state: "AbandonedPending".into(),
+            },
+            state: NativeGroupState::AbandonedPending,
+            primary: vec![(coordinate, item, shape)],
+            accepted: true,
+        };
+        let mut source = source;
+        source.responses.push(NativeResponseBoundary {
+            occurrence: 0,
+            request: "c2-req".into(),
+            lease: 1,
+            attempt: 1,
+            continuation: 0,
+            provider_response_id: None,
+            source_stop_reason: Some("end_turn".into()),
+            block_start: 0,
+            block_end: 1,
+            stream_complete: true,
+            status: NativeResponseStatus::Accepted,
+        });
+        let mut ledger = NativeLedger::default();
+        ledger.lifecycle.terminal.insert(
+            "c2-req:1".into(),
+            NativeTerminalMarker {
+                outcome: NativeUnavailable::Incomplete,
+                last_accepted_response: Some(0),
+                observed_bytes: 1,
+                failed_block: None,
+            },
+        );
+        let waiting = |client: &str, response: u64, binding: &str, delivery: &str| NativeWaitingClient {
+            client_id: client.into(),
+            source: NativeSourceCoordinate {
+                lineage: "c2".into(),
+                producing_binding: binding.into(),
+                turn: 1,
+                item: 0,
+                response,
+                block: 1,
+                submember: None,
+                occurrence: 1,
+            },
+            result: None,
+            delivery: delivery.into(),
+        };
+        let results = |parts: Vec<Value>| NativePendingContext {
+            live_binding: None,
+            next: NativeNextInput::Results {
+                messages: vec![json!({"role": "user", "content": parts})],
+                client_outputs: Vec::new(),
+            },
+        };
+        let cancelled = json!({"type":"tool_result","tool_use_id":"toolu_c2","content":"Tool execution was cancelled by the user"});
+        let prompt = json!({"type":"text","text":"next prompt"});
+        let result = |id: &str| json!({"type":"tool_result","tool_use_id":id,"content":"ok"});
+        let omitted = |label: &str, ledger: &NativeLedger, context: &NativePendingContext| {
+            let outcome = native_pending_action(&group, &source, ledger, context);
+            println!("N17_Q5 {label}: {outcome:?}");
+            assert!(
+                matches!(outcome, Ok((NativeHistoryAction::OmitSendOnly, ref ids)) if ids.is_empty()),
+                "{label}: OmitSendOnly, got {outcome:?}"
+            );
+        };
+        let refused = |label: &str, ledger: &NativeLedger, context: &NativePendingContext| {
+            let outcome = native_pending_action(&group, &source, ledger, context);
+            println!("N17_Q5 {label}: {outcome:?}");
+            assert!(matches!(outcome, Err(NativeUnavailable::Incomplete)), "{label}: Err(Incomplete), got {outcome:?}");
+        };
+        // w1: a later client tool round of a newer captured response.
+        let mut newer = ledger.clone();
+        newer.lifecycle.waiting_clients.push(waiting("toolu_newer", 1, "c2-next", "Waiting"));
+        omitted("w1 newer response, results only", &newer, &results(vec![result("toolu_newer")]));
+        omitted("w1 newer response plus text", &newer, &results(vec![result("toolu_newer"), prompt.clone()]));
+        // uncaptured round: the id has no ledger entry at all.
+        omitted("uncaptured id", &ledger, &results(vec![result("toolu_uncaptured")]));
+        // still refused
+        let mut own = ledger.clone();
+        own.lifecycle.waiting_clients.push(waiting("toolu_own", 0, "c2-req", "Waiting"));
+        refused("an id of g's own response", &own, &results(vec![result("toolu_own")]));
+        refused("newer and own ids mixed", &{ let mut l = own.clone(); l.lifecycle.waiting_clients.push(waiting("toolu_newer", 1, "c2-next", "Waiting")); l }, &results(vec![result("toolu_newer"), result("toolu_own")]));
+        refused("an empty tool_use_id", &ledger, &results(vec![result("")]));
+        refused("text only", &ledger, &results(vec![prompt.clone()]));
+        refused("a non-text, non-result part", &newer, &results(vec![result("toolu_newer"), json!({"type":"image","source":{}})]));
+        refused("two messages", &newer, &NativePendingContext { live_binding: None, next: NativeNextInput::Results { messages: vec![json!({"role":"user","content":[result("toolu_newer")]}), json!({"role":"user","content":[prompt.clone()]})], client_outputs: Vec::new() } });
+        refused("an empty tail (o5b(1))", &newer, &NativePendingContext { live_binding: None, next: NativeNextInput::None });
+        let mut unterminated = newer.clone();
+        unterminated.lifecycle.terminal.clear();
+        refused("abandoned without a terminal marker", &unterminated, &results(vec![result("toolu_newer")]));
+    }
+
     /// kp-port-b c2 (add30 A(a)): the abandoned arm admits a `Results` tail only
     /// when every `tool_result` answers a client the ledger already closed
     /// (`Unavailable`) for the same response, plus text; anything else stays
