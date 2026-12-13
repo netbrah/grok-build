@@ -3695,7 +3695,7 @@ pub enum DeleteSessionError {
     /// Listing local summaries (to resolve the on-disk session dir) failed.
     #[error("failed to list sessions: {0}")]
     List(#[source] io::Error),
-    /// The remote (writeback) copy could not be deleted; local bits were left untouched so the operation can be retried.
+    /// The remote (writeback) copy could not be deleted (its data or its row); local bits were left untouched so the operation can be retried.
     #[error("failed to delete remote session data: {0}")]
     Remote(#[source] crate::remote::client::BackendError),
     /// The local on-disk session directory could not be removed.
@@ -3722,7 +3722,7 @@ impl SessionDeletion {
 }
 
 /// Idempotent: a session that is missing locally still succeeds.
-/// A remote `404` (copy already gone) is treated as success rather than an error.
+/// A remote `404` (copy already gone) on either remote call, the data or the row, is treated as success rather than an error.
 /// When `needs_remote` is set the remote delete runs *first* and is authoritative: only on its success (or a `404`) are the local bits removed.
 pub async fn delete_session_history(
     session_id: &str,
@@ -3797,14 +3797,20 @@ pub async fn delete_session_history(
 }
 
 /// Delete the remote copy of a session, reporting whether a remote copy was actually removed.
+/// The backend keeps the session row readable after `DELETE /sessions/{id}/data`, so a full delete clears the data first and then removes the row.
+/// Data first: if the row went first and the data call then failed, the data would be left with no row to find it by or retry from.
+/// Each call is classified on its own: a `404` on either means that part is already gone and the next step still runs (a data `404` must not skip the row, which is the orphan to remove).
+/// Any other error aborts at once, so a failure on the data call leaves the row alone and a retry redoes both calls.
 async fn delete_remote_session(
     client: &crate::remote::client::BackendClient,
     session_id: &str,
 ) -> Result<bool, DeleteSessionError> {
-    classify_remote_delete(client.delete_session_data(session_id).await)
+    let data_removed = classify_remote_delete(client.delete_session_data(session_id).await)?;
+    let row_removed = classify_remote_delete(client.delete_session_row(session_id).await)?;
+    Ok(data_removed || row_removed)
 }
 
-/// Classify a remote `delete_session_data` result, reporting whether a remote copy was actually removed.
+/// Classify the result of one remote delete call (`delete_session_data` or `delete_session_row`), reporting whether a remote copy was actually removed.
 /// A `2xx` means a copy was deleted (`Ok(true)`); a `404` means it was already gone so deletion stays idempotent (`Ok(false)`).
 /// Any other backend error aborts the delete (`Err`) so local bits are left untouched and it can be retried.
 fn classify_remote_delete(
