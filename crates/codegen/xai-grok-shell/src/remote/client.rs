@@ -658,10 +658,22 @@ impl BackendClient {
         Ok(share_response)
     }
 
+    /// `DELETE /sessions/{id}/data`: clears the stored messages only.
+    /// The backend answers 200 and leaves the session row readable, so a full delete must follow it with [`Self::delete_session_row`].
     pub(crate) async fn delete_session_data(&self, session_id: &str) -> Result<(), BackendError> {
-        let url = format!("{}/sessions/{}/data", self.base_url, session_id);
+        self.delete_ok(&format!("{}/sessions/{}/data", self.base_url, session_id))
+            .await
+    }
+
+    /// `DELETE /sessions/{id}`: removes the session row itself.
+    pub(crate) async fn delete_session_row(&self, session_id: &str) -> Result<(), BackendError> {
+        self.delete_ok(&format!("{}/sessions/{}", self.base_url, session_id))
+            .await
+    }
+
+    async fn delete_ok(&self, url: &str) -> Result<(), BackendError> {
         let response = self
-            .send_with_auth(self.reqwest_client.delete(&url))
+            .send_with_auth(self.reqwest_client.delete(url))
             .await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
