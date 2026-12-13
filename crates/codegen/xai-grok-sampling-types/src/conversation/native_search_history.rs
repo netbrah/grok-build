@@ -912,6 +912,53 @@ pub fn native_cancelled_results_tail(
     results > 0
 }
 
+/// n17 q5 option (ii), widened A (apex HANDOFF-apex-n17-pending.md@bce1e73, formal Q5Wedge
+/// v3@663efc6): a `Results` tail may cross an abandoned, terminal group when no `tool_result`
+/// id has a ledger waiting entry from `response` or an older response, so each id answers a
+/// newer captured response or an uncaptured round, never g's own response. One message, no
+/// client outputs, at least one result, every other part text. An empty id has no entry by
+/// construction and could answer g's own response, so it refuses (formal 663efc6 §2).
+pub fn native_later_results_tail(
+    response: u64,
+    ledger: &NativeLedger,
+    next: &NativeNextInput,
+) -> bool {
+    let NativeNextInput::Results {
+        messages,
+        client_outputs,
+    } = next
+    else {
+        return false;
+    };
+    if !client_outputs.is_empty() || messages.len() != 1 {
+        return false;
+    }
+    let Some(parts) = messages[0].get("content").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut results = 0usize;
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("tool_result") => {
+                let Some(id) = part.get("tool_use_id").and_then(Value::as_str) else {
+                    return false;
+                };
+                if id.is_empty()
+                    || ledger.lifecycle.waiting_clients.iter().any(|client| {
+                        client.client_id == id && client.source.response <= response
+                    })
+                {
+                    return false;
+                }
+                results += 1;
+            }
+            Some("text") => {}
+            _ => return false,
+        }
+    }
+    results > 0
+}
+
 pub(super) fn native_pending_action(
     group: &NativeValidatedGroup,
     source: &NativeSource,
@@ -938,7 +985,8 @@ pub(super) fn native_pending_action(
                     &call.0.producing_binding,
                     ledger,
                     &context.next,
-                ))
+                )
+                || native_later_results_tail(call.0.response, ledger, &context.next))
         {
             Ok((NativeHistoryAction::OmitSendOnly, Vec::new()))
         } else {
@@ -9999,14 +10047,27 @@ mod tests {
         refused("a Waiting id", &still_waiting, &results(vec![cancelled.clone(), prompt.clone()]));
         let mut other_response = ledger.clone();
         other_response.lifecycle.waiting_clients.push(waiting("toolu_c2", 7, "c2-req", "Unavailable"));
-        refused("an id from another response", &other_response, &results(vec![cancelled.clone(), prompt.clone()]));
+        // Ruling: apex q5 option (ii) @bce1e73 (øp "all yes", 2026-12-13): a newer response's id
+        // is admitted under widened A, so this oracle is inverted to OmitSendOnly.
+        let admitted = native_pending_action(&group, &source, &other_response, &results(vec![cancelled.clone(), prompt.clone()]));
+        assert!(
+            matches!(admitted, Ok((NativeHistoryAction::OmitSendOnly, _))),
+            "an id from a newer response gives OmitSendOnly under widened A: {admitted:?}"
+        );
         let mut other_binding = ledger.clone();
         other_binding.lifecycle.waiting_clients.push(waiting("toolu_c2", 0, "other-req", "Unavailable"));
         refused("an id from another binding", &other_binding, &results(vec![cancelled.clone(), prompt.clone()]));
-        refused(
-            "an unknown id",
+        // Ruling: apex q5 option (ii) @bce1e73 (øp "all yes", 2026-12-13): an id with no ledger
+        // entry is an uncaptured newer response's id, admitted under widened A (renamed, inverted).
+        let uncaptured = native_pending_action(
+            &group,
+            &source,
             &closed,
             &results(vec![json!({"type":"tool_result","tool_use_id":"toolu_real","content":"ok"}), prompt.clone()]),
+        );
+        assert!(
+            matches!(uncaptured, Ok((NativeHistoryAction::OmitSendOnly, _))),
+            "an uncaptured newer response's id gives OmitSendOnly under widened A: {uncaptured:?}"
         );
         refused("no tool_result part", &closed, &results(vec![prompt.clone()]));
         refused(
