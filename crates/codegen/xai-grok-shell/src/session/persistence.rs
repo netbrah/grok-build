@@ -3747,11 +3747,15 @@ pub async fn delete_session_history(
     // A genuine failure aborts before any local mutation so the row does not reappear
     // A `404` means the copy is already gone, so deletion stays idempotent and falls through to local cleanup
     let remote_removed = if needs_remote {
-        let result = crate::remote::client::BackendClient::new()
-            .with_auth_manager(auth_manager)
-            .delete_session_data(session_id)
-            .await;
-        classify_remote_delete(result)?
+        #[cfg(test)]
+        let client = match crate::remote::client::test_backend_base_url_override() {
+            Some(url) => crate::remote::client::BackendClient::with_base_url(url),
+            None => crate::remote::client::BackendClient::new(),
+        }
+        .with_auth_manager(auth_manager);
+        #[cfg(not(test))]
+        let client = crate::remote::client::BackendClient::new().with_auth_manager(auth_manager);
+        delete_remote_session(&client, session_id).await?
     } else {
         false
     };
@@ -3790,6 +3794,14 @@ pub async fn delete_session_history(
         local_removed,
         remote_removed,
     })
+}
+
+/// Delete the remote copy of a session, reporting whether a remote copy was actually removed.
+async fn delete_remote_session(
+    client: &crate::remote::client::BackendClient,
+    session_id: &str,
+) -> Result<bool, DeleteSessionError> {
+    classify_remote_delete(client.delete_session_data(session_id).await)
 }
 
 /// Classify a remote `delete_session_data` result, reporting whether a remote copy was actually removed.

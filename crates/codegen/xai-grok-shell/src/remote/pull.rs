@@ -1230,6 +1230,19 @@ pub(crate) mod tests {
         raw_upsert_bodies: Vec<(String, serde_json::Value)>,
         holds: std::collections::HashMap<(MockRoute, String), MockHold>,
         get_faults: std::collections::HashSet<String>,
+        /// Delete requests in arrival order, so a test can tell which routes a delete used and in what order.
+        delete_calls: Vec<(MockDeleteRoute, String)>,
+        /// A status to answer a delete route with instead of the real behavior; the call is still recorded.
+        delete_faults: std::collections::HashMap<(MockDeleteRoute, String), u16>,
+    }
+
+    /// A backend delete route the session-delete tests record and can fail.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) enum MockDeleteRoute {
+        /// DELETE /sessions/{id}/data: clears the messages and keeps the session row readable, as the live backend does.
+        Data,
+        /// DELETE /sessions/{id}: removes the session row.
+        Row,
     }
 
     /// A backend write route the latch replace-safety tests can hold.
@@ -1447,6 +1460,49 @@ pub(crate) mod tests {
         axum::http::StatusCode::OK
     }
 
+    fn mock_delete(state: &MockBackendState, route: MockDeleteRoute, id: &str) -> axum::http::StatusCode {
+        let status = {
+            let mut inner = state.inner.lock().unwrap();
+            inner.delete_calls.push((route, id.to_owned()));
+            if let Some(code) = inner.delete_faults.get(&(route, id.to_owned())) {
+                axum::http::StatusCode::from_u16(*code).expect("valid injected status")
+            } else {
+                match route {
+                    MockDeleteRoute::Data => match inner.sessions.get_mut(id) {
+                        Some(stored) => {
+                            stored.messages.clear();
+                            axum::http::StatusCode::OK
+                        }
+                        None => axum::http::StatusCode::NOT_FOUND,
+                    },
+                    MockDeleteRoute::Row => {
+                        if inner.sessions.remove(id).is_some() {
+                            axum::http::StatusCode::OK
+                        } else {
+                            axum::http::StatusCode::NOT_FOUND
+                        }
+                    }
+                }
+            }
+        };
+        state.notify.notify_waiters();
+        status
+    }
+
+    async fn mock_delete_session_data(
+        axum::extract::Path(id): axum::extract::Path<String>,
+        axum::extract::State(state): axum::extract::State<MockBackendState>,
+    ) -> axum::http::StatusCode {
+        mock_delete(&state, MockDeleteRoute::Data, &id)
+    }
+
+    async fn mock_delete_session_row(
+        axum::extract::Path(id): axum::extract::Path<String>,
+        axum::extract::State(state): axum::extract::State<MockBackendState>,
+    ) -> axum::http::StatusCode {
+        mock_delete(&state, MockDeleteRoute::Row, &id)
+    }
+
     async fn mock_load_session_data(
         axum::extract::Path(id): axum::extract::Path<String>,
         axum::extract::State(state): axum::extract::State<MockBackendState>,
@@ -1488,10 +1544,15 @@ pub(crate) mod tests {
         pub(crate) async fn start() -> Self {
             let state = MockBackendState::default();
             let app = axum::Router::new()
-                .route("/sessions/{id}", axum::routing::put(mock_upsert_session))
+                .route(
+                    "/sessions/{id}",
+                    axum::routing::put(mock_upsert_session).delete(mock_delete_session_row),
+                )
                 .route(
                     "/sessions/{id}/data",
-                    axum::routing::post(mock_save_session_data).get(mock_load_session_data),
+                    axum::routing::post(mock_save_session_data)
+                        .get(mock_load_session_data)
+                        .delete(mock_delete_session_data),
                 )
                 .route(
                     "/sessions/{id}/share",
@@ -1638,6 +1699,43 @@ pub(crate) mod tests {
                 updated_at: None,
                 metadata: Some(metadata),
             });
+        }
+
+        /// Answers one delete route for one session with `status` instead of its real behavior (`None` clears it).
+        pub(crate) fn fail_delete(&self, route: MockDeleteRoute, session_id: &str, status: Option<u16>) {
+            let mut inner = self.state.inner.lock().unwrap();
+            match status {
+                Some(code) => {
+                    inner.delete_faults.insert((route, session_id.to_owned()), code);
+                }
+                None => {
+                    inner.delete_faults.remove(&(route, session_id.to_owned()));
+                }
+            }
+        }
+
+        /// The delete routes hit for `session_id`, in arrival order.
+        pub(crate) fn delete_calls(&self, session_id: &str) -> Vec<MockDeleteRoute> {
+            self.state
+                .inner
+                .lock()
+                .unwrap()
+                .delete_calls
+                .iter()
+                .filter(|(_, id)| id == session_id)
+                .map(|(route, _)| *route)
+                .collect()
+        }
+
+        /// Whether `GET /sessions/{id}/data` would still find the session row.
+        pub(crate) fn row_readable(&self, session_id: &str) -> bool {
+            self.state
+                .inner
+                .lock()
+                .unwrap()
+                .sessions
+                .get(session_id)
+                .is_some_and(|stored| stored.info.is_some())
         }
 
         pub(crate) fn upsert_count(&self, session_id: &str) -> usize {
