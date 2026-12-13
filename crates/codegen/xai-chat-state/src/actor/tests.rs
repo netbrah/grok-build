@@ -17517,6 +17517,39 @@ fn kpih_spawn(
     (handle, token)
 }
 
+/// What a reopen of a written-but-unacked capture leaves (R-n17-k1): the boot reject pass wrote
+/// one more generation, the record is `Rejected` with the Rejected-arm effects, and memory
+/// equals disk.
+fn kpih_assert_boot_rejected(
+    reopened: &ChatStateActor,
+    disk: &KpbDisk,
+    landed: Option<u64>,
+    request: &str,
+) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let on_disk = kpih_stored_generation(disk);
+    assert_eq!(on_disk, landed.map(|g| g + 1), "the reopen wrote exactly one reject generation");
+    assert_eq!(
+        reopened.state.native.checkpoint.as_ref().map(|c| c.record.generation),
+        on_disk,
+        "memory equals disk after the reject"
+    );
+    assert_eq!(reopened.state.native.unavailable, None);
+    assert_eq!(n17p_resolutions(disk), vec!["Rejected".to_string()]);
+    let stored = disk.checkpoint.lock().unwrap().clone().unwrap();
+    let marker = stored
+        .ledger
+        .lifecycle
+        .terminal
+        .get(&format!("{request}:1"))
+        .expect("a Cancelled terminal marker for the rejected attempt");
+    assert_eq!(marker.outcome, NativeUnavailable::Cancelled);
+    assert_eq!(stored.ledger.lifecycle.exchanges.get(request).map(String::as_str), Some("Terminal"));
+    // This fixture's attempt group is already `Completed`, so there is no LivePending group
+    // for the reject to turn into AbandonedPending; it must stay Completed, never LivePending.
+    assert_eq!(n17p_group_states(disk), vec!["Completed".to_string()]);
+}
+
 /// Stall the accepted attempt's capture write past the capture limit (shortened from 30 s to
 /// 300 ms by the test hook) and check what the user sees and what the disk holds.
 /// `written` selects the disk's side of the stall: the write never reached the disk, or it
@@ -17636,20 +17669,31 @@ async fn kpih_capture_write_stall_leg(written: bool) {
         Some("mock"),
         "written={written}: the reopened session reads its lineage"
     );
-    assert_eq!(
-        reopened
-            .state
-            .native
-            .checkpoint
-            .as_ref()
-            .map(|c| c.record.generation),
-        after,
-        "written={written}: the reopened session loads exactly what is on disk"
-    );
-    assert_eq!(
-        reopened.state.native.unavailable, None,
-        "written={written}: the reopen loads cleanly"
-    );
+    if written {
+        // R-n17-k1: the write landed unacked, so the record is an owner-less Pending primary
+        // and the boot reject pass resolves it.
+        kpih_assert_boot_rejected(&reopened, &disk, after, request);
+    } else {
+        assert_eq!(
+            reopened
+                .state
+                .native
+                .checkpoint
+                .as_ref()
+                .map(|c| c.record.generation),
+            after,
+            "written={written}: the reopened session loads exactly what is on disk"
+        );
+        assert_eq!(
+            kpih_stored_generation(&disk),
+            after,
+            "written={written}: nothing is Pending, so the reopen writes nothing"
+        );
+        assert_eq!(
+            reopened.state.native.unavailable, None,
+            "written={written}: the reopen loads cleanly"
+        );
+    }
 }
 
 #[tokio::test]
@@ -18254,18 +18298,11 @@ async fn kpih_released_capture_write_leaves_disk_ahead_of_an_unavailable_actor()
     // Reopen: the generation on disk loads, and the session is available.
     let history = disk.history.lock().unwrap().clone();
     let reopened = kpb_actor_with(history, &disk, test_config()).await;
-    assert_eq!(
-        reopened
-            .state
-            .native
-            .checkpoint
-            .as_ref()
-            .map(|c| c.record.generation),
-        landed
-    );
-    assert_eq!(reopened.state.native.unavailable, None);
+    // R-n17-k1: the landed capture is an owner-less Pending primary; the reopen rejects it.
+    kpih_assert_boot_rejected(&reopened, &disk, landed, "kpih-held");
+    let rejected = kpih_stored_generation(&disk);
 
-    // A fresh actor's first append writes the next generation against the landed one.
+    // A fresh actor's first append writes the next generation against the rejected one.
     let (fresh, fresh_token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
     let lease = fresh
         .begin_native_primary_capture("mock".into(), "kpih-fresh".into(), 1, None)
@@ -18284,11 +18321,11 @@ async fn kpih_released_capture_write_leaves_disk_ahead_of_an_unavailable_actor()
             applied,
             Ok(crate::persistence::native::NativeAppendAck::Applied { .. })
         ),
-        "the fresh actor's first append succeeds against generation {landed:?}: {applied:?}"
+        "the fresh actor's first append succeeds against generation {rejected:?}: {applied:?}"
     );
     assert!(
-        kpih_stored_generation(&disk) > landed,
-        "the fresh append advanced the disk past {landed:?}"
+        kpih_stored_generation(&disk) > rejected,
+        "the fresh append advanced the disk past {rejected:?}"
     );
     fresh_token.cancel();
 }
