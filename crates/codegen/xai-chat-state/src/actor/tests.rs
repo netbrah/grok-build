@@ -19662,4 +19662,10 @@ async fn n17p_restart_rejects_orphan_pending_primary_planner_group_abandoned() {
     assert!(!before.is_empty() && before.iter().all(|s| s == "LivePending"), "precondition: {before:?}");
     assert!(after.iter().all(|s| s == "AbandonedPending"), "{after:?}");
     assert!(stored.ledger.lifecycle.terminal.contains_key("n17p-t8:1"));
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()], "the orphan record is Rejected");
+    assert_eq!(
+        stored.ledger.lifecycle.terminal.get("n17p-t8:1").map(|m| m.outcome.clone()),
+        Some(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Cancelled),
+        "the terminal marker is Cancelled"
+    );
 }
