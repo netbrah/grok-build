@@ -19245,3 +19245,120 @@ async fn kpfua_n17_error_after_the_capture_ack_fails_native_closed() {
 
 #[path = "sonnet_dropped_pair_tests.rs"]
 mod sonnet_dropped_pair;
+
+// ============================================================================
+// n17 pending (apex HANDOFF-apex-n17-pending.md@bce1e73): actor bootstrap rejects every
+// owner-less Pending primary it finds on disk.
+// ============================================================================
+
+/// The n17 setup: a capture write is acknowledged and lands, then the install step fails, so
+/// the disk keeps a `Pending` primary that no live lease owns once this actor is gone.
+async fn n17p_leave_orphan_pending(disk: &KpbDisk, request: &str) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (handle, token) = kpih_spawn(disk, crate::actor::NativeTimeouts::PRODUCTION);
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), request.into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, _items) = kpih_attempt_and_items();
+    super::mutations::FAIL_AFTER_CAPTURE_ACK
+        .with(|fault| fault.set(Some(NativeUnavailable::InvalidReference)));
+    let _ = handle
+        .append_native_evidence(
+            request.into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await;
+    token.cancel();
+    assert_eq!(n17p_resolutions(disk), vec!["Pending".to_string()], "precondition: one orphan Pending");
+}
+
+/// `primary_resolution` of every primary record on disk, in ledger order.
+fn n17p_resolutions(disk: &KpbDisk) -> Vec<String> {
+    disk.checkpoint
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|checkpoint| {
+            checkpoint
+                .ledger
+                .transitions
+                .iter()
+                .filter_map(|t| t.get("primary_resolution").and_then(|v| v.as_str()).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// T1: a restarted actor resolves the orphan `Rejected` with the Rejected-arm effects, in one write.
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let disk = KpbDisk::default();
+    n17p_leave_orphan_pending(&disk, "n17p-t1").await;
+    let before = kpih_stored_generation(&disk).unwrap();
+    let (handle, token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+    let read = handle.read_native_history().await;
+    println!("N17P_T1 read_ok={} resolutions={:?} generation={:?}", read.is_ok(), n17p_resolutions(&disk), kpih_stored_generation(&disk));
+    assert!(read.is_ok(), "the restarted actor stays available: {:?}", read.err());
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()], "the orphan is Rejected on disk");
+    assert_eq!(kpih_stored_generation(&disk), Some(before + 1), "exactly one write");
+    let stored = disk.checkpoint.lock().unwrap().clone().unwrap();
+    let marker = stored
+        .ledger
+        .lifecycle
+        .terminal
+        .get("n17p-t1:1")
+        .expect("a terminal marker for the rejected attempt");
+    assert_eq!(marker.outcome, NativeUnavailable::Cancelled);
+    assert_eq!(stored.ledger.lifecycle.exchanges.get("n17p-t1").map(String::as_str), Some("Terminal"));
+    assert!(
+        stored.ledger.groups.iter().all(|group| group.state != "LivePending"),
+        "no LivePending group is left behind: {:?}",
+        stored.ledger.groups.iter().map(|g| g.state.clone()).collect::<Vec<_>>()
+    );
+    token.cancel();
+}
+
+/// T2: the pass is idempotent; a third actor finds nothing Pending and writes nothing.
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary_is_idempotent() {
+    let disk = KpbDisk::default();
+    n17p_leave_orphan_pending(&disk, "n17p-t2").await;
+    let (second, second_token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+    let _ = second.read_native_history().await;
+    second_token.cancel();
+    let after_second = kpih_stored_generation(&disk);
+    let writes_after_second = disk.log.lock().unwrap().iter().filter(|w| w.starts_with('k')).count();
+    let (third, third_token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+    assert!(third.read_native_history().await.is_ok());
+    let writes_after_third = disk.log.lock().unwrap().iter().filter(|w| w.starts_with('k')).count();
+    println!("N17P_T2 resolutions={:?} gen2={after_second:?} gen3={:?} writes2={writes_after_second} writes3={writes_after_third}", n17p_resolutions(&disk), kpih_stored_generation(&disk));
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+    assert_eq!(kpih_stored_generation(&disk), after_second, "the third bootstrap writes nothing");
+    assert_eq!(writes_after_third, writes_after_second, "no native write from the third actor");
+    third_token.cancel();
+}
+
+/// T6: a failed reject write leaves the leak, never wedges: the actor stays available, the
+/// record stays Pending, and one warning names the site.
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary_failed_write_does_not_wedge() {
+    let disk = KpbDisk::default();
+    n17p_leave_orphan_pending(&disk, "n17p-t6").await;
+    let before = kpih_stored_generation(&disk);
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    disk.fail_native.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (handle, token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+    let read = handle.read_native_history().await;
+    let warned = log.site("orphan_primary_reject");
+    println!("N17P_T6 read_ok={} resolutions={:?} warned={warned:?}", read.is_ok(), n17p_resolutions(&disk));
+    assert!(read.is_ok(), "a failed orphan reject must not make native unavailable: {:?}", read.err());
+    assert_eq!(n17p_resolutions(&disk), vec!["Pending".to_string()]);
+    assert_eq!(kpih_stored_generation(&disk), before);
+    assert_eq!(warned.len(), 1, "{:?}", log.all());
+    assert!(warned[0].starts_with("WARN "), "{}", warned[0]);
+    token.cancel();
+}
