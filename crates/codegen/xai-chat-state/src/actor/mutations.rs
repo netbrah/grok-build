@@ -757,6 +757,16 @@ impl ChatStateActor {
                     Some(floor) => { self.state.native.install_generation = floor; self.state.native.binding_generation = floor; }
                     None => self.state.native.unavailable = Some(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Capacity),
                 }
+                // n17: snapshot the owner-less Pending primaries once, before any lease exists,
+                // and reject them before the kp-port-b load pass.
+                self.state.native.orphan_primaries = self
+                    .state
+                    .native
+                    .checkpoint
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.pending_primary_keys())
+                    .unwrap_or_default();
+                self.apply_native_orphan_primary_rejects(false).await;
                 // kp-port-b load pass; with no bound build yet this is Inactive.
                 self.apply_native_load_cancels(false);
             }
@@ -1413,6 +1423,74 @@ impl ChatStateActor {
         });
         self.state.native.checkpoint = Some(candidate);
         NativeCancelQueued::Queued(cancelled)
+    }
+
+    /// n17 boot pass (apex HANDOFF-apex-n17-pending.md@bce1e73, øp 2026-12-13): resolve each
+    /// Pending primary of the bootstrap snapshot `Rejected`, one acknowledged write per orphan,
+    /// under the same switch as the cancel transition (held for the Selected registration when
+    /// it is off). Skipped while native is unavailable. A refused, failed or late write leaves
+    /// the leak and never sets `native.unavailable` (failure policy 4); the rest stay Pending
+    /// for the next bootstrap.
+    pub(super) async fn apply_native_orphan_primary_rejects(&mut self, selected: bool) {
+        use crate::persistence::native::{NativeAppendAck, NativeWrite, digest};
+        if self.state.native.orphan_primaries.is_empty()
+            || !(selected || self.native_cancel_writes_in_inactive())
+            || self.state.native.unavailable.is_some()
+        {
+            return;
+        }
+        let keys = std::mem::take(&mut self.state.native.orphan_primaries);
+        for key in keys {
+            let Some(previous) = self.state.native.checkpoint.clone() else {
+                return;
+            };
+            let candidate = match previous.reject_orphan_primary(&key, &self.state.conversation) {
+                Ok(Some(candidate)) => std::sync::Arc::new(candidate),
+                Ok(None) => continue,
+                Err(reason) => {
+                    tracing::warn!(site = "orphan_primary_reject", request = %key.0, ?reason, "native orphan primary reject refused; leaving it Pending");
+                    return;
+                }
+            };
+            let transaction = format!("primary-reject:{}:{}:{}", key.0, key.1, key.2);
+            let write = NativeWrite {
+                previous_generation: previous.record.generation,
+                transaction: transaction.clone(),
+                checkpoint: candidate.clone(),
+            };
+            let receiver = if previous.compound_lineage {
+                self.persistence.persist_native_checkpoint_and_ack(
+                    write,
+                    crate::persistence::native::NativePendingProtection::default(),
+                )
+            } else {
+                self.persistence.persist_native_generation_and_ack(write)
+            };
+            let limit = self.native_timeouts().cancel_settle;
+            let expected = (candidate.record.generation, digest(&candidate.bytes));
+            match tokio::time::timeout(limit, receiver).await {
+                Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
+                    if (generation, digest.clone()) == expected =>
+                {
+                    let installed = if previous.compound_lineage {
+                        candidate
+                    } else {
+                        Self::anchor_on_legacy_head(candidate, &transaction)
+                    };
+                    self.state.native.checkpoint = Some(installed);
+                }
+                outcome => {
+                    let outcome = match outcome {
+                        Ok(Ok(Ok(_))) => "mismatched ack".to_string(),
+                        Ok(Ok(Err(reason))) => format!("{reason:?}"),
+                        Ok(Err(_)) => "dropped".to_string(),
+                        Err(_) => "timeout".to_string(),
+                    };
+                    tracing::warn!(site = "orphan_primary_reject", request = %key.0, outcome = %outcome, "native orphan primary reject write failed; leaving it Pending");
+                    return;
+                }
+            }
+        }
     }
 
     /// Re-apply a cancel for the ids `ChatState::new` synthesized at load (the

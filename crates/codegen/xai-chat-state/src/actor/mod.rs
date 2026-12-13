@@ -1534,6 +1534,7 @@ impl ChatStateActor {
         // kp-port-b load pass: an owner registration is a Selected send. It runs
         // only after every refusal above, so a refused registration writes no
         // cancel (k) and no stamped history (h); nothing above reads its effects.
+        self.apply_native_orphan_primary_rejects(true).await;
         self.apply_native_load_cancels(true);
         let token = crate::NativeHistoryOwnerToken::new(seal);
         self.state.native.owner = Some(token.clone());
