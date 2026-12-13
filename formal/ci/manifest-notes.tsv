@@ -11,3 +11,14 @@ LRS_m1ExitRecheck	gating code shape at 6a0a2fa4: superseded() re-read after the 
 LRS_mut_m1ExitPreCheck	mutant = code at d06068c4 (pre-wait check only)
 LRS_m1WakeFixed	gating code shape at 6a0a2fa4: new_with_explicit_dir (wake) registers with register_legacy_sync_without_remote, no bump (persistence.rs:3469, :4276-4281); only new (:3333) and load_light (:3614) bump. Overlap basis for NRWAKE: handoff HANDOFF-formal-m1.md (harness-lab swarm/kp-int-hosted)
 LRS_mut_m1WakeBump	mutant = code at d06068c4 (the wake registration bumps the high-water)
+BRJ_fix	gating code shape at 5c15c6b1: the n17 boot reject pass, one process (bootstrap mutations.rs:760-769, pass :1434-1494, reject_orphan_primary persistence.rs:3923-3960, Committed needs pending :3976-3977, abandon only LivePending :3461-3471); fix2p = a second process beside a live one
+BRJ_mut_	mutants: noPass = EL M1 (pass disabled), noAbandon (Rejected leaves LivePending), notIdempotent, rescan (snapshot re-taken at registration), staleBoot (writes on a matches_history failure), stickyOnFail (EL M4), toCommitted, abandonAny (the reject abandons a Completed group)
+BRJ_statusquo	negative: SWITCH off, no pass (8700b323 behaviour): an ownerless LivePending group survives the boot (the W2 wedge)
+BRJ_wit	witnesses: an orphan is Rejected; a Rejected primary with an AbandonedPending group (T8 shape) and with a Completed group (the kpih shape, R-n17-k1); 2p: the live resolve is refused after a cross-process reject
+BL_	gating code shape at 5c15c6b1: reject ack awaited inline for cancel_settle outside the NativeCancelAck queue, a timeout leaves memory at the previous checkpoint (mutations.rs:1469-1493). P rows are properties that hold for the shape. V rows BL_*_lcT__I6 and BL_*_lcF__{NoSilentDivergence,NoLagRead} are the q2 late-timeout defect (HANDOFF-formal-n17-ii-boot.md q2), pinned as expected V (no residual-pin convention for this family); a reload-after-timeout fix at :1482-1491 flips them
+BL_mut_noCAS	mutant: the persistence write ignores the generation CAS
+Q5W_wAboot	gating code shape at 5c15c6b1: widened A + boot (native_search_history.rs:921-960, :980-994; boot pass as BRJ_fix), JOIN and UNCAP both ways, OWNNOENTRY = FALSE (the empty-id guard :942 is the premise)
+Q5W_mut_nAboot	mutant: apex narrow A instead of widened A (an uncaptured-response tail refuses -> wedge)
+Q5W_mx	expected V: a mixed tail (g's own cancelled id + a newer result), refused by :946-950; unreachable from code (HANDOFF-formal-n17-ii-boot.md q3); if it became reachable it would wedge
+Q5W_own	expected V: an own-response tail with no waiting entry is admitted (AttrSafe); the empty-id guard is what keeps it out of code
+Q5W_wit	witnesses: omit, refuse, continue, other-response omit, uncaptured omit, mixed refused
