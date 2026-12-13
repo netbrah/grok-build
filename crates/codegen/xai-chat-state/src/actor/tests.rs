@@ -19565,11 +19565,14 @@ async fn n17p_restart_rejects_orphan_pending_primary_leaves_committed_untouched(
     assert_eq!(n17p_resolutions(&disk), vec!["Committed".to_string()], "precondition");
     let before = (kpih_stored_generation(&disk), n17p_native_writes(&disk));
     let history = disk.history.lock().unwrap().clone();
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
     let actor = kpb_actor_with(history, &disk, test_config()).await;
     println!("N17P_T5 resolutions={:?} unavailable={:?}", n17p_resolutions(&disk), actor.state.native.unavailable);
     assert_eq!(actor.state.native.unavailable, None::<NativeUnavailable>);
     assert_eq!(n17p_resolutions(&disk), vec!["Committed".to_string()]);
     assert_eq!((kpih_stored_generation(&disk), n17p_native_writes(&disk)), before, "no write");
+    assert!(log.site("orphan_primary_reject").is_empty(), "a Committed record is never even attempted: {:?}", log.all());
 }
 
 /// T9: while native is unavailable (a failed `matches_history` at bootstrap sets it) the pass
