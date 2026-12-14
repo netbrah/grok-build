@@ -19669,3 +19669,51 @@ async fn n17p_restart_rejects_orphan_pending_primary_planner_group_abandoned() {
         "the terminal marker is Cancelled"
     );
 }
+
+/// q2 (øp yes, 11:44 PM ET 12/13; apex pr79 addendum "q2 revised: recommend v_reloadAfterTimeout",
+/// formal HANDOFF-formal-n17-ii-boot.md@99897b8): the boot reject write times out and then lands
+/// late. The session's next command must see the disk's generation 2 with the record `Rejected`,
+/// not the stale `Pending` memory the timed-out pass left behind.
+#[tokio::test]
+async fn n17p_q2_late_reject_after_timeout_next_command_sees_rejected() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let disk = KpbDisk::default();
+    n17p_leave_orphan_pending(&disk, "n17p-q2").await;
+    let orphan_generation = kpih_stored_generation(&disk).unwrap();
+
+    // The reject write is deferred past the settle limit, so the boot pass times out.
+    disk.defer_native
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (handle, token) = kpih_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            cancel_settle: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    handle.get_conversation().await;
+    assert_eq!(kpih_stored_generation(&disk), Some(orphan_generation), "precondition: the deferred reject has not landed");
+    assert!(!log.site("orphan_primary_reject").is_empty(), "precondition: the reject timed out: {:?}", log.all());
+
+    // The late write lands, as production FIFO orders it, before the next command.
+    disk.release_deferred();
+    assert_eq!(kpih_stored_generation(&disk), Some(orphan_generation + 1), "the late reject landed");
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+
+    let read = handle.read_native_history().await;
+    let seen = read.as_ref().ok().and_then(|r| r.checkpoint.as_ref().map(|c| c.record.generation));
+    println!("N17P_Q2 read_err={:?} memory_generation={seen:?} disk_generation={:?}", read.as_ref().err(), kpih_stored_generation(&disk));
+    assert!(read.is_ok(), "the next command's read is served, not refused: {:?}", read.as_ref().err());
+    assert_eq!(seen, Some(orphan_generation + 1), "the next command sees the disk generation, not the stale one");
+    let memory = read.unwrap().checkpoint.unwrap();
+    let resolutions: Vec<String> = memory
+        .ledger
+        .transitions
+        .iter()
+        .filter_map(|t| t.get("primary_resolution").and_then(|v| v.as_str()).map(str::to_owned))
+        .collect();
+    assert_eq!(resolutions, vec!["Rejected".to_string()], "the next command sees the record Rejected, not stale Pending");
+    token.cancel();
+}
