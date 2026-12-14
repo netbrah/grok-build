@@ -19693,7 +19693,10 @@ async fn n17p_q2_late_reject_after_timeout_next_command_sees_rejected() {
             ..crate::actor::NativeTimeouts::PRODUCTION
         },
     );
-    handle.get_conversation().await;
+    // No command is sent while the reject is still deferred: the fake disk serves a read ahead of
+    // a deferred write, which production FIFO does not, so a command here would re-read the disk
+    // before the late write lands (apex addendum, mock artifact). Wait past the settle limit.
+    tokio::time::sleep(KPIH_SHORT_LIMIT * 3).await;
     assert_eq!(kpih_stored_generation(&disk), Some(orphan_generation), "precondition: the deferred reject has not landed");
     assert!(!log.site("orphan_primary_reject").is_empty(), "precondition: the reject timed out: {:?}", log.all());
 
