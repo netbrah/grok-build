@@ -226,6 +226,14 @@ pub mod native {
         pub last_bound_requirement: Option<NativeHistoryRequirement>,
         /// Ids `ChatState::new` synthesized at load; the only ids the load-time cancel pass reads.
         pub load_repaired: Vec<String>,
+        /// n17: the `Pending` primary keys found on disk at bootstrap (owner-less by construction:
+        /// `leases` is empty then). Only this snapshot is ever rejected; it is never re-scanned.
+        pub orphan_primaries: Vec<(String, u64, u64)>,
+        /// q2 (v_reloadAfterTimeout): a boot reject write timed out and may still land, so memory
+        /// may lag the disk. Set by the pass's failure arm; cleared once a later command has
+        /// re-read the disk. While set, reads and captures refuse transiently and the load
+        /// cancel is held.
+        pub reload_after_reject: bool,
         pub cancel_ack: Vec<NativeCancelAck>,
         #[cfg(test)]
         pub cancel_writes_in_inactive_override: Option<bool>,
@@ -3914,6 +3922,55 @@ pub mod native {
             if original != pending.record || original.primary_resolution != "Pending" {
                 return Err(NativeUnavailable::ConflictingObservation);
             }
+            self.resolve_primary_at(index, original, decision, Some(pending), items)
+        }
+
+        /// The `Pending` primaries on disk, as `(request, lease, attempt)` keys (n17 boot pass).
+        pub(crate) fn pending_primary_keys(&self) -> Vec<(String, u64, u64)> {
+            primary_records(&self.ledger)
+                .map(|records| {
+                    records
+                        .into_iter()
+                        .filter(|(_, record)| record.primary_resolution == "Pending")
+                        .map(|(_, record)| (record.request, record.lease, record.attempt))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        /// n17 boot pass (apex HANDOFF-apex-n17-pending.md@bce1e73): resolve an owner-less
+        /// `Pending` primary `Rejected` through the existing Rejected arm. `Ok(None)` when the key
+        /// is gone or no longer `Pending` (a second pass writes nothing).
+        pub(crate) fn reject_orphan_primary(
+            &self,
+            key: &(String, u64, u64),
+            items: &[ConversationItem],
+        ) -> Result<Option<Self>, NativeUnavailable> {
+            self.validate()?;
+            self.matches_history(items)?;
+            let Some((index, original)) = primary_records(&self.ledger)?
+                .into_iter()
+                .find(|(_, record)| {
+                    record.request == key.0 && record.lease == key.1 && record.attempt == key.2
+                })
+            else {
+                return Ok(None);
+            };
+            if original.primary_resolution != "Pending" {
+                return Ok(None);
+            }
+            self.resolve_primary_at(index, original, NativePrimaryDecision::Rejected, None, items)
+                .map(Some)
+        }
+
+        fn resolve_primary_at(
+            &self,
+            index: usize,
+            original: NativePrimaryRecord,
+            decision: NativePrimaryDecision,
+            pending: Option<&NativePrimaryPending>,
+            items: &[ConversationItem],
+        ) -> Result<Self, NativeUnavailable> {
             self.validate_primary_record(&original)?;
             let mut next = self.clone();
             next.compound_proof = None;
@@ -3922,6 +3979,7 @@ pub mod native {
             next.legacy_anchor = None;
             let response = &self.source.responses[original.occurrence as usize];
             if decision == NativePrimaryDecision::Committed {
+                let pending = pending.ok_or(NativeUnavailable::InvalidReference)?;
                 if !original.authorized_at_evidence {
                     return Err(NativeUnavailable::Cancelled);
                 }
