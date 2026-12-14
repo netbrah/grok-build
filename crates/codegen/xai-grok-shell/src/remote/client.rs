@@ -335,6 +335,10 @@ pub enum BackendError {
 
     #[error("Auth error: {0}")]
     Auth(String),
+
+    /// R-pr80-fence: the session has a local tombstone, so the write was dropped before it was sent.
+    #[error("Session was deleted: {session_id}")]
+    SessionDeleted { session_id: String },
 }
 
 pub struct BackendClient {
@@ -535,7 +539,12 @@ impl BackendClient {
         if let Some(session_id) = write_session_id {
             #[cfg(test)]
             test_send_gate::pass(session_id).await;
-            let _ = session_id;
+            if crate::session::tombstone::is_deleted(session_id) {
+                tracing::warn!(session_id, "dropping a write to a deleted session (R-pr80-fence)");
+                return Err(BackendError::SessionDeleted {
+                    session_id: session_id.to_owned(),
+                });
+            }
         }
         self.client.execute(request).await.map_err(|e| match e {
             reqwest_middleware::Error::Reqwest(e) => BackendError::Network(e),

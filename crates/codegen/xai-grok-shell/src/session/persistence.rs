@@ -3115,6 +3115,10 @@ fn init_remote_sync(
     auth_manager: Option<Arc<xai_grok_login::AuthManager>>,
     legacy_sync_generation: Option<u64>,
 ) -> io::Result<Option<RemoteSync>> {
+    if crate::session::tombstone::is_deleted(summary.info.id.0.as_ref()) {
+        tracing::warn!(session_id = %summary.info.id, "not starting writeback for a deleted session (R-pr80-fence)");
+        return Ok(None);
+    }
     match storage_mode {
         StorageMode::Local => Ok(None),
         StorageMode::Writeback => {
@@ -3160,6 +3164,9 @@ fn init_remote_sync(
 async fn try_pull_from_remote(info: &Info, client: &crate::remote::BackendClient) -> Option<Info> {
     // BackendClient resolves auth internally via its auth_manager.
     client.auth_manager.as_ref()?;
+    if crate::session::tombstone::is_deleted(info.id.0.as_ref()) {
+        return None;
+    }
 
     tracing::info!(session_id = %info.id, "Session not found locally, trying backend");
 
@@ -3701,6 +3708,9 @@ pub enum DeleteSessionError {
     /// The local on-disk session directory could not be removed.
     #[error("failed to delete session: {0}")]
     Local(#[source] io::Error),
+    /// The deletion tombstone could not be written, so nothing was deleted (R-pr80-fence fail-closed).
+    #[error("failed to record the session deletion: {0}")]
+    Tombstone(#[source] io::Error),
 }
 
 /// Where a session copy was actually removed by [`delete_session_history`].
@@ -3732,6 +3742,9 @@ pub async fn delete_session_history(
     search_index: Option<&xai_grok_session_search::SearchIndexManager>,
 ) -> Result<SessionDeletion, DeleteSessionError> {
     let sid = acp::SessionId::new(Arc::from(session_id));
+
+    // R-pr80-fence: the tombstone is written before anything is deleted; if it cannot be written, nothing is deleted
+    crate::session::tombstone::mark_deleted(session_id).map_err(DeleteSessionError::Tombstone)?;
 
     // Resolve the local session info, scoping to cwd if provided
     // A remote-only session won't be found here; that's fine, the remote delete (if applicable) still runs

@@ -78,6 +78,7 @@ struct ImportRequest {
 pub(crate) async fn handle_import(args: &acp::ExtRequest) -> ExtResult {
     let mut request: ImportRequest = super::parse_params(args)?;
     validate_session_uuid(&request.session_id)?;
+    crate::session::tombstone::refuse_reuse(&request.session_id)?;
 
     let info = crate::session::info::Info {
         id: acp::SessionId::new(request.session_id.clone()),

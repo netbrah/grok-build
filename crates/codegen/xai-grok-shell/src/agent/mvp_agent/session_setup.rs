@@ -418,6 +418,9 @@ impl MvpAgent {
             .as_ref()
             .and_then(|m| m.get("sessionId"))
             .and_then(|v| v.as_str());
+        if let Some(id) = client_session_id {
+            crate::session::tombstone::refuse_reuse(id)?;
+        }
         let client_session_kind = parse_client_session_kind(arguments.meta.as_ref())?;
         let is_headless = client_session_kind.as_deref() == Some("headless");
         let custom_model_id = arguments
