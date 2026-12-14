@@ -1225,6 +1225,10 @@ pub(crate) mod tests {
         sessions: std::collections::HashMap<String, StoredMockSession>,
         /// Every session write and delete in arrival order, per id (R-pr80-fence ordering checks).
         write_log: Vec<(String, &'static str)>,
+        /// GET /sessions/{id}/data calls, per id.
+        read_calls: Vec<String>,
+        /// Ids whose next PUT answers 401 once (D2: the auth retry resend).
+        unauthorized_once: std::collections::HashSet<String>,
         save_calls: Vec<RecordedSaveCall>,
         upsert_calls: Vec<RecordedUpsertCall>,
         /// Raw request bodies in arrival order, so a test can tell an absent `metadata` key from `metadata:null`.
@@ -1323,6 +1327,12 @@ pub(crate) mod tests {
         let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&body) else {
             return axum::http::StatusCode::BAD_REQUEST;
         };
+        {
+            let mut inner = state.inner.lock().unwrap();
+            if inner.unauthorized_once.remove(&id) {
+                return axum::http::StatusCode::UNAUTHORIZED;
+            }
+        }
         let Ok(req) =
             serde_json::from_value::<crate::remote::client::UpsertSessionRequest>(raw.clone())
         else {
@@ -1519,7 +1529,8 @@ pub(crate) mod tests {
         axum::extract::State(state): axum::extract::State<MockBackendState>,
     ) -> axum::response::Response {
         use axum::response::IntoResponse;
-        let inner = state.inner.lock().unwrap();
+        let mut inner = state.inner.lock().unwrap();
+        inner.read_calls.push(id.clone());
         if inner.get_faults.contains(&id) {
             return (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -1739,6 +1750,16 @@ pub(crate) mod tests {
         }
 
         /// Whether `GET /sessions/{id}/data` would still find the session row.
+        /// The next PUT for one id answers 401.
+        pub(crate) fn unauthorized_once(&self, session_id: &str) {
+            self.state.inner.lock().unwrap().unauthorized_once.insert(session_id.to_owned());
+        }
+
+        /// How many GET /data calls reached the mock for one id.
+        pub(crate) fn read_calls(&self, session_id: &str) -> usize {
+            self.state.inner.lock().unwrap().read_calls.iter().filter(|id| *id == session_id).count()
+        }
+
         /// The ordered write log for one id.
         pub(crate) fn write_log(&self, session_id: &str) -> Vec<&'static str> {
             let inner = self.state.inner.lock().unwrap();

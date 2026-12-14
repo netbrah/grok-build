@@ -511,7 +511,7 @@ async fn handle_session_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
     )
     .await
     .map_err(|e| {
-        if let crate::session::persistence::DeleteSessionError::Remote(_) = &e {
+        if let crate::session::persistence::DeleteSessionError::Remote(_) | crate::session::persistence::DeleteSessionError::Incomplete(_) = &e {
             tracing::warn!(?e, session_id = %req.session_id, "failed to delete remote session data");
         }
         acp::Error::internal_error().data(e.to_string())

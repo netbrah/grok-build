@@ -109,6 +109,16 @@ pub fn is_deleted(session_id: &str) -> bool {
     }
 }
 
+static WARNED_DROPPED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// True the first time a dropped write is reported for session_id in this process, so the drop is logged once per id, not silently and not on every write.
+pub(crate) fn first_dropped_write(session_id: &str) -> bool {
+    WARNED_DROPPED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(session_id.to_owned())
+}
+
 /// Entry-point refusal: a deleted id can never be created, imported or forked into again.
 pub(crate) fn refuse_reuse(session_id: &str) -> Result<(), acp::Error> {
     if is_deleted(session_id) {

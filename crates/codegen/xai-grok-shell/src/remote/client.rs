@@ -402,7 +402,14 @@ impl BackendClient {
                     None,
                 ),
             );
-        self.client = crate::http::with_auth_retry(self.reqwest_client.clone(), credentials);
+        self.client = reqwest_middleware::ClientBuilder::new(self.reqwest_client.clone())
+            .with(xai_grok_auth::AuthRetryMiddleware::new(
+                credentials,
+                crate::http::AUTH_RETRY_MAX_RETRIES,
+            ))
+            // R-pr80-fence D2: inner to the auth retry, so the 401 resend passes through it and is re-checked.
+            .with(xai_grok_auth::GuardMiddleware(deleted_session_write_guard))
+            .build();
         self.auth_manager = Some(manager);
         self
     }
@@ -540,7 +547,9 @@ impl BackendClient {
             #[cfg(test)]
             test_send_gate::pass(session_id).await;
             if crate::session::tombstone::is_deleted(session_id) {
-                tracing::warn!(session_id, "dropping a write to a deleted session (R-pr80-fence)");
+                if crate::session::tombstone::first_dropped_write(session_id) {
+                    tracing::warn!(session_id, "dropping a write to a deleted session (R-pr80-fence); further drops for this id are not logged");
+                }
                 return Err(BackendError::SessionDeleted {
                     session_id: session_id.to_owned(),
                 });
@@ -1315,4 +1324,27 @@ pub(crate) mod test_send_gate {
             let _ = gate.open.acquire().await;
         }
     }
+}
+
+/// R-pr80-fence D2: the session id of a sessions path (/sessions/{id}, /sessions/{id}/data or /sessions/{id}/share).
+fn session_id_from_path(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/sessions/")?;
+    let id = rest.split('/').next()?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// R-pr80-fence D2: refuses a PUT or POST to a tombstoned session id. Installed inside the auth retry, so the resend after a
+/// 401 token refresh is checked again right before it reaches the transport.
+fn deleted_session_write_guard(req: &reqwest::Request) -> bool {
+    let is_write = matches!(*req.method(), reqwest::Method::PUT | reqwest::Method::POST);
+    if is_write
+        && let Some(id) = session_id_from_path(req.url().path())
+        && crate::session::tombstone::is_deleted(id)
+    {
+        if crate::session::tombstone::first_dropped_write(id) {
+            tracing::warn!(session_id = id, "dropping a write to a deleted session at the transport (R-pr80-fence D2)");
+        }
+        return false;
+    }
+    true
 }

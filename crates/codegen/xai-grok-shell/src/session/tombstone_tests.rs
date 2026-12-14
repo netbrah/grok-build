@@ -195,3 +195,75 @@ async fn marker_write_failure_aborts_with_zero_remote_calls() {
     assert!(fx.mock.row_readable(&fx.sid));
     assert!(!super::is_deleted(&fx.sid));
 }
+
+/// R-pr80-fence D2: a write that passed the check, got a 401 and waited for the token refresh is re-checked before the 401 resend.
+#[tokio::test]
+async fn tombstone_during_token_refresh_stops_the_401_resend() {
+    let fx = fx("pr80-d2").await;
+    fx.mock.unauthorized_once(&fx.sid);
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    struct HoldRefresher {
+        started: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    #[async_trait::async_trait]
+    impl xai_grok_login::refresh::TokenRefresher for HoldRefresher {
+        async fn refresh(&self, _r: xai_grok_login::manager::RefreshReason) -> xai_grok_login::refresh::RefreshOutcome {
+            let _ = self.started.lock().unwrap().send(());
+            let _ = self.go.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            xai_grok_login::refresh::RefreshOutcome::Success(Box::new(xai_grok_login::GrokAuth {
+                key: "fresh".into(),
+                auth_mode: xai_grok_login::AuthMode::Oidc,
+                create_time: chrono::Utc::now(),
+                user_id: "u".into(),
+                refresh_token: Some("rt-new".into()),
+                expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+                ..xai_grok_login::GrokAuth::test_default()
+            }))
+        }
+    }
+    fx.auth.hot_swap(xai_grok_login::GrokAuth {
+        key: "stale".into(),
+        auth_mode: xai_grok_login::AuthMode::Oidc,
+        create_time: chrono::Utc::now() - chrono::Duration::hours(2),
+        user_id: "u".into(),
+        refresh_token: Some("rt-stale".into()),
+        expires_at: Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+        ..xai_grok_login::GrokAuth::test_default()
+    });
+    fx.auth.set_refresher(Arc::new(HoldRefresher {
+        started: std::sync::Mutex::new(started_tx),
+        go: std::sync::Mutex::new(go_rx),
+    }));
+    let client = BackendClient::with_base_url(fx.mock.url()).with_auth_manager(fx.auth.clone());
+    let meta = metadata();
+    let sid = fx.sid.clone();
+    let send = tokio::spawn(async move { client.upsert_session(&sid, &meta, "agent").await });
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("the 401 started the token refresh");
+    fx.delete().await.expect("delete succeeds during the refresh");
+    go_tx.send(()).unwrap();
+    let res = send.await.unwrap();
+    let puts = fx.mock.upsert_count(&fx.sid);
+    println!("PR80_FENCE d2 res={res:?} puts={puts} log={:?}", fx.mock.write_log(&fx.sid));
+    assert_eq!(puts, 0, "the resent PUT must not land after the delete");
+}
+
+/// R-pr80-fence fail-closed: when the marker dir cannot be read (here it is a file, so the lookup fails with ENOTDIR), the id counts as deleted.
+#[tokio::test]
+async fn unreadable_marker_dir_counts_as_deleted() {
+    let fx = fx("pr80-unreadable").await;
+    std::fs::write(fx.home.path().join("deleted-sessions"), b"not a directory").unwrap();
+    let deleted = super::is_deleted(&fx.sid);
+    let sync = fx.sync();
+    sync.queue(note(&fx.sid, "unreadable"));
+    sync.flush();
+    settle().await;
+    println!("PR80_FENCE unreadable deleted={deleted} saves={}", fx.mock.save_count(&fx.sid));
+    assert!(deleted, "an unreadable marker dir counts as deleted");
+    assert_eq!(fx.mock.save_count(&fx.sid), 0, "writes are dropped");
+}
+
