@@ -1223,6 +1223,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct MockBackendInner {
         sessions: std::collections::HashMap<String, StoredMockSession>,
+        /// Every session write and delete in arrival order, per id (R-pr80-fence ordering checks).
+        write_log: Vec<(String, &'static str)>,
         save_calls: Vec<RecordedSaveCall>,
         upsert_calls: Vec<RecordedUpsertCall>,
         /// Raw request bodies in arrival order, so a test can tell an absent `metadata` key from `metadata:null`.
@@ -1330,6 +1332,7 @@ pub(crate) mod tests {
         {
             let mut inner = state.inner.lock().unwrap();
             inner.raw_upsert_bodies.push((id.clone(), raw));
+            inner.write_log.push((id.clone(), "PUT"));
             inner.upsert_calls.push(RecordedUpsertCall {
                 session_id: id.clone(),
                 request: req.clone(),
@@ -1400,6 +1403,7 @@ pub(crate) mod tests {
         {
             let mut inner = state.inner.lock().unwrap();
             inner.raw_save_bodies.push((id.clone(), raw));
+            inner.write_log.push((id.clone(), "POST_DATA"));
             inner.save_calls.push(RecordedSaveCall {
                 session_id: id.clone(),
                 messages_len: req.messages.len(),
@@ -1464,6 +1468,13 @@ pub(crate) mod tests {
         let status = {
             let mut inner = state.inner.lock().unwrap();
             inner.delete_calls.push((route, id.to_owned()));
+            inner.write_log.push((
+                id.to_owned(),
+                match route {
+                    MockDeleteRoute::Data => "DELETE_DATA",
+                    MockDeleteRoute::Row => "DELETE_ROW",
+                },
+            ));
             if let Some(code) = inner.delete_faults.get(&(route, id.to_owned())) {
                 axum::http::StatusCode::from_u16(*code).expect("valid injected status")
             } else {
@@ -1728,6 +1739,21 @@ pub(crate) mod tests {
         }
 
         /// Whether `GET /sessions/{id}/data` would still find the session row.
+        /// The ordered write log for one id.
+        pub(crate) fn write_log(&self, session_id: &str) -> Vec<&'static str> {
+            let inner = self.state.inner.lock().unwrap();
+            inner.write_log.iter().filter(|(id, _)| id == session_id).map(|(_, op)| *op).collect()
+        }
+
+        /// Writes for one id that arrived after its last row delete (empty when the row was never deleted).
+        pub(crate) fn writes_after_row_delete(&self, session_id: &str) -> Vec<&'static str> {
+            let log = self.write_log(session_id);
+            match log.iter().rposition(|op| *op == "DELETE_ROW") {
+                Some(i) => log[i + 1..].to_vec(),
+                None => Vec::new(),
+            }
+        }
+
         pub(crate) fn row_readable(&self, session_id: &str) -> bool {
             self.state
                 .inner
