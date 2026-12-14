@@ -3551,12 +3551,20 @@ async fn pull_on_miss(
 /// Load a session without reading updates into memory.
 /// Instead, provides the path to the updates file for streaming reads.
 /// `starts_attempt` is false unless the caller already won cold actor creation.
+/// R-pr80-fence D3: the user-facing error for resuming or loading a tombstoned id.
+fn deleted_session_error(session_id: &str) -> io::Error {
+    io::Error::other(format!("session id {session_id} was deleted and cannot be resumed"))
+}
+
 pub(crate) async fn load_light(
     info: &Info,
     backend: Option<&crate::remote::BackendClient>,
     starts_attempt: bool,
     deps: SessionDeps,
 ) -> io::Result<(PersistedInfo, PersistenceHandle)> {
+    if crate::session::tombstone::is_deleted(info.id.0.as_ref()) {
+        return Err(deleted_session_error(info.id.0.as_ref()));
+    }
     let SessionDeps {
         sampling_client,
         storage_mode,
@@ -3711,6 +3719,15 @@ pub enum DeleteSessionError {
     /// The deletion tombstone could not be written, so nothing was deleted (R-pr80-fence fail-closed).
     #[error("failed to record the session deletion: {0}")]
     Tombstone(#[source] io::Error),
+    /// R-pr80-fence D1: the tombstone is written, so the id is fenced, but a later step failed and the delete is incomplete.
+    #[error("session is marked deleted but the delete is incomplete ({0}); retry the delete to finish it")]
+    Incomplete(#[source] Box<DeleteSessionError>),
+}
+
+impl DeleteSessionError {
+    fn incomplete(self) -> Self {
+        Self::Incomplete(Box::new(self))
+    }
 }
 
 /// Where a session copy was actually removed by [`delete_session_history`].
@@ -3750,7 +3767,7 @@ pub async fn delete_session_history(
     // A remote-only session won't be found here; that's fine, the remote delete (if applicable) still runs
     let summaries = list_summaries(cwd)
         .await
-        .map_err(DeleteSessionError::List)?;
+        .map_err(DeleteSessionError::List).map_err(DeleteSessionError::incomplete)?;
     let local_info = summaries
         .iter()
         .find(|s| s.info.id == sid)
@@ -3768,7 +3785,7 @@ pub async fn delete_session_history(
         .with_auth_manager(auth_manager);
         #[cfg(not(test))]
         let client = crate::remote::client::BackendClient::new().with_auth_manager(auth_manager);
-        delete_remote_session(&client, session_id).await?
+        delete_remote_session(&client, session_id).await.map_err(DeleteSessionError::incomplete)?
     } else {
         false
     };
@@ -3778,7 +3795,8 @@ pub async fn delete_session_history(
             JsonlStorageAdapter::default()
                 .delete_session(&info)
                 .await
-                .map_err(DeleteSessionError::Local)?;
+                .map_err(DeleteSessionError::Local)
+                .map_err(DeleteSessionError::incomplete)?;
             Some(info)
         }
         None => None,
@@ -4366,3 +4384,7 @@ pub(crate) fn enqueue_guarded_legacy_replace(
             )
         })
 }
+
+#[cfg(test)]
+#[path = "tombstone_writer_tests.rs"]
+mod tombstone_writer_tests;

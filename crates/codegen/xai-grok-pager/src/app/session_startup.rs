@@ -2733,3 +2733,7 @@ mod tests {
         assert!(err.to_string().contains("ALLOW_HOME"), "{err}");
     }
 }
+
+#[cfg(test)]
+#[path = "session_startup_tombstone_tests.rs"]
+mod tombstone_tests;
