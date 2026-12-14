@@ -836,6 +836,9 @@ pub fn ensure_session_id_available(session_id: &str, cwd: &str) -> anyhow::Resul
     if uuid::Uuid::try_parse(session_id).is_err() {
         anyhow::bail!("Error: --session-id must be a valid UUID (got '{session_id}').");
     }
+    if xai_grok_shell::session::tombstone::is_deleted(session_id) {
+        anyhow::bail!("Error: Session ID {session_id} was deleted and cannot be reused.");
+    }
     if xai_grok_shell::session::persistence::session_exists_for_cwd(session_id, cwd) {
         anyhow::bail!("Error: Session ID {session_id} is already in use.");
     }

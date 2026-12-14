@@ -949,6 +949,9 @@ async fn handle_session_fork(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
     use crate::session::fork::{ForkSessionRequest, fork_session};
 
     let request: ForkSessionRequest = parse_params(args)?;
+    if let Some(id) = request.new_session_id.as_deref() {
+        crate::session::tombstone::refuse_reuse(id)?;
+    }
 
     let agent_id = agent_id();
     let response = fork_session(request, &agent_id, Some(agent.auth_manager.clone()))
