@@ -208,6 +208,11 @@ async fn do_flush(
 
             true
         }
+        Err(crate::remote::client::BackendError::SessionDeleted { .. }) => {
+            // R-pr80-fence: a deleted session is never written again, so its pending events are dropped, not retried.
+            pending.clear();
+            true
+        }
         Err(e) => {
             tracing::warn!(error = %e, pending = pending.len(), "Writeback: flush failed");
             false

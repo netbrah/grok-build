@@ -9394,3 +9394,5 @@ fn user_message_echo_session_meta_outranks_the_client_that_started_the_process()
     assert!(!wanted(Some(acp::Meta::new()), says_nothing()));
     assert!(!wanted(None, says_nothing()));
 }
+
+mod tombstone_entry_tests;

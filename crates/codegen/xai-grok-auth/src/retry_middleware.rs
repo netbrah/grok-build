@@ -344,3 +344,25 @@ mod tests {
         m.assert_async().await;
     }
 }
+
+/// A middleware that sends a request on only when the predicate returns true, else fails it with a middleware error.
+/// Placed inside AuthRetryMiddleware, it also sees the resend after a 401 token refresh (R-pr80-fence D2).
+#[derive(Clone, Copy)]
+pub struct GuardMiddleware(pub fn(&Request) -> bool);
+
+#[async_trait::async_trait]
+impl Middleware for GuardMiddleware {
+    async fn handle(
+        &self,
+        req: Request,
+        extensions: &mut http::Extensions,
+        next: Next<'_>,
+    ) -> Result<Response, Error> {
+        if !(self.0)(&req) {
+            return Err(Error::middleware(std::io::Error::other(
+                "request refused by the guard middleware",
+            )));
+        }
+        next.run(req, extensions).await
+    }
+}

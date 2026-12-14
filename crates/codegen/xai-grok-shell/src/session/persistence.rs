@@ -3115,6 +3115,10 @@ fn init_remote_sync(
     auth_manager: Option<Arc<xai_grok_login::AuthManager>>,
     legacy_sync_generation: Option<u64>,
 ) -> io::Result<Option<RemoteSync>> {
+    if crate::session::tombstone::is_deleted(summary.info.id.0.as_ref()) {
+        tracing::warn!(session_id = %summary.info.id, "not starting writeback for a deleted session (R-pr80-fence)");
+        return Ok(None);
+    }
     match storage_mode {
         StorageMode::Local => Ok(None),
         StorageMode::Writeback => {
@@ -3160,6 +3164,9 @@ fn init_remote_sync(
 async fn try_pull_from_remote(info: &Info, client: &crate::remote::BackendClient) -> Option<Info> {
     // BackendClient resolves auth internally via its auth_manager.
     client.auth_manager.as_ref()?;
+    if crate::session::tombstone::is_deleted(info.id.0.as_ref()) {
+        return None;
+    }
 
     tracing::info!(session_id = %info.id, "Session not found locally, trying backend");
 
@@ -3544,12 +3551,20 @@ async fn pull_on_miss(
 /// Load a session without reading updates into memory.
 /// Instead, provides the path to the updates file for streaming reads.
 /// `starts_attempt` is false unless the caller already won cold actor creation.
+/// R-pr80-fence D3: the user-facing error for resuming or loading a tombstoned id.
+fn deleted_session_error(session_id: &str) -> io::Error {
+    io::Error::other(format!("session id {session_id} was deleted and cannot be resumed"))
+}
+
 pub(crate) async fn load_light(
     info: &Info,
     backend: Option<&crate::remote::BackendClient>,
     starts_attempt: bool,
     deps: SessionDeps,
 ) -> io::Result<(PersistedInfo, PersistenceHandle)> {
+    if crate::session::tombstone::is_deleted(info.id.0.as_ref()) {
+        return Err(deleted_session_error(info.id.0.as_ref()));
+    }
     let SessionDeps {
         sampling_client,
         storage_mode,
@@ -3695,12 +3710,24 @@ pub enum DeleteSessionError {
     /// Listing local summaries (to resolve the on-disk session dir) failed.
     #[error("failed to list sessions: {0}")]
     List(#[source] io::Error),
-    /// The remote (writeback) copy could not be deleted; local bits were left untouched so the operation can be retried.
+    /// The remote (writeback) copy could not be deleted (its data or its row); local bits were left untouched so the operation can be retried.
     #[error("failed to delete remote session data: {0}")]
     Remote(#[source] crate::remote::client::BackendError),
     /// The local on-disk session directory could not be removed.
     #[error("failed to delete session: {0}")]
     Local(#[source] io::Error),
+    /// The deletion tombstone could not be written, so nothing was deleted (R-pr80-fence fail-closed).
+    #[error("failed to record the session deletion: {0}")]
+    Tombstone(#[source] io::Error),
+    /// R-pr80-fence D1: the tombstone is written, so the id is fenced, but a later step failed and the delete is incomplete.
+    #[error("session is marked deleted but the delete is incomplete ({0}); retry the delete to finish it")]
+    Incomplete(#[source] Box<DeleteSessionError>),
+}
+
+impl DeleteSessionError {
+    fn incomplete(self) -> Self {
+        Self::Incomplete(Box::new(self))
+    }
 }
 
 /// Where a session copy was actually removed by [`delete_session_history`].
@@ -3722,7 +3749,7 @@ impl SessionDeletion {
 }
 
 /// Idempotent: a session that is missing locally still succeeds.
-/// A remote `404` (copy already gone) is treated as success rather than an error.
+/// A remote `404` (copy already gone) on either remote call, the data or the row, is treated as success rather than an error.
 /// When `needs_remote` is set the remote delete runs *first* and is authoritative: only on its success (or a `404`) are the local bits removed.
 pub async fn delete_session_history(
     session_id: &str,
@@ -3733,11 +3760,14 @@ pub async fn delete_session_history(
 ) -> Result<SessionDeletion, DeleteSessionError> {
     let sid = acp::SessionId::new(Arc::from(session_id));
 
+    // R-pr80-fence: the tombstone is written before anything is deleted; if it cannot be written, nothing is deleted
+    crate::session::tombstone::mark_deleted(session_id).map_err(DeleteSessionError::Tombstone)?;
+
     // Resolve the local session info, scoping to cwd if provided
     // A remote-only session won't be found here; that's fine, the remote delete (if applicable) still runs
     let summaries = list_summaries(cwd)
         .await
-        .map_err(DeleteSessionError::List)?;
+        .map_err(DeleteSessionError::List).map_err(DeleteSessionError::incomplete)?;
     let local_info = summaries
         .iter()
         .find(|s| s.info.id == sid)
@@ -3747,11 +3777,15 @@ pub async fn delete_session_history(
     // A genuine failure aborts before any local mutation so the row does not reappear
     // A `404` means the copy is already gone, so deletion stays idempotent and falls through to local cleanup
     let remote_removed = if needs_remote {
-        let result = crate::remote::client::BackendClient::new()
-            .with_auth_manager(auth_manager)
-            .delete_session_data(session_id)
-            .await;
-        classify_remote_delete(result)?
+        #[cfg(test)]
+        let client = match crate::remote::client::test_backend_base_url_override() {
+            Some(url) => crate::remote::client::BackendClient::with_base_url(url),
+            None => crate::remote::client::BackendClient::new(),
+        }
+        .with_auth_manager(auth_manager);
+        #[cfg(not(test))]
+        let client = crate::remote::client::BackendClient::new().with_auth_manager(auth_manager);
+        delete_remote_session(&client, session_id).await.map_err(DeleteSessionError::incomplete)?
     } else {
         false
     };
@@ -3761,7 +3795,8 @@ pub async fn delete_session_history(
             JsonlStorageAdapter::default()
                 .delete_session(&info)
                 .await
-                .map_err(DeleteSessionError::Local)?;
+                .map_err(DeleteSessionError::Local)
+                .map_err(DeleteSessionError::incomplete)?;
             Some(info)
         }
         None => None,
@@ -3792,7 +3827,21 @@ pub async fn delete_session_history(
     })
 }
 
-/// Classify a remote `delete_session_data` result, reporting whether a remote copy was actually removed.
+/// Delete the remote copy of a session, reporting whether a remote copy was actually removed.
+/// The backend keeps the session row readable after `DELETE /sessions/{id}/data`, so a full delete clears the data first and then removes the row.
+/// Data first: if the row went first and the data call then failed, the data would be left with no row to find it by or retry from.
+/// Each call is classified on its own: a `404` on either means that part is already gone and the next step still runs (a data `404` must not skip the row, which is the orphan to remove).
+/// Any other error aborts at once, so a failure on the data call leaves the row alone and a retry redoes both calls.
+async fn delete_remote_session(
+    client: &crate::remote::client::BackendClient,
+    session_id: &str,
+) -> Result<bool, DeleteSessionError> {
+    let data_removed = classify_remote_delete(client.delete_session_data(session_id).await)?;
+    let row_removed = classify_remote_delete(client.delete_session_row(session_id).await)?;
+    Ok(data_removed || row_removed)
+}
+
+/// Classify the result of one remote delete call (`delete_session_data` or `delete_session_row`), reporting whether a remote copy was actually removed.
 /// A `2xx` means a copy was deleted (`Ok(true)`); a `404` means it was already gone so deletion stays idempotent (`Ok(false)`).
 /// Any other backend error aborts the delete (`Err`) so local bits are left untouched and it can be retried.
 fn classify_remote_delete(
@@ -4335,3 +4384,7 @@ pub(crate) fn enqueue_guarded_legacy_replace(
             )
         })
 }
+
+#[cfg(test)]
+#[path = "tombstone_writer_tests.rs"]
+mod tombstone_writer_tests;
