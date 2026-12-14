@@ -505,7 +505,36 @@ impl ChatStateActor {
     }
 
     /// Dispatch a command to the appropriate mutation or query handler.
+    /// q2 (v_reloadAfterTimeout): after a boot reject write timed out, re-read the disk before
+    /// this command does anything. The read is served after the queued reject write. Memory is
+    /// installed only if it matches history; then the flag is cleared and the held load cancel
+    /// runs. A failed or mismatched read keeps the flag for the next command.
+    async fn reload_after_reject_timeout(&mut self) {
+        if !self.state.native.reload_after_reject || self.state.native.unavailable.is_some() {
+            return;
+        }
+        let read = await_native_reply(
+            "reload_read",
+            self.native_timeouts().reload_read,
+            self.persistence.read_native_history(),
+        )
+        .await;
+        let Ok(read) = read else {
+            return;
+        };
+        if let Some(checkpoint) = &read.checkpoint
+            && checkpoint.matches_history(&self.state.conversation).is_err()
+        {
+            return;
+        }
+        self.state.native.lineage = Some(read.lineage);
+        self.state.native.checkpoint = read.checkpoint;
+        self.state.native.reload_after_reject = false;
+        self.apply_native_load_cancels(false);
+    }
+
     async fn handle_command(&mut self, cmd: ChatStateCommand) {
+        self.reload_after_reject_timeout().await;
         if !self.state.native.cancel_ack.is_empty() {
             self.settle_native_cancel_ack().await;
         }
@@ -773,6 +802,9 @@ impl ChatStateActor {
             ChatStateCommand::ReadNativeHistory { reply } => {
                 let result = if let Some(reason) = self.state.native.unavailable {
                     Err(reason)
+                } else if self.state.native.reload_after_reject {
+                    // q2: transient; memory may lag the disk. Does not set `unavailable`.
+                    Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate)
                 } else if let Some(checkpoint) = &self.state.native.checkpoint
                     && let Err(reason) = checkpoint.matches_history(&self.state.conversation)
                 {

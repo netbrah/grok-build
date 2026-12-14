@@ -794,6 +794,10 @@ impl ChatStateActor {
         if let Some(reason) = self.state.native.unavailable {
             return Err(reason);
         }
+        if self.state.native.reload_after_reject {
+            // q2: memory may lag the disk; do not CAS a capture on it.
+            return Err(NativeUnavailable::Indeterminate);
+        }
         self.state
             .native
             .leases
@@ -1365,7 +1369,9 @@ impl ChatStateActor {
         use crate::persistence::native::{NativeCancelAck, NativeWrite, digest};
         if !(selected || self.native_cancel_writes_in_inactive())
             || self.state.native.unavailable.is_some()
+            || self.state.native.reload_after_reject
         {
+            // q2: held while memory may lag the disk (reload_after_reject).
             return NativeCancelQueued::Held;
         }
         let Some(previous) = self.state.native.checkpoint.clone() else {
@@ -1487,6 +1493,9 @@ impl ChatStateActor {
                         Err(_) => "timeout".to_string(),
                     };
                     tracing::warn!(site = "orphan_primary_reject", request = %key.0, outcome = %outcome, "native orphan primary reject write failed; leaving it Pending");
+                    // q2: the write may still be queued and land late, so memory is unknown
+                    // until the next command re-reads the disk. Native stays available.
+                    self.state.native.reload_after_reject = true;
                     return;
                 }
             }
@@ -1496,7 +1505,7 @@ impl ChatStateActor {
     /// Re-apply a cancel for the ids `ChatState::new` synthesized at load (the
     /// `rep` pass, formal r3A). Never reads ids answered in the loaded history.
     pub(super) fn apply_native_load_cancels(&mut self, selected: bool) {
-        if self.state.native.load_repaired.is_empty() {
+        if self.state.native.load_repaired.is_empty() || self.state.native.reload_after_reject {
             return;
         }
         let repaired = self.state.native.load_repaired.clone();

@@ -229,6 +229,11 @@ pub mod native {
         /// n17: the `Pending` primary keys found on disk at bootstrap (owner-less by construction:
         /// `leases` is empty then). Only this snapshot is ever rejected; it is never re-scanned.
         pub orphan_primaries: Vec<(String, u64, u64)>,
+        /// q2 (v_reloadAfterTimeout): a boot reject write timed out and may still land, so memory
+        /// may lag the disk. Set by the pass's failure arm; cleared once a later command has
+        /// re-read the disk. While set, reads and captures refuse transiently and the load
+        /// cancel is held.
+        pub reload_after_reject: bool,
         pub cancel_ack: Vec<NativeCancelAck>,
         #[cfg(test)]
         pub cancel_writes_in_inactive_override: Option<bool>,
