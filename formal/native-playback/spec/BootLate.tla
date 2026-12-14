@@ -22,7 +22,23 @@
    MUT: "none" | "stickyOnTimeout" (reject timeout sets unavailable) | "settleQueue" (the timed-out
    reject's ack is kept and installed if it comes back Applied, like cancel_ack) | "reloadAfterTimeout"
    (a timed-out reject marks memory unknown: the next command re-reads the disk first) | "noCAS" | "rejectAcked"
-   (pass skips nothing but would reject a record the live process still owns: TWO-style) *)
+   (pass skips nothing but would reject a record the live process still owns: TWO-style)
+   q2 @79586189 (as shipped, MUT \in Q2):
+   - any failed reject (timeout, refused, dropped, mismatched ack) sets reload_after_reject
+                                                   actor/mutations.rs:1488-1499 (:1498)
+   - the load cancel returns early while set       actor/mutations.rs:1507-1510 (:1508)
+   - every command first re-reads the disk (served after queued writes; reload_read timeout -> keep
+     the flag = stutter); install + clear + load cancel only if the read matches memory history;
+     skipped while unavailable                     actor/mod.rs:512-534, :537
+   - ReadNativeHistory -> transient Indeterminate  actor/mod.rs:805-807
+   - begin_native_capture refuses (Indeterminate)  actor/mutations.rs:797-800
+   - write_native_cancel holds                     actor/mutations.rs:1370-1376 (:1372)
+   - owner registration re-reads and installs but leaves the flag; it runs the reject pass itself
+     when the bootstrap pass was skipped (Inactive), so an owner can exist while the flag is set
+                                                   actor/mod.rs:1536-1540, :1569-1570
+   MUT "q2" = boot-time pass; "q2r" = registration-time pass (owner live during the pass).
+   Mutants: *_capNoRefuse (capture writes while set), *_cancelNoHold (cancel writes while set),
+   q2_noClear (the reload never clears: a permanent history mismatch, the liveness residual). *)
 EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS K, SHAPE, LC, MUT, MaxW
 
@@ -32,6 +48,12 @@ vars == <<phase, dgen, dprim, mgen, mprim, un, unCause, q, wait, nid, rep, snap,
           settle, crashes, rlog, owned, clog, reg, stale, nr>>
 
 None == [op |-> "none", k |-> 0, id |-> 0]
+Q2B == {"q2", "q2_capNoRefuse", "q2_cancelNoHold", "q2_noClear"}
+Q2R == {"q2r", "q2r_capNoRefuse", "q2r_cancelNoHold"}
+Q2 == Q2B \cup Q2R
+Flag == MUT = "reloadAfterTimeout" \/ MUT \in Q2
+CapNoRefuse == MUT \in {"q2_capNoRefuse", "q2r_capNoRefuse"}
+CancelNoHold == MUT \in {"q2_cancelNoHold", "q2r_cancelNoHold"}
 Init == /\ phase = "live" /\ dgen = 1 /\ dprim = [k \in K |-> "none"] /\ mgen = 1
         /\ mprim = [k \in K |-> "none"] /\ un = FALSE /\ unCause = "none" /\ q = <<>>
         /\ wait = None /\ nid = 0 /\ rep = {} /\ snap = {} /\ lateTO = FALSE /\ settle = {}
@@ -99,9 +121,14 @@ Boot == /\ phase \in {"live", "run"} /\ crashes < 2 /\ (phase = "live" => ShapeB
              IN /\ dgen' = F[n].g /\ dprim' = F[n].p
         /\ mgen' = dgen' /\ mprim' = dprim' /\ un' = FALSE /\ unCause' = "none" /\ q' = <<>>
         /\ wait' = None /\ rep' = {} /\ settle' = {} /\ owned' = {} /\ crashes' = crashes + 1
-        /\ snap' = {k \in K : dprim'[k] = "Pending"} /\ phase' = "pass"
+        /\ snap' = {k \in K : dprim'[k] = "Pending"} /\ phase' = IF MUT \in Q2R THEN "pre" ELSE "pass"
         /\ reg' = FALSE /\ nr' = FALSE /\ UNCHANGED <<nid, lateTO, rlog, clog, stale>>
 
+\* q2r: the bootstrap pass was skipped (Inactive); owner registration re-reads the disk, then runs the
+\* reject pass with the owner in place (actor/mod.rs:1536-1540, :1569)
+RegPass == /\ phase = "pre" /\ wait = None /\ q = <<>>
+           /\ mgen' = dgen /\ mprim' = dprim /\ reg' = TRUE /\ phase' = "pass"
+           /\ UNCHANGED <<dgen, dprim, un, unCause, q, wait, nid, rep, snap, lateTO, settle, crashes, rlog, owned, clog, stale, nr>>
 \* ---- after restart: the reject pass (one awaited write per snapshot key) ----
 RejIssue(k) == /\ phase = "pass" /\ wait = None /\ k \in snap
                /\ IF mprim[k] = "Pending"
@@ -111,15 +138,16 @@ RejIssue(k) == /\ phase = "pass" /\ wait = None /\ k \in snap
                /\ UNCHANGED <<phase, dgen, dprim, mgen, mprim, un, unCause, rep, lateTO, settle, crashes, rlog, owned, clog, reg, stale, nr>>
 RejReply == /\ phase = "pass" /\ wait.op = "rej"
             /\ \E r \in rep : /\ r.id = wait.id
-                              /\ IF r.ok THEN mgen' = r.gen /\ mprim' = r.mp /\ UNCHANGED snap
-                                 ELSE snap' = {} /\ UNCHANGED <<mgen, mprim>>      \* refused: stop
+                              /\ IF r.ok THEN mgen' = r.gen /\ mprim' = r.mp /\ UNCHANGED <<snap, nr>>
+                                 ELSE /\ snap' = {} /\ UNCHANGED <<mgen, mprim>>      \* refused: stop
+                                      /\ nr' = (nr \/ MUT \in Q2)                    \* q2: any failure sets the flag
             /\ wait' = None
-            /\ UNCHANGED <<phase, dgen, dprim, un, unCause, q, nid, rep, lateTO, settle, crashes, rlog, owned, clog, reg, stale, nr>>
+            /\ UNCHANGED <<phase, dgen, dprim, un, unCause, q, nid, rep, lateTO, settle, crashes, rlog, owned, clog, reg, stale>>
 RejTimeout == /\ phase = "pass" /\ wait.op = "rej" /\ ~\E r \in rep : r.id = wait.id
               /\ snap' = {} /\ wait' = None
               /\ IF MUT = "stickyOnTimeout" THEN Sticky("rejTimeout") ELSE UNCHANGED <<un, unCause>>
               /\ settle' = IF MUT = "settleQueue" THEN settle \cup {wait.id} ELSE settle
-              /\ nr' = (MUT = "reloadAfterTimeout")
+              /\ nr' = Flag
               /\ UNCHANGED <<phase, dgen, dprim, mgen, mprim, q, nid, rep, lateTO, crashes, rlog, owned, clog, reg, stale>>
 \* pass over: the load cancel (LC = a load-repaired Committed target exists) is queued on cancel_ack
 PassEnd == /\ phase = "pass" /\ wait = None /\ snap = {}
@@ -141,15 +169,16 @@ Settle(id) == /\ phase = "run" /\ id \in settle /\ wait = None
               /\ settle' = settle \ {id}
               /\ UNCHANGED <<phase, dgen, dprim, q, wait, nid, rep, snap, lateTO, crashes, rlog, owned, clog, reg, stale, nr>>
 \* owner registration: re-read the disk (served after every queued write), then the held cancel
-Register == /\ phase = "run" /\ ~nr /\ wait = None /\ q = <<>> /\ settle = {}
+Register == /\ phase = "run" /\ (~nr \/ MUT \in Q2) /\ wait = None /\ q = <<>> /\ settle = {}
             /\ mgen' = dgen /\ mprim' = dprim
             /\ IF FALSE
                  THEN /\ q' = Append(q, [op |-> "cancel", k |-> 0, prev |-> dgen, id |-> nid + 1, mp |-> dprim])
                       /\ nid' = nid + 1 /\ settle' = {nid + 1}
                  ELSE UNCHANGED <<q, nid, settle>>
-            /\ reg' = TRUE /\ nr' = FALSE
+            /\ reg' = TRUE /\ nr' = (nr /\ MUT \in Q2)
             /\ UNCHANGED <<phase, dgen, dprim, un, unCause, wait, rep, snap, lateTO, crashes, rlog, owned, clog, stale>>
-Reload == /\ phase = "run" /\ nr /\ wait = None /\ q = <<>>
+Reload == /\ phase = "run" /\ nr /\ wait = None /\ q = <<>> /\ (MUT \in Q2 => ~un)
+          /\ MUT # "q2_noClear"
           /\ mgen' = dgen /\ mprim' = dprim /\ nr' = FALSE
           /\ IF LC /\ ~un /\ nid < MaxW
                THEN /\ q' = Append(q, [op |-> "cancel", k |-> 0, prev |-> dgen, id |-> nid + 1, mp |-> dprim])
@@ -157,7 +186,12 @@ Reload == /\ phase = "run" /\ nr /\ wait = None /\ q = <<>>
                ELSE UNCHANGED <<q, nid, settle>>
           /\ UNCHANGED <<phase, dgen, dprim, un, unCause, wait, rep, snap, lateTO, crashes, rlog, owned, clog, reg, stale>>
 \* a later native write (capture of a new turn) against memory's generation
-RunWrite(k) == /\ phase = "run" /\ reg /\ ~un /\ ~nr /\ wait = None /\ settle = {} /\ dprim[k] # "Pending" /\ mprim[k] # "Pending"
+\* kind "cap" = begin_native_capture's write, "cancel" = write_native_cancel (q2 splits them by guard)
+\* q2 (actor level): neither begin_native_capture (actor/mutations.rs:778-810) nor write_native_cancel
+\* with NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE = true (persistence.rs:211) checks for an owner
+RunWrite(k, kind) == /\ phase = "run" /\ (reg \/ MUT \in Q2) /\ ~un /\ (kind = "cap" \/ MUT \in Q2)
+               /\ (~nr \/ (kind = "cap" /\ CapNoRefuse) \/ (kind = "cancel" /\ CancelNoHold))
+               /\ wait = None /\ settle = {} /\ dprim[k] # "Pending" /\ mprim[k] # "Pending"
                /\ Issue("cancel", k) /\ wait' = [op |-> "w", k |-> k, id |-> nid + 1]
                /\ UNCHANGED <<phase, dgen, dprim, mgen, mprim, un, unCause, rep, snap, lateTO, settle, crashes, rlog, owned, clog, reg, stale, nr>>
 RunReply == /\ phase = "run" /\ wait.op = "w"
@@ -174,11 +208,11 @@ Read == /\ phase = "run" /\ ~un /\ ~nr /\ wait = None /\ settle = {}
         /\ UNCHANGED <<phase, dgen, dprim, mgen, mprim, un, unCause, q, wait, nid, rep, snap, lateTO, settle, crashes, owned, clog, reg, stale, nr>>
 
 Next == \/ Persist \/ LiveAck \/ LiveTimeout \/ LiveResAck \/ Boot \/ RejReply \/ RejTimeout
-        \/ PassEnd \/ Register \/ Reload \/ RunReply \/ Read
-        \/ \E k \in K : LiveCapture(k) \/ LiveResolve(k) \/ RejIssue(k) \/ RunWrite(k)
+        \/ PassEnd \/ Register \/ Reload \/ RunReply \/ Read \/ RegPass
+        \/ \E k \in K : LiveCapture(k) \/ LiveResolve(k) \/ RejIssue(k) \/ \E kd \in {"cap", "cancel"} : RunWrite(k, kd)
         \/ \E id \in 1..MaxW : Settle(id)
 Spec == Init /\ [][Next]_vars
-FairSpec == Spec /\ WF_vars(\E k \in K : RejIssue(k)) /\ WF_vars(RejTimeout) /\ WF_vars(Persist) /\ WF_vars(LiveAck) /\ WF_vars(LiveTimeout) /\ WF_vars(LiveResAck) /\ WF_vars(Reload) /\ WF_vars(RejReply) /\ WF_vars(PassEnd) /\ WF_vars(RunReply)
+FairSpec == Spec /\ WF_vars(\E k \in K : RejIssue(k)) /\ WF_vars(RejTimeout) /\ WF_vars(Persist) /\ WF_vars(LiveAck) /\ WF_vars(LiveTimeout) /\ WF_vars(LiveResAck) /\ WF_vars(Reload) /\ WF_vars(RejReply) /\ WF_vars(PassEnd) /\ WF_vars(RunReply) /\ WF_vars(RegPass)
             /\ \A id \in 1..MaxW : WF_vars(Settle(id))
 
 \* shape filter: SHAPE = "acked" forbids the live capture timeout; "unacked" forbids the live ack
@@ -202,8 +236,11 @@ WriteResolves == [](wait # None => <>(wait = None))
 PassEnds == [](phase = "pass" => <>(phase = "run"))
 \* after the last restart nothing stays Pending forever unless the pass failed (bounded restarts)
 EventuallyNoPending == <>[](crashes = 0 \/ phase = "live" \/ \A k \in K : dprim[k] # "Pending") 
+\* q2: the flag always clears (or the actor is unavailable, which dominates it)
+FlagClears == [](nr => <>(~nr \/ un))
 \* witnesses
 W_LateReject == ~lateTO
 W_StickyAfterLate == ~(un /\ lateTO)
 W_Rejected == \A k \in K : dprim[k] # "Rejected"
+W_WriteWhileFlag == ~(nr /\ reg /\ phase = "run" /\ q # <<>>)   \* q2r: an owner can face the set flag with a write queued
 =============================================================================
