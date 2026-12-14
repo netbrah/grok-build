@@ -126,6 +126,7 @@ mod tests {
         // Cleanup
         drop(sync);
         let _ = client.delete_session_data(&session_id).await;
+        let _ = client.delete_session_row(&session_id).await;
         let _ = std::fs::remove_dir_all(&local_dir);
     }
 }

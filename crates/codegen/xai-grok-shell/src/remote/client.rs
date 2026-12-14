@@ -335,6 +335,10 @@ pub enum BackendError {
 
     #[error("Auth error: {0}")]
     Auth(String),
+
+    /// R-pr80-fence: the session has a local tombstone, so the write was dropped before it was sent.
+    #[error("Session was deleted: {session_id}")]
+    SessionDeleted { session_id: String },
 }
 
 pub struct BackendClient {
@@ -398,7 +402,14 @@ impl BackendClient {
                     None,
                 ),
             );
-        self.client = crate::http::with_auth_retry(self.reqwest_client.clone(), credentials);
+        self.client = reqwest_middleware::ClientBuilder::new(self.reqwest_client.clone())
+            .with(xai_grok_auth::AuthRetryMiddleware::new(
+                credentials,
+                crate::http::AUTH_RETRY_MAX_RETRIES,
+            ))
+            // R-pr80-fence D2: inner to the auth retry, so the 401 resend passes through it and is re-checked.
+            .with(xai_grok_auth::GuardMiddleware(deleted_session_write_guard))
+            .build();
         self.auth_manager = Some(manager);
         self
     }
@@ -508,12 +519,42 @@ impl BackendClient {
         &self,
         builder: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, BackendError> {
+        self.send_with_auth_inner(builder, None).await
+    }
+
+    /// A session write (PUT row, POST data, POST share). R-pr80-fence: the tombstone check runs here, after the last await
+    /// before the request goes out, so every writer (sync_task arms, fork, dormant rename/unpin, share) is fenced at send time.
+    async fn send_write(
+        &self,
+        session_id: &str,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, BackendError> {
+        self.send_with_auth_inner(builder, Some(session_id)).await
+    }
+
+    async fn send_with_auth_inner(
+        &self,
+        builder: reqwest::RequestBuilder,
+        write_session_id: Option<&str>,
+    ) -> Result<reqwest::Response, BackendError> {
         let headers = self.auth_header_map().await?;
         let builder = xai_grok_otel::inject_trace_context_into_request(
             // Per-request timeout so the bound holds on any stored client (the shared_client fallback has no client-level timeout)
             builder.timeout(DEFAULT_TIMEOUT).headers(headers),
         );
         let request = builder.build()?;
+        if let Some(session_id) = write_session_id {
+            #[cfg(test)]
+            test_send_gate::pass(session_id).await;
+            if crate::session::tombstone::is_deleted(session_id) {
+                if crate::session::tombstone::first_dropped_write(session_id) {
+                    tracing::warn!(session_id, "dropping a write to a deleted session (R-pr80-fence); further drops for this id are not logged");
+                }
+                return Err(BackendError::SessionDeleted {
+                    session_id: session_id.to_owned(),
+                });
+            }
+        }
         self.client.execute(request).await.map_err(|e| match e {
             reqwest_middleware::Error::Reqwest(e) => BackendError::Network(e),
             reqwest_middleware::Error::Middleware(e) => BackendError::Auth(e.to_string()),
@@ -552,7 +593,7 @@ impl BackendClient {
         };
 
         let response = self
-            .send_with_auth(self.reqwest_client.put(&url).json(&request))
+            .send_write(session_id, self.reqwest_client.put(&url).json(&request))
             .await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -591,7 +632,7 @@ impl BackendClient {
         };
 
         let response = self
-            .send_with_auth(self.reqwest_client.post(&url).json(&request))
+            .send_write(session_id, self.reqwest_client.post(&url).json(&request))
             .await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -647,7 +688,7 @@ impl BackendClient {
         session_id: &str,
     ) -> Result<ShareResponse, BackendError> {
         let url = format!("{}/sessions/{}/share", self.base_url, session_id);
-        let response = self.send_with_auth(self.reqwest_client.post(&url)).await?;
+        let response = self.send_write(session_id, self.reqwest_client.post(&url)).await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
@@ -658,10 +699,22 @@ impl BackendClient {
         Ok(share_response)
     }
 
+    /// `DELETE /sessions/{id}/data`: clears the stored messages only.
+    /// The backend answers 200 and leaves the session row readable, so a full delete must follow it with [`Self::delete_session_row`].
     pub(crate) async fn delete_session_data(&self, session_id: &str) -> Result<(), BackendError> {
-        let url = format!("{}/sessions/{}/data", self.base_url, session_id);
+        self.delete_ok(&format!("{}/sessions/{}/data", self.base_url, session_id))
+            .await
+    }
+
+    /// `DELETE /sessions/{id}`: removes the session row itself.
+    pub(crate) async fn delete_session_row(&self, session_id: &str) -> Result<(), BackendError> {
+        self.delete_ok(&format!("{}/sessions/{}", self.base_url, session_id))
+            .await
+    }
+
+    async fn delete_ok(&self, url: &str) -> Result<(), BackendError> {
         let response = self
-            .send_with_auth(self.reqwest_client.delete(&url))
+            .send_with_auth(self.reqwest_client.delete(url))
             .await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -1231,3 +1284,67 @@ fn get_string_map(
 #[cfg(test)]
 #[path = "client_tests.rs"]
 mod tests;
+
+/// Test-only hold on a session write after it is built and before it is sent, so a test can delete while a send is pending.
+#[cfg(test)]
+pub(crate) mod test_send_gate {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    pub(crate) struct Gate {
+        arrived: AtomicUsize,
+        open: tokio::sync::Semaphore,
+    }
+
+    impl Gate {
+        pub(crate) fn arrived(&self) -> usize {
+            self.arrived.load(Ordering::SeqCst)
+        }
+    }
+
+    static GATES: LazyLock<Mutex<HashMap<String, Arc<Gate>>>> = LazyLock::new(Default::default);
+
+    pub(crate) fn arm(session_id: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate { arrived: AtomicUsize::new(0), open: tokio::sync::Semaphore::new(0) });
+        GATES.lock().unwrap().insert(session_id.to_owned(), gate.clone());
+        gate
+    }
+
+    pub(crate) fn release(session_id: &str) {
+        if let Some(gate) = GATES.lock().unwrap().remove(session_id) {
+            gate.open.close();
+        }
+    }
+
+    pub(super) async fn pass(session_id: &str) {
+        let gate = GATES.lock().unwrap().get(session_id).cloned();
+        if let Some(gate) = gate {
+            gate.arrived.fetch_add(1, Ordering::SeqCst);
+            let _ = gate.open.acquire().await;
+        }
+    }
+}
+
+/// R-pr80-fence D2: the session id of a sessions path (/sessions/{id}, /sessions/{id}/data or /sessions/{id}/share).
+fn session_id_from_path(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/sessions/")?;
+    let id = rest.split('/').next()?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// R-pr80-fence D2: refuses a PUT or POST to a tombstoned session id. Installed inside the auth retry, so the resend after a
+/// 401 token refresh is checked again right before it reaches the transport.
+fn deleted_session_write_guard(req: &reqwest::Request) -> bool {
+    let is_write = matches!(*req.method(), reqwest::Method::PUT | reqwest::Method::POST);
+    if is_write
+        && let Some(id) = session_id_from_path(req.url().path())
+        && crate::session::tombstone::is_deleted(id)
+    {
+        if crate::session::tombstone::first_dropped_write(id) {
+            tracing::warn!(session_id = id, "dropping a write to a deleted session at the transport (R-pr80-fence D2)");
+        }
+        return false;
+    }
+    true
+}
