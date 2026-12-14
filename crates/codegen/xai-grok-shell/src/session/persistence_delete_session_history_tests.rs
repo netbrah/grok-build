@@ -221,7 +221,7 @@ async fn delete_session_history_removes_the_remote_row_end_to_end() {
     )
     .await;
     assert!(
-        matches!(res, Err(DeleteSessionError::Remote(_))),
+        matches!(res, Err(DeleteSessionError::Incomplete(ref inner)) if matches!(inner.as_ref(), DeleteSessionError::Remote(_))),
         "a row failure aborts the delete: {res:?}"
     );
 }
