@@ -17517,6 +17517,39 @@ fn kpih_spawn(
     (handle, token)
 }
 
+/// What a reopen of a written-but-unacked capture leaves (R-n17-k1): the boot reject pass wrote
+/// one more generation, the record is `Rejected` with the Rejected-arm effects, and memory
+/// equals disk.
+fn kpih_assert_boot_rejected(
+    reopened: &ChatStateActor,
+    disk: &KpbDisk,
+    landed: Option<u64>,
+    request: &str,
+) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let on_disk = kpih_stored_generation(disk);
+    assert_eq!(on_disk, landed.map(|g| g + 1), "the reopen wrote exactly one reject generation");
+    assert_eq!(
+        reopened.state.native.checkpoint.as_ref().map(|c| c.record.generation),
+        on_disk,
+        "memory equals disk after the reject"
+    );
+    assert_eq!(reopened.state.native.unavailable, None);
+    assert_eq!(n17p_resolutions(disk), vec!["Rejected".to_string()]);
+    let stored = disk.checkpoint.lock().unwrap().clone().unwrap();
+    let marker = stored
+        .ledger
+        .lifecycle
+        .terminal
+        .get(&format!("{request}:1"))
+        .expect("a Cancelled terminal marker for the rejected attempt");
+    assert_eq!(marker.outcome, NativeUnavailable::Cancelled);
+    assert_eq!(stored.ledger.lifecycle.exchanges.get(request).map(String::as_str), Some("Terminal"));
+    // This fixture's attempt group is already `Completed`, so there is no LivePending group
+    // for the reject to turn into AbandonedPending; it must stay Completed, never LivePending.
+    assert_eq!(n17p_group_states(disk), vec!["Completed".to_string()]);
+}
+
 /// Stall the accepted attempt's capture write past the capture limit (shortened from 30 s to
 /// 300 ms by the test hook) and check what the user sees and what the disk holds.
 /// `written` selects the disk's side of the stall: the write never reached the disk, or it
@@ -17636,20 +17669,31 @@ async fn kpih_capture_write_stall_leg(written: bool) {
         Some("mock"),
         "written={written}: the reopened session reads its lineage"
     );
-    assert_eq!(
-        reopened
-            .state
-            .native
-            .checkpoint
-            .as_ref()
-            .map(|c| c.record.generation),
-        after,
-        "written={written}: the reopened session loads exactly what is on disk"
-    );
-    assert_eq!(
-        reopened.state.native.unavailable, None,
-        "written={written}: the reopen loads cleanly"
-    );
+    if written {
+        // R-n17-k1: the write landed unacked, so the record is an owner-less Pending primary
+        // and the boot reject pass resolves it.
+        kpih_assert_boot_rejected(&reopened, &disk, after, request);
+    } else {
+        assert_eq!(
+            reopened
+                .state
+                .native
+                .checkpoint
+                .as_ref()
+                .map(|c| c.record.generation),
+            after,
+            "written={written}: the reopened session loads exactly what is on disk"
+        );
+        assert_eq!(
+            kpih_stored_generation(&disk),
+            after,
+            "written={written}: nothing is Pending, so the reopen writes nothing"
+        );
+        assert_eq!(
+            reopened.state.native.unavailable, None,
+            "written={written}: the reopen loads cleanly"
+        );
+    }
 }
 
 #[tokio::test]
@@ -18254,18 +18298,11 @@ async fn kpih_released_capture_write_leaves_disk_ahead_of_an_unavailable_actor()
     // Reopen: the generation on disk loads, and the session is available.
     let history = disk.history.lock().unwrap().clone();
     let reopened = kpb_actor_with(history, &disk, test_config()).await;
-    assert_eq!(
-        reopened
-            .state
-            .native
-            .checkpoint
-            .as_ref()
-            .map(|c| c.record.generation),
-        landed
-    );
-    assert_eq!(reopened.state.native.unavailable, None);
+    // R-n17-k1: the landed capture is an owner-less Pending primary; the reopen rejects it.
+    kpih_assert_boot_rejected(&reopened, &disk, landed, "kpih-held");
+    let rejected = kpih_stored_generation(&disk);
 
-    // A fresh actor's first append writes the next generation against the landed one.
+    // A fresh actor's first append writes the next generation against the rejected one.
     let (fresh, fresh_token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
     let lease = fresh
         .begin_native_primary_capture("mock".into(), "kpih-fresh".into(), 1, None)
@@ -18284,11 +18321,11 @@ async fn kpih_released_capture_write_leaves_disk_ahead_of_an_unavailable_actor()
             applied,
             Ok(crate::persistence::native::NativeAppendAck::Applied { .. })
         ),
-        "the fresh actor's first append succeeds against generation {landed:?}: {applied:?}"
+        "the fresh actor's first append succeeds against generation {rejected:?}: {applied:?}"
     );
     assert!(
-        kpih_stored_generation(&disk) > landed,
-        "the fresh append advanced the disk past {landed:?}"
+        kpih_stored_generation(&disk) > rejected,
+        "the fresh append advanced the disk past {rejected:?}"
     );
     fresh_token.cancel();
 }
@@ -19245,3 +19282,516 @@ async fn kpfua_n17_error_after_the_capture_ack_fails_native_closed() {
 
 #[path = "sonnet_dropped_pair_tests.rs"]
 mod sonnet_dropped_pair;
+
+// ============================================================================
+// n17 pending (apex HANDOFF-apex-n17-pending.md@bce1e73): actor bootstrap rejects every
+// owner-less Pending primary it finds on disk.
+// ============================================================================
+
+/// The n17 setup: a capture write is acknowledged and lands, then the install step fails, so
+/// the disk keeps a `Pending` primary that no live lease owns once this actor is gone.
+async fn n17p_leave_orphan_pending(disk: &KpbDisk, request: &str) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (handle, token) = kpih_spawn(disk, crate::actor::NativeTimeouts::PRODUCTION);
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), request.into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, _items) = kpih_attempt_and_items();
+    super::mutations::FAIL_AFTER_CAPTURE_ACK
+        .with(|fault| fault.set(Some(NativeUnavailable::InvalidReference)));
+    let _ = handle
+        .append_native_evidence(
+            request.into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await;
+    token.cancel();
+    assert_eq!(n17p_resolutions(disk), vec!["Pending".to_string()], "precondition: one orphan Pending");
+}
+
+/// `primary_resolution` of every primary record on disk, in ledger order.
+fn n17p_resolutions(disk: &KpbDisk) -> Vec<String> {
+    disk.checkpoint
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|checkpoint| {
+            checkpoint
+                .ledger
+                .transitions
+                .iter()
+                .filter_map(|t| t.get("primary_resolution").and_then(|v| v.as_str()).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// T1: a restarted actor resolves the orphan `Rejected` with the Rejected-arm effects, in one write.
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let disk = KpbDisk::default();
+    n17p_leave_orphan_pending(&disk, "n17p-t1").await;
+    let before = kpih_stored_generation(&disk).unwrap();
+    let (handle, token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+    let read = handle.read_native_history().await;
+    println!("N17P_T1 read_ok={} resolutions={:?} generation={:?}", read.is_ok(), n17p_resolutions(&disk), kpih_stored_generation(&disk));
+    assert!(read.is_ok(), "the restarted actor stays available: {:?}", read.err());
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()], "the orphan is Rejected on disk");
+    assert_eq!(kpih_stored_generation(&disk), Some(before + 1), "exactly one write");
+    let stored = disk.checkpoint.lock().unwrap().clone().unwrap();
+    let marker = stored
+        .ledger
+        .lifecycle
+        .terminal
+        .get("n17p-t1:1")
+        .expect("a terminal marker for the rejected attempt");
+    assert_eq!(marker.outcome, NativeUnavailable::Cancelled);
+    assert_eq!(stored.ledger.lifecycle.exchanges.get("n17p-t1").map(String::as_str), Some("Terminal"));
+    assert!(
+        stored.ledger.groups.iter().all(|group| group.state != "LivePending"),
+        "no LivePending group is left behind: {:?}",
+        stored.ledger.groups.iter().map(|g| g.state.clone()).collect::<Vec<_>>()
+    );
+    token.cancel();
+}
+
+/// T2: the pass is idempotent; a third actor finds nothing Pending and writes nothing.
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary_is_idempotent() {
+    let disk = KpbDisk::default();
+    n17p_leave_orphan_pending(&disk, "n17p-t2").await;
+    let (second, second_token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+    let _ = second.read_native_history().await;
+    second_token.cancel();
+    let after_second = kpih_stored_generation(&disk);
+    let writes_after_second = disk.log.lock().unwrap().iter().filter(|w| w.starts_with('k')).count();
+    let (third, third_token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+    assert!(third.read_native_history().await.is_ok());
+    let writes_after_third = disk.log.lock().unwrap().iter().filter(|w| w.starts_with('k')).count();
+    println!("N17P_T2 resolutions={:?} gen2={after_second:?} gen3={:?} writes2={writes_after_second} writes3={writes_after_third}", n17p_resolutions(&disk), kpih_stored_generation(&disk));
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+    assert_eq!(kpih_stored_generation(&disk), after_second, "the third bootstrap writes nothing");
+    assert_eq!(writes_after_third, writes_after_second, "no native write from the third actor");
+    third_token.cancel();
+}
+
+/// T6: a failed reject write leaves the leak, never wedges: the actor stays available, the
+/// record stays Pending, and one warning names the site.
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary_failed_write_does_not_wedge() {
+    let disk = KpbDisk::default();
+    n17p_leave_orphan_pending(&disk, "n17p-t6").await;
+    let before = kpih_stored_generation(&disk);
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    disk.fail_native.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (handle, token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+    let read = handle.read_native_history().await;
+    let warned = log.site("orphan_primary_reject");
+    println!("N17P_T6 read_ok={} resolutions={:?} warned={warned:?}", read.is_ok(), n17p_resolutions(&disk));
+    assert!(read.is_ok(), "a failed orphan reject must not make native unavailable: {:?}", read.err());
+    assert_eq!(n17p_resolutions(&disk), vec!["Pending".to_string()]);
+    assert_eq!(kpih_stored_generation(&disk), before);
+    assert_eq!(warned.len(), 1, "{:?}", log.all());
+    assert!(warned[0].starts_with("WARN "), "{}", warned[0]);
+    token.cancel();
+}
+
+/// Count of native writes (`k`/`kc`) the fake disk has seen.
+fn n17p_native_writes(disk: &KpbDisk) -> usize {
+    disk.log.lock().unwrap().iter().filter(|w| w.starts_with('k')).count()
+}
+
+/// Group states on disk, in ledger order.
+fn n17p_group_states(disk: &KpbDisk) -> Vec<String> {
+    disk.checkpoint
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|checkpoint| checkpoint.ledger.groups.iter().map(|g| g.state.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Bytes of the `current` role of the generation reservation of the stored checkpoint.
+fn n17p_reserved(disk: &KpbDisk) -> (u64, u64, u64) {
+    let stored = disk.checkpoint.lock().unwrap().clone().unwrap();
+    let current = stored.reservation().expect("reservation").current;
+    (current.bytes().unwrap(), current.active_bytes, current.ledger_bytes)
+}
+
+/// A live actor `A` whose capture is acknowledged and Pending, with its outputs pushed into
+/// history. Returns the handle, token and lease.
+async fn n17p_live_pending(
+    disk: &KpbDisk,
+    request: &str,
+) -> (
+    crate::handle::ChatStateHandle,
+    tokio_util::sync::CancellationToken,
+    xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (handle, token) = kpih_spawn(disk, crate::actor::NativeTimeouts::PRODUCTION);
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), request.into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, items) = kpih_attempt_and_items();
+    handle
+        .append_native_evidence(
+            request.into(),
+            lease.clone(),
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await
+        .unwrap();
+    for item in &items {
+        handle.push_model_output(item.clone());
+    }
+    handle.get_conversation().await;
+    assert_eq!(n17p_resolutions(disk), vec!["Pending".to_string()], "precondition: A's live Pending");
+    (handle, token, lease)
+}
+
+/// T3: a second process rejects A's live Pending; A's later Committed resolve is refused
+/// `StaleHistory` and A fails closed (the CAS fence, apex finding 3).
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary_cross_actor_reject_fails_live_resolve_closed() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let disk = KpbDisk::default();
+    let (a, a_token, lease) = n17p_live_pending(&disk, "n17p-t3").await;
+    let history = disk.history.lock().unwrap().clone();
+    let b = kpb_actor_with(history, &disk, test_config()).await;
+    assert_eq!(b.state.native.unavailable, None, "B bootstraps available");
+    let resolved = a
+        .resolve_native_primary(lease, crate::persistence::native::NativePrimaryDecision::Committed)
+        .await;
+    println!("N17P_T3 disk={:?} a_resolve={:?}", n17p_resolutions(&disk), resolved.as_ref().err());
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()], "B rejected the orphan");
+    assert_eq!(resolved.err(), Some(NativeUnavailable::StaleHistory), "A's resolve is fenced");
+    assert!(a.read_native_history().await.is_err(), "A is unavailable after the refusal");
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()], "the disk shows Rejected only");
+    a_token.cancel();
+}
+
+/// T3b: the same actor's live Pending (shell gave up, lease kept) is not rejected by a later
+/// owner registration; the late resolve still commits. Kills "snapshot at registration".
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary_same_actor_live_pending_is_not_rejected() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let disk = KpbDisk::default();
+    let config = kpb_messages_config();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = ChatStateActor::spawn_with_native_timeouts(
+        Vec::new(),
+        config.clone(),
+        Default::default(),
+        Box::new(KpbPersistence(disk.clone())),
+        event_tx,
+        token.clone(),
+        crate::actor::NativeTimeouts::PRODUCTION,
+    );
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), "n17p-t3b".into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, items) = kpih_attempt_and_items();
+    handle
+        .append_native_evidence("n17p-t3b".into(), lease.clone(), NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)))
+        .await
+        .unwrap();
+    for item in &items {
+        handle.push_model_output(item.clone());
+    }
+    handle.get_conversation().await;
+    let before = (kpih_stored_generation(&disk), n17p_native_writes(&disk));
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = handle
+        .register_native_history_owner(
+            "mock".into(),
+            "n17p-owner".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    println!("N17P_T3B registration_ok={} disk={:?}", guard.is_ok(), n17p_resolutions(&disk));
+    assert!(guard.is_ok(), "the second owner registration succeeds: {:?}", guard.as_ref().err());
+    assert_eq!(n17p_resolutions(&disk), vec!["Pending".to_string()], "A's live Pending is not rejected");
+    assert_eq!((kpih_stored_generation(&disk), n17p_native_writes(&disk)), before, "registration wrote nothing");
+    let resolved = handle
+        .resolve_native_primary(lease, crate::persistence::native::NativePrimaryDecision::Committed)
+        .await;
+    assert!(
+        matches!(resolved, Ok(crate::persistence::native::NativeAppendAck::Applied { .. })),
+        "the late resolve commits: {resolved:?}"
+    );
+    assert_eq!(n17p_resolutions(&disk), vec!["Committed".to_string()]);
+    token.cancel();
+}
+
+/// T4: with the switch off the bootstrap writes nothing; the first Selected owner registration
+/// applies the held snapshot.
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary_held_until_selected_when_switch_false() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let disk = KpbDisk::default();
+    n17p_leave_orphan_pending(&disk, "n17p-t4").await;
+    let writes = n17p_native_writes(&disk);
+    let before = kpih_stored_generation(&disk);
+    let config = kpb_messages_config();
+    let mut actor = kpb_actor_held(Vec::new(), &disk, config.clone()).await;
+    println!("N17P_T4 held resolutions={:?}", n17p_resolutions(&disk));
+    assert_eq!(n17p_resolutions(&disk), vec!["Pending".to_string()], "a held bootstrap rejects nothing");
+    assert_eq!((kpih_stored_generation(&disk), n17p_native_writes(&disk)), (before, writes));
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "n17p-owner".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    assert!(guard.is_ok(), "registration succeeds: {:?}", guard.as_ref().err());
+    println!("N17P_T4 registered resolutions={:?}", n17p_resolutions(&disk));
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()], "the Selected registration applies it");
+    assert_eq!(kpih_stored_generation(&disk), before.map(|g| g + 1));
+}
+
+/// An orphan whose response stopped on a lone `server_tool_use` (no result): the group is
+/// `LivePending`, the shape the planner refuses under a Fresh tail until the record is rejected.
+async fn n17p_leave_live_group_orphan(disk: &KpbDisk, request: &str) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (handle, token) = kpih_spawn(disk, crate::actor::NativeTimeouts::PRODUCTION);
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), request.into(), 1, None)
+        .await
+        .unwrap();
+    let (mut attempt, _items) = kpih_attempt_and_items();
+    attempt.blocks.truncate(1);
+    attempt.view_roles.truncate(1);
+    attempt.view_digests.truncate(1);
+    attempt.source_stop_reason = Some("tool_use".into());
+    super::mutations::FAIL_AFTER_CAPTURE_ACK
+        .with(|fault| fault.set(Some(NativeUnavailable::InvalidReference)));
+    let _ = handle
+        .append_native_evidence(request.into(), lease, NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)))
+        .await;
+    token.cancel();
+    assert_eq!(n17p_resolutions(disk), vec!["Pending".to_string()], "precondition: one orphan Pending");
+}
+
+/// T5: a Committed primary is never touched by the boot pass.
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary_leaves_committed_untouched() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let disk = KpbDisk::default();
+    let (handle, token, lease) = n17p_live_pending(&disk, "n17p-t5").await;
+    handle
+        .resolve_native_primary(lease, crate::persistence::native::NativePrimaryDecision::Committed)
+        .await
+        .unwrap();
+    token.cancel();
+    assert_eq!(n17p_resolutions(&disk), vec!["Committed".to_string()], "precondition");
+    let before = (kpih_stored_generation(&disk), n17p_native_writes(&disk));
+    let history = disk.history.lock().unwrap().clone();
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let actor = kpb_actor_with(history, &disk, test_config()).await;
+    println!("N17P_T5 resolutions={:?} unavailable={:?}", n17p_resolutions(&disk), actor.state.native.unavailable);
+    assert_eq!(actor.state.native.unavailable, None::<NativeUnavailable>);
+    assert_eq!(n17p_resolutions(&disk), vec!["Committed".to_string()]);
+    assert_eq!((kpih_stored_generation(&disk), n17p_native_writes(&disk)), before, "no write");
+    assert!(log.site("orphan_primary_reject").is_empty(), "a Committed record is never even attempted: {:?}", log.all());
+}
+
+/// T9: while native is unavailable (a failed `matches_history` at bootstrap sets it) the pass
+/// writes nothing and warns nothing. Drives the pass directly with `unavailable` set.
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary_skipped_while_unavailable() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let disk = KpbDisk::default();
+    n17p_leave_orphan_pending(&disk, "n17p-t9").await;
+    let before = (kpih_stored_generation(&disk), n17p_native_writes(&disk));
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let mut actor = kpb_actor_held(Vec::new(), &disk, test_config()).await;
+    assert_eq!(actor.state.native.orphan_primaries.len(), 1, "precondition: a held snapshot");
+    actor.state.native.unavailable = Some(NativeUnavailable::StaleHistory);
+    actor.apply_native_orphan_primary_rejects(true).await;
+    assert_eq!((kpih_stored_generation(&disk), n17p_native_writes(&disk)), before, "no write");
+    assert_eq!(n17p_resolutions(&disk), vec!["Pending".to_string()]);
+    assert!(log.site("orphan_primary_reject").is_empty(), "skipped silently: {:?}", log.all());
+}
+
+/// T7 (I5 ReserveMonotone): the pass shrinks the generation reservation of the stored
+/// checkpoint, strictly, and never grows any role.
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary_reserve_shrinks() {
+    let disk = KpbDisk::default();
+    n17p_leave_orphan_pending(&disk, "n17p-t7").await;
+    let before = n17p_reserved(&disk);
+    let _actor = kpb_actor_with(Vec::new(), &disk, test_config()).await;
+    let after = n17p_reserved(&disk);
+    println!("N17P_T7 before(bytes,active,ledger)={before:?} after={after:?} d={}", before.0 as i64 - after.0 as i64);
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+    assert!(after.0 < before.0, "the reservation shrinks strictly: {before:?} -> {after:?}");
+    assert!(after.1 <= before.1 && after.2 <= before.2, "no role grows: {before:?} -> {after:?}");
+}
+
+/// T8 (planner premise): the orphan's discovery group is LivePending on disk, which the
+/// planner refuses under a Fresh tail (nsh `LivePending and Fresh`); after the pass it is
+/// AbandonedPending with a terminal marker, the shape the planner omits (`OmitSendOnly`,
+/// covered by the sampling-types planner tests).
+#[tokio::test]
+async fn n17p_restart_rejects_orphan_pending_primary_planner_group_abandoned() {
+    let disk = KpbDisk::default();
+    n17p_leave_live_group_orphan(&disk, "n17p-t8").await;
+    let before = n17p_group_states(&disk);
+    let _actor = kpb_actor_with(Vec::new(), &disk, test_config()).await;
+    let after = n17p_group_states(&disk);
+    let stored = disk.checkpoint.lock().unwrap().clone().unwrap();
+    println!("N17P_T8 before={before:?} after={after:?} terminal={:?}", stored.ledger.lifecycle.terminal.keys().collect::<Vec<_>>());
+    assert!(!before.is_empty() && before.iter().all(|s| s == "LivePending"), "precondition: {before:?}");
+    assert!(after.iter().all(|s| s == "AbandonedPending"), "{after:?}");
+    assert!(stored.ledger.lifecycle.terminal.contains_key("n17p-t8:1"));
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()], "the orphan record is Rejected");
+    assert_eq!(
+        stored.ledger.lifecycle.terminal.get("n17p-t8:1").map(|m| m.outcome.clone()),
+        Some(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Cancelled),
+        "the terminal marker is Cancelled"
+    );
+}
+
+/// q2 (øp yes, 11:44 PM ET 12/13; apex pr79 addendum "q2 revised: recommend v_reloadAfterTimeout",
+/// formal HANDOFF-formal-n17-ii-boot.md@99897b8): the boot reject write times out and then lands
+/// late. The session's next command must see the disk's generation 2 with the record `Rejected`,
+/// not the stale `Pending` memory the timed-out pass left behind.
+#[tokio::test]
+async fn n17p_q2_late_reject_after_timeout_next_command_sees_rejected() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let disk = KpbDisk::default();
+    n17p_leave_orphan_pending(&disk, "n17p-q2").await;
+    let orphan_generation = kpih_stored_generation(&disk).unwrap();
+
+    // The reject write is deferred past the settle limit, so the boot pass times out.
+    disk.defer_native
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (handle, token) = kpih_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            cancel_settle: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    // No command is sent while the reject is still deferred: the fake disk serves a read ahead of
+    // a deferred write, which production FIFO does not, so a command here would re-read the disk
+    // before the late write lands (apex addendum, mock artifact). Wait past the settle limit.
+    tokio::time::sleep(KPIH_SHORT_LIMIT * 3).await;
+    assert_eq!(kpih_stored_generation(&disk), Some(orphan_generation), "precondition: the deferred reject has not landed");
+    assert!(!log.site("orphan_primary_reject").is_empty(), "precondition: the reject timed out: {:?}", log.all());
+
+    // The late write lands, as production FIFO orders it, before the next command.
+    disk.release_deferred();
+    assert_eq!(kpih_stored_generation(&disk), Some(orphan_generation + 1), "the late reject landed");
+    assert_eq!(n17p_resolutions(&disk), vec!["Rejected".to_string()]);
+
+    let read = handle.read_native_history().await;
+    let seen = read.as_ref().ok().and_then(|r| r.checkpoint.as_ref().map(|c| c.record.generation));
+    println!("N17P_Q2 read_err={:?} memory_generation={seen:?} disk_generation={:?}", read.as_ref().err(), kpih_stored_generation(&disk));
+    assert!(read.is_ok(), "the next command's read is served, not refused: {:?}", read.as_ref().err());
+    assert_eq!(seen, Some(orphan_generation + 1), "the next command sees the disk generation, not the stale one");
+    let memory = read.unwrap().checkpoint.unwrap();
+    let resolutions: Vec<String> = memory
+        .ledger
+        .transitions
+        .iter()
+        .filter_map(|t| t.get("primary_resolution").and_then(|v| v.as_str()).map(str::to_owned))
+        .collect();
+    assert_eq!(resolutions, vec!["Rejected".to_string()], "the next command sees the record Rejected, not stale Pending");
+    token.cancel();
+}
+
+/// q2 apex item 6 setup: a direct actor (commands do not pass through `handle_command`, so
+/// nothing reloads) whose boot reject write is deferred past the settle limit. The pass times
+/// out and sets `reload_after_reject`; the late write is still deferred when the test acts.
+async fn n17p_q2_item6_flagged_actor(disk: &KpbDisk, request: &str) -> ChatStateActor {
+    n17p_leave_orphan_pending(disk, request).await;
+    disk.defer_native
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let history = disk.history.lock().unwrap().clone();
+    let mut actor = ChatStateActor {
+        state: super::state::ChatState::new(history, test_config()),
+        pruning_config: Default::default(),
+        persistence: Box::new(KpbPersistence(disk.clone())),
+        cmd_rx: rx,
+        event_tx,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts {
+            cancel_settle: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+        hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+    };
+    actor.bootstrap_native_history().await;
+    assert!(actor.state.native.reload_after_reject, "precondition: the reject timed out and set the flag");
+    assert_eq!(actor.state.native.unavailable, None, "precondition: native stays available");
+    actor
+}
+
+/// q2 apex item 6 (a): while `reload_after_reject` is set, `begin_native_capture` refuses
+/// `Indeterminate` instead of starting a capture that would CAS on possibly stale memory.
+#[tokio::test]
+async fn n17p_q2_item6_capture_refuses_indeterminate_while_reload_after_reject() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let disk = KpbDisk::default();
+    let mut actor = n17p_q2_item6_flagged_actor(&disk, "n17p-q2-6a").await;
+    let result = actor.begin_native_capture(
+        "mock".into(),
+        "n17p-q2-6a-next".into(),
+        2,
+        None,
+        crate::persistence::native::NativePrimaryPublication::Legacy,
+    );
+    println!("N17P_Q2_6A capture_err={:?} flag={}", result.as_ref().err(), actor.state.native.reload_after_reject);
+    assert_eq!(
+        result.err(),
+        Some(NativeUnavailable::Indeterminate),
+        "a capture is refused while memory may lag the disk"
+    );
+    disk.release_deferred();
+}
+
+/// q2 apex item 6 (b): while `reload_after_reject` is set, `write_native_cancel` holds and
+/// queues no cancel write on possibly stale memory.
+#[tokio::test]
+async fn n17p_q2_item6_cancel_holds_while_reload_after_reject() {
+    let disk = KpbDisk::default();
+    let mut actor = n17p_q2_item6_flagged_actor(&disk, "n17p-q2-6b").await;
+    let writes = n17p_native_writes(&disk);
+    let queued = actor.write_native_cancel(
+        &["n17p-q2-6b-call".to_string()],
+        crate::persistence::native::NativeCancelResolution::UserCancelled,
+        true,
+    );
+    println!("N17P_Q2_6B held={} writes_before={writes} writes_after={}", matches!(queued, super::mutations::NativeCancelQueued::Held), n17p_native_writes(&disk));
+    assert!(
+        matches!(queued, super::mutations::NativeCancelQueued::Held),
+        "the cancel is held while memory may lag the disk"
+    );
+    assert_eq!(n17p_native_writes(&disk), writes, "no cancel write is queued while the flag is set");
+    disk.release_deferred();
+}
