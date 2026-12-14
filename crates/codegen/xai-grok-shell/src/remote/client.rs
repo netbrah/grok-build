@@ -508,12 +508,35 @@ impl BackendClient {
         &self,
         builder: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, BackendError> {
+        self.send_with_auth_inner(builder, None).await
+    }
+
+    /// A session write (PUT row, POST data, POST share). R-pr80-fence: the tombstone check runs here, after the last await
+    /// before the request goes out, so every writer (sync_task arms, fork, dormant rename/unpin, share) is fenced at send time.
+    async fn send_write(
+        &self,
+        session_id: &str,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, BackendError> {
+        self.send_with_auth_inner(builder, Some(session_id)).await
+    }
+
+    async fn send_with_auth_inner(
+        &self,
+        builder: reqwest::RequestBuilder,
+        write_session_id: Option<&str>,
+    ) -> Result<reqwest::Response, BackendError> {
         let headers = self.auth_header_map().await?;
         let builder = xai_grok_otel::inject_trace_context_into_request(
             // Per-request timeout so the bound holds on any stored client (the shared_client fallback has no client-level timeout)
             builder.timeout(DEFAULT_TIMEOUT).headers(headers),
         );
         let request = builder.build()?;
+        if let Some(session_id) = write_session_id {
+            #[cfg(test)]
+            test_send_gate::pass(session_id).await;
+            let _ = session_id;
+        }
         self.client.execute(request).await.map_err(|e| match e {
             reqwest_middleware::Error::Reqwest(e) => BackendError::Network(e),
             reqwest_middleware::Error::Middleware(e) => BackendError::Auth(e.to_string()),
@@ -552,7 +575,7 @@ impl BackendClient {
         };
 
         let response = self
-            .send_with_auth(self.reqwest_client.put(&url).json(&request))
+            .send_write(session_id, self.reqwest_client.put(&url).json(&request))
             .await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -591,7 +614,7 @@ impl BackendClient {
         };
 
         let response = self
-            .send_with_auth(self.reqwest_client.post(&url).json(&request))
+            .send_write(session_id, self.reqwest_client.post(&url).json(&request))
             .await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -647,7 +670,7 @@ impl BackendClient {
         session_id: &str,
     ) -> Result<ShareResponse, BackendError> {
         let url = format!("{}/sessions/{}/share", self.base_url, session_id);
-        let response = self.send_with_auth(self.reqwest_client.post(&url)).await?;
+        let response = self.send_write(session_id, self.reqwest_client.post(&url)).await?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
@@ -1243,3 +1266,44 @@ fn get_string_map(
 #[cfg(test)]
 #[path = "client_tests.rs"]
 mod tests;
+
+/// Test-only hold on a session write after it is built and before it is sent, so a test can delete while a send is pending.
+#[cfg(test)]
+pub(crate) mod test_send_gate {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    pub(crate) struct Gate {
+        arrived: AtomicUsize,
+        open: tokio::sync::Semaphore,
+    }
+
+    impl Gate {
+        pub(crate) fn arrived(&self) -> usize {
+            self.arrived.load(Ordering::SeqCst)
+        }
+    }
+
+    static GATES: LazyLock<Mutex<HashMap<String, Arc<Gate>>>> = LazyLock::new(Default::default);
+
+    pub(crate) fn arm(session_id: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate { arrived: AtomicUsize::new(0), open: tokio::sync::Semaphore::new(0) });
+        GATES.lock().unwrap().insert(session_id.to_owned(), gate.clone());
+        gate
+    }
+
+    pub(crate) fn release(session_id: &str) {
+        if let Some(gate) = GATES.lock().unwrap().remove(session_id) {
+            gate.open.close();
+        }
+    }
+
+    pub(super) async fn pass(session_id: &str) {
+        let gate = GATES.lock().unwrap().get(session_id).cloned();
+        if let Some(gate) = gate {
+            gate.arrived.fetch_add(1, Ordering::SeqCst);
+            let _ = gate.open.acquire().await;
+        }
+    }
+}

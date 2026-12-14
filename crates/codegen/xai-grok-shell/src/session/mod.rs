@@ -551,6 +551,7 @@ pub mod feedback_manager;
 pub(crate) mod file_acceleration;
 pub mod file_system;
 pub mod fork;
+pub mod tombstone;
 pub(crate) mod fs_watch;
 pub(crate) mod goal_classifier;
 pub(crate) mod goal_evaluator;
