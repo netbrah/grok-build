@@ -19720,3 +19720,78 @@ async fn n17p_q2_late_reject_after_timeout_next_command_sees_rejected() {
     assert_eq!(resolutions, vec!["Rejected".to_string()], "the next command sees the record Rejected, not stale Pending");
     token.cancel();
 }
+
+/// q2 apex item 6 setup: a direct actor (commands do not pass through `handle_command`, so
+/// nothing reloads) whose boot reject write is deferred past the settle limit. The pass times
+/// out and sets `reload_after_reject`; the late write is still deferred when the test acts.
+async fn n17p_q2_item6_flagged_actor(disk: &KpbDisk, request: &str) -> ChatStateActor {
+    n17p_leave_orphan_pending(disk, request).await;
+    disk.defer_native
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let history = disk.history.lock().unwrap().clone();
+    let mut actor = ChatStateActor {
+        state: super::state::ChatState::new(history, test_config()),
+        pruning_config: Default::default(),
+        persistence: Box::new(KpbPersistence(disk.clone())),
+        cmd_rx: rx,
+        event_tx,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts {
+            cancel_settle: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+        hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+    };
+    actor.bootstrap_native_history().await;
+    assert!(actor.state.native.reload_after_reject, "precondition: the reject timed out and set the flag");
+    assert_eq!(actor.state.native.unavailable, None, "precondition: native stays available");
+    actor
+}
+
+/// q2 apex item 6 (a): while `reload_after_reject` is set, `begin_native_capture` refuses
+/// `Indeterminate` instead of starting a capture that would CAS on possibly stale memory.
+#[tokio::test]
+async fn n17p_q2_item6_capture_refuses_indeterminate_while_reload_after_reject() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let disk = KpbDisk::default();
+    let mut actor = n17p_q2_item6_flagged_actor(&disk, "n17p-q2-6a").await;
+    let result = actor.begin_native_capture(
+        "mock".into(),
+        "n17p-q2-6a-next".into(),
+        2,
+        None,
+        crate::persistence::native::NativePrimaryPublication::Legacy,
+    );
+    println!("N17P_Q2_6A capture_err={:?} flag={}", result.as_ref().err(), actor.state.native.reload_after_reject);
+    assert_eq!(
+        result.err(),
+        Some(NativeUnavailable::Indeterminate),
+        "a capture is refused while memory may lag the disk"
+    );
+    disk.release_deferred();
+}
+
+/// q2 apex item 6 (b): while `reload_after_reject` is set, `write_native_cancel` holds and
+/// queues no cancel write on possibly stale memory.
+#[tokio::test]
+async fn n17p_q2_item6_cancel_holds_while_reload_after_reject() {
+    let disk = KpbDisk::default();
+    let mut actor = n17p_q2_item6_flagged_actor(&disk, "n17p-q2-6b").await;
+    let writes = n17p_native_writes(&disk);
+    let queued = actor.write_native_cancel(
+        &["n17p-q2-6b-call".to_string()],
+        crate::persistence::native::NativeCancelResolution::UserCancelled,
+        true,
+    );
+    println!("N17P_Q2_6B held={} writes_before={writes} writes_after={}", matches!(queued, super::mutations::NativeCancelQueued::Held), n17p_native_writes(&disk));
+    assert!(
+        matches!(queued, super::mutations::NativeCancelQueued::Held),
+        "the cancel is held while memory may lag the disk"
+    );
+    assert_eq!(n17p_native_writes(&disk), writes, "no cancel write is queued while the flag is set");
+    disk.release_deferred();
+}
