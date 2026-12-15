@@ -141,7 +141,9 @@ backup file so you can retrieve the text. Run `/doctor` for other copy options.
 #### Native selection over SSH
 
 Over SSH, when `grok wrap` is not active and Grok is not inside a multiplexer (tmux,
-screen, Zellij), it starts with mouse capture **off**. The decision does not depend on
+screen, Zellij), it starts with mouse capture **off**. ssh does not forward `TMUX` or `ZELLIJ`, so a forwarded
+`TERM` starting with `tmux` or `screen` also counts as a multiplexer (an ssh from inside a local tmux or
+screen keeps capture). The decision does not depend on
 which terminal you use, because no environment marker proves the terminal's clipboard setting. The terminal
 then owns click-drag selection, so selecting text and `Cmd+C` copy the way they do
 in any other SSH program. A banner shows how to turn capture back on for wheel
