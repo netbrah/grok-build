@@ -364,7 +364,7 @@ async fn an_unanswered_login_says_it_took_too_long() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn a_second_paste_while_the_first_is_finishing_says_already_signed_in() {
+async fn a_second_paste_while_the_first_is_finishing_says_it_is_being_checked() {
     let mut cli = start(TokenMode::Gated, Duration::from_secs(30)).await;
     let redirect = cli.redirect("code-cli-twice").await;
     cli.type_line(&redirect).await;
@@ -376,11 +376,11 @@ async fn a_second_paste_while_the_first_is_finishing_says_already_signed_in() {
     }
     assert_eq!(cli.mock.token_calls(), 1);
     cli.type_line(&redirect).await;
-    cli.out.wait_for(copy::ALREADY_SIGNED_IN).await;
+    cli.out.wait_for(copy::CHECKING).await;
     cli.mock.st.gate.add_permits(1);
     assert!(
         matches!(cli.finish().await, LoginOutcome::Success { .. }),
-        "already signed in is a success"
+        "the first paste still completes the login"
     );
     assert_eq!(cli.mock.token_calls(), 1);
 }

@@ -241,7 +241,7 @@ async fn tui_server(mode: TokenMode) -> Tui {
 }
 
 impl Tui {
-    fn login(&self, port: u16, force: bool) -> JoinHandle<Result<(), String>> {
+    fn login(&self, port: u16, force: bool) -> JoinHandle<Result<(), LoginOutcome>> {
         let (name, url, mgr) = (self.name.clone(), self.url.clone(), Arc::clone(&self.mgr));
         tokio::spawn(async move {
             authenticate_mcp_server_dedup(&name, &url, &mgr, Some(&byo_on(port)), force).await
@@ -328,7 +328,7 @@ async fn a_forced_login_stops_the_old_one_and_reuses_its_fixed_port() {
         .await
         .expect("the old attempt ended")
         .unwrap();
-    assert_eq!(old, Err(oauth_login::copy::CANCELLED.to_string()));
+    assert_eq!(old, Err(LoginOutcome::Cancelled));
     assert_eq!(
         oauth_login::submit_redirect(&old_state, &redirect_for(port, "c", &old_state)).await,
         Err(SubmitError::UnknownState)
@@ -418,34 +418,20 @@ fn the_lock_lives_beside_the_credentials_and_is_skipped_when_there_is_no_home() 
 }
 
 #[test]
-fn the_older_callers_get_plain_reasons_and_the_stopped_state() {
-    use crate::oauth_login::copy;
+fn a_finished_attempt_reaches_callers_as_its_outcome_never_as_wording() {
     assert_eq!(
-        legacy_login_error(&LoginOutcome::Success { key: "k".into() }),
+        login_result(LoginOutcome::Success { key: "k".into() }),
         Ok(())
     );
-    assert_eq!(
-        legacy_login_error(&LoginOutcome::Expired),
-        Err(copy::EXPIRED.to_string())
-    );
-    assert_eq!(
-        legacy_login_error(&LoginOutcome::Denied("x".into())),
-        Err(copy::DENIED.to_string())
-    );
-    assert_eq!(
-        legacy_login_error(&LoginOutcome::ExchangeFailed("x".into())),
-        Err(copy::FAILED.to_string())
-    );
-    assert_eq!(
-        legacy_login_error(&LoginOutcome::Cancelled),
-        Err(copy::CANCELLED.to_string())
-    );
-    assert_eq!(
-        legacy_login_error(&LoginOutcome::SetupFailed("no dns".into())),
-        Err(copy::outcome_line(&LoginOutcome::SetupFailed(
-            "no dns".into()
-        )))
-    );
+    for outcome in [
+        LoginOutcome::Expired,
+        LoginOutcome::Denied("x".into()),
+        LoginOutcome::ExchangeFailed("x".into()),
+        LoginOutcome::Cancelled,
+        LoginOutcome::SetupFailed("no dns".into()),
+    ] {
+        assert_eq!(login_result(outcome.clone()), Err(outcome));
+    }
 }
 
 #[tokio::test]
@@ -649,7 +635,8 @@ async fn a_save_that_beats_the_deadline_succeeds_and_lands() {
 #[serial]
 async fn an_evicted_tombstone_reads_as_an_older_attempt_but_a_recent_one_as_finished() {
     for i in 0..200 {
-        let (_slot, _pending, _rx) = oauth_login::register(&format!("evict-{i}"));
+        let (_slot, mut pending, _rx) = oauth_login::register(&format!("evict-{i}"));
+        pending.set_ending(oauth_login::Closing::Done);
     }
     let late = |i: usize| async move {
         oauth_login::submit_redirect(
@@ -664,4 +651,215 @@ async fn an_evicted_tombstone_reads_as_an_older_attempt_but_a_recent_one_as_fini
         oauth_login::copy::submit_error(&SubmitError::UnknownState),
         oauth_login::copy::STALE
     );
+}
+
+// ---------------------------------------------------------------- closed reasons, own save, lock
+
+#[tokio::test]
+async fn a_claimed_latch_that_the_deadline_expired_refuses_with_expired() {
+    let (slot, _pending, rx) = oauth_login::register("claimed-then-expired");
+    let claimant = {
+        let slot = Arc::clone(&slot);
+        tokio::spawn(async move {
+            slot.deliver(&code_params("c", "claimed-then-expired"))
+                .await
+        })
+    };
+    let delivery = rx.await.expect("the claim reaches the attempt");
+    assert_eq!(
+        slot.deliver(&code_params("c2", "claimed-then-expired"))
+            .await,
+        Err(SubmitError::InProgress),
+        "while the exchange runs, a second input is told it is being checked"
+    );
+    slot.settle(oauth_login::Closing::Expired);
+    assert_eq!(
+        slot.deliver(&code_params("c3", "claimed-then-expired"))
+            .await,
+        Err(SubmitError::Expired),
+        "once the exchange expired, a second input is told so"
+    );
+    delivery
+        .reply
+        .send(Err(SubmitError::ExchangeFailed("expired".into())))
+        .unwrap();
+    let _ = claimant.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_background_refresh_save_is_not_the_logins_own_token() {
+    use crate::rmcp::transport::auth::CredentialStore as _;
+    let a = start_attempt(TokenMode::Gated, Duration::from_millis(1200)).await;
+    let paste = {
+        let (state, port) = (a.state.clone(), a.port);
+        tokio::spawn(async move {
+            oauth_login::submit_redirect(&state, &redirect_for(port, "code-held", &state)).await
+        })
+    };
+    // The exchange is parked at the token endpoint. Meanwhile something else (a background
+    // refresh) saves a token for the same server, without the login lock.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let url = format!("{}/mcp", a.mock.base);
+    let adapter = crate::credentials::McpCredentialStoreAdapter::new(
+        a.name.clone(),
+        url::Url::parse(&url).unwrap(),
+    );
+    adapter
+        .save(gate_creds())
+        .await
+        .expect("the refresh save lands");
+    assert!(stored_access_token(&a.name, &url).await.is_some());
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), a.task)
+        .await
+        .expect("the attempt ends")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        LoginOutcome::Expired,
+        "a token the login did not exchange is not its success"
+    );
+    assert!(matches!(
+        paste.await.unwrap(),
+        Err(SubmitError::ExchangeFailed(_))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_lock_wait_that_runs_out_is_a_busy_error_not_a_login_without_the_lock() {
+    use std::os::unix::io::AsRawFd as _;
+    crate::isolate_grok_home_for_tests();
+    let mock = spawn_mock(true, TokenMode::Accept).await;
+    let name = format!("busy-srv-{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    let url = format!("{}/mcp", mock.base);
+    let lock_path = auth_lock_path(&name).expect("a home");
+    let holder = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX) }, 0);
+    *AUTH_LOCK_WAIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(700));
+
+    let (tx, _rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let mut opts = LoginOpts::default();
+    opts.timeout = Duration::from_secs(30);
+    opts.opener = Some(Arc::new(|_| Ok(())));
+    opts.on_auth_url = Some(Arc::new(move |ev| {
+        let _ = tx.send(ev.clone());
+    }));
+    let mut login = {
+        let (n, u) = (name.clone(), url.clone());
+        tokio::spawn(async move { login_mcp_server(&n, &u, None, opts).await })
+    };
+    let result = tokio::time::timeout(Duration::from_secs(4), &mut login).await;
+    *AUTH_LOCK_WAIT_OVERRIDE.lock().unwrap() = None;
+    match result {
+        Ok(outcome) => {
+            let outcome = outcome.unwrap();
+            assert!(
+                matches!(outcome, LoginOutcome::SetupFailed(_)),
+                "{outcome:?}"
+            );
+        }
+        Err(_) => {
+            let _ = oauth_login::cancel_login(&name).await;
+            panic!("the login went on after its lock wait ran out");
+        }
+    }
+    drop(holder);
+}
+
+// ---------------------------------------------------------------- typed outcomes for the screen, the process wait hook
+
+impl Tui {}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_stopped_login_from_the_screen_reports_cancelled_as_a_typed_outcome() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let login = tui.login(free_port(), false);
+    next_event(&mut events, Duration::from_secs(10))
+        .await
+        .expect("the link");
+    assert!(oauth_login::cancel_login(&tui.name).await);
+    assert_eq!(login.await.unwrap(), Err(LoginOutcome::Cancelled));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_refusal_from_the_screen_reports_denied_as_a_typed_outcome() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let login = tui.login(free_port(), false);
+    let ev = next_event(&mut events, Duration::from_secs(10))
+        .await
+        .expect("the link");
+    let state = auth_url_state(&ev.auth_url).unwrap();
+    let refusal = format!(
+        "http://127.0.0.1:{}/callback?error=access_denied&state={state}",
+        ev.port
+    );
+    assert!(matches!(
+        oauth_login::submit_redirect(&state, &refusal).await,
+        Err(SubmitError::Denied(_))
+    ));
+    assert!(matches!(login.await.unwrap(), Err(LoginOutcome::Denied(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_rejected_code_from_the_screen_reports_exchange_failed_as_a_typed_outcome() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Reject).await;
+    let login = tui.login(free_port(), false);
+    let ev = next_event(&mut events, Duration::from_secs(10))
+        .await
+        .expect("the link");
+    let state = auth_url_state(&ev.auth_url).unwrap();
+    let _ = oauth_login::submit_redirect(&state, &redirect_for(ev.port, "bad", &state)).await;
+    assert!(matches!(
+        login.await.unwrap(),
+        Err(LoginOutcome::ExchangeFailed(_))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_forced_login_tells_the_process_wait_hook_while_another_process_holds_the_lock() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let heard = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&heard);
+    oauth_login::set_wait_hook(Some(Arc::new(move |server| {
+        sink.lock().unwrap().push(server.to_string());
+    })));
+    let lock_path = auth_lock_path(&tui.name).expect("a lock path");
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    {
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    }
+
+    let forced = tui.login(free_port(), true);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let waits = heard.lock().unwrap().clone();
+    drop(held);
+    let _ = next_event(&mut events, Duration::from_secs(10)).await;
+    oauth_login::set_wait_hook(None);
+    assert!(oauth_login::cancel_login(&tui.name).await);
+    let _ = forced.await;
+    assert_eq!(waits, vec![tui.name.clone()], "told once, with the server");
 }

@@ -7,8 +7,8 @@ use tokio::sync::{Mutex, oneshot, watch};
 use crate::oauth_config::McpOAuthConfig;
 pub use crate::oauth_login::{
     AuthUrlEvent, AuthUrlHook, BrowserOpener, LoginOpts, LoginOutcome, PasteError, PastedRedirect,
-    SubmitError, auth_url_state, cancel_login, parse_pasted_redirect, set_auth_url_hook,
-    submit_redirect,
+    ProcessWaitHook, SubmitError, auth_url_state, cancel_login, parse_pasted_redirect,
+    set_auth_url_hook, set_wait_hook, submit_redirect,
 };
 use crate::rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource,
@@ -28,6 +28,20 @@ pub const BROWSER_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_
 #[cfg(unix)]
 const AUTH_LOCK_WAIT: std::time::Duration =
     BROWSER_AUTH_TIMEOUT.saturating_add(std::time::Duration::from_secs(60));
+
+/// Test hook: shortens how long a login waits for another one's lock.
+#[cfg(all(test, unix))]
+pub(crate) static AUTH_LOCK_WAIT_OVERRIDE: std::sync::Mutex<Option<std::time::Duration>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+fn auth_lock_wait() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(wait) = *AUTH_LOCK_WAIT_OVERRIDE.lock().unwrap() {
+        return wait;
+    }
+    AUTH_LOCK_WAIT
+}
 
 /// rmcp's discovery client has no request timeout; a hung authorization server would otherwise wedge the flow and the manager lock.
 pub(crate) const OAUTH_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -90,7 +104,12 @@ pub async fn login_mcp_server(
     // One login per server at a time, across processes and inside this one. A second caller waits
     // here; if the first one signed in, that is this one's result too, otherwise it starts its own.
     let token_before = stored_access_token(server_name, server_url).await;
-    let _lock = lock_auth(server_name, opts.on_wait.clone()).await;
+    let _lock = match lock_auth(server_name, opts.on_wait.clone()).await {
+        Ok(lock) => lock,
+        Err(e) => return LoginOutcome::SetupFailed(e.to_string()),
+    };
+    // Registered as soon as the lock is held, so a forced login can stop this attempt in any step.
+    let attempt = crate::oauth_login::begin_attempt(server_name, opts.timeout);
     let token_after = stored_access_token(server_name, server_url).await;
     if token_after.is_some() && token_after != token_before {
         tracing::info!(
@@ -101,11 +120,23 @@ pub async fn login_mcp_server(
             key: credential_key(server_name, server_url),
         };
     }
-    let manager = match ready_login_manager(server_name, server_url).await {
-        Ok(manager) => manager,
-        Err(outcome) => return outcome,
+    let manager = match attempt
+        .within(ready_login_manager(server_name, server_url))
+        .await
+    {
+        Ok(Ok(manager)) => manager,
+        Ok(Err(outcome)) => return outcome,
+        Err(stop) => return stop.outcome(),
     };
-    run_login_attempt(server_name, server_url, &manager, byo_config, &opts).await
+    run_login_attempt_in(
+        server_name,
+        server_url,
+        &manager,
+        byo_config,
+        &opts,
+        &attempt,
+    )
+    .await
 }
 
 /// A fresh manager with the credential store attached and fail-closed discovery already done.
@@ -150,7 +181,7 @@ async fn ready_login_manager(
 }
 
 struct InFlightEntry {
-    rx: watch::Receiver<Option<Result<(), String>>>,
+    rx: watch::Receiver<Option<Result<(), LoginOutcome>>>,
     generation: u64,
 }
 
@@ -166,7 +197,7 @@ pub(crate) async fn authenticate_mcp_server_dedup(
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
     force: bool,
-) -> Result<(), String> {
+) -> Result<(), LoginOutcome> {
     let mut in_flight = IN_FLIGHT_AUTH.lock().await;
 
     if in_flight
@@ -200,22 +231,22 @@ pub(crate) async fn authenticate_mcp_server_dedup(
                     if result.is_ok() {
                         let mut mgr = auth_manager.lock().await;
                         if !ensure_oauth_ready(server_name, &mut mgr).await.hydrated {
-                            return Err(format!(
+                            return Err(LoginOutcome::SetupFailed(format!(
                                 "Auth for '{server_name}' completed elsewhere but this manager failed to hydrate the stored credentials"
-                            ));
+                            )));
                         }
                     }
                     return result;
                 }
                 if rx.changed().await.is_err() {
-                    return Err("Auth leader dropped".to_string());
+                    return Err(LoginOutcome::Cancelled);
                 }
             }
         }
     }
 
     let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (tx, rx) = watch::channel::<Option<Result<(), String>>>(None);
+    let (tx, rx) = watch::channel::<Option<Result<(), LoginOutcome>>>(None);
     in_flight.insert(server_name.to_string(), InFlightEntry { rx, generation });
     drop(in_flight);
 
@@ -231,6 +262,7 @@ pub(crate) async fn authenticate_mcp_server_dedup(
         byo_config,
         None,
         !force,
+        &crate::oauth_login::begin_attempt(server_name, BROWSER_AUTH_TIMEOUT),
     )
     .await;
 
@@ -246,41 +278,48 @@ pub(crate) async fn authenticate_mcp_server_dedup(
     result
 }
 
+/// Why a login could not take its server's lock. Fail closed: a login without the lock could run
+/// next to another one for the same server.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AuthLockError {
+    #[error("the sign-in lock can't be used ({0})")]
+    Unavailable(String),
+    #[error("another sign-in for this server is still running; try again in a few minutes")]
+    Busy,
+}
+
 /// Takes this server's cross-process login lock, waiting (bounded) for another login to finish.
-/// Calls on_wait once if it has to wait. None when there is nowhere to lock, the lock file cannot
-/// be opened or the wait timed out: the caller goes on without it.
+/// Calls on_wait once if it has to wait. No home, a lock file that cannot be opened and a wait that
+/// ran out are errors: the caller does not go on without the lock.
 #[cfg(unix)]
 async fn lock_auth(
     server_name: &str,
     on_wait: Option<crate::oauth_login::WaitHook>,
-) -> Option<std::fs::File> {
+) -> Result<Option<std::fs::File>, AuthLockError> {
     let Some(lock_path) = auth_lock_path(server_name) else {
-        tracing::warn!("No grok home for the auth lock; proceeding without cross-process dedup");
-        return None;
+        return Err(AuthLockError::Unavailable(
+            "there is no grok home folder".to_string(),
+        ));
     };
     if let Some(parent) = lock_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let lock_file = match std::fs::OpenOptions::new()
+    let lock_file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&lock_path)
-    {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(%e, "Failed to create auth lock file; proceeding without cross-process dedup");
-            return None;
-        }
-    };
-    let locked = tokio::task::spawn_blocking(move || {
+        .map_err(|e| AuthLockError::Unavailable(e.to_string()))?;
+    let process_hook = crate::oauth_login::process_wait_hook();
+    let server = server_name.to_string();
+    tokio::task::spawn_blocking(move || {
         use std::os::unix::io::AsRawFd;
         let fd = lock_file.as_raw_fd();
-        let deadline = std::time::Instant::now() + AUTH_LOCK_WAIT;
+        let deadline = std::time::Instant::now() + auth_lock_wait();
         let mut announced = false;
         loop {
             if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Some(lock_file);
+                return Ok(Some(lock_file));
             }
             let err = std::io::Error::last_os_error();
             match err.kind() {
@@ -290,32 +329,29 @@ async fn lock_auth(
                         announced = true;
                         if let Some(on_wait) = &on_wait {
                             on_wait();
+                        } else if let Some(hook) = &process_hook {
+                            hook(&server);
                         }
                     }
                     if std::time::Instant::now() >= deadline {
-                        return None;
+                        return Err(AuthLockError::Busy);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
-                _ => return None,
+                _ => return Err(AuthLockError::Unavailable(err.to_string())),
             }
         }
     })
     .await
-    .ok()
-    .flatten();
-    if locked.is_none() {
-        tracing::warn!("Timed out waiting for auth lock; re-checking the store before a new flow");
-    }
-    locked
+    .unwrap_or_else(|e| Err(AuthLockError::Unavailable(format!("lock task failed: {e}"))))
 }
 
 #[cfg(not(unix))]
 async fn lock_auth(
     _server_name: &str,
     _on_wait: Option<crate::oauth_login::WaitHook>,
-) -> Option<std::fs::File> {
-    None
+) -> Result<Option<std::fs::File>, AuthLockError> {
+    Ok(None)
 }
 
 #[cfg(unix)]
@@ -325,9 +361,14 @@ async fn authenticate_with_fs_lock(
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
     force: bool,
-) -> Result<(), String> {
+) -> Result<(), LoginOutcome> {
     let token_before = stored_access_token(server_name, server_url).await;
-    let _lock_guard = lock_auth(server_name, None).await;
+    let _lock_guard = match lock_auth(server_name, None).await {
+        Ok(lock) => lock,
+        Err(e) => return login_result(LoginOutcome::SetupFailed(e.to_string())),
+    };
+    // Registered as soon as the lock is held, so a forced login can stop this attempt in any step.
+    let attempt = crate::oauth_login::begin_attempt(server_name, BROWSER_AUTH_TIMEOUT);
 
     if force {
         // The caller already refreshed and hydrated this manager; an explicit re-login goes to the browser.
@@ -338,24 +379,32 @@ async fn authenticate_with_fs_lock(
             byo_config,
             None,
             false,
+            &attempt,
         )
         .await;
     }
 
-    let readiness = {
-        let mut mgr = auth_manager.lock().await;
-        let readiness = ensure_oauth_ready(server_name, &mut mgr).await;
-        if readiness.hydrated {
-            let token_after = stored_access_token(server_name, server_url).await;
-            if token_after.is_some() && token_after != token_before {
-                tracing::info!(
-                    server = server_name,
-                    "Another process already authenticated; reusing fresh token"
-                );
-                return Ok(());
+    let ready = attempt
+        .within(async {
+            let mut mgr = auth_manager.lock().await;
+            let readiness = ensure_oauth_ready(server_name, &mut mgr).await;
+            if readiness.hydrated {
+                let token_after = stored_access_token(server_name, server_url).await;
+                if token_after.is_some() && token_after != token_before {
+                    tracing::info!(
+                        server = server_name,
+                        "Another process already authenticated; reusing fresh token"
+                    );
+                    return None;
+                }
             }
-        }
-        readiness
+            Some(readiness)
+        })
+        .await;
+    let readiness = match ready {
+        Ok(Some(readiness)) => readiness,
+        Ok(None) => return Ok(()),
+        Err(stop) => return login_result(stop.outcome()),
     };
 
     run_browser_auth_flow(
@@ -365,6 +414,7 @@ async fn authenticate_with_fs_lock(
         byo_config,
         Some(readiness),
         true,
+        &attempt,
     )
     .await
 }
@@ -392,7 +442,7 @@ fn auth_lock_path_in(
     Some(home?.join(format!("mcp_auth_{safe}.lock")))
 }
 
-/// `readiness` carries a caller's fresh [`ensure_oauth_ready`] result so the flow does not re-probe.
+/// "readiness" carries a caller's fresh [ensure_oauth_ready] result so the flow does not re-probe.
 async fn run_browser_auth_flow(
     server_name: &str,
     server_url: &str,
@@ -400,21 +450,37 @@ async fn run_browser_auth_flow(
     byo_config: Option<&McpOAuthConfig>,
     readiness: Option<OauthReadiness>,
     refresh: bool,
-) -> Result<(), String> {
-    if refresh && try_token_refresh(server_name, auth_manager, readiness).await {
-        return Ok(());
+    attempt: &crate::oauth_login::AttemptGuard,
+) -> Result<(), LoginOutcome> {
+    if refresh {
+        match attempt
+            .within(try_token_refresh(server_name, auth_manager, readiness))
+            .await
+        {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(stop) => return login_result(stop.outcome()),
+        }
     }
 
     let opts = LoginOpts::default();
-    let outcome = run_login_attempt(server_name, server_url, auth_manager, byo_config, &opts).await;
-    legacy_login_error(&outcome)
+    let outcome = run_login_attempt_in(
+        server_name,
+        server_url,
+        auth_manager,
+        byo_config,
+        &opts,
+        attempt,
+    )
+    .await;
+    login_result(outcome)
 }
 
-/// The error text the older Result<(), String> callers (the TUI) show for a finished attempt.
-fn legacy_login_error(outcome: &LoginOutcome) -> Result<(), String> {
+/// A finished attempt as callers see it: signed in, or the outcome that says why not.
+fn login_result(outcome: LoginOutcome) -> Result<(), LoginOutcome> {
     match outcome {
         LoginOutcome::Success { .. } => Ok(()),
-        other => Err(crate::oauth_login::copy::outcome_line(other)),
+        other => Err(other),
     }
 }
 
@@ -688,12 +754,13 @@ fn emit_auth_url_event(opts: &LoginOpts, event: &AuthUrlEvent) {
 
 /// One login attempt after discovery: bind, register, authorize, then wait for exactly one of a pasted
 /// redirect, the loopback callback, a token another process wrote, or the deadline.
-async fn run_login_attempt(
+async fn run_login_attempt_in(
     server_name: &str,
     server_url: &str,
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
     opts: &LoginOpts,
+    attempt: &crate::oauth_login::AttemptGuard,
 ) -> LoginOutcome {
     let (listener, redirect_uri) = match bind_loopback_callback(byo_config).await {
         Ok(v) => v,
@@ -710,21 +777,29 @@ async fn run_login_attempt(
         .lock()
         .await
         .set_state_store(pending_authorizations.clone());
-    let auth_url =
-        match build_authorization_url(server_name, auth_manager, byo_config, &redirect_uri).await {
-            Ok(url) => url,
-            Err(e) => return LoginOutcome::SetupFailed(e),
-        };
+    let auth_url = match attempt
+        .within(build_authorization_url(
+            server_name,
+            auth_manager,
+            byo_config,
+            &redirect_uri,
+        ))
+        .await
+    {
+        Ok(Ok(url)) => url,
+        Ok(Err(e)) => return LoginOutcome::SetupFailed(e),
+        Err(stop) => return stop.outcome(),
+    };
     let Some(state) = auth_url_state(&auth_url) else {
         return LoginOutcome::SetupFailed("The authorization URL carried no state".to_string());
     };
     let token_before = stored_access_token(server_name, server_url).await;
 
-    let (slot, mut pending, mut delivery_rx) =
-        crate::oauth_login::register_for(server_name, &state);
+    let (slot, mut pending, mut delivery_rx) = crate::oauth_login::register_for(attempt, &state);
     let _server = start_oauth_callback_server(listener, Arc::clone(&slot));
 
-    let deadline = tokio::time::Instant::now() + opts.timeout;
+    let deadline = attempt.deadline();
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     // Surface the URL first: the open below may fail, block, or be pointless (headless host).
     emit_auth_url_event(
         opts,
@@ -732,14 +807,14 @@ async fn run_login_attempt(
             server: server_name.to_string(),
             auth_url: auth_url.clone(),
             port,
-            expires_in: opts.timeout,
-            deadline: std::time::SystemTime::now() + opts.timeout,
+            expires_in: remaining,
+            deadline: std::time::SystemTime::now() + remaining,
         },
     );
     open_consent_browser(server_name, &auth_url, opts);
 
     // Tokens this attempt's exchange saves land only while this gate is open; the deadline closes it.
-    let commit_gate = crate::credentials::install_commit_gate(server_name);
+    let commit_gate = crate::credentials::CommitGate::new(server_name);
     let poll_store = wait_for_disk_token(
         server_name.to_string(),
         server_url.to_string(),
@@ -755,7 +830,7 @@ async fn run_login_attempt(
         &mut delivery_rx,
         poll_store,
         deadline,
-        commit_gate.gate(),
+        &commit_gate,
     )
     .await;
     let _ = pending_authorizations.delete(&state).await;
@@ -771,6 +846,27 @@ async fn run_login_attempt(
     outcome
 }
 
+/// One attempt with its own registration, for tests that drive the attempt directly.
+#[cfg(test)]
+async fn run_login_attempt(
+    server_name: &str,
+    server_url: &str,
+    auth_manager: &Arc<Mutex<AuthorizationManager>>,
+    byo_config: Option<&McpOAuthConfig>,
+    opts: &LoginOpts,
+) -> LoginOutcome {
+    let attempt = crate::oauth_login::begin_attempt(server_name, opts.timeout);
+    run_login_attempt_in(
+        server_name,
+        server_url,
+        auth_manager,
+        byo_config,
+        opts,
+        &attempt,
+    )
+    .await
+}
+
 /// Waits for the first of a delivery, a disk token or the deadline. Every decision goes through the
 /// attempt's latch: the disk poll and the deadline can only decide while it is still open, so a
 /// delivery that already claimed it always gets its exchange (or its expiry) and its reply.
@@ -782,7 +878,7 @@ async fn decide_login(
     delivery_rx: &mut oneshot::Receiver<crate::oauth_login::Delivery>,
     poll_store: impl std::future::Future<Output = ()>,
     deadline: tokio::time::Instant,
-    commit_gate: &crate::credentials::CommitGate,
+    commit_gate: &Arc<crate::credentials::CommitGate>,
 ) -> LoginOutcome {
     use crate::oauth_login::{Delivery, DeliveryMsg};
 
@@ -836,21 +932,24 @@ async fn decide_login(
     };
 
     if tokio::time::Instant::now() >= deadline {
-        return expire_claimed(reply, server_name);
+        return expire_claimed(reply, server_name, slot);
     }
     let cap = tokio::time::Instant::now() + EXCHANGE_TIMEOUT;
     let deadline_bound = deadline <= cap;
     // Dropping the timed-out future releases the manager lock and abandons the HTTP call.
-    let exchanged = tokio::time::timeout_at(deadline.min(cap), async {
-        let mgr = auth_manager.lock().await;
-        // Pass RFC 9207 iss when present (required if the AS advertises it).
-        mgr.exchange_code_for_token_with_issuer(
-            &callback.code,
-            &callback.state,
-            callback.issuer.as_deref(),
-        )
-        .await
-    })
+    let exchanged = tokio::time::timeout_at(
+        deadline.min(cap),
+        crate::credentials::LOGIN_COMMIT_GATE.scope(Arc::clone(commit_gate), async {
+            let mgr = auth_manager.lock().await;
+            // Pass RFC 9207 iss when present (required if the AS advertises it).
+            mgr.exchange_code_for_token_with_issuer(
+                &callback.code,
+                &callback.state,
+                callback.issuer.as_deref(),
+            )
+            .await
+        }),
+    )
     .await;
     let failure = match exchanged {
         Ok(Ok(_)) => {
@@ -876,7 +975,7 @@ async fn decide_login(
                 };
             }
             if deadline_bound {
-                return expire_claimed(reply, server_name);
+                return expire_claimed(reply, server_name, slot);
             }
             format!(
                 "Token exchange timed out after {}s",
@@ -894,7 +993,10 @@ async fn decide_login(
 fn expire_claimed(
     reply: oneshot::Sender<Result<(), SubmitError>>,
     server_name: &str,
+    slot: &crate::oauth_login::LoginSlot,
 ) -> LoginOutcome {
+    // The latch stays claimed otherwise, and a late input would hear "being checked".
+    slot.settle(crate::oauth_login::Closing::Expired);
     tracing::warn!(
         server = server_name,
         "OAuth login expired during the token exchange"
@@ -1000,6 +1102,15 @@ fn callback_response(
                 "Already Handled",
                 "Already Handled",
                 "This login attempt has already finished. Return to the terminal.",
+                false,
+            ),
+        ),
+        Err(SubmitError::InProgress) => (
+            StatusCode::CONFLICT,
+            callback_page(
+                "Still Checking",
+                "Still Checking",
+                "This sign-in is being checked. Return to the terminal.",
                 false,
             ),
         ),
@@ -1235,9 +1346,18 @@ mod tests {
                 .unwrap(),
         ));
 
-        let err = run_browser_auth_flow("fake", &server_url, &mgr, None, None, true)
-            .await
-            .expect_err("no registration endpoint: flow must fail before the browser");
+        let err = run_browser_auth_flow(
+            "fake",
+            &server_url,
+            &mgr,
+            None,
+            None,
+            true,
+            &crate::oauth_login::begin_attempt("fake", BROWSER_AUTH_TIMEOUT),
+        )
+        .await
+        .expect_err("no registration endpoint: flow must fail before the browser");
+        let err = crate::oauth_login::copy::outcome_line(&err);
         assert_eq!(
             discovery_hits.load(Ordering::SeqCst),
             1,
@@ -1249,9 +1369,18 @@ mod tests {
         );
 
         poison_prm.store(true, Ordering::SeqCst);
-        let err = run_browser_auth_flow("fake", &server_url, &mgr, None, None, true)
-            .await
-            .expect_err("registration still fails");
+        let err = run_browser_auth_flow(
+            "fake",
+            &server_url,
+            &mgr,
+            None,
+            None,
+            true,
+            &crate::oauth_login::begin_attempt("fake", BROWSER_AUTH_TIMEOUT),
+        )
+        .await
+        .expect_err("registration still fails");
+        let err = crate::oauth_login::copy::outcome_line(&err);
         assert!(
             err.contains("Dynamic client registration"),
             "a discovery failure must degrade to existing metadata, not abort: {err}"
