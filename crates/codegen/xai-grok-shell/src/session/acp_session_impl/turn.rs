@@ -26,7 +26,11 @@ pub(crate) const DISCOVERY_ANSWER_TOOL_CEILING: u64 = 8;
 /// A `mcp__<server>` namespace becomes `<server>__<tool>`. An unknown namespace
 /// or a key that fails admission becomes an error name, not the bare tool and
 /// not a panic. The stored `ToolCall` is left as received.
+///
+/// An empty namespace, or one equal to the name (the spelling the Responses API returns
+/// for a flat discovered tool), is no namespace, as in `resolve_function_call`.
 pub(super) fn execution_tool_name(namespace: Option<&str>, name: &str) -> String {
+    let namespace = namespace.filter(|ns| !ns.is_empty() && *ns != name);
     xai_grok_sampling_types::executed_catalog_key(namespace, name)
         .unwrap_or_else(|| format!("mcp-namespace-unresolved:{name}"))
 }
