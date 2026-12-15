@@ -238,14 +238,31 @@ pub(crate) struct Delivery {
 /// The first-wins slot of one attempt, shared by the loopback handler and [`submit_redirect`].
 pub(crate) struct LoginSlot {
     state: String,
-    tx: Mutex<Option<oneshot::Sender<Delivery>>>,
+    latch: Mutex<Latch>,
+}
+
+/// One latch per attempt. Open until exactly one party takes it: a delivery (a code or a refusal,
+/// from the callback or a paste) claims it, or the disk poll or the deadline closes it. Whoever
+/// takes it decides the attempt; everyone else gets AlreadyCompleted.
+enum Latch {
+    Open(oneshot::Sender<Delivery>),
+    Claimed,
+    Closed,
 }
 
 impl LoginSlot {
     /// Closes the latch for a decision that is not a delivery (the disk poll or the deadline).
     /// Returns false when a delivery already holds the latch: that claimant decides the attempt.
     pub(crate) fn close(&self) -> bool {
-        todo!("LoginSlot::close")
+        let mut latch = self.latch.lock().unwrap_or_else(|e| e.into_inner());
+        match *latch {
+            Latch::Open(_) => {
+                *latch = Latch::Closed;
+                true
+            }
+            Latch::Closed => true,
+            Latch::Claimed => false,
+        }
     }
 
     /// Validates the redirect parameters against this attempt and, if they are acceptable and nobody
@@ -271,12 +288,16 @@ impl LoginSlot {
             }
             DeliveryMsg::Code(payload)
         };
-        let tx = self
-            .tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .ok_or(SubmitError::AlreadyCompleted)?;
+        let tx = {
+            let mut latch = self.latch.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *latch, Latch::Claimed) {
+                Latch::Open(tx) => tx,
+                taken => {
+                    *latch = taken;
+                    return Err(SubmitError::AlreadyCompleted);
+                }
+            }
+        };
         let (reply, reply_rx) = oneshot::channel();
         tx.send(Delivery { msg, reply })
             .map_err(|_| SubmitError::AlreadyCompleted)?;
@@ -315,7 +336,7 @@ pub(crate) fn register(state: &str) -> (Arc<LoginSlot>, PendingLogin, oneshot::R
     let (tx, rx) = oneshot::channel();
     let slot = Arc::new(LoginSlot {
         state: state.to_string(),
-        tx: Mutex::new(Some(tx)),
+        latch: Mutex::new(Latch::Open(tx)),
     });
     REGISTRY
         .lock()

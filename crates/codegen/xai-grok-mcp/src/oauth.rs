@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::oauth_config::McpOAuthConfig;
 pub use crate::oauth_login::{
@@ -11,7 +11,7 @@ pub use crate::oauth_login::{
 };
 use crate::rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource,
-    OAuthClientConfig,
+    InMemoryStateStore, OAuthClientConfig, StateStore,
 };
 
 const MCP_OAUTH_CLIENT_NAME: &str = "Grok";
@@ -89,7 +89,11 @@ async fn ready_login_manager(
 ) -> Result<Arc<Mutex<AuthorizationManager>>, LoginOutcome> {
     let parsed_url = match url::Url::parse(server_url) {
         Ok(url) => url,
-        Err(e) => return Err(LoginOutcome::SetupFailed(format!("Invalid MCP server URL: {e}"))),
+        Err(e) => {
+            return Err(LoginOutcome::SetupFailed(format!(
+                "Invalid MCP server URL: {e}"
+            )));
+        }
     };
     let mut manager = match AuthorizationManager::new(server_url).await {
         Ok(manager) => manager,
@@ -582,8 +586,6 @@ async fn run_login_attempt(
     byo_config: Option<&McpOAuthConfig>,
     opts: &LoginOpts,
 ) -> LoginOutcome {
-    use crate::oauth_login::{Delivery, DeliveryMsg};
-
     let (listener, redirect_uri) = match bind_loopback_callback(byo_config).await {
         Ok(v) => v,
         Err(e) => return LoginOutcome::SetupFailed(e),
@@ -592,6 +594,13 @@ async fn run_login_attempt(
         Ok(addr) => addr.port(),
         Err(e) => return LoginOutcome::SetupFailed(format!("Failed to get loopback port: {e}")),
     };
+    // Keep a handle on rmcp's pending-authorization store: rmcp deletes a state only when an
+    // exchange starts, so every other ending (deadline, disk token, refusal) clears it here.
+    let pending_authorizations = InMemoryStateStore::new();
+    auth_manager
+        .lock()
+        .await
+        .set_state_store(pending_authorizations.clone());
     let auth_url =
         match build_authorization_url(server_name, auth_manager, byo_config, &redirect_uri).await {
             Ok(url) => url,
@@ -603,7 +612,7 @@ async fn run_login_attempt(
     let token_before = stored_access_token(server_name, server_url).await;
 
     let (slot, _pending, mut delivery_rx) = crate::oauth_login::register(&state);
-    let _server = start_oauth_callback_server(listener, slot);
+    let _server = start_oauth_callback_server(listener, Arc::clone(&slot));
 
     let deadline = tokio::time::Instant::now() + opts.timeout;
     // Surface the URL first: the open below may fail, block, or be pointless (headless host).
@@ -626,64 +635,128 @@ async fn run_login_attempt(
         opts.poll_interval,
     );
 
-    tokio::select! {
-        delivery = &mut delivery_rx => {
-            let Ok(Delivery { msg, reply }) = delivery else {
-                return LoginOutcome::ExchangeFailed("The login attempt was cancelled".to_string());
-            };
-            match msg {
-                DeliveryMsg::Denied(message) => {
-                    let _ = reply.send(Err(SubmitError::Denied(message.clone())));
-                    LoginOutcome::Denied(message)
-                }
-                DeliveryMsg::Code(callback) => {
-                    // Pass RFC 9207 `iss` when present (required if the AS advertises it).
-                    let exchanged = tokio::time::timeout(EXCHANGE_TIMEOUT, async {
-                        let mgr = auth_manager.lock().await;
-                        mgr.exchange_code_for_token_with_issuer(
-                            &callback.code,
-                            &callback.state,
-                            callback.issuer.as_deref(),
-                        )
-                        .await
-                    })
-                    .await;
-                    let failure = match exchanged {
-                        Ok(Ok(_)) => {
-                            tracing::info!(server = server_name, "MCP OAuth authentication successful");
-                            let _ = reply.send(Ok(()));
-                            return LoginOutcome::Success {
-                                key: credential_key(server_name, server_url),
-                            };
-                        }
-                        Ok(Err(e)) => format!("Token exchange failed: {e}"),
-                        Err(_) => format!(
-                            "Token exchange timed out after {}s",
-                            EXCHANGE_TIMEOUT.as_secs()
-                        ),
-                    };
-                    tracing::warn!(server = server_name, "MCP OAuth token exchange failed");
-                    let _ = reply.send(Err(SubmitError::ExchangeFailed(failure.clone())));
-                    LoginOutcome::ExchangeFailed(failure)
-                }
-            }
-        }
-        _ = poll_store => {
+    let outcome = decide_login(
+        server_name,
+        server_url,
+        auth_manager,
+        &slot,
+        &mut delivery_rx,
+        poll_store,
+        deadline,
+    )
+    .await;
+    let _ = pending_authorizations.delete(&state).await;
+    outcome
+}
+
+/// Waits for the first of a delivery, a disk token or the deadline. Every decision goes through the
+/// attempt's latch: the disk poll and the deadline can only decide while it is still open, so a
+/// delivery that already claimed it always gets its exchange (or its expiry) and its reply.
+async fn decide_login(
+    server_name: &str,
+    server_url: &str,
+    auth_manager: &Arc<Mutex<AuthorizationManager>>,
+    slot: &crate::oauth_login::LoginSlot,
+    delivery_rx: &mut oneshot::Receiver<crate::oauth_login::Delivery>,
+    poll_store: impl std::future::Future<Output = ()>,
+    deadline: tokio::time::Instant,
+) -> LoginOutcome {
+    use crate::oauth_login::{Delivery, DeliveryMsg};
+
+    enum Wake {
+        Delivery(Result<Delivery, oneshot::error::RecvError>),
+        Disk,
+        Deadline,
+    }
+    tokio::pin!(poll_store);
+    let wake = tokio::select! {
+        delivery = &mut *delivery_rx => Wake::Delivery(delivery),
+        _ = &mut poll_store => Wake::Disk,
+        _ = tokio::time::sleep_until(deadline) => Wake::Deadline,
+    };
+    let delivery = match wake {
+        Wake::Delivery(delivery) => delivery,
+        Wake::Disk if slot.close() => {
             tracing::info!(
                 server = server_name,
                 "Fresh tokens detected on disk from another auth flow; skipping callback wait"
             );
-            LoginOutcome::Success { key: credential_key(server_name, server_url) }
+            return LoginOutcome::Success {
+                key: credential_key(server_name, server_url),
+            };
         }
-        _ = tokio::time::sleep_until(deadline) => {
+        Wake::Deadline if slot.close() => {
             tracing::warn!(
                 server = server_name,
-                timeout_secs = opts.timeout.as_secs(),
                 "OAuth consent timed out (browser flow abandoned?)"
             );
-            LoginOutcome::Expired
+            return LoginOutcome::Expired;
         }
+        // A delivery already holds the latch: it decides, bounded by the deadline below.
+        Wake::Disk | Wake::Deadline => delivery_rx.await,
+    };
+    let Ok(Delivery { msg, reply }) = delivery else {
+        return LoginOutcome::ExchangeFailed("The login attempt was cancelled".to_string());
+    };
+    let callback = match msg {
+        DeliveryMsg::Denied(message) => {
+            let _ = reply.send(Err(SubmitError::Denied(message.clone())));
+            return LoginOutcome::Denied(message);
+        }
+        DeliveryMsg::Code(callback) => callback,
+    };
+
+    if tokio::time::Instant::now() >= deadline {
+        return expire_claimed(reply, server_name);
     }
+    let cap = tokio::time::Instant::now() + EXCHANGE_TIMEOUT;
+    let deadline_bound = deadline <= cap;
+    // Dropping the timed-out future releases the manager lock and abandons the HTTP call.
+    let exchanged = tokio::time::timeout_at(deadline.min(cap), async {
+        let mgr = auth_manager.lock().await;
+        // Pass RFC 9207 iss when present (required if the AS advertises it).
+        mgr.exchange_code_for_token_with_issuer(
+            &callback.code,
+            &callback.state,
+            callback.issuer.as_deref(),
+        )
+        .await
+    })
+    .await;
+    let failure = match exchanged {
+        Ok(Ok(_)) => {
+            tracing::info!(server = server_name, "MCP OAuth authentication successful");
+            let _ = reply.send(Ok(()));
+            return LoginOutcome::Success {
+                key: credential_key(server_name, server_url),
+            };
+        }
+        Ok(Err(e)) => format!("Token exchange failed: {e}"),
+        Err(_) if deadline_bound => return expire_claimed(reply, server_name),
+        Err(_) => format!(
+            "Token exchange timed out after {}s",
+            EXCHANGE_TIMEOUT.as_secs()
+        ),
+    };
+    tracing::warn!(server = server_name, "MCP OAuth token exchange failed");
+    let _ = reply.send(Err(SubmitError::ExchangeFailed(failure.clone())));
+    LoginOutcome::ExchangeFailed(failure)
+}
+
+/// The deadline passed while a claimed code was (or was about to be) exchanged: the claimant is told,
+/// and the attempt ends as expired, never as a success.
+fn expire_claimed(
+    reply: oneshot::Sender<Result<(), SubmitError>>,
+    server_name: &str,
+) -> LoginOutcome {
+    tracing::warn!(
+        server = server_name,
+        "OAuth login expired during the token exchange"
+    );
+    let _ = reply.send(Err(SubmitError::ExchangeFailed(
+        "the login expired before the token exchange finished".to_string(),
+    )));
+    LoginOutcome::Expired
 }
 
 fn html_escape(s: &str) -> String {
