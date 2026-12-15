@@ -204,7 +204,7 @@ async fn a_paste_for_another_port_is_explained_and_the_attempt_stays_alive() {
     cli.out.authorize_url().await;
     cli.type_line("http://127.0.0.1:9/callback?code=c&state=s")
         .await;
-    let out = cli.out.wait_for("port").await;
+    let out = cli.out.wait_for("uses port 9").await;
     assert!(!out.contains("Logged in"));
     let redirect = cli.redirect("code-cli-2").await;
     cli.type_line(&redirect).await;
