@@ -251,8 +251,6 @@ pub struct McpAuthPasteState {
     /// r was pressed while the old attempt was still out: its final word starts the new one. One slot, so
     /// there is never a second live attempt.
     pub restart_queued: bool,
-    /// The grace after the old attempt's deadline has already been reported once.
-    grace_spent: bool,
     /// The pasted address: never rendered, logged or Debug-printed.
     input: String,
     last_shown_secs: Option<u64>,
@@ -357,7 +355,6 @@ impl McpAuthPasteState {
             hidden: false,
             trigger_open: true,
             restart_queued: false,
-            grace_spent: false,
             input: String::new(),
             last_shown_secs: None,
         }
@@ -577,14 +574,11 @@ impl McpAuthPasteState {
 
     /// Per tick. True when something visible changed: a new second, the spinner, or expiry.
     pub fn tick(&mut self, now_ms: u64) -> bool {
-        if self.restart_queued
-            && !self.grace_spent
-            && now_ms >= self.deadline_unix_ms.saturating_add(FINISH_GRACE_MS)
-        {
+        if self.restart_queued && now_ms >= self.deadline_unix_ms.saturating_add(FINISH_GRACE_MS) {
             // Reporting slack only: say the last try is late. The old attempt stays the one live attempt (its
-            // latch closes by #84's deadline), and its final word still shows when it lands.
+            // latch closes by #84's deadline), and its final word still shows when it lands. Every r queued
+            // behind it ends at this same bound, so a later r is answered at the next tick, never left waiting.
             self.restart_queued = false;
-            self.grace_spent = true;
             self.phase = McpAuthPastePhase::Problem(LoginNotice::LastTryStuck);
             return true;
         }
@@ -1096,14 +1090,17 @@ mod tests {
         assert_eq!(LAST_TRY_STUCK, "The last try didn't finish. Press r to try again.");
         assert_eq!(LoginNotice::LastTryStuck.text(), format!("✗ {LAST_TRY_STUCK}"));
         let mut f = stuck_after_the_grace();
-        // r queues behind the old attempt again; no second attempt starts and the grace does not fire twice.
+        // r queues behind the old attempt again; no second attempt starts, and the bound has passed, so the
+        // box says again that the last try didn't finish.
         assert_eq!(f.handle_key(&ch('r')), McpAuthPasteOutcome::CancelForRestart { server_name: docs() });
         assert!(f.restart_queued);
         f.tick(f.deadline_unix_ms + 10 * FINISH_GRACE_MS);
-        assert_eq!(f.phase, McpAuthPastePhase::Restarting);
-        // Its latch closes with a failure: now the new attempt starts.
-        assert!(f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Expired)));
+        assert_eq!(f.phase, McpAuthPastePhase::Problem(LoginNotice::LastTryStuck));
         assert!(f.trigger_open);
+        // Its latch closes with a failure: its own word shows, and nothing is left queued.
+        assert!(!f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Expired)));
+        assert_eq!(f.phase, McpAuthPastePhase::Problem(LoginNotice::TookTooLong));
+        assert!(!f.trigger_open);
     }
 
     /// A second r after the grace is spent used to wait with no bound. It ends at the old attempt's deadline
