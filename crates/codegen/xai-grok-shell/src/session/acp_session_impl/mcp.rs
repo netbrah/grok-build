@@ -170,25 +170,18 @@ impl SessionActor {
         attempt_id: Option<u64>,
     ) -> Result<Option<String>, crate::extensions::mcp::McpAuthTriggerFailure> {
         let deadline = std::rc::Rc::new(std::cell::Cell::new(None::<u64>));
-        let mut events = crate::extensions::mcp::subscribe_auth_url_events();
+        // Only a login run inside url_scope reaches this trigger, so a link is forwarded by the trigger whose
+        // login made it, tagged with that trigger's attempt id, and by no other.
+        let (url_scope, mut urls) = crate::extensions::mcp::trigger_auth_urls(
+            &self.session_info.id.0.to_string(),
+            server_name,
+            attempt_id,
+        );
         let forwarder = {
             let gateway = self.notifications.gateway.clone();
-            let session_id = self.session_info.id.0.to_string();
-            let server = server_name.to_string();
             let deadline = std::rc::Rc::clone(&deadline);
             tokio::task::spawn_local(async move {
-                use tokio::sync::broadcast::error::RecvError;
-                loop {
-                    let event = match events.recv().await {
-                        Ok(event) => event,
-                        Err(RecvError::Lagged(_)) => continue,
-                        Err(RecvError::Closed) => break,
-                    };
-                    if event.server != server {
-                        continue;
-                    }
-                    let payload =
-                        crate::extensions::mcp::auth_url_notification(&session_id, attempt_id, &event);
+                while let Some(payload) = urls.next().await {
                     deadline.set(Some(payload.deadline_unix_ms));
                     if let Some(push) = crate::extensions::mcp::auth_url_push(&payload) {
                         gateway.forward_fire_and_forget(push);
@@ -231,7 +224,7 @@ impl SessionActor {
             })
         };
         let waits = AbortOnDrop(waits.abort_handle());
-        let result = self.run_mcp_auth_trigger(server_name).await;
+        let result = url_scope.run(self.run_mcp_auth_trigger(server_name)).await;
         drop(waits);
         drop(forwarder);
         match result {
