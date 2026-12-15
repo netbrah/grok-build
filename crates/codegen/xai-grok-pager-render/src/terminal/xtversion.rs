@@ -40,6 +40,24 @@ pub fn detected() -> Option<&'static str> {
     }
 }
 
+/// Map a self-reported XTVERSION product name to a brand, for terminals whose env markers do not cross SSH.
+/// Only products whose reply is an unambiguous product name are mapped: generic answers (XTerm, tmux, xterm.js) stay None.
+pub(crate) fn brand_from_reply(reply: &str) -> Option<super::TerminalName> {
+    use super::TerminalName::*;
+    let product = reply
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or("");
+    match product.to_ascii_lowercase().as_str() {
+        "iterm2" => Some(Iterm2),
+        "kitty" => Some(Kitty),
+        "wezterm" => Some(WezTerm),
+        "ghostty" => Some(Ghostty),
+        "rio" => Some(Rio),
+        _ => None,
+    }
+}
+
 /// True when the query was sent and no reply has been recorded yet; the event loop arms its response filter on this.
 pub fn reply_pending() -> bool {
     QUERY_SENT.load(Ordering::Relaxed) && XTVERSION.get().is_none()
@@ -138,6 +156,29 @@ mod tests {
             sanitize_payload(" We\x01zTerm 2.0 ").as_deref(),
             Some("WezTerm 2.0")
         );
+    }
+
+    #[test]
+    fn brand_from_reply_maps_self_identified_terminals() {
+        use crate::terminal::TerminalName;
+        for (reply, expected) in [
+            ("iTerm2 3.5.11", Some(TerminalName::Iterm2)),
+            ("kitty(0.35.2)", Some(TerminalName::Kitty)),
+            ("kitty 0.35.2", Some(TerminalName::Kitty)),
+            ("WezTerm 20240203-110809-5046fc22", Some(TerminalName::WezTerm)),
+            ("ghostty 1.0.1", Some(TerminalName::Ghostty)),
+            ("rio 0.1.0", Some(TerminalName::Rio)),
+            // Case-insensitive on the product name
+            ("ITERM2 3.5", Some(TerminalName::Iterm2)),
+            // Generic or ambiguous answers must not promote the brand
+            ("XTerm(388)", None),
+            ("tmux 3.2a", None),
+            ("xterm.js(5.5.0)", None),
+            ("iTerm2Fake 1", None),
+            ("", None),
+        ] {
+            assert_eq!(brand_from_reply(reply), expected, "reply {reply:?}");
+        }
     }
 
     #[test]

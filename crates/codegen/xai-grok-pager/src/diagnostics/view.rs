@@ -116,7 +116,12 @@ pub fn view(snapshot: DiagnosticSnapshot<'_>) -> DiagnosticReport {
         .into_iter()
         .filter_map(finding_from_warning)
         .collect::<Vec<_>>();
-    findings.extend(clipboard_findings(&facts, ctx, clipboard_recovery));
+    findings.extend(clipboard_findings(
+        &facts,
+        ctx,
+        effective_brand(&snapshot),
+        clipboard_recovery,
+    ));
     findings.extend(newline_finding(&facts));
     findings.extend(
         super::ssh_wrap_hint(
@@ -162,6 +167,14 @@ fn runtime_xtversion(evidence: RuntimeEvidence<Option<&str>>) -> Option<&str> {
         RuntimeEvidence::Available(xtversion) => xtversion,
         RuntimeEvidence::Unavailable => None,
     }
+}
+
+/// Env brand, else the terminal's own XTVERSION self-report (env markers do not cross SSH).
+fn effective_brand(snapshot: &DiagnosticSnapshot<'_>) -> TerminalName {
+    snapshot
+        .common
+        .terminal
+        .effective_brand_with(runtime_xtversion(snapshot.runtime.xtversion))
 }
 
 fn facts(
@@ -301,7 +314,7 @@ fn clipboard_facts(
 
     let route = &snapshot.clipboard.route;
     let environment = ClipboardEnvironment {
-        brand: snapshot.common.terminal.brand,
+        brand: effective_brand(snapshot),
         host_os: snapshot.host_os,
         display_server: snapshot.display_server,
         remote: snapshot.common.terminal.is_ssh,
@@ -380,6 +393,7 @@ fn manual_finding(
 fn clipboard_findings(
     facts: &DiagnosticFacts,
     ctx: &crate::terminal::TerminalContext,
+    brand: TerminalName,
     recovery: ClipboardRecovery,
 ) -> Vec<DiagnosticFinding> {
     let mut findings = Vec::new();
@@ -451,20 +465,43 @@ fn clipboard_findings(
         ));
     }
 
-    if ctx.brand == TerminalName::Iterm2
+    let osc52_unconfirmed_remote =
+        ctx.is_ssh && facts.clipboard.osc52_route && !facts.clipboard.wrap_sink;
+    let unknown_over_ssh = brand == TerminalName::Unknown && osc52_unconfirmed_remote;
+
+    // Over SSH the env brand is usually Unknown (TERM_PROGRAM and friends do not cross), so the setting note
+    // cannot wait for a positive iTerm2 detection: the typical fleet user is iTerm2 or Terminal.app.
+    if (brand == TerminalName::Iterm2
         && (ctx.is_ssh
             || facts.clipboard.native_preflight
                 != crate::clipboard::NativeClipboardPreflight::LocalAvailable)
         && facts.clipboard.osc52_route
-        && !facts.clipboard.wrap_sink
+        && !facts.clipboard.wrap_sink)
+        || unknown_over_ssh
     {
         findings.push(manual_finding(
             crate::diagnostics::ITERM2_CLIPBOARD_PERMISSION_ID,
             FindingDisposition::Recommendation,
-            "iTerm2 may block OSC 52 clipboard access",
+            if brand == TerminalName::Iterm2 {
+                "iTerm2 may block OSC 52 clipboard access"
+            } else {
+                "If you use iTerm2, it may block OSC 52 clipboard access"
+            },
             "In iTerm2, open Settings → General → Selection and turn on “Applications in \
              terminal may access clipboard.” Grok can't read this setting, so check it there if \
              copies don't paste.",
+        ));
+    }
+
+    if unknown_over_ssh {
+        findings.push(manual_finding(
+            crate::diagnostics::TERMINAL_APP_OSC52_ID,
+            FindingDisposition::Recommendation,
+            "If you use Terminal.app, it can't receive OSC 52 clipboard copies",
+            "macOS Terminal.app ignores OSC 52, so a copy over SSH can't reach your clipboard. \
+             Press Ctrl+R in Grok to hand mouse selection to the terminal (on by default over \
+             SSH), use `/minimal`, or run `grok wrap ssh <host>` on your local computer. Each copy is also saved to the \
+             backup file shown in the copy message.",
         ));
     }
     findings

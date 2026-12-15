@@ -2127,3 +2127,34 @@ fn width_shrink_rewraps_only_for_known_reflowing_layers() {
     };
     assert_eq!(WidthShrink::Truncates, editor.width_shrink());
 }
+
+#[test]
+fn effective_brand_prefers_env_then_xtversion() {
+    let unknown = TerminalContext {
+        brand: TerminalName::Unknown,
+        is_ssh: true,
+        ..Default::default()
+    };
+    assert_eq!(unknown.effective_brand_with(None), TerminalName::Unknown);
+    assert_eq!(
+        unknown.effective_brand_with(Some("iTerm2 3.5.11")),
+        TerminalName::Iterm2
+    );
+    assert_eq!(
+        unknown.effective_brand_with(Some("kitty(0.35.2)")),
+        TerminalName::Kitty
+    );
+    assert_eq!(
+        unknown.effective_brand_with(Some("XTerm(388)")),
+        TerminalName::Unknown
+    );
+    // A positive env brand is never overridden by the self-report
+    let ghostty = TerminalContext {
+        brand: TerminalName::Ghostty,
+        ..Default::default()
+    };
+    assert_eq!(
+        ghostty.effective_brand_with(Some("iTerm2 3.5.11")),
+        TerminalName::Ghostty
+    );
+}

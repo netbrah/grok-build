@@ -50,6 +50,8 @@ pub(crate) const NEWLINE_FALLBACK_ID: DiagnosticId =
     DiagnosticId::new("terminal", "newline-fallback");
 pub(crate) const ITERM2_CLIPBOARD_PERMISSION_ID: DiagnosticId =
     DiagnosticId::new("terminal", "iterm2-clipboard-permission");
+pub(crate) const TERMINAL_APP_OSC52_ID: DiagnosticId =
+    DiagnosticId::new("terminal", "apple-terminal-osc52");
 pub(crate) const VSCODE_SSH_NON_ASCII_ID: DiagnosticId =
     DiagnosticId::new("clipboard", "vscode-ssh-non-ascii");
 pub(crate) const VOICE_NO_INPUT_DEVICE_ID: DiagnosticId =

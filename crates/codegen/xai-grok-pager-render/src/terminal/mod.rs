@@ -531,6 +531,22 @@ impl TerminalContext {
         }
     }
 
+    /// Brand for capability decisions: the env-detected brand, else the terminal's own XTVERSION self-report.
+    /// Env markers such as TERM_PROGRAM do not cross SSH, so iTerm2, kitty, WezTerm and Ghostty look Unknown there until the probe answers.
+    pub fn effective_brand(&self) -> TerminalName {
+        self.effective_brand_with(xtversion::detected())
+    }
+
+    /// Pure form of [Self::effective_brand] with the XTVERSION reply injected.
+    pub fn effective_brand_with(&self, xtversion_reply: Option<&str>) -> TerminalName {
+        if self.brand != TerminalName::Unknown {
+            return self.brand;
+        }
+        xtversion_reply
+            .and_then(xtversion::brand_from_reply)
+            .unwrap_or(TerminalName::Unknown)
+    }
+
     /// The best available terminal version and the source that reported it.
     ///
     /// Not pure: the DA2 arm reads process-global probe state, so env-precedence tests hold only while no reply has been recorded in the process.
