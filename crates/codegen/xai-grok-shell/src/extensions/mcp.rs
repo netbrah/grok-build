@@ -3550,6 +3550,127 @@ mod tests {
         );
     }
 
+    // ── auth_url / auth_submit wire shapes ──
+
+    #[test]
+    fn mcp_auth_url_notification_is_camel_case_and_redacts_debug() {
+        let n = McpAuthUrlNotification {
+            session_id: "sess-1".into(),
+            server_name: "docs".into(),
+            authorize_url: "https://mcp.example.com/authorize?state=SECRETSTATE".into(),
+            callback_port: 41234,
+            deadline_unix_ms: 1_765_000_000_000,
+        };
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "sessionId": "sess-1",
+                "serverName": "docs",
+                "authorizeUrl": "https://mcp.example.com/authorize?state=SECRETSTATE",
+                "callbackPort": 41234,
+                "deadlineUnixMs": 1_765_000_000_000u64,
+            })
+        );
+        let back: McpAuthUrlNotification = serde_json::from_value(json).unwrap();
+        assert_eq!(back, n);
+        assert!(!format!("{n:?}").contains("SECRET"));
+        assert_eq!(mcp_methods::AUTH_URL, "x.ai/mcp/auth_url");
+    }
+
+    #[test]
+    fn mcp_auth_submit_request_shape_and_debug_redaction() {
+        let req: McpAuthSubmitRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": "sess-1",
+            "serverName": "docs",
+            "redirectUrl": "http://127.0.0.1:41234/callback?code=SECRETCODE&state=SECRETSTATE",
+        }))
+        .unwrap();
+        assert_eq!(req.server_name, "docs");
+        assert!(req.redirect_url.contains("code=SECRETCODE"));
+        assert!(!format!("{req:?}").contains("SECRET"));
+        assert!(
+            serde_json::from_value::<McpAuthSubmitRequest>(serde_json::json!({
+                "sessionId": "s", "serverName": "docs",
+            }))
+            .is_err(),
+            "redirectUrl is required"
+        );
+        assert_eq!(mcp_methods::AUTH_SUBMIT, "x.ai/mcp/auth_submit");
+    }
+
+    #[test]
+    fn mcp_auth_submit_response_shapes() {
+        let ok = serde_json::to_value(McpAuthSubmitResponse::from_result(Ok(()))).unwrap();
+        assert_eq!(ok, serde_json::json!({ "ok": true }));
+        let err = serde_json::to_value(McpAuthSubmitResponse::from_result(Err(McpAuthSubmitError {
+            kind: McpAuthSubmitErrorKind::AlreadyCompleted,
+            message: "this login attempt has already finished".into(),
+        })))
+        .unwrap();
+        assert_eq!(
+            err,
+            serde_json::json!({
+                "ok": false,
+                "error": { "kind": "already_completed", "message": "this login attempt has already finished" },
+            })
+        );
+        let future: McpAuthSubmitResponse = serde_json::from_value(serde_json::json!({
+            "ok": false, "error": { "kind": "something_new", "message": "m" },
+        }))
+        .unwrap();
+        assert_eq!(future.error.unwrap().kind, McpAuthSubmitErrorKind::Other);
+    }
+
+    #[test]
+    fn auth_submit_routes_and_auth_url_is_emit_only() {
+        assert_eq!(route_mcp_method(mcp_methods::AUTH_SUBMIT), Some(McpRoute::AuthSubmit));
+        assert_eq!(route_mcp_method(mcp_methods::AUTH_URL), None);
+    }
+
+    #[test]
+    fn auth_submit_rejects_an_unknown_or_non_oauth_server() {
+        let configs = vec![
+            acp::McpServer::Http(acp::McpServerHttp::new("docs", "https://mcp.example.com/mcp")),
+            acp::McpServer::Stdio(acp::McpServerStdio::new("local".to_string(), "true")),
+        ];
+        assert_eq!(check_auth_submit_server(&configs, "docs"), Ok(()));
+        let unknown = check_auth_submit_server(&configs, "nope").unwrap_err();
+        assert_eq!(unknown.kind, McpAuthSubmitErrorKind::UnknownServer);
+        assert!(unknown.message.contains("'nope'"), "{}", unknown.message);
+        let stdio = check_auth_submit_server(&configs, "local").unwrap_err();
+        assert_eq!(stdio.kind, McpAuthSubmitErrorKind::UnknownServer);
+        assert!(stdio.message.contains("does not use OAuth"));
+    }
+
+    #[test]
+    fn scrub_secrets_removes_code_and_state() {
+        let msg = scrub_secrets("exchange failed for code SECRETCODE (state SECRETSTATE)", &["SECRETCODE", "SECRETSTATE", ""]);
+        assert!(!msg.contains("SECRET"), "{msg}");
+        assert!(msg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn mcp_auth_trigger_response_carries_the_credential_key_and_typed_status() {
+        let ok = serde_json::to_value(McpAuthTriggerResponse {
+            status: "authenticated",
+            setup: None,
+            error: None,
+            key: Some("docs:https://mcp.example.com/mcp".into()),
+        })
+        .unwrap();
+        assert_eq!(ok.get("key"), Some(&serde_json::json!("docs:https://mcp.example.com/mcp")));
+        let expired = serde_json::to_value(McpAuthTriggerResponse {
+            status: "expired",
+            setup: None,
+            error: Some("no redirect arrived before the deadline".into()),
+            key: None,
+        })
+        .unwrap();
+        assert_eq!(expired.get("status"), Some(&serde_json::json!("expired")));
+        assert!(expired.get("key").is_none());
+    }
+
     #[test]
     fn test_mcp_auth_trigger_response_failure_omits_error_when_none() {
         let resp = McpAuthTriggerResponse {
