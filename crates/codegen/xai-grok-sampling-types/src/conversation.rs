@@ -3953,6 +3953,10 @@ mod hosted_search_u3;
 mod hosted_search_u4;
 
 #[cfg(test)]
+#[path = "conversation/search_mode_resume.rs"]
+mod search_mode_resume;
+
+#[cfg(test)]
 #[path = "conversation/messages_tests.rs"]
 mod messages_tests;
 

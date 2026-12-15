@@ -1430,6 +1430,12 @@ pub trait StorageAdapter: Send + Sync {
         latch: crate::session::persistence::NativeFormLatch,
     ) -> io::Result<()>;
 
+    async fn update_search_route(
+        &self,
+        info: &Info,
+        route: crate::session::persistence::PersistedSearchRoute,
+    ) -> io::Result<()>;
+
     async fn write_signals(&self, info: &Info, signals: &SessionSignals) -> io::Result<()>;
 
     async fn read_usage(

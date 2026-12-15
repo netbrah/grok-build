@@ -335,6 +335,8 @@ pub enum PersistenceMsg {
     PlanState(TodoState),
     PlanModeState(crate::session::plan_mode::PlanModeSnapshot),
     NativeFormLatch(NativeFormLatch),
+    /// The tool-search route a primary request is being sent with (search-mode-resume).
+    SearchRoute(PersistedSearchRoute),
     RewindPoint(RewindPoint),
     /// Truncate rewind points from a specific prompt index (inclusive).
     /// Syncs the persisted file with the in-memory FileStateTracker after rewind.
@@ -1307,6 +1309,94 @@ impl<'de> serde::Deserialize<'de> for PersistedAgentSelection {
     }
 }
 
+/// The tool-search route a primary request was sent with (search-mode-resume,
+/// harness-lead ruling 2026-12-14). Resume re-reads the mode from the catalog
+/// row, so this records the mode and dialect the stored history was produced
+/// under. It is nested under its own summary key next to the agent selection,
+/// never flattened to the top level. Absent (an old summary) or unreadable
+/// means unknown: no mode flip is detected, as before this field existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistedSearchRoute {
+    pub tool_search_mode: xai_grok_sampling_types::ToolSearchMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responses_dialect: Option<PersistedResponsesDialect>,
+}
+
+/// One check per resume: the route summary.json held when the session was
+/// resumed, compared once with the first route the resumed session sends.
+#[derive(Debug, Default)]
+pub(crate) struct ResumedSearchRouteCheck {
+    resumed: Option<PersistedSearchRoute>,
+    checked: bool,
+}
+
+impl ResumedSearchRouteCheck {
+    pub(crate) fn new(resumed: Option<PersistedSearchRoute>) -> Self {
+        Self {
+            resumed,
+            checked: false,
+        }
+    }
+
+    /// Logs one tracing warn when the persisted route is known and differs
+    /// from the route this send carries. Returns whether it warned.
+    pub(crate) fn observe(&mut self, sent: PersistedSearchRoute) -> bool {
+        if std::mem::replace(&mut self.checked, true) {
+            return false;
+        }
+        match self.resumed.take() {
+            Some(persisted) if persisted != sent => {
+                tracing::warn!(
+                    ?persisted,
+                    current = ?sent,
+                    "search route changed on resume: the history was sent with another tool-search mode or dialect; replay stays raw"
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Persisted spelling of [`xai_grok_sampling_types::ResponsesReplayDialect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PersistedResponsesDialect {
+    Codex,
+    Xai,
+    Other,
+}
+
+impl PersistedSearchRoute {
+    /// The route a request carries: its `tool_search` mode and replay dialect.
+    pub(crate) fn of_request(
+        tool_search: xai_grok_sampling_types::ToolSearchMode,
+        dialect: Option<xai_grok_sampling_types::ResponsesReplayDialect>,
+    ) -> Self {
+        use xai_grok_sampling_types::ResponsesReplayDialect;
+        Self {
+            tool_search_mode: tool_search,
+            responses_dialect: dialect.map(|dialect| match dialect {
+                ResponsesReplayDialect::Codex => PersistedResponsesDialect::Codex,
+                ResponsesReplayDialect::Xai => PersistedResponsesDialect::Xai,
+                ResponsesReplayDialect::Other => PersistedResponsesDialect::Other,
+            }),
+        }
+    }
+}
+
+/// A route this build cannot read (a newer mode, a malformed value) is unknown,
+/// never a failed summary load.
+fn deserialize_search_route_lenient<'de, D>(
+    deserializer: D,
+) -> Result<Option<PersistedSearchRoute>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <Option<serde_json::Value> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
 /// Persisted session form latch (kp-u4, apex rulings 8/9/10/14).
 ///
 /// Tracks whether any retained `Discovery` item has been sent converted (D2)
@@ -1470,6 +1560,13 @@ pub struct Summary {
     /// The agent active when the session was last saved, persisted so resume doesn't re-derive it from the mutable model catalog.
     #[serde(flatten)]
     pub(crate) agent: PersistedAgentSelection,
+    /// See [`PersistedSearchRoute`]: the route the last primary request was sent with.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_search_route_lenient"
+    )]
+    pub(crate) search_route: Option<PersistedSearchRoute>,
     /// Persisted so a resumed session is restored to the same profile instead of silently falling back to the config default.
     /// A fallback would break commands that worked before (a stricter profile denies filesystem/network the session relied on).
     /// `None` for sessions created before this field existed.
@@ -1579,6 +1676,7 @@ impl Summary {
             title_is_manual: false,
             worktree_label: None,
             agent: PersistedAgentSelection::default(),
+            search_route: None,
             sandbox_profile: None,
             reasoning_effort: None,
             context_window: None,
@@ -1676,6 +1774,10 @@ mod is_hidden_tests;
 #[cfg(test)]
 #[path = "persistence_head_fields_tests.rs"]
 mod head_fields_tests;
+
+#[cfg(test)]
+#[path = "persistence_search_mode_tests.rs"]
+mod persistence_search_mode_tests;
 
 #[cfg(test)]
 #[path = "persistence_generated_title_tests.rs"]
@@ -1842,6 +1944,10 @@ struct SessionPersistence {
     /// Latch replace-safety D1: the last native form latch whose disk write failed (None once disk holds it).
     /// Retried on the next flush and overlaid on the disk summary at the writeback upgrade.
     unpersisted_native_form_latch: Option<NativeFormLatch>,
+    /// The search route this actor last wrote to the summary; a repeat send is not rewritten.
+    persisted_search_route: Option<PersistedSearchRoute>,
+    /// The route summary.json held at resume, checked once against the first send.
+    resumed_search_route_check: ResumedSearchRouteCheck,
     /// True only for sessions created this run (not resumed); gates the writeback backfill so a resumed, already-synced session isn't re-sent.
     created_fresh: bool,
     /// WebSocket-based relay sync for real-time session sharing.
@@ -2641,6 +2747,15 @@ impl SessionPersistence {
                         sync.set_native_form_latch(latch);
                     }
                 }
+                PersistenceMsg::SearchRoute(route) => {
+                    self.resumed_search_route_check.observe(route);
+                    if self.persisted_search_route != Some(route) {
+                        match self.storage.update_search_route(&self.info, route).await {
+                            Ok(()) => self.persisted_search_route = Some(route),
+                            Err(e) => tracing::warn!(?e, "failed to write search route"),
+                        }
+                    }
+                }
                 PersistenceMsg::GoalModeState(state) => {
                     if let Err(e) = self.storage.write_goal_mode_state(&self.info, &state).await {
                         tracing::warn!(?e, "failed to write goal mode state");
@@ -3347,6 +3462,8 @@ pub(crate) async fn new(
         let _legacy_sync_registration = legacy_sync_registration;
         let persistence = SessionPersistence {
             unpersisted_native_form_latch: None,
+            persisted_search_route: None,
+            resumed_search_route_check: ResumedSearchRouteCheck::default(),
             legacy_sync_generation: Some(legacy_sync_generation),
             info: info_clone,
             storage: storage.clone(),
@@ -3482,6 +3599,8 @@ pub(crate) async fn new_with_explicit_dir(
         let _legacy_sync_registration = legacy_sync_registration;
         let persistence = SessionPersistence {
             unpersisted_native_form_latch: None,
+            persisted_search_route: None,
+            resumed_search_route_check: ResumedSearchRouteCheck::default(),
             legacy_sync_generation: Some(legacy_sync_generation),
             info: info_clone,
             storage: storage.clone(),
@@ -3654,6 +3773,7 @@ pub(crate) async fn load_light(
     )?;
 
     let has_title = !persisted_info.summary.display_title().is_empty();
+    let resumed_search_route = persisted_info.summary.search_route;
     tokio::task::spawn(async move {
         let _legacy_sync_registration = legacy_sync_registration;
         let mut summary_gen = crate::session::summary::SummaryGenerator::new(
@@ -3668,6 +3788,8 @@ pub(crate) async fn load_light(
         }
         let persistence = SessionPersistence {
             unpersisted_native_form_latch: None,
+            persisted_search_route: None,
+            resumed_search_route_check: ResumedSearchRouteCheck::new(resumed_search_route),
             legacy_sync_generation: Some(legacy_sync_generation),
             info: loaded_info,
             storage: storage.clone(),

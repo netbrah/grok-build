@@ -3712,6 +3712,17 @@ impl SessionActor {
                     self.persist_native_form_latch();
                 }
             }
+            // search-mode-resume (harness-lead ruling 2026-12-14): record the tool-search
+            // route this primary request is sent with, so a resume can tell which mode
+            // the stored history was produced under.
+            let _ = self.notifications.persistence_tx.send(
+                crate::session::persistence::PersistenceMsg::SearchRoute(
+                    crate::session::persistence::PersistedSearchRoute::of_request(
+                        request.tool_search,
+                        request.responses_dialect,
+                    ),
+                ),
+            );
             let requested_model =
                 crate::session::telemetry::requested_model_snapshot(request.model.as_deref());
             let model_timer = std::time::Instant::now();
