@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, watch};
 
+use crate::oauth_config::McpOAuthConfig;
 pub use crate::oauth_login::{
     AuthUrlEvent, AuthUrlHook, BrowserOpener, LoginOpts, LoginOutcome, PasteError, PastedRedirect,
     SubmitError, auth_url_state, parse_pasted_redirect, set_auth_url_hook, submit_redirect,
 };
-use crate::oauth_config::McpOAuthConfig;
 use crate::rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource,
     OAuthClientConfig,
@@ -65,17 +65,43 @@ impl Default for LoginOpts {
 
 /// Runs one browser login for `server_name` from scratch and reports how it ended.
 ///
-/// Fails closed: a discovery error or timeout is returned as [`LoginOutcome::SetupFailed`], never
-/// resolved to "this server has no OAuth". The attempt registers under its OAuth `state` so a pasted
-/// redirect ([`submit_redirect`]) and the loopback callback race for one token exchange.
+/// Always starts a fresh authorization (no refresh shortcut). Fails closed: a discovery error or
+/// timeout is returned as [`LoginOutcome::SetupFailed`], never resolved to "this server has no OAuth".
+/// The attempt registers under its OAuth `state` so a pasted redirect ([`submit_redirect`]) and the
+/// loopback callback race for one token exchange.
 pub async fn login_mcp_server(
     server_name: &str,
     server_url: &str,
     byo_config: Option<&McpOAuthConfig>,
     opts: LoginOpts,
 ) -> LoginOutcome {
-    let _ = (server_name, server_url, byo_config, opts);
-    todo!("login_mcp_server")
+    let parsed_url = match url::Url::parse(server_url) {
+        Ok(url) => url,
+        Err(e) => return LoginOutcome::SetupFailed(format!("Invalid MCP server URL: {e}")),
+    };
+    let mut manager = match AuthorizationManager::new(server_url).await {
+        Ok(manager) => manager,
+        Err(e) => return LoginOutcome::SetupFailed(format!("Failed to create OAuth manager: {e}")),
+    };
+    manager.set_credential_store(crate::credentials::McpCredentialStoreAdapter::new(
+        server_name.to_string(),
+        parsed_url,
+    ));
+    match discover_metadata_bounded(&manager).await {
+        Ok(metadata) => manager.set_metadata(metadata),
+        Err(AuthError::NoAuthorizationSupport) => {
+            return LoginOutcome::SetupFailed(format!(
+                "'{server_name}' does not advertise OAuth support; nothing to log in to"
+            ));
+        }
+        Err(e) => {
+            return LoginOutcome::SetupFailed(format!(
+                "OAuth discovery failed for '{server_name}': {e}"
+            ));
+        }
+    }
+    let manager = Arc::new(Mutex::new(manager));
+    run_login_attempt(server_name, server_url, &manager, byo_config, &opts).await
 }
 
 struct InFlightEntry {
@@ -278,20 +304,16 @@ async fn run_browser_auth_flow(
         return Ok(());
     }
 
-    let (listener, redirect_uri) = bind_loopback_callback(byo_config).await?;
-    let auth_url =
-        build_authorization_url(server_name, auth_manager, byo_config, &redirect_uri).await?;
-    let token_before_browser = stored_access_token(server_name, server_url).await;
-
-    open_consent_browser(server_name, &auth_url);
-    await_callback_or_disk_token(
-        server_name,
-        server_url,
-        auth_manager,
-        listener,
-        token_before_browser,
-    )
-    .await
+    let opts = LoginOpts::default();
+    match run_login_attempt(server_name, server_url, auth_manager, byo_config, &opts).await {
+        LoginOutcome::Success { .. } => Ok(()),
+        LoginOutcome::Expired => Err(format!(
+            "OAuth consent timed out after {}s; re-run authentication to try again",
+            opts.timeout.as_secs()
+        )),
+        LoginOutcome::ExchangeFailed(message) | LoginOutcome::SetupFailed(message) => Err(message),
+        LoginOutcome::Denied(message) => Err(format!("OAuth callback failed: {message}")),
+    }
 }
 
 async fn stored_access_token(server_name: &str, server_url: &str) -> Option<String> {
@@ -449,15 +471,25 @@ async fn build_authorization_url(
         .map_err(|e| format!("Failed to get authorization URL: {e}"))
 }
 
-fn open_consent_browser(server_name: &str, auth_url: &str) {
+fn open_consent_browser(server_name: &str, auth_url: &str, opts: &LoginOpts) {
     tracing::info!(server = server_name, "Opening browser for OAuth consent");
     if record_consent_url_for_test(auth_url) {
         return;
     }
-    if let Err(e) = webbrowser::open(auth_url) {
-        // eprintln! corrupts the TUI alternate screen (in-process, fd 2).
-        // TODO: show the auth URL via ACP notification instead
-        tracing::warn!(%e, url = %auth_url, "Failed to open browser for MCP OAuth; user must visit URL manually");
+    let result = match &opts.opener {
+        Some(open) => open(auth_url),
+        None => webbrowser::open(auth_url).map_err(|e| e.to_string()),
+    };
+    if let Err(e) = result {
+        // eprintln! corrupts the TUI alternate screen (in-process, fd 2). The URL was already
+        // delivered through the auth-URL event; log it here only for callers that installed no hook.
+        let has_hook =
+            opts.on_auth_url.is_some() || crate::oauth_login::process_auth_url_hook().is_some();
+        if has_hook {
+            tracing::warn!(%e, "Failed to open browser for MCP OAuth; the authorization URL was delivered to the login UI");
+        } else {
+            tracing::warn!(%e, url = %auth_url, "Failed to open browser for MCP OAuth; user must visit URL manually");
+        }
     }
 }
 
@@ -486,6 +518,7 @@ async fn wait_for_disk_token(
     server_name: String,
     server_url: String,
     token_snapshot: Option<String>,
+    poll_interval: std::time::Duration,
 ) {
     if url::Url::parse(&server_url).is_err() {
         tracing::warn!(
@@ -497,7 +530,7 @@ async fn wait_for_disk_token(
         return;
     }
     loop {
-        tokio::time::sleep(CREDENTIAL_POLL_INTERVAL).await;
+        tokio::time::sleep(poll_interval).await;
         let token_now = stored_access_token(&server_name, &server_url).await;
         if token_now.is_some() && token_now != token_snapshot {
             return;
@@ -505,61 +538,137 @@ async fn wait_for_disk_token(
     }
 }
 
-async fn await_callback_or_disk_token(
+/// Bounds one token exchange so a hung token endpoint cannot hold the attempt (and its page) forever.
+const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn credential_key(server_name: &str, server_url: &str) -> String {
+    match url::Url::parse(server_url) {
+        Ok(url) => crate::credentials::McpCredentialStore::key(server_name, &url),
+        Err(_) => format!("{server_name}:{server_url}"),
+    }
+}
+
+fn emit_auth_url_event(opts: &LoginOpts, event: &AuthUrlEvent) {
+    let hook = opts
+        .on_auth_url
+        .clone()
+        .or_else(crate::oauth_login::process_auth_url_hook);
+    if let Some(hook) = hook {
+        hook(event);
+    }
+}
+
+/// One login attempt after discovery: bind, register, authorize, then wait for exactly one of a pasted
+/// redirect, the loopback callback, a token another process wrote, or the deadline.
+async fn run_login_attempt(
     server_name: &str,
     server_url: &str,
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
-    listener: tokio::net::TcpListener,
-    token_before_browser: Option<String>,
-) -> Result<(), String> {
+    byo_config: Option<&McpOAuthConfig>,
+    opts: &LoginOpts,
+) -> LoginOutcome {
+    use crate::oauth_login::{Delivery, DeliveryMsg};
+
+    let (listener, redirect_uri) = match bind_loopback_callback(byo_config).await {
+        Ok(v) => v,
+        Err(e) => return LoginOutcome::SetupFailed(e),
+    };
+    let port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(e) => return LoginOutcome::SetupFailed(format!("Failed to get loopback port: {e}")),
+    };
+    let auth_url =
+        match build_authorization_url(server_name, auth_manager, byo_config, &redirect_uri).await {
+            Ok(url) => url,
+            Err(e) => return LoginOutcome::SetupFailed(e),
+        };
+    let Some(state) = auth_url_state(&auth_url) else {
+        return LoginOutcome::SetupFailed("The authorization URL carried no state".to_string());
+    };
+    let token_before = stored_access_token(server_name, server_url).await;
+
+    let (slot, _pending, mut delivery_rx) = crate::oauth_login::register(&state);
+    let _server = start_oauth_callback_server(listener, slot);
+
+    let deadline = tokio::time::Instant::now() + opts.timeout;
+    // Surface the URL first: the open below may fail, block, or be pointless (headless host).
+    emit_auth_url_event(
+        opts,
+        &AuthUrlEvent {
+            server: server_name.to_string(),
+            auth_url: auth_url.clone(),
+            port,
+            expires_in: opts.timeout,
+            deadline: std::time::SystemTime::now() + opts.timeout,
+        },
+    );
+    open_consent_browser(server_name, &auth_url, opts);
+
     let poll_store = wait_for_disk_token(
         server_name.to_string(),
         server_url.to_string(),
-        token_before_browser,
+        token_before,
+        opts.poll_interval,
     );
-    let (callback_server, callback_rx) = start_oauth_callback_server(listener);
 
     tokio::select! {
-        result = callback_rx => {
-            callback_server.abort();
-            let callback = result
-                .map_err(|_| "Callback channel dropped".to_string())?
-                .map_err(|e| format!("OAuth callback failed: {e}"))?;
-
-            // Pass RFC 9207 `iss` when present (required if the AS advertises it).
-            let mgr = auth_manager.lock().await;
-            mgr.exchange_code_for_token_with_issuer(
-                &callback.code,
-                &callback.state,
-                callback.issuer.as_deref(),
-            )
-            .await
-            .map_err(|e| format!("Token exchange failed: {e}"))?;
-
-            tracing::info!(server = server_name, "MCP OAuth authentication successful");
+        delivery = &mut delivery_rx => {
+            let Ok(Delivery { msg, reply }) = delivery else {
+                return LoginOutcome::ExchangeFailed("The login attempt was cancelled".to_string());
+            };
+            match msg {
+                DeliveryMsg::Denied(message) => {
+                    let _ = reply.send(Err(SubmitError::Denied(message.clone())));
+                    LoginOutcome::Denied(message)
+                }
+                DeliveryMsg::Code(callback) => {
+                    // Pass RFC 9207 `iss` when present (required if the AS advertises it).
+                    let exchanged = tokio::time::timeout(EXCHANGE_TIMEOUT, async {
+                        let mgr = auth_manager.lock().await;
+                        mgr.exchange_code_for_token_with_issuer(
+                            &callback.code,
+                            &callback.state,
+                            callback.issuer.as_deref(),
+                        )
+                        .await
+                    })
+                    .await;
+                    let failure = match exchanged {
+                        Ok(Ok(_)) => {
+                            tracing::info!(server = server_name, "MCP OAuth authentication successful");
+                            let _ = reply.send(Ok(()));
+                            return LoginOutcome::Success {
+                                key: credential_key(server_name, server_url),
+                            };
+                        }
+                        Ok(Err(e)) => format!("Token exchange failed: {e}"),
+                        Err(_) => format!(
+                            "Token exchange timed out after {}s",
+                            EXCHANGE_TIMEOUT.as_secs()
+                        ),
+                    };
+                    tracing::warn!(server = server_name, "MCP OAuth token exchange failed");
+                    let _ = reply.send(Err(SubmitError::ExchangeFailed(failure.clone())));
+                    LoginOutcome::ExchangeFailed(failure)
+                }
+            }
         }
         _ = poll_store => {
-            callback_server.abort();
             tracing::info!(
                 server = server_name,
                 "Fresh tokens detected on disk from another auth flow; skipping callback wait"
             );
+            LoginOutcome::Success { key: credential_key(server_name, server_url) }
         }
-        _ = tokio::time::sleep(BROWSER_AUTH_TIMEOUT) => {
-            callback_server.abort();
+        _ = tokio::time::sleep_until(deadline) => {
             tracing::warn!(
                 server = server_name,
-                timeout_secs = BROWSER_AUTH_TIMEOUT.as_secs(),
+                timeout_secs = opts.timeout.as_secs(),
                 "OAuth consent timed out (browser flow abandoned?)"
             );
-            return Err(format!(
-                "OAuth consent timed out after {}s; re-run authentication to try again",
-                BROWSER_AUTH_TIMEOUT.as_secs()
-            ));
+            LoginOutcome::Expired
         }
     }
-
-    Ok(())
 }
 
 fn html_escape(s: &str) -> String {
@@ -571,14 +680,14 @@ fn html_escape(s: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct OAuthCallbackPayload {
-    code: String,
-    state: String,
+pub(crate) struct OAuthCallbackPayload {
+    pub(crate) code: String,
+    pub(crate) state: String,
     /// RFC 9207 `iss` (optional; required when the AS advertises support).
-    issuer: Option<String>,
+    pub(crate) issuer: Option<String>,
 }
 
-fn parse_oauth_callback_params(
+pub(crate) fn parse_oauth_callback_params(
     params: &HashMap<String, String>,
 ) -> Result<OAuthCallbackPayload, String> {
     if let Some(error) = params.get("error") {
@@ -606,64 +715,103 @@ fn parse_oauth_callback_params(
     })
 }
 
-/// Caller must abort the returned server task.
-#[allow(clippy::type_complexity)]
+/// Dropping this stops the listener gracefully: new connections are refused at once, a response that
+/// is already being written is allowed to finish (bounded by [CALLBACK_SERVER_LINGER]).
+pub(crate) struct CallbackServer {
+    stop: watch::Sender<bool>,
+}
+
+impl Drop for CallbackServer {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+const CALLBACK_SERVER_LINGER: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn callback_page(title: &str, heading: &str, msg: &str, close_script: bool) -> String {
+    let msg = html_escape(msg);
+    let script = if close_script {
+        "<script>window.close();</script>"
+    } else {
+        ""
+    };
+    format!(
+        r#"<!DOCTYPE html><html><head><title>{title}</title></head>
+<body style="font-family: sans-serif; text-align: center; padding: 50px;">
+<h1>{heading}</h1>
+<p>{msg}</p>
+{script}</body></html>"#
+    )
+}
+
+/// The page is rendered only after the exchange has finished, so it reports the real result.
+fn callback_response(
+    result: Result<(), SubmitError>,
+) -> (axum::http::StatusCode, axum::response::Html<String>) {
+    use axum::http::StatusCode;
+    let (status, html) = match result {
+        Ok(()) => (
+            StatusCode::OK,
+            callback_page(
+                "Authorization Complete",
+                "Authorization Complete",
+                "You can close this window and return to the terminal.",
+                true,
+            ),
+        ),
+        Err(SubmitError::AlreadyCompleted) => (
+            StatusCode::CONFLICT,
+            callback_page(
+                "Already Handled",
+                "Already Handled",
+                "This login attempt has already finished. Return to the terminal.",
+                false,
+            ),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            callback_page(
+                "Authorization Failed",
+                "Authorization Failed",
+                &format!("{e}. You can close this window and return to the terminal."),
+                false,
+            ),
+        ),
+    };
+    (status, axum::response::Html(html))
+}
+
+/// Serves `/callback` for one attempt. Every request goes through the attempt's [LoginSlot]:
+/// the first valid one wins, later or invalid ones get a failure page and never start a second exchange.
 fn start_oauth_callback_server(
     listener: tokio::net::TcpListener,
-) -> (
-    tokio::task::JoinHandle<()>,
-    oneshot::Receiver<Result<OAuthCallbackPayload, String>>,
-) {
-    use axum::{Router, extract::Query, response::Html, routing::get};
+    slot: Arc<crate::oauth_login::LoginSlot>,
+) -> CallbackServer {
+    use axum::{Router, extract::Query, routing::get};
 
-    let (tx, rx) = oneshot::channel::<Result<OAuthCallbackPayload, String>>();
-    let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
-
-    let handler = {
-        let tx = tx.clone();
-        move |Query(params): Query<HashMap<String, String>>| {
-            let tx = tx.clone();
-            async move {
-                let result = parse_oauth_callback_params(&params);
-
-                let html = match &result {
-                    Ok(_) => {
-                        r#"<!DOCTYPE html><html><head><title>Authorization Complete</title></head>
-                    <body style="font-family: sans-serif; text-align: center; padding: 50px;">
-                    <h1>Authorization Complete</h1>
-                    <p>You can close this window and return to the terminal.</p>
-                    <script>window.close();</script></body></html>"#
-                            .to_string()
-                    }
-                    Err(e) => {
-                        let msg = html_escape(e);
-                        format!(
-                            r#"<!DOCTYPE html><html><head><title>Authorization Failed</title></head>
-                            <body style="font-family: sans-serif; text-align: center; padding: 50px;">
-                            <h1>Authorization Failed</h1>
-                            <p>{msg}</p>
-                            <p>You can close this window and return to the terminal.</p>
-                            </body></html>"#
-                        )
-                    }
-                };
-
-                if let Some(tx) = tx.lock().await.take() {
-                    let _ = tx.send(result);
-                }
-
-                Html(html)
-            }
-        }
+    let handler = move |Query(params): Query<HashMap<String, String>>| {
+        let slot = Arc::clone(&slot);
+        async move { callback_response(slot.deliver(&params).await) }
     };
-
     let app = Router::new().route("/callback", get(handler.clone()).post(handler));
 
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+    let (stop, stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let mut graceful = stop_rx.clone();
+        let mut deadline = stop_rx;
+        let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = graceful.wait_for(|stopped| *stopped).await;
+        });
+        tokio::select! {
+            _ = serve => {}
+            _ = async {
+                let _ = deadline.wait_for(|stopped| *stopped).await;
+                tokio::time::sleep(CALLBACK_SERVER_LINGER).await;
+            } => {}
+        }
     });
-
-    (server, rx)
+    CallbackServer { stop }
 }
 
 #[cfg(test)]
@@ -876,22 +1024,32 @@ mod tests {
     async fn callback_http_server_forwards_iss_query_param() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (server, rx) = start_oauth_callback_server(listener);
+        let (slot, _pending, rx) = crate::oauth_login::register("s1");
+        let _server = start_oauth_callback_server(listener, slot);
 
         let url = format!(
             "http://{addr}/callback?code=c1&state=s1&iss={}",
             urlencoding_encode(TEST_ISSUER)
         );
-        let resp = reqwest::get(&url).await.unwrap();
-        assert!(resp.status().is_success());
-        let body = resp.text().await.unwrap();
-        assert!(body.contains("Authorization Complete"));
+        let page = tokio::spawn(async move { reqwest::get(&url).await.unwrap() });
 
-        let payload = rx.await.unwrap().unwrap();
+        let delivery = rx.await.unwrap();
+        let crate::oauth_login::DeliveryMsg::Code(payload) = delivery.msg else {
+            panic!("expected an authorization code delivery");
+        };
         assert_eq!(payload.code, "c1");
         assert_eq!(payload.state, "s1");
         assert_eq!(payload.issuer.as_deref(), Some(TEST_ISSUER));
-        server.abort();
+        delivery.reply.send(Ok(())).unwrap();
+
+        let resp = page.await.unwrap();
+        assert!(resp.status().is_success());
+        assert!(
+            resp.text()
+                .await
+                .unwrap()
+                .contains("Authorization Complete")
+        );
     }
 
     fn urlencoding_encode(s: &str) -> String {

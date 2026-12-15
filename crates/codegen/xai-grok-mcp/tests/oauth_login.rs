@@ -45,7 +45,10 @@ fn paste_tolerates_whitespace_quotes_brackets_and_wrapped_lines() {
         let got = parse_pasted_redirect(&input, PORT)
             .unwrap_or_else(|e| panic!("input {input:?} should parse: {e}"));
         assert_eq!(got.state, "xyz-state", "input {input:?}");
-        assert!(got.url.starts_with("http://127.0.0.1:41234/callback?"), "input {input:?}");
+        assert!(
+            got.url.starts_with("http://127.0.0.1:41234/callback?"),
+            "input {input:?}"
+        );
         assert!(!got.url.contains(char::is_whitespace), "input {input:?}");
     }
 }
@@ -53,7 +56,10 @@ fn paste_tolerates_whitespace_quotes_brackets_and_wrapped_lines() {
 #[test]
 fn paste_rejects_anything_but_the_loopback_callback_on_the_expected_port() {
     assert_eq!(parse_pasted_redirect("", PORT), Err(PasteError::Empty));
-    assert_eq!(parse_pasted_redirect(" \n\t ", PORT), Err(PasteError::Empty));
+    assert_eq!(
+        parse_pasted_redirect(" \n\t ", PORT),
+        Err(PasteError::Empty)
+    );
     for bad in [
         "not a url",
         "https://127.0.0.1:41234/callback?code=c&state=s",
@@ -65,13 +71,18 @@ fn paste_rejects_anything_but_the_loopback_callback_on_the_expected_port() {
     ] {
         assert_eq!(
             parse_pasted_redirect(bad, PORT),
-            Err(PasteError::NotCallbackUrl { expected_port: PORT }),
+            Err(PasteError::NotCallbackUrl {
+                expected_port: PORT
+            }),
             "input {bad:?}"
         );
     }
     assert_eq!(
         parse_pasted_redirect("http://127.0.0.1:9/callback?code=c&state=s", PORT),
-        Err(PasteError::WrongPort { got: 9, expected_port: PORT })
+        Err(PasteError::WrongPort {
+            got: 9,
+            expected_port: PORT
+        })
     );
 }
 
@@ -119,7 +130,10 @@ fn paste_errors_and_debug_output_never_echo_code_or_state() {
     }
     let ok = parse_pasted_redirect(GOOD, PORT).unwrap();
     let shown = format!("{ok:?}");
-    assert!(!shown.contains("abc-secret-code") && !shown.contains("xyz-state"), "{shown}");
+    assert!(
+        !shown.contains("abc-secret-code") && !shown.contains("xyz-state"),
+        "{shown}"
+    );
 }
 
 // ---------------------------------------------------------------- mock authorization server
@@ -166,7 +180,7 @@ async fn mock_handler(State(st): State<Arc<MockState>>, req: Request) -> Respons
         return json(
             StatusCode::OK,
             serde_json::json!({
-                "issuer": base,
+                "issuer": format!("{base}/mcp"),
                 "authorization_endpoint": format!("{base}/authorize"),
                 "token_endpoint": format!("{base}/token"),
                 "registration_endpoint": format!("{base}/register"),
@@ -217,7 +231,9 @@ async fn spawn_mock(advertise_oauth: bool, mode: TokenMode) -> Mock {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     st.base.set(base.clone()).unwrap();
-    let app = Router::new().fallback(mock_handler).with_state(Arc::clone(&st));
+    let app = Router::new()
+        .fallback(mock_handler)
+        .with_state(Arc::clone(&st));
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -244,7 +260,10 @@ impl Run {
     }
 
     fn redirect_with_state(&self, code: &str, state: &str) -> String {
-        format!("http://127.0.0.1:{}/callback?code={code}&state={state}", self.ev.port)
+        format!(
+            "http://127.0.0.1:{}/callback?code={code}&state={state}",
+            self.ev.port
+        )
     }
 
     fn key(&self) -> String {
@@ -288,7 +307,14 @@ async fn start(mode: TokenMode, tweak: impl FnOnce(&mut LoginOpts)) -> Run {
     opts.opener = Some(Arc::new(move |_url| {
         let mut l = open_log.lock().unwrap();
         let seen_event = l.iter().any(|e| e == "event");
-        l.push(if seen_event { "open" } else { "open-before-event" }.into());
+        l.push(
+            if seen_event {
+                "open"
+            } else {
+                "open-before-event"
+            }
+            .into(),
+        );
         Ok(())
     }));
     opts.on_auth_url = Some(Arc::new(move |ev| {
@@ -299,12 +325,26 @@ async fn start(mode: TokenMode, tweak: impl FnOnce(&mut LoginOpts)) -> Run {
 
     let (n, u) = (name.clone(), url.clone());
     let task = tokio::spawn(async move { login_mcp_server(&n, &u, None, opts).await });
-    let ev = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+    let ev = match tokio::time::timeout(Duration::from_secs(15), rx.recv())
         .await
         .expect("auth-url event within 15s")
-        .expect("the attempt reached the auth-url event");
+    {
+        Some(ev) => ev,
+        None => panic!(
+            "the attempt ended before the auth-url event: {:?}",
+            task.await
+        ),
+    };
     let state = auth_url_state(&ev.auth_url).expect("authorize URL carries state");
-    Run { mock, name, url, ev, state, log, task }
+    Run {
+        mock,
+        name,
+        url,
+        ev,
+        state,
+        log,
+        task,
+    }
 }
 
 async fn get_page(port: u16, query: &str) -> (u16, String) {
@@ -342,7 +382,11 @@ async fn paste_wins_and_the_token_is_exchanged_exactly_once() {
     assert_eq!(run.outcome().await, LoginOutcome::Success { key });
     assert_eq!(run.mock.token_calls(), 1);
     assert!(run.stored_token(), "tokens reach the credential store");
-    assert_eq!(*run.log.lock().unwrap(), ["event", "open"], "the URL event precedes the open");
+    assert_eq!(
+        *run.log.lock().unwrap(),
+        ["event", "open"],
+        "the URL event precedes the open"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -358,7 +402,11 @@ async fn callback_wins_and_a_later_paste_is_already_completed() {
 
     let late = submit_redirect(&run.state, &run.redirect("code-3")).await;
     assert_eq!(late, Err(SubmitError::AlreadyCompleted));
-    assert_eq!(run.mock.token_calls(), 1, "a late paste never starts a second exchange");
+    assert_eq!(
+        run.mock.token_calls(),
+        1,
+        "a late paste never starts a second exchange"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -373,7 +421,11 @@ async fn a_second_input_during_the_exchange_loses_cleanly() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(run.mock.token_calls(), 1, "the first paste reached the token endpoint");
+    assert_eq!(
+        run.mock.token_calls(),
+        1,
+        "the first paste reached the token endpoint"
+    );
 
     assert_eq!(
         submit_redirect(&run.state, &run.redirect("code-5")).await,
@@ -406,15 +458,25 @@ async fn wrong_state_and_malformed_pastes_keep_the_attempt_alive() {
     let mut run = start(TokenMode::Accept, |_| {}).await;
 
     assert_eq!(
-        submit_redirect("not-a-pending-state", &run.redirect_with_state("c", "not-a-pending-state"))
-            .await,
+        submit_redirect(
+            "not-a-pending-state",
+            &run.redirect_with_state("c", "not-a-pending-state")
+        )
+        .await,
         Err(SubmitError::UnknownState)
     );
     assert_eq!(
-        submit_redirect(&run.state, &run.redirect_with_state("c", "some-other-state")).await,
+        submit_redirect(
+            &run.state,
+            &run.redirect_with_state("c", "some-other-state")
+        )
+        .await,
         Err(SubmitError::StateMismatch)
     );
-    let no_code = format!("http://127.0.0.1:{}/callback?state={}", run.ev.port, run.state);
+    let no_code = format!(
+        "http://127.0.0.1:{}/callback?state={}",
+        run.ev.port, run.state
+    );
     assert!(matches!(
         submit_redirect(&run.state, &no_code).await,
         Err(SubmitError::Malformed(_))
@@ -423,10 +485,15 @@ async fn wrong_state_and_malformed_pastes_keep_the_attempt_alive() {
     assert!(status >= 400, "status {status}");
     assert!(!body.contains("Authorization Complete"), "{body}");
 
-    assert!(run.still_pending().await, "bad input must not consume the attempt");
+    assert!(
+        run.still_pending().await,
+        "bad input must not consume the attempt"
+    );
     assert_eq!(run.mock.token_calls(), 0);
 
-    submit_redirect(&run.state, &run.redirect("code-7")).await.expect("the real paste still works");
+    submit_redirect(&run.state, &run.redirect("code-7"))
+        .await
+        .expect("the real paste still works");
     let key = run.key();
     assert_eq!(run.outcome().await, LoginOutcome::Success { key });
 }
@@ -440,9 +507,15 @@ async fn a_pasted_refusal_ends_the_attempt_as_denied() {
         run.ev.port, run.state
     );
     let err = submit_redirect(&run.state, &refusal).await.unwrap_err();
-    assert!(matches!(&err, SubmitError::Denied(m) if m.contains("access_denied")), "{err:?}");
+    assert!(
+        matches!(&err, SubmitError::Denied(m) if m.contains("access_denied")),
+        "{err:?}"
+    );
     let outcome = run.outcome().await;
-    assert!(matches!(&outcome, LoginOutcome::Denied(m) if m.contains("access_denied")), "{outcome:?}");
+    assert!(
+        matches!(&outcome, LoginOutcome::Denied(m) if m.contains("access_denied")),
+        "{outcome:?}"
+    );
     assert_eq!(run.mock.token_calls(), 0);
     assert!(!run.stored_token());
 }
@@ -451,11 +524,19 @@ async fn a_pasted_refusal_ends_the_attempt_as_denied() {
 #[serial]
 async fn a_refusal_on_the_callback_shows_a_failure_page() {
     let mut run = start(TokenMode::Accept, |_| {}).await;
-    let (status, body) =
-        get_page(run.ev.port, &format!("error=access_denied&error_description=nope&state={}", run.state))
-            .await;
+    let (status, body) = get_page(
+        run.ev.port,
+        &format!(
+            "error=access_denied&error_description=nope&state={}",
+            run.state
+        ),
+    )
+    .await;
     assert!(status >= 400, "status {status}");
-    assert!(body.contains("Authorization Failed") && body.contains("access_denied"), "{body}");
+    assert!(
+        body.contains("Authorization Failed") && body.contains("access_denied"),
+        "{body}"
+    );
     assert!(!body.contains("Authorization Complete"), "{body}");
     assert!(matches!(run.outcome().await, LoginOutcome::Denied(_)));
 }
@@ -464,11 +545,19 @@ async fn a_refusal_on_the_callback_shows_a_failure_page() {
 #[serial]
 async fn a_rejected_code_fails_the_paste_and_stores_nothing() {
     let mut run = start(TokenMode::Reject, |_| {}).await;
-    let err = submit_redirect(&run.state, &run.redirect("bad-code")).await.unwrap_err();
+    let err = submit_redirect(&run.state, &run.redirect("bad-code"))
+        .await
+        .unwrap_err();
     assert!(matches!(err, SubmitError::ExchangeFailed(_)), "{err:?}");
-    assert!(matches!(run.outcome().await, LoginOutcome::ExchangeFailed(_)));
+    assert!(matches!(
+        run.outcome().await,
+        LoginOutcome::ExchangeFailed(_)
+    ));
     assert_eq!(run.mock.token_calls(), 1);
-    assert!(!run.stored_token(), "a failed exchange leaves no credentials");
+    assert!(
+        !run.stored_token(),
+        "a failed exchange leaves no credentials"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -478,8 +567,14 @@ async fn a_rejected_code_makes_the_callback_page_report_failure() {
     let (status, body) = get_page(run.ev.port, &format!("code=bad-code&state={}", run.state)).await;
     assert!(status >= 400, "status {status}");
     assert!(body.contains("Authorization Failed"), "{body}");
-    assert!(!body.contains("Authorization Complete"), "the page must not claim success: {body}");
-    assert!(matches!(run.outcome().await, LoginOutcome::ExchangeFailed(_)));
+    assert!(
+        !body.contains("Authorization Complete"),
+        "the page must not claim success: {body}"
+    );
+    assert!(matches!(
+        run.outcome().await,
+        LoginOutcome::ExchangeFailed(_)
+    ));
     assert!(!run.stored_token());
 }
 
@@ -491,7 +586,9 @@ async fn the_success_page_waits_for_the_exchange() {
     let query = format!("code=code-8&state={}", run.state);
     let mut page = tokio::spawn(async move { get_page(port, &query).await });
     assert!(
-        tokio::time::timeout(Duration::from_millis(400), &mut page).await.is_err(),
+        tokio::time::timeout(Duration::from_millis(400), &mut page)
+            .await
+            .is_err(),
         "no page is rendered while the token endpoint is still working"
     );
     run.mock.st.gate.add_permits(1);
@@ -505,7 +602,10 @@ async fn the_success_page_waits_for_the_exchange() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn an_unanswered_attempt_expires_once_and_then_refuses_input() {
-    let mut run = start(TokenMode::Accept, |o| o.timeout = Duration::from_millis(400)).await;
+    let mut run = start(TokenMode::Accept, |o| {
+        o.timeout = Duration::from_millis(400)
+    })
+    .await;
     assert!(run.ev.expires_in <= Duration::from_millis(400));
     assert_eq!(run.outcome().await, LoginOutcome::Expired);
     assert_eq!(
@@ -523,8 +623,13 @@ async fn a_failed_browser_open_does_not_stop_the_flow() {
         o.opener = Some(Arc::new(|_| Err("no display".to_string())));
     })
     .await;
-    assert!(run.log.lock().unwrap().contains(&"event".to_string()), "the URL was surfaced anyway");
-    submit_redirect(&run.state, &run.redirect("code-10")).await.unwrap();
+    assert!(
+        run.log.lock().unwrap().contains(&"event".to_string()),
+        "the URL was surfaced anyway"
+    );
+    submit_redirect(&run.state, &run.redirect("code-10"))
+        .await
+        .unwrap();
     let key = run.key();
     assert_eq!(run.outcome().await, LoginOutcome::Success { key });
 }
@@ -544,7 +649,10 @@ async fn the_event_carries_url_port_and_deadline_and_hides_state_from_debug() {
     );
     assert!(ev.expires_in > Duration::ZERO && ev.expires_in <= Duration::from_secs(30));
     let shown = format!("{ev:?}");
-    assert!(!shown.contains(&run.state) && !shown.contains("code_challenge"), "{shown}");
+    assert!(
+        !shown.contains(&run.state) && !shown.contains("code_challenge"),
+        "{shown}"
+    );
     run.task.abort();
 }
 
@@ -563,16 +671,37 @@ async fn discovery_failure_is_reported_never_resolved_to_no_oauth() {
         seen.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }));
-    let outcome =
-        login_mcp_server("login-no-oauth", &format!("{}/mcp", mock.base), None, opts.clone()).await;
-    assert!(matches!(outcome, LoginOutcome::SetupFailed(_)), "{outcome:?}");
-    assert_eq!(opened.load(Ordering::SeqCst), 0, "no browser for a server that cannot log in");
+    let outcome = login_mcp_server(
+        "login-no-oauth",
+        &format!("{}/mcp", mock.base),
+        None,
+        opts.clone(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, LoginOutcome::SetupFailed(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        opened.load(Ordering::SeqCst),
+        0,
+        "no browser for a server that cannot log in"
+    );
 
     let closed = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap()
     };
-    let outcome = login_mcp_server("login-unreachable", &format!("http://{closed}/mcp"), None, opts).await;
-    assert!(matches!(outcome, LoginOutcome::SetupFailed(_)), "{outcome:?}");
+    let outcome = login_mcp_server(
+        "login-unreachable",
+        &format!("http://{closed}/mcp"),
+        None,
+        opts,
+    )
+    .await;
+    assert!(
+        matches!(outcome, LoginOutcome::SetupFailed(_)),
+        "{outcome:?}"
+    );
     assert_eq!(opened.load(Ordering::SeqCst), 0);
 }

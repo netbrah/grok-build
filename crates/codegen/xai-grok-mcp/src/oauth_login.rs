@@ -7,10 +7,12 @@
 //! [`SubmitError::AlreadyCompleted`]. Neither input returns before the exchange has finished.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
+
+use crate::oauth::{OAuthCallbackPayload, parse_oauth_callback_params};
 
 /// How one login attempt ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +100,9 @@ pub enum PasteError {
     Empty,
     #[error("that is not a redirect URL; expected http://127.0.0.1:{expected_port}/callback?...")]
     NotCallbackUrl { expected_port: u16 },
-    #[error("the redirect URL uses port {got}, but this login is listening on port {expected_port}")]
+    #[error(
+        "the redirect URL uses port {got}, but this login is listening on port {expected_port}"
+    )]
     WrongPort { got: u16, expected_port: u16 },
     /// Looks like the right URL but is cut off; a caller reading lines can keep reading.
     #[error("the redirect URL is incomplete (no `{0}` parameter)")]
@@ -127,9 +131,49 @@ impl std::fmt::Debug for PastedRedirect {
 /// Pure shape check for text pasted from a browser's address bar.
 /// Accepts only `http://127.0.0.1:<expected_port>/callback?...`, tolerating surrounding whitespace,
 /// wrapping quotes or angle brackets, and line wraps inserted by a terminal.
-pub fn parse_pasted_redirect(input: &str, expected_port: u16) -> Result<PastedRedirect, PasteError> {
-    let _ = (input, expected_port);
-    todo!("parse_pasted_redirect")
+pub fn parse_pasted_redirect(
+    input: &str,
+    expected_port: u16,
+) -> Result<PastedRedirect, PasteError> {
+    let cleaned: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>' | '`'))
+        .collect();
+    if cleaned.is_empty() {
+        return Err(PasteError::Empty);
+    }
+    let not_callback = PasteError::NotCallbackUrl { expected_port };
+    let mut url = url::Url::parse(&cleaned).map_err(|_| not_callback.clone())?;
+    if url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/callback"
+    {
+        return Err(not_callback);
+    }
+    let got = url.port_or_known_default().unwrap_or(0);
+    if got != expected_port {
+        return Err(PasteError::WrongPort { got, expected_port });
+    }
+    url.set_fragment(None);
+    let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    if params.contains_key("error") {
+        let message = parse_oauth_callback_params(&params)
+            .err()
+            .unwrap_or_default();
+        return Err(PasteError::OAuthError(message));
+    }
+    if params.get("code").is_none_or(|c| c.is_empty()) {
+        return Err(PasteError::Incomplete("code"));
+    }
+    let Some(state) = params.get("state").filter(|s| !s.is_empty()).cloned() else {
+        return Err(PasteError::Incomplete("state"));
+    };
+    Ok(PastedRedirect {
+        url: url.into(),
+        state,
+    })
 }
 
 /// The OAuth `state` carried by an authorization URL.
@@ -145,15 +189,138 @@ pub fn auth_url_state(auth_url: &str) -> Option<String> {
 /// Returns only after the token exchange has finished. A bad redirect returns an error and keeps the
 /// attempt alive; the first accepted redirect (this or the loopback callback) wins.
 pub async fn submit_redirect(state: &str, redirect_url: &str) -> Result<(), SubmitError> {
-    let _ = (state, redirect_url);
-    todo!("submit_redirect")
+    let slot = {
+        let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        match registry.pending.get(state) {
+            Some(slot) => Arc::clone(slot),
+            None if registry.finished.iter().any(|s| s == state) => {
+                return Err(SubmitError::AlreadyCompleted);
+            }
+            None => return Err(SubmitError::UnknownState),
+        }
+    };
+    let cleaned: String = redirect_url
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let url = url::Url::parse(&cleaned)
+        .map_err(|_| SubmitError::Malformed("the redirect is not a valid URL".to_string()))?;
+    let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    slot.deliver(&params).await
 }
+
+static AUTH_URL_HOOK: LazyLock<Mutex<Option<AuthUrlHook>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Installs the process-wide [`AuthUrlHook`] used by attempts that do not carry their own.
 pub fn set_auth_url_hook(hook: Option<AuthUrlHook>) {
-    let _ = hook;
-    todo!("set_auth_url_hook")
+    *AUTH_URL_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
-#[allow(dead_code)]
-type _Unused = (HashMap<String, String>, VecDeque<String>, LazyLock<()>, Mutex<()>, oneshot::Sender<()>);
+pub(crate) fn process_auth_url_hook() -> Option<AuthUrlHook> {
+    AUTH_URL_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// What one accepted input hands to the attempt.
+pub(crate) enum DeliveryMsg {
+    Code(OAuthCallbackPayload),
+    Denied(String),
+}
+
+/// An accepted input plus the channel the attempt answers on once the exchange is over.
+pub(crate) struct Delivery {
+    pub(crate) msg: DeliveryMsg,
+    pub(crate) reply: oneshot::Sender<Result<(), SubmitError>>,
+}
+
+/// The first-wins slot of one attempt, shared by the loopback handler and [`submit_redirect`].
+pub(crate) struct LoginSlot {
+    state: String,
+    tx: Mutex<Option<oneshot::Sender<Delivery>>>,
+}
+
+impl LoginSlot {
+    /// Validates the redirect parameters against this attempt and, if they are acceptable and nobody
+    /// has won yet, hands them to the attempt and waits for the exchange result. Invalid input is
+    /// rejected without consuming the slot.
+    pub(crate) async fn deliver(
+        &self,
+        params: &HashMap<String, String>,
+    ) -> Result<(), SubmitError> {
+        let msg = if params.contains_key("error") {
+            if params.get("state").map(String::as_str) != Some(self.state.as_str()) {
+                return Err(SubmitError::StateMismatch);
+            }
+            DeliveryMsg::Denied(
+                parse_oauth_callback_params(params)
+                    .err()
+                    .unwrap_or_default(),
+            )
+        } else {
+            let payload = parse_oauth_callback_params(params).map_err(SubmitError::Malformed)?;
+            if payload.state != self.state {
+                return Err(SubmitError::StateMismatch);
+            }
+            DeliveryMsg::Code(payload)
+        };
+        let tx = self
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or(SubmitError::AlreadyCompleted)?;
+        let (reply, reply_rx) = oneshot::channel();
+        tx.send(Delivery { msg, reply })
+            .map_err(|_| SubmitError::AlreadyCompleted)?;
+        reply_rx.await.unwrap_or(Err(SubmitError::AlreadyCompleted))
+    }
+}
+
+const FINISHED_MEMORY: usize = 64;
+
+#[derive(Default)]
+struct Registry {
+    pending: HashMap<String, Arc<LoginSlot>>,
+    /// Recently ended attempts, so a late input reads "already finished" rather than "unknown".
+    finished: VecDeque<String>,
+}
+
+static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
+
+/// Keeps the attempt registered; dropping it moves the state to the finished memory.
+pub(crate) struct PendingLogin {
+    state: String,
+}
+
+impl Drop for PendingLogin {
+    fn drop(&mut self) {
+        let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        registry.pending.remove(&self.state);
+        registry.finished.push_back(std::mem::take(&mut self.state));
+        while registry.finished.len() > FINISHED_MEMORY {
+            registry.finished.pop_front();
+        }
+    }
+}
+
+pub(crate) fn register(state: &str) -> (Arc<LoginSlot>, PendingLogin, oneshot::Receiver<Delivery>) {
+    let (tx, rx) = oneshot::channel();
+    let slot = Arc::new(LoginSlot {
+        state: state.to_string(),
+        tx: Mutex::new(Some(tx)),
+    });
+    REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending
+        .insert(state.to_string(), Arc::clone(&slot));
+    (
+        slot,
+        PendingLogin {
+            state: state.to_string(),
+        },
+        rx,
+    )
+}
