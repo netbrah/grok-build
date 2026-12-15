@@ -1083,6 +1083,27 @@ mod tests {
         assert!(f.footer_keys().contains(&"l hide link"));
     }
 
+    #[test]
+    fn a_quoted_or_bracketed_paste_is_cleaned_like_the_cli() {
+        for paste in [
+            format!("\"{GOOD}\""),
+            format!("<{GOOD}>"),
+            format!("`{GOOD}`"),
+            format!("'{GOOD}'"),
+            format!("\u{1b}[200~{GOOD}\u{1b}[201~"),
+        ] {
+            assert_eq!(classify_paste(&paste, 41234), Ok(GOOD.to_string()), "{paste:?}");
+        }
+    }
+
+    #[test]
+    fn a_paste_while_the_browser_is_finishing_shows_checking() {
+        let mut f = form();
+        f.apply_submit_result(Err((McpAuthSubmitErrorKind::InProgress, "that sign-in is still being checked".into())));
+        assert_eq!(f.phase, McpAuthPastePhase::Checking);
+        assert_eq!(f.notice, None);
+    }
+
     // ── every state on one 80x24 screen ──
 
     fn states() -> Vec<(&'static str, McpAuthPasteState)> {
