@@ -737,7 +737,12 @@ impl SessionHandle {
         }
         rx.await.unwrap_or_default()
     }
-    pub(crate) async fn mcp_auth_trigger(&self, server_name: String) -> Result<(), String> {
+    /// Run the OAuth login for `server_name`. `Ok` carries the credential-store key once tokens are stored.
+    pub(crate) async fn mcp_auth_trigger(
+        &self,
+        server_name: String,
+    ) -> Result<Option<String>, crate::extensions::mcp::McpAuthTriggerFailure> {
+        use crate::extensions::mcp::McpAuthTriggerFailure;
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
@@ -747,10 +752,10 @@ impl SessionHandle {
             })
             .is_err()
         {
-            return Err("session closed".to_string());
+            return Err(McpAuthTriggerFailure::Failed("session closed".to_string()));
         }
         rx.await
-            .unwrap_or_else(|_| Err("session closed".to_string()))
+            .unwrap_or_else(|_| Err(McpAuthTriggerFailure::Failed("session closed".to_string())))
     }
     /// Feed a pasted OAuth redirect (`x.ai/mcp/auth_submit`) to the pending login it belongs to.
     pub(crate) async fn mcp_auth_submit(

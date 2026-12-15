@@ -161,7 +161,78 @@ impl SessionActor {
     /// Handle explicit auth trigger from the client (x.ai/mcp/auth_trigger).
     ///
     /// Runs force_reauth (browser flow), then re-initializes the server and registers its tools.
-    pub(super) async fn handle_mcp_auth_trigger(&self, server_name: &str) -> Result<(), String> {
+    /// Forwards the login's x.ai/mcp/auth_url push for this session while the flow runs, then reports a typed
+    /// outcome: the credential key on success, an expiry once the login deadline has passed, a failure otherwise.
+    pub(super) async fn handle_mcp_auth_trigger(
+        &self,
+        server_name: &str,
+    ) -> Result<Option<String>, crate::extensions::mcp::McpAuthTriggerFailure> {
+        let deadline = std::rc::Rc::new(std::cell::Cell::new(None::<u64>));
+        let mut events = crate::extensions::mcp::subscribe_auth_url_events();
+        let forwarder = {
+            let gateway = self.notifications.gateway.clone();
+            let session_id = self.session_info.id.0.to_string();
+            let server = server_name.to_string();
+            let deadline = std::rc::Rc::clone(&deadline);
+            tokio::task::spawn_local(async move {
+                use tokio::sync::broadcast::error::RecvError;
+                loop {
+                    let event = match events.recv().await {
+                        Ok(event) => event,
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    };
+                    if event.server != server {
+                        continue;
+                    }
+                    let payload =
+                        crate::extensions::mcp::auth_url_notification(&session_id, &event);
+                    deadline.set(Some(payload.deadline_unix_ms));
+                    if let Ok(params) = serde_json::value::to_raw_value(&payload) {
+                        gateway.forward_fire_and_forget(acp::ExtNotification::new(
+                            crate::extensions::mcp::mcp_methods::AUTH_URL,
+                            params.into(),
+                        ));
+                    }
+                }
+            })
+        };
+        let result = self.run_mcp_auth_trigger(server_name).await;
+        forwarder.abort();
+        match result {
+            Ok(()) => Ok(self.mcp_credential_key(server_name).await),
+            Err(e) => Err(crate::extensions::mcp::classify_auth_trigger_failure(
+                e,
+                deadline.get(),
+                crate::extensions::mcp::unix_ms(std::time::SystemTime::now()),
+            )),
+        }
+    }
+
+    /// The credential-store key (server:url) an HTTP/SSE server's token is stored under.
+    async fn mcp_credential_key(&self, server_name: &str) -> Option<String> {
+        let state = self.mcp_state.lock().await;
+        let url = state.configs.iter().find_map(|c| match c {
+            acp::McpServer::Http(h)
+                if crate::session::mcp_servers::mcp_server_name(c) == server_name =>
+            {
+                Some(h.url.clone())
+            }
+            acp::McpServer::Sse(s)
+                if crate::session::mcp_servers::mcp_server_name(c) == server_name =>
+            {
+                Some(s.url.clone())
+            }
+            _ => None,
+        })?;
+        let url = url::Url::parse(&url).ok()?;
+        Some(xai_grok_mcp::credentials::McpCredentialStore::key(
+            server_name,
+            &url,
+        ))
+    }
+
+    async fn run_mcp_auth_trigger(&self, server_name: &str) -> Result<(), String> {
         self.wait_for_server_settled(server_name).await;
         let existing_client = {
             let state = self.mcp_state.lock().await;

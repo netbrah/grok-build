@@ -1736,13 +1736,107 @@ async fn handle_auth_submit(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
     to_ext_response(Ok(McpAuthSubmitResponse::from_result(result)))
 }
 
-/// Feed a pasted redirect URL to the pending login whose OAuth `state` it carries.
+/// Feed a pasted redirect URL to the pending login whose OAuth state it carries.
+/// Returns after the token exchange. Error messages are the login registry's own, scrubbed of the code and state.
 pub(crate) async fn submit_pasted_redirect(redirect_url: &str) -> Result<(), McpAuthSubmitError> {
-    let _ = redirect_url;
-    Err(McpAuthSubmitError {
-        kind: McpAuthSubmitErrorKind::Other,
-        message: "pasting a sign-in redirect is not available in this build".to_string(),
-    })
+    use xai_grok_mcp::oauth::SubmitError;
+    let invalid = |message: &str| McpAuthSubmitError {
+        kind: McpAuthSubmitErrorKind::InvalidRedirect,
+        message: message.to_string(),
+    };
+    let cleaned: String = redirect_url
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let url = url::Url::parse(&cleaned).map_err(|_| invalid("the redirect is not a valid URL"))?;
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+    };
+    let (state, code) = (param("state"), param("code"));
+    if state.is_empty() {
+        return Err(invalid(
+            "the redirect URL is incomplete (no state parameter)",
+        ));
+    }
+    xai_grok_mcp::oauth::submit_redirect(&state, &cleaned)
+        .await
+        .map_err(|e| {
+            let kind = match e {
+                SubmitError::UnknownState | SubmitError::StateMismatch => {
+                    McpAuthSubmitErrorKind::UnknownAttempt
+                }
+                SubmitError::Malformed(_) => McpAuthSubmitErrorKind::InvalidRedirect,
+                SubmitError::AlreadyCompleted => McpAuthSubmitErrorKind::AlreadyCompleted,
+                SubmitError::Denied(_) => McpAuthSubmitErrorKind::Denied,
+                SubmitError::ExchangeFailed(_) => McpAuthSubmitErrorKind::ExchangeFailed,
+            };
+            McpAuthSubmitError {
+                kind,
+                message: scrub_secrets(&e.to_string(), &[&state, &code]),
+            }
+        })
+}
+
+/// Every login's auth-URL event, fanned out to the sessions waiting on an auth_trigger.
+/// First use installs the process-wide hook, so the flow hands its URL to the UI instead of only to the log.
+static AUTH_URL_EVENTS: std::sync::LazyLock<
+    tokio::sync::broadcast::Sender<xai_grok_mcp::oauth::AuthUrlEvent>,
+> = std::sync::LazyLock::new(|| {
+    let (tx, _) = tokio::sync::broadcast::channel(16);
+    let hook_tx = tx.clone();
+    xai_grok_mcp::oauth::set_auth_url_hook(Some(Arc::new(
+        move |event: &xai_grok_mcp::oauth::AuthUrlEvent| {
+            let _ = hook_tx.send(event.clone());
+        },
+    )));
+    tx
+});
+
+pub(crate) fn subscribe_auth_url_events()
+-> tokio::sync::broadcast::Receiver<xai_grok_mcp::oauth::AuthUrlEvent> {
+    AUTH_URL_EVENTS.subscribe()
+}
+
+pub(crate) fn auth_url_notification(
+    session_id: &str,
+    event: &xai_grok_mcp::oauth::AuthUrlEvent,
+) -> McpAuthUrlNotification {
+    McpAuthUrlNotification {
+        session_id: session_id.to_string(),
+        server_name: event.server.clone(),
+        authorize_url: event.auth_url.clone(),
+        callback_port: event.port,
+        deadline_unix_ms: unix_ms(event.deadline),
+    }
+}
+
+pub(crate) fn unix_ms(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// How an auth_trigger that stored no credentials ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAuthTriggerFailure {
+    /// The login's deadline passed; the client says "press i again".
+    Expired(String),
+    Failed(String),
+}
+
+/// A failed trigger whose login deadline (from its auth_url event) has passed is an expiry.
+pub(crate) fn classify_auth_trigger_failure(
+    error: String,
+    deadline_unix_ms: Option<u64>,
+    now_unix_ms: u64,
+) -> McpAuthTriggerFailure {
+    match deadline_unix_ms {
+        Some(deadline) if now_unix_ms >= deadline => McpAuthTriggerFailure::Expired(error),
+        _ => McpAuthTriggerFailure::Failed(error),
+    }
 }
 
 async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
@@ -1785,13 +1879,22 @@ async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
         }
     }
     match handle.mcp_auth_trigger(req.server_name).await {
-        Ok(()) => to_ext_response(Ok(McpAuthTriggerResponse {
+        Ok(key) => to_ext_response(Ok(McpAuthTriggerResponse {
             status: "authenticated",
             setup: None,
             error: None,
-            key: None,
+            key,
         })),
-        Err(e) => {
+        Err(McpAuthTriggerFailure::Expired(e)) => {
+            tracing::info!(%e, "MCP auth trigger expired");
+            to_ext_response(Ok(McpAuthTriggerResponse {
+                status: "expired",
+                setup: None,
+                error: Some(e),
+                key: None,
+            }))
+        }
+        Err(McpAuthTriggerFailure::Failed(e)) => {
             tracing::warn!(%e, "MCP auth trigger failed");
             to_ext_response(Ok(McpAuthTriggerResponse {
                 status: "failed",
