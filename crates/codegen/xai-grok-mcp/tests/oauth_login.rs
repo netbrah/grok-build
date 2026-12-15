@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use xai_grok_mcp::credentials::McpCredentialStore;
 use xai_grok_mcp::oauth::{
     AuthUrlEvent, LoginOpts, LoginOutcome, PasteError, SubmitError, auth_url_state, cancel_login,
-    login_mcp_server, parse_pasted_redirect, submit_redirect,
+    login_mcp_server, parse_pasted_redirect, set_wait_hook, submit_redirect,
 };
 use xai_grok_mcp::oauth_config::McpOAuthConfig;
 use xai_grok_mcp::rmcp;
@@ -1392,5 +1392,61 @@ async fn a_login_lock_that_cannot_be_opened_fails_closed() {
             assert!(cancel_login(name).await);
             panic!("the login went on without its lock");
         }
+    }
+}
+
+// ---------------------------------------------------------------- the process wait hook
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_process_wait_hook_hears_a_login_that_has_to_wait_unless_it_carries_its_own() {
+    let mut run = start(TokenMode::Accept, |_| {}).await;
+    let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&heard);
+    set_wait_hook(Some(Arc::new(move |server| {
+        sink.lock().unwrap().push(server.to_string());
+    })));
+
+    // A login that carries no hook of its own is reported to the process hook.
+    let (tx, _rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let plain = {
+        let (n, u, o) = (run.name.clone(), run.url.clone(), quiet_opts(tx));
+        tokio::spawn(async move { login_mcp_server(&n, &u, None, o).await })
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(*heard.lock().unwrap(), vec![run.name.clone()]);
+
+    // One with its own on_wait uses that, and the process hook stays quiet.
+    let own = Arc::new(AtomicUsize::new(0));
+    let (tx, _rx2) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let mut opts = quiet_opts(tx);
+    let seen = Arc::clone(&own);
+    opts.on_wait = Some(Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+    let careful = {
+        let (n, u) = (run.name.clone(), run.url.clone());
+        tokio::spawn(async move { login_mcp_server(&n, &u, None, opts).await })
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(own.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        heard.lock().unwrap().len(),
+        1,
+        "the process hook heard only the plain login"
+    );
+
+    set_wait_hook(None);
+    // Stop the three logins in turn; each hands the lock to the next waiter.
+    assert!(cancel_login(&run.name).await);
+    assert_eq!(run.outcome().await, LoginOutcome::Cancelled);
+    for waiter in [plain, careful] {
+        for _ in 0..100 {
+            if cancel_login(&run.name).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), waiter).await;
     }
 }

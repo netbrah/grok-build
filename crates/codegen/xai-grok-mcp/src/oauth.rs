@@ -7,8 +7,8 @@ use tokio::sync::{Mutex, oneshot, watch};
 use crate::oauth_config::McpOAuthConfig;
 pub use crate::oauth_login::{
     AuthUrlEvent, AuthUrlHook, BrowserOpener, LoginOpts, LoginOutcome, PasteError, PastedRedirect,
-    SubmitError, auth_url_state, cancel_login, parse_pasted_redirect, set_auth_url_hook,
-    submit_redirect,
+    ProcessWaitHook, SubmitError, auth_url_state, cancel_login, parse_pasted_redirect,
+    set_auth_url_hook, set_wait_hook, submit_redirect,
 };
 use crate::rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource,
@@ -190,6 +190,19 @@ static IN_FLIGHT_AUTH: std::sync::LazyLock<Mutex<HashMap<String, InFlightEntry>>
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Red stub: the same result with the reason still only as text.
+pub(crate) async fn authenticate_mcp_server_dedup_typed(
+    server_name: &str,
+    server_url: &str,
+    auth_manager: &Arc<Mutex<AuthorizationManager>>,
+    byo_config: Option<&McpOAuthConfig>,
+    force: bool,
+) -> Result<(), LoginOutcome> {
+    authenticate_mcp_server_dedup(server_name, server_url, auth_manager, byo_config, force)
+        .await
+        .map_err(LoginOutcome::SetupFailed)
+}
 
 pub(crate) async fn authenticate_mcp_server_dedup(
     server_name: &str,
