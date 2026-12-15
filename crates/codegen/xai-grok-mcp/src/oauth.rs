@@ -728,7 +728,7 @@ async fn run_login_attempt(
     let poll_store = wait_for_disk_token(
         server_name.to_string(),
         server_url.to_string(),
-        token_before,
+        token_before.clone(),
         opts.poll_interval,
     );
 
@@ -740,6 +740,7 @@ async fn run_login_attempt(
         &mut delivery_rx,
         poll_store,
         deadline,
+        token_before.as_deref(),
     )
     .await;
     let _ = pending_authorizations.delete(&state).await;
@@ -762,6 +763,7 @@ async fn decide_login(
     delivery_rx: &mut oneshot::Receiver<crate::oauth_login::Delivery>,
     poll_store: impl std::future::Future<Output = ()>,
     deadline: tokio::time::Instant,
+    token_before: Option<&str>,
 ) -> LoginOutcome {
     use crate::oauth_login::{Delivery, DeliveryMsg};
 
@@ -840,15 +842,41 @@ async fn decide_login(
             };
         }
         Ok(Err(e)) => format!("Token exchange failed: {e}"),
-        Err(_) if deadline_bound => return expire_claimed(reply, server_name),
-        Err(_) => format!(
-            "Token exchange timed out after {}s",
-            EXCHANGE_TIMEOUT.as_secs()
-        ),
+        Err(_) => {
+            // The abandoned exchange may have a token save running that cannot be cancelled. Let it
+            // finish and report what is on disk, so the outcome never disagrees with the store.
+            if tokens_landed(server_name, server_url, token_before).await {
+                tracing::info!(
+                    server = server_name,
+                    "A token save outlived the timeout and landed"
+                );
+                let _ = reply.send(Ok(()));
+                return LoginOutcome::Success {
+                    key: credential_key(server_name, server_url),
+                };
+            }
+            if deadline_bound {
+                return expire_claimed(reply, server_name);
+            }
+            format!(
+                "Token exchange timed out after {}s",
+                EXCHANGE_TIMEOUT.as_secs()
+            )
+        }
     };
     tracing::warn!(server = server_name, "MCP OAuth token exchange failed");
     let _ = reply.send(Err(SubmitError::ExchangeFailed(failure.clone())));
     LoginOutcome::ExchangeFailed(failure)
+}
+
+/// How long a timed-out exchange waits for a token save that had already started.
+const SAVE_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// After a timeout: waits for any running token save, then says whether new tokens are on disk.
+async fn tokens_landed(server_name: &str, server_url: &str, token_before: Option<&str>) -> bool {
+    crate::credentials::wait_for_saves(SAVE_SETTLE).await;
+    let after = stored_access_token(server_name, server_url).await;
+    after.is_some() && after.as_deref() != token_before
 }
 
 /// The deadline passed while a claimed code was (or was about to be) exchanged: the claimant is told,

@@ -313,6 +313,43 @@ impl McpCredentialStoreAdapter {
     }
 }
 
+/// Token saves that have started and not yet finished. A save runs on a blocking thread and cannot be
+/// cancelled, so a caller that gives up on an exchange waits for these before judging what is on disk.
+static SAVES_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SAVES_SETTLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+struct SaveInFlight;
+
+impl SaveInFlight {
+    fn enter() -> Self {
+        SAVES_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SaveInFlight {
+    fn drop(&mut self) {
+        SAVES_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        SAVES_SETTLED.notify_waiters();
+    }
+}
+
+/// Waits (bounded) until no token save is running. False when the wait ran out.
+pub(crate) async fn wait_for_saves(limit: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let settled = SAVES_SETTLED.notified();
+        tokio::pin!(settled);
+        settled.as_mut().enable();
+        if SAVES_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return true;
+        }
+        if tokio::time::timeout_at(deadline, settled).await.is_err() {
+            return false;
+        }
+    }
+}
+
 /// Test hook: holds the token save of one server back, like a slow disk.
 #[cfg(test)]
 pub(crate) static SAVE_DELAY: std::sync::Mutex<Option<(String, std::time::Duration)>> =
@@ -347,7 +384,9 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
     ) -> std::result::Result<(), rmcp::transport::auth::AuthError> {
         let name = self.server_name.clone();
         let url = self.server_url.clone();
+        let in_flight = SaveInFlight::enter();
         tokio::task::spawn_blocking(move || {
+            let _in_flight = in_flight;
             #[cfg(test)]
             if let Some((held, delay)) = SAVE_DELAY.lock().unwrap().clone()
                 && held == name
