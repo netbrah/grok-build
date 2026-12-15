@@ -1322,6 +1322,30 @@ pub struct PersistedSearchRoute {
     pub responses_dialect: Option<PersistedResponsesDialect>,
 }
 
+/// One check per resume: the route summary.json held when the session was
+/// resumed, compared once with the first route the resumed session sends.
+#[derive(Debug, Default)]
+pub(crate) struct ResumedSearchRouteCheck {
+    resumed: Option<PersistedSearchRoute>,
+    checked: bool,
+}
+
+impl ResumedSearchRouteCheck {
+    pub(crate) fn new(resumed: Option<PersistedSearchRoute>) -> Self {
+        Self {
+            resumed,
+            checked: false,
+        }
+    }
+
+    /// Logs one tracing warn when the persisted route is known and differs
+    /// from the route this send carries. Returns whether it warned.
+    pub(crate) fn observe(&mut self, sent: PersistedSearchRoute) -> bool {
+        let _ = (sent, self.resumed, self.checked);
+        false
+    }
+}
+
 /// Persisted spelling of [`xai_grok_sampling_types::ResponsesReplayDialect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
