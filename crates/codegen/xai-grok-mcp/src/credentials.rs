@@ -116,6 +116,14 @@ impl McpCredentialStore {
     }
 
     fn locked_mutate_and_save(&mut self, mutate: &dyn Fn(&mut Self)) -> Result<()> {
+        self.locked_mutate_and_save_gated(mutate, None)
+    }
+
+    fn locked_mutate_and_save_gated(
+        &mut self,
+        mutate: &dyn Fn(&mut Self),
+        gate: Option<&CommitGate>,
+    ) -> Result<()> {
         let path = Self::default_path().ok_or_else(|| {
             McpCredentialError::Other("no user grok home (set $GROK_HOME or $HOME)".into())
         })?;
@@ -123,13 +131,13 @@ impl McpCredentialStore {
             Some(_lock) => {
                 let mut fresh = Self::load_from(&path).unwrap_or_default();
                 mutate(&mut fresh);
-                fresh.save_to(&path)?;
+                fresh.save_to_gated(&path, gate)?;
                 *self = fresh;
                 Ok(())
             }
             None => {
                 mutate(self);
-                self.save_to(&path)
+                self.save_to_gated(&path, gate)
             }
         }
     }
@@ -156,7 +164,11 @@ impl McpCredentialStore {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        write_owner_only_atomic(path, &serde_json::to_string_pretty(self)?)
+        self.save_to_gated(path, None)
+    }
+
+    fn save_to_gated(&self, path: &Path, gate: Option<&CommitGate>) -> Result<()> {
+        write_owner_only_atomic(path, &serde_json::to_string_pretty(self)?, gate)
     }
 
     pub fn get(
@@ -260,13 +272,21 @@ fn acquire_store_lock(store_path: &Path) -> Option<std::fs::File> {
 }
 
 /// Config URLs can embed secrets. Written through a `GROK_HOME`-overlay link, like `auth.json`.
-fn write_owner_only_atomic(path: &Path, content: &str) -> Result<()> {
+fn write_owner_only_atomic(path: &Path, content: &str, gate: Option<&CommitGate>) -> Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
     std::fs::create_dir_all(parent)?;
-    xai_grok_config::fs_atomic::write_user_file_atomically(path, content, Some(0o600))?;
+    match gate {
+        None => xai_grok_config::fs_atomic::write_user_file_atomically(path, content, Some(0o600))?,
+        Some(gate) => xai_grok_config::fs_atomic::write_user_file_atomically_gated(
+            path,
+            content,
+            Some(0o600),
+            |rename| gate.commit(rename),
+        )?,
+    }
     Ok(())
 }
 
@@ -313,6 +333,102 @@ impl McpCredentialStoreAdapter {
     }
 }
 
+/// Decides whether a token save may still land. A login's deadline and its token save race for it:
+/// the save renames its temp file into place under the gate's lock, and the deadline marks the gate
+/// expired under the same lock. Whichever gets there first wins, so the outcome the attempt reports
+/// matches the disk exactly: expired means nothing was written, and a save that won is on disk.
+pub(crate) struct CommitGate {
+    // Read only by the test hook SAVE_DELAY, which delays a save per server inside commit; release
+    // builds never read it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    server: String,
+    state: std::sync::Mutex<GateState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateState {
+    Open,
+    Committed,
+    Expired,
+}
+
+impl CommitGate {
+    pub(crate) fn new(server: &str) -> Arc<Self> {
+        Arc::new(Self {
+            server: server.to_string(),
+            state: std::sync::Mutex::new(GateState::Open),
+        })
+    }
+
+    /// The deadline's side. True: expired, nothing of this attempt will land. False: a save already
+    /// committed its tokens.
+    pub(crate) fn expire(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state == GateState::Committed {
+            return false;
+        }
+        *state = GateState::Expired;
+        true
+    }
+
+    /// The save's side: runs the rename (the publish step) unless the gate has expired.
+    fn commit(&self, rename: &dyn Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some((held, delay)) = SAVE_DELAY.lock().unwrap().clone()
+            && held == self.server
+        {
+            std::thread::sleep(delay);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *state == GateState::Expired {
+            return Err(std::io::Error::other(
+                "the login expired before its tokens were saved",
+            ));
+        }
+        rename()?;
+        *state = GateState::Committed;
+        Ok(())
+    }
+}
+
+tokio::task_local! {
+    /// The gate of the login exchange running on this task. rmcp awaits the credential store's save
+    /// inside that exchange, so a save made there is the login's own; a save from any other task (a
+    /// background refresh) finds no gate and neither commits nor is blocked by it.
+    pub(crate) static LOGIN_COMMIT_GATE: Arc<CommitGate>;
+}
+
+impl McpCredentialStore {
+    /// [Self::insert_and_save], but the write lands only if the gate still allows it.
+    pub(crate) fn insert_and_save_gated(
+        &mut self,
+        server_name: &str,
+        server_url: &url::Url,
+        creds: rmcp::transport::auth::StoredCredentials,
+        gate: Option<&CommitGate>,
+    ) -> Result<()> {
+        let key = Self::key(server_name, server_url);
+        self.locked_mutate_and_save_gated(
+            &move |store: &mut Self| {
+                if disk_entry_is_newer(store.entries.get(&key), &creds) {
+                    tracing::info!(
+                        key = key.as_str(),
+                        "mcp credentials: skipping stale save (disk entry is newer)"
+                    );
+                    return;
+                }
+                store.entries.insert(key.clone(), creds.clone());
+            },
+            gate,
+        )
+    }
+}
+
+/// Test hook: holds the token save of one server back, like a slow disk.
+#[cfg(test)]
+pub(crate) static SAVE_DELAY: std::sync::Mutex<Option<(String, std::time::Duration)>> =
+    std::sync::Mutex::new(None);
+
 #[async_trait::async_trait]
 impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
     async fn load(
@@ -342,10 +458,11 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
     ) -> std::result::Result<(), rmcp::transport::auth::AuthError> {
         let name = self.server_name.clone();
         let url = self.server_url.clone();
+        let gate = LOGIN_COMMIT_GATE.try_with(Arc::clone).ok();
         tokio::task::spawn_blocking(move || {
             let mut store = McpCredentialStore::load_default().unwrap_or_default();
             store
-                .insert_and_save(&name, &url, credentials)
+                .insert_and_save_gated(&name, &url, credentials, gate.as_deref())
                 .map_err(|e| rmcp::transport::auth::AuthError::InternalError(e.to_string()))
         })
         .await
@@ -589,5 +706,39 @@ mod tests {
         assert!(!mcp_refresh_failure_is_transient(
             &AuthError::AuthorizationRequired
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn expiring_the_gate_never_waits_on_the_store_file_lock() {
+        crate::isolate_grok_home_for_tests();
+        let path = McpCredentialStore::default_path().expect("an isolated home");
+        let lock = acquire_store_lock(&path).expect("the store lock");
+        let url = url::Url::parse("http://127.0.0.1:1/mcp").unwrap();
+        let gate = CommitGate::new("lock-order");
+        let saver = {
+            let gate = Arc::clone(&gate);
+            let url = url.clone();
+            std::thread::spawn(move || {
+                let mut store = McpCredentialStore::default();
+                store.insert_and_save_gated("lock-order", &url, test_stored_creds("c"), Some(&gate))
+            })
+        };
+        // The save is now blocked on the store lock, which this test holds.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        assert!(gate.expire(), "nothing committed");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "the deadline's side must not take the store lock"
+        );
+        drop(lock);
+        assert!(
+            saver.join().unwrap().is_err(),
+            "the save finds the gate expired"
+        );
+        let stored = McpCredentialStore::load_default().unwrap_or_default();
+        assert!(stored.get("lock-order", &url).is_none());
     }
 }
