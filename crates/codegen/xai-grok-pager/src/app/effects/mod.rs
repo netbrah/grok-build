@@ -2478,7 +2478,7 @@ pub(crate) fn execute(
                     }
                 });
         }
-        Effect::McpAuthSubmit { agent_id, session_id, server_name, redirect_url } => {
+        Effect::McpAuthSubmit { agent_id, session_id, server_name, redirect_url, attempt } => {
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
@@ -2499,6 +2499,7 @@ pub(crate) fn execute(
                     TaskResult::McpAuthSubmitDone {
                         agent_id,
                         server_name,
+                        attempt,
                         result,
                     }
                 });
