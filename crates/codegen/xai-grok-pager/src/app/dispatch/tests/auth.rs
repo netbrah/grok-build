@@ -1338,7 +1338,8 @@ fn mcp_auth_a_superseded_failure_with_mcps_closed_is_logged_once_and_never_toast
 #[test]
 fn mcp_auth_a_pastes_reply_after_b_started_never_touches_bs_box() {
     use crate::views::mcp_auth_paste::{LoginNotice, McpAuthPastePhase, McpAuthSubmitErrorKind};
-    let replies: [Result<(), (McpAuthSubmitErrorKind, String)>; 3] = [
+    let replies: [Result<(), (McpAuthSubmitErrorKind, String)>; 4] = [
+        Err((McpAuthSubmitErrorKind::AlreadyCompleted, "that sign-in already finished".into())),
         Err((McpAuthSubmitErrorKind::InvalidRedirect, "the redirect URL is incomplete".into())),
         Err((McpAuthSubmitErrorKind::Other, "sign-in submit failed".into())),
         Ok(()),
