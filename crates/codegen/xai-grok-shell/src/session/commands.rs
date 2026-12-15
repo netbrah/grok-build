@@ -737,7 +737,8 @@ pub enum SessionCommand {
     },
     McpAuthTrigger {
         server_name: String,
-        respond_to: oneshot::Sender<Result<(), String>>,
+        respond_to:
+            oneshot::Sender<Result<Option<String>, crate::extensions::mcp::McpAuthTriggerFailure>>,
     },
     McpAuthSubmit {
         server_name: String,
