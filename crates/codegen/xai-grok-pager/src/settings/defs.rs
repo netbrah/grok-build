@@ -1655,6 +1655,12 @@ pub(crate) fn native_selection_description(
         T::VsCode if mac_host => {
             with_tail!("press Ctrl+R in scrollback to release the mouse first (VS Code on macOS has no drag modifier by default; native copy).")
         }
+        T::Unknown => concat!(
+            "How long in-app selection stays on screen and what double-click does (fold vs. select & copy a word). ",
+            "For your terminal or multiplexer's own selection (native copy): ",
+            unknown_brand_selection_hint!(),
+            "."
+        ),
         _ => with_tail!("hold Shift while dragging (native copy)."),
     }
 }
