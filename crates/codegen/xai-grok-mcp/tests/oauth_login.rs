@@ -469,7 +469,7 @@ async fn a_second_input_during_the_exchange_loses_cleanly() {
 
     assert_eq!(
         submit_redirect(&run.state, &run.redirect("code-5")).await,
-        Err(SubmitError::AlreadyCompleted)
+        Err(SubmitError::InProgress)
     );
     let (status, body) = get_page(run.ev.port, &format!("code=code-6&state={}", run.state)).await;
     assert!(status >= 400, "status {status}");
@@ -1285,4 +1285,112 @@ async fn a_failed_browser_open_never_writes_the_state_to_the_logs() {
     );
     assert!(!logs.contains(&state), "the state reached the logs: {logs}");
     assert!(!logs.contains("state="), "{logs}");
+}
+
+// ---------------------------------------------------------------- closed reasons, setup under the deadline, the lock fails closed
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_late_paste_after_an_aborted_attempt_reads_as_an_older_attempt() {
+    let mut run = start(TokenMode::Accept, |_| {}).await;
+    run.task.abort();
+    let _ = (&mut run.task).await;
+    assert_eq!(
+        submit_redirect(&run.state, &run.redirect("late")).await,
+        Err(SubmitError::UnknownState),
+        "an attempt that was dropped before it decided is not a win"
+    );
+    assert_eq!(run.mock.token_calls(), 0);
+}
+
+#[test]
+fn copy_says_an_exchange_in_progress_is_being_checked() {
+    use xai_grok_mcp::oauth_login::copy;
+    assert_eq!(copy::submit_error(&SubmitError::InProgress), copy::CHECKING);
+    assert_eq!(
+        copy::submit_error_in_tui(&SubmitError::InProgress),
+        copy::CHECKING
+    );
+    assert!(copy::CHECKING.contains("heck"), "{}", copy::CHECKING);
+    assert_ne!(copy::CHECKING, copy::ALREADY_SIGNED_IN);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_forced_login_stops_an_attempt_that_is_still_in_discovery() {
+    xai_grok_mcp::isolate_grok_home_for_tests();
+    let mock = spawn_mock(true, TokenMode::Accept).await;
+    mock.delay_discovery(6000);
+    let url = format!("{}/mcp", mock.base);
+    let name = "setup-force-srv";
+    let (tx, _rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let first = {
+        let (u, o) = (url.clone(), quiet_opts(tx));
+        tokio::spawn(async move { login_mcp_server(name, &u, None, o).await })
+    };
+    // It holds the login lock and has not registered anything yet.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        cancel_login(name).await,
+        "a forced login finds the attempt that holds the lock"
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(3), first)
+        .await
+        .expect("the attempt stops at once, not after its discovery")
+        .unwrap();
+    assert_eq!(outcome, LoginOutcome::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_deadline_covers_discovery_and_registration() {
+    xai_grok_mcp::isolate_grok_home_for_tests();
+    let mock = spawn_mock(true, TokenMode::Accept).await;
+    mock.delay_discovery(6000);
+    let url = format!("{}/mcp", mock.base);
+    let name = "setup-deadline-srv";
+    let (tx, _rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let mut opts = quiet_opts(tx);
+    opts.timeout = Duration::from_millis(700);
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        login_mcp_server(name, &url, None, opts),
+    )
+    .await
+    .expect("the single deadline also bounds the setup");
+    assert_eq!(outcome, LoginOutcome::Expired);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_login_lock_that_cannot_be_opened_fails_closed() {
+    xai_grok_mcp::isolate_grok_home_for_tests();
+    let mock = spawn_mock(true, TokenMode::Accept).await;
+    let url = format!("{}/mcp", mock.base);
+    let name = "lock-dir-srv";
+    let home = xai_grok_config::user_grok_home().expect("an isolated home");
+    // A directory where the lock file should be: the open fails.
+    std::fs::create_dir_all(home.join(format!("mcp_auth_{name}.lock"))).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let opts = quiet_opts(tx);
+    let mut login = {
+        let u = url.clone();
+        tokio::spawn(async move { login_mcp_server(name, &u, None, opts).await })
+    };
+    match tokio::time::timeout(Duration::from_secs(3), &mut login).await {
+        Ok(outcome) => {
+            let outcome = outcome.unwrap();
+            assert!(
+                matches!(outcome, LoginOutcome::SetupFailed(_)),
+                "{outcome:?}"
+            );
+        }
+        Err(_) => {
+            assert!(cancel_login(name).await);
+            panic!("the login went on without its lock");
+        }
+    }
 }

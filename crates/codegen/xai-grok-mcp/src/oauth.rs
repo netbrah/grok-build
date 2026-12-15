@@ -29,6 +29,20 @@ pub const BROWSER_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_
 const AUTH_LOCK_WAIT: std::time::Duration =
     BROWSER_AUTH_TIMEOUT.saturating_add(std::time::Duration::from_secs(60));
 
+/// Test hook: shortens how long a login waits for another one's lock.
+#[cfg(all(test, unix))]
+pub(crate) static AUTH_LOCK_WAIT_OVERRIDE: std::sync::Mutex<Option<std::time::Duration>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+fn auth_lock_wait() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(wait) = *AUTH_LOCK_WAIT_OVERRIDE.lock().unwrap() {
+        return wait;
+    }
+    AUTH_LOCK_WAIT
+}
+
 /// rmcp's discovery client has no request timeout; a hung authorization server would otherwise wedge the flow and the manager lock.
 pub(crate) const OAUTH_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -276,7 +290,7 @@ async fn lock_auth(
     let locked = tokio::task::spawn_blocking(move || {
         use std::os::unix::io::AsRawFd;
         let fd = lock_file.as_raw_fd();
-        let deadline = std::time::Instant::now() + AUTH_LOCK_WAIT;
+        let deadline = std::time::Instant::now() + auth_lock_wait();
         let mut announced = false;
         loop {
             if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {

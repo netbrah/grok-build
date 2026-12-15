@@ -748,4 +748,38 @@ mod tests {
             &AuthError::AuthorizationRequired
         ));
     }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn expiring_the_gate_never_waits_on_the_store_file_lock() {
+        crate::isolate_grok_home_for_tests();
+        let path = McpCredentialStore::default_path().expect("an isolated home");
+        let lock = acquire_store_lock(&path).expect("the store lock");
+        let url = url::Url::parse("http://127.0.0.1:1/mcp").unwrap();
+        let gate = CommitGate::new("lock-order");
+        let saver = {
+            let gate = Arc::clone(&gate);
+            let url = url.clone();
+            std::thread::spawn(move || {
+                let mut store = McpCredentialStore::default();
+                store.insert_and_save_gated("lock-order", &url, test_stored_creds("c"), Some(&gate))
+            })
+        };
+        // The save is now blocked on the store lock, which this test holds.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        assert!(gate.expire(), "nothing committed");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "the deadline's side must not take the store lock"
+        );
+        drop(lock);
+        assert!(
+            saver.join().unwrap().is_err(),
+            "the save finds the gate expired"
+        );
+        let stored = McpCredentialStore::load_default().unwrap_or_default();
+        assert!(stored.get("lock-order", &url).is_none());
+    }
 }
