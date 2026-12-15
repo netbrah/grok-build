@@ -128,6 +128,62 @@ impl std::fmt::Debug for PastedRedirect {
     }
 }
 
+/// The user-facing words of a login, shared by the terminal command and the /mcps paste box so both
+/// say the same thing. Plain language: no protocol terms in the main text.
+pub mod copy {
+    use super::{LoginOutcome, PasteError, SubmitError};
+
+    pub const STEP_1: &str = "1. Sign in, in your browser (open the link below if it didn't open).";
+    pub const STEP_2: &str =
+        "2. It shows an error like \"This site can't be reached\". That's normal.";
+    pub const STEP_3: &str = "3. Copy the whole address from your browser's address bar.";
+    pub const STEP_4: &str = "4. Paste it here and press Enter.";
+    pub const LINK_LABEL: &str = "link:";
+
+    pub const NOT_A_URL: &str =
+        "That doesn't look like the address. Copy the whole thing from the address bar.";
+    pub const NO_CODE: &str =
+        "This is the sign-in page, not the one after. Finish signing in first.";
+    pub const DENIED: &str = "Sign-in was cancelled. Run the command again.";
+    pub const STALE: &str = "This link is from an older attempt. Run the command again.";
+    pub const ALREADY_SIGNED_IN: &str = "You're already signed in ✓";
+    pub const SIGNED_IN: &str = "Signed in ✓";
+    pub const EXPIRED: &str = "Took too long — run the command again.";
+    pub const FAILED: &str = "Sign-in didn't go through. Run the command again.";
+
+    /// "Sign in to 'name'".
+    pub fn headline(server: &str) -> String {
+        format!("Sign in to '{server}'")
+    }
+
+    /// "This link works for 10 minutes."
+    pub fn lifetime(expires_in: std::time::Duration) -> String {
+        let mins = expires_in.as_secs().div_ceil(60).max(1);
+        format!(
+            "This link works for {mins} minute{}.",
+            if mins == 1 { "" } else { "s" }
+        )
+    }
+
+    /// The one line for a pasted text that was not accepted; None for an empty paste (ignored).
+    pub fn paste_error(error: &PasteError) -> Option<String> {
+        let _ = error;
+        todo!("copy::paste_error")
+    }
+
+    /// The one line for a redirect that the attempt refused or could not finish.
+    pub fn submit_error(error: &SubmitError) -> String {
+        let _ = error;
+        todo!("copy::submit_error")
+    }
+
+    /// The one line that ends a login.
+    pub fn outcome_line(outcome: &LoginOutcome) -> String {
+        let _ = outcome;
+        todo!("copy::outcome_line")
+    }
+}
+
 /// Pure shape check for text pasted from a browser's address bar.
 /// Accepts only `http://127.0.0.1:<expected_port>/callback?...`, tolerating surrounding whitespace,
 /// wrapping quotes or angle brackets, and line wraps inserted by a terminal.

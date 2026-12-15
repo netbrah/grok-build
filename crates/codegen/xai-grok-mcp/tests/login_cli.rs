@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 use xai_grok_mcp::credentials::McpCredentialStore;
 use xai_grok_mcp::login_cli::{LoginTarget, run_cli_login};
 use xai_grok_mcp::oauth::{LoginOpts, LoginOutcome, auth_url_state};
+use xai_grok_mcp::oauth_login::copy;
 
 mod common;
 use common::{Mock, TokenMode, spawn_mock};
@@ -43,14 +44,14 @@ impl SharedOut {
         panic!("stdout never contained {needle:?}; got:\n{}", self.text());
     }
 
-    /// The authorize URL is the one printed line that starts with http and carries a PKCE challenge.
+    /// The authorize URL is the line right after the "link:" label.
     async fn authorize_url(&self) -> String {
         let text = self.wait_for("code_challenge=").await;
-        text.lines()
-            .map(str::trim)
-            .find(|l| l.starts_with("http") && l.contains("code_challenge="))
-            .expect("the authorize URL is printed on its own line")
-            .to_string()
+        let mut lines = text.lines().map(str::trim);
+        lines
+            .find(|l| *l == copy::LINK_LABEL)
+            .expect("a link: label is printed");
+        lines.next().expect("the URL follows the label").to_string()
     }
 }
 
@@ -99,7 +100,7 @@ async fn start(mode: TokenMode, timeout: Duration) -> Cli {
 }
 
 impl Cli {
-    async fn redirect(&self, code: &str) -> String {
+    async fn address(&self, code: &str, state_override: Option<&str>) -> String {
         let auth_url = self.out.authorize_url().await;
         let state = auth_url_state(&auth_url).unwrap();
         let parsed = url::Url::parse(&auth_url).unwrap();
@@ -109,7 +110,14 @@ impl Cli {
             .expect("authorize URL carries redirect_uri")
             .1
             .into_owned();
-        format!("{redirect_uri}?code={code}&state={state}")
+        format!(
+            "{redirect_uri}?code={code}&state={}",
+            state_override.unwrap_or(&state)
+        )
+    }
+
+    async fn redirect(&self, code: &str) -> String {
+        self.address(code, None).await
     }
 
     async fn type_line(&mut self, line: &str) {
@@ -138,20 +146,75 @@ impl Cli {
     }
 }
 
+/// Terminal lines the text occupies at the given width (a long URL wraps).
+fn wrapped_lines(text: &str, width: usize) -> usize {
+    text.lines()
+        .map(|l| l.chars().count().div_ceil(width).max(1))
+        .sum()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_banner_is_four_plain_steps_that_fit_a_small_terminal() {
+    let cli = start(TokenMode::Accept, Duration::from_secs(30)).await;
+    let auth_url = cli.out.authorize_url().await;
+    let text = cli.out.text();
+    let banner = text.trim_end();
+
+    for step in [copy::STEP_1, copy::STEP_2, copy::STEP_3, copy::STEP_4] {
+        assert!(
+            banner.lines().any(|l| l.trim() == step),
+            "missing {step:?} in:\n{banner}"
+        );
+        assert!(
+            step.chars().count() <= 80,
+            "{step:?} is wider than 80 columns"
+        );
+    }
+    let positions: Vec<_> = [copy::STEP_1, copy::STEP_2, copy::STEP_3, copy::STEP_4]
+        .iter()
+        .map(|s| banner.find(s).unwrap())
+        .collect();
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "steps are in order"
+    );
+    assert!(
+        banner.find(copy::STEP_4).unwrap() < banner.find(&auth_url).unwrap(),
+        "steps come before the link"
+    );
+    assert!(
+        wrapped_lines(banner, 80) <= 24,
+        "{} lines at 80 columns:\n{banner}",
+        wrapped_lines(banner, 80)
+    );
+
+    let prose = banner.replace(&auth_url, "");
+    let lower = prose.to_lowercase();
+    for word in ["redirect", "callback", "oauth", "state"] {
+        assert!(
+            !lower.contains(word),
+            "{word:?} leaks into the main text:\n{prose}"
+        );
+    }
+    assert!(
+        banner.contains("minute"),
+        "the lifetime is shown:\n{banner}"
+    );
+    cli.task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn piped_paste_logs_in_without_leaking_secrets() {
     let mut cli = start(TokenMode::Accept, Duration::from_secs(30)).await;
     let auth_url = cli.out.authorize_url().await;
     let state = auth_url_state(&auth_url).unwrap();
-    let shown = cli.out.text();
-    assert!(shown.contains("127.0.0.1"), "the port is shown: {shown}");
-    assert!(shown.contains("minute"), "the deadline is shown: {shown}");
 
     cli.type_line("this is not a redirect").await;
-    let after_bad = cli.out.wait_for("expected http://127.0.0.1:").await;
+    let after_bad = cli.out.wait_for(copy::NOT_A_URL).await;
     assert!(
-        !after_bad.contains("Logged in"),
+        !after_bad.contains(copy::SIGNED_IN),
         "a bad paste must not end the attempt"
     );
 
@@ -164,6 +227,7 @@ async fn piped_paste_logs_in_without_leaking_secrets() {
     );
 
     let out = cli.out.text();
+    assert!(out.contains(copy::SIGNED_IN), "{out}");
     assert!(
         out.contains(&key),
         "the credential key name is printed: {out}"
@@ -178,7 +242,7 @@ async fn piped_paste_logs_in_without_leaking_secrets() {
     assert_eq!(
         out.matches(&state).count(),
         1,
-        "state appears only inside the authorize URL: {out}"
+        "state appears only inside the link: {out}"
     );
     assert_eq!(cli.mock.token_calls(), 1);
 
@@ -199,14 +263,52 @@ async fn piped_paste_logs_in_without_leaking_secrets() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn a_paste_for_another_port_is_explained_and_the_attempt_stays_alive() {
+async fn a_bracketed_paste_with_stray_whitespace_logs_in() {
     let mut cli = start(TokenMode::Accept, Duration::from_secs(30)).await;
-    cli.out.authorize_url().await;
+    let redirect = cli.redirect("code-cli-bp").await;
+    cli.type_line(&format!("\t \u{1b}[200~{redirect}\u{1b}[201~  "))
+        .await;
+    assert!(matches!(cli.finish().await, LoginOutcome::Success { .. }));
+    assert!(cli.out.text().contains(copy::SIGNED_IN));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_sign_in_page_instead_of_the_final_one_says_to_finish_signing_in() {
+    let mut cli = start(TokenMode::Accept, Duration::from_secs(30)).await;
+    let port = url::Url::parse(&cli.out.authorize_url().await)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "redirect_uri")
+        .map(|(_, v)| url::Url::parse(&v).unwrap().port().unwrap())
+        .unwrap();
+    cli.type_line(&format!("http://127.0.0.1:{port}/callback"))
+        .await;
+    cli.out.wait_for(copy::NO_CODE).await;
+    let redirect = cli.redirect("code-cli-nc").await;
+    cli.type_line(&redirect).await;
+    assert!(matches!(cli.finish().await, LoginOutcome::Success { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_older_attempts_link_says_so_and_the_attempt_stays_alive() {
+    let mut cli = start(TokenMode::Accept, Duration::from_secs(30)).await;
+    let older = cli.address("c", Some("some-older-state")).await;
+    cli.type_line(&older).await;
+    cli.out.wait_for(copy::STALE).await;
     cli.type_line("http://127.0.0.1:9/callback?code=c&state=s")
         .await;
-    let out = cli.out.wait_for("uses port 9").await;
-    assert!(!out.contains("Logged in"));
-    let redirect = cli.redirect("code-cli-2").await;
+    for _ in 0..100 {
+        if cli.out.text().matches(copy::STALE).count() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let out = cli.out.text();
+    assert_eq!(out.matches(copy::STALE).count(), 2, "{out}");
+    assert!(!out.contains(copy::SIGNED_IN));
+    let redirect = cli.redirect("code-cli-old").await;
     cli.type_line(&redirect).await;
     assert!(matches!(cli.finish().await, LoginOutcome::Success { .. }));
 }
@@ -222,15 +324,15 @@ async fn a_rejected_code_reports_failure_and_stores_nothing() {
         LoginOutcome::ExchangeFailed(_)
     ));
     let out = cli.out.text();
-    assert!(out.to_lowercase().contains("failed"), "{out}");
-    assert!(!out.contains("Logged in"), "{out}");
+    assert!(out.contains(copy::FAILED), "{out}");
+    assert!(!out.contains(copy::SIGNED_IN), "{out}");
     assert!(!out.contains("bad-code"), "{out}");
     assert!(!cli.has_stored_token());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn a_pasted_refusal_ends_the_attempt_with_a_clear_message() {
+async fn a_cancelled_sign_in_ends_the_attempt_with_one_line() {
     let mut cli = start(TokenMode::Accept, Duration::from_secs(30)).await;
     let redirect = cli
         .redirect("x")
@@ -238,18 +340,45 @@ async fn a_pasted_refusal_ends_the_attempt_with_a_clear_message() {
         .replace("code=x", "error=access_denied&error_description=nope");
     cli.type_line(&redirect).await;
     assert!(matches!(cli.finish().await, LoginOutcome::Denied(_)));
-    assert!(cli.out.text().contains("access_denied"));
+    let out = cli.out.text();
+    assert!(out.contains(copy::DENIED), "{out}");
+    assert!(
+        !out.contains("access_denied"),
+        "protocol words stay out of the text: {out}"
+    );
     assert!(!cli.has_stored_token());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn an_unanswered_login_says_expired_and_to_run_again() {
+async fn an_unanswered_login_says_it_took_too_long() {
     let mut cli = start(TokenMode::Accept, Duration::from_millis(500)).await;
     assert_eq!(cli.finish().await, LoginOutcome::Expired);
-    let out = cli.out.text().to_lowercase();
-    assert!(out.contains("expired") && out.contains("run"), "{out}");
+    assert!(cli.out.text().contains(copy::EXPIRED), "{}", cli.out.text());
     assert!(!cli.has_stored_token());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_second_paste_while_the_first_is_finishing_says_already_signed_in() {
+    let mut cli = start(TokenMode::Gated, Duration::from_secs(30)).await;
+    let redirect = cli.redirect("code-cli-twice").await;
+    cli.type_line(&redirect).await;
+    for _ in 0..100 {
+        if cli.mock.token_calls() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(cli.mock.token_calls(), 1);
+    cli.type_line(&redirect).await;
+    cli.out.wait_for(copy::ALREADY_SIGNED_IN).await;
+    cli.mock.st.gate.add_permits(1);
+    assert!(
+        matches!(cli.finish().await, LoginOutcome::Success { .. }),
+        "already signed in is a success"
+    );
+    assert_eq!(cli.mock.token_calls(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
