@@ -2466,44 +2466,7 @@ pub(crate) fn execute(
                             .into(),
                     );
                     let result = match acp_send(req, &tx).await {
-                        Ok(resp) => {
-                            let wrapper: serde_json::Value = serde_json::from_str(
-                                    resp.0.get(),
-                                )
-                                .unwrap_or_default();
-                            let result_obj = wrapper.get("result");
-                            let status = result_obj
-                                .and_then(|r| r.get("status"))
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("unknown");
-                            if status == "authenticated" {
-                                Ok(
-                                    crate::app::actions::McpAuthTriggerOutcome::Authenticated,
-                                )
-                            } else if status == "setup_required" {
-                                let setup = result_obj
-                                    .and_then(|r| r.get("setup"))
-                                    .cloned()
-                                    .and_then(|value| {
-                                        serde_json::from_value::<
-                                            crate::views::mcps_modal::McpSetupConfig,
-                                        >(value)
-                                            .ok()
-                                    })
-                                    .ok_or_else(|| "setup required".to_string());
-                                setup
-                                    .map(
-                                        crate::app::actions::McpAuthTriggerOutcome::SetupRequired,
-                                    )
-                            } else {
-                                let detail = result_obj
-                                    .and_then(|r| r.get("error"))
-                                    .and_then(|e| e.as_str())
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_else(|| format!("auth status: {status}"));
-                                Err(detail)
-                            }
-                        }
+                        Ok(resp) => parse_mcp_auth_trigger_response(resp.0.get()),
                         Err(e) => {
                             Err(
                                 sanitize_user_error(&format!("authentication failed: {e}")),
@@ -2511,6 +2474,31 @@ pub(crate) fn execute(
                         }
                     };
                     TaskResult::McpAuthTriggerDone {
+                        agent_id,
+                        server_name,
+                        result,
+                    }
+                });
+        }
+        Effect::McpAuthSubmit { agent_id, session_id, server_name, redirect_url } => {
+            let tx = acp_tx.clone();
+            tasks
+                .spawn(async move {
+                    let params = mcp_auth_submit_params(&session_id, &server_name, &redirect_url);
+                    let req = acp::ExtRequest::new(
+                        "x.ai/mcp/auth_submit",
+                        serde_json::value::to_raw_value(&params)
+                            .expect("serialize mcp/auth_submit params")
+                            .into(),
+                    );
+                    let result = match acp_send(req, &tx).await {
+                        Ok(resp) => parse_mcp_auth_submit_response(resp.0.get()),
+                        Err(e) => Err((
+                            crate::views::mcp_auth_paste::McpAuthSubmitErrorKind::Other,
+                            sanitize_user_error(&format!("sign-in submit failed: {e}")),
+                        )),
+                    };
+                    TaskResult::McpAuthSubmitDone {
                         agent_id,
                         server_name,
                         result,
@@ -5731,5 +5719,71 @@ fn build_interject_params(
     }
     params
 }
+/// Params for `x.ai/mcp/auth_submit`, typed by the shell's wire struct.
+pub(crate) fn mcp_auth_submit_params(
+    session_id: &acp::SessionId,
+    server_name: &str,
+    redirect_url: &crate::views::mcp_auth_paste::PastedRedirectUrl,
+) -> xai_grok_shell::extensions::mcp::McpAuthSubmitRequest {
+    xai_grok_shell::extensions::mcp::McpAuthSubmitRequest {
+        session_id: session_id.0.to_string(),
+        server_name: server_name.to_string(),
+        redirect_url: redirect_url.0.clone(),
+    }
+}
+
+/// Reads an `x.ai/mcp/auth_submit` answer (`{"result": McpAuthSubmitResponse}`).
+pub(crate) fn parse_mcp_auth_submit_response(
+    raw: &str,
+) -> Result<(), (crate::views::mcp_auth_paste::McpAuthSubmitErrorKind, String)> {
+    use crate::views::mcp_auth_paste::McpAuthSubmitErrorKind;
+    let malformed = || (McpAuthSubmitErrorKind::Other, "malformed sign-in submit response".to_string());
+    let wrapper: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+    let Some(result) = wrapper.get("result") else {
+        return Err(malformed());
+    };
+    match serde_json::from_value::<xai_grok_shell::extensions::mcp::McpAuthSubmitResponse>(result.clone()) {
+        Ok(r) if r.ok => Ok(()),
+        Ok(r) => Err(r
+            .error
+            .map(|e| (e.kind, e.message))
+            .unwrap_or_else(|| (McpAuthSubmitErrorKind::Other, "the sign-in was not accepted".to_string()))),
+        Err(_) => Err(malformed()),
+    }
+}
+
+/// Reads an `x.ai/mcp/auth_trigger` answer. Only `authenticated` means credentials were stored.
+pub(crate) fn parse_mcp_auth_trigger_response(
+    raw: &str,
+) -> Result<crate::app::actions::McpAuthTriggerOutcome, String> {
+    use crate::app::actions::McpAuthTriggerOutcome;
+    let wrapper: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+    let result_obj = wrapper.get("result");
+    let status = result_obj
+        .and_then(|r| r.get("status"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("unknown");
+    match status {
+        "authenticated" => Ok(McpAuthTriggerOutcome::Authenticated {
+            key: result_obj
+                .and_then(|r| r.get("key"))
+                .and_then(|k| k.as_str())
+                .map(str::to_string),
+        }),
+        "expired" => Ok(McpAuthTriggerOutcome::Expired),
+        "setup_required" => result_obj
+            .and_then(|r| r.get("setup"))
+            .cloned()
+            .and_then(|value| serde_json::from_value::<crate::views::mcps_modal::McpSetupConfig>(value).ok())
+            .map(McpAuthTriggerOutcome::SetupRequired)
+            .ok_or_else(|| "setup required".to_string()),
+        _ => Err(result_obj
+            .and_then(|r| r.get("error"))
+            .and_then(|e| e.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("auth status: {status}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests;

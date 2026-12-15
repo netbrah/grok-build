@@ -244,3 +244,28 @@ pub(super) fn handle_mcp_servers_updated(_notif: &acp::ExtNotification, app: &mu
     }
     redraw
 }
+
+/// Handle `x.ai/mcp/auth_url`: open the paste-back sign-in form on the agent whose session started the login.
+/// With the extensions modal closed the push is dropped; the URL carries the OAuth state, so it never goes to scrollback.
+pub(super) fn handle_mcp_auth_url(notif: &acp::ExtNotification, app: &mut AppView) -> bool {
+    let Ok(payload) = serde_json::from_str::<xai_grok_shell::extensions::mcp::McpAuthUrlNotification>(
+        notif.params.get(),
+    ) else {
+        return false;
+    };
+    let session_id = acp::SessionId::new(payload.session_id.clone());
+    let Some(matched) = find_session_match(app, &session_id) else {
+        return false;
+    };
+    let id = matched.agent_id();
+    let Some(modal) = app
+        .agents
+        .get_mut(&id)
+        .and_then(|a| a.extensions_modal.as_mut())
+    else {
+        tracing::debug!(server = %payload.server_name, "MCP sign-in URL arrived with the extensions modal closed");
+        return false;
+    };
+    modal.open_mcp_auth(&payload, crate::views::mcp_auth_paste::now_unix_ms());
+    true
+}

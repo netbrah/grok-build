@@ -1847,6 +1847,8 @@ pub struct ExtensionsModalState {
     /// `None` means normal button mode, `Some` means input mode.
     pub input: Option<ModalInput>,
     pub mcp_setup: Option<McpSetupFormState>,
+    /// Paste-back OAuth sign-in for the server being authenticated (see [`crate::views::mcp_auth_paste`]).
+    pub mcp_auth: Option<crate::views::mcp_auth_paste::McpAuthPasteState>,
     /// Modal message state (error, confirmation prompt, etc.).
     pub modal_message: Option<ModalMessage>,
     /// Description of an in-flight action (blocks buttons while set).
@@ -1958,6 +1960,7 @@ impl ExtensionsModalState {
             button_areas: Vec::new(),
             input: None,
             mcp_setup: None,
+            mcp_auth: None,
             modal_message: None,
             pending_action: None,
             pending_entry_index: None,
@@ -2022,6 +2025,38 @@ impl ExtensionsModalState {
         false
     }
 
+    /// Advance the sign-in form's countdown and keep the row's "authenticating..." label on its deadline.
+    pub fn tick_mcp_auth(&mut self, now_ms: u64) -> bool {
+        let Some(form) = self.mcp_auth.as_mut() else {
+            return false;
+        };
+        let changed = form.tick(now_ms);
+        if changed
+            && !form.phase.is_terminal()
+            && self
+                .pending_action
+                .as_deref()
+                .is_some_and(|p| p.starts_with("authenticating"))
+        {
+            self.pending_action = Some(form.pending_label(now_ms));
+        }
+        changed
+    }
+
+    /// Open the paste-back sign-in form for an `x.ai/mcp/auth_url` push.
+    pub fn open_mcp_auth(
+        &mut self,
+        notification: &xai_grok_shell::extensions::mcp::McpAuthUrlNotification,
+        now_ms: u64,
+    ) {
+        let form = crate::views::mcp_auth_paste::McpAuthPasteState::from_notification(notification);
+        self.pending_action = Some(form.pending_label(now_ms));
+        self.mcp_setup = None;
+        self.input = None;
+        self.picker_state.search_active = false;
+        self.mcp_auth = Some(form);
+    }
+
     /// True when the managed-connectors wait overlay should own input and paint.
     pub fn is_managed_connectors_wait(&self) -> bool {
         self.active_managed_connectors_wait().is_some()
@@ -2084,7 +2119,9 @@ impl ExtensionsModalState {
 
     /// A spinner that renders without demanding ticks parks on its first frame.
     pub fn needs_spinner_tick(&self) -> bool {
-        self.active_tab_is_loading() || self.has_tab_wide_pending_overlay()
+        self.active_tab_is_loading()
+            || self.has_tab_wide_pending_overlay()
+            || self.mcp_auth.is_some()
     }
 
     /// Switch to a different tab and reset the per-tab transient UI state. The user's search query
@@ -2094,6 +2131,7 @@ impl ExtensionsModalState {
         // Clear modal flow state from the previous tab.
         self.input = None;
         self.mcp_setup = None;
+        self.mcp_auth = None;
         self.modal_message = None;
         self.pending_action = None;
         self.pending_entry_index = None;
@@ -2821,7 +2859,9 @@ pub fn render_extensions_modal(
     let loading = state.active_tab_is_loading();
 
     // Input mode hides the entry list (form overlay owns the content area).
-    let in_input_mode = state.input.is_some() || state.mcp_setup.is_some();
+    let in_input_mode = state.input.is_some()
+        || state.mcp_setup.is_some()
+        || state.mcp_auth.as_ref().is_some_and(|f| !f.hidden);
 
     // Rebuild the entry list before footer action labels so Space enable/disable can use this frame's
     // mapping, not last frame's filter/tab/query.
@@ -3627,6 +3667,14 @@ pub fn render_extensions_modal(
         // Search bar has focus: hide the shortcuts footer entirely so it doesn't compete visually with the typing cursor
         // Hiding also stops typed letters appearing to map to advertised actions (they go into the query, not shortcuts)
         // Input-mode is handled below; it owns its own footer.
+    } else if state.mcp_auth.as_ref().is_some_and(|f| !f.hidden) {
+        for (_, label) in crate::views::mcp_auth_paste::MCP_AUTH_PASTE_KEYS {
+            shortcuts.push(Shortcut {
+                label,
+                clickable: false,
+                id: 0,
+            });
+        }
     } else if state.mcp_setup.is_some() {
         shortcuts.push(Shortcut {
             label: "Enter save and authenticate",
@@ -3914,7 +3962,24 @@ pub fn render_extensions_modal(
     state.entry_non_selectable_clickable = non_selectable_clickable;
 
     // Render input form overlay (when in input mode).
-    if let Some(ref setup) = state.mcp_setup {
+    if let Some(form) = state.mcp_auth.as_ref().filter(|f| !f.hidden) {
+        let form_height = entries_area.height;
+        if form_height > 0 {
+            let form_area = Rect::new(
+                content_area.x,
+                entries_start_y,
+                content_area.width,
+                form_height,
+            );
+            crate::views::mcp_auth_paste::render_mcp_auth_paste(
+                buf,
+                form_area,
+                form,
+                &theme,
+                crate::views::mcp_auth_paste::now_unix_ms(),
+            );
+        }
+    } else if let Some(ref setup) = state.mcp_setup {
         let form_y = entries_start_y;
         let form_height = entries_area.height;
         if form_height > 0 {

@@ -645,6 +645,25 @@ impl AgentView {
                 .apply_managed_connectors_wait_outcome(outcome, ExtensionsInputMethod::Keyboard);
         }
 
+        // The paste-back sign-in form owns input while visible, even with the "authenticating..." action in flight.
+        if let Some(state) = self.extensions_modal.as_mut()
+            && key.code == KeyCode::Char('i')
+            && let Some(form) = state
+                .mcp_auth
+                .as_mut()
+                .filter(|f| f.hidden && !f.phase.is_terminal())
+        {
+            form.hidden = false;
+            return InputOutcome::Changed;
+        }
+        if self
+            .extensions_modal
+            .as_ref()
+            .is_some_and(|s| s.mcp_auth.as_ref().is_some_and(|f| !f.hidden))
+        {
+            return self.handle_mcp_auth_key(key, crate::clipboard::SystemClipboard::try_set);
+        }
+
         // Handle modal messages (errors and confirmations) first, before the pending_action guard
         // Some error paths (e.g. structured OutcomeStatus::ValidationError) leave pending_action set when they raise the error.
         // That guard would otherwise swallow every key and prevent the user from dismissing the error
@@ -1085,6 +1104,45 @@ impl AgentView {
         }
     }
 
+    pub(super) fn handle_mcp_auth_key(
+        &mut self,
+        key: &KeyEvent,
+        copy: impl FnOnce(&str) -> crate::clipboard::ClipboardDelivery,
+    ) -> InputOutcome {
+        use crate::views::mcp_auth_paste::McpAuthPasteOutcome;
+
+        let Some(ref mut state) = self.extensions_modal else {
+            return InputOutcome::Unchanged;
+        };
+        let Some(ref mut form) = state.mcp_auth else {
+            return InputOutcome::Unchanged;
+        };
+        match form.handle_key(key) {
+            McpAuthPasteOutcome::Changed => InputOutcome::Changed,
+            McpAuthPasteOutcome::Unchanged => InputOutcome::Unchanged,
+            McpAuthPasteOutcome::Copy => {
+                let delivery = copy(&form.authorize_url);
+                form.note_copy(delivery);
+                InputOutcome::Changed
+            }
+            McpAuthPasteOutcome::Hide => {
+                if form.phase.is_terminal() {
+                    state.mcp_auth = None;
+                } else {
+                    form.hidden = true;
+                }
+                InputOutcome::Changed
+            }
+            McpAuthPasteOutcome::Submit {
+                server_name,
+                redirect_url,
+            } => InputOutcome::Action(Action::McpAuthSubmit {
+                server_name,
+                redirect_url,
+            }),
+        }
+    }
+
     /// Handle key events while the modal is in input mode (text field active).
     fn handle_modal_input_key(&mut self, key: &KeyEvent) -> InputOutcome {
         use crate::views::extensions_modal::ModalInputOutcome;
@@ -1127,6 +1185,13 @@ impl AgentView {
         let Some(ref mut state) = self.extensions_modal else {
             return InputOutcome::Unchanged;
         };
+        if let Some(form) = state.mcp_auth.as_mut().filter(|f| !f.hidden) {
+            return if form.apply_paste(text) {
+                InputOutcome::Changed
+            } else {
+                InputOutcome::Unchanged
+            };
+        }
         if state.modal_message.is_some()
             || state.pending_action.is_some()
             || state.is_managed_connectors_wait()
@@ -4697,16 +4762,35 @@ mod mcp_auth_form_tests {
     #[test]
     fn form_takes_paste_and_enter_while_authenticating_is_in_flight() {
         let mut agent = agent_with_form();
-        assert!(agent.extensions_modal.as_ref().unwrap().pending_action.is_some());
-        assert!(matches!(agent.handle_extensions_modal_paste(REDIRECT), InputOutcome::Changed));
+        assert!(
+            agent
+                .extensions_modal
+                .as_ref()
+                .unwrap()
+                .pending_action
+                .is_some()
+        );
+        assert!(matches!(
+            agent.handle_extensions_modal_paste(REDIRECT),
+            InputOutcome::Changed
+        ));
         match agent.handle_extensions_modal_key(&key(KeyCode::Enter)) {
-            InputOutcome::Action(Action::McpAuthSubmit { server_name, redirect_url }) => {
+            InputOutcome::Action(Action::McpAuthSubmit {
+                server_name,
+                redirect_url,
+            }) => {
                 assert_eq!(server_name, "docs");
                 assert_eq!(redirect_url.0, REDIRECT);
             }
             _ => panic!("Enter must submit the pasted redirect"),
         }
-        let form = agent.extensions_modal.as_ref().unwrap().mcp_auth.as_ref().unwrap();
+        let form = agent
+            .extensions_modal
+            .as_ref()
+            .unwrap()
+            .mcp_auth
+            .as_ref()
+            .unwrap();
         assert_eq!(form.phase, McpAuthPastePhase::Submitting);
     }
 
@@ -4723,14 +4807,38 @@ mod mcp_auth_form_tests {
         );
         assert!(matches!(out, InputOutcome::Changed));
         assert_eq!(copied, URL);
-        let form = agent.extensions_modal.as_ref().unwrap().mcp_auth.as_ref().unwrap();
+        let form = agent
+            .extensions_modal
+            .as_ref()
+            .unwrap()
+            .mcp_auth
+            .as_ref()
+            .unwrap();
         assert!(form.copy_notice.as_deref().unwrap().contains("OSC 52"));
 
-        assert!(matches!(agent.handle_extensions_modal_key(&key(KeyCode::Esc)), InputOutcome::Changed));
-        let modal = agent.extensions_modal.as_ref().expect("Esc hides the form, not the modal");
+        assert!(matches!(
+            agent.handle_extensions_modal_key(&key(KeyCode::Esc)),
+            InputOutcome::Changed
+        ));
+        let modal = agent
+            .extensions_modal
+            .as_ref()
+            .expect("Esc hides the form, not the modal");
         assert!(modal.mcp_auth.as_ref().unwrap().hidden);
 
-        assert!(matches!(agent.handle_extensions_modal_key(&key(KeyCode::Char('i'))), InputOutcome::Changed));
-        assert!(!agent.extensions_modal.as_ref().unwrap().mcp_auth.as_ref().unwrap().hidden);
+        assert!(matches!(
+            agent.handle_extensions_modal_key(&key(KeyCode::Char('i'))),
+            InputOutcome::Changed
+        ));
+        assert!(
+            !agent
+                .extensions_modal
+                .as_ref()
+                .unwrap()
+                .mcp_auth
+                .as_ref()
+                .unwrap()
+                .hidden
+        );
     }
 }

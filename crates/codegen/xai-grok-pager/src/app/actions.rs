@@ -379,6 +379,11 @@ pub enum Action {
         server_name: String,
         values: std::collections::HashMap<String, String>,
     },
+    /// Send a pasted OAuth redirect from the `/mcps` sign-in form (x.ai/mcp/auth_submit).
+    McpAuthSubmit {
+        server_name: String,
+        redirect_url: crate::views::mcp_auth_paste::PastedRedirectUrl,
+    },
     /// Reload skills list from the modal.
     ReloadSkills,
     /// Refresh MCP server list from the modal.
@@ -1796,6 +1801,13 @@ pub enum Effect {
         session_id: acp::SessionId,
         cache: bool,
     },
+    /// Send a pasted OAuth redirect to the shell (x.ai/mcp/auth_submit).
+    McpAuthSubmit {
+        agent_id: AgentId,
+        session_id: acp::SessionId,
+        server_name: String,
+        redirect_url: crate::views::mcp_auth_paste::PastedRedirectUrl,
+    },
     /// Trigger MCP OAuth for a server (x.ai/mcp/auth_trigger).
     McpAuthTrigger {
         agent_id: AgentId,
@@ -2326,7 +2338,12 @@ pub enum SubagentKillOutcome {
 }
 #[derive(Debug)]
 pub enum McpAuthTriggerOutcome {
-    Authenticated,
+    /// Credentials stored; `key` is the credential-store key when the shell names one.
+    Authenticated {
+        key: Option<String>,
+    },
+    /// The login deadline passed without a redirect.
+    Expired,
     SetupRequired(crate::views::mcps_modal::McpSetupConfig),
 }
 #[derive(Clone, Debug)]
@@ -2730,6 +2747,12 @@ pub enum TaskResult {
     McpsListLoaded {
         agent_id: AgentId,
         result: Result<Vec<crate::views::mcps_modal::McpServerInfo>, String>,
+    },
+    /// x.ai/mcp/auth_submit answered. `Err` carries the shell's reason kind and its safe message.
+    McpAuthSubmitDone {
+        agent_id: AgentId,
+        server_name: String,
+        result: Result<(), (crate::views::mcp_auth_paste::McpAuthSubmitErrorKind, String)>,
     },
     /// MCP auth trigger completed.
     McpAuthTriggerDone {

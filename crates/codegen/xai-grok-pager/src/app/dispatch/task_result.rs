@@ -1,7 +1,7 @@
 //! Async task-result application: routes task results into state.
 use super::auth::{
-    ensure_login_method, handle_auth_complete, handle_auth_url_ready, handle_mcp_auth_trigger_done,
-    handle_mcp_setup_submit_done,
+    ensure_login_method, handle_auth_complete, handle_auth_url_ready, handle_mcp_auth_submit_done,
+    handle_mcp_auth_trigger_done, handle_mcp_setup_submit_done,
 };
 use super::billing::{
     PAYWALL_AUTO_CHECK_TIMEOUT, apply_auto_topup, handle_billing_fetched,
@@ -1203,6 +1203,11 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             server_name,
             result,
         } => handle_mcp_auth_trigger_done(app, agent_id, server_name, result),
+        TaskResult::McpAuthSubmitDone {
+            agent_id,
+            server_name,
+            result,
+        } => handle_mcp_auth_submit_done(app, agent_id, server_name, result),
         TaskResult::McpSetupSubmitDone {
             agent_id,
             server_name,
