@@ -412,6 +412,7 @@ async fn end_of_input_does_not_stop_the_loopback_callback() {
 #[serial]
 async fn the_command_line_has_no_key_to_press_and_never_says_to() {
     let cli = start(TokenMode::Accept, Duration::from_secs(30)).await;
+    let _ = cli.out.authorize_url().await;
     let banner = cli.out.text();
     assert!(
         !banner.contains("Press") && !banner.contains("press r"),
