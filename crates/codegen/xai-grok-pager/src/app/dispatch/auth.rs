@@ -431,11 +431,30 @@ pub(super) fn handle_mcp_auth_trigger_done(
     app: &mut AppView,
     agent_id: AgentId,
     server_name: String,
+    attempt: u64,
     result: Result<crate::app::actions::McpAuthTriggerOutcome, String>,
 ) -> Vec<Effect> {
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
+    if let Some(ref mut modal) = agent.extensions_modal
+        && modal.mcp_auth_attempt.is_some_and(|live| live != attempt)
+    {
+        // The word of another attempt (one stopped with Esc before this one started). It never lands on the
+        // box or clears the live attempt's row; a token it saved is still news, so it is labelled as such.
+        if !matches!(result, Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated { .. })) {
+            return vec![];
+        }
+        modal.result_notice = Some(crate::views::extensions_modal::ActionResultNotice {
+            message: format!("Connected ✓ {server_name} (an earlier sign-in finished)"),
+            entry_index: None,
+            ticks_remaining: crate::views::extensions_modal::RESULT_NOTICE_TICKS,
+        });
+        return match agent.session.session_id.clone() {
+            Some(session_id) => vec![Effect::FetchMcpsList { agent_id, session_id, cache: false }],
+            None => vec![],
+        };
+    }
     if let Some(ref mut modal) = agent.extensions_modal {
         modal.pending_action = None;
         modal.pending_entry_index = None;
@@ -455,11 +474,14 @@ pub(super) fn handle_mcp_auth_trigger_done(
                 if restart {
                     // The old attempt's final word; the queued r now starts a fresh one.
                     modal.pending_action = Some("authenticating...".to_string());
+                    let attempt = crate::views::mcp_auth_paste::next_attempt_id();
+                    modal.mcp_auth_attempt = Some(attempt);
                     return match agent.session.session_id.clone() {
                         Some(session_id) => vec![Effect::McpAuthTrigger {
                             agent_id,
                             session_id,
                             server_name,
+                            attempt,
                         }],
                         None => vec![],
                     };
@@ -622,9 +644,14 @@ pub(super) fn handle_mcp_setup_submit_done(
         }
         return vec![];
     };
+    let attempt = crate::views::mcp_auth_paste::next_attempt_id();
+    if let Some(ref mut modal) = agent.extensions_modal {
+        modal.mcp_auth_attempt = Some(attempt);
+    }
     vec![Effect::McpAuthTrigger {
         agent_id,
         session_id,
         server_name,
+        attempt,
     }]
 }

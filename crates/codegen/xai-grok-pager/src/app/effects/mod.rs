@@ -2451,7 +2451,7 @@ pub(crate) fn execute(
                     }
                 });
         }
-        Effect::McpAuthTrigger { agent_id, session_id, server_name } => {
+        Effect::McpAuthTrigger { agent_id, session_id, server_name, attempt } => {
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
@@ -2476,6 +2476,7 @@ pub(crate) fn execute(
                     TaskResult::McpAuthTriggerDone {
                         agent_id,
                         server_name,
+                        attempt,
                         result,
                     }
                 });

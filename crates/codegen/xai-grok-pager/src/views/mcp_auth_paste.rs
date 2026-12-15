@@ -31,6 +31,13 @@ pub const CHECKING_HINT: &str = "Esc hides this, still checking.";
 /// word already on its way.
 pub const FINISH_GRACE_MS: u64 = 10_000;
 
+/// A fresh id for each x.ai/mcp/auth_trigger the pager sends. The box belongs to one attempt; a final word
+/// tagged with another attempt's id never lands on it.
+pub fn next_attempt_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Said once the grace has passed with the old attempt's final word still out. TUI-only; like the shared
 /// copy it carries no mark, the box draws the ✗. The late word still shows when it comes.
 pub const LAST_TRY_STUCK: &str = "The last try didn't finish. Press r to try again.";
