@@ -3217,8 +3217,23 @@ pub enum ReauthFailure {
     Transient,
     /// The saved sign-in could not be loaded.
     NotReady,
-    /// The browser sign-in did not finish; the text is the plain reason to show.
-    Login(String),
+    /// The browser sign-in did not finish; the outcome says why.
+    Login(crate::oauth_login::LoginOutcome),
+}
+
+impl ReauthFailure {
+    /// A failed browser sign-in as a value, so callers never match on its wording.
+    pub fn from_login(outcome: crate::oauth_login::LoginOutcome) -> Self {
+        Self::Login(outcome)
+    }
+
+    /// The outcome of a failed browser sign-in, if that is what failed.
+    pub fn login_outcome(&self) -> Option<&crate::oauth_login::LoginOutcome> {
+        match self {
+            Self::Login(outcome) => Some(outcome),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for ReauthFailure {
@@ -3229,7 +3244,7 @@ impl std::fmt::Display for ReauthFailure {
                 f.write_str("couldn't reach the server to renew your sign-in; try again")
             }
             Self::NotReady => f.write_str("the saved sign-in couldn't be loaded; try again"),
-            Self::Login(reason) => f.write_str(reason),
+            Self::Login(outcome) => f.write_str(&crate::oauth_login::copy::outcome_line(outcome)),
         }
     }
 }
@@ -3499,10 +3514,10 @@ impl McpClient {
             {
                 tracing::warn!(
                     server = self.server_name.as_str(),
-                    %e,
+                    reason = %crate::oauth_login::copy::outcome_line(&e),
                     "Full re-authentication failed"
                 );
-                return Err(ReauthFailure::Login(e));
+                return Err(ReauthFailure::from_login(e));
             }
         }
 

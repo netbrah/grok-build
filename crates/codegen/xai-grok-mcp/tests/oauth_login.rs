@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use xai_grok_mcp::credentials::McpCredentialStore;
 use xai_grok_mcp::oauth::{
     AuthUrlEvent, LoginOpts, LoginOutcome, PasteError, SubmitError, auth_url_state, cancel_login,
-    login_mcp_server, parse_pasted_redirect, submit_redirect,
+    login_mcp_server, parse_pasted_redirect, set_wait_hook, submit_redirect,
 };
 use xai_grok_mcp::oauth_config::McpOAuthConfig;
 use xai_grok_mcp::rmcp;
@@ -183,22 +183,19 @@ fn every_copy_line_is_one_plain_line() {
     }
     assert_eq!(
         copy::NOT_A_URL,
-        "That doesn't look like the address. Copy the whole thing from the address bar."
+        "That's not quite it. Copy the whole address from the address bar."
     );
-    assert_eq!(
-        copy::NO_CODE,
-        "This is the sign-in page, not the one after. Finish signing in first."
-    );
+    assert_eq!(copy::NO_CODE, "Finish signing in first.");
     assert_eq!(
         copy::DENIED,
         "Sign-in was cancelled. Run the command again."
     );
     assert_eq!(
         copy::STALE,
-        "This link is from an older attempt. Run the command again."
+        "This link is from an older attempt. Press r to start fresh."
     );
     assert_eq!(copy::ALREADY_SIGNED_IN, "You're already signed in ✓");
-    assert_eq!(copy::EXPIRED, "Took too long — run the command again.");
+    assert_eq!(copy::EXPIRED, "That took too long. Press r to try again.");
 }
 
 #[test]
@@ -469,7 +466,7 @@ async fn a_second_input_during_the_exchange_loses_cleanly() {
 
     assert_eq!(
         submit_redirect(&run.state, &run.redirect("code-5")).await,
-        Err(SubmitError::AlreadyCompleted)
+        Err(SubmitError::InProgress)
     );
     let (status, body) = get_page(run.ev.port, &format!("code=code-6&state={}", run.state)).await;
     assert!(status >= 400, "status {status}");
@@ -1070,11 +1067,11 @@ fn the_screen_wording_says_to_press_r() {
     use xai_grok_mcp::oauth_login::copy;
     assert_eq!(
         copy::STALE_PRESS_R,
-        "This link is from an older attempt. Press r to start again."
+        "This link is from an older attempt. Press r to start fresh."
     );
     assert_eq!(
         copy::EXPIRED_PRESS_R,
-        "Took too long — press r to start again."
+        "That took too long. Press r to try again."
     );
     for stale in [SubmitError::UnknownState, SubmitError::StateMismatch] {
         assert_eq!(copy::submit_error_in_tui(&stale), copy::STALE_PRESS_R);
@@ -1285,4 +1282,236 @@ async fn a_failed_browser_open_never_writes_the_state_to_the_logs() {
     );
     assert!(!logs.contains(&state), "the state reached the logs: {logs}");
     assert!(!logs.contains("state="), "{logs}");
+}
+
+// ---------------------------------------------------------------- closed reasons, setup under the deadline, the lock fails closed
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_late_paste_after_an_aborted_attempt_reads_as_an_older_attempt() {
+    let mut run = start(TokenMode::Accept, |_| {}).await;
+    run.task.abort();
+    let _ = (&mut run.task).await;
+    assert_eq!(
+        submit_redirect(&run.state, &run.redirect("late")).await,
+        Err(SubmitError::UnknownState),
+        "an attempt that was dropped before it decided is not a win"
+    );
+    assert_eq!(run.mock.token_calls(), 0);
+}
+
+#[test]
+fn copy_says_an_exchange_in_progress_is_being_checked() {
+    use xai_grok_mcp::oauth_login::copy;
+    assert_eq!(copy::submit_error(&SubmitError::InProgress), copy::CHECKING);
+    assert_eq!(
+        copy::submit_error_in_tui(&SubmitError::InProgress),
+        copy::CHECKING
+    );
+    assert!(copy::CHECKING.contains("heck"), "{}", copy::CHECKING);
+    assert_ne!(copy::CHECKING, copy::ALREADY_SIGNED_IN);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_forced_login_stops_an_attempt_that_is_still_in_discovery() {
+    xai_grok_mcp::isolate_grok_home_for_tests();
+    let mock = spawn_mock(true, TokenMode::Accept).await;
+    mock.delay_discovery(6000);
+    let url = format!("{}/mcp", mock.base);
+    let name = "setup-force-srv";
+    let (tx, _rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let first = {
+        let (u, o) = (url.clone(), quiet_opts(tx));
+        tokio::spawn(async move { login_mcp_server(name, &u, None, o).await })
+    };
+    // It holds the login lock and has not registered anything yet.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        cancel_login(name).await,
+        "a forced login finds the attempt that holds the lock"
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(3), first)
+        .await
+        .expect("the attempt stops at once, not after its discovery")
+        .unwrap();
+    assert_eq!(outcome, LoginOutcome::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_deadline_covers_discovery_and_registration() {
+    xai_grok_mcp::isolate_grok_home_for_tests();
+    let mock = spawn_mock(true, TokenMode::Accept).await;
+    mock.delay_discovery(6000);
+    let url = format!("{}/mcp", mock.base);
+    let name = "setup-deadline-srv";
+    let (tx, _rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let mut opts = quiet_opts(tx);
+    opts.timeout = Duration::from_millis(700);
+    let started = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        login_mcp_server(name, &url, None, opts),
+    )
+    .await
+    .expect("the single deadline also bounds the setup");
+    assert_eq!(outcome, LoginOutcome::Expired);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_login_lock_that_cannot_be_opened_fails_closed() {
+    xai_grok_mcp::isolate_grok_home_for_tests();
+    let mock = spawn_mock(true, TokenMode::Accept).await;
+    let url = format!("{}/mcp", mock.base);
+    let name = "lock-dir-srv";
+    let home = xai_grok_config::user_grok_home().expect("an isolated home");
+    // A directory where the lock file should be: the open fails.
+    std::fs::create_dir_all(home.join(format!("mcp_auth_{name}.lock"))).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let opts = quiet_opts(tx);
+    let mut login = {
+        let u = url.clone();
+        tokio::spawn(async move { login_mcp_server(name, &u, None, opts).await })
+    };
+    match tokio::time::timeout(Duration::from_secs(3), &mut login).await {
+        Ok(outcome) => {
+            let outcome = outcome.unwrap();
+            assert!(
+                matches!(outcome, LoginOutcome::SetupFailed(_)),
+                "{outcome:?}"
+            );
+        }
+        Err(_) => {
+            assert!(cancel_login(name).await);
+            panic!("the login went on without its lock");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the process wait hook
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_process_wait_hook_hears_a_login_that_has_to_wait_unless_it_carries_its_own() {
+    let mut run = start(TokenMode::Accept, |_| {}).await;
+    let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&heard);
+    set_wait_hook(Some(Arc::new(move |server| {
+        sink.lock().unwrap().push(server.to_string());
+    })));
+
+    // A login that carries no hook of its own is reported to the process hook.
+    let (tx, _rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let plain = {
+        let (n, u, o) = (run.name.clone(), run.url.clone(), quiet_opts(tx));
+        tokio::spawn(async move { login_mcp_server(&n, &u, None, o).await })
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(*heard.lock().unwrap(), vec![run.name.clone()]);
+
+    // One with its own on_wait uses that, and the process hook stays quiet.
+    let own = Arc::new(AtomicUsize::new(0));
+    let (tx, _rx2) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let mut opts = quiet_opts(tx);
+    let seen = Arc::clone(&own);
+    opts.on_wait = Some(Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+    let careful = {
+        let (n, u) = (run.name.clone(), run.url.clone());
+        tokio::spawn(async move { login_mcp_server(&n, &u, None, opts).await })
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(own.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        heard.lock().unwrap().len(),
+        1,
+        "the process hook heard only the plain login"
+    );
+
+    set_wait_hook(None);
+    // Stop the three logins in turn; each hands the lock to the next waiter.
+    assert!(cancel_login(&run.name).await);
+    assert_eq!(run.outcome().await, LoginOutcome::Cancelled);
+    for waiter in [plain, careful] {
+        for _ in 0..100 {
+            if cancel_login(&run.name).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), waiter).await;
+    }
+}
+
+#[test]
+fn the_cli_and_the_screen_read_from_one_set_of_strings() {
+    use xai_grok_mcp::oauth_login::copy;
+    assert_eq!(
+        copy::STEP_1,
+        "1. Sign in using the browser window that opened."
+    );
+    assert_eq!(
+        copy::STEP_2,
+        "2. You'll see \"This site can't be reached\". Normal, nothing broke."
+    );
+    assert_eq!(
+        copy::NOT_A_URL,
+        "That's not quite it. Copy the whole address from the address bar."
+    );
+    assert_eq!(copy::NO_CODE, "Finish signing in first.");
+    assert_eq!(
+        copy::STALE,
+        "This link is from an older attempt. Press r to start fresh."
+    );
+    assert_eq!(copy::EXPIRED, "That took too long. Press r to try again.");
+    assert_eq!(
+        copy::FAILED,
+        "That sign-in didn't work. Press r to try again."
+    );
+    assert_eq!(copy::STALE_PRESS_R, copy::STALE);
+    assert_eq!(copy::EXPIRED_PRESS_R, copy::EXPIRED);
+    assert_eq!(copy::FAILED_PRESS_R, copy::FAILED);
+    for line in [
+        copy::STEP_1,
+        copy::STEP_2,
+        copy::STEP_3,
+        copy::STEP_4,
+        copy::NOT_A_URL,
+        copy::NO_CODE,
+        copy::STALE,
+        copy::EXPIRED,
+        copy::FAILED,
+        copy::DENIED,
+        copy::CANCELLED,
+        copy::CHECKING,
+    ] {
+        assert!(
+            line.chars().count() + 2 <= 80,
+            "{} columns with a cross in front: {line:?}",
+            line.chars().count() + 2
+        );
+    }
+    for stale in [SubmitError::UnknownState, SubmitError::StateMismatch] {
+        assert_eq!(
+            copy::submit_error(&stale),
+            copy::submit_error_in_tui(&stale)
+        );
+    }
+    for same in [SubmitError::Expired, SubmitError::PreviouslyFailed] {
+        assert_eq!(copy::submit_error(&same), copy::submit_error_in_tui(&same));
+    }
+}
+
+#[test]
+fn the_address_cleaner_is_public_so_another_screen_can_share_it() {
+    use xai_grok_mcp::oauth_login::clean_pasted;
+    assert_eq!(
+        clean_pasted("[200~ \"http://127.0.0.1:9/callback?code=a\nb\" [201~"),
+        "http://127.0.0.1:9/callback?code=ab"
+    );
 }
