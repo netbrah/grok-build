@@ -1106,6 +1106,25 @@ mod tests {
         assert!(f.trigger_open);
     }
 
+    /// A second r after the grace is spent used to wait with no bound. It ends at the old attempt's deadline
+    /// plus the grace, which is already behind it, so the next tick says the last try didn't finish.
+    #[test]
+    fn a_second_r_after_the_grace_ends_at_the_same_bound_not_never() {
+        let mut f = stuck_after_the_grace();
+        assert_eq!(f.handle_key(&ch('r')), McpAuthPasteOutcome::CancelForRestart { server_name: docs() });
+        assert!(f.restart_queued);
+        assert!(f.tick(f.deadline_unix_ms + FINISH_GRACE_MS));
+        assert_eq!(f.phase, McpAuthPastePhase::Problem(LoginNotice::LastTryStuck));
+        assert!(!f.restart_queued);
+        assert!(f.trigger_open, "the old latch has not reported closed: still the one live attempt");
+        // And again, however many times r is pressed.
+        for _ in 0..3 {
+            f.handle_key(&ch('r'));
+            assert!(f.tick(f.deadline_unix_ms + FINISH_GRACE_MS + 1));
+            assert_eq!(f.phase, McpAuthPastePhase::Problem(LoginNotice::LastTryStuck));
+        }
+    }
+
     #[test]
     fn a_late_success_after_the_grace_still_shows_connected() {
         let mut f = stuck_after_the_grace();
