@@ -63,10 +63,8 @@ pub fn set_pushed_kitty_flags(flags: KeyboardEnhancementFlags) {
 }
 
 /// The record itself, for the crash handler's signal path to read: it must see what the teardown paths see.
-static RED_DUMMY_RECORD: AtomicU8 = AtomicU8::new(0);
-
 pub fn pushed_kitty_record() -> &'static AtomicU8 {
-    &RED_DUMMY_RECORD
+    &PUSHED_KITTY_FLAGS
 }
 
 /// True only if flags were actually pushed. False means modified keys arrive as legacy bytes.

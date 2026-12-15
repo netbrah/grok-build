@@ -1047,7 +1047,7 @@ pub async fn run(
                 &mouse_capture::CaptureEnv {
                     grok_mouse_capture: env_value.as_deref(),
                     is_ssh: ctx.is_ssh,
-                    multiplexer: ctx.multiplexer != crate::terminal::MultiplexerKind::Undetected,
+                    multiplexer: mouse_capture::multiplexer_present(ctx.multiplexer),
                     screen_minimal,
                 },
                 config_value,
@@ -1623,6 +1623,8 @@ fn init_terminal(
         let alacritty_conservative_version = (ctx.brand
             == crate::terminal::TerminalName::Alacritty)
             .then_some(crate::terminal::kitty_keyboard::ALACRITTY_BROKEN_EVENT_TYPES_MAX_PACKED);
+        // The crash handler pops kitty only while this record says a layer is pushed
+        terminal_restore::register_kitty_record_with_crash_handler();
         let flags =
             crate::terminal::negotiated_kitty_flags(skip_reason, alacritty_conservative_version);
         if flags.is_empty() {
@@ -1632,6 +1634,8 @@ fn init_terminal(
                 "kitty keyboard protocol skipped"
             );
         } else {
+            // Recorded before the push is written, so a crash right after it still pops the layer
+            crate::terminal::set_pushed_kitty_flags(flags);
             xai_grok_shell::util::with_locked_stderr(|stderr| {
                 let _ = execute!(stderr, event::PushKeyboardEnhancementFlags(flags));
             });
