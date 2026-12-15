@@ -603,8 +603,21 @@ fn open_consent_browser(server_name: &str, auth_url: &str, opts: &LoginOpts) {
         if has_hook {
             tracing::warn!(%e, "Failed to open browser for MCP OAuth; the authorization URL was delivered to the login UI");
         } else {
-            tracing::warn!(%e, url = %auth_url, "Failed to open browser for MCP OAuth; user must visit URL manually");
+            // The query carries the OAuth state, so only the endpoint is logged.
+            tracing::warn!(%e, endpoint = %link_for_log(auth_url), "Failed to open browser for MCP OAuth; no link was shown because no login UI is attached");
         }
+    }
+}
+
+/// The authorization link without its query and fragment, which hold the OAuth state.
+fn link_for_log(auth_url: &str) -> String {
+    match url::Url::parse(auth_url) {
+        Ok(mut link) => {
+            link.set_query(None);
+            link.set_fragment(None);
+            link.to_string()
+        }
+        Err(_) => "<unparseable link>".to_string(),
     }
 }
 
@@ -749,7 +762,11 @@ async fn run_login_attempt(
     pending.set_ending(match &outcome {
         LoginOutcome::Expired => crate::oauth_login::Closing::Expired,
         LoginOutcome::Cancelled => crate::oauth_login::Closing::Stopped,
-        _ => crate::oauth_login::Closing::Done,
+        LoginOutcome::ExchangeFailed(_) => crate::oauth_login::Closing::Failed,
+        LoginOutcome::Denied(_) => crate::oauth_login::Closing::Denied,
+        LoginOutcome::Success { .. } | LoginOutcome::SetupFailed(_) => {
+            crate::oauth_login::Closing::Done
+        }
     });
     outcome
 }

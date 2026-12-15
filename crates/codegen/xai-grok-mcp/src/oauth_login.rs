@@ -43,6 +43,10 @@ pub(crate) enum Closing {
     Expired,
     /// Stopped from outside ([cancel_login]).
     Stopped,
+    /// A redirect was accepted and its token exchange failed.
+    Failed,
+    /// The authorization was refused.
+    Denied,
 }
 
 /// Fired once per attempt, before the browser open is tried.
@@ -226,10 +230,8 @@ pub mod copy {
             SubmitError::Expired => EXPIRED.to_string(),
             SubmitError::Denied(_) => DENIED.to_string(),
             SubmitError::ExchangeFailed(_) => FAILED.to_string(),
-            // Red stub: answered like any other finished attempt until the closing reasons exist.
-            SubmitError::PreviouslyFailed | SubmitError::PreviouslyDenied => {
-                ALREADY_SIGNED_IN.to_string()
-            }
+            SubmitError::PreviouslyFailed => FAILED.to_string(),
+            SubmitError::PreviouslyDenied => DENIED.to_string(),
             SubmitError::Malformed(message) if message.to_lowercase().contains("code") => {
                 NO_CODE.to_string()
             }
@@ -242,6 +244,9 @@ pub mod copy {
         match error {
             SubmitError::UnknownState | SubmitError::StateMismatch => STALE_PRESS_R.to_string(),
             SubmitError::Expired => EXPIRED_PRESS_R.to_string(),
+            SubmitError::ExchangeFailed(_) | SubmitError::PreviouslyFailed => {
+                FAILED_PRESS_R.to_string()
+            }
             other => submit_error(other),
         }
     }
@@ -339,6 +344,8 @@ pub async fn submit_redirect(state: &str, redirect_url: &str) -> Result<(), Subm
             Some(slot) => Arc::clone(slot),
             None => match registry.finished.iter().find(|(s, _)| s == state) {
                 Some((_, Closing::Expired)) => return Err(SubmitError::Expired),
+                Some((_, Closing::Failed)) => return Err(SubmitError::PreviouslyFailed),
+                Some((_, Closing::Denied)) => return Err(SubmitError::PreviouslyDenied),
                 Some(_) => return Err(SubmitError::AlreadyCompleted),
                 None => return Err(SubmitError::UnknownState),
             },
