@@ -636,14 +636,14 @@ pub(crate) fn login_epoch(server_name: &str) -> u64 {
 }
 
 /// A forced login is starting: every login of this server that began earlier and has not yet
-/// started its attempt is now out of date and must end as stopped instead of running.
-pub(crate) fn supersede_logins(server_name: &str) {
-    *REGISTRY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .epochs
-        .entry(server_name.to_string())
-        .or_insert(0) += 1;
+/// started its attempt is now out of date and must end as stopped instead of running. Returns the
+/// epoch it set, which is the one the forced login itself runs under: re-reading it later could
+/// pick up a newer forced login's number and hide that this one was superseded.
+pub(crate) fn supersede_logins(server_name: &str) -> u64 {
+    let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = registry.epochs.entry(server_name.to_string()).or_insert(0);
+    *epoch += 1;
+    *epoch
 }
 
 /// Registers the attempt of a server that now holds its login lock.
