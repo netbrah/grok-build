@@ -616,6 +616,7 @@ pub(super) fn handle_mcp_auth_submit_done(
     app: &mut AppView,
     agent_id: AgentId,
     server_name: String,
+    _attempt: Option<u64>,
     result: Result<(), (crate::views::mcp_auth_paste::McpAuthSubmitErrorKind, String)>,
 ) -> Vec<Effect> {
     if let Some(form) = app

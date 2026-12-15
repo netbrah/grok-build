@@ -901,6 +901,7 @@ fn mcp_auth_bad_paste_keeps_the_form_then_success_names_the_key() {
         Action::TaskComplete(TaskResult::McpAuthSubmitDone {
             agent_id: AgentId(0),
             server_name: "docs".into(),
+            attempt: Some(TEST_ATTEMPT),
             result: Err((McpAuthSubmitErrorKind::InvalidRedirect, "the redirect URL is incomplete".into())),
         }),
         &mut app,
@@ -914,6 +915,7 @@ fn mcp_auth_bad_paste_keeps_the_form_then_success_names_the_key() {
         Action::TaskComplete(TaskResult::McpAuthSubmitDone {
             agent_id: AgentId(0),
             server_name: "docs".into(),
+            attempt: Some(TEST_ATTEMPT),
             result: Ok(()),
         }),
         &mut app,
@@ -1328,5 +1330,69 @@ fn mcp_auth_a_superseded_failure_with_mcps_closed_is_logged_once_and_never_toast
         let toast = test_agent(&app, AgentId(0)).toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
         let want = crate::views::mcp_auth_paste::result_line("docs", &Ok(O::Expired)).unwrap().1;
         assert_eq!(toast, want, "{closing}");
+    }
+}
+
+/// A's paste is in flight, B starts, then A's reply arrives: B's box is the same as before it, whatever A's
+/// reply says. B's own reply still lands.
+#[test]
+fn mcp_auth_a_pastes_reply_after_b_started_never_touches_bs_box() {
+    use crate::views::mcp_auth_paste::{LoginNotice, McpAuthPastePhase, McpAuthSubmitErrorKind};
+    let replies: [Result<(), (McpAuthSubmitErrorKind, String)>; 3] = [
+        Err((McpAuthSubmitErrorKind::InvalidRedirect, "the redirect URL is incomplete".into())),
+        Err((McpAuthSubmitErrorKind::Other, "sign-in submit failed".into())),
+        Ok(()),
+    ];
+    for reply in replies {
+        let mut app = mcp_auth_app(false);
+        app.active_view = ActiveView::Agent(AgentId(0));
+        let a = press_sign_in(&mut app);
+        open_box(&mut app, "a");
+        let effects = dispatch(
+            Action::McpAuthSubmit {
+                server_name: "docs".into(),
+                redirect_url: crate::views::mcp_auth_paste::PastedRedirectUrl(
+                    "http://127.0.0.1:41234/callback?code=c&state=a".into(),
+                ),
+            },
+            &mut app,
+        );
+        let sent_for = match effects.as_slice() {
+            [Effect::McpAuthSubmit { attempt, .. }] => *attempt,
+            other => panic!("expected one submit, got {other:?}"),
+        };
+        assert_eq!(sent_for, Some(a), "the paste is tagged with the live attempt");
+        // Esc stops A's box; the row is pressed again before A's reply comes.
+        app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap().mcp_auth = None;
+        let b = press_sign_in(&mut app);
+        open_box(&mut app, "b");
+        let now = crate::views::mcp_auth_paste::now_unix_ms();
+        let before = mcp_auth_form(&app).unwrap().lines(80, now);
+        let before_detail = mcp_auth_form(&app).unwrap().detail.clone();
+        dispatch(
+            Action::TaskComplete(TaskResult::McpAuthSubmitDone {
+                agent_id: AgentId(0),
+                server_name: "docs".into(),
+                attempt: sent_for,
+                result: reply.clone(),
+            }),
+            &mut app,
+        );
+        let form = mcp_auth_form(&app).unwrap();
+        assert_eq!(form.phase, McpAuthPastePhase::Waiting, "{reply:?}");
+        assert_eq!(form.notice, None, "{reply:?}");
+        assert_eq!(form.detail, before_detail, "{reply:?}");
+        assert_eq!(form.lines(80, now), before, "{reply:?}: B's box is unchanged");
+        // B's own reply lands.
+        dispatch(
+            Action::TaskComplete(TaskResult::McpAuthSubmitDone {
+                agent_id: AgentId(0),
+                server_name: "docs".into(),
+                attempt: Some(b),
+                result: Err((McpAuthSubmitErrorKind::InvalidRedirect, "incomplete".into())),
+            }),
+            &mut app,
+        );
+        assert_eq!(mcp_auth_form(&app).unwrap().notice, Some(LoginNotice::NotAnAddress));
     }
 }

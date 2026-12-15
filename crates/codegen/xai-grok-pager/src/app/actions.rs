@@ -1811,6 +1811,8 @@ pub enum Effect {
         session_id: acp::SessionId,
         server_name: String,
         redirect_url: crate::views::mcp_auth_paste::PastedRedirectUrl,
+        /// The live attempt the paste belongs to, so its reply never lands on a newer attempt's box.
+        attempt: Option<u64>,
     },
     /// Stop a pending MCP sign-in (x.ai/mcp/auth_cancel).
     McpAuthCancel {
@@ -2767,6 +2769,8 @@ pub enum TaskResult {
     McpAuthSubmitDone {
         agent_id: AgentId,
         server_name: String,
+        /// The attempt the paste was sent for (None when none was live).
+        attempt: Option<u64>,
         result: Result<(), (crate::views::mcp_auth_paste::McpAuthSubmitErrorKind, String)>,
     },
     /// x.ai/mcp/auth_cancel answered; `cancelled` is false when nothing was pending.
