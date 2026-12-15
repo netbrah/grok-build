@@ -10814,7 +10814,7 @@ Additional requirements / notices:
   Upstream license expression: Apache-2.0 AND ISC. All of the following license terms apply: Apache-2.0, ISC.
 
 --------------------------------------------------------------------------------
-rmcp 2.1.0
+rmcp 3.12.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/modelcontextprotocol/rust-sdk
 License: Apache-2.0
@@ -10828,7 +10828,7 @@ Additional requirements / notices:
   Apache-2.0 additional terms: this package is used unmodified from its upstream source/crates.io (or git) release for this product build. Any NOTICE file shipped with the package (if present) is reproduced below.
 
 --------------------------------------------------------------------------------
-rmcp-macros 2.1.0
+rmcp-macros 3.12.0
 --------------------------------------------------------------------------------
 Source:  https://github.com/modelcontextprotocol/rust-sdk
 License: Apache-2.0

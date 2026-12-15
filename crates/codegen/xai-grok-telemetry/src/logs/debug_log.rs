@@ -50,7 +50,7 @@ pub const ACP_UPDATE_TARGET: &str = "acp_update";
 /// `xai-grok-pager/src/tracing.rs` for the consumer side.
 pub const ACP_UPDATE_PAYLOAD_TARGET: &str = "acp_update_payload";
 
-/// Module path of rmcp 2.1's per-reconnect SSE warn (`sse stream error: ...`), which subscribers demote to `error` to drop the flood.
+/// Module path of rmcp 3.12's per-reconnect SSE warn (`sse stream error: ...`), which subscribers demote to `error` to drop the flood.
 /// Re-check on rmcp bump.
 pub const RMCP_SSE_NOISE_TARGET: &str = "rmcp::transport::common::client_side_sse";
 
