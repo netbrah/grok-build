@@ -195,6 +195,24 @@ pub mod copy {
     pub const CHECKING: &str = "Checking that sign-in…";
     pub const FAILED_PRESS_R: &str = FAILED;
 
+    /// Red stubs: the one-shot command line has its own endings, filled in by the next commit.
+    pub const STEP_1_CLI: &str = STEP_1;
+    pub const STALE_CLI: &str = STALE;
+    pub const EXPIRED_CLI: &str = EXPIRED;
+    pub const FAILED_CLI: &str = FAILED;
+
+    pub fn paste_error_cli(error: &PasteError) -> Option<String> {
+        paste_error(error)
+    }
+
+    pub fn submit_error_cli(error: &SubmitError) -> String {
+        submit_error(error)
+    }
+
+    pub fn outcome_line_cli(outcome: &LoginOutcome) -> String {
+        outcome_line(outcome)
+    }
+
     /// "Sign in to 'name'".
     pub fn headline(server: &str) -> String {
         format!("Sign in to '{server}'")

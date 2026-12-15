@@ -165,7 +165,7 @@ async fn the_banner_is_four_plain_steps_that_fit_a_small_terminal() {
     let text = cli.out.text();
     let banner = text.trim_end();
 
-    for step in [copy::STEP_1, copy::STEP_2, copy::STEP_3, copy::STEP_4] {
+    for step in [copy::STEP_1_CLI, copy::STEP_2, copy::STEP_3, copy::STEP_4] {
         assert!(
             banner.lines().any(|l| l.trim() == step),
             "missing {step:?} in:\n{banner}"
@@ -175,7 +175,7 @@ async fn the_banner_is_four_plain_steps_that_fit_a_small_terminal() {
             "{step:?} is wider than 80 columns"
         );
     }
-    let positions: Vec<_> = [copy::STEP_1, copy::STEP_2, copy::STEP_3, copy::STEP_4]
+    let positions: Vec<_> = [copy::STEP_1_CLI, copy::STEP_2, copy::STEP_3, copy::STEP_4]
         .iter()
         .map(|s| banner.find(s).unwrap())
         .collect();
@@ -300,17 +300,18 @@ async fn an_older_attempts_link_says_so_and_the_attempt_stays_alive() {
     let mut cli = start(TokenMode::Accept, Duration::from_secs(30)).await;
     let older = cli.address("c", Some("some-older-state")).await;
     cli.type_line(&older).await;
-    cli.out.wait_for(copy::STALE).await;
+    cli.out.wait_for(copy::STALE_CLI).await;
     cli.type_line("http://127.0.0.1:9/callback?code=c&state=s")
         .await;
     for _ in 0..100 {
-        if cli.out.text().matches(copy::STALE).count() == 2 {
+        if cli.out.text().matches(copy::STALE_CLI).count() == 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let out = cli.out.text();
-    assert_eq!(out.matches(copy::STALE).count(), 2, "{out}");
+    assert_eq!(out.matches(copy::STALE_CLI).count(), 2, "{out}");
+    assert!(!out.contains("Press"), "{out}");
     assert!(!out.contains(copy::SIGNED_IN));
     let redirect = cli.redirect("code-cli-old").await;
     cli.type_line(&redirect).await;
@@ -328,7 +329,8 @@ async fn a_rejected_code_reports_failure_and_stores_nothing() {
         LoginOutcome::ExchangeFailed(_)
     ));
     let out = cli.out.text();
-    assert!(out.contains(copy::FAILED), "{out}");
+    assert!(out.contains(copy::FAILED_CLI), "{out}");
+    assert!(!out.contains("Press"), "{out}");
     assert!(!out.contains(copy::SIGNED_IN), "{out}");
     assert!(!out.contains("bad-code"), "{out}");
     assert!(!cli.has_stored_token());
@@ -358,7 +360,12 @@ async fn a_cancelled_sign_in_ends_the_attempt_with_one_line() {
 async fn an_unanswered_login_says_it_took_too_long() {
     let mut cli = start(TokenMode::Accept, Duration::from_millis(500)).await;
     assert_eq!(cli.finish().await, LoginOutcome::Expired);
-    assert!(cli.out.text().contains(copy::EXPIRED), "{}", cli.out.text());
+    assert!(
+        cli.out.text().contains(copy::EXPIRED_CLI),
+        "{}",
+        cli.out.text()
+    );
+    assert!(!cli.out.text().contains("Press"), "{}", cli.out.text());
     assert!(!cli.has_stored_token());
 }
 
@@ -399,4 +406,48 @@ async fn end_of_input_does_not_stop_the_loopback_callback() {
     let resp = client.get(&redirect).send().await.unwrap();
     assert!(resp.status().is_success());
     assert!(matches!(cli.finish().await, LoginOutcome::Success { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_command_line_has_no_key_to_press_and_never_says_to() {
+    let cli = start(TokenMode::Accept, Duration::from_secs(30)).await;
+    let banner = cli.out.text();
+    assert!(
+        !banner.contains("Press") && !banner.contains("press r"),
+        "{banner}"
+    );
+    assert!(
+        banner
+            .lines()
+            .any(|l| l.trim() == "1. Open the link below and sign in (it may already be open)."),
+        "{banner}"
+    );
+    drop(cli);
+
+    let mut older = start(TokenMode::Accept, Duration::from_secs(30)).await;
+    let stale = older.address("c", Some("some-older-state")).await;
+    older.type_line(&stale).await;
+    older.out.wait_for(copy::STALE_CLI).await;
+    let stale_out = older.out.text();
+    assert!(stale_out.contains("This link is from an older attempt. Run the command again."));
+    let redirect = older.redirect("code-cli-nopress").await;
+    older.type_line(&redirect).await;
+    let _ = older.finish().await;
+
+    let mut failed = start(TokenMode::Reject, Duration::from_secs(30)).await;
+    let redirect = failed.redirect("bad-code").await;
+    failed.type_line(&redirect).await;
+    let _ = failed.finish().await;
+    let failed_out = failed.out.text();
+    assert!(failed_out.contains("That sign-in didn't work. Run the command again."));
+
+    let mut slow = start(TokenMode::Accept, Duration::from_millis(500)).await;
+    let _ = slow.finish().await;
+    let slow_out = slow.out.text();
+    assert!(slow_out.contains("That took too long. Run the command again."));
+
+    for out in [stale_out, failed_out, slow_out] {
+        assert!(!out.contains("Press") && !out.contains("press r"), "{out}");
+    }
 }

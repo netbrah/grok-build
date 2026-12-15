@@ -35,7 +35,7 @@ fn say<W: std::io::Write>(out: &mut W, text: &str) {
 fn print_banner<W: std::io::Write>(out: &mut W, name: &str, event: &AuthUrlEvent) {
     say(out, &copy::headline(name));
     say(out, "");
-    for step in [copy::STEP_1, copy::STEP_2, copy::STEP_3, copy::STEP_4] {
+    for step in [copy::STEP_1_CLI, copy::STEP_2, copy::STEP_3, copy::STEP_4] {
         say(out, step);
     }
     say(out, "");
@@ -56,10 +56,10 @@ fn print_outcome<W: std::io::Write>(out: &mut W, target: &LoginTarget, outcome: 
             );
         }
         LoginOutcome::ExchangeFailed(detail) => {
-            say(out, copy::FAILED);
+            say(out, copy::FAILED_CLI);
             say(out, &format!("({detail})"));
         }
-        other => say(out, &copy::outcome_line(other)),
+        other => say(out, &copy::outcome_line_cli(other)),
     }
 }
 
@@ -89,7 +89,7 @@ fn handle_line(line: &str, pending: &mut String, port: u16) -> Action {
         }
         Err(error @ PasteError::Incomplete(_)) if pending.lines().count() < MAX_WRAPPED_LINES => {
             *pending = combined;
-            copy::paste_error(&error).map_or(Action::Nothing, Action::Say)
+            copy::paste_error_cli(&error).map_or(Action::Nothing, Action::Say)
         }
         // A refusal is sent on so the attempt can check its state and end as cancelled.
         Err(PasteError::OAuthError(_)) => {
@@ -98,7 +98,7 @@ fn handle_line(line: &str, pending: &mut String, port: u16) -> Action {
         }
         Err(error) => {
             pending.clear();
-            copy::paste_error(&error).map_or(Action::Nothing, Action::Say)
+            copy::paste_error_cli(&error).map_or(Action::Nothing, Action::Say)
         }
     }
 }
@@ -151,7 +151,7 @@ where
             Some(result) = result_rx.recv() => match result {
                 // The final outcome reports these two.
                 Ok(()) | Err(SubmitError::Denied(_) | SubmitError::ExchangeFailed(_)) => {}
-                Err(error) => say(out, &copy::submit_error(&error)),
+                Err(error) => say(out, &copy::submit_error_cli(&error)),
             },
             line = lines.next_line(), if input_open && attempt.is_some() => match line {
                 Ok(Some(line)) => {
@@ -177,7 +177,7 @@ where
     // Answers that raced with the end (a paste that lost) still get their line.
     while let Ok(result) = result_rx.try_recv() {
         if let Err(error @ SubmitError::AlreadyCompleted) = result {
-            say(out, &copy::submit_error(&error));
+            say(out, &copy::submit_error_cli(&error));
         }
     }
     print_outcome(out, target, &outcome);
