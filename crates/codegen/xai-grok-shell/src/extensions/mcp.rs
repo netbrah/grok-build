@@ -1808,25 +1808,31 @@ pub(crate) fn register_auth_cancel(
     server: &str,
     attempt_id: Option<u64>,
 ) -> tokio::sync::oneshot::Receiver<()> {
-    let _ = attempt_id;
     let (tx, rx) = tokio::sync::oneshot::channel();
     AUTH_CANCELS.with(|m| {
         let mut m = m.borrow_mut();
         m.retain(|_, (_, tx)| !tx.is_closed());
-        m.insert((session.to_string(), server.to_string()), (None, tx));
+        m.insert((session.to_string(), server.to_string()), (attempt_id, tx));
     });
     rx
 }
 
 /// True when the waiting attempt for (session, server) is another attempt than the one being cancelled.
 pub(crate) fn cancel_is_for_an_older_attempt(session: &str, server: &str, attempt_id: Option<u64>) -> bool {
-    let _ = (session, server, attempt_id);
-    false
+    let key = (session.to_string(), server.to_string());
+    AUTH_CANCELS.with(|m| {
+        m.borrow()
+            .get(&key)
+            .is_some_and(|(waiting, _)| matches!((waiting, attempt_id), (Some(w), Some(a)) if *w != a))
+    })
 }
 
-/// Flip the switch. True when an attempt was still waiting on it.
+/// Flip the switch. True when an attempt was still waiting on it. A cancel for another attempt than the
+/// one waiting flips nothing; without an id it stops the latest.
 pub(crate) fn cancel_auth(session: &str, server: &str, attempt_id: Option<u64>) -> bool {
-    let _ = attempt_id;
+    if cancel_is_for_an_older_attempt(session, server, attempt_id) {
+        return false;
+    }
     AUTH_CANCELS.with(|m| {
         m.borrow_mut()
             .remove(&(session.to_string(), server.to_string()))

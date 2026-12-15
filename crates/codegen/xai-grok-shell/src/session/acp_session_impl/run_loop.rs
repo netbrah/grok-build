@@ -2023,6 +2023,16 @@ pub(super) async fn run_session(
                                 // The login's own stop: closes the latch and the listener, and never
                                 // interrupts a code exchange already under way. The trigger then ends
                                 // with LoginOutcome::Cancelled.
+                                if crate::extensions::mcp::cancel_is_for_an_older_attempt(
+                                    &session_id,
+                                    &server_name,
+                                    attempt_id,
+                                ) {
+                                    // That attempt is already gone and a newer one now waits: not this
+                                    // cancel's to stop.
+                                    let _ = respond_to.send(false);
+                                    return;
+                                }
                                 let found = xai_grok_mcp::oauth::cancel_login(&server_name).await;
                                 // Before an attempt registers (discovery, registration) there is nothing
                                 // for cancel_login to stop and no exchange to protect: drop the trigger.
