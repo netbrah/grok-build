@@ -1,5 +1,8 @@
 //! Shared mock authorization server for the MCP OAuth login tests (127.0.0.1 only).
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test binary that includes this module uses a different part of it"
+)]
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
