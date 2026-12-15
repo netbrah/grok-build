@@ -11822,6 +11822,22 @@ fn execution_name_for_a_namespace_equal_to_name_is_the_flat_name() {
     );
 }
 
+/// Control for the namespace-equals-name rule: a real `mcp__<server>` namespace
+/// with a member name keeps mapping to `<server>__<member>`, a namespace that
+/// differs from the name and is not `mcp__` stays unresolved, and a call with no
+/// namespace keeps its stored name. Green at 54ccc9dc and after the fix.
+#[test]
+fn execution_name_for_a_real_mcp_namespace_with_a_member_name_is_unchanged() {
+    use super::super::turn::execution_tool_name;
+    assert_eq!(execution_tool_name(Some("mcp__crm"), "list"), "crm__list");
+    assert_eq!(execution_tool_name(Some("mcp__nope"), "list"), "nope__list");
+    assert_eq!(
+        execution_tool_name(Some("vendor__crm"), "list"),
+        "mcp-namespace-unresolved:list"
+    );
+    assert_eq!(execution_tool_name(None, "crm__list"), "crm__list");
+}
+
 #[test]
 fn intake_execution_name_is_the_catalog_key() {
     let qualified = super::super::turn::execution_tool_name(Some("mcp__crm"), "list");
