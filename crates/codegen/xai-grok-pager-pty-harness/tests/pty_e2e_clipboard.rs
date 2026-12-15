@@ -15,6 +15,8 @@ mod bracketed_ime_paste_skips_clipboard_image_macos;
 mod image_chip_preview_path_free_pty;
 #[path = "pty_e2e/middle_click_pastes_primary_linux.rs"]
 mod middle_click_pastes_primary_linux;
+#[path = "pty_e2e/ssh_mouse_capture_pty.rs"]
+mod ssh_mouse_capture_pty;
 #[path = "pty_e2e/paste_bracketed_chip_text_sends_full_payload.rs"]
 mod paste_bracketed_chip_text_sends_full_payload;
 #[path = "pty_e2e/paste_bracketed_inline_text_echoes_and_sends_intact.rs"]
