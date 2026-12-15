@@ -1064,3 +1064,33 @@ fn copy_has_a_waiting_line_and_an_expired_line_for_a_late_paste() {
     );
     assert_eq!(copy::submit_error(&SubmitError::Expired), copy::EXPIRED);
 }
+
+#[test]
+fn the_screen_wording_says_to_press_r() {
+    use xai_grok_mcp::oauth_login::copy;
+    assert_eq!(
+        copy::STALE_PRESS_R,
+        "This link is from an older attempt. Press r to start again."
+    );
+    assert_eq!(
+        copy::EXPIRED_PRESS_R,
+        "Took too long — press r to start again."
+    );
+    for stale in [SubmitError::UnknownState, SubmitError::StateMismatch] {
+        assert_eq!(copy::submit_error_in_tui(&stale), copy::STALE_PRESS_R);
+    }
+    assert_eq!(
+        copy::submit_error_in_tui(&SubmitError::Expired),
+        copy::EXPIRED_PRESS_R
+    );
+    assert_eq!(
+        copy::submit_error_in_tui(&SubmitError::AlreadyCompleted),
+        copy::ALREADY_SIGNED_IN
+    );
+    for line in [copy::STALE_PRESS_R, copy::EXPIRED_PRESS_R] {
+        let lower = line.to_lowercase();
+        for word in ["redirect", "callback", "oauth", "state"] {
+            assert!(!lower.contains(word), "{word:?} in {line:?}");
+        }
+    }
+}

@@ -313,6 +313,11 @@ impl McpCredentialStoreAdapter {
     }
 }
 
+/// Test hook: holds the token save of one server back, like a slow disk.
+#[cfg(test)]
+pub(crate) static SAVE_DELAY: std::sync::Mutex<Option<(String, std::time::Duration)>> =
+    std::sync::Mutex::new(None);
+
 #[async_trait::async_trait]
 impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
     async fn load(
@@ -343,6 +348,12 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
         let name = self.server_name.clone();
         let url = self.server_url.clone();
         tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some((held, delay)) = SAVE_DELAY.lock().unwrap().clone()
+                && held == name
+            {
+                std::thread::sleep(delay);
+            }
             let mut store = McpCredentialStore::load_default().unwrap_or_default();
             store
                 .insert_and_save(&name, &url, credentials)

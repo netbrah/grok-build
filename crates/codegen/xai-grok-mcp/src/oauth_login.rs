@@ -172,6 +172,10 @@ pub mod copy {
     /// The attempt was stopped by a newer login or by the user backing out.
     pub const CANCELLED: &str = "Sign-in was stopped.";
     /// Shown once when another sign-in for the same server holds the lock.
+    /// The /mcps wording of [STALE].
+    pub const STALE_PRESS_R: &str = "This link is from an older attempt. Press r to start again.";
+    /// The /mcps wording of [EXPIRED].
+    pub const EXPIRED_PRESS_R: &str = "Took too long — press r to start again.";
     pub const WAITING: &str = "Another sign-in for this server is running. Waiting for it…";
     pub const EXPIRED: &str = "Took too long — run the command again.";
     pub const FAILED: &str = "Sign-in didn't go through. Run the command again.";
@@ -219,6 +223,11 @@ pub mod copy {
             }
             SubmitError::Malformed(_) => NOT_A_URL.to_string(),
         }
+    }
+
+    /// The same, worded for the /mcps screen, where the way forward is a key, not a command.
+    pub fn submit_error_in_tui(error: &SubmitError) -> String {
+        submit_error(error)
     }
 
     /// The one line that ends a login.
