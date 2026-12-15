@@ -49,6 +49,7 @@ pub mod credentials;
 pub mod elicitation;
 mod generation;
 pub mod liveness;
+pub mod login_cli;
 pub mod mcp_http_client;
 pub mod oauth;
 pub mod oauth_config;
