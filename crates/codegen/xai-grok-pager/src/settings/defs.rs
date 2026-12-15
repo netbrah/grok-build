@@ -1623,6 +1623,17 @@ pub fn default_settings() -> Vec<SettingMeta> {
 
 /// The text of the "Text selection" setting. Its last sentence names the modifier that bypasses mouse reporting, which
 /// differs per terminal (formal's ssh-copy report, section 3): Shift-drag is wrong for iTerm2 and Terminal.app.
+macro_rules! unknown_brand_selection_hint {
+    () => {
+        "Hold Shift and drag to select (iTerm2: Option, Terminal.app: fn)"
+    };
+}
+
+/// The one line shown when the terminal brand is not identified (over ssh TERM_PROGRAM is usually not forwarded): it
+/// names every Mac terminal's modifier instead of guessing one. Applies when mouse capture is on; with capture released a
+/// plain drag selects natively and no modifier is needed.
+pub(crate) const UNKNOWN_BRAND_SELECTION_HINT: &str = unknown_brand_selection_hint!();
+
 pub(crate) fn native_selection_description(
     brand: crate::terminal::TerminalName,
     mac_host: bool,
@@ -1676,10 +1687,32 @@ mod native_selection_description_tests {
 
     #[test]
     fn terminals_that_bypass_with_shift_still_say_shift() {
-        for brand in [T::Ghostty, T::WezTerm, T::Kitty, T::Alacritty, T::WindowsTerminal, T::JetBrains, T::Unknown] {
+        for brand in [T::Ghostty, T::WezTerm, T::Kitty, T::Alacritty, T::WindowsTerminal, T::JetBrains] {
             assert!(desc(brand, true).contains("hold Shift"), "{brand:?}");
         }
         assert!(desc(T::VsCode, false).contains("hold Shift"), "VS Code off macOS bypasses with Shift");
+    }
+
+    #[test]
+    fn unknown_brand_gets_the_combined_line() {
+        use super::UNKNOWN_BRAND_SELECTION_HINT as hint;
+        assert_eq!(hint, "Hold Shift and drag to select (iTerm2: Option, Terminal.app: fn)");
+        assert!(desc(T::Unknown, true).contains(hint), "{}", desc(T::Unknown, true));
+        assert!(desc(T::Unknown, false).contains(hint));
+    }
+
+    #[test]
+    fn the_combined_line_fits_80_columns() {
+        let width = super::UNKNOWN_BRAND_SELECTION_HINT.chars().count();
+        assert!(width <= 80, "{width} columns");
+        assert!(super::UNKNOWN_BRAND_SELECTION_HINT.is_ascii(), "ascii, so chars equal columns");
+    }
+
+    #[test]
+    fn known_brands_keep_their_own_modifier_not_the_combined_line() {
+        for brand in [T::Iterm2, T::AppleTerminal, T::VsCode, T::Ghostty, T::WezTerm, T::Kitty, T::Alacritty] {
+            assert!(!desc(brand, true).contains("(iTerm2: Option, Terminal.app: fn)"), "{brand:?}");
+        }
     }
 
     #[test]
