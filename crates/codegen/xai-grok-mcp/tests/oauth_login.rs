@@ -1,5 +1,9 @@
 //! Public-API tests for one MCP OAuth login attempt: paste, loopback callback and disk poll race
 //! for a single token exchange. Everything runs against a mock authorization server on 127.0.0.1.
+#![allow(
+    clippy::field_reassign_with_default,
+    reason = "LoginOpts starts from its production Default and each test changes the few fields it needs"
+)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -380,6 +384,10 @@ async fn start(mode: TokenMode, tweak: impl FnOnce(&mut LoginOpts)) -> Run {
 }
 
 async fn get_page(port: u16, query: &str) -> (u16, String) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "loopback-only test client: no TLS or proxy policy applies to 127.0.0.1"
+    )]
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let resp = client
         .get(format!("http://127.0.0.1:{port}/callback?{query}"))
@@ -642,7 +650,7 @@ async fn an_unanswered_attempt_expires_once_and_then_refuses_input() {
     assert_eq!(run.outcome().await, LoginOutcome::Expired);
     assert_eq!(
         submit_redirect(&run.state, &run.redirect("code-9")).await,
-        Err(SubmitError::AlreadyCompleted)
+        Err(SubmitError::Expired)
     );
     assert_eq!(run.mock.token_calls(), 0);
     assert!(!run.stored_token());

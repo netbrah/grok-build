@@ -120,6 +120,10 @@ where
     opts.on_auth_url = Some(Arc::new(move |event| {
         let _ = event_tx.send(event.clone());
     }));
+    let (wait_tx, mut wait_rx) = mpsc::unbounded_channel::<()>();
+    opts.on_wait = Some(Arc::new(move || {
+        let _ = wait_tx.send(());
+    }));
     let mut login = {
         let target = target.clone();
         tokio::spawn(async move {
@@ -137,6 +141,7 @@ where
             done = &mut login => {
                 break done.unwrap_or_else(|e| LoginOutcome::SetupFailed(format!("login task failed: {e}")));
             }
+            Some(()) = wait_rx.recv() => say(out, copy::WAITING),
             Some(event) = event_rx.recv() => {
                 print_banner(out, &target.name, &event);
                 if let Some(state) = auth_url_state(&event.auth_url) {

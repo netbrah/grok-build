@@ -87,6 +87,20 @@ pub async fn login_mcp_server(
     byo_config: Option<&McpOAuthConfig>,
     opts: LoginOpts,
 ) -> LoginOutcome {
+    // One login per server at a time, across processes and inside this one. A second caller waits
+    // here; if the first one signed in, that is this one's result too, otherwise it starts its own.
+    let token_before = stored_access_token(server_name, server_url).await;
+    let _lock = lock_auth(server_name, opts.on_wait.clone()).await;
+    let token_after = stored_access_token(server_name, server_url).await;
+    if token_after.is_some() && token_after != token_before {
+        tracing::info!(
+            server = server_name,
+            "Another login finished while this one waited; reusing it"
+        );
+        return LoginOutcome::Success {
+            key: credential_key(server_name, server_url),
+        };
+    }
     let manager = match ready_login_manager(server_name, server_url).await {
         Ok(manager) => manager,
         Err(outcome) => return outcome,
@@ -232,33 +246,21 @@ pub(crate) async fn authenticate_mcp_server_dedup(
     result
 }
 
+/// Takes this server's cross-process login lock, waiting (bounded) for another login to finish.
+/// Calls on_wait once if it has to wait. None when there is nowhere to lock, the lock file cannot
+/// be opened or the wait timed out: the caller goes on without it.
 #[cfg(unix)]
-async fn authenticate_with_fs_lock(
+async fn lock_auth(
     server_name: &str,
-    server_url: &str,
-    auth_manager: &Arc<Mutex<AuthorizationManager>>,
-    byo_config: Option<&McpOAuthConfig>,
-    force: bool,
-) -> Result<(), String> {
+    on_wait: Option<crate::oauth_login::WaitHook>,
+) -> Option<std::fs::File> {
     let Some(lock_path) = auth_lock_path(server_name) else {
         tracing::warn!("No grok home for the auth lock; proceeding without cross-process dedup");
-        return run_browser_auth_flow(
-            server_name,
-            server_url,
-            auth_manager,
-            byo_config,
-            None,
-            !force,
-        )
-        .await;
+        return None;
     };
-
     if let Some(parent) = lock_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-
-    let token_before = stored_access_token(server_name, server_url).await;
-
     let lock_file = match std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -268,22 +270,14 @@ async fn authenticate_with_fs_lock(
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(%e, "Failed to create auth lock file; proceeding without cross-process dedup");
-            return run_browser_auth_flow(
-                server_name,
-                server_url,
-                auth_manager,
-                byo_config,
-                None,
-                !force,
-            )
-            .await;
+            return None;
         }
     };
-
-    let lock_file = tokio::task::spawn_blocking(move || {
+    let locked = tokio::task::spawn_blocking(move || {
         use std::os::unix::io::AsRawFd;
         let fd = lock_file.as_raw_fd();
         let deadline = std::time::Instant::now() + AUTH_LOCK_WAIT;
+        let mut announced = false;
         loop {
             if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 return Some(lock_file);
@@ -292,6 +286,12 @@ async fn authenticate_with_fs_lock(
             match err.kind() {
                 std::io::ErrorKind::Interrupted => continue,
                 std::io::ErrorKind::WouldBlock => {
+                    if !announced {
+                        announced = true;
+                        if let Some(on_wait) = &on_wait {
+                            on_wait();
+                        }
+                    }
                     if std::time::Instant::now() >= deadline {
                         return None;
                     }
@@ -304,11 +304,30 @@ async fn authenticate_with_fs_lock(
     .await
     .ok()
     .flatten();
-
-    if lock_file.is_none() {
+    if locked.is_none() {
         tracing::warn!("Timed out waiting for auth lock; re-checking the store before a new flow");
     }
-    let _lock_guard = lock_file;
+    locked
+}
+
+#[cfg(not(unix))]
+async fn lock_auth(
+    _server_name: &str,
+    _on_wait: Option<crate::oauth_login::WaitHook>,
+) -> Option<std::fs::File> {
+    None
+}
+
+#[cfg(unix)]
+async fn authenticate_with_fs_lock(
+    server_name: &str,
+    server_url: &str,
+    auth_manager: &Arc<Mutex<AuthorizationManager>>,
+    byo_config: Option<&McpOAuthConfig>,
+    force: bool,
+) -> Result<(), String> {
+    let token_before = stored_access_token(server_name, server_url).await;
+    let _lock_guard = lock_auth(server_name, None).await;
 
     if force {
         // The caller already refreshed and hydrated this manager; an explicit re-login goes to the browser.
@@ -688,7 +707,8 @@ async fn run_login_attempt(
     };
     let token_before = stored_access_token(server_name, server_url).await;
 
-    let (slot, _pending, mut delivery_rx) = crate::oauth_login::register_for(server_name, &state);
+    let (slot, mut pending, mut delivery_rx) =
+        crate::oauth_login::register_for(server_name, &state);
     let _server = start_oauth_callback_server(listener, Arc::clone(&slot));
 
     let deadline = tokio::time::Instant::now() + opts.timeout;
@@ -723,6 +743,11 @@ async fn run_login_attempt(
     )
     .await;
     let _ = pending_authorizations.delete(&state).await;
+    pending.set_ending(match &outcome {
+        LoginOutcome::Expired => crate::oauth_login::Closing::Expired,
+        LoginOutcome::Cancelled => crate::oauth_login::Closing::Stopped,
+        _ => crate::oauth_login::Closing::Done,
+    });
     outcome
 }
 
@@ -764,14 +789,14 @@ async fn decide_login(
                 key: credential_key(server_name, server_url),
             };
         }
-        Wake::Deadline if slot.close() => {
+        Wake::Deadline if slot.close_as(crate::oauth_login::Closing::Expired) => {
             tracing::warn!(
                 server = server_name,
                 "OAuth consent timed out (browser flow abandoned?)"
             );
             return LoginOutcome::Expired;
         }
-        Wake::Cancelled if slot.close() => {
+        Wake::Cancelled if slot.close_as(crate::oauth_login::Closing::Stopped) => {
             tracing::info!(server = server_name, "OAuth login cancelled");
             return LoginOutcome::Cancelled;
         }
