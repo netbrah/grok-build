@@ -523,6 +523,9 @@ struct Registry {
     by_server: HashMap<String, Arc<AttemptHandle>>,
     /// Recently ended attempts, so a late input reads "already finished" rather than "unknown".
     finished: VecDeque<(String, Closing)>,
+    /// Bumped each time a forced login starts for a server; a login that began earlier and is
+    /// still waiting for the lock gives way when it sees the number moved.
+    epochs: HashMap<String, u64>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
@@ -558,6 +561,28 @@ pub(crate) struct AttemptGuard {
     server: String,
     handle: Arc<AttemptHandle>,
     deadline: tokio::time::Instant,
+}
+
+/// The server's login epoch. A login reads it before it waits for the lock and compares after.
+pub(crate) fn login_epoch(server_name: &str) -> u64 {
+    REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .epochs
+        .get(server_name)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// A forced login is starting: every login of this server that began earlier and has not yet
+/// started its attempt is now out of date and must end as stopped instead of running.
+pub(crate) fn supersede_logins(server_name: &str) {
+    *REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .epochs
+        .entry(server_name.to_string())
+        .or_insert(0) += 1;
 }
 
 /// Registers the attempt of a server that now holds its login lock.
