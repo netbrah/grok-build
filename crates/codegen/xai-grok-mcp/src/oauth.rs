@@ -75,13 +75,29 @@ pub async fn login_mcp_server(
     byo_config: Option<&McpOAuthConfig>,
     opts: LoginOpts,
 ) -> LoginOutcome {
+    let manager = match ready_login_manager(server_name, server_url).await {
+        Ok(manager) => manager,
+        Err(outcome) => return outcome,
+    };
+    run_login_attempt(server_name, server_url, &manager, byo_config, &opts).await
+}
+
+/// A fresh manager with the credential store attached and fail-closed discovery already done.
+async fn ready_login_manager(
+    server_name: &str,
+    server_url: &str,
+) -> Result<Arc<Mutex<AuthorizationManager>>, LoginOutcome> {
     let parsed_url = match url::Url::parse(server_url) {
         Ok(url) => url,
-        Err(e) => return LoginOutcome::SetupFailed(format!("Invalid MCP server URL: {e}")),
+        Err(e) => return Err(LoginOutcome::SetupFailed(format!("Invalid MCP server URL: {e}"))),
     };
     let mut manager = match AuthorizationManager::new(server_url).await {
         Ok(manager) => manager,
-        Err(e) => return LoginOutcome::SetupFailed(format!("Failed to create OAuth manager: {e}")),
+        Err(e) => {
+            return Err(LoginOutcome::SetupFailed(format!(
+                "Failed to create OAuth manager: {e}"
+            )));
+        }
     };
     manager.set_credential_store(crate::credentials::McpCredentialStoreAdapter::new(
         server_name.to_string(),
@@ -90,18 +106,17 @@ pub async fn login_mcp_server(
     match discover_metadata_bounded(&manager).await {
         Ok(metadata) => manager.set_metadata(metadata),
         Err(AuthError::NoAuthorizationSupport) => {
-            return LoginOutcome::SetupFailed(format!(
+            return Err(LoginOutcome::SetupFailed(format!(
                 "'{server_name}' does not advertise OAuth support; nothing to log in to"
-            ));
+            )));
         }
         Err(e) => {
-            return LoginOutcome::SetupFailed(format!(
+            return Err(LoginOutcome::SetupFailed(format!(
                 "OAuth discovery failed for '{server_name}': {e}"
-            ));
+            )));
         }
     }
-    let manager = Arc::new(Mutex::new(manager));
-    run_login_attempt(server_name, server_url, &manager, byo_config, &opts).await
+    Ok(Arc::new(Mutex::new(manager)))
 }
 
 struct InFlightEntry {
@@ -813,6 +828,10 @@ fn start_oauth_callback_server(
     });
     CallbackServer { stop }
 }
+
+#[cfg(test)]
+#[path = "oauth_login_tests.rs"]
+mod login_race_tests;
 
 #[cfg(test)]
 mod tests {

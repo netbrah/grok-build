@@ -599,3 +599,114 @@ async fn discovery_failure_is_reported_never_resolved_to_no_oauth() {
     );
     assert_eq!(opened.load(Ordering::SeqCst), 0);
 }
+
+// ---------------------------------------------------------------- formal gaps (error state, deadline, disk vs claim)
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_error_redirect_with_a_wrong_or_missing_state_keeps_the_attempt_alive() {
+    let mut run = start(TokenMode::Accept, |_| {}).await;
+    let base = format!("http://127.0.0.1:{}/callback", run.ev.port);
+
+    // paste path
+    assert_eq!(
+        submit_redirect(
+            &run.state,
+            &format!("{base}?error=access_denied&state=wrong")
+        )
+        .await,
+        Err(SubmitError::StateMismatch)
+    );
+    assert_eq!(
+        submit_redirect(&run.state, &format!("{base}?error=access_denied")).await,
+        Err(SubmitError::StateMismatch)
+    );
+    // callback path
+    for query in ["error=access_denied&state=wrong", "error=access_denied"] {
+        let (status, body) = get_page(run.ev.port, query).await;
+        assert!(status >= 400, "{query}: status {status}");
+        assert!(!body.contains("Authorization Complete"), "{body}");
+        assert!(
+            !body.contains("access_denied"),
+            "a stranger's refusal is not the user's: {body}"
+        );
+    }
+    assert!(
+        run.still_pending().await,
+        "an unauthenticated refusal must not end the attempt"
+    );
+    assert_eq!(run.mock.token_calls(), 0);
+
+    submit_redirect(&run.state, &run.redirect("code-11"))
+        .await
+        .expect("the real paste still works");
+    let key = run.key();
+    assert_eq!(run.outcome().await, LoginOutcome::Success { key });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_hung_exchange_is_cancelled_by_the_deadline_for_a_paste() {
+    let mut run = start(TokenMode::Gated, |o| o.timeout = Duration::from_millis(600)).await;
+    let (state, redirect) = (run.state.clone(), run.redirect("code-12"));
+    let paste = tokio::spawn(async move { submit_redirect(&state, &redirect).await });
+    let outcome = tokio::time::timeout(Duration::from_secs(5), &mut run.task)
+        .await
+        .expect("the deadline bounds the exchange")
+        .expect("no panic");
+    assert_eq!(outcome, LoginOutcome::Expired);
+    let err = paste.await.unwrap().unwrap_err();
+    assert!(
+        matches!(&err, SubmitError::ExchangeFailed(m) if m.contains("expired")),
+        "{err:?}"
+    );
+    assert_eq!(run.mock.token_calls(), 1);
+    assert!(!run.stored_token());
+    run.mock.st.gate.add_permits(1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_hung_exchange_is_cancelled_by_the_deadline_for_the_callback_page() {
+    let mut run = start(TokenMode::Gated, |o| o.timeout = Duration::from_millis(600)).await;
+    let (port, query) = (run.ev.port, format!("code=code-13&state={}", run.state));
+    let page = tokio::spawn(async move { get_page(port, &query).await });
+    let outcome = tokio::time::timeout(Duration::from_secs(5), &mut run.task)
+        .await
+        .expect("the deadline bounds the exchange")
+        .expect("no panic");
+    assert_eq!(outcome, LoginOutcome::Expired);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), page)
+        .await
+        .expect("the page is answered, not left hanging")
+        .unwrap();
+    assert!(status >= 400, "status {status}");
+    assert!(body.contains("Authorization Failed"), "{body}");
+    assert!(!body.contains("Authorization Complete"), "{body}");
+    run.mock.st.gate.add_permits(1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_disk_token_while_a_code_holds_the_latch_waits_for_the_claimant() {
+    let mut run = start(TokenMode::Gated, |_| {}).await;
+    let (state, redirect) = (run.state.clone(), run.redirect("code-14"));
+    let paste = tokio::spawn(async move { submit_redirect(&state, &redirect).await });
+    for _ in 0..100 {
+        if run.mock.token_calls() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(run.mock.token_calls(), 1);
+    seed_token(&run.name, &run.url);
+    assert!(
+        run.still_pending().await,
+        "the claimant decides; the disk token does not cancel it"
+    );
+    run.mock.st.gate.add_permits(1);
+    assert_eq!(paste.await.unwrap(), Ok(()));
+    let key = run.key();
+    assert_eq!(run.outcome().await, LoginOutcome::Success { key });
+    assert_eq!(run.mock.token_calls(), 1);
+}
