@@ -469,3 +469,67 @@ async fn a_hit_on_a_slot_closed_by_the_deadline_is_expired_and_by_a_stop_is_unkn
         Err(SubmitError::AlreadyCompleted)
     );
 }
+
+// ---------------------------------------------------------------- tokens that land after the deadline, old tombstones
+
+struct SaveDelay;
+
+impl SaveDelay {
+    fn hold(server: &str, delay: Duration) -> Self {
+        *crate::credentials::SAVE_DELAY.lock().unwrap() = Some((server.to_string(), delay));
+        Self
+    }
+}
+
+impl Drop for SaveDelay {
+    fn drop(&mut self) {
+        *crate::credentials::SAVE_DELAY.lock().unwrap() = None;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_deadline_during_the_token_save_reports_what_lands_on_disk() {
+    let a = start_attempt(TokenMode::Accept, Duration::from_millis(900)).await;
+    let url = format!("{}/mcp", a.mock.base);
+    let _slow_disk = SaveDelay::hold(&a.name, Duration::from_millis(1500));
+    let paste = {
+        let (state, port) = (a.state.clone(), a.port);
+        tokio::spawn(async move {
+            oauth_login::submit_redirect(&state, &redirect_for(port, "code-slow", &state)).await
+        })
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(20), a.task)
+        .await
+        .expect("the attempt ends")
+        .unwrap();
+    let pasted = paste.await.unwrap();
+    let on_disk = stored_access_token(&a.name, &url).await.is_some();
+    assert!(on_disk, "the save that had already started finished");
+    assert!(
+        matches!(outcome, LoginOutcome::Success { .. }),
+        "the reported outcome matches the disk: {outcome:?}"
+    );
+    assert_eq!(pasted, Ok(()), "the claimant is told the same");
+}
+
+#[tokio::test]
+#[serial]
+async fn an_evicted_tombstone_reads_as_an_older_attempt_but_a_recent_one_as_finished() {
+    for i in 0..200 {
+        let (_slot, _pending, _rx) = oauth_login::register(&format!("evict-{i}"));
+    }
+    let late = |i: usize| async move {
+        oauth_login::submit_redirect(
+            &format!("evict-{i}"),
+            &redirect_for(1, "c", &format!("evict-{i}")),
+        )
+        .await
+    };
+    assert_eq!(late(0).await, Err(SubmitError::UnknownState));
+    assert_eq!(late(199).await, Err(SubmitError::AlreadyCompleted));
+    assert_eq!(
+        oauth_login::copy::submit_error(&SubmitError::UnknownState),
+        oauth_login::copy::STALE
+    );
+}
