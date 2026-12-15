@@ -649,7 +649,8 @@ async fn a_save_that_beats_the_deadline_succeeds_and_lands() {
 #[serial]
 async fn an_evicted_tombstone_reads_as_an_older_attempt_but_a_recent_one_as_finished() {
     for i in 0..200 {
-        let (_slot, _pending, _rx) = oauth_login::register(&format!("evict-{i}"));
+        let (_slot, mut pending, _rx) = oauth_login::register(&format!("evict-{i}"));
+        pending.set_ending(oauth_login::Closing::Done);
     }
     let late = |i: usize| async move {
         oauth_login::submit_redirect(

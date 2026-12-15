@@ -47,6 +47,8 @@ pub(crate) enum Closing {
     Failed,
     /// The authorization was refused.
     Denied,
+    /// The attempt was dropped before it decided anything (a task abort, a runtime shutdown).
+    Aborted,
 }
 
 /// Fired once per attempt, before the browser open is tried.
@@ -237,8 +239,7 @@ pub mod copy {
             SubmitError::ExchangeFailed(_) => FAILED.to_string(),
             SubmitError::PreviouslyFailed => FAILED.to_string(),
             SubmitError::PreviouslyDenied => DENIED.to_string(),
-            // Red stub: an input during the exchange still reads like a finished attempt.
-            SubmitError::InProgress => ALREADY_SIGNED_IN.to_string(),
+            SubmitError::InProgress => CHECKING.to_string(),
             SubmitError::Malformed(message) if message.to_lowercase().contains("code") => {
                 NO_CODE.to_string()
             }
@@ -398,10 +399,8 @@ pub(crate) struct Delivery {
 pub(crate) struct LoginSlot {
     state: String,
     latch: Mutex<Latch>,
-    /// Set by [cancel_login]; the attempt stops unless a delivery already claimed the latch.
-    cancel: Notify,
-    /// Turns true when the attempt has fully ended (its listener is stopping and it is unregistered).
-    ended: watch::Sender<bool>,
+    /// The attempt's stop signal and ended flag.
+    handle: Arc<AttemptHandle>,
 }
 
 /// One latch per attempt. Open until exactly one party takes it: a delivery (a code or a refusal,
@@ -427,12 +426,18 @@ impl LoginSlot {
         }
     }
 
-    /// Red stub: records how the attempt ended on its latch, so a late input hears the real reason.
-    pub(crate) fn settle(&self, _reason: Closing) {}
+    /// Records how the attempt ended on its latch, whatever state it was in, so an input that arrives
+    /// before the attempt is unregistered hears the real reason instead of "in progress".
+    pub(crate) fn settle(&self, reason: Closing) {
+        let mut latch = self.latch.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*latch, Latch::Closed(_)) {
+            *latch = Latch::Closed(reason);
+        }
+    }
 
     /// Resolves when someone asked for this attempt to stop.
     pub(crate) async fn cancelled(&self) {
-        self.cancel.notified().await;
+        self.handle.cancel.notified().await;
     }
 
     /// Closes the latch for a decision that is not a delivery (the disk poll or the deadline).
@@ -479,8 +484,13 @@ impl LoginSlot {
                 taken => {
                     let refusal = match &taken {
                         Latch::Closed(Closing::Expired) => SubmitError::Expired,
-                        Latch::Closed(Closing::Stopped) => SubmitError::UnknownState,
-                        _ => SubmitError::AlreadyCompleted,
+                        Latch::Closed(Closing::Stopped | Closing::Aborted) => {
+                            SubmitError::UnknownState
+                        }
+                        Latch::Closed(Closing::Failed) => SubmitError::PreviouslyFailed,
+                        Latch::Closed(Closing::Denied) => SubmitError::PreviouslyDenied,
+                        Latch::Closed(Closing::Done) => SubmitError::AlreadyCompleted,
+                        Latch::Claimed | Latch::Open(_) => SubmitError::InProgress,
                     };
                     *latch = taken;
                     return Err(refusal);
@@ -490,7 +500,7 @@ impl LoginSlot {
         let (reply, reply_rx) = oneshot::channel();
         tx.send(Delivery { msg, reply })
             .map_err(|_| SubmitError::AlreadyCompleted)?;
-        reply_rx.await.unwrap_or(Err(SubmitError::AlreadyCompleted))
+        reply_rx.await.unwrap_or(Err(SubmitError::UnknownState))
     }
 }
 
@@ -500,24 +510,110 @@ const FINISHED_MEMORY: usize = 128;
 struct Registry {
     pending: HashMap<String, Arc<LoginSlot>>,
     /// The newest open attempt of each server, so a forced login or Esc can stop it.
-    by_server: HashMap<String, Arc<LoginSlot>>,
+    by_server: HashMap<String, Arc<AttemptHandle>>,
     /// Recently ended attempts, so a late input reads "already finished" rather than "unknown".
     finished: VecDeque<(String, Closing)>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
-/// Keeps the attempt registered; dropping it moves the state to the finished memory.
+/// What one login for a server shares from the moment it holds the lock to its last step: the stop
+/// signal and the "ended" flag. It is registered before discovery, so a forced login can stop an
+/// attempt that has not registered an OAuth state yet.
+pub(crate) struct AttemptHandle {
+    /// Set by [cancel_login]; the attempt stops unless a delivery already claimed the latch.
+    cancel: Notify,
+    /// Turns true when the attempt has fully ended (its listener is stopping and it is unregistered).
+    ended: watch::Sender<bool>,
+}
+
+/// Why a setup step did not finish.
+pub(crate) enum SetupStop {
+    Cancelled,
+    Expired,
+}
+
+impl SetupStop {
+    pub(crate) fn outcome(&self) -> LoginOutcome {
+        match self {
+            SetupStop::Cancelled => LoginOutcome::Cancelled,
+            SetupStop::Expired => LoginOutcome::Expired,
+        }
+    }
+}
+
+/// One login attempt for a server, from its first step (discovery) to its last. It owns the attempt's
+/// single deadline and is what [cancel_login] finds.
+pub(crate) struct AttemptGuard {
+    server: String,
+    handle: Arc<AttemptHandle>,
+    deadline: tokio::time::Instant,
+}
+
+/// Registers the attempt of a server that now holds its login lock.
+pub(crate) fn begin_attempt(server_name: &str, timeout: Duration) -> AttemptGuard {
+    let handle = Arc::new(AttemptHandle {
+        cancel: Notify::new(),
+        ended: watch::channel(false).0,
+    });
+    REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_server
+        .insert(server_name.to_string(), Arc::clone(&handle));
+    AttemptGuard {
+        server: server_name.to_string(),
+        handle,
+        deadline: tokio::time::Instant::now() + timeout,
+    }
+}
+
+impl AttemptGuard {
+    /// The attempt's single deadline: discovery, registration, the link and the wait for the code.
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
+    /// Runs one setup step, giving up at the deadline or when the attempt is stopped.
+    pub(crate) async fn within<T>(
+        &self,
+        step: impl std::future::Future<Output = T>,
+    ) -> Result<T, SetupStop> {
+        tokio::select! {
+            out = step => Ok(out),
+            () = self.handle.cancel.notified() => Err(SetupStop::Cancelled),
+            () = tokio::time::sleep_until(self.deadline) => Err(SetupStop::Expired),
+        }
+    }
+}
+
+impl Drop for AttemptGuard {
+    fn drop(&mut self) {
+        let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        if registry
+            .by_server
+            .get(&self.server)
+            .is_some_and(|open| Arc::ptr_eq(open, &self.handle))
+        {
+            registry.by_server.remove(&self.server);
+        }
+        drop(registry);
+        let _ = self.handle.ended.send(true);
+    }
+}
+
+/// Keeps the attempt's OAuth state registered; dropping it moves the state to the finished memory.
 pub(crate) struct PendingLogin {
     ending: Closing,
     state: String,
-    server: Option<String>,
     slot: Arc<LoginSlot>,
 }
 
 impl PendingLogin {
-    /// Records how the attempt ended, so a late input gets the right answer.
+    /// Records how the attempt ended, on the latch and in the finished memory, so a late input gets
+    /// the right answer. An attempt dropped before it says how it ended counts as aborted.
     pub(crate) fn set_ending(&mut self, ending: Closing) {
+        self.slot.settle(ending);
         self.ending = ending;
     }
 }
@@ -526,16 +622,8 @@ impl Drop for PendingLogin {
     fn drop(&mut self) {
         let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         registry.pending.remove(&self.state);
-        if let Some(server) = self.server.take()
-            && registry
-                .by_server
-                .get(&server)
-                .is_some_and(|open| Arc::ptr_eq(open, &self.slot))
-        {
-            registry.by_server.remove(&server);
-        }
-        // A stopped attempt was never decided, so a late input to it is simply unknown.
-        if self.ending != Closing::Stopped {
+        // A stopped or aborted attempt was never decided, so a late input to it is simply unknown.
+        if !matches!(self.ending, Closing::Stopped | Closing::Aborted) {
             registry
                 .finished
                 .push_back((std::mem::take(&mut self.state), self.ending));
@@ -543,50 +631,44 @@ impl Drop for PendingLogin {
         while registry.finished.len() > FINISHED_MEMORY {
             registry.finished.pop_front();
         }
-        drop(registry);
-        let _ = self.slot.ended.send(true);
     }
 }
 
 #[cfg(test)]
 pub(crate) fn register(state: &str) -> (Arc<LoginSlot>, PendingLogin, oneshot::Receiver<Delivery>) {
-    register_inner(None, state)
+    let handle = Arc::new(AttemptHandle {
+        cancel: Notify::new(),
+        ended: watch::channel(false).0,
+    });
+    register_inner(handle, state)
 }
 
-/// Like [register], and remembers the attempt as the open one of `server_name`.
+/// Registers the OAuth state of an attempt that [begin_attempt] already registered.
 pub(crate) fn register_for(
-    server_name: &str,
+    attempt: &AttemptGuard,
     state: &str,
 ) -> (Arc<LoginSlot>, PendingLogin, oneshot::Receiver<Delivery>) {
-    register_inner(Some(server_name), state)
+    register_inner(Arc::clone(&attempt.handle), state)
 }
 
 fn register_inner(
-    server: Option<&str>,
+    handle: Arc<AttemptHandle>,
     state: &str,
 ) -> (Arc<LoginSlot>, PendingLogin, oneshot::Receiver<Delivery>) {
     let (tx, rx) = oneshot::channel();
     let slot = Arc::new(LoginSlot {
         state: state.to_string(),
         latch: Mutex::new(Latch::Open(tx)),
-        cancel: Notify::new(),
-        ended: watch::channel(false).0,
+        handle,
     });
-    {
-        let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        registry
-            .pending
-            .insert(state.to_string(), Arc::clone(&slot));
-        if let Some(server) = server {
-            registry
-                .by_server
-                .insert(server.to_string(), Arc::clone(&slot));
-        }
-    }
+    REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending
+        .insert(state.to_string(), Arc::clone(&slot));
     let pending = PendingLogin {
-        ending: Closing::Done,
+        ending: Closing::Aborted,
         state: state.to_string(),
-        server: server.map(str::to_string),
         slot: Arc::clone(&slot),
     };
     (slot, pending, rx)
@@ -599,17 +681,17 @@ const CANCEL_WAIT: Duration = Duration::from_secs(5);
 /// is stopping. An attempt whose code is already being exchanged is not interrupted: its claimant
 /// decides. Returns whether an attempt was found.
 pub async fn cancel_login(server_name: &str) -> bool {
-    let slot = REGISTRY
+    let handle = REGISTRY
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .by_server
         .get(server_name)
         .cloned();
-    let Some(slot) = slot else {
+    let Some(handle) = handle else {
         return false;
     };
-    let mut ended = slot.ended.subscribe();
-    slot.cancel.notify_one();
+    let mut ended = handle.ended.subscribe();
+    handle.cancel.notify_one();
     let _ = tokio::time::timeout(CANCEL_WAIT, ended.wait_for(|done| *done)).await;
     true
 }
