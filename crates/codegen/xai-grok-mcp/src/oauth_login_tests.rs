@@ -52,6 +52,7 @@ async fn closing_a_claimed_latch_fails_and_the_claimant_decides() {
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct Attempt {
+    name: String,
     mock: Mock,
     mgr: Arc<Mutex<AuthorizationManager>>,
     state: String,
@@ -85,6 +86,7 @@ async fn start_attempt(mode: TokenMode, timeout: Duration) -> Attempt {
         .expect("the attempt reached the event");
     let state = auth_url_state(&ev.auth_url).expect("state in the authorize URL");
     Attempt {
+        name,
         mock,
         mgr,
         state,
@@ -146,5 +148,298 @@ async fn an_expired_attempt_forgets_its_pending_authorization() {
         a.mock.token_calls(),
         0,
         "and must never reach the token endpoint"
+    );
+}
+
+// ---------------------------------------------------------------- stopping, forcing and the lock
+
+fn redirect_for(port: u16, code: &str, state: &str) -> String {
+    format!("http://127.0.0.1:{port}/callback?code={code}&state={state}")
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn byo_on(port: u16) -> McpOAuthConfig {
+    McpOAuthConfig {
+        client_id: Some("byo-client".to_string()),
+        client_secret: None,
+        scopes: None,
+        callback_port: Some(port),
+    }
+}
+
+/// Routes the auth-url event and the browser open of attempts that carry no options of their own
+/// (the TUI path) to a channel and a file, and undoes both on drop.
+struct TuiPathEnv {
+    consent_file: std::path::PathBuf,
+}
+
+impl TuiPathEnv {
+    fn install() -> (Self, mpsc::UnboundedReceiver<AuthUrlEvent>) {
+        crate::isolate_grok_home_for_tests();
+        let (tx, rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+        oauth_login::set_auth_url_hook(Some(Arc::new(move |ev| {
+            let _ = tx.send(ev.clone());
+        })));
+        let consent_file = std::env::temp_dir().join(format!(
+            "mcp-consent-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        // SAFETY: these tests are #[serial]; no other thread reads the environment meanwhile.
+        unsafe { std::env::set_var(CONSENT_URL_FILE_ENV, &consent_file) };
+        (Self { consent_file }, rx)
+    }
+}
+
+impl Drop for TuiPathEnv {
+    fn drop(&mut self) {
+        oauth_login::set_auth_url_hook(None);
+        // SAFETY: as in install.
+        unsafe { std::env::remove_var(CONSENT_URL_FILE_ENV) };
+        let _ = std::fs::remove_file(&self.consent_file);
+    }
+}
+
+async fn next_event(
+    rx: &mut mpsc::UnboundedReceiver<AuthUrlEvent>,
+    wait: Duration,
+) -> Option<AuthUrlEvent> {
+    tokio::time::timeout(wait, rx.recv()).await.ok().flatten()
+}
+
+struct Tui {
+    mock: Mock,
+    name: String,
+    url: String,
+    mgr: Arc<Mutex<AuthorizationManager>>,
+}
+
+async fn tui_server(mode: TokenMode) -> Tui {
+    let mock = spawn_mock(true, mode).await;
+    let name = format!("tui-srv-{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    let url = format!("{}/mcp", mock.base);
+    let mgr = ready_login_manager(&name, &url)
+        .await
+        .unwrap_or_else(|o| panic!("manager not ready: {o:?}"));
+    Tui {
+        mock,
+        name,
+        url,
+        mgr,
+    }
+}
+
+impl Tui {
+    fn login(&self, port: u16, force: bool) -> JoinHandle<Result<(), String>> {
+        let (name, url, mgr) = (self.name.clone(), self.url.clone(), Arc::clone(&self.mgr));
+        tokio::spawn(async move {
+            authenticate_mcp_server_dedup(&name, &url, &mgr, Some(&byo_on(port)), force).await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn cancelling_a_login_ends_it_frees_its_state_and_a_second_cancel_finds_nothing() {
+    let mut a = start_attempt(TokenMode::Accept, Duration::from_secs(30)).await;
+    assert!(oauth_login::cancel_login(&a.name).await);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), &mut a.task)
+        .await
+        .expect("a cancelled attempt ends")
+        .unwrap();
+    assert_eq!(outcome, LoginOutcome::Cancelled);
+    assert_eq!(
+        oauth_login::submit_redirect(&a.state, &redirect_for(a.port, "c", &a.state)).await,
+        Err(SubmitError::AlreadyCompleted),
+        "a late paste into a cancelled attempt is refused"
+    );
+    assert_eq!(a.mock.token_calls(), 0);
+    assert!(!oauth_login::cancel_login(&a.name).await);
+    assert!(!oauth_login::cancel_login("no-such-server").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn cancelling_does_not_interrupt_a_code_that_is_already_being_exchanged() {
+    let a = start_attempt(TokenMode::Gated, Duration::from_secs(30)).await;
+    let paste = {
+        let (state, port) = (a.state.clone(), a.port);
+        tokio::spawn(async move {
+            oauth_login::submit_redirect(&state, &redirect_for(port, "code-1", &state)).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cancel = {
+        let name = a.name.clone();
+        tokio::spawn(async move { oauth_login::cancel_login(&name).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.mock.st.gate.add_permits(1);
+    assert_eq!(
+        paste.await.unwrap(),
+        Ok(()),
+        "the claimant still gets its exchange"
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(5), a.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(outcome, LoginOutcome::Success { .. }),
+        "{outcome:?}"
+    );
+    let _ = cancel.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_forced_login_stops_the_old_one_and_reuses_its_fixed_port() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let port = free_port();
+
+    let first = tui.login(port, false);
+    let ev1 = next_event(&mut events, Duration::from_secs(10))
+        .await
+        .expect("the first attempt shows its link");
+    assert_eq!(ev1.port, port);
+    let old_state = auth_url_state(&ev1.auth_url).unwrap();
+
+    let second = tui.login(port, true);
+    let ev2 = next_event(&mut events, Duration::from_secs(10))
+        .await
+        .expect("the forced attempt shows its link: the old listener released the port");
+    assert_eq!(ev2.port, port);
+    let new_state = auth_url_state(&ev2.auth_url).unwrap();
+    assert_ne!(old_state, new_state);
+
+    let old = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("the old attempt ended")
+        .unwrap();
+    assert_eq!(old, Err(oauth_login::copy::CANCELLED.to_string()));
+    assert_eq!(
+        oauth_login::submit_redirect(&old_state, &redirect_for(port, "c", &old_state)).await,
+        Err(SubmitError::AlreadyCompleted)
+    );
+
+    oauth_login::submit_redirect(&new_state, &redirect_for(port, "c2", &new_state))
+        .await
+        .expect("the forced attempt completes");
+    assert_eq!(second.await.unwrap(), Ok(()));
+    assert_eq!(tui.mock.token_calls(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_forced_login_still_waits_for_the_cross_process_lock() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let lock_path = auth_lock_path(&tui.name).expect("a lock path");
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    {
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    }
+
+    let forced = tui.login(free_port(), true);
+    assert!(
+        next_event(&mut events, Duration::from_millis(1200))
+            .await
+            .is_none(),
+        "no second login starts while another process holds the lock"
+    );
+    drop(held);
+    let ev = next_event(&mut events, Duration::from_secs(10))
+        .await
+        .expect("the forced login starts once the lock is free");
+    assert!(oauth_login::cancel_login(&tui.name).await);
+    let _ = ev;
+    let _ = forced.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_forced_login_does_not_refresh_again_after_the_caller_already_tried() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let creds: crate::rmcp::transport::auth::StoredCredentials = serde_json::from_str(
+        r#"{"client_id":"c","token_response":{"access_token":"old","token_type":"bearer","refresh_token":"rt-1"}}"#,
+    )
+    .unwrap();
+    crate::credentials::McpCredentialStore::load_default()
+        .unwrap_or_default()
+        .insert_and_save(&tui.name, &url::Url::parse(&tui.url).unwrap(), creds)
+        .unwrap();
+
+    let forced = tui.login(free_port(), true);
+    let ev = next_event(&mut events, Duration::from_secs(10)).await;
+    assert!(
+        ev.is_some(),
+        "a forced login goes straight to the browser step"
+    );
+    assert_eq!(tui.mock.token_calls(), 0, "no second refresh was attempted");
+    assert!(oauth_login::cancel_login(&tui.name).await);
+    let _ = forced.await;
+}
+
+#[cfg(unix)]
+#[test]
+fn the_lock_lives_beside_the_credentials_and_is_skipped_when_there_is_no_home() {
+    crate::isolate_grok_home_for_tests();
+    let home = xai_grok_config::user_grok_home().expect("an isolated home");
+    assert_eq!(
+        auth_lock_path("my srv/1"),
+        Some(home.join("mcp_auth_my_srv_1.lock"))
+    );
+    assert_eq!(auth_lock_path_in(None, "x"), None);
+    assert_eq!(
+        auth_lock_path_in(Some(std::path::PathBuf::from("/h")), "a b"),
+        Some(std::path::PathBuf::from("/h/mcp_auth_a_b.lock"))
+    );
+}
+
+#[test]
+fn the_older_callers_get_plain_reasons_and_the_stopped_state() {
+    use crate::oauth_login::copy;
+    assert_eq!(
+        legacy_login_error(&LoginOutcome::Success { key: "k".into() }),
+        Ok(())
+    );
+    assert_eq!(
+        legacy_login_error(&LoginOutcome::Expired),
+        Err(copy::EXPIRED.to_string())
+    );
+    assert_eq!(
+        legacy_login_error(&LoginOutcome::Denied("x".into())),
+        Err(copy::DENIED.to_string())
+    );
+    assert_eq!(
+        legacy_login_error(&LoginOutcome::ExchangeFailed("x".into())),
+        Err(copy::FAILED.to_string())
+    );
+    assert_eq!(
+        legacy_login_error(&LoginOutcome::Cancelled),
+        Err(copy::CANCELLED.to_string())
+    );
+    assert_eq!(
+        legacy_login_error(&LoginOutcome::SetupFailed("no dns".into())),
+        Err(copy::outcome_line(&LoginOutcome::SetupFailed(
+            "no dns".into()
+        )))
     );
 }

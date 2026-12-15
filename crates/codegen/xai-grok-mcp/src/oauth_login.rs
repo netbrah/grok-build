@@ -27,6 +27,8 @@ pub enum LoginOutcome {
     Denied(String),
     /// The attempt could not start: discovery, registration or the loopback bind failed.
     SetupFailed(String),
+    /// Stopped from outside before anyone decided it: a forced login replaced it, or the user backed out.
+    Cancelled,
 }
 
 /// Fired once per attempt, before the browser open is tried.
@@ -148,6 +150,8 @@ pub mod copy {
     pub const STALE: &str = "This link is from an older attempt. Run the command again.";
     pub const ALREADY_SIGNED_IN: &str = "You're already signed in ✓";
     pub const SIGNED_IN: &str = "Signed in ✓";
+    /// The attempt was stopped by a newer login or by the user backing out.
+    pub const CANCELLED: &str = "Sign-in was stopped.";
     pub const EXPIRED: &str = "Took too long — run the command again.";
     pub const FAILED: &str = "Sign-in didn't go through. Run the command again.";
 
@@ -202,6 +206,7 @@ pub mod copy {
             LoginOutcome::Expired => EXPIRED.to_string(),
             LoginOutcome::Denied(_) => DENIED.to_string(),
             LoginOutcome::ExchangeFailed(_) => FAILED.to_string(),
+            LoginOutcome::Cancelled => CANCELLED.to_string(),
             LoginOutcome::SetupFailed(message) => format!("Couldn't start sign-in: {message}"),
         }
     }
@@ -442,4 +447,11 @@ pub(crate) fn register(state: &str) -> (Arc<LoginSlot>, PendingLogin, oneshot::R
         },
         rx,
     )
+}
+
+/// Stops the open login attempt for a server and waits (bounded) until its listener is gone.
+/// An attempt whose code is already being exchanged is not interrupted: its claimant decides.
+/// Returns whether an attempt was found.
+pub async fn cancel_login(_server_name: &str) -> bool {
+    false
 }

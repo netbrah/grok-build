@@ -7,7 +7,8 @@ use tokio::sync::{Mutex, oneshot, watch};
 use crate::oauth_config::McpOAuthConfig;
 pub use crate::oauth_login::{
     AuthUrlEvent, AuthUrlHook, BrowserOpener, LoginOpts, LoginOutcome, PasteError, PastedRedirect,
-    SubmitError, auth_url_state, parse_pasted_redirect, set_auth_url_hook, submit_redirect,
+    SubmitError, auth_url_state, cancel_login, parse_pasted_redirect, set_auth_url_hook,
+    submit_redirect,
 };
 use crate::rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource,
@@ -30,6 +31,9 @@ const AUTH_LOCK_WAIT: std::time::Duration =
 
 /// rmcp's discovery client has no request timeout; a hung authorization server would otherwise wedge the flow and the manager lock.
 pub(crate) const OAUTH_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long an explicit login (the user is waiting and sees the error) gives discovery.
+pub(crate) const LOGIN_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) async fn discover_metadata_bounded(
     manager: &AuthorizationManager,
@@ -218,7 +222,10 @@ async fn authenticate_with_fs_lock(
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
 ) -> Result<(), String> {
-    let lock_path = auth_lock_path(server_name);
+    let Some(lock_path) = auth_lock_path(server_name) else {
+        return run_browser_auth_flow(server_name, server_url, auth_manager, byo_config, None)
+            .await;
+    };
 
     if let Some(parent) = lock_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -297,7 +304,16 @@ async fn authenticate_with_fs_lock(
 }
 
 #[cfg(unix)]
-fn auth_lock_path(server_name: &str) -> std::path::PathBuf {
+fn auth_lock_path(server_name: &str) -> Option<std::path::PathBuf> {
+    auth_lock_path_in(Some(xai_grok_config::grok_home()), server_name)
+}
+
+#[cfg(unix)]
+fn auth_lock_path_in(
+    home: Option<std::path::PathBuf>,
+    server_name: &str,
+) -> Option<std::path::PathBuf> {
+    let _ = &home;
     let safe: String = server_name
         .chars()
         .map(|c| {
@@ -308,7 +324,7 @@ fn auth_lock_path(server_name: &str) -> std::path::PathBuf {
             }
         })
         .collect();
-    xai_grok_config::grok_home().join(format!("mcp_auth_{safe}.lock"))
+    Some(xai_grok_config::grok_home().join(format!("mcp_auth_{safe}.lock")))
 }
 
 /// `readiness` carries a caller's fresh [`ensure_oauth_ready`] result so the flow does not re-probe.
@@ -324,14 +340,22 @@ async fn run_browser_auth_flow(
     }
 
     let opts = LoginOpts::default();
-    match run_login_attempt(server_name, server_url, auth_manager, byo_config, &opts).await {
+    let outcome = run_login_attempt(server_name, server_url, auth_manager, byo_config, &opts).await;
+    legacy_login_error(&outcome)
+}
+
+/// The error text the older Result<(), String> callers (the TUI) show for a finished attempt.
+fn legacy_login_error(outcome: &LoginOutcome) -> Result<(), String> {
+    match outcome {
         LoginOutcome::Success { .. } => Ok(()),
-        LoginOutcome::Expired => Err(format!(
-            "OAuth consent timed out after {}s; re-run authentication to try again",
-            opts.timeout.as_secs()
-        )),
-        LoginOutcome::ExchangeFailed(message) | LoginOutcome::SetupFailed(message) => Err(message),
+        LoginOutcome::Expired => {
+            Err("OAuth consent timed out; re-run authentication to try again".to_string())
+        }
+        LoginOutcome::ExchangeFailed(message) | LoginOutcome::SetupFailed(message) => {
+            Err(message.clone())
+        }
         LoginOutcome::Denied(message) => Err(format!("OAuth callback failed: {message}")),
+        LoginOutcome::Cancelled => Err("cancelled".to_string()),
     }
 }
 
