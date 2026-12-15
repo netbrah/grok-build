@@ -759,11 +759,12 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            let attempt = agent.mcp_auth_attempts.live(&server_name);
             vec![Effect::McpAuthCancel {
                 agent_id: id,
                 session_id,
                 server_name,
-                attempt: None,
+                attempt,
             }]
         }
         Action::McpAuthSubmit {

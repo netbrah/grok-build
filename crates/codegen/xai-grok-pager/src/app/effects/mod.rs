@@ -5745,11 +5745,14 @@ pub(crate) fn mcp_auth_cancel_params(
     server_name: &str,
     attempt: Option<u64>,
 ) -> serde_json::Value {
-    let _ = attempt;
-    serde_json::json!({
+    let mut params = serde_json::json!({
         "sessionId": session_id.0.to_string(),
         "serverName": server_name,
-    })
+    });
+    if let Some(attempt) = attempt {
+        params["attemptId"] = attempt.into();
+    }
+    params
 }
 
 /// Params for `x.ai/mcp/auth_trigger`.
