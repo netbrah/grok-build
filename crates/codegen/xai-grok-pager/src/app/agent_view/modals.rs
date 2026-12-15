@@ -4661,3 +4661,76 @@ mod extensions_modal_confirmation_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod mcp_auth_form_tests {
+    use crate::app::actions::Action;
+    use crate::app::app_view::InputOutcome;
+    use crate::views::extensions_modal::{ExtensionsModalState, ExtensionsTab};
+    use crate::views::mcp_auth_paste::{McpAuthPastePhase, now_unix_ms};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    const URL: &str = "https://mcp.example.com/authorize?state=s1";
+    const REDIRECT: &str = "http://127.0.0.1:41234/callback?code=c&state=s1";
+
+    fn agent_with_form() -> super::AgentView {
+        let mut agent = super::test_fixtures::make_agent();
+        let mut modal = ExtensionsModalState::new(ExtensionsTab::McpServers);
+        modal.open_mcp_auth(
+            &xai_grok_shell::extensions::mcp::McpAuthUrlNotification {
+                session_id: "s".into(),
+                server_name: "docs".into(),
+                authorize_url: URL.into(),
+                callback_port: 41234,
+                deadline_unix_ms: now_unix_ms() + 600_000,
+            },
+            now_unix_ms(),
+        );
+        agent.extensions_modal = Some(modal);
+        agent
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn form_takes_paste_and_enter_while_authenticating_is_in_flight() {
+        let mut agent = agent_with_form();
+        assert!(agent.extensions_modal.as_ref().unwrap().pending_action.is_some());
+        assert!(matches!(agent.handle_extensions_modal_paste(REDIRECT), InputOutcome::Changed));
+        match agent.handle_extensions_modal_key(&key(KeyCode::Enter)) {
+            InputOutcome::Action(Action::McpAuthSubmit { server_name, redirect_url }) => {
+                assert_eq!(server_name, "docs");
+                assert_eq!(redirect_url.0, REDIRECT);
+            }
+            _ => panic!("Enter must submit the pasted redirect"),
+        }
+        let form = agent.extensions_modal.as_ref().unwrap().mcp_auth.as_ref().unwrap();
+        assert_eq!(form.phase, McpAuthPastePhase::Submitting);
+    }
+
+    #[test]
+    fn copy_key_sends_the_authorize_url_and_esc_hides_until_i() {
+        let mut agent = agent_with_form();
+        let mut copied = String::new();
+        let out = agent.handle_mcp_auth_key(
+            &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            |text| {
+                copied = text.to_string();
+                crate::clipboard::ClipboardDelivery::Unverified
+            },
+        );
+        assert!(matches!(out, InputOutcome::Changed));
+        assert_eq!(copied, URL);
+        let form = agent.extensions_modal.as_ref().unwrap().mcp_auth.as_ref().unwrap();
+        assert!(form.copy_notice.as_deref().unwrap().contains("OSC 52"));
+
+        assert!(matches!(agent.handle_extensions_modal_key(&key(KeyCode::Esc)), InputOutcome::Changed));
+        let modal = agent.extensions_modal.as_ref().expect("Esc hides the form, not the modal");
+        assert!(modal.mcp_auth.as_ref().unwrap().hidden);
+
+        assert!(matches!(agent.handle_extensions_modal_key(&key(KeyCode::Char('i'))), InputOutcome::Changed));
+        assert!(!agent.extensions_modal.as_ref().unwrap().mcp_auth.as_ref().unwrap().hidden);
+    }
+}

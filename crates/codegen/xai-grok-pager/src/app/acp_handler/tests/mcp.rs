@@ -686,3 +686,46 @@
         );
     }
 
+    fn mcp_auth_url_notif(session_id: &str) -> acp::ExtNotification {
+        acp_fixtures::ext_notification(
+            "x.ai/mcp/auth_url",
+            &serde_json::json!({
+                "sessionId": session_id,
+                "serverName": "docs",
+                "authorizeUrl": "https://mcp.example.com/authorize?state=s1",
+                "callbackPort": 41234,
+                "deadlineUnixMs": crate::views::mcp_auth_paste::now_unix_ms() + 600_000,
+            }),
+        )
+    }
+
+    #[test]
+    fn mcp_auth_url_opens_the_sign_in_form_with_the_deadline_label() {
+        let mut app = make_app_with_agent("sess-1");
+        app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = Some(
+            crate::views::extensions_modal::ExtensionsModalState::new(
+                crate::views::extensions_modal::ExtensionsTab::McpServers,
+            ),
+        );
+        assert!(handle_ext_notification(&mcp_auth_url_notif("sess-1"), &mut app));
+        let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+        let form = modal.mcp_auth.as_ref().expect("sign-in form opens");
+        assert_eq!(form.server_name, "docs");
+        assert_eq!(form.callback_port, 41234);
+        assert!(!form.hidden);
+        let label = modal.pending_action.as_deref().unwrap();
+        assert!(label.starts_with("authenticating... ") && label.ends_with(" left"), "{label}");
+    }
+
+    #[test]
+    fn mcp_auth_url_for_another_session_or_a_closed_modal_is_dropped() {
+        let mut app = make_app_with_agent("sess-1");
+        assert!(!handle_ext_notification(&mcp_auth_url_notif("sess-1"), &mut app), "modal closed");
+        app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = Some(
+            crate::views::extensions_modal::ExtensionsModalState::new(
+                crate::views::extensions_modal::ExtensionsTab::McpServers,
+            ),
+        );
+        assert!(!handle_ext_notification(&mcp_auth_url_notif("sess-other"), &mut app));
+        assert!(test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap().mcp_auth.is_none());
+    }
