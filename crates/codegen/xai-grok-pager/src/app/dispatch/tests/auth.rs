@@ -1419,3 +1419,35 @@ fn mcp_auth_the_row_lines_use_the_boxes_wording() {
         as_row(LoginNotice::TookTooLong).strip_prefix("docs: ").unwrap()
     );
 }
+
+/// The dropped reply leaves one line for the record: the server and the attempt, nothing the user pasted.
+#[test]
+fn mcp_auth_a_dropped_paste_reply_logs_one_redacted_line() {
+    use crate::views::mcp_auth_paste::McpAuthSubmitErrorKind;
+    let mut app = mcp_auth_app(false);
+    let a = press_sign_in(&mut app);
+    let _b = press_sign_in(&mut app);
+    let capture = CaptureEvents::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    dispatch(
+        Action::TaskComplete(TaskResult::McpAuthSubmitDone {
+            agent_id: AgentId(0),
+            server_name: "docs".into(),
+            attempt: Some(a),
+            result: Err((
+                McpAuthSubmitErrorKind::InvalidRedirect,
+                "bad redirect https://mcp.example.com/cb?code=SECRETCODE&state=SECRETSTATE".into(),
+            )),
+        }),
+        &mut app,
+    );
+    let events = capture.0.lock().unwrap().clone();
+    let lines: Vec<_> = events.iter().filter(|e| e.contains_key("attempt")).collect();
+    assert_eq!(lines.len(), 1, "{events:?}");
+    assert_eq!(lines[0].get("server").map(String::as_str), Some("docs"));
+    assert_eq!(lines[0].get("attempt"), Some(&a.to_string()));
+    let all = format!("{events:?}");
+    for secret in ["SECRETCODE", "SECRETSTATE", "https://", "mcp.example.com"] {
+        assert!(!all.contains(secret), "{secret} reached the logs: {all}");
+    }
+}
