@@ -1035,7 +1035,7 @@ fn mcp_auth_hidden_check_reports_a_friendly_error() {
     let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
     match &modal.modal_message {
         Some(ModalMessage::Error(msg)) => {
-            assert_eq!(msg, "docs: couldn't finish signing in. Press i to try again.");
+            assert_eq!(msg, "docs: That sign-in didn't work. Press i to try again.");
         }
         other => panic!("expected a friendly error, got {other:?}"),
     }
@@ -1065,7 +1065,7 @@ fn mcp_auth_hidden_then_expired_reaches_the_user() {
     let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
     assert_eq!(
         modal.modal_message,
-        Some(ModalMessage::Error("docs: sign-in took too long. Press i to try again.".into()))
+        Some(ModalMessage::Error("docs: That took too long. Press i to try again.".into()))
     );
 }
 
@@ -1076,7 +1076,7 @@ fn mcp_auth_hidden_then_failed_reaches_the_user() {
     let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
     assert_eq!(
         modal.modal_message,
-        Some(ModalMessage::Error("docs: couldn't finish signing in. Press i to try again.".into()))
+        Some(ModalMessage::Error("docs: That sign-in didn't work. Press i to try again.".into()))
     );
 }
 
