@@ -181,7 +181,7 @@ async fn ready_login_manager(
 }
 
 struct InFlightEntry {
-    rx: watch::Receiver<Option<Result<(), String>>>,
+    rx: watch::Receiver<Option<Result<(), LoginOutcome>>>,
     generation: u64,
 }
 
@@ -191,26 +191,13 @@ static IN_FLIGHT_AUTH: std::sync::LazyLock<Mutex<HashMap<String, InFlightEntry>>
 
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Red stub: the same result with the reason still only as text.
-pub(crate) async fn authenticate_mcp_server_dedup_typed(
-    server_name: &str,
-    server_url: &str,
-    auth_manager: &Arc<Mutex<AuthorizationManager>>,
-    byo_config: Option<&McpOAuthConfig>,
-    force: bool,
-) -> Result<(), LoginOutcome> {
-    authenticate_mcp_server_dedup(server_name, server_url, auth_manager, byo_config, force)
-        .await
-        .map_err(LoginOutcome::SetupFailed)
-}
-
 pub(crate) async fn authenticate_mcp_server_dedup(
     server_name: &str,
     server_url: &str,
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
     force: bool,
-) -> Result<(), String> {
+) -> Result<(), LoginOutcome> {
     let mut in_flight = IN_FLIGHT_AUTH.lock().await;
 
     if in_flight
@@ -244,22 +231,22 @@ pub(crate) async fn authenticate_mcp_server_dedup(
                     if result.is_ok() {
                         let mut mgr = auth_manager.lock().await;
                         if !ensure_oauth_ready(server_name, &mut mgr).await.hydrated {
-                            return Err(format!(
+                            return Err(LoginOutcome::SetupFailed(format!(
                                 "Auth for '{server_name}' completed elsewhere but this manager failed to hydrate the stored credentials"
-                            ));
+                            )));
                         }
                     }
                     return result;
                 }
                 if rx.changed().await.is_err() {
-                    return Err("Auth leader dropped".to_string());
+                    return Err(LoginOutcome::Cancelled);
                 }
             }
         }
     }
 
     let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (tx, rx) = watch::channel::<Option<Result<(), String>>>(None);
+    let (tx, rx) = watch::channel::<Option<Result<(), LoginOutcome>>>(None);
     in_flight.insert(server_name.to_string(), InFlightEntry { rx, generation });
     drop(in_flight);
 
@@ -323,6 +310,8 @@ async fn lock_auth(
         .write(true)
         .open(&lock_path)
         .map_err(|e| AuthLockError::Unavailable(e.to_string()))?;
+    let process_hook = crate::oauth_login::process_wait_hook();
+    let server = server_name.to_string();
     tokio::task::spawn_blocking(move || {
         use std::os::unix::io::AsRawFd;
         let fd = lock_file.as_raw_fd();
@@ -340,6 +329,8 @@ async fn lock_auth(
                         announced = true;
                         if let Some(on_wait) = &on_wait {
                             on_wait();
+                        } else if let Some(hook) = &process_hook {
+                            hook(&server);
                         }
                     }
                     if std::time::Instant::now() >= deadline {
@@ -370,11 +361,11 @@ async fn authenticate_with_fs_lock(
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
     force: bool,
-) -> Result<(), String> {
+) -> Result<(), LoginOutcome> {
     let token_before = stored_access_token(server_name, server_url).await;
     let _lock_guard = match lock_auth(server_name, None).await {
         Ok(lock) => lock,
-        Err(e) => return legacy_login_error(&LoginOutcome::SetupFailed(e.to_string())),
+        Err(e) => return login_result(LoginOutcome::SetupFailed(e.to_string())),
     };
     // Registered as soon as the lock is held, so a forced login can stop this attempt in any step.
     let attempt = crate::oauth_login::begin_attempt(server_name, BROWSER_AUTH_TIMEOUT);
@@ -413,7 +404,7 @@ async fn authenticate_with_fs_lock(
     let readiness = match ready {
         Ok(Some(readiness)) => readiness,
         Ok(None) => return Ok(()),
-        Err(stop) => return legacy_login_error(&stop.outcome()),
+        Err(stop) => return login_result(stop.outcome()),
     };
 
     run_browser_auth_flow(
@@ -460,7 +451,7 @@ async fn run_browser_auth_flow(
     readiness: Option<OauthReadiness>,
     refresh: bool,
     attempt: &crate::oauth_login::AttemptGuard,
-) -> Result<(), String> {
+) -> Result<(), LoginOutcome> {
     if refresh {
         match attempt
             .within(try_token_refresh(server_name, auth_manager, readiness))
@@ -468,7 +459,7 @@ async fn run_browser_auth_flow(
         {
             Ok(true) => return Ok(()),
             Ok(false) => {}
-            Err(stop) => return legacy_login_error(&stop.outcome()),
+            Err(stop) => return login_result(stop.outcome()),
         }
     }
 
@@ -482,14 +473,14 @@ async fn run_browser_auth_flow(
         attempt,
     )
     .await;
-    legacy_login_error(&outcome)
+    login_result(outcome)
 }
 
-/// The error text the older Result<(), String> callers (the TUI) show for a finished attempt.
-fn legacy_login_error(outcome: &LoginOutcome) -> Result<(), String> {
+/// A finished attempt as callers see it: signed in, or the outcome that says why not.
+fn login_result(outcome: LoginOutcome) -> Result<(), LoginOutcome> {
     match outcome {
         LoginOutcome::Success { .. } => Ok(()),
-        other => Err(crate::oauth_login::copy::outcome_line(other)),
+        other => Err(other),
     }
 }
 
@@ -1366,6 +1357,7 @@ mod tests {
         )
         .await
         .expect_err("no registration endpoint: flow must fail before the browser");
+        let err = crate::oauth_login::copy::outcome_line(&err);
         assert_eq!(
             discovery_hits.load(Ordering::SeqCst),
             1,
@@ -1388,6 +1380,7 @@ mod tests {
         )
         .await
         .expect_err("registration still fails");
+        let err = crate::oauth_login::copy::outcome_line(&err);
         assert!(
             err.contains("Dynamic client registration"),
             "a discovery failure must degrade to existing metadata, not abort: {err}"

@@ -241,7 +241,7 @@ async fn tui_server(mode: TokenMode) -> Tui {
 }
 
 impl Tui {
-    fn login(&self, port: u16, force: bool) -> JoinHandle<Result<(), String>> {
+    fn login(&self, port: u16, force: bool) -> JoinHandle<Result<(), LoginOutcome>> {
         let (name, url, mgr) = (self.name.clone(), self.url.clone(), Arc::clone(&self.mgr));
         tokio::spawn(async move {
             authenticate_mcp_server_dedup(&name, &url, &mgr, Some(&byo_on(port)), force).await
@@ -328,7 +328,7 @@ async fn a_forced_login_stops_the_old_one_and_reuses_its_fixed_port() {
         .await
         .expect("the old attempt ended")
         .unwrap();
-    assert_eq!(old, Err(oauth_login::copy::CANCELLED.to_string()));
+    assert_eq!(old, Err(LoginOutcome::Cancelled));
     assert_eq!(
         oauth_login::submit_redirect(&old_state, &redirect_for(port, "c", &old_state)).await,
         Err(SubmitError::UnknownState)
@@ -418,34 +418,20 @@ fn the_lock_lives_beside_the_credentials_and_is_skipped_when_there_is_no_home() 
 }
 
 #[test]
-fn the_older_callers_get_plain_reasons_and_the_stopped_state() {
-    use crate::oauth_login::copy;
+fn a_finished_attempt_reaches_callers_as_its_outcome_never_as_wording() {
     assert_eq!(
-        legacy_login_error(&LoginOutcome::Success { key: "k".into() }),
+        login_result(LoginOutcome::Success { key: "k".into() }),
         Ok(())
     );
-    assert_eq!(
-        legacy_login_error(&LoginOutcome::Expired),
-        Err(copy::EXPIRED.to_string())
-    );
-    assert_eq!(
-        legacy_login_error(&LoginOutcome::Denied("x".into())),
-        Err(copy::DENIED.to_string())
-    );
-    assert_eq!(
-        legacy_login_error(&LoginOutcome::ExchangeFailed("x".into())),
-        Err(copy::FAILED.to_string())
-    );
-    assert_eq!(
-        legacy_login_error(&LoginOutcome::Cancelled),
-        Err(copy::CANCELLED.to_string())
-    );
-    assert_eq!(
-        legacy_login_error(&LoginOutcome::SetupFailed("no dns".into())),
-        Err(copy::outcome_line(&LoginOutcome::SetupFailed(
-            "no dns".into()
-        )))
-    );
+    for outcome in [
+        LoginOutcome::Expired,
+        LoginOutcome::Denied("x".into()),
+        LoginOutcome::ExchangeFailed("x".into()),
+        LoginOutcome::Cancelled,
+        LoginOutcome::SetupFailed("no dns".into()),
+    ] {
+        assert_eq!(login_result(outcome.clone()), Err(outcome));
+    }
 }
 
 #[tokio::test]
@@ -790,21 +776,14 @@ async fn a_lock_wait_that_runs_out_is_a_busy_error_not_a_login_without_the_lock(
 
 // ---------------------------------------------------------------- typed outcomes for the screen, the process wait hook
 
-impl Tui {
-    fn login_typed(&self, port: u16, force: bool) -> JoinHandle<Result<(), LoginOutcome>> {
-        let (name, url, mgr) = (self.name.clone(), self.url.clone(), Arc::clone(&self.mgr));
-        tokio::spawn(async move {
-            authenticate_mcp_server_dedup_typed(&name, &url, &mgr, Some(&byo_on(port)), force).await
-        })
-    }
-}
+impl Tui {}
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn a_stopped_login_from_the_screen_reports_cancelled_as_a_typed_outcome() {
     let (_env, mut events) = TuiPathEnv::install();
     let tui = tui_server(TokenMode::Accept).await;
-    let login = tui.login_typed(free_port(), false);
+    let login = tui.login(free_port(), false);
     next_event(&mut events, Duration::from_secs(10))
         .await
         .expect("the link");
@@ -817,7 +796,7 @@ async fn a_stopped_login_from_the_screen_reports_cancelled_as_a_typed_outcome() 
 async fn a_refusal_from_the_screen_reports_denied_as_a_typed_outcome() {
     let (_env, mut events) = TuiPathEnv::install();
     let tui = tui_server(TokenMode::Accept).await;
-    let login = tui.login_typed(free_port(), false);
+    let login = tui.login(free_port(), false);
     let ev = next_event(&mut events, Duration::from_secs(10))
         .await
         .expect("the link");
@@ -838,7 +817,7 @@ async fn a_refusal_from_the_screen_reports_denied_as_a_typed_outcome() {
 async fn a_rejected_code_from_the_screen_reports_exchange_failed_as_a_typed_outcome() {
     let (_env, mut events) = TuiPathEnv::install();
     let tui = tui_server(TokenMode::Reject).await;
-    let login = tui.login_typed(free_port(), false);
+    let login = tui.login(free_port(), false);
     let ev = next_event(&mut events, Duration::from_secs(10))
         .await
         .expect("the link");
