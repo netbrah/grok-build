@@ -288,7 +288,9 @@ pub(super) fn handle_mcp_auth_url(notif: &acp::ExtNotification, app: &mut AppVie
 }
 
 /// Handle x.ai/mcp/auth_waiting: another sign-in to the server holds the login lock, so the row says so
-/// until the link arrives. Dropped with the extensions modal closed or a sign-in box already open.
+/// until the link arrives. The push names the server and carries no attempt id, so it labels only a sign-in
+/// this agent is running for that server whose link has not arrived: dropped with the extensions modal
+/// closed, a sign-in box already open, no live attempt for the server, or nothing of ours in flight.
 pub(super) fn handle_mcp_auth_waiting(notif: &acp::ExtNotification, app: &mut AppView) -> bool {
     let Ok(payload) = serde_json::from_str::<xai_grok_shell::extensions::mcp::McpAuthWaitingNotification>(
         notif.params.get(),
@@ -300,11 +302,17 @@ pub(super) fn handle_mcp_auth_waiting(notif: &acp::ExtNotification, app: &mut Ap
         return false;
     };
     let id = matched.agent_id();
-    let Some(modal) = app
-        .agents
-        .get_mut(&id)
-        .and_then(|a| a.extensions_modal.as_mut())
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return false;
+    };
+    if agent.mcp_auth_attempts.live(&payload.server_name).is_none() {
+        return false;
+    }
+    let Some(modal) = agent
+        .extensions_modal
+        .as_mut()
         .filter(|m| m.mcp_auth.is_none())
+        .filter(|m| m.pending_action.as_deref().is_some_and(|p| p.starts_with("authenticating")))
     else {
         return false;
     };
