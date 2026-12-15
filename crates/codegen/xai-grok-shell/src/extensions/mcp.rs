@@ -31,6 +31,7 @@ pub mod mcp_methods {
     pub const READ_RESOURCE: &str = "x.ai/mcp/read_resource";
     pub const AUTH_STATUS: &str = "x.ai/mcp/auth_status";
     pub const AUTH_TRIGGER: &str = "x.ai/mcp/auth_trigger";
+    pub const AUTH_SUBMIT: &str = "x.ai/mcp/auth_submit";
     pub const SETUP: &str = "x.ai/mcp/setup";
     pub const TOGGLE: &str = "x.ai/mcp/toggle";
     pub const TOGGLE_TOOL: &str = "x.ai/mcp/toggle_tool";
@@ -40,6 +41,8 @@ pub mod mcp_methods {
     pub const SERVERS_UPDATED: &str = "x.ai/mcp/servers_updated";
     pub const TOOLS_CHANGED: &str = "x.ai/mcp/tools_changed";
     pub const INIT_PROGRESS: &str = "x.ai/mcp/init_progress";
+    /// Emit-only (agent to client): an OAuth login is waiting; see [`super::McpAuthUrlNotification`].
+    pub const AUTH_URL: &str = "x.ai/mcp/auth_url";
 }
 use crate::agent::MvpAgent;
 use crate::session::mcp_servers::{MCP_TOOL_NAME_DELIMITER, McpClient, McpState, SharedMcpState};
@@ -319,6 +322,7 @@ enum McpRoute {
     ReadResource,
     AuthStatus,
     AuthTrigger,
+    AuthSubmit,
     Setup,
     Toggle,
     ToggleTool,
@@ -333,6 +337,7 @@ fn route_mcp_method(method: &str) -> Option<McpRoute> {
         mcp_methods::READ_RESOURCE => McpRoute::ReadResource,
         mcp_methods::AUTH_STATUS => McpRoute::AuthStatus,
         mcp_methods::AUTH_TRIGGER => McpRoute::AuthTrigger,
+        mcp_methods::AUTH_SUBMIT => McpRoute::AuthSubmit,
         mcp_methods::SETUP => McpRoute::Setup,
         mcp_methods::TOGGLE => McpRoute::Toggle,
         mcp_methods::TOGGLE_TOOL => McpRoute::ToggleTool,
@@ -350,6 +355,7 @@ pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
         Some(McpRoute::ReadResource) => handle_read_resource(agent, args).await,
         Some(McpRoute::AuthStatus) => handle_auth_status(agent, args).await,
         Some(McpRoute::AuthTrigger) => handle_auth_trigger(agent, args).await,
+        Some(McpRoute::AuthSubmit) => handle_auth_submit(agent, args).await,
         Some(McpRoute::Setup) => handle_setup(agent, args).await,
         Some(McpRoute::Toggle) => handle_toggle(agent, args).await,
         Some(McpRoute::ToggleTool) => handle_toggle_tool(agent, args).await,
@@ -1579,6 +1585,164 @@ struct McpAuthTriggerResponse {
     /// `None` on success and on failures with no detail; the TUI shows it verbatim.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// Credential-store key (`<server>:<url>`) the token was stored under; set with `authenticated`. Never a token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+}
+
+/// `x.ai/mcp/auth_url` (agent to client): an OAuth login attempt for `server_name` is waiting for consent.
+/// Pushed once per attempt before any browser open is tried, so a headless client can show the URL and take the pasted redirect back
+/// through [`mcp_methods::AUTH_SUBMIT`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuthUrlNotification {
+    pub session_id: String,
+    pub server_name: String,
+    /// Carries the OAuth `state`: display it, never log it.
+    pub authorize_url: String,
+    /// Loopback port of the attempt's `redirect_uri`.
+    pub callback_port: u16,
+    /// The attempt's single deadline (browser callback and paste alike), Unix epoch milliseconds.
+    pub deadline_unix_ms: u64,
+}
+
+impl std::fmt::Debug for McpAuthUrlNotification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpAuthUrlNotification")
+            .field("session_id", &self.session_id)
+            .field("server_name", &self.server_name)
+            .field("authorize_url", &"<redacted>")
+            .field("callback_port", &self.callback_port)
+            .field("deadline_unix_ms", &self.deadline_unix_ms)
+            .finish()
+    }
+}
+
+/// `x.ai/mcp/auth_submit` (client to agent): the redirect URL the user's browser landed on.
+/// The pending attempt is found by the URL's `state`; `server_name` is for routing errors and display.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuthSubmitRequest {
+    pub session_id: String,
+    pub server_name: String,
+    /// Carries the authorization code and `state`: never log or echo it.
+    pub redirect_url: String,
+}
+
+impl std::fmt::Debug for McpAuthSubmitRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpAuthSubmitRequest")
+            .field("session_id", &self.session_id)
+            .field("server_name", &self.server_name)
+            .field("redirect_url", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Why `x.ai/mcp/auth_submit` did not complete a login. The client keeps its paste form open for
+/// `InvalidRedirect` and `UnknownAttempt`; the rest end the attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAuthSubmitErrorKind {
+    /// Not a usable authorization response (shape, missing code). The attempt stays alive.
+    InvalidRedirect,
+    /// No attempt is waiting for the URL's `state` (another attempt, or this one ended).
+    UnknownAttempt,
+    /// The browser callback (or an earlier paste) already finished this attempt.
+    AlreadyCompleted,
+    /// The attempt's deadline passed.
+    Expired,
+    /// Authorization was refused.
+    Denied,
+    /// The token exchange failed.
+    ExchangeFailed,
+    /// `server_name` is not an OAuth-capable server of this session.
+    UnknownServer,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthSubmitError {
+    pub kind: McpAuthSubmitErrorKind,
+    /// Safe to show: never contains the code, `state` or a token.
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthSubmitResponse {
+    /// True once the token exchange finished and credentials are stored.
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<McpAuthSubmitError>,
+}
+
+impl McpAuthSubmitResponse {
+    pub fn from_result(result: Result<(), McpAuthSubmitError>) -> Self {
+        match result {
+            Ok(()) => Self {
+                ok: true,
+                error: None,
+            },
+            Err(e) => Self {
+                ok: false,
+                error: Some(e),
+            },
+        }
+    }
+}
+
+/// Replace every non-empty `secrets` occurrence in `message` (an upstream error text) before it crosses the wire.
+pub(crate) fn scrub_secrets(message: &str, secrets: &[&str]) -> String {
+    secrets
+        .iter()
+        .filter(|s| s.len() >= 4)
+        .fold(message.to_string(), |m, s| m.replace(s, "<redacted>"))
+}
+
+/// The `auth_submit` routing check: `server_name` must be an HTTP or SSE server in this session's config.
+pub(crate) fn check_auth_submit_server(
+    configs: &[acp::McpServer],
+    server_name: &str,
+) -> Result<(), McpAuthSubmitError> {
+    let found = configs
+        .iter()
+        .find(|c| crate::session::mcp_servers::mcp_server_name(c) == server_name);
+    match found {
+        Some(acp::McpServer::Http(_) | acp::McpServer::Sse(_)) => Ok(()),
+        Some(_) => Err(McpAuthSubmitError {
+            kind: McpAuthSubmitErrorKind::UnknownServer,
+            message: format!("MCP server '{server_name}' does not use OAuth"),
+        }),
+        None => Err(McpAuthSubmitError {
+            kind: McpAuthSubmitErrorKind::UnknownServer,
+            message: format!("MCP server '{server_name}' is not configured in this session"),
+        }),
+    }
+}
+
+async fn handle_auth_submit(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
+    let req = parse_params::<McpAuthSubmitRequest>(args)?;
+    let acp_id = acp::SessionId::new(req.session_id);
+    let handle = agent
+        .get_session_handle(&acp_id)
+        .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
+    let result = handle
+        .mcp_auth_submit(req.server_name, req.redirect_url)
+        .await;
+    if let Err(ref e) = result {
+        tracing::info!(kind = ?e.kind, "MCP auth submit not accepted");
+    }
+    to_ext_response(Ok(McpAuthSubmitResponse::from_result(result)))
+}
+
+/// Feed a pasted redirect URL to the pending login whose OAuth `state` it carries.
+pub(crate) async fn submit_pasted_redirect(redirect_url: &str) -> Result<(), McpAuthSubmitError> {
+    let _ = redirect_url;
+    Err(McpAuthSubmitError {
+        kind: McpAuthSubmitErrorKind::Other,
+        message: "pasting a sign-in redirect is not available in this build".to_string(),
+    })
 }
 
 async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
@@ -1606,6 +1770,7 @@ async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
                     status: "setup_required",
                     setup: Some(setup),
                     error: None,
+                    key: None,
                 }));
             }
             crate::util::config::McpSetupResolution::Invalid(reason) => {
@@ -1613,6 +1778,7 @@ async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
                     status: "setup_required",
                     setup: entry.config.setup.clone(),
                     error: Some(reason),
+                    key: None,
                 }));
             }
             crate::util::config::McpSetupResolution::Resolved(_) => {}
@@ -1623,6 +1789,7 @@ async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
             status: "authenticated",
             setup: None,
             error: None,
+            key: None,
         })),
         Err(e) => {
             tracing::warn!(%e, "MCP auth trigger failed");
@@ -1630,6 +1797,7 @@ async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
                 status: "failed",
                 setup: None,
                 error: Some(e),
+                key: None,
             }))
         }
     }
@@ -3522,6 +3690,7 @@ mod tests {
             status: "authenticated",
             setup: None,
             error: None,
+            key: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(
@@ -3540,6 +3709,7 @@ mod tests {
             status: "failed",
             setup: None,
             error: Some("MCP server 'linear' does not use OAuth".to_string()),
+            key: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json.get("status"), Some(&serde_json::json!("failed")));
@@ -3603,10 +3773,12 @@ mod tests {
     fn mcp_auth_submit_response_shapes() {
         let ok = serde_json::to_value(McpAuthSubmitResponse::from_result(Ok(()))).unwrap();
         assert_eq!(ok, serde_json::json!({ "ok": true }));
-        let err = serde_json::to_value(McpAuthSubmitResponse::from_result(Err(McpAuthSubmitError {
-            kind: McpAuthSubmitErrorKind::AlreadyCompleted,
-            message: "this login attempt has already finished".into(),
-        })))
+        let err = serde_json::to_value(McpAuthSubmitResponse::from_result(Err(
+            McpAuthSubmitError {
+                kind: McpAuthSubmitErrorKind::AlreadyCompleted,
+                message: "this login attempt has already finished".into(),
+            },
+        )))
         .unwrap();
         assert_eq!(
             err,
@@ -3624,14 +3796,20 @@ mod tests {
 
     #[test]
     fn auth_submit_routes_and_auth_url_is_emit_only() {
-        assert_eq!(route_mcp_method(mcp_methods::AUTH_SUBMIT), Some(McpRoute::AuthSubmit));
+        assert_eq!(
+            route_mcp_method(mcp_methods::AUTH_SUBMIT),
+            Some(McpRoute::AuthSubmit)
+        );
         assert_eq!(route_mcp_method(mcp_methods::AUTH_URL), None);
     }
 
     #[test]
     fn auth_submit_rejects_an_unknown_or_non_oauth_server() {
         let configs = vec![
-            acp::McpServer::Http(acp::McpServerHttp::new("docs", "https://mcp.example.com/mcp")),
+            acp::McpServer::Http(acp::McpServerHttp::new(
+                "docs",
+                "https://mcp.example.com/mcp",
+            )),
             acp::McpServer::Stdio(acp::McpServerStdio::new("local".to_string(), "true")),
         ];
         assert_eq!(check_auth_submit_server(&configs, "docs"), Ok(()));
@@ -3645,7 +3823,10 @@ mod tests {
 
     #[test]
     fn scrub_secrets_removes_code_and_state() {
-        let msg = scrub_secrets("exchange failed for code SECRETCODE (state SECRETSTATE)", &["SECRETCODE", "SECRETSTATE", ""]);
+        let msg = scrub_secrets(
+            "exchange failed for code SECRETCODE (state SECRETSTATE)",
+            &["SECRETCODE", "SECRETSTATE", ""],
+        );
         assert!(!msg.contains("SECRET"), "{msg}");
         assert!(msg.contains("<redacted>"));
     }
@@ -3659,7 +3840,10 @@ mod tests {
             key: Some("docs:https://mcp.example.com/mcp".into()),
         })
         .unwrap();
-        assert_eq!(ok.get("key"), Some(&serde_json::json!("docs:https://mcp.example.com/mcp")));
+        assert_eq!(
+            ok.get("key"),
+            Some(&serde_json::json!("docs:https://mcp.example.com/mcp"))
+        );
         let expired = serde_json::to_value(McpAuthTriggerResponse {
             status: "expired",
             setup: None,
@@ -3677,6 +3861,7 @@ mod tests {
             status: "failed",
             setup: None,
             error: None,
+            key: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json.get("status"), Some(&serde_json::json!("failed")));

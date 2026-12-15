@@ -2007,6 +2007,13 @@ pub(super) async fn run_session(
                                 let _ = respond_to.send(result);
                             });
                         }
+                        SessionCommand::McpAuthSubmit { server_name, redirect_url, respond_to } => {
+                            let s = session.clone();
+                            tokio::task::spawn_local(async move {
+                                let result = s.handle_mcp_auth_submit(&server_name, &redirect_url).await;
+                                let _ = respond_to.send(result);
+                            });
+                        }
                         SessionCommand::GetManagedGatewayDisabledTools { respond_to } => {
                             let disabled_tools = crate::util::config::get_all_mcp_disabled_tools(
                                 std::path::Path::new(&session.session_info.cwd),
