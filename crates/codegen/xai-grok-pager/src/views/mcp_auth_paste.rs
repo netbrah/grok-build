@@ -1,77 +1,104 @@
-//! Paste-back OAuth sign-in for an MCP server on the `/mcps` tab.
+//! The /mcps sign-in box: what the user sees after pressing i on a server that needs a login.
 //!
-//! Pressing `i` starts the shell's OAuth flow, which pushes `x.ai/mcp/auth_url` before it tries a browser.
-//! This sub-form shows that authorize URL (wrapped, copyable over OSC 52) with a countdown, and takes the
-//! `http://127.0.0.1:<port>/callback?...` address the user's browser lands on, which on a remote host
-//! never reaches the loopback listener by itself. The pasted text carries the authorization code and
-//! `state`, so it is never rendered or logged: only its origin and path are previewed.
+//! The shell pushes x.ai/mcp/auth_url before any browser opens. The box walks the user through four short
+//! steps (the same words grok mcp login prints, from xai-grok-mcp's oauth_login::copy): sign in, expect the
+//! browser's "can't be reached" page, copy its address, paste it here. The pasted address carries the
+//! sign-in code, so it is never rendered, logged or Debug-printed. The link sits behind l (show) and c (copy).
+//!
+//! Every state fits one 80x24 screen and reads the same without color: words and marks carry it.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
+use xai_grok_shell::extensions::mcp::login_copy as copy;
 
 use crate::clipboard::ClipboardDelivery;
 use crate::theme::Theme;
 
-/// Single source of truth for the sub-form's keys: the footer renders these and
-/// [`McpAuthPasteState::handle_key`] must have an arm for each (see the consistency test).
-pub const MCP_AUTH_PASTE_KEYS: &[(&str, &str)] = &[
-    (MCP_AUTH_SUBMIT_KEY, "enter submit"),
-    (MCP_AUTH_COPY_KEY, "ctrl-y copy url"),
-    (MCP_AUTH_HIDE_KEY, "esc hide"),
-];
-pub const MCP_AUTH_SUBMIT_KEY: &str = "enter";
-pub const MCP_AUTH_COPY_KEY: &str = "ctrl-y";
-pub const MCP_AUTH_HIDE_KEY: &str = "esc";
-
-/// Why the shell turned a pasted redirect down, as the pager acts on it.
 pub use xai_grok_shell::extensions::mcp::McpAuthSubmitErrorKind;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum McpAuthPastePhase {
-    /// URL shown; waiting for the user to paste the redirect (or for a browser on this host to finish).
-    AwaitingPaste,
-    /// A pasted redirect is with the shell for the token exchange.
-    Submitting,
-    /// The token exchange succeeded; the shell is reconnecting the server.
-    Connecting,
-    /// Credentials stored under `key` and the server reconnected.
-    Succeeded { key: Option<String> },
-    /// The attempt's deadline passed; the user has to press `i` again.
-    Expired,
-    /// The attempt ended without credentials (denied consent, failed exchange, ...).
-    Failed(String),
+/// The row-level note when an attempt expires with the box hidden or closed.
+pub const EXPIRED_MESSAGE: &str = "sign-in took too long. Press i to try again.";
+
+/// Every footer entry, as (id, label). Letter keys act only while nothing is pasted, so an address typed
+/// without bracketed paste (it starts with "h") still lands in the field.
+pub const MCP_AUTH_PASTE_KEYS: &[(&str, &str)] = &[
+    (KEY_SEND, "enter send"),
+    (KEY_COPY, "c copy link"),
+    (KEY_LINK, "l show link"),
+    (KEY_LINK_HIDE, "l hide link"),
+    (KEY_RESTART, "r new link"),
+    (KEY_CANCEL, "esc cancel"),
+    (KEY_CLEAR, "esc clear"),
+    (KEY_HIDE, "esc hide"),
+    (KEY_CLOSE_ESC, "esc close"),
+    (KEY_CLOSE_ENTER, "enter close"),
+];
+pub const KEY_SEND: &str = "send";
+pub const KEY_COPY: &str = "copy";
+pub const KEY_LINK: &str = "link";
+pub const KEY_LINK_HIDE: &str = "link-hide";
+pub const KEY_CLEAR: &str = "clear";
+pub const KEY_RESTART: &str = "restart";
+pub const KEY_CANCEL: &str = "cancel";
+pub const KEY_HIDE: &str = "hide";
+pub const KEY_CLOSE_ESC: &str = "close-esc";
+pub const KEY_CLOSE_ENTER: &str = "close-enter";
+
+/// What a paste (or the attempt) came to, as one plain line that says what to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoginNotice {
+    /// Enter with nothing pasted.
+    NothingPasted,
+    /// The paste is not a web address at all.
+    NotAnAddress,
+    /// A web address without the sign-in result: the sign-in page itself, or one cut short.
+    SignInPage,
+    /// The sign-in was refused or cancelled in the browser.
+    Cancelled,
+    /// The address belongs to an earlier sign-in attempt.
+    OlderAttempt,
+    /// Another way (the browser, an earlier paste) already finished this sign-in. Good news.
+    AlreadySignedIn,
+    /// The attempt ran out of time.
+    TookTooLong,
+    /// The address was right but the server would not finish the sign-in.
+    CouldNotFinish,
+    /// The sign-in could not even begin.
+    CouldNotStart,
 }
 
-impl McpAuthPastePhase {
-    pub fn is_terminal(&self) -> bool {
+impl LoginNotice {
+    /// One line. Problems lead with ✗ and successes carry ✓, so the meaning survives without color.
+    pub fn text(self) -> String {
+        match self {
+            Self::NothingPasted => "✗ Paste the address first.".to_string(),
+            Self::NotAnAddress => format!("✗ {}", copy::NOT_A_URL),
+            Self::SignInPage => format!("✗ {}", copy::NO_CODE),
+            Self::Cancelled => "✗ Sign-in was cancelled. Press r to try again.".to_string(),
+            Self::OlderAttempt => format!("✗ {}", copy::STALE_PRESS_R),
+            Self::AlreadySignedIn => copy::ALREADY_SIGNED_IN.to_string(),
+            Self::TookTooLong => format!("✗ {}", copy::EXPIRED_PRESS_R),
+            Self::CouldNotFinish => "✗ Couldn't finish signing in. Press r to try again.".to_string(),
+            Self::CouldNotStart => "✗ Couldn't start signing in. Press r to try again.".to_string(),
+        }
+    }
+
+    pub fn is_success(self) -> bool {
+        matches!(self, Self::AlreadySignedIn)
+    }
+
+    /// The attempt is still alive after this notice, so another paste can finish it.
+    pub fn keeps_attempt(self) -> bool {
         matches!(
             self,
-            Self::Succeeded { .. } | Self::Expired | Self::Failed(_)
+            Self::NothingPasted | Self::NotAnAddress | Self::SignInPage | Self::OlderAttempt
         )
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum McpAuthPasteOutcome {
-    Changed,
-    Unchanged,
-    /// Close the sub-form. A live attempt keeps running in the shell until its deadline.
-    Hide,
-    /// Copy [`McpAuthPasteState::authorize_url`] to the clipboard.
-    Copy,
-    /// Send the redirect to the shell (`x.ai/mcp/auth_submit`).
-    Submit {
-        server_name: String,
-        redirect_url: PastedRedirectUrl,
-    },
-}
-
-pub const EXPIRED_MESSAGE: &str =
-    "This sign-in attempt expired. Press i on the server to start a new one.";
-
-/// A pasted redirect URL on its way to the shell. Debug never prints it: it carries the code and `state`.
+/// A pasted address on its way to the shell. Debug never prints it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PastedRedirectUrl(pub String);
 
@@ -81,6 +108,55 @@ impl std::fmt::Debug for PastedRedirectUrl {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAuthPastePhase {
+    /// Steps shown; waiting for a paste (or for a browser on this machine to finish by itself).
+    Waiting,
+    /// A paste is being checked, or the sign-in went through and the server is reconnecting.
+    Checking,
+    /// Signed in and connected. key is the credential-store key.
+    Connected { key: Option<String> },
+    /// Another way already finished this sign-in.
+    AlreadySignedIn,
+    /// The attempt is over without a sign-in; r starts a new one.
+    Problem(LoginNotice),
+    /// r was pressed; waiting for the new link.
+    Restarting,
+}
+
+impl McpAuthPastePhase {
+    /// Nothing more will happen in this attempt.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Connected { .. } | Self::AlreadySignedIn | Self::Problem(_))
+    }
+    pub fn is_success(&self) -> bool {
+        matches!(self, Self::Connected { .. } | Self::AlreadySignedIn)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAuthPasteOutcome {
+    Changed,
+    Unchanged,
+    /// Hide the box; the attempt carries on and i brings it back.
+    Hide,
+    /// Close the box; the attempt is already over.
+    Close,
+    /// Close the box and stop the attempt (x.ai/mcp/auth_cancel).
+    Cancel { server_name: String },
+    /// Stop the old attempt; its final word then starts a new one (the box shows "Getting a new link…").
+    CancelForRestart { server_name: String },
+    /// Start a new attempt now (x.ai/mcp/auth_trigger).
+    Restart { server_name: String },
+    /// Copy the link.
+    Copy,
+    /// Send the pasted address (x.ai/mcp/auth_submit).
+    Submit {
+        server_name: String,
+        redirect_url: PastedRedirectUrl,
+    },
+}
+
 #[derive(Clone)]
 pub struct McpAuthPasteState {
     pub server_name: String,
@@ -88,13 +164,18 @@ pub struct McpAuthPasteState {
     pub callback_port: u16,
     pub deadline_unix_ms: u64,
     pub phase: McpAuthPastePhase,
-    /// Why the last paste was turned down; the form stays open for another try.
-    pub error: Option<String>,
-    /// Result of the last copy attempt.
-    pub copy_notice: Option<String>,
-    /// Hidden with Esc while the attempt is still live; `i` shows it again.
+    /// A paste that did not work; the attempt is still alive.
+    pub notice: Option<LoginNotice>,
+    /// Technical reason behind a problem, shown only with the link (l).
+    pub detail: Option<String>,
+    pub copy_notice: Option<&'static str>,
+    pub show_link: bool,
+    /// Hidden with Esc while checking; i brings it back.
     pub hidden: bool,
-    /// Pasted redirect. Holds the code and `state`: never rendered, logged or Debug-printed.
+    /// The attempt this box belongs to has not reported its final word yet. A restart waits for it, so the
+    /// old attempt's result can never land on the new one.
+    pub trigger_open: bool,
+    /// The pasted address: never rendered, logged or Debug-printed.
     input: String,
     last_shown_secs: Option<u64>,
 }
@@ -106,35 +187,95 @@ impl std::fmt::Debug for McpAuthPasteState {
             .field("callback_port", &self.callback_port)
             .field("deadline_unix_ms", &self.deadline_unix_ms)
             .field("phase", &self.phase)
+            .field("notice", &self.notice)
             .field("input_len", &self.input.len())
             .finish_non_exhaustive()
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Freezes now_unix_ms so countdowns and the spinner render the same in every snapshot.
+    pub(crate) static FROZEN_NOW_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Text width and height of the last render, so the 80x24 test checks against the real layout.
+    pub(crate) static LAST_RENDER: std::cell::Cell<Option<(u16, u16)>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn now_unix_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(t) = FROZEN_NOW_MS.with(|c| c.get()) {
+        return t;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
-/// `m:ss` for a countdown.
 pub fn format_countdown(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn spinner(now_ms: u64) -> &'static str {
+    SPINNER[((now_ms / 100) % SPINNER.len() as u64) as usize]
+}
+
+/// Where a paste should go, decided before any round trip. The shell makes the real check.
+pub fn classify_paste(input: &str, callback_port: u16) -> Result<String, LoginNotice> {
+    let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Err(LoginNotice::NothingPasted);
+    }
+    let Ok(url) = url::Url::parse(&cleaned) else {
+        return Err(LoginNotice::NotAnAddress);
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(LoginNotice::NotAnAddress);
+    }
+    let has = |k: &str| url.query_pairs().any(|(name, _)| name == k);
+    if !has("code") && !has("error") {
+        return Err(LoginNotice::SignInPage);
+    }
+    if !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+        return Err(LoginNotice::NotAnAddress);
+    }
+    if url.port() != Some(callback_port) {
+        return Err(LoginNotice::OlderAttempt);
+    }
+    Ok(cleaned)
+}
+
+/// The shell's reason for turning a paste down, in the box's words. 1:1 with the formal outcome table.
+pub fn notice_for_submit_error(kind: McpAuthSubmitErrorKind) -> LoginNotice {
+    match kind {
+        McpAuthSubmitErrorKind::InvalidRedirect => LoginNotice::NotAnAddress,
+        McpAuthSubmitErrorKind::UnknownAttempt => LoginNotice::OlderAttempt,
+        McpAuthSubmitErrorKind::AlreadyCompleted => LoginNotice::AlreadySignedIn,
+        McpAuthSubmitErrorKind::Expired => LoginNotice::TookTooLong,
+        McpAuthSubmitErrorKind::Denied => LoginNotice::Cancelled,
+        McpAuthSubmitErrorKind::ExchangeFailed => LoginNotice::CouldNotFinish,
+        McpAuthSubmitErrorKind::UnknownServer | McpAuthSubmitErrorKind::Other => {
+            LoginNotice::CouldNotStart
+        }
+    }
+}
+
 impl McpAuthPasteState {
-    /// Build the form from an `x.ai/mcp/auth_url` push.
     pub fn from_notification(n: &xai_grok_shell::extensions::mcp::McpAuthUrlNotification) -> Self {
         Self {
             server_name: n.server_name.clone(),
             authorize_url: n.authorize_url.clone(),
             callback_port: n.callback_port,
             deadline_unix_ms: n.deadline_unix_ms,
-            phase: McpAuthPastePhase::AwaitingPaste,
-            error: None,
+            phase: McpAuthPastePhase::Waiting,
+            notice: None,
+            detail: None,
             copy_notice: None,
+            show_link: false,
             hidden: false,
+            trigger_open: true,
             input: String::new(),
             last_shown_secs: None,
         }
@@ -148,66 +289,104 @@ impl McpAuthPasteState {
         !self.input.is_empty()
     }
 
-    /// Origin and path of the paste, never its query: the query holds the code and `state`.
-    pub fn input_preview(&self) -> Option<String> {
-        if self.input.is_empty() {
-            return None;
-        }
-        match url::Url::parse(&self.input) {
-            Ok(u) => Some(format!(
-                "{}://{}{}{} ({} chars)",
-                u.scheme(),
-                u.host_str().unwrap_or("?"),
-                u.port().map(|p| format!(":{p}")).unwrap_or_default(),
-                u.path(),
-                self.input.chars().count()
-            )),
-            Err(_) => Some(format!("({} chars pasted)", self.input.chars().count())),
-        }
-    }
-
-    /// Bracketed paste. Whitespace is dropped so a URL copied across wrapped terminal lines still parses.
+    /// Bracketed paste (or a terminal that types it out). All whitespace goes, so trailing newlines and
+    /// line breaks from a wrapped selection never matter.
     pub fn apply_paste(&mut self, text: &str) -> bool {
-        if self.phase != McpAuthPastePhase::AwaitingPaste {
+        if self.phase != McpAuthPastePhase::Waiting {
             return false;
         }
-        self.input
-            .extend(text.chars().filter(|c| !c.is_whitespace()));
-        self.error = None;
+        self.input.extend(text.chars().filter(|c| !c.is_whitespace()));
+        self.notice = None;
         true
     }
 
-    pub fn handle_key(&mut self, key: &KeyEvent) -> McpAuthPasteOutcome {
-        if key.code == KeyCode::Esc {
-            return McpAuthPasteOutcome::Hide;
+    fn letter(&self, key: &KeyEvent, c: char) -> bool {
+        key.code == KeyCode::Char(c)
+            && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && self.input.is_empty()
+    }
+
+    fn stop(&self) -> McpAuthPasteOutcome {
+        if self.trigger_open {
+            McpAuthPasteOutcome::Cancel {
+                server_name: self.server_name.clone(),
+            }
+        } else {
+            McpAuthPasteOutcome::Close
         }
-        if key.code == KeyCode::Char('y') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    }
+
+    pub fn handle_key(&mut self, key: &KeyEvent) -> McpAuthPasteOutcome {
+        let ctrl = |c: char| key.code == KeyCode::Char(c) && key.modifiers.contains(KeyModifiers::CONTROL);
+        if key.code == KeyCode::Esc && self.phase == McpAuthPastePhase::Waiting && self.has_input() {
+            // A half-done paste goes first; a second Esc cancels.
+            self.input.clear();
+            return McpAuthPasteOutcome::Changed;
+        }
+        if key.code == KeyCode::Esc {
+            return match self.phase {
+                // Never abort a code exchange halfway; the box just steps aside.
+                McpAuthPastePhase::Checking => McpAuthPasteOutcome::Hide,
+                McpAuthPastePhase::Connected { .. } | McpAuthPastePhase::AlreadySignedIn => {
+                    McpAuthPasteOutcome::Close
+                }
+                McpAuthPastePhase::Restarting => McpAuthPasteOutcome::Cancel {
+                    server_name: self.server_name.clone(),
+                },
+                McpAuthPastePhase::Waiting | McpAuthPastePhase::Problem(_) => self.stop(),
+            };
+        }
+        if self.letter(key, 'c') || ctrl('y') {
             return McpAuthPasteOutcome::Copy;
         }
-        match self.phase {
-            McpAuthPastePhase::AwaitingPaste => {}
-            ref p if p.is_terminal() && key.code == KeyCode::Enter => {
-                return McpAuthPasteOutcome::Hide;
-            }
-            _ => return McpAuthPasteOutcome::Unchanged,
+        if self.letter(key, 'l') {
+            self.show_link = !self.show_link;
+            return McpAuthPasteOutcome::Changed;
+        }
+        if self.letter(key, 'r')
+            && matches!(self.phase, McpAuthPastePhase::Waiting | McpAuthPastePhase::Problem(_))
+        {
+            self.phase = McpAuthPastePhase::Restarting;
+            self.notice = None;
+            self.detail = None;
+            self.copy_notice = None;
+            self.show_link = false;
+            let server_name = self.server_name.clone();
+            return if self.trigger_open {
+                McpAuthPasteOutcome::CancelForRestart { server_name }
+            } else {
+                McpAuthPasteOutcome::Restart { server_name }
+            };
+        }
+        if self.phase.is_terminal() {
+            return if key.code == KeyCode::Enter {
+                McpAuthPasteOutcome::Close
+            } else {
+                McpAuthPasteOutcome::Unchanged
+            };
+        }
+        if self.phase != McpAuthPastePhase::Waiting {
+            return McpAuthPasteOutcome::Unchanged;
         }
         match key.code {
-            KeyCode::Enter => match validate_redirect(&self.input, self.callback_port) {
-                Ok(redirect_url) => {
-                    self.input.clear();
-                    self.error = None;
-                    self.phase = McpAuthPastePhase::Submitting;
-                    McpAuthPasteOutcome::Submit {
-                        server_name: self.server_name.clone(),
-                        redirect_url: PastedRedirectUrl(redirect_url),
+            KeyCode::Enter => {
+                let result = classify_paste(&self.input, self.callback_port);
+                self.input.clear();
+                match result {
+                    Ok(redirect_url) => {
+                        self.notice = None;
+                        self.phase = McpAuthPastePhase::Checking;
+                        McpAuthPasteOutcome::Submit {
+                            server_name: self.server_name.clone(),
+                            redirect_url: PastedRedirectUrl(redirect_url),
+                        }
+                    }
+                    Err(notice) => {
+                        self.notice = Some(notice);
+                        McpAuthPasteOutcome::Changed
                     }
                 }
-                Err(msg) => {
-                    self.input.clear();
-                    self.error = Some(msg);
-                    McpAuthPasteOutcome::Changed
-                }
-            },
+            }
             KeyCode::Backspace => {
                 if self.input.pop().is_some() {
                     McpAuthPasteOutcome::Changed
@@ -220,13 +399,11 @@ impl McpAuthPasteState {
                 McpAuthPasteOutcome::Changed
             }
             KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     && !c.is_whitespace() =>
             {
                 self.input.push(c);
-                self.error = None;
+                self.notice = None;
                 McpAuthPasteOutcome::Changed
             }
             _ => McpAuthPasteOutcome::Unchanged,
@@ -234,83 +411,85 @@ impl McpAuthPasteState {
     }
 
     pub fn note_copy(&mut self, delivery: ClipboardDelivery) {
-        self.copy_notice = Some(
-            match delivery {
-                ClipboardDelivery::Confirmed => "Copied the sign-in URL.",
-                ClipboardDelivery::Unverified => {
-                    "Sent the URL to your terminal clipboard (OSC 52). If it did not arrive, select the URL text."
-                }
-                ClipboardDelivery::Failed => "Copy failed. Select the URL text instead.",
-            }
-            .to_string(),
-        );
+        self.copy_notice = Some(match delivery {
+            ClipboardDelivery::Confirmed => "Link copied.",
+            ClipboardDelivery::Unverified => "Link sent to your clipboard. Not there? Press l to see it.",
+            ClipboardDelivery::Failed => "Couldn't copy. Press l to see the link.",
+        });
     }
 
-    /// Result of `x.ai/mcp/auth_submit`. A bad paste keeps the form open for another try.
+    /// The shell's answer to a paste. A paste that keeps the attempt alive leaves the box waiting with a notice.
     pub fn apply_submit_result(&mut self, result: Result<(), (McpAuthSubmitErrorKind, String)>) {
-        if self.phase.is_terminal() {
+        if self.phase.is_terminal() || self.phase == McpAuthPastePhase::Restarting {
             return;
         }
         match result {
             Ok(()) => {
-                self.error = None;
-                self.phase = McpAuthPastePhase::Connecting;
+                self.notice = None;
+                self.phase = McpAuthPastePhase::Checking;
             }
-            Err((kind, message)) => match kind {
-                McpAuthSubmitErrorKind::InvalidRedirect
-                | McpAuthSubmitErrorKind::UnknownAttempt => {
-                    self.phase = McpAuthPastePhase::AwaitingPaste;
-                    self.error = Some(message);
+            Err((kind, message)) => {
+                let notice = notice_for_submit_error(kind);
+                if notice.is_success() {
+                    self.notice = None;
+                    self.phase = McpAuthPastePhase::AlreadySignedIn;
+                } else if notice.keeps_attempt() {
+                    self.phase = McpAuthPastePhase::Waiting;
+                    self.notice = Some(notice);
+                } else {
+                    self.notice = None;
+                    self.detail = Some(message);
+                    self.phase = McpAuthPastePhase::Problem(notice);
                 }
-                McpAuthSubmitErrorKind::AlreadyCompleted => {
-                    self.error = None;
-                    self.phase = McpAuthPastePhase::Connecting;
-                }
-                McpAuthSubmitErrorKind::Expired => {
-                    self.error = None;
-                    self.phase = McpAuthPastePhase::Expired;
-                }
-                McpAuthSubmitErrorKind::Denied
-                | McpAuthSubmitErrorKind::ExchangeFailed
-                | McpAuthSubmitErrorKind::UnknownServer
-                | McpAuthSubmitErrorKind::Other => {
-                    self.error = None;
-                    self.phase = McpAuthPastePhase::Failed(message);
-                }
-            },
+            }
         }
     }
 
-    /// Result of the `x.ai/mcp/auth_trigger` call that started this attempt.
+    /// The final word on the attempt (x.ai/mcp/auth_trigger). It wins over anything the box showed before,
+    /// so a browser that finishes by itself flips the box to connected. Returns true when a queued restart
+    /// should start now (the result belonged to the old attempt and is otherwise ignored).
     pub fn apply_trigger_result(
         &mut self,
         result: &Result<crate::app::actions::McpAuthTriggerOutcome, String>,
-    ) {
+    ) -> bool {
         use crate::app::actions::McpAuthTriggerOutcome;
-        self.error = None;
+        self.trigger_open = false;
+        if self.phase == McpAuthPastePhase::Restarting {
+            return true;
+        }
+        self.input.clear();
+        self.notice = None;
         self.phase = match result {
             Ok(McpAuthTriggerOutcome::Authenticated { key }) => {
-                McpAuthPastePhase::Succeeded { key: key.clone() }
+                McpAuthPastePhase::Connected { key: key.clone() }
             }
-            Ok(McpAuthTriggerOutcome::Expired) => McpAuthPastePhase::Expired,
+            Ok(McpAuthTriggerOutcome::Expired) => McpAuthPastePhase::Problem(LoginNotice::TookTooLong),
+            Ok(McpAuthTriggerOutcome::Cancelled) => McpAuthPastePhase::Problem(LoginNotice::Cancelled),
             Ok(McpAuthTriggerOutcome::SetupRequired(_)) => {
-                McpAuthPastePhase::Failed("This server needs setup first.".to_string())
+                McpAuthPastePhase::Problem(LoginNotice::CouldNotStart)
             }
-            Err(e) => McpAuthPastePhase::Failed(e.clone()),
+            Err(e) => {
+                self.detail = Some(e.clone());
+                match &self.phase {
+                    McpAuthPastePhase::Problem(n) => McpAuthPastePhase::Problem(*n),
+                    _ => McpAuthPastePhase::Problem(LoginNotice::CouldNotFinish),
+                }
+            }
         };
-        self.input.clear();
+        false
     }
 
-    /// Per-tick countdown. Returns true when the visible state changed (a new second, or expiry).
+    /// Per tick. True when something visible changed: a new second, the spinner, or expiry.
     pub fn tick(&mut self, now_ms: u64) -> bool {
-        if matches!(
-            self.phase,
-            McpAuthPastePhase::AwaitingPaste | McpAuthPastePhase::Submitting
-        ) && now_ms >= self.deadline_unix_ms
+        if matches!(self.phase, McpAuthPastePhase::Waiting | McpAuthPastePhase::Checking)
+            && now_ms >= self.deadline_unix_ms
         {
-            self.phase = McpAuthPastePhase::Expired;
+            self.phase = McpAuthPastePhase::Problem(LoginNotice::TookTooLong);
             self.input.clear();
-            self.error = None;
+            self.notice = None;
+            return true;
+        }
+        if matches!(self.phase, McpAuthPastePhase::Checking | McpAuthPastePhase::Restarting) {
             return true;
         }
         let secs = self.remaining_secs(now_ms);
@@ -319,7 +498,6 @@ impl McpAuthPasteState {
         changed && !self.phase.is_terminal()
     }
 
-    /// Label for the row's in-flight badge.
     pub fn pending_label(&self, now_ms: u64) -> String {
         format!(
             "authenticating... {} left",
@@ -327,94 +505,121 @@ impl McpAuthPasteState {
         )
     }
 
-    /// One-line status under the paste field.
-    pub fn status_line(&self, now_ms: u64) -> (String, StatusTone) {
-        match &self.phase {
-            McpAuthPastePhase::AwaitingPaste => match &self.error {
-                Some(e) => (e.clone(), StatusTone::Error),
-                None => (
-                    format!(
-                        "Expires in {}. A browser on this machine can also finish it.",
-                        format_countdown(self.remaining_secs(now_ms))
-                    ),
-                    StatusTone::Muted,
-                ),
-            },
-            McpAuthPastePhase::Submitting => {
-                ("Exchanging the code...".to_string(), StatusTone::Muted)
+    /// Footer labels for the current state, from MCP_AUTH_PASTE_KEYS.
+    pub fn footer_keys(&self) -> Vec<&'static str> {
+        let link = if self.show_link { KEY_LINK_HIDE } else { KEY_LINK };
+        let ids: &[&str] = match self.phase {
+            McpAuthPastePhase::Waiting if self.has_input() => &[KEY_SEND, KEY_CLEAR],
+            McpAuthPastePhase::Waiting => &[KEY_SEND, KEY_COPY, link, KEY_CANCEL],
+            McpAuthPastePhase::Checking => &[KEY_HIDE],
+            McpAuthPastePhase::Restarting => &[KEY_CANCEL],
+            McpAuthPastePhase::Connected { .. } | McpAuthPastePhase::AlreadySignedIn => &[KEY_CLOSE_ENTER],
+            McpAuthPastePhase::Problem(_) => &[KEY_RESTART, link, KEY_CLOSE_ESC],
+        };
+        MCP_AUTH_PASTE_KEYS
+            .iter()
+            .filter(|(id, _)| ids.contains(id))
+            .map(|(_, label)| *label)
+            .collect()
+    }
+
+    /// The lines of the box, top to bottom, wrapped to width. Plain text plus a tone per line, so the renderer
+    /// and the snapshot tests read the same thing.
+    pub fn lines(&self, width: usize, now_ms: u64) -> Vec<(String, Tone)> {
+        let mut out: Vec<(String, Tone)> = Vec::new();
+        let push_wrapped = |out: &mut Vec<(String, Tone)>, text: &str, tone: Tone| {
+            for l in textwrap::wrap(text, width.max(10)) {
+                out.push((l.into_owned(), tone));
             }
-            McpAuthPastePhase::Connecting => {
-                ("Signed in. Connecting...".to_string(), StatusTone::Muted)
+        };
+        let title = format!("Sign in to {}", self.server_name);
+        let live = matches!(self.phase, McpAuthPastePhase::Waiting | McpAuthPastePhase::Checking);
+        let header = if live {
+            let right = format!("expires in {}", format_countdown(self.remaining_secs(now_ms)));
+            let gap = width.saturating_sub(title.chars().count() + right.chars().count()).max(2);
+            format!("{title}{}{right}", " ".repeat(gap))
+        } else {
+            title
+        };
+        out.push((header, Tone::Title));
+        out.push((String::new(), Tone::Muted));
+        if self.show_link {
+            out.push(("Link (open it in any browser):".to_string(), Tone::Muted));
+            for row in wrap_url(&self.authorize_url, width) {
+                out.push((row, Tone::Link));
             }
-            McpAuthPastePhase::Succeeded { key } => (
-                match key {
-                    Some(k) => format!("Signed in. Credentials saved as {k}."),
-                    None => "Signed in.".to_string(),
-                },
-                StatusTone::Success,
-            ),
-            McpAuthPastePhase::Expired => (EXPIRED_MESSAGE.to_string(), StatusTone::Error),
-            McpAuthPastePhase::Failed(msg) => (format!("Sign-in failed: {msg}"), StatusTone::Error),
+            if let Some(ref d) = self.detail {
+                push_wrapped(&mut out, &format!("Details: {d}"), Tone::Muted);
+            }
+            out.push(("Press l to hide the link.".to_string(), Tone::Muted));
+            out.push((String::new(), Tone::Muted));
         }
+        match &self.phase {
+            McpAuthPastePhase::Waiting => {
+                if !self.show_link {
+                    for step in [copy::STEP_1, copy::STEP_2, copy::STEP_3, copy::STEP_4] {
+                        out.push((step.to_string(), Tone::Body));
+                    }
+                    out.push((NO_BROWSER_HINT.to_string(), Tone::Muted));
+                    out.push((String::new(), Tone::Muted));
+                }
+                let field = if self.input.is_empty() {
+                    "› Paste the address here".to_string()
+                } else {
+                    masked_field(self.input.chars().count())
+                };
+                out.push((field, if self.input.is_empty() { Tone::Muted } else { Tone::Body }));
+                if let Some(n) = self.notice {
+                    push_wrapped(&mut out, &n.text(), Tone::Problem);
+                }
+            }
+            McpAuthPastePhase::Checking => {
+                out.push((format!("{} Checking…", spinner(now_ms)), Tone::Body));
+            }
+            McpAuthPastePhase::Restarting => {
+                out.push((format!("{} Getting a new link…", spinner(now_ms)), Tone::Body));
+            }
+            McpAuthPastePhase::Connected { .. } => {
+                push_wrapped(&mut out, &format!("Connected ✓ {}", self.server_name), Tone::Success);
+            }
+            McpAuthPastePhase::AlreadySignedIn => {
+                push_wrapped(&mut out, &LoginNotice::AlreadySignedIn.text(), Tone::Success);
+            }
+            McpAuthPastePhase::Problem(n) => push_wrapped(&mut out, &n.text(), Tone::Problem),
+        }
+        if let Some(c) = self.copy_notice {
+            push_wrapped(&mut out, c, Tone::Muted);
+        }
+        out
     }
 }
+
+/// The field once something is pasted: bullets stand in for the address (never shown), plus its length so a
+/// cut-short paste is easy to spot.
+pub fn masked_field(chars: usize) -> String {
+    format!("› {} Address pasted ({chars} characters). Press Enter.", "•".repeat(chars.min(12)))
+}
+
+/// Under the steps, for hosts where no browser opens by itself.
+pub const NO_BROWSER_HINT: &str = "No browser here? Press c to copy the link, or l to see it.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusTone {
+pub enum Tone {
+    Title,
+    Body,
     Muted,
+    Link,
     Success,
-    Error,
+    Problem,
 }
 
-/// Local shape check before a round trip. The shell re-parses and owns the real check (state match, exchange).
-/// Messages never quote the pasted text.
-pub fn validate_redirect(input: &str, callback_port: u16) -> Result<String, String> {
-    let trimmed: String = input.chars().filter(|c| !c.is_whitespace()).collect();
-    let expected = format!("http://127.0.0.1:{callback_port}/callback?...");
-    if trimmed.is_empty() {
-        return Err(format!(
-            "Paste the address your browser landed on ({expected})."
-        ));
-    }
-    let Ok(url) = url::Url::parse(&trimmed) else {
-        return Err(format!(
-            "That is not a URL. Paste the full address ({expected})."
-        ));
-    };
-    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-    if url.scheme() != "http" || !loopback {
-        return Err(format!(
-            "That is not the callback address. Paste the one that starts with {expected}"
-        ));
-    }
-    if url.port() != Some(callback_port) {
-        return Err(format!(
-            "That address is for another sign-in attempt (port {}). This one waits on port {callback_port}.",
-            url.port()
-                .map(|p| p.to_string())
-                .unwrap_or_else(|| "none".into())
-        ));
-    }
-    let has = |k: &str| url.query_pairs().any(|(name, _)| name == k);
-    if !has("code") && !has("error") {
-        return Err("That address has no authorization code. Approve in the browser first, then paste the address it lands on.".to_string());
-    }
-    Ok(trimmed)
-}
-
-/// Hard-wrap `text` into rows of at most `width` chars with no indent or decoration, so a native
-/// terminal selection of the rows reassembles the URL (paste drops the line breaks).
+/// Hard-wrap a link into undecorated rows, so a native terminal selection rejoins it.
 pub fn wrap_url(text: &str, width: usize) -> Vec<String> {
     if width == 0 {
         return Vec::new();
     }
     let chars: Vec<char> = text.chars().collect();
     chars.chunks(width).map(|c| c.iter().collect()).collect()
-}
-
-fn put(buf: &mut Buffer, x: u16, y: u16, w: u16, text: &str, style: Style) {
-    let clipped: String = text.chars().take(w as usize).collect();
-    buf.set_string(x, y, clipped, style);
 }
 
 pub fn render_mcp_auth_paste(
@@ -424,82 +629,33 @@ pub fn render_mcp_auth_paste(
     theme: &Theme,
     now_ms: u64,
 ) {
-    if area.height < 8 || area.width < 24 {
+    if area.height < 4 || area.width < 24 {
         return;
     }
-    let x = area.x + 2;
-    let w = area.width.saturating_sub(4);
-    let bottom = area.y + area.height;
+    let x = area.x + 1;
+    let w = area.width.saturating_sub(2);
+    #[cfg(test)]
+    LAST_RENDER.with(|c| c.set(Some((w, area.height))));
     let base = Style::default().bg(theme.bg_base);
-    let muted = base.fg(theme.gray);
-    let mut y = area.y;
-    put(
-        buf,
-        x,
-        y,
-        w,
-        &format!("{} · Sign in", state.server_name),
-        base.fg(theme.accent_user).add_modifier(Modifier::BOLD),
-    );
-    y += 1;
-    for line in textwrap::wrap(
-        "Open this URL in a browser (any machine), approve, then paste the address the browser lands on. That page failing to load is expected.",
-        w as usize,
-    ) {
-        if y >= bottom {
-            return;
-        }
-        put(buf, x, y, w, &line, muted);
-        y += 1;
-    }
-    y += 1;
-    // Rows reserved below the URL: blank, paste field, status, copy notice.
-    let reserved = 4u16;
-    let url_rows = wrap_url(&state.authorize_url, w as usize);
-    let room = bottom.saturating_sub(y).saturating_sub(reserved) as usize;
-    let truncated = url_rows.len() > room;
-    for (i, row) in url_rows.iter().take(room).enumerate() {
+    let lines = state.lines(w as usize, now_ms);
+    let room = area.height as usize;
+    let truncated = lines.len() > room;
+    for (i, (text, tone)) in lines.iter().take(room).enumerate() {
+        let y = area.y + i as u16;
         let text = if truncated && i + 1 == room {
-            "… (ctrl-y copies the full URL)"
+            "… press c to copy the full link"
         } else {
-            row.as_str()
+            text.as_str()
         };
-        put(buf, x, y, w, text, base.fg(theme.text_primary));
-        y += 1;
-    }
-    y += 1;
-    if y >= bottom {
-        return;
-    }
-    let field = match state.input_preview() {
-        Some(p) => format!("Redirect: {p}"),
-        None => format!(
-            "Redirect: paste http://127.0.0.1:{}/callback?... here",
-            state.callback_port
-        ),
-    };
-    let field_style = if state.has_input() {
-        base.fg(theme.text_primary)
-    } else {
-        muted
-    };
-    put(buf, x, y, w, &field, field_style);
-    y += 1;
-    if y >= bottom {
-        return;
-    }
-    let (status, tone) = state.status_line(now_ms);
-    let tone_style = match tone {
-        StatusTone::Muted => muted,
-        StatusTone::Success => base.fg(theme.accent_success),
-        StatusTone::Error => base.fg(theme.accent_error),
-    };
-    put(buf, x, y, w, &status, tone_style);
-    y += 1;
-    if y < bottom
-        && let Some(ref note) = state.copy_notice
-    {
-        put(buf, x, y, w, note, muted);
+        let style = match tone {
+            Tone::Title => base.fg(theme.accent_user).add_modifier(Modifier::BOLD),
+            Tone::Body | Tone::Link => base.fg(theme.text_primary),
+            Tone::Muted => base.fg(theme.gray),
+            Tone::Success => base.fg(theme.accent_success).add_modifier(Modifier::BOLD),
+            Tone::Problem => base.fg(theme.accent_error),
+        };
+        let clipped: String = text.chars().take(w as usize).collect();
+        buf.set_string(x, y, clipped, style);
     }
 }
 
@@ -905,6 +1061,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pasted_address_shows_masked() {
+        let mut f = form();
+        f.apply_paste(GOOD);
+        let shown: Vec<String> = f.lines(76, NOW).into_iter().map(|(l, _)| l).collect();
+        assert!(shown.iter().any(|l| l.starts_with("› ••••") && l.contains("(65 characters)")), "{shown:?}");
+        assert!(!shown.join("\n").contains("127.0.0.1"));
+        assert!(masked_field(1000).chars().count() <= 76);
     }
 
     #[test]

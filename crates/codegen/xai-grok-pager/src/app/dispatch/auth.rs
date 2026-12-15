@@ -447,8 +447,21 @@ pub(super) fn handle_mcp_auth_trigger_done(
             .map(|f| f.hidden);
         let form_shows_result = match form_hidden {
             Some(false) => {
-                if let Some(form) = modal.mcp_auth.as_mut() {
-                    form.apply_trigger_result(&result);
+                let restart = modal
+                    .mcp_auth
+                    .as_mut()
+                    .is_some_and(|form| form.apply_trigger_result(&result));
+                if restart {
+                    // The old attempt's final word; the queued r now starts a fresh one.
+                    modal.pending_action = Some("authenticating...".to_string());
+                    return match agent.session.session_id.clone() {
+                        Some(session_id) => vec![Effect::McpAuthTrigger {
+                            agent_id,
+                            session_id,
+                            server_name,
+                        }],
+                        None => vec![],
+                    };
                 }
                 true
             }
@@ -459,7 +472,8 @@ pub(super) fn handle_mcp_auth_trigger_done(
             None => false,
         };
         match result {
-            Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated { .. }) => {}
+            Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated { .. })
+            | Ok(crate::app::actions::McpAuthTriggerOutcome::Cancelled) => {}
             Ok(crate::app::actions::McpAuthTriggerOutcome::Expired) => {
                 if !form_shows_result {
                     modal.modal_message = Some(

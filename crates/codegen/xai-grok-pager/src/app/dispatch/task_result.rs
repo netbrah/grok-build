@@ -1208,6 +1208,8 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
             server_name,
             result,
         } => handle_mcp_auth_submit_done(app, agent_id, server_name, result),
+        // The trigger's own result (status "cancelled") updates the UI; this answer only says whether anything was pending.
+        TaskResult::McpAuthCancelDone { .. } => vec![],
         TaskResult::McpSetupSubmitDone {
             agent_id,
             server_name,

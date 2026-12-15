@@ -1126,12 +1126,25 @@ impl AgentView {
                 InputOutcome::Changed
             }
             McpAuthPasteOutcome::Hide => {
-                if form.phase.is_terminal() {
-                    state.mcp_auth = None;
-                } else {
-                    form.hidden = true;
-                }
+                form.hidden = true;
                 InputOutcome::Changed
+            }
+            McpAuthPasteOutcome::Close => {
+                state.mcp_auth = None;
+                InputOutcome::Changed
+            }
+            McpAuthPasteOutcome::Cancel { server_name } => {
+                state.mcp_auth = None;
+                state.pending_action = None;
+                state.pending_entry_index = None;
+                InputOutcome::Action(Action::McpAuthCancel { server_name })
+            }
+            McpAuthPasteOutcome::CancelForRestart { server_name } => {
+                InputOutcome::Action(Action::McpAuthCancel { server_name })
+            }
+            McpAuthPasteOutcome::Restart { server_name } => {
+                state.pending_action = Some("authenticating...".to_string());
+                InputOutcome::Action(Action::McpAuthTrigger { server_name })
             }
             McpAuthPasteOutcome::Submit {
                 server_name,

@@ -197,8 +197,16 @@ impl SessionActor {
                 }
             })
         };
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        // Also stops the forwarder when auth_cancel drops this future halfway.
+        let forwarder = AbortOnDrop(forwarder.abort_handle());
         let result = self.run_mcp_auth_trigger(server_name).await;
-        forwarder.abort();
+        drop(forwarder);
         match result {
             Ok(()) => Ok(self.mcp_credential_key(server_name).await),
             Err(e) => Err(crate::extensions::mcp::classify_auth_trigger_failure(
@@ -250,6 +258,13 @@ impl SessionActor {
             }
         };
         if let Err(reason) = client.force_reauth_detailed(true).await {
+            // The login's own words for a stop or an expiry pass through unwrapped, so the trigger can type them.
+            if let xai_grok_mcp::servers::ReauthFailure::Login(ref words) = reason
+                && (words == crate::extensions::mcp::login_copy::CANCELLED
+                    || words == crate::extensions::mcp::login_copy::EXPIRED)
+            {
+                return Err(words.clone());
+            }
             return Err(format!(
                 "Authentication failed for MCP server '{server_name}': {reason}"
             ));
