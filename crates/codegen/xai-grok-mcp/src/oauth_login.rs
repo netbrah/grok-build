@@ -167,21 +167,60 @@ pub mod copy {
 
     /// The one line for a pasted text that was not accepted; None for an empty paste (ignored).
     pub fn paste_error(error: &PasteError) -> Option<String> {
-        let _ = error;
-        todo!("copy::paste_error")
+        Some(match error {
+            PasteError::Empty => return None,
+            PasteError::NotCallbackUrl { .. } => NOT_A_URL.to_string(),
+            // Every attempt listens on its own port, so another port is an older attempt.
+            PasteError::WrongPort { .. } => STALE.to_string(),
+            PasteError::Incomplete("code") => NO_CODE.to_string(),
+            PasteError::Incomplete(_) => NOT_A_URL.to_string(),
+            PasteError::OAuthError(message) if message.contains("access_denied") => {
+                DENIED.to_string()
+            }
+            PasteError::OAuthError(_) => FAILED.to_string(),
+        })
     }
 
-    /// The one line for a redirect that the attempt refused or could not finish.
+    /// The one line for an address that the attempt refused or could not finish.
     pub fn submit_error(error: &SubmitError) -> String {
-        let _ = error;
-        todo!("copy::submit_error")
+        match error {
+            SubmitError::UnknownState | SubmitError::StateMismatch => STALE.to_string(),
+            SubmitError::AlreadyCompleted => ALREADY_SIGNED_IN.to_string(),
+            SubmitError::Denied(_) => DENIED.to_string(),
+            SubmitError::ExchangeFailed(_) => FAILED.to_string(),
+            SubmitError::Malformed(message) if message.to_lowercase().contains("code") => {
+                NO_CODE.to_string()
+            }
+            SubmitError::Malformed(_) => NOT_A_URL.to_string(),
+        }
     }
 
     /// The one line that ends a login.
     pub fn outcome_line(outcome: &LoginOutcome) -> String {
-        let _ = outcome;
-        todo!("copy::outcome_line")
+        match outcome {
+            LoginOutcome::Success { .. } => SIGNED_IN.to_string(),
+            LoginOutcome::Expired => EXPIRED.to_string(),
+            LoginOutcome::Denied(_) => DENIED.to_string(),
+            LoginOutcome::ExchangeFailed(_) => FAILED.to_string(),
+            LoginOutcome::SetupFailed(message) => format!("Couldn't start sign-in: {message}"),
+        }
     }
+}
+
+/// Strips what terminals and chat apps add around a pasted address: bracketed-paste markers (with or
+/// without their escape byte), control characters, whitespace of any kind (a wrapped address) and
+/// wrapping quotes or angle brackets.
+pub(crate) fn clean_pasted(input: &str) -> String {
+    input
+        .replace("\u{1b}[200~", "")
+        .replace("\u{1b}[201~", "")
+        .replace("[200~", "")
+        .replace("[201~", "")
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>' | '`')
+        })
+        .collect()
 }
 
 /// Pure shape check for text pasted from a browser's address bar.
@@ -191,10 +230,7 @@ pub fn parse_pasted_redirect(
     input: &str,
     expected_port: u16,
 ) -> Result<PastedRedirect, PasteError> {
-    let cleaned: String = input
-        .chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '<' | '>' | '`'))
-        .collect();
+    let cleaned = clean_pasted(input);
     if cleaned.is_empty() {
         return Err(PasteError::Empty);
     }
