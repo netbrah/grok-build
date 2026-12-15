@@ -3245,6 +3245,18 @@ fn mcp_auth_trigger_params_carry_the_attempt_id() {
 }
 
 #[test]
+fn mcp_auth_cancel_params_carry_the_attempt_id_when_there_is_one() {
+    assert_eq!(
+        mcp_auth_cancel_params(&acp::SessionId::new("s1"), "docs", Some(7)),
+        serde_json::json!({"sessionId": "s1", "serverName": "docs", "attemptId": 7})
+    );
+    assert_eq!(
+        mcp_auth_cancel_params(&acp::SessionId::new("s1"), "docs", None),
+        serde_json::json!({"sessionId": "s1", "serverName": "docs"})
+    );
+}
+
+#[test]
 fn mcp_auth_submit_params_use_the_shell_wire_shape() {
     let params = mcp_auth_submit_params(
         &acp::SessionId::new("s1"),

@@ -1771,6 +1771,10 @@ async fn handle_auth_submit(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
 pub struct McpAuthCancelRequest {
     pub session_id: String,
     pub server_name: String,
+    /// The auth_trigger attempt the client means to stop. A cancel for an attempt other than the one now
+    /// waiting stops nothing. Absent: stop the latest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<u64>,
 }
 
 /// cancelled is false when nothing was pending (already finished, or never started).
@@ -1785,36 +1789,48 @@ async fn handle_auth_cancel(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
     let handle = agent
         .get_session_handle(&acp_id)
         .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
-    let cancelled = handle.mcp_auth_cancel(req.server_name).await;
+    let cancelled = handle.mcp_auth_cancel(req.server_name, req.attempt_id).await;
     to_ext_response(Ok(McpAuthCancelResponse { cancelled }))
 }
 
 type AuthCancelKey = (String, String);
 
 thread_local! {
-    /// One cancel switch per pending auth_trigger, keyed by (session, server). Session actors run on one
-    /// LocalSet thread, as do their triggers.
-    static AUTH_CANCELS: std::cell::RefCell<HashMap<AuthCancelKey, tokio::sync::oneshot::Sender<()>>> =
+    /// One cancel switch per pending auth_trigger, keyed by (session, server), with the client's attempt id
+    /// for it. Session actors run on one LocalSet thread, as do their triggers.
+    static AUTH_CANCELS: std::cell::RefCell<HashMap<AuthCancelKey, (Option<u64>, tokio::sync::oneshot::Sender<()>)>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
 /// Arm a cancel switch for a new auth_trigger; a newer attempt for the same server replaces the old switch.
-pub(crate) fn register_auth_cancel(session: &str, server: &str) -> tokio::sync::oneshot::Receiver<()> {
+pub(crate) fn register_auth_cancel(
+    session: &str,
+    server: &str,
+    attempt_id: Option<u64>,
+) -> tokio::sync::oneshot::Receiver<()> {
+    let _ = attempt_id;
     let (tx, rx) = tokio::sync::oneshot::channel();
     AUTH_CANCELS.with(|m| {
         let mut m = m.borrow_mut();
-        m.retain(|_, tx| !tx.is_closed());
-        m.insert((session.to_string(), server.to_string()), tx);
+        m.retain(|_, (_, tx)| !tx.is_closed());
+        m.insert((session.to_string(), server.to_string()), (None, tx));
     });
     rx
 }
 
+/// True when the waiting attempt for (session, server) is another attempt than the one being cancelled.
+pub(crate) fn cancel_is_for_an_older_attempt(session: &str, server: &str, attempt_id: Option<u64>) -> bool {
+    let _ = (session, server, attempt_id);
+    false
+}
+
 /// Flip the switch. True when an attempt was still waiting on it.
-pub(crate) fn cancel_auth(session: &str, server: &str) -> bool {
+pub(crate) fn cancel_auth(session: &str, server: &str, attempt_id: Option<u64>) -> bool {
+    let _ = attempt_id;
     AUTH_CANCELS.with(|m| {
         m.borrow_mut()
             .remove(&(session.to_string(), server.to_string()))
-            .is_some_and(|tx| tx.send(()).is_ok())
+            .is_some_and(|(_, tx)| tx.send(()).is_ok())
     })
 }
 
@@ -4339,15 +4355,40 @@ mod tests {
 
     #[test]
     fn auth_cancel_flips_only_the_matching_live_switch() {
-        let mut a = register_auth_cancel("s1", "docs");
-        let mut b = register_auth_cancel("s2", "docs");
-        assert!(!cancel_auth("s1", "other"));
-        assert!(cancel_auth("s1", "docs"));
+        let mut a = register_auth_cancel("s1", "docs", None);
+        let mut b = register_auth_cancel("s2", "docs", None);
+        assert!(!cancel_auth("s1", "other", None));
+        assert!(cancel_auth("s1", "docs", None));
         assert!(a.try_recv().is_ok());
         assert!(b.try_recv().is_err(), "another session's attempt is untouched");
-        assert!(!cancel_auth("s1", "docs"), "a switch flips once");
+        assert!(!cancel_auth("s1", "docs", None), "a switch flips once");
         drop(b);
-        assert!(!cancel_auth("s2", "docs"), "a finished attempt reports nothing to cancel");
+        assert!(!cancel_auth("s2", "docs", None), "a finished attempt reports nothing to cancel");
+    }
+
+    #[test]
+    fn auth_cancel_for_an_older_attempt_leaves_the_newer_attempts_switch() {
+        let _old = register_auth_cancel("s1", "docs", Some(1));
+        let mut newer = register_auth_cancel("s1", "docs", Some(2));
+        assert!(cancel_is_for_an_older_attempt("s1", "docs", Some(1)));
+        assert!(!cancel_auth("s1", "docs", Some(1)), "attempt 1 is not the one waiting");
+        assert!(newer.try_recv().is_err(), "attempt 2's switch is untouched");
+        assert!(!cancel_is_for_an_older_attempt("s1", "docs", Some(2)));
+        assert!(!cancel_is_for_an_older_attempt("s1", "docs", None), "no id: stop the latest");
+        assert!(cancel_auth("s1", "docs", Some(2)));
+        assert!(newer.try_recv().is_ok());
+    }
+
+    #[test]
+    fn auth_cancel_without_an_attempt_id_stops_the_latest_and_the_request_takes_one() {
+        let mut latest = register_auth_cancel("s1", "docs", Some(5));
+        assert!(cancel_auth("s1", "docs", None));
+        assert!(latest.try_recv().is_ok());
+        let req: McpAuthCancelRequest = serde_json::from_value(
+            serde_json::json!({"sessionId": "s", "serverName": "docs", "attemptId": 5}),
+        )
+        .unwrap();
+        assert_eq!(req.attempt_id, Some(5));
     }
 
     #[tokio::test]

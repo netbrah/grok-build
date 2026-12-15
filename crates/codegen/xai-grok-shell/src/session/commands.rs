@@ -751,6 +751,8 @@ pub enum SessionCommand {
     /// Stop the pending auth_trigger for server_name; true when one was waiting.
     McpAuthCancel {
         server_name: String,
+        /// The attempt the client means to stop; None stops the latest.
+        attempt_id: Option<u64>,
         respond_to: oneshot::Sender<bool>,
     },
     RetryAuthRequiredServers {

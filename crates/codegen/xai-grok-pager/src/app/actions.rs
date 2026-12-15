@@ -1817,6 +1817,8 @@ pub enum Effect {
         agent_id: AgentId,
         session_id: acp::SessionId,
         server_name: String,
+        /// The live attempt the box belongs to, so the shell stops that one and no newer one.
+        attempt: Option<u64>,
     },
     /// Trigger MCP OAuth for a server (x.ai/mcp/auth_trigger). attempt tags its final word.
     McpAuthTrigger {

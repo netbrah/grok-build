@@ -789,6 +789,15 @@
         }
 
         #[test]
+        fn esc_cancel_names_the_live_attempt() {
+            let (mut app, _a, b) = b_waits_on_its_own_box();
+            match dispatch(Action::McpAuthCancel { server_name: "docs".into() }, &mut app).as_slice() {
+                [Effect::McpAuthCancel { attempt, .. }] => assert_eq!(*attempt, Some(b)),
+                other => panic!("expected one cancel, got {other:?}"),
+            }
+        }
+
+        #[test]
         fn an_old_attempts_success_never_lands_on_the_new_box_after_a_reopen() {
             let (mut app, a, _b) = b_waits_on_its_own_box();
             word(&mut app, a, Ok(O::Authenticated { key: Some("docs:https://mcp.example.com/mcp".into()) }));
