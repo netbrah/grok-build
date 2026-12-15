@@ -218,7 +218,7 @@ impl<C: acp::Agent + 'static> AcpGatewayReceiver<acp::ClientSide, C> {
                     handle!(
                         no_meta,
                         args,
-                        self.tracing,
+                        ext_trace(args.request.method.as_ref(), self.tracing),
                         conn,
                         ext_method,
                         spawn,
@@ -229,7 +229,7 @@ impl<C: acp::Agent + 'static> AcpGatewayReceiver<acp::ClientSide, C> {
                     handle!(
                         no_meta,
                         args,
-                        self.tracing,
+                        ext_trace(args.request.method.as_ref(), self.tracing),
                         conn,
                         ext_notification,
                         spawn,
@@ -300,7 +300,7 @@ impl<C: acp::Client + 'static> AcpGatewayReceiver<acp::AgentSide, C> {
                     handle!(
                         no_meta,
                         args,
-                        self.tracing,
+                        ext_trace(args.request.method.as_ref(), self.tracing),
                         conn,
                         ext_method,
                         spawn,
@@ -311,7 +311,7 @@ impl<C: acp::Client + 'static> AcpGatewayReceiver<acp::AgentSide, C> {
                     handle!(
                         no_meta,
                         args,
-                        self.tracing,
+                        ext_trace(args.request.method.as_ref(), self.tracing),
                         conn,
                         ext_notification,
                         spawn,
@@ -383,6 +383,19 @@ impl<S: AcpSide> AcpGatewaySender<S> {
         S::OutMessage: From<AcpArgs<T>>,
     {
         self.forward(request).await
+    }
+
+    /// forward for an ext call: a sensitive method's params skip the request log.
+    async fn forward_ext<T>(&self, method: &str, request: T) -> AcpResult<T::Response>
+    where
+        T: AcpRequest,
+        S::OutMessage: From<AcpArgs<T>>,
+    {
+        if ext_trace(method, self.tracing) {
+            self.forward(request).await
+        } else {
+            acp_send(request, &self.tx).await
+        }
     }
 
     async fn forward<T>(&self, request: T) -> AcpResult<T::Response>
@@ -468,7 +481,8 @@ impl acp::Client for AcpGatewaySender<acp::AgentSide> {
     }
 
     async fn ext_method(&self, args: acp::ExtRequest) -> AcpResult<acp::ExtResponse> {
-        self.forward(args).await
+        let method = args.method.clone();
+        self.forward_ext(&method, args).await
     }
 
     async fn ext_notification(&self, args: acp::ExtNotification) -> AcpResult<()> {
@@ -529,11 +543,13 @@ impl acp::Agent for AcpGatewaySender<acp::ClientSide> {
     }
 
     async fn ext_method(&self, args: acp::ExtRequest) -> AcpResult<acp::ExtResponse> {
-        self.forward(args).await
+        let method = args.method.clone();
+        self.forward_ext(&method, args).await
     }
 
     async fn ext_notification(&self, args: acp::ExtNotification) -> AcpResult<()> {
-        self.forward(args).await
+        let method = args.method.clone();
+        self.forward_ext(&method, args).await
     }
 }
 
