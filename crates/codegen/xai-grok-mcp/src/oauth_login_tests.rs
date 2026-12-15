@@ -423,6 +423,26 @@ async fn a_login_waiting_for_the_lock_gives_way_to_a_forced_login_started_after_
     let _ = forced.await;
 }
 
+/// Clears the process-wide wait hook when a test ends, passing or not.
+struct WaitHookReset;
+
+impl Drop for WaitHookReset {
+    fn drop(&mut self) {
+        oauth_login::set_wait_hook(None);
+    }
+}
+
+/// Returns once the server's login epoch has reached at least min: a forced login has bumped it.
+async fn wait_for_epoch(server: &str, min: u64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while oauth_login::login_epoch(server) < min {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the forced login started");
+}
+
 /// Two forced logins in one process: the second one's bump lands before the first has read the
 /// epoch it was started under. The first must still be the superseded one.
 #[cfg(unix)]
@@ -444,15 +464,28 @@ async fn the_first_of_two_forced_logins_is_superseded_even_when_the_second_bumps
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
     }
 
+    let (waits_tx, mut waits) = mpsc::unbounded_channel::<String>();
+    oauth_login::set_wait_hook(Some(Arc::new(move |server| {
+        let _ = waits_tx.send(server.to_string());
+    })));
+    let _hook = WaitHookReset;
+
     let (port_a, port_b) = (free_port(), free_port());
-    // Both forced logins bump the epoch and then queue for the in-flight table.
+    // Both forced logins bump the epoch and then queue for the in-flight table. Each bump is the
+    // signal that its login has started; nothing here waits on the clock.
+    let before = oauth_login::login_epoch(&tui.name);
     let in_flight = IN_FLIGHT_AUTH.lock().await;
     let first = tui.login(port_a, true);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_epoch(&tui.name, before + 1).await;
     let second = tui.login(port_b, true);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_epoch(&tui.name, before + 2).await;
     drop(in_flight);
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // The first is already superseded and leaves quietly; the second tells the wait hook once it is
+    // queued behind the held lock, and only then does the lock free.
+    let waiting = tokio::time::timeout(Duration::from_secs(10), waits.recv())
+        .await
+        .expect("the second forced login reaches the lock wait");
+    assert_eq!(waiting.as_deref(), Some(tui.name.as_str()));
     drop(held);
 
     let ev = next_event(&mut events, Duration::from_secs(10))
