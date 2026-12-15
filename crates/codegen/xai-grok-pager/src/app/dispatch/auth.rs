@@ -532,7 +532,7 @@ pub(super) fn handle_mcp_auth_trigger_done(
                 if !form_shows_result {
                     modal.modal_message = Some(
                         crate::views::extensions_modal::ModalMessage::Error(format!(
-                            "{server_name}: {}",
+                            "✗ {server_name}: {}",
                             crate::views::mcp_auth_paste::EXPIRED_MESSAGE
                         )),
                     );
