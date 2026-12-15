@@ -2505,6 +2505,31 @@ pub(crate) fn execute(
                     }
                 });
         }
+        Effect::McpAuthCancel { agent_id, session_id, server_name } => {
+            let tx = acp_tx.clone();
+            tasks
+                .spawn(async move {
+                    let params = serde_json::json!({
+                        "sessionId": session_id.0.to_string(),
+                        "serverName": server_name,
+                    });
+                    let req = acp::ExtRequest::new(
+                        "x.ai/mcp/auth_cancel",
+                        serde_json::value::to_raw_value(&params)
+                            .expect("serialize mcp/auth_cancel params")
+                            .into(),
+                    );
+                    let cancelled = match acp_send(req, &tx).await {
+                        Ok(resp) => parse_mcp_auth_cancel_response(resp.0.get()),
+                        Err(_) => false,
+                    };
+                    TaskResult::McpAuthCancelDone {
+                        agent_id,
+                        server_name,
+                        cancelled,
+                    }
+                });
+        }
         Effect::McpSetupSubmit { agent_id, session_id, server_name, values } => {
             let tx = acp_tx.clone();
             tasks
@@ -5753,6 +5778,14 @@ pub(crate) fn parse_mcp_auth_submit_response(
 }
 
 /// Reads an `x.ai/mcp/auth_trigger` answer. Only `authenticated` means credentials were stored.
+/// `{"result":{"cancelled":true}}` from x.ai/mcp/auth_cancel; anything else is false.
+pub(crate) fn parse_mcp_auth_cancel_response(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.get("result")?.get("cancelled")?.as_bool())
+        .unwrap_or(false)
+}
+
 pub(crate) fn parse_mcp_auth_trigger_response(
     raw: &str,
 ) -> Result<crate::app::actions::McpAuthTriggerOutcome, String> {
@@ -5771,6 +5804,7 @@ pub(crate) fn parse_mcp_auth_trigger_response(
                 .map(str::to_string),
         }),
         "expired" => Ok(McpAuthTriggerOutcome::Expired),
+        "cancelled" => Ok(McpAuthTriggerOutcome::Cancelled),
         "setup_required" => result_obj
             .and_then(|r| r.get("setup"))
             .cloned()

@@ -2114,7 +2114,10 @@ impl ExtensionsModalState {
     }
 
     pub fn has_tab_wide_pending_overlay(&self) -> bool {
-        self.pending_action.is_some() && self.pending_entry_index.is_none()
+        // A visible sign-in box shows its own progress; the spinner overlay must not paint over it.
+        self.pending_action.is_some()
+            && self.pending_entry_index.is_none()
+            && !self.mcp_auth.as_ref().is_some_and(|f| !f.hidden)
     }
 
     /// A spinner that renders without demanding ticks parks on its first frame.
@@ -3667,8 +3670,8 @@ pub fn render_extensions_modal(
         // Search bar has focus: hide the shortcuts footer entirely so it doesn't compete visually with the typing cursor
         // Hiding also stops typed letters appearing to map to advertised actions (they go into the query, not shortcuts)
         // Input-mode is handled below; it owns its own footer.
-    } else if state.mcp_auth.as_ref().is_some_and(|f| !f.hidden) {
-        for (_, label) in crate::views::mcp_auth_paste::MCP_AUTH_PASTE_KEYS {
+    } else if let Some(form) = state.mcp_auth.as_ref().filter(|f| !f.hidden) {
+        for label in form.footer_keys() {
             shortcuts.push(Shortcut {
                 label,
                 clickable: false,
@@ -3765,7 +3768,8 @@ pub fn render_extensions_modal(
         sizing: ModalSizing {
             width_pct: 0.65,
             max_width: 160,
-            min_width: 40,
+            // The sign-in box keeps each step on one line, so it takes the full width of an 80-column screen.
+            min_width: if state.mcp_auth.as_ref().is_some_and(|f| !f.hidden) { 80 } else { 40 },
             v_margin: 3,
             h_pad: 2,
             v_pad: 2,

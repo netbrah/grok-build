@@ -781,6 +781,21 @@ impl SessionHandle {
         }
         rx.await.unwrap_or_else(|_| Err(closed()))
     }
+    /// Stop the pending OAuth login for server_name (x.ai/mcp/auth_cancel). False when nothing was pending.
+    pub(crate) async fn mcp_auth_cancel(&self, server_name: String) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::McpAuthCancel {
+                server_name,
+                respond_to: tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
     /// Emit a PluginUpdatesInstalled notification to the session.
     /// Fire-and-forget; no response expected.
     pub(crate) async fn notify_plugin_updates(&self, updates: Vec<(String, String, String)>) {

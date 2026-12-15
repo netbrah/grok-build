@@ -746,6 +746,11 @@ pub enum SessionCommand {
         redirect_url: String,
         respond_to: oneshot::Sender<Result<(), crate::extensions::mcp::McpAuthSubmitError>>,
     },
+    /// Stop the pending auth_trigger for server_name; true when one was waiting.
+    McpAuthCancel {
+        server_name: String,
+        respond_to: oneshot::Sender<bool>,
+    },
     RetryAuthRequiredServers {
         respond_to: oneshot::Sender<()>,
     },

@@ -23,6 +23,9 @@ use super::{ExtResult, parse_params, to_ext_response};
 
 /// Agent-only `x.ai/mcp/*` ACP method/notification names. Unlike [`wire::MCP_CALL`] (the cross-SDK contract, which stays in `xai_grok_mcp::wire`), these methods are NOT spoken by the SDK.
 /// They are private to the channel between the agent and the client. They are centralized here only to avoid scattering the same string literal across dispatch and notification send sites.
+/// Sign-in words shared with `grok mcp login` (xai-grok-mcp's oauth_login::copy), re-exported for the pager.
+pub use xai_grok_mcp::oauth_login::copy as login_copy;
+
 pub mod mcp_methods {
     /// Shared prefix that routes every MCP ext method to this module's dispatcher.
     pub const PREFIX: &str = "x.ai/mcp/";
@@ -32,6 +35,8 @@ pub mod mcp_methods {
     pub const AUTH_STATUS: &str = "x.ai/mcp/auth_status";
     pub const AUTH_TRIGGER: &str = "x.ai/mcp/auth_trigger";
     pub const AUTH_SUBMIT: &str = "x.ai/mcp/auth_submit";
+    /// Stop a pending login for a server (the /mcps sign-in box's Esc and r).
+    pub const AUTH_CANCEL: &str = "x.ai/mcp/auth_cancel";
     pub const SETUP: &str = "x.ai/mcp/setup";
     pub const TOGGLE: &str = "x.ai/mcp/toggle";
     pub const TOGGLE_TOOL: &str = "x.ai/mcp/toggle_tool";
@@ -323,6 +328,7 @@ enum McpRoute {
     AuthStatus,
     AuthTrigger,
     AuthSubmit,
+    AuthCancel,
     Setup,
     Toggle,
     ToggleTool,
@@ -338,6 +344,7 @@ fn route_mcp_method(method: &str) -> Option<McpRoute> {
         mcp_methods::AUTH_STATUS => McpRoute::AuthStatus,
         mcp_methods::AUTH_TRIGGER => McpRoute::AuthTrigger,
         mcp_methods::AUTH_SUBMIT => McpRoute::AuthSubmit,
+        mcp_methods::AUTH_CANCEL => McpRoute::AuthCancel,
         mcp_methods::SETUP => McpRoute::Setup,
         mcp_methods::TOGGLE => McpRoute::Toggle,
         mcp_methods::TOGGLE_TOOL => McpRoute::ToggleTool,
@@ -356,6 +363,7 @@ pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
         Some(McpRoute::AuthStatus) => handle_auth_status(agent, args).await,
         Some(McpRoute::AuthTrigger) => handle_auth_trigger(agent, args).await,
         Some(McpRoute::AuthSubmit) => handle_auth_submit(agent, args).await,
+        Some(McpRoute::AuthCancel) => handle_auth_cancel(agent, args).await,
         Some(McpRoute::Setup) => handle_setup(agent, args).await,
         Some(McpRoute::Toggle) => handle_toggle(agent, args).await,
         Some(McpRoute::ToggleTool) => handle_toggle_tool(agent, args).await,
@@ -1721,8 +1729,13 @@ pub(crate) fn check_auth_submit_server(
     }
 }
 
+/// Parse auth_submit params without serde's error text, which can quote the input (the redirect URL and its code).
+pub(crate) fn parse_auth_submit_params(raw: &str) -> Result<McpAuthSubmitRequest, acp::Error> {
+    serde_json::from_str(raw).map_err(|_| acp::Error::invalid_params().data("invalid auth_submit params"))
+}
+
 async fn handle_auth_submit(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
-    let req = parse_params::<McpAuthSubmitRequest>(args)?;
+    let req = parse_auth_submit_params(args.params.get())?;
     let acp_id = acp::SessionId::new(req.session_id);
     let handle = agent
         .get_session_handle(&acp_id)
@@ -1734,6 +1747,77 @@ async fn handle_auth_submit(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
         tracing::info!(kind = ?e.kind, "MCP auth submit not accepted");
     }
     to_ext_response(Ok(McpAuthSubmitResponse::from_result(result)))
+}
+
+/// x.ai/mcp/auth_cancel (client to agent): stop the pending login for server_name in this session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuthCancelRequest {
+    pub session_id: String,
+    pub server_name: String,
+}
+
+/// cancelled is false when nothing was pending (already finished, or never started).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthCancelResponse {
+    pub cancelled: bool,
+}
+
+async fn handle_auth_cancel(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
+    let req = parse_params::<McpAuthCancelRequest>(args)?;
+    let acp_id = acp::SessionId::new(req.session_id);
+    let handle = agent
+        .get_session_handle(&acp_id)
+        .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
+    let cancelled = handle.mcp_auth_cancel(req.server_name).await;
+    to_ext_response(Ok(McpAuthCancelResponse { cancelled }))
+}
+
+type AuthCancelKey = (String, String);
+
+thread_local! {
+    /// One cancel switch per pending auth_trigger, keyed by (session, server). Session actors run on one
+    /// LocalSet thread, as do their triggers.
+    static AUTH_CANCELS: std::cell::RefCell<HashMap<AuthCancelKey, tokio::sync::oneshot::Sender<()>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Arm a cancel switch for a new auth_trigger; a newer attempt for the same server replaces the old switch.
+pub(crate) fn register_auth_cancel(session: &str, server: &str) -> tokio::sync::oneshot::Receiver<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    AUTH_CANCELS.with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|_, tx| !tx.is_closed());
+        m.insert((session.to_string(), server.to_string()), tx);
+    });
+    rx
+}
+
+/// Flip the switch. True when an attempt was still waiting on it.
+pub(crate) fn cancel_auth(session: &str, server: &str) -> bool {
+    AUTH_CANCELS.with(|m| {
+        m.borrow_mut()
+            .remove(&(session.to_string(), server.to_string()))
+            .is_some_and(|tx| tx.send(()).is_ok())
+    })
+}
+
+/// Run fut unless the switch flips first; then fut is dropped (its loopback listener stops and its pending
+/// entry leaves the login registry) and the result is None. A dropped switch never cancels.
+pub async fn run_cancellable<F: std::future::Future>(
+    fut: F,
+    cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Option<F::Output> {
+    let cancelled = async move {
+        if cancel.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        out = fut => Some(out),
+        () = cancelled => None,
+    }
 }
 
 /// Feed a pasted redirect URL to the pending login whose OAuth state it carries.
@@ -1772,6 +1856,7 @@ pub(crate) async fn submit_pasted_redirect(redirect_url: &str) -> Result<(), Mcp
                 SubmitError::AlreadyCompleted => McpAuthSubmitErrorKind::AlreadyCompleted,
                 SubmitError::Denied(_) => McpAuthSubmitErrorKind::Denied,
                 SubmitError::ExchangeFailed(_) => McpAuthSubmitErrorKind::ExchangeFailed,
+                SubmitError::Expired => McpAuthSubmitErrorKind::Expired,
             };
             McpAuthSubmitError {
                 kind,
@@ -1825,6 +1910,8 @@ pub enum McpAuthTriggerFailure {
     /// The login's deadline passed; the client says "press i again".
     Expired(String),
     Failed(String),
+    /// Stopped by x.ai/mcp/auth_cancel; the client asked for it, so it shows nothing.
+    Cancelled,
 }
 
 /// A failed trigger whose login deadline (from its auth_url event) has passed is an expiry.
@@ -1833,6 +1920,13 @@ pub(crate) fn classify_auth_trigger_failure(
     deadline_unix_ms: Option<u64>,
     now_unix_ms: u64,
 ) -> McpAuthTriggerFailure {
+    // The login's own words for how it ended (run_browser_auth_flow flattens LoginOutcome into them).
+    if error == login_copy::CANCELLED {
+        return McpAuthTriggerFailure::Cancelled;
+    }
+    if error == login_copy::EXPIRED {
+        return McpAuthTriggerFailure::Expired(error);
+    }
     match deadline_unix_ms {
         Some(deadline) if now_unix_ms >= deadline => McpAuthTriggerFailure::Expired(error),
         _ => McpAuthTriggerFailure::Failed(error),
@@ -1891,6 +1985,15 @@ async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
                 status: "expired",
                 setup: None,
                 error: Some(e),
+                key: None,
+            }))
+        }
+        Err(McpAuthTriggerFailure::Cancelled) => {
+            tracing::info!("MCP auth trigger cancelled by the client");
+            to_ext_response(Ok(McpAuthTriggerResponse {
+                status: "cancelled",
+                setup: None,
+                error: None,
                 key: None,
             }))
         }
@@ -3992,6 +4095,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn trigger_failure_reads_the_login_outcome_words() {
+        assert_eq!(
+            classify_auth_trigger_failure(login_copy::CANCELLED.into(), None, 0),
+            McpAuthTriggerFailure::Cancelled
+        );
+        assert!(matches!(
+            classify_auth_trigger_failure(login_copy::EXPIRED.into(), None, 0),
+            McpAuthTriggerFailure::Expired(_)
+        ));
+    }
+
     #[tokio::test]
     async fn submit_pasted_redirect_without_a_pending_login_is_unknown_and_safe() {
         let err = submit_pasted_redirect(
@@ -4006,6 +4121,45 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, McpAuthSubmitErrorKind::InvalidRedirect);
         assert!(!err.message.contains("SECRET"), "{}", err.message);
+    }
+
+    /// Every way a paste can fail answers without the code, the state or the address itself: in the error,
+    /// its Debug, the wire response, and the request's own Debug.
+    #[tokio::test]
+    async fn auth_submit_errors_never_echo_the_code_or_state() {
+        let pastes = [
+            "http://127.0.0.1:41234/callback?code=SECRETCODE-1&state=SECRETSTATE-1",
+            "http://127.0.0.1:41234/callback?code=SECRETCODE-2",
+            "http://127.0.0.1:41234/callback?error=access_denied&state=SECRETSTATE-3",
+            "not a url SECRETCODE-4 SECRETSTATE-4",
+            "ftp://127.0.0.1:41234/callback?code=SECRETCODE-5&state=SECRETSTATE-5",
+        ];
+        for paste in pastes {
+            let err = submit_pasted_redirect(paste).await.unwrap_err();
+            let wire = serde_json::to_string(&McpAuthSubmitResponse::from_result(Err(err.clone()))).unwrap();
+            for shown in [err.message.clone(), format!("{err:?}"), wire] {
+                assert!(!shown.contains("SECRET"), "{paste:?} echoed a secret: {shown}");
+                assert!(!shown.contains("127.0.0.1:41234"), "{paste:?} echoed the address: {shown}");
+            }
+            let req = McpAuthSubmitRequest {
+                session_id: "s".into(),
+                server_name: "docs".into(),
+                redirect_url: paste.into(),
+            };
+            assert!(!format!("{req:?}").contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn auth_submit_bad_params_never_echo_the_redirect() {
+        for raw in [
+            r#"{"sessionId":"s","redirectUrl":"http://127.0.0.1:41234/callback?code=SECRETCODE&state=SECRETSTATE"}"#,
+            r#"{"sessionId":"s","serverName":"docs","redirectUrl":{"u":"SECRETCODE"}}"#,
+            r#"{"sessionId":"s","serverName":"docs","redirectUrl":"SECRETCODE"#,
+        ] {
+            let err = parse_auth_submit_params(raw).unwrap_err();
+            assert!(!format!("{err:?}").contains("SECRET"), "{err:?}");
+        }
     }
 
     #[test]

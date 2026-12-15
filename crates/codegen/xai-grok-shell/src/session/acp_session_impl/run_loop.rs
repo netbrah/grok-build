@@ -2002,9 +2002,32 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::McpAuthTrigger { server_name, respond_to } => {
                             let s = session.clone();
+                            let cancel = crate::extensions::mcp::register_auth_cancel(
+                                session.session_info.id.0.as_ref(),
+                                &server_name,
+                            );
                             tokio::task::spawn_local(async move {
-                                let result = s.handle_mcp_auth_trigger(&server_name).await;
+                                let result = crate::extensions::mcp::run_cancellable(
+                                    s.handle_mcp_auth_trigger(&server_name),
+                                    cancel,
+                                )
+                                .await
+                                .unwrap_or(Err(crate::extensions::mcp::McpAuthTriggerFailure::Cancelled));
                                 let _ = respond_to.send(result);
+                            });
+                        }
+                        SessionCommand::McpAuthCancel { server_name, respond_to } => {
+                            let session_id = session.session_info.id.0.to_string();
+                            tokio::task::spawn_local(async move {
+                                // The login's own stop: closes the latch and the listener, and never
+                                // interrupts a code exchange already under way. The trigger then ends
+                                // with LoginOutcome::Cancelled.
+                                let found = xai_grok_mcp::oauth::cancel_login(&server_name).await;
+                                // Before an attempt registers (discovery, registration) there is nothing
+                                // for cancel_login to stop and no exchange to protect: drop the trigger.
+                                let dropped = !found
+                                    && crate::extensions::mcp::cancel_auth(&session_id, &server_name);
+                                let _ = respond_to.send(found || dropped);
                             });
                         }
                         SessionCommand::McpAuthSubmit { server_name, redirect_url, respond_to } => {
