@@ -78,9 +78,11 @@ async fn without_the_bundle_reauth_never_reaches_the_server() {
 async fn without_the_bundle_browser_login_never_reaches_the_server() {
     xai_grok_mcp::isolate_grok_home_for_tests();
     let server = spawn_tls_oauth_server(false);
-    let mut opts = xai_grok_mcp::oauth_login::LoginOpts::default();
-    opts.timeout = std::time::Duration::from_millis(500);
-    opts.opener = Some(std::sync::Arc::new(|_| Ok(())));
+    let opts = xai_grok_mcp::oauth_login::LoginOpts {
+        timeout: std::time::Duration::from_millis(500),
+        opener: Some(std::sync::Arc::new(|_| Ok(()))),
+        ..Default::default()
+    };
 
     let outcome =
         xai_grok_mcp::oauth::login_mcp_server("login-no-ca", &server.url, None, opts).await;
