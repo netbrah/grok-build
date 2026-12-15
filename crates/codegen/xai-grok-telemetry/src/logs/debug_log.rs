@@ -521,6 +521,32 @@ mod tests {
         assert!(path.exists());
     }
 
+    /// rmcp logs the authorization code at debug in its OAuth exchange (transport/auth.rs), and the
+    /// GROK_LOG_FILE default is debug for every target, so that target must stay at info.
+    #[test]
+    fn the_default_file_filter_keeps_the_rmcp_oauth_exchange_out_of_the_log_at_debug() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let _lock = flush_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("debug.log");
+        let layer =
+            build_file_layer::<tracing_subscriber::Registry>(&path, default_file_filter()).unwrap();
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "rmcp::transport::auth", "exchange body secret-code-marker");
+            tracing::debug!(target: "xai_grok_mcp", "other debug line kept");
+            tracing::info!(target: "rmcp::transport::auth", "auth info line kept");
+        });
+        crate::appender::flush_file_log_guards();
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.contains("other debug line kept"), "{log:?}");
+        assert!(log.contains("auth info line kept"), "{log:?}");
+        assert!(!log.contains("secret-code-marker"), "{log:?}");
+    }
+
     #[test]
     fn build_file_layer_errors_when_open_fails() {
         // Opening an existing directory in append mode fails, exercising the Err path.
