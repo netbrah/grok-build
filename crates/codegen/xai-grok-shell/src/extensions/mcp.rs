@@ -3856,6 +3856,56 @@ mod tests {
     }
 
     #[test]
+    fn auth_url_event_maps_to_the_notification_with_a_unix_ms_deadline() {
+        let deadline = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_765_000_123_456);
+        let event = xai_grok_mcp::oauth::AuthUrlEvent {
+            server: "docs".into(),
+            auth_url: "https://mcp.example.com/authorize?state=s1".into(),
+            port: 41234,
+            expires_in: std::time::Duration::from_secs(600),
+            deadline,
+        };
+        let n = auth_url_notification("sess-1", &event);
+        assert_eq!(n.session_id, "sess-1");
+        assert_eq!(n.server_name, "docs");
+        assert_eq!(n.callback_port, 41234);
+        assert_eq!(n.deadline_unix_ms, 1_765_000_123_456);
+        assert_eq!(n.authorize_url, event.auth_url);
+    }
+
+    #[test]
+    fn auth_trigger_failure_after_the_deadline_is_an_expiry() {
+        assert_eq!(
+            classify_auth_trigger_failure("timed out".into(), Some(1_000), 1_000),
+            McpAuthTriggerFailure::Expired("timed out".into())
+        );
+        assert_eq!(
+            classify_auth_trigger_failure("denied".into(), Some(1_000), 999),
+            McpAuthTriggerFailure::Failed("denied".into())
+        );
+        assert_eq!(
+            classify_auth_trigger_failure("no url".into(), None, 5_000),
+            McpAuthTriggerFailure::Failed("no url".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_pasted_redirect_without_a_pending_login_is_unknown_and_safe() {
+        let err = submit_pasted_redirect(
+            "http://127.0.0.1:41234/callback?code=SECRETCODE&state=SECRETSTATE-NOT-PENDING",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, McpAuthSubmitErrorKind::UnknownAttempt);
+        assert!(!err.message.contains("SECRET"), "{}", err.message);
+        let err = submit_pasted_redirect("http://127.0.0.1:41234/callback?code=SECRETCODE")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, McpAuthSubmitErrorKind::InvalidRedirect);
+        assert!(!err.message.contains("SECRET"), "{}", err.message);
+    }
+
+    #[test]
     fn test_mcp_auth_trigger_response_failure_omits_error_when_none() {
         let resp = McpAuthTriggerResponse {
             status: "failed",
