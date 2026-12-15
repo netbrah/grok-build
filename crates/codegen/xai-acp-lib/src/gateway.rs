@@ -706,6 +706,84 @@ mod tests {
         assert!(logs.contains("x.ai/mcp/auth_submit"), "the method name is still logged: {logs}");
     }
 
+    struct EchoAgent;
+
+    #[async_trait::async_trait(?Send)]
+    impl acp::Agent for EchoAgent {
+        async fn initialize(&self, _: acp::InitializeRequest) -> acp::Result<acp::InitializeResponse> {
+            unimplemented!()
+        }
+        async fn authenticate(&self, _: acp::AuthenticateRequest) -> acp::Result<acp::AuthenticateResponse> {
+            unimplemented!()
+        }
+        async fn new_session(&self, _: acp::NewSessionRequest) -> acp::Result<acp::NewSessionResponse> {
+            unimplemented!()
+        }
+        async fn prompt(&self, _: acp::PromptRequest) -> acp::Result<acp::PromptResponse> {
+            unimplemented!()
+        }
+        async fn cancel(&self, _: acp::CancelNotification) -> acp::Result<()> {
+            unimplemented!()
+        }
+        async fn ext_method(&self, args: acp::ExtRequest) -> acp::Result<acp::ExtResponse> {
+            Ok(acp::ExtResponse::new(args.params))
+        }
+        async fn ext_notification(&self, _: acp::ExtNotification) -> acp::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The pager's side: auth_submit goes out through the ClientSide gateway. Same rule, any level.
+    #[tokio::test]
+    async fn oauth_code_and_state_never_reach_logs_on_the_client_side() {
+        let capture = CaptureAll::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                use acp::Agent as _;
+                let (sender, receiver) = acp_gateway::<acp::ClientSide, _>(EchoAgent);
+                let sender = sender.with_tracing(true);
+                tokio::task::spawn_local(receiver.with_tracing(true).run());
+
+                let submit = serde_json::json!({
+                    "sessionId": "s",
+                    "serverName": "docs",
+                    "redirectUrl": "http://127.0.0.1:41234/callback?code=CODE-7f3a91&state=STATE-c0ffee",
+                });
+                let echoed = sender
+                    .ext_method(acp::ExtRequest::new("x.ai/mcp/auth_submit", raw(submit)))
+                    .await
+                    .expect("auth_submit answered");
+                assert!(echoed.0.get().contains("CODE-7f3a91"), "the call itself still carries the code");
+                sender
+                    .ext_notification(acp::ExtNotification::new(
+                        "x.ai/mcp/auth_url",
+                        raw(serde_json::json!({
+                            "authorizeUrl": "https://mcp.example.com/authorize?state=STATE-c0ffee"
+                        })),
+                    ))
+                    .await
+                    .unwrap();
+                sender
+                    .ext_method(acp::ExtRequest::new(
+                        "x.ai/mcp/list",
+                        raw(serde_json::json!({"marker": "CONTROL-MARKER"})),
+                    ))
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+            })
+            .await;
+        let logs = capture.0.lock().unwrap().clone();
+        assert!(logs.contains("CONTROL-MARKER"), "capture saw nothing: {logs}");
+        for secret in ["CODE-7f3a91", "STATE-c0ffee"] {
+            assert!(!logs.contains(secret), "{secret} reached the logs: {logs}");
+        }
+        assert!(logs.contains("x.ai/mcp/auth_submit"), "the method name is still logged: {logs}");
+    }
+
     #[test]
     fn sensitive_ext_methods_are_the_oauth_ones() {
         assert!(is_sensitive_ext_method("x.ai/mcp/auth_submit"));
