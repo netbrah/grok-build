@@ -487,11 +487,112 @@ impl Drop for SaveDelay {
     }
 }
 
+#[cfg(unix)]
+fn tmp_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".tmp"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn gate_creds() -> crate::rmcp::transport::auth::StoredCredentials {
+    serde_json::from_str(
+        r#"{"client_id":"c","token_response":{"access_token":"tok-gate","token_type":"bearer","refresh_token":"rt-gate"}}"#,
+    )
+    .unwrap()
+}
+
+fn gate_url() -> url::Url {
+    url::Url::parse("http://127.0.0.1:1/mcp").unwrap()
+}
+
+fn gate_stored(name: &str) -> bool {
+    crate::credentials::McpCredentialStore::load_default()
+        .unwrap_or_default()
+        .get(name, &gate_url())
+        .is_some_and(|c| c.token_response.is_some())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_save_after_the_gate_expired_lands_nothing_and_leaves_no_temp_file() {
+    crate::isolate_grok_home_for_tests();
+    let home = xai_grok_config::user_grok_home().unwrap();
+    let gate = crate::credentials::CommitGate::new("gate-a");
+    assert!(gate.expire(), "nothing had committed");
+    let mut store = crate::credentials::McpCredentialStore::default();
+    let saved = store.insert_and_save_gated("gate-a", &gate_url(), gate_creds(), Some(&gate));
+    assert!(saved.is_err(), "an expired attempt cannot save");
+    assert!(!gate_stored("gate-a"));
+    assert!(tmp_files(&home).is_empty(), "{:?}", tmp_files(&home));
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_save_that_committed_first_makes_the_deadline_lose() {
+    crate::isolate_grok_home_for_tests();
+    let gate = crate::credentials::CommitGate::new("gate-b");
+    let mut store = crate::credentials::McpCredentialStore::default();
+    store
+        .insert_and_save_gated("gate-b", &gate_url(), gate_creds(), Some(&gate))
+        .expect("an open gate lets the save land");
+    assert!(!gate.expire(), "the tokens are already on disk");
+    assert!(gate_stored("gate-b"));
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_slow_save_and_the_deadline_race_in_both_orders() {
+    crate::isolate_grok_home_for_tests();
+    let home = xai_grok_config::user_grok_home().unwrap();
+    let save = |name: &'static str, gate: Arc<crate::credentials::CommitGate>| {
+        std::thread::spawn(move || {
+            let mut store = crate::credentials::McpCredentialStore::default();
+            store.insert_and_save_gated(name, &gate_url(), gate_creds(), Some(&gate))
+        })
+    };
+
+    // The deadline takes the gate while the save sits on its temp file.
+    let _slow = SaveDelay::hold("gate-c", Duration::from_millis(500));
+    let gate = crate::credentials::CommitGate::new("gate-c");
+    let writer = save("gate-c", Arc::clone(&gate));
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !tmp_files(&home).is_empty(),
+        "the save is waiting on its temp file"
+    );
+    assert!(gate.expire(), "the deadline got there first");
+    assert!(writer.join().unwrap().is_err());
+    assert!(!gate_stored("gate-c"));
+    assert!(tmp_files(&home).is_empty(), "{:?}", tmp_files(&home));
+    drop(_slow);
+
+    // The save takes the gate first; the deadline then finds it committed.
+    let _quick = SaveDelay::hold("gate-d", Duration::from_millis(100));
+    let gate = crate::credentials::CommitGate::new("gate-d");
+    let writer = save("gate-d", Arc::clone(&gate));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!gate.expire(), "the save got there first");
+    writer.join().unwrap().expect("the save landed");
+    assert!(gate_stored("gate-d"));
+    assert!(tmp_files(&home).is_empty());
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-async fn a_deadline_during_the_token_save_reports_what_lands_on_disk() {
+async fn a_deadline_that_beats_a_slow_save_expires_and_nothing_lands() {
     let a = start_attempt(TokenMode::Accept, Duration::from_millis(900)).await;
     let url = format!("{}/mcp", a.mock.base);
+    let home = xai_grok_config::user_grok_home().unwrap();
     let _slow_disk = SaveDelay::hold(&a.name, Duration::from_millis(1500));
     let paste = {
         let (state, port) = (a.state.clone(), a.port);
@@ -503,14 +604,45 @@ async fn a_deadline_during_the_token_save_reports_what_lands_on_disk() {
         .await
         .expect("the attempt ends")
         .unwrap();
-    let pasted = paste.await.unwrap();
-    let on_disk = stored_access_token(&a.name, &url).await.is_some();
-    assert!(on_disk, "the save that had already started finished");
+    assert_eq!(outcome, LoginOutcome::Expired);
+    assert!(matches!(
+        paste.await.unwrap(),
+        Err(SubmitError::ExchangeFailed(_))
+    ));
+    // Let the abandoned save thread reach the gate and clean up after itself.
+    let cleaned = async {
+        while !tmp_files(&home).is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), cleaned)
+        .await
+        .expect("the temp file is removed");
+    assert!(
+        stored_access_token(&a.name, &url).await.is_none(),
+        "Expired means nothing was written"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_save_that_beats_the_deadline_succeeds_and_lands() {
+    let a = start_attempt(TokenMode::Accept, Duration::from_secs(5)).await;
+    let url = format!("{}/mcp", a.mock.base);
+    let _slow_disk = SaveDelay::hold(&a.name, Duration::from_millis(400));
+    let (state, port) = (a.state.clone(), a.port);
+    let pasted = oauth_login::submit_redirect(&state, &redirect_for(port, "code-ok", &state)).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(20), a.task)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         matches!(outcome, LoginOutcome::Success { .. }),
-        "the reported outcome matches the disk: {outcome:?}"
+        "{outcome:?}"
     );
-    assert_eq!(pasted, Ok(()), "the claimant is told the same");
+    assert_eq!(pasted, Ok(()));
+    assert!(stored_access_token(&a.name, &url).await.is_some());
 }
 
 #[tokio::test]

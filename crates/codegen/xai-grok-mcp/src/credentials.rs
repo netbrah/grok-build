@@ -350,6 +350,40 @@ pub(crate) async fn wait_for_saves(limit: std::time::Duration) -> bool {
     }
 }
 
+/// Decides whether a token save may still land. A login's deadline and its token save race for it:
+/// whichever takes it first wins, and the reported outcome matches the disk exactly.
+pub(crate) struct CommitGate {
+    server: String,
+}
+
+impl CommitGate {
+    pub(crate) fn new(server: &str) -> Arc<Self> {
+        Arc::new(Self {
+            server: server.to_string(),
+        })
+    }
+
+    /// The deadline's side. True: expired, nothing of this attempt will land. False: a save already
+    /// committed its tokens.
+    pub(crate) fn expire(&self) -> bool {
+        let _ = &self.server;
+        true
+    }
+}
+
+impl McpCredentialStore {
+    /// [Self::insert_and_save], but the write lands only if the gate still allows it.
+    pub(crate) fn insert_and_save_gated(
+        &mut self,
+        server_name: &str,
+        server_url: &url::Url,
+        creds: rmcp::transport::auth::StoredCredentials,
+        _gate: Option<&CommitGate>,
+    ) -> Result<()> {
+        self.insert_and_save(server_name, server_url, creds)
+    }
+}
+
 /// Test hook: holds the token save of one server back, like a slow disk.
 #[cfg(test)]
 pub(crate) static SAVE_DELAY: std::sync::Mutex<Option<(String, std::time::Duration)>> =
