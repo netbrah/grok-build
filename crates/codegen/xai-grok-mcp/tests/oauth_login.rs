@@ -134,6 +134,142 @@ fn paste_errors_and_debug_output_never_echo_code_or_state() {
     );
 }
 
+// ---------------------------------------------------------------- plain-language copy
+
+#[test]
+fn paste_survives_bracketed_paste_markers_and_control_characters() {
+    for input in [
+        format!("\u{1b}[200~{GOOD}\u{1b}[201~"),
+        format!("[200~{GOOD}[201~"),
+        format!("\u{1b}[200~ {GOOD} \u{1b}[201~\r\n"),
+        format!("\u{7}{GOOD}\u{0}"),
+    ] {
+        let got = parse_pasted_redirect(&input, PORT)
+            .unwrap_or_else(|e| panic!("input {input:?} should parse: {e}"));
+        assert_eq!(got.url, GOOD, "input {input:?}");
+        assert_eq!(got.state, "xyz-state");
+    }
+}
+
+#[test]
+fn every_copy_line_is_one_plain_line() {
+    use xai_grok_mcp::oauth_login::copy;
+    let lines = [
+        copy::STEP_1,
+        copy::STEP_2,
+        copy::STEP_3,
+        copy::STEP_4,
+        copy::NOT_A_URL,
+        copy::NO_CODE,
+        copy::DENIED,
+        copy::STALE,
+        copy::ALREADY_SIGNED_IN,
+        copy::SIGNED_IN,
+        copy::EXPIRED,
+        copy::FAILED,
+    ];
+    for line in lines {
+        assert!(!line.contains('\n'), "{line:?}");
+        let lower = line.to_lowercase();
+        for word in ["redirect", "callback", "oauth", "state"] {
+            assert!(!lower.contains(word), "{word:?} in {line:?}");
+        }
+    }
+    assert_eq!(
+        copy::NOT_A_URL,
+        "That doesn't look like the address. Copy the whole thing from the address bar."
+    );
+    assert_eq!(
+        copy::NO_CODE,
+        "This is the sign-in page, not the one after. Finish signing in first."
+    );
+    assert_eq!(
+        copy::DENIED,
+        "Sign-in was cancelled. Run the command again."
+    );
+    assert_eq!(
+        copy::STALE,
+        "This link is from an older attempt. Run the command again."
+    );
+    assert_eq!(copy::ALREADY_SIGNED_IN, "You're already signed in ✓");
+    assert_eq!(copy::EXPIRED, "Took too long — run the command again.");
+}
+
+#[test]
+fn copy_maps_paste_errors_to_the_agreed_line() {
+    use xai_grok_mcp::oauth_login::copy;
+    let line = |e: &PasteError| copy::paste_error(e);
+    assert_eq!(line(&PasteError::Empty), None);
+    assert_eq!(
+        line(&PasteError::NotCallbackUrl { expected_port: 1 }).as_deref(),
+        Some(copy::NOT_A_URL)
+    );
+    assert_eq!(
+        line(&PasteError::WrongPort {
+            got: 9,
+            expected_port: 1
+        })
+        .as_deref(),
+        Some(copy::STALE)
+    );
+    assert_eq!(
+        line(&PasteError::Incomplete("code")).as_deref(),
+        Some(copy::NO_CODE)
+    );
+    assert_eq!(
+        line(&PasteError::Incomplete("state")).as_deref(),
+        Some(copy::NOT_A_URL)
+    );
+    assert_eq!(
+        line(&PasteError::OAuthError(
+            "OAuth error: access_denied - nope".into()
+        ))
+        .as_deref(),
+        Some(copy::DENIED)
+    );
+}
+
+#[test]
+fn copy_maps_submit_errors_and_outcomes_to_the_agreed_line() {
+    use xai_grok_mcp::oauth_login::copy;
+    assert_eq!(copy::submit_error(&SubmitError::UnknownState), copy::STALE);
+    assert_eq!(copy::submit_error(&SubmitError::StateMismatch), copy::STALE);
+    assert_eq!(
+        copy::submit_error(&SubmitError::AlreadyCompleted),
+        copy::ALREADY_SIGNED_IN
+    );
+    assert_eq!(
+        copy::submit_error(&SubmitError::Denied("x".into())),
+        copy::DENIED
+    );
+    assert_eq!(
+        copy::submit_error(&SubmitError::ExchangeFailed("x".into())),
+        copy::FAILED
+    );
+    assert_eq!(
+        copy::submit_error(&SubmitError::Malformed("Missing authorization code".into())),
+        copy::NO_CODE
+    );
+    assert_eq!(
+        copy::submit_error(&SubmitError::Malformed("Missing state parameter".into())),
+        copy::NOT_A_URL
+    );
+    assert_eq!(copy::outcome_line(&LoginOutcome::Expired), copy::EXPIRED);
+    assert_eq!(
+        copy::outcome_line(&LoginOutcome::Denied("x".into())),
+        copy::DENIED
+    );
+    assert_eq!(
+        copy::outcome_line(&LoginOutcome::ExchangeFailed("x".into())),
+        copy::FAILED
+    );
+    assert_eq!(
+        copy::outcome_line(&LoginOutcome::Success { key: "k".into() }),
+        copy::SIGNED_IN
+    );
+    assert!(copy::outcome_line(&LoginOutcome::SetupFailed("no".into())).contains("no"));
+}
+
 // ---------------------------------------------------------------- login harness
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
