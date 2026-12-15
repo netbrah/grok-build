@@ -11838,6 +11838,16 @@ fn execution_name_for_a_real_mcp_namespace_with_a_member_name_is_unchanged() {
     assert_eq!(execution_tool_name(None, "crm__list"), "crm__list");
 }
 
+/// An empty namespace is no namespace: `resolve_function_call` treats it as absent, so dispatch
+/// must run the flat name. Red at 54ccc9dc (the empty string fails the mcp__ prefix rule).
+#[test]
+fn execution_name_for_an_empty_namespace_is_the_flat_name() {
+    assert_eq!(
+        super::super::turn::execution_tool_name(Some(""), "crm__list"),
+        "crm__list"
+    );
+}
+
 #[test]
 fn intake_execution_name_is_the_catalog_key() {
     let qualified = super::super::turn::execution_tool_name(Some("mcp__crm"), "list");
