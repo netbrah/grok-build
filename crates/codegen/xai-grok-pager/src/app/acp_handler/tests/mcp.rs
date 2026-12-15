@@ -731,6 +731,91 @@
         assert!(form.authorize_url.ends_with("state=live"), "{}", form.authorize_url);
     }
 
+    /// The live attempt survives /mcps being closed and reopened: the sign-in rows of one agent keep their
+    /// attempt ids outside the modal.
+    mod reopened {
+        use super::*;
+        use crate::app::actions::{Action, Effect, McpAuthTriggerOutcome as O, TaskResult};
+        use crate::app::dispatch::dispatch;
+        use crate::views::extensions_modal::{ExtensionsModalState, ExtensionsTab};
+        use crate::views::mcp_auth_paste::{LoginNotice, McpAuthPastePhase};
+
+        fn press_sign_in(app: &mut AppView) -> u64 {
+            match dispatch(Action::McpAuthTrigger { server_name: "docs".into() }, app).as_slice() {
+                [Effect::McpAuthTrigger { attempt, .. }] => *attempt,
+                other => panic!("expected one trigger, got {other:?}"),
+            }
+        }
+
+        fn close_and_reopen_mcps(app: &mut AppView) {
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.extensions_modal = None;
+            agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::McpServers));
+        }
+
+        fn link(app: &mut AppView, state: &str, attempt: u64) -> bool {
+            let url = format!("https://mcp.example.com/authorize?state={state}");
+            handle_ext_notification(&mcp_auth_url_notif_with("sess-1", &url, Some(attempt)), app)
+        }
+
+        fn word(app: &mut AppView, attempt: u64, result: Result<O, String>) {
+            dispatch(
+                Action::TaskComplete(TaskResult::McpAuthTriggerDone {
+                    agent_id: AgentId(0),
+                    server_name: "docs".into(),
+                    attempt,
+                    result,
+                }),
+                app,
+            );
+        }
+
+        fn box_of(app: &AppView) -> Option<&crate::views::mcp_auth_paste::McpAuthPasteState> {
+            test_agent(app, AgentId(0)).extensions_modal.as_ref().unwrap().mcp_auth.as_ref()
+        }
+
+        /// A signs in, B takes over, /mcps is closed and reopened, B's link opens B's box.
+        fn b_waits_on_its_own_box() -> (AppView, u64, u64) {
+            let mut app = make_app_with_agent("sess-1");
+            app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal =
+                Some(ExtensionsModalState::new(ExtensionsTab::McpServers));
+            let a = press_sign_in(&mut app);
+            close_and_reopen_mcps(&mut app);
+            let b = press_sign_in(&mut app);
+            close_and_reopen_mcps(&mut app);
+            assert!(link(&mut app, "b", b), "B's link opens B's box");
+            assert_eq!(box_of(&app).unwrap().phase, McpAuthPastePhase::Waiting);
+            (app, a, b)
+        }
+
+        #[test]
+        fn an_old_attempts_success_never_lands_on_the_new_box_after_a_reopen() {
+            let (mut app, a, _b) = b_waits_on_its_own_box();
+            word(&mut app, a, Ok(O::Authenticated { key: Some("docs:https://mcp.example.com/mcp".into()) }));
+            assert_eq!(box_of(&app).unwrap().phase, McpAuthPastePhase::Waiting);
+            let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+            assert!(modal.pending_action.as_deref().is_some_and(|p| p.starts_with("authenticating")));
+        }
+
+        #[test]
+        fn an_old_attempts_cancelled_never_lands_on_the_new_box_after_a_reopen() {
+            let (mut app, a, _b) = b_waits_on_its_own_box();
+            word(&mut app, a, Ok(O::Cancelled));
+            assert_eq!(box_of(&app).unwrap().phase, McpAuthPastePhase::Waiting);
+        }
+
+        #[test]
+        fn an_old_attempts_link_after_a_reopen_never_replaces_the_new_box() {
+            let (mut app, a, b) = b_waits_on_its_own_box();
+            assert!(!link(&mut app, "a", a), "A's late link is dropped");
+            assert!(box_of(&app).unwrap().authorize_url.ends_with("state=b"));
+            // A's cancel goes to the log; B's own word is the one the user sees.
+            word(&mut app, a, Ok(O::Cancelled));
+            word(&mut app, b, Ok(O::Expired));
+            assert_eq!(box_of(&app).unwrap().phase, McpAuthPastePhase::Problem(LoginNotice::TookTooLong));
+        }
+    }
+
     #[test]
     fn mcp_auth_url_without_an_attempt_id_opens_whatever_the_live_attempt() {
         let mut app = app_with_live_attempt(2);
