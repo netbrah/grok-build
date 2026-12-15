@@ -18107,6 +18107,7 @@ fn kpn9_mode_parity_plain_is_selected_at_every_site() {
 include!("accepted_evidence_tests.rs");
 include!("n15_reconcile_tests.rs");
 include!("kp_u4_cutover_policy_tests.rs");
+include!("search_mode_resume_tests.rs");
 
 /// kp-wedge (c), formal's ruling (SpawnInstall.tla, lab@d72dc75): the spawn path's history
 /// install is `replace_conversation_guarded(R)` only. Memory holds the loaded history (no

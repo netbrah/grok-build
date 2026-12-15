@@ -5,12 +5,29 @@
 //! server-search row, and the reverse. The stored history keeps the other
 //! quadrant's discovery pair and calls to tools the new row does not declare.
 //!
-//! Rule under test (pending a harness-lead ruling on the fix):
+//! Rule under test. HELD: harness-lead (2026-12-14) held both send-time
+//! lowerings, so these tests stay red until a ruling lands. Do not make them
+//! pass by editing an assertion.
 //! - a `tool_search_call`/`tool_search_output` whose `execution` is not the
 //!   request's declared quadrant reaches the wire only as the text placeholder,
 //!   the same lowering the undeclared-server arm already applies;
 //! - no `function_call` reaches the wire for a tool that is neither declared in
-//!   `tools` nor loaded by an on-mode `tool_search_output` in the same input.
+//!   `tools` nor loaded by an on-mode search output (defined below).
+//!
+//! Definitions, all over the one request body being checked:
+//! - declared quadrant: from the request's own `tools[]` entry of type
+//!   `tool_search`. `execution: "client"` is client; a bare or
+//!   `execution: "server"` entry is server; no entry is none.
+//! - on-mode search output: an `input[]` item of type `tool_search_output`
+//!   in the same request whose `execution` string equals the declared
+//!   quadrant. With no declaration, no output is on-mode.
+//! - declared: a top-level `tools[]` function with that `name`, or a member
+//!   with that `name` inside a `tools[]` namespace with that `name`.
+//! - loaded by an on-mode search output: that output's `tools` list contains
+//!   the tool, matched by name plus namespace: a top-level function entry
+//!   with the call's `name` (call `namespace` absent, or equal to the name),
+//!   or a namespace entry named the call's `namespace` whose `tools` contain
+//!   a member named the call's `name`.
 //!
 //! The same-mode control must stay green before and after any fix.
 //!
@@ -295,8 +312,9 @@ fn collect_callable(
     }
 }
 
-/// function_call items naming a tool that is neither declared in tools nor
-/// loaded by an on-mode tool_search_output in the same input.
+/// `function_call` items naming a tool that is neither declared in `tools[]`
+/// nor loaded by an on-mode search output, both by name plus namespace as
+/// defined in the module doc.
 fn undeclared_unloaded_calls(body: &Value) -> Vec<String> {
     let quadrant = declared_quadrant(body);
     let mut top = BTreeSet::new();
