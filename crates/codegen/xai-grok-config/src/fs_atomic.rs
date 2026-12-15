@@ -1282,6 +1282,19 @@ pub fn write_user_file_atomically(
     contents: &str,
     mode: Option<u32>,
 ) -> std::io::Result<()> {
+    write_user_file_atomically_gated(final_path, contents, mode, |publish| publish())
+}
+
+/// The same write with a say before the rename. The contents are written and synced to
+/// the temp file first, then the gate is called with the rename. The gate decides whether to run it,
+/// and can do so under a lock of its own: when it returns an error without renaming, the temp file is
+/// removed and nothing lands at the final path.
+pub fn write_user_file_atomically_gated(
+    final_path: &Path,
+    contents: &str,
+    mode: Option<u32>,
+    gate: impl FnOnce(&dyn Fn() -> std::io::Result<()>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let dest = match xai_dirs::resolve_grok_home() {
         // A dangling or looping link does not canonicalize and keeps replacing the link name.
         Some(home) if final_path.starts_with(&home) => {
@@ -1293,7 +1306,7 @@ pub fn write_user_file_atomically(
         if mode.is_none() {
             apply_current_dest_mode(tmp, dest)?;
         }
-        std::fs::rename(tmp, dest)
+        gate(&|| std::fs::rename(tmp, dest))
     })
 }
 
