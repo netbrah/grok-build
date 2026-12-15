@@ -442,7 +442,22 @@ pub(super) fn handle_mcp_auth_trigger_done(
     {
         // The word of another attempt (one stopped with Esc before this one started). It never lands on the
         // box or clears the live attempt's row; a token it saved is still news, so it is labelled as such.
-        if !matches!(result, Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated { .. })) {
+        use crate::app::actions::McpAuthTriggerOutcome as O;
+        let closing = match &result {
+            Ok(O::Authenticated { .. }) => None,
+            Ok(O::Expired) => Some("expired"),
+            Ok(O::Cancelled) => Some("cancelled"),
+            Ok(O::SetupRequired(_)) => Some("setup_required"),
+            Err(_) => Some("failed"),
+        };
+        if let Some(closing) = closing {
+            // Dropped from the UI, kept for the record: one line, no URL, code, state or upstream message.
+            tracing::info!(
+                server = %server_name,
+                attempt,
+                closing,
+                "MCP sign-in result from a superseded attempt dropped"
+            );
             return vec![];
         }
         modal.result_notice = Some(crate::views::extensions_modal::ActionResultNotice {
