@@ -921,6 +921,68 @@ mod tests {
         assert!(seen.len() >= 7);
     }
 
+    #[test]
+    fn checking_says_esc_hides_it_and_keeps_checking() {
+        let mut f = form();
+        f.phase = McpAuthPastePhase::Checking;
+        let shown: Vec<String> = f.lines(76, NOW).into_iter().map(|(l, _)| l).collect();
+        assert!(shown.iter().any(|l| l == CHECKING_HINT), "{shown:?}");
+        assert_eq!(CHECKING_HINT, "Esc hides this, still checking.");
+        assert_eq!(f.handle_key(&key(KeyCode::Esc)), McpAuthPasteOutcome::Hide);
+    }
+
+    #[test]
+    fn r_finishes_the_last_try_first_then_gets_one_new_link() {
+        let mut f = form();
+        assert_eq!(f.handle_key(&ch('r')), McpAuthPasteOutcome::CancelForRestart { server_name: docs() });
+        assert!(f.restart_queued);
+        let shown = f.lines(76, NOW).into_iter().map(|(l, _)| l).collect::<Vec<_>>().join("\n");
+        assert!(shown.contains("Finishing the last try…"), "{shown}");
+        assert_eq!(f.handle_key(&ch('r')), McpAuthPasteOutcome::Unchanged, "one restart at a time");
+        // The old attempt's word frees the slot; exactly one new attempt starts.
+        assert!(f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Cancelled)));
+        assert!(!f.restart_queued);
+        assert!(f.trigger_open, "the new attempt holds the slot");
+        let shown = f.lines(76, NOW).into_iter().map(|(l, _)| l).collect::<Vec<_>>().join("\n");
+        assert!(shown.contains("Getting a new link…"), "{shown}");
+        // The new attempt failing before its link is a result, never another restart.
+        assert!(!f.apply_trigger_result(&Err("no link".into())));
+        assert_eq!(f.phase, McpAuthPastePhase::Problem(LoginNotice::CouldNotFinish));
+        assert!(!f.trigger_open);
+    }
+
+    #[test]
+    fn waiting_for_the_last_try_ends_at_its_deadline() {
+        let mut f = form();
+        assert_eq!(f.handle_key(&ch('r')), McpAuthPasteOutcome::CancelForRestart { server_name: docs() });
+        let bound = f.deadline_unix_ms + FINISH_GRACE_MS;
+        f.tick(bound - 1);
+        assert_eq!(f.phase, McpAuthPastePhase::Restarting);
+        assert!(f.tick(bound));
+        assert_eq!(f.phase, McpAuthPastePhase::Problem(LoginNotice::LastTryStuck));
+        assert!(!f.restart_queued);
+        // Past its deadline the old attempt is over (P5/P6), so r starts one new attempt.
+        assert_eq!(f.handle_key(&ch('r')), McpAuthPasteOutcome::Restart { server_name: docs() });
+        assert!(f.trigger_open);
+        // A late word from the old attempt is ignored; the new one decides.
+        assert!(!f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Expired)));
+        assert_eq!(f.phase, McpAuthPastePhase::Restarting);
+        assert!(f.trigger_open);
+        assert!(!f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Authenticated { key: None })));
+        assert_eq!(f.phase, McpAuthPastePhase::Connected { key: None });
+    }
+
+    #[test]
+    fn a_result_out_of_sight_gets_one_friendly_line() {
+        use crate::app::actions::McpAuthTriggerOutcome as O;
+        assert_eq!(result_line("docs", &Ok(O::Authenticated { key: None })), Some((true, "Connected ✓ docs".to_string())));
+        assert_eq!(result_line("docs", &Ok(O::Expired)), Some((false, format!("docs: {EXPIRED_MESSAGE}"))));
+        let (ok, line) = result_line("docs", &Err("token endpoint returned 400 invalid_grant".into())).unwrap();
+        assert!(!ok);
+        assert_eq!(line, "docs: couldn't finish signing in. Press i to try again.");
+        assert_eq!(result_line("docs", &Ok(O::Cancelled)), Some((false, "docs: sign-in was cancelled. Press i to try again.".to_string())));
+    }
+
     // ── every state on one 80x24 screen ──
 
     fn states() -> Vec<(&'static str, McpAuthPasteState)> {
@@ -971,6 +1033,13 @@ mod tests {
         let mut f = form();
         f.phase = McpAuthPastePhase::Restarting;
         v.push(("17-getting-a-new-link", f));
+        let mut f = form();
+        f.phase = McpAuthPastePhase::Restarting;
+        f.restart_queued = true;
+        v.push(("18-finishing-the-last-try", f));
+        let mut f = form();
+        f.phase = McpAuthPastePhase::Problem(LoginNotice::LastTryStuck);
+        v.push(("19-last-try-did-not-finish", f));
         v
     }
 
@@ -1042,7 +1111,7 @@ mod tests {
             assert!(step.chars().count() <= 72, "too long for one line: {step}");
         }
         use LoginNotice::*;
-        for n in [NothingPasted, NotAnAddress, SignInPage, Cancelled, OlderAttempt, AlreadySignedIn, TookTooLong, CouldNotFinish, CouldNotStart] {
+        for n in [NothingPasted, NotAnAddress, SignInPage, Cancelled, OlderAttempt, AlreadySignedIn, TookTooLong, CouldNotFinish, CouldNotStart, LastTryStuck] {
             let t = n.text();
             if n.is_success() {
                 assert!(t.contains('✓'), "{n:?}: {t}");

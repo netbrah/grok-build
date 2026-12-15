@@ -993,3 +993,55 @@ fn mcp_auth_queued_restart_fires_when_the_old_attempt_reports() {
     assert!(modal.modal_message.is_none(), "the stale result never shows");
     assert!(modal.pending_action.as_deref().is_some_and(|p| p.starts_with("authenticating")));
 }
+
+fn hidden_check_finishes(result: Result<crate::app::actions::McpAuthTriggerOutcome, String>) -> AppView {
+    let mut app = mcp_auth_app(true);
+    app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap().mcp_auth.as_mut().unwrap().phase =
+        crate::views::mcp_auth_paste::McpAuthPastePhase::Checking;
+    dispatch(
+        Action::TaskComplete(TaskResult::McpAuthTriggerDone { agent_id: AgentId(0), server_name: "docs".into(), result }),
+        &mut app,
+    );
+    app
+}
+
+#[test]
+fn mcp_auth_hidden_check_reports_connected_on_the_status_line() {
+    let app = hidden_check_finishes(Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated {
+        key: Some("docs:https://mcp.example.com/mcp".into()),
+    }));
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    assert!(modal.mcp_auth.is_none());
+    assert!(modal.modal_message.is_none());
+    assert_eq!(modal.result_notice.as_ref().map(|n| n.message.as_str()), Some("Connected ✓ docs"));
+    assert_eq!(modal.result_notice.as_ref().and_then(|n| n.entry_index), None);
+}
+
+#[test]
+fn mcp_auth_hidden_check_reports_a_friendly_error() {
+    use crate::views::extensions_modal::ModalMessage;
+    let app = hidden_check_finishes(Err("token endpoint returned 400 invalid_grant".into()));
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    match &modal.modal_message {
+        Some(ModalMessage::Error(msg)) => {
+            assert_eq!(msg, "docs: couldn't finish signing in. Press i to try again.");
+        }
+        other => panic!("expected a friendly error, got {other:?}"),
+    }
+}
+
+#[test]
+fn mcp_auth_result_with_mcps_closed_shows_a_toast() {
+    let mut app = mcp_auth_app(true);
+    app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = None;
+    dispatch(
+        Action::TaskComplete(TaskResult::McpAuthTriggerDone {
+            agent_id: AgentId(0),
+            server_name: "docs".into(),
+            result: Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated { key: None }),
+        }),
+        &mut app,
+    );
+    let toast = test_agent(&app, AgentId(0)).toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+    assert!(toast.contains("Connected") && toast.contains("docs"), "{toast:?}");
+}
