@@ -825,6 +825,54 @@
         }
     }
 
+    /// The lines the handler wrote about an untagged push, with every field of every event for the leak check.
+    fn untagged_lines(
+        events: &[std::collections::BTreeMap<String, String>],
+    ) -> Vec<&std::collections::BTreeMap<String, String>> {
+        events
+            .iter()
+            .filter(|e| e.get("message").is_some_and(|m| m.contains("untagged url push")))
+            .collect()
+    }
+
+    #[test]
+    fn an_untagged_url_push_accepted_while_another_attempt_is_live_logs_one_redacted_line() {
+        let capture = crate::test_util::CaptureEvents::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let mut app = app_with_live_attempt(2);
+        let push = mcp_auth_url_notif_with("sess-1", "https://mcp.example.com/authorize?state=SECRETSTATE", None);
+        assert!(handle_ext_notification(&push, &mut app), "the compat path still opens the box");
+        let events = capture.0.lock().unwrap().clone();
+        let lines = untagged_lines(&events);
+        assert_eq!(lines.len(), 1, "exactly one line: {events:?}");
+        let keys: Vec<&str> = lines[0].keys().map(String::as_str).collect();
+        assert_eq!(keys, ["live", "message", "server"], "{:?}", lines[0]);
+        assert_eq!(lines[0].get("server").map(String::as_str), Some("docs"));
+        assert_eq!(lines[0].get("live").map(String::as_str), Some("2"));
+        let all = format!("{events:?}");
+        for leak in ["SECRETSTATE", "https://", "mcp.example.com", "authorize"] {
+            assert!(!all.contains(leak), "{leak} reached the logs: {all}");
+        }
+    }
+
+    #[test]
+    fn a_tagged_push_or_an_untagged_one_with_no_live_attempt_logs_no_untagged_line() {
+        let capture = crate::test_util::CaptureEvents::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let mut app = app_with_live_attempt(2);
+        let tagged = mcp_auth_url_notif_with("sess-1", "https://mcp.example.com/authorize?state=s", Some(2));
+        assert!(handle_ext_notification(&tagged, &mut app));
+        let mut fresh = make_app_with_agent("sess-1");
+        fresh.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = Some(
+            crate::views::extensions_modal::ExtensionsModalState::new(
+                crate::views::extensions_modal::ExtensionsTab::McpServers,
+            ),
+        );
+        assert!(handle_ext_notification(&mcp_auth_url_notif("sess-1"), &mut fresh));
+        let events = capture.0.lock().unwrap().clone();
+        assert!(untagged_lines(&events).is_empty(), "{events:?}");
+    }
+
     #[test]
     fn mcp_auth_url_without_an_attempt_id_opens_whatever_the_live_attempt() {
         let mut app = app_with_live_attempt(2);

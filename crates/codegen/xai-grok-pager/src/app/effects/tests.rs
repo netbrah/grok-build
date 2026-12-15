@@ -3244,6 +3244,49 @@ fn mcp_auth_trigger_params_carry_the_attempt_id() {
     );
 }
 
+/// The one place the pager sends x.ai/mcp/auth_trigger builds its params from the attempt id, so an
+/// untagged auth_url push can only come from an older agent.
+#[test]
+fn the_only_auth_trigger_send_site_tags_the_request_with_the_attempt_id() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    let mut sites = Vec::new();
+    for file in files {
+        let rel = file.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        let stem = rel.rsplit('/').next().unwrap();
+        if stem == "tests.rs" || stem.ends_with("_test.rs") || stem.ends_with("_tests.rs") || rel.contains("/tests/") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        let live = text.split("#[cfg(test)]\nmod ").next().unwrap();
+        for (n, line) in live.lines().enumerate() {
+            if line.contains("\"x.ai/mcp/auth_trigger\"") && !line.trim_start().starts_with("//") {
+                let before: Vec<&str> = live.lines().take(n).collect();
+                let near = before[before.len().saturating_sub(4)..].join("\n");
+                sites.push((rel.clone(), near));
+            }
+        }
+    }
+    assert_eq!(sites.len(), 1, "one send site: {:?}", sites.iter().map(|s| &s.0).collect::<Vec<_>>());
+    assert_eq!(sites[0].0, "app/effects/mod.rs");
+    assert!(
+        sites[0].1.contains("mcp_auth_trigger_params(&session_id, &server_name, attempt)"),
+        "the request is built with the attempt id: {}",
+        sites[0].1
+    );
+}
+
 #[test]
 fn mcp_auth_cancel_params_carry_the_attempt_id_when_there_is_one() {
     assert_eq!(

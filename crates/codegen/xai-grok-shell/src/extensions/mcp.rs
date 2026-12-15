@@ -4187,6 +4187,61 @@ mod tests {
         assert!(bare.get("attemptId").is_none(), "no id, no key: {bare}");
     }
 
+    /// Source files of this crate that ship in the binary, as (path under src, text before the inline tests).
+    fn shipped_sources() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        let mut shipped = Vec::new();
+        for file in files {
+            let rel = file.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            let stem = rel.rsplit('/').next().unwrap();
+            if stem == "tests.rs" || stem.ends_with("_test.rs") || stem.ends_with("_tests.rs") || rel.contains("/tests/") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            let live = text.split("#[cfg(test)]\nmod ").next().unwrap().to_string();
+            shipped.push((rel, live));
+        }
+        shipped
+    }
+
+    /// An untagged auth_url push can only come from an older agent: the one place that builds the push
+    /// takes the attempt id, and the one place that sends it sends what that builds.
+    #[test]
+    fn every_send_site_of_the_auth_url_push_tags_it_with_the_attempt_id() {
+        let (mut sends, mut builds, mut literals) = (Vec::new(), Vec::new(), Vec::new());
+        for (rel, live) in shipped_sources() {
+            for line in live.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                if line.contains("mcp_methods::AUTH_URL") {
+                    sends.push(rel.clone());
+                }
+                if line.contains("auth_url_notification(") && !line.contains("fn ") {
+                    builds.push((rel.clone(), line.trim().to_string()));
+                }
+                if line.contains("McpAuthUrlNotification {")
+                    && !["struct ", "impl ", "fn "].iter().any(|k| line.contains(k))
+                {
+                    literals.push(rel.clone());
+                }
+            }
+        }
+        assert_eq!(sends, ["extensions/mcp.rs"], "the push is sent from one place, which takes a built push");
+        assert_eq!(literals, ["extensions/mcp.rs"], "the push is built from one place");
+        assert_eq!(builds.len(), 1, "one caller builds it: {builds:?}");
+        assert!(builds[0].1.contains(", attempt_id,"), "and it passes the attempt id: {builds:?}");
+    }
+
     #[test]
     fn auth_url_notification_without_an_attempt_id_still_parses() {
         let json = serde_json::json!({
