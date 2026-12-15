@@ -3237,6 +3237,14 @@ async fn hydrate_team_capability_adapter_maps_every_reply_to_the_asking_identity
 }
 
 #[test]
+fn mcp_auth_trigger_params_carry_the_attempt_id() {
+    assert_eq!(
+        mcp_auth_trigger_params(&acp::SessionId::new("s1"), "docs", 7),
+        serde_json::json!({"session_id": "s1", "server_name": "docs", "attempt_id": 7})
+    );
+}
+
+#[test]
 fn mcp_auth_submit_params_use_the_shell_wire_shape() {
     let params = mcp_auth_submit_params(
         &acp::SessionId::new("s1"),

@@ -762,6 +762,7 @@ mod tests {
             authorize_url: URL.into(),
             callback_port: 41234,
             deadline_unix_ms: NOW + 581_000,
+            attempt_id: None,
         })
     }
     fn key(code: KeyCode) -> KeyEvent {

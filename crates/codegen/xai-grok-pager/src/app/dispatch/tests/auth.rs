@@ -855,6 +855,7 @@ fn mcp_auth_app(hidden: bool) -> AppView {
             authorize_url: "https://mcp.example.com/authorize?state=s1".into(),
             callback_port: 41234,
             deadline_unix_ms: crate::views::mcp_auth_paste::now_unix_ms() + 600_000,
+            attempt_id: None,
         },
         crate::views::mcp_auth_paste::now_unix_ms(),
     );
@@ -1097,6 +1098,7 @@ fn mcp_auth_an_old_attempts_success_never_lands_on_the_new_box() {
             authorize_url: "https://mcp.example.com/authorize?state=s2".into(),
             callback_port: 41235,
             deadline_unix_ms: crate::views::mcp_auth_paste::now_unix_ms() + 600_000,
+            attempt_id: None,
         },
         crate::views::mcp_auth_paste::now_unix_ms(),
     );

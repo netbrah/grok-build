@@ -687,16 +687,55 @@
     }
 
     fn mcp_auth_url_notif(session_id: &str) -> acp::ExtNotification {
-        acp_fixtures::ext_notification(
-            "x.ai/mcp/auth_url",
-            &serde_json::json!({
-                "sessionId": session_id,
-                "serverName": "docs",
-                "authorizeUrl": "https://mcp.example.com/authorize?state=s1",
-                "callbackPort": 41234,
-                "deadlineUnixMs": crate::views::mcp_auth_paste::now_unix_ms() + 600_000,
-            }),
-        )
+        mcp_auth_url_notif_with(session_id, "https://mcp.example.com/authorize?state=s1", None)
+    }
+
+    fn mcp_auth_url_notif_with(session_id: &str, url: &str, attempt_id: Option<u64>) -> acp::ExtNotification {
+        let mut body = serde_json::json!({
+            "sessionId": session_id,
+            "serverName": "docs",
+            "authorizeUrl": url,
+            "callbackPort": 41234,
+            "deadlineUnixMs": crate::views::mcp_auth_paste::now_unix_ms() + 600_000,
+        });
+        if let Some(id) = attempt_id {
+            body["attemptId"] = serde_json::json!(id);
+        }
+        acp_fixtures::ext_notification("x.ai/mcp/auth_url", &body)
+    }
+
+    fn app_with_live_attempt(live: u64) -> AppView {
+        let mut app = make_app_with_agent("sess-1");
+        let mut modal = crate::views::extensions_modal::ExtensionsModalState::new(
+            crate::views::extensions_modal::ExtensionsTab::McpServers,
+        );
+        modal.mcp_auth_attempt = Some(live);
+        app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = Some(modal);
+        app
+    }
+
+    #[test]
+    fn mcp_auth_url_from_an_older_attempt_never_opens_or_replaces_the_live_link() {
+        let mut app = app_with_live_attempt(2);
+        let old = mcp_auth_url_notif_with("sess-1", "https://mcp.example.com/authorize?state=old", Some(1));
+        assert!(!handle_ext_notification(&old, &mut app), "an older attempt's link is dropped");
+        let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+        assert!(modal.mcp_auth.is_none(), "no box for a link nobody is waiting on");
+        assert!(modal.pending_action.is_none());
+
+        let live = mcp_auth_url_notif_with("sess-1", "https://mcp.example.com/authorize?state=live", Some(2));
+        assert!(handle_ext_notification(&live, &mut app));
+        let late = mcp_auth_url_notif_with("sess-1", "https://mcp.example.com/authorize?state=old", Some(1));
+        assert!(!handle_ext_notification(&late, &mut app), "a late old link does not replace the live one");
+        let form = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap().mcp_auth.as_ref().unwrap();
+        assert!(form.authorize_url.ends_with("state=live"), "{}", form.authorize_url);
+    }
+
+    #[test]
+    fn mcp_auth_url_without_an_attempt_id_opens_whatever_the_live_attempt() {
+        let mut app = app_with_live_attempt(2);
+        assert!(handle_ext_notification(&mcp_auth_url_notif("sess-1"), &mut app));
+        assert!(test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap().mcp_auth.is_some());
     }
 
     #[test]
