@@ -777,3 +777,77 @@ fn client_features_decide_color_passthrough() {
             .collect::<Vec<_>>()
     );
 }
+
+fn ssh_report(brand: TerminalName, xtversion: Option<&'static str>) -> DiagnosticReport {
+    let terminal = TerminalContext {
+        brand,
+        env_brand: brand,
+        is_ssh: true,
+        ..Default::default()
+    };
+    view(snapshot_for_host(
+        &terminal,
+        plain_tmux(),
+        runtime(
+            RuntimeEvidence::Available(true),
+            RuntimeEvidence::Available(xtversion),
+        ),
+        false,
+        crate::host::HostOs::Linux,
+    ))
+}
+
+fn finding_with<'a>(report: &'a DiagnosticReport, id: DiagnosticId) -> Option<&'a DiagnosticFinding> {
+    report.findings.iter().find(|finding| finding.id == id)
+}
+
+#[test]
+fn unknown_brand_over_ssh_names_both_iterm2_setting_and_terminal_app_limit() {
+    let report = ssh_report(TerminalName::Unknown, None);
+    let iterm2 = finding_with(&report, crate::diagnostics::ITERM2_CLIPBOARD_PERMISSION_ID)
+        .expect("iTerm2 note must not depend on env brand detection");
+    assert_eq!(iterm2.disposition, FindingDisposition::Recommendation);
+    let note = iterm2.note.as_deref().unwrap_or_default();
+    assert!(note.contains("Applications in terminal may access clipboard"), "{note}");
+
+    let apple = finding_with(&report, crate::diagnostics::TERMINAL_APP_OSC52_ID)
+        .expect("Terminal.app limitation must be named when the brand is unknown");
+    assert_eq!(apple.disposition, FindingDisposition::Recommendation);
+    let note = apple.note.as_deref().unwrap_or_default();
+    assert!(note.contains("Terminal.app"), "{note}");
+    assert!(note.contains("/minimal"), "{note}");
+    assert!(note.contains("grok wrap ssh"), "{note}");
+}
+
+#[test]
+fn xtversion_identified_iterm2_over_ssh_is_confirmed_and_keeps_the_setting_note() {
+    let report = ssh_report(TerminalName::Unknown, Some("iTerm2 3.5.11"));
+    assert_eq!(
+        report.facts.clipboard.delivery,
+        crate::clipboard::ClipboardDelivery::Confirmed
+    );
+    assert_eq!(
+        report.facts.clipboard.osc52_capability,
+        crate::clipboard::Osc52Capability::Supported
+    );
+    assert!(finding_with(&report, crate::diagnostics::ITERM2_CLIPBOARD_PERMISSION_ID).is_some());
+    assert!(finding_with(&report, crate::diagnostics::TERMINAL_APP_OSC52_ID).is_none());
+}
+
+#[test]
+fn xtversion_identified_kitty_over_ssh_is_confirmed_without_caveats() {
+    let report = ssh_report(TerminalName::Unknown, Some("kitty(0.35.2)"));
+    assert_eq!(
+        report.facts.clipboard.delivery,
+        crate::clipboard::ClipboardDelivery::Confirmed
+    );
+    assert!(finding_with(&report, crate::diagnostics::ITERM2_CLIPBOARD_PERMISSION_ID).is_none());
+    assert!(finding_with(&report, crate::diagnostics::TERMINAL_APP_OSC52_ID).is_none());
+}
+
+#[test]
+fn known_osc52_brand_over_ssh_gets_neither_unknown_brand_caveat() {
+    let report = ssh_report(TerminalName::Ghostty, None);
+    assert!(finding_with(&report, crate::diagnostics::ITERM2_CLIPBOARD_PERMISSION_ID).is_none());
+    assert!(finding_with(&report, crate::diagnostics::TERMINAL_APP_OSC52_ID).is_none());
+}

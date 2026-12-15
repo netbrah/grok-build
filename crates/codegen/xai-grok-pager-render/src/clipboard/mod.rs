@@ -147,18 +147,32 @@ fn resolve_clipboard_route_with(ctx: &TerminalContext, opts: ClipboardRouteOpts)
     }
 }
 
-/// Write text into the tmux paste buffer via `tmux load-buffer -`.
+/// Arguments for the tmux paste-buffer write.
+/// From tmux 3.2, `-w` makes tmux itself send the buffer to the outer terminal as OSC 52 through its `Ms` capability.
+/// That works with the default `set-clipboard external` and does not depend on `allow-passthrough` (3.3+, default off), which drops our DCS-wrapped OSC 52.
+/// Older or unknown versions keep the plain form: `-w` is an unknown flag there and would fail the buffer write.
+fn tmux_load_buffer_args(ctx: &TerminalContext) -> &'static [&'static str] {
+    if ctx.is_tmux_version_or_later(3, 2) {
+        &["load-buffer", "-w", "-"]
+    } else {
+        &["load-buffer", "-"]
+    }
+}
+
+/// Write text into the tmux paste buffer via `tmux load-buffer` (see `tmux_load_buffer_args`).
 ///
 /// Returns `true` only when spawn and child exit succeed.
 fn write_tmux_buffer(text: &str) -> bool {
     use std::process::{Command, Stdio};
+
+    let args = tmux_load_buffer_args(crate::terminal::terminal_context());
 
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         // Spooled stdin, not a pipe: a payload past the pipe buffer would block the UI thread if a wedged tmux server stops draining stdin
         // The bounded wait below also needs stdin already closed
         let stdin = xai_grok_shared::clipboard::spool_for_stdin(text.as_bytes())?;
         let mut cmd = Command::new("tmux");
-        cmd.args(["load-buffer", "-"])
+        cmd.args(args)
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -277,6 +291,20 @@ pub struct CopyResult {
     pub ticks: u8,
     /// Evidence that the write reached the destination named by the UI.
     pub delivery: ClipboardDelivery,
+    /// Guidance appended after the backup path in the path-bearing toast (empty when none).
+    pub path_hint: &'static str,
+}
+
+static SELECTION_TOGGLE_AVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Tell the copy toasts whether the Ctrl+R mouse-capture toggle is live, so they only advertise it when it works.
+pub fn set_selection_toggle_available(available: bool) {
+    SELECTION_TOGGLE_AVAILABLE.store(available, std::sync::atomic::Ordering::Release);
+}
+
+fn selection_toggle_available() -> bool {
+    SELECTION_TOGGLE_AVAILABLE.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Kind of clipboard feedback (success route, unverified send, or failure).
@@ -324,14 +352,25 @@ impl ClipboardFeedback {
     ///
     /// Must start with [`Self::message_lead`] (asserted in tests) so the path-bearing toast built from the lead never rewords the static copy.
     fn message(self) -> &'static str {
+        self.message_with(selection_toggle_available())
+    }
+
+    /// [Self::message] with the Ctrl+R toggle availability injected.
+    fn message_with(self, toggle_available: bool) -> &'static str {
         match self {
             Self::Copied => "Copied!",
             Self::CopiedTmux => "Copied to tmux buffer, paste with prefix + ]",
             Self::CopiedOscContainer => "Copied via OSC 52 from the container.",
             Self::CopiedOscRemote => "Copied via OSC 52.",
-            Self::UnverifiedOscRemote | Self::UnverifiedOscContainer => {
-                "Copy sent. If paste fails, use grok wrap or /minimal."
+            Self::UnverifiedOscRemote if toggle_available => {
+                "Copy sent, delivery unconfirmed. Terminal.app can't receive it; iTerm2: enable \
+                 clipboard access. Ctrl+R selects text; or /minimal."
             }
+            Self::UnverifiedOscRemote => {
+                "Copy sent, delivery unconfirmed. Terminal.app can't receive it; iTerm2: enable \
+                 clipboard access. Use /minimal or grok wrap ssh."
+            }
+            Self::UnverifiedOscContainer => "Copy sent. If paste fails, use grok wrap or /minimal.",
             Self::VsCodeSshNonAscii => {
                 "Copied. VS Code over SSH may garble non-ASCII; use /minimal if needed."
             }
@@ -346,7 +385,8 @@ impl ClipboardFeedback {
             Self::CopiedTmux => "Copied to tmux buffer, paste with prefix + ]",
             Self::CopiedOscContainer => "Copied via OSC 52 from the container",
             Self::CopiedOscRemote => "Copied via OSC 52",
-            Self::UnverifiedOscRemote | Self::UnverifiedOscContainer => "Copy sent",
+            Self::UnverifiedOscRemote => "Copy sent, delivery unconfirmed",
+            Self::UnverifiedOscContainer => "Copy sent",
             Self::VsCodeSshNonAscii => "Copied",
             Self::FailedRemote | Self::Failed => "Copy failed",
         }
@@ -368,9 +408,21 @@ impl ClipboardFeedback {
     }
 
     fn to_result(self) -> CopyResult {
+        self.to_result_with(selection_toggle_available())
+    }
+
+    fn to_result_with(self, toggle_available: bool) -> CopyResult {
+        let message = self.message_with(toggle_available);
+        let message_lead = self.message_lead();
         CopyResult {
-            message: self.message(),
-            message_lead: self.message_lead(),
+            message,
+            message_lead,
+            // Everything after the lead: the path toast puts the backup path between lead and hint
+            path_hint: if self == Self::UnverifiedOscRemote {
+                message.strip_prefix(message_lead).unwrap_or("")
+            } else {
+                ""
+            },
             ticks: self.ticks(),
             delivery: self.delivery(),
         }
@@ -379,7 +431,7 @@ impl ClipboardFeedback {
 
 fn clipboard_environment(legs: &ClipboardWriteLegs) -> ClipboardEnvironment {
     ClipboardEnvironment {
-        brand: crate::terminal::terminal_context().brand,
+        brand: crate::terminal::terminal_context().effective_brand(),
         host_os: crate::host::HostOs::current(),
         display_server: crate::host::DisplayServer::current(),
         remote: is_remote(),
@@ -443,9 +495,10 @@ impl CopyDelivery {
         match self {
             Self::Clipboard { result, file } => match (result.delivery, file) {
                 (ClipboardDelivery::Unverified, Some(path)) => Cow::Owned(format!(
-                    "{}, saved to {}",
+                    "{}, saved to {}{}",
                     result.message_lead,
-                    display_copy_path(path)
+                    display_copy_path(path),
+                    result.path_hint
                 )),
                 _ => Cow::Borrowed(result.message),
             },
@@ -2266,7 +2319,8 @@ mod tests {
             (
                 ClipboardFeedback::UnverifiedOscRemote,
                 ClipboardDelivery::Unverified,
-                "Copy sent. If paste fails, use grok wrap or /minimal.",
+                "Copy sent, delivery unconfirmed. Terminal.app can't receive it; iTerm2: enable \
+                 clipboard access. Use /minimal or grok wrap ssh.",
                 "unverified_osc_remote",
                 120,
             ),
@@ -2438,6 +2492,7 @@ mod tests {
         CopyResult {
             message: "test",
             message_lead: "test",
+            path_hint: "",
             ticks: 30,
             delivery: if success {
                 ClipboardDelivery::Confirmed
@@ -2514,8 +2569,13 @@ mod tests {
             result: ClipboardFeedback::UnverifiedOscRemote.to_result(),
             file: Some(path.clone()),
         };
+        // Container topologies keep the short lead; the SSH hint is covered in ssh_copy_tests
+        let unverified_container = CopyDelivery::Clipboard {
+            result: ClipboardFeedback::UnverifiedOscContainer.to_result(),
+            file: Some(path.clone()),
+        };
         assert_eq!(
-            unverified.toast_message(),
+            unverified_container.toast_message(),
             "Copy sent, saved to /tmp/grok-1/last-copy.txt"
         );
         assert_eq!(unverified.toast_ticks(), 120);
@@ -2559,5 +2619,79 @@ mod tests {
             }
             other => panic!("expected Clipboard delivery, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod ssh_copy_tests {
+    use super::*;
+
+    fn ctx_with_tmux(version: Option<&str>) -> TerminalContext {
+        TerminalContext {
+            multiplexer: MultiplexerKind::Tmux,
+            tmux_version: version.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tmux_load_buffer_asks_tmux_to_forward_to_the_outer_terminal_from_3_2() {
+        // load-buffer -w (tmux 3.2+) makes tmux itself emit OSC 52 through its Ms capability, which works
+        // with the default set-clipboard external and without allow-passthrough.
+        for version in ["tmux 3.2", "tmux 3.2a", "tmux 3.3a", "tmux 3.5a", "tmux 4.0"] {
+            assert_eq!(
+                tmux_load_buffer_args(&ctx_with_tmux(Some(version))),
+                ["load-buffer", "-w", "-"],
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn tmux_load_buffer_omits_w_when_the_flag_may_not_exist() {
+        // -w is an unknown flag before 3.2: passing it would fail the whole buffer write.
+        for version in [Some("tmux 3.1c"), Some("tmux 2.9a"), Some("tmux master"), None] {
+            assert_eq!(
+                tmux_load_buffer_args(&ctx_with_tmux(version)),
+                ["load-buffer", "-"],
+                "{version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unverified_ssh_toast_is_honest_and_names_the_exits() {
+        let message = ClipboardFeedback::UnverifiedOscRemote.message_with(false);
+        assert!(message.starts_with("Copy sent, delivery unconfirmed"), "{message}");
+        assert!(message.contains("Terminal.app"), "{message}");
+        assert!(message.contains("iTerm2"), "{message}");
+        assert!(message.contains("/minimal"), "{message}");
+        assert!(!message.contains("Ctrl+R"), "toggle off must not advertise Ctrl+R: {message}");
+        assert!(message.starts_with(ClipboardFeedback::UnverifiedOscRemote.message_lead()));
+        assert!(!message.contains("Copied"), "must not imply success: {message}");
+    }
+
+    #[test]
+    fn unverified_ssh_toast_advertises_ctrl_r_only_when_the_toggle_exists() {
+        let with = ClipboardFeedback::UnverifiedOscRemote.message_with(true);
+        let without = ClipboardFeedback::UnverifiedOscRemote.message_with(false);
+        assert!(with.contains("Ctrl+R"), "{with}");
+        assert!(!without.contains("Ctrl+R"), "{without}");
+    }
+
+    #[test]
+    fn unverified_ssh_toast_with_backup_path_keeps_the_hint() {
+        let path = std::path::PathBuf::from("/tmp/grok-1/last-copy.txt");
+        let delivery = CopyDelivery::Clipboard {
+            result: ClipboardFeedback::UnverifiedOscRemote.to_result_with(true),
+            file: Some(path),
+        };
+        let toast = delivery.toast_message();
+        assert!(
+            toast.starts_with("Copy sent, delivery unconfirmed, saved to /tmp/grok-1/last-copy.txt"),
+            "{toast}"
+        );
+        assert!(toast.contains("Ctrl+R"), "{toast}");
+        assert!(toast.contains("Terminal.app"), "{toast}");
     }
 }
