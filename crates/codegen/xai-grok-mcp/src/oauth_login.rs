@@ -227,7 +227,11 @@ pub mod copy {
 
     /// The same, worded for the /mcps screen, where the way forward is a key, not a command.
     pub fn submit_error_in_tui(error: &SubmitError) -> String {
-        submit_error(error)
+        match error {
+            SubmitError::UnknownState | SubmitError::StateMismatch => STALE_PRESS_R.to_string(),
+            SubmitError::Expired => EXPIRED_PRESS_R.to_string(),
+            other => submit_error(other),
+        }
     }
 
     /// The one line that ends a login.
