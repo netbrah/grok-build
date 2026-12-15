@@ -260,8 +260,11 @@ pub(super) fn set_panic_hook() {
     }));
 }
 
-/// Point the crash handler's signal path at the record of kitty flags this process pushed.
-pub(crate) fn register_kitty_record_with_crash_handler() {}
+/// Point the crash handler's signal path at the record of kitty flags this process pushed, so its restore sequence pops
+/// kitty only when a layer is actually pushed. Idempotent; call before anything is pushed.
+pub(crate) fn register_kitty_record_with_crash_handler() {
+    xai_crash_handler::terminal::register_kitty_pushed_record(crate::terminal::pushed_kitty_record());
+}
 
 #[cfg(test)]
 #[path = "terminal_restore_tests.rs"]

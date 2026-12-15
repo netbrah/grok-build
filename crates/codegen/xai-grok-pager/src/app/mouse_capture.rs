@@ -99,6 +99,12 @@ pub(crate) fn decide_capture(
     }
 }
 
+/// Whether the terminal context found a multiplexer. Fed to [decide_capture] from the environment only (TMUX, ZELLIJ or
+/// ZELLIJ_SESSION_NAME, STY, HERDR_ENV, ...); an XTVERSION reply never reaches it, so the decision is made once at startup.
+pub(crate) fn multiplexer_present(kind: crate::terminal::MultiplexerKind) -> bool {
+    kind != crate::terminal::MultiplexerKind::Undetected
+}
+
 /// Whether capture is on when a non-minimal screen is entered mid-session (/fullscreen, the minimal-to-inline fallback):
 /// the user's own toggle if they made one, else the startup policy. Never an unconditional `true`.
 pub(crate) fn capture_on_entering(user_choice: Option<bool>, off_by_policy: bool) -> bool {
@@ -310,5 +316,32 @@ mod tests {
             // no toggle yet: the startup policy
             assert_eq!(capture_on_entering(None, off_by_policy), !off_by_policy);
         }
+    }
+
+    #[test]
+    fn zellij_environment_counts_as_a_multiplexer_so_ssh_keeps_capture() {
+        use std::collections::HashMap;
+        let env_of = |vars: &[(&str, &str)]| -> HashMap<String, String> {
+            vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        let decide = |vars: &[(&str, &str)]| {
+            let kind = crate::terminal::detect_multiplexer_from_env(&env_of(vars));
+            decide_capture(
+                &CaptureEnv {
+                    grok_mouse_capture: None,
+                    is_ssh: true,
+                    multiplexer: multiplexer_present(kind),
+                    screen_minimal: false,
+                },
+                None,
+                false,
+            )
+        };
+        assert_eq!(decide(&[("ZELLIJ", "0")]), On, "ZELLIJ");
+        assert_eq!(decide(&[("ZELLIJ_SESSION_NAME", "s")]), On, "ZELLIJ_SESSION_NAME");
+        assert_eq!(decide(&[("ZELLIJ", "0"), ("ZELLIJ_SESSION_NAME", "s")]), On, "both");
+        assert_eq!(decide(&[("TMUX", "/tmp/x,1,0")]), On, "tmux, for contrast");
+        assert_eq!(decide(&[]), OffUnverifiedSsh, "no multiplexer over SSH releases capture");
+        assert_eq!(decide(&[("ZELLIJ_VERSION", "0.46.1")]), OffUnverifiedSsh, "the version var alone is not a marker");
     }
 }

@@ -90,9 +90,10 @@ pub fn register_kitty_pushed_record(record: &'static std::sync::atomic::AtomicU8
 
 /// Whether this process has a kitty keyboard layer pushed. Atomics only, so the signal handler may call it.
 pub fn kitty_pushed() -> bool {
-    // red: the legacy behaviour, always pop
-    let _ = KITTY_RECORD.load(std::sync::atomic::Ordering::Acquire);
-    true
+    let record = KITTY_RECORD.load(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: the pointer is only ever set from a &'static AtomicU8 by register_kitty_pushed_record
+    unsafe { record.as_ref() }
+        .is_some_and(|r| r.load(std::sync::atomic::Ordering::Relaxed) != 0)
 }
 
 const RESTORE_HEAD: &[u8] =
@@ -137,7 +138,7 @@ pub fn restore_seq_for(alternate_scroll_active: bool, kitty_pushed: bool) -> Res
         put(ALTERNATE_SCROLL_DISABLE);
     }
     put(RESTORE_MID);
-    if { let _ = kitty_pushed; true } {
+    if kitty_pushed {
         put(KITTY_POP);
     }
     put(RESTORE_TAIL);
