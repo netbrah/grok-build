@@ -1343,6 +1343,7 @@ fn write_test_summary(
         title_is_manual: false,
         worktree_label: None,
         agent: Default::default(),
+        search_route: None,
         sandbox_profile: None,
         reasoning_effort: None,
         context_window: None,

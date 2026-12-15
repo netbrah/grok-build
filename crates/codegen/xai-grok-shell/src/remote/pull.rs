@@ -207,6 +207,7 @@ pub(crate) mod hydrate {
             title_is_manual,
             worktree_label: None,
             agent: Default::default(),
+            search_route: None,
             // Hydrated locally: record the profile this process runs under
             sandbox_profile: xai_grok_sandbox::configured_profile_name().map(String::from),
             reasoning_effort: None,

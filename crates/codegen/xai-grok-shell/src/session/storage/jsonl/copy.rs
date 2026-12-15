@@ -618,6 +618,7 @@ fn fork_summary(
             .as_ref()
             .map(|identity| identity.label.clone()),
         agent: source.agent.clone(),
+        search_route: source.search_route,
         sandbox_profile: source.sandbox_profile,
         reasoning_effort: source.reasoning_effort,
         context_window: source.context_window,

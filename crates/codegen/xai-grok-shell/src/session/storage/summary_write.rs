@@ -106,6 +106,8 @@ pub(crate) struct SummaryPatch {
     pub agent: Option<PersistedAgent>,
     /// Ruling 8/9/10/14 session form latch (last-writer-wins).
     pub native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
+    /// The send-time tool-search route (last-writer-wins).
+    pub search_route: Option<crate::session::persistence::PersistedSearchRoute>,
 }
 
 impl Summary {
@@ -198,6 +200,9 @@ impl Summary {
             if let Some(latch) = patch.native_form_latch {
                 self.native_form_latch = Some(latch);
             }
+            if let Some(route) = patch.search_route {
+                self.search_route = Some(route);
+            }
             self.updated_at = now;
             return cleared_manual;
         } else if let Some(title) = &patch.generated_title {
@@ -221,6 +226,9 @@ impl Summary {
         }
         if let Some(latch) = patch.native_form_latch {
             self.native_form_latch = Some(latch);
+        }
+        if let Some(route) = patch.search_route {
+            self.search_route = Some(route);
         }
         self.updated_at = now;
         absent_title_applied
