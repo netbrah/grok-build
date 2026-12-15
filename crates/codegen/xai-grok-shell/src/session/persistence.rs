@@ -1341,8 +1341,20 @@ impl ResumedSearchRouteCheck {
     /// Logs one tracing warn when the persisted route is known and differs
     /// from the route this send carries. Returns whether it warned.
     pub(crate) fn observe(&mut self, sent: PersistedSearchRoute) -> bool {
-        let _ = (sent, self.resumed, self.checked);
-        false
+        if std::mem::replace(&mut self.checked, true) {
+            return false;
+        }
+        match self.resumed.take() {
+            Some(persisted) if persisted != sent => {
+                tracing::warn!(
+                    ?persisted,
+                    current = ?sent,
+                    "search route changed on resume: the history was sent with another tool-search mode or dialect; replay stays raw"
+                );
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1934,6 +1946,8 @@ struct SessionPersistence {
     unpersisted_native_form_latch: Option<NativeFormLatch>,
     /// The search route this actor last wrote to the summary; a repeat send is not rewritten.
     persisted_search_route: Option<PersistedSearchRoute>,
+    /// The route summary.json held at resume, checked once against the first send.
+    resumed_search_route_check: ResumedSearchRouteCheck,
     /// True only for sessions created this run (not resumed); gates the writeback backfill so a resumed, already-synced session isn't re-sent.
     created_fresh: bool,
     /// WebSocket-based relay sync for real-time session sharing.
@@ -2734,6 +2748,7 @@ impl SessionPersistence {
                     }
                 }
                 PersistenceMsg::SearchRoute(route) => {
+                    self.resumed_search_route_check.observe(route);
                     if self.persisted_search_route != Some(route) {
                         match self.storage.update_search_route(&self.info, route).await {
                             Ok(()) => self.persisted_search_route = Some(route),
@@ -3448,6 +3463,7 @@ pub(crate) async fn new(
         let persistence = SessionPersistence {
             unpersisted_native_form_latch: None,
             persisted_search_route: None,
+            resumed_search_route_check: ResumedSearchRouteCheck::default(),
             legacy_sync_generation: Some(legacy_sync_generation),
             info: info_clone,
             storage: storage.clone(),
@@ -3584,6 +3600,7 @@ pub(crate) async fn new_with_explicit_dir(
         let persistence = SessionPersistence {
             unpersisted_native_form_latch: None,
             persisted_search_route: None,
+            resumed_search_route_check: ResumedSearchRouteCheck::default(),
             legacy_sync_generation: Some(legacy_sync_generation),
             info: info_clone,
             storage: storage.clone(),
@@ -3756,6 +3773,7 @@ pub(crate) async fn load_light(
     )?;
 
     let has_title = !persisted_info.summary.display_title().is_empty();
+    let resumed_search_route = persisted_info.summary.search_route;
     tokio::task::spawn(async move {
         let _legacy_sync_registration = legacy_sync_registration;
         let mut summary_gen = crate::session::summary::SummaryGenerator::new(
@@ -3771,6 +3789,7 @@ pub(crate) async fn load_light(
         let persistence = SessionPersistence {
             unpersisted_native_form_latch: None,
             persisted_search_route: None,
+            resumed_search_route_check: ResumedSearchRouteCheck::new(resumed_search_route),
             legacy_sync_generation: Some(legacy_sync_generation),
             info: loaded_info,
             storage: storage.clone(),
