@@ -140,8 +140,9 @@ backup file so you can retrieve the text. Run `/doctor` for other copy options.
 
 #### Native selection over SSH
 
-Over SSH, when Grok cannot confirm that the outer terminal applies OSC 52 (and
-`grok wrap` is not active), it starts with mouse capture **off**. The terminal
+Over SSH, when `grok wrap` is not active and Grok is not inside a multiplexer (tmux,
+screen, Zellij), it starts with mouse capture **off**. The decision does not depend on
+which terminal you use, because no environment marker proves the terminal's clipboard setting. The terminal
 then owns click-drag selection, so selecting text and `Cmd+C` copy the way they do
 in any other SSH program. A banner shows how to turn capture back on for wheel
 scrolling, links and in-app selection: `Ctrl+R` from scrollback, or
@@ -150,9 +151,9 @@ terminals that translate the wheel to arrow keys while mouse reporting is off.
 
 Set `[ui] mouse_capture = "on"` (or `GROK_MOUSE_CAPTURE=on`) to keep capture on
 over SSH, or `"off"` to release it everywhere. The default is `"auto"`.
-Terminals identified only by their XTVERSION reply (iTerm2, kitty, WezTerm,
-Ghostty) are treated as OSC 52-capable for copy feedback and `/doctor`, but the
-capture decision is made at startup from environment markers, before that reply.
+The decision is made once at startup from the environment. A later XTVERSION reply
+refines copy feedback and `/doctor` only; it never changes mouse capture. A toggle you make
+(`Ctrl+R` or `/toggle-mouse-reporting`) stays in force across `/minimal` and `/fullscreen`.
 
 #### tmux inside SSH
 

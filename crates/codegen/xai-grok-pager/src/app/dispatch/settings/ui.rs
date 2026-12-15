@@ -520,6 +520,8 @@ pub(in crate::app::dispatch) fn dispatch_toggle_mouse_capture(app: &mut AppView)
         crate::app::win_native_selection::enable_native_selection();
     }
     crate::app::MOUSE_CAPTURE_ENABLED.store(enable, Ordering::Release);
+    // R1: an explicit toggle outranks the startup policy for every later mode switch
+    crate::app::mouse_capture::record_user_choice(enable);
     // Use with_active_agent (not app.show_toast) so the toast lands on the view the user is looking at
     // Off state: sticky banner on every agent/subagent view (capture is process-wide; the toast must survive subagent open/close and copy toasts)
     // Ctrl+R only re-enables from scrollback
