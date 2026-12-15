@@ -97,7 +97,7 @@ impl ExtraCaOAuthHttpClient {
         let response = client
             .execute(request)
             .await
-            .map_err(|e| Box::new(e) as OAuthHttpClientError)?;
+            .map_err(surface_policy_error)?;
 
         let mut builder = http::Response::builder()
             .status(response.status())
@@ -120,6 +120,21 @@ impl ExtraCaOAuthHttpClient {
             .body(body)
             .map_err(|e| Box::new(e) as OAuthHttpClientError)
     }
+}
+
+/// reqwest hides a policy rejection raised during a redirect behind "error following redirect"; callers (rmcp) print only the top-level message, so lift it.
+fn surface_policy_error(error: reqwest::Error) -> OAuthHttpClientError {
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        if let Some(rejected) = cause.downcast_ref::<AddressNotAllowed>() {
+            return Box::new(AddressNotAllowed(rejected.0.clone()));
+        }
+        if let Some(rejected) = cause.downcast_ref::<TooManyRedirects>() {
+            return Box::new(TooManyRedirects(rejected.0));
+        }
+        source = cause.source();
+    }
+    Box::new(error)
 }
 
 impl OAuthHttpClient for ExtraCaOAuthHttpClient {
