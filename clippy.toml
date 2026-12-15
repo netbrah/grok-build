@@ -42,6 +42,8 @@ disallowed-methods = [
     { path = "reqwest::blocking::Client::new", reason = "bypasses the grok TLS policy (backend pin, OS roots, GROK_EXTRA_CA_BUNDLE); build through xai_grok_extra_ca; localhost-only clients allow with a reason" },
     { path = "reqwest::ClientBuilder::build", reason = "use xai_grok_extra_ca::build_reqwest_client: it applies the grok TLS policy and survives a broken OS store; localhost/test clients allow with a reason" },
     { path = "reqwest::blocking::ClientBuilder::build", reason = "use xai_grok_extra_ca::build_blocking_reqwest_client: it applies the grok TLS policy and survives a broken OS store; localhost/test clients allow with a reason" },
+    { path = "rmcp::transport::auth::AuthorizationManager::new", reason = "builds rmcp's own HTTP client, which ignores GROK_EXTRA_CA_BUNDLE; build managers with xai_grok_mcp's oauth_http::new_authorization_manager", allow-invalid = true },
+    { path = "rmcp::transport::auth::AuthorizationManager::new_allowing_private_addresses", reason = "builds rmcp's own HTTP client, which ignores GROK_EXTRA_CA_BUNDLE; build managers with xai_grok_mcp's oauth_http::new_authorization_manager", allow-invalid = true },
     { path = "std::fs::canonicalize", reason = "returns \\\\?\\ verbatim paths on Windows; use dunce::canonicalize" },
     { path = "std::path::Path::canonicalize", reason = "returns \\\\?\\ verbatim paths on Windows; use dunce::canonicalize" },
     { path = "tokio::fs::canonicalize", reason = "returns \\\\?\\ verbatim paths on Windows; use xai_grok_tools::util::fs helpers or spawn_blocking + dunce::canonicalize" },
