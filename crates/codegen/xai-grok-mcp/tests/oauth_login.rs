@@ -10,9 +10,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use xai_grok_mcp::credentials::McpCredentialStore;
 use xai_grok_mcp::oauth::{
-    AuthUrlEvent, LoginOpts, LoginOutcome, PasteError, SubmitError, auth_url_state,
+    AuthUrlEvent, LoginOpts, LoginOutcome, PasteError, SubmitError, auth_url_state, cancel_login,
     login_mcp_server, parse_pasted_redirect, submit_redirect,
 };
+use xai_grok_mcp::oauth_config::McpOAuthConfig;
 use xai_grok_mcp::rmcp;
 
 mod common;
@@ -161,6 +162,7 @@ fn every_copy_line_is_one_plain_line() {
         copy::STEP_4,
         copy::NOT_A_URL,
         copy::NO_CODE,
+        copy::WAITING,
         copy::DENIED,
         copy::STALE,
         copy::ALREADY_SIGNED_IN,
@@ -915,4 +917,142 @@ fn copy_says_a_stopped_login_in_plain_words() {
         copy::outcome_line(&LoginOutcome::Cancelled),
         copy::CANCELLED
     );
+}
+
+// ---------------------------------------------------------------- one login per server at a time, late input
+
+fn quiet_opts(tx: mpsc::UnboundedSender<AuthUrlEvent>) -> LoginOpts {
+    let mut opts = LoginOpts::default();
+    opts.timeout = Duration::from_secs(30);
+    opts.poll_interval = Duration::from_millis(50);
+    opts.opener = Some(Arc::new(|_| Ok(())));
+    opts.on_auth_url = Some(Arc::new(move |ev| {
+        let _ = tx.send(ev.clone());
+    }));
+    opts
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_second_login_for_the_same_server_waits_for_the_first_and_reuses_its_result() {
+    let mut run = start(TokenMode::Accept, |_| {}).await;
+    let (tx, mut rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let waits = Arc::new(AtomicUsize::new(0));
+    let mut opts = quiet_opts(tx);
+    let seen = Arc::clone(&waits);
+    opts.on_wait = Some(Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+    let (n, u) = (run.name.clone(), run.url.clone());
+    let second = tokio::spawn(async move { login_mcp_server(&n, &u, None, opts).await });
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        waits.load(Ordering::SeqCst),
+        1,
+        "the second login says it is waiting"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "no second link while the first is open"
+    );
+    assert_eq!(
+        run.mock.register_calls(),
+        1,
+        "one client registration, not two"
+    );
+
+    submit_redirect(&run.state, &run.redirect("code-first"))
+        .await
+        .expect("the first login completes");
+    let key = run.key();
+    assert_eq!(
+        run.outcome().await,
+        LoginOutcome::Success { key: key.clone() }
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(15), second)
+        .await
+        .expect("the second login ends once the first did")
+        .unwrap();
+    assert_eq!(outcome, LoginOutcome::Success { key });
+    assert!(
+        rx.try_recv().is_err(),
+        "the second login never opened its own attempt"
+    );
+    assert_eq!(run.mock.token_calls(), 1);
+    assert_eq!(run.mock.register_calls(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_second_login_takes_over_a_fixed_port_once_the_first_is_stopped() {
+    xai_grok_mcp::isolate_grok_home_for_tests();
+    let mock = spawn_mock(true, TokenMode::Accept).await;
+    let url = format!("{}/mcp", mock.base);
+    let name = "fixed-port-srv";
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let byo = McpOAuthConfig {
+        client_id: Some("byo-client".to_string()),
+        client_secret: None,
+        scopes: None,
+        callback_port: Some(port),
+    };
+    let (tx1, mut rx1) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let (tx2, mut rx2) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let first = {
+        let (u, b, o) = (url.clone(), byo.clone(), quiet_opts(tx1));
+        tokio::spawn(async move { login_mcp_server(name, &u, Some(&b), o).await })
+    };
+    let ev1 = tokio::time::timeout(Duration::from_secs(10), rx1.recv())
+        .await
+        .expect("first link")
+        .unwrap();
+    assert_eq!(ev1.port, port);
+    let second = {
+        let (u, b, o) = (url.clone(), byo.clone(), quiet_opts(tx2));
+        tokio::spawn(async move { login_mcp_server(name, &u, Some(&b), o).await })
+    };
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+    assert!(
+        rx2.try_recv().is_err() && !second.is_finished(),
+        "the second login waits instead of failing to bind the busy port"
+    );
+
+    assert!(cancel_login(name).await);
+    assert_eq!(first.await.unwrap(), LoginOutcome::Cancelled);
+    let ev2 = tokio::time::timeout(Duration::from_secs(10), rx2.recv())
+        .await
+        .expect("the second login starts once the first is stopped")
+        .unwrap();
+    assert_eq!(ev2.port, port);
+    assert!(cancel_login(name).await);
+    assert_eq!(second.await.unwrap(), LoginOutcome::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_late_paste_after_the_deadline_says_expired_not_already_completed() {
+    let mut run = start(TokenMode::Accept, |o| {
+        o.timeout = Duration::from_millis(400)
+    })
+    .await;
+    assert_eq!(run.outcome().await, LoginOutcome::Expired);
+    assert_eq!(
+        submit_redirect(&run.state, &run.redirect("late")).await,
+        Err(SubmitError::Expired)
+    );
+    assert_eq!(run.mock.token_calls(), 0);
+}
+
+#[test]
+fn copy_has_a_waiting_line_and_an_expired_line_for_a_late_paste() {
+    use xai_grok_mcp::oauth_login::copy;
+    assert_eq!(
+        copy::WAITING,
+        "Another sign-in for this server is running. Waiting for it…"
+    );
+    assert_eq!(copy::submit_error(&SubmitError::Expired), copy::EXPIRED);
 }

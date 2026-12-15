@@ -25,6 +25,7 @@ pub struct MockState {
     pub base: OnceLock<String>,
     pub advertise_oauth: bool,
     pub token_calls: AtomicUsize,
+    pub register_calls: AtomicUsize,
     /// Milliseconds the authorization-server metadata answer is held back.
     pub discovery_delay_ms: AtomicU64,
     pub mode: TokenMode,
@@ -39,6 +40,10 @@ pub struct Mock {
 impl Mock {
     pub fn token_calls(&self) -> usize {
         self.st.token_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn register_calls(&self) -> usize {
+        self.st.register_calls.load(Ordering::SeqCst)
     }
 
     /// Holds back the authorization-server metadata answer, like a slow intercepting proxy.
@@ -76,6 +81,7 @@ async fn mock_handler(State(st): State<Arc<MockState>>, req: Request) -> Respons
         );
     }
     if path == "/register" && req.method() == Method::POST {
+        st.register_calls.fetch_add(1, Ordering::SeqCst);
         return json(
             StatusCode::CREATED,
             serde_json::json!({ "client_id": "mock-client", "redirect_uris": [] }),
@@ -111,6 +117,7 @@ pub async fn spawn_mock(advertise_oauth: bool, mode: TokenMode) -> Mock {
         base: OnceLock::new(),
         advertise_oauth,
         token_calls: AtomicUsize::new(0),
+        register_calls: AtomicUsize::new(0),
         discovery_delay_ms: AtomicU64::new(0),
         mode,
         gate: Semaphore::new(0),

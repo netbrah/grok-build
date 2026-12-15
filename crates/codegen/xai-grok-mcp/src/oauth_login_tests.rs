@@ -257,8 +257,8 @@ async fn cancelling_a_login_ends_it_frees_its_state_and_a_second_cancel_finds_no
     assert_eq!(outcome, LoginOutcome::Cancelled);
     assert_eq!(
         oauth_login::submit_redirect(&a.state, &redirect_for(a.port, "c", &a.state)).await,
-        Err(SubmitError::AlreadyCompleted),
-        "a late paste into a cancelled attempt is refused"
+        Err(SubmitError::UnknownState),
+        "a late paste into a stopped attempt is not a win"
     );
     assert_eq!(a.mock.token_calls(), 0);
     assert!(!oauth_login::cancel_login(&a.name).await);
@@ -327,7 +327,7 @@ async fn a_forced_login_stops_the_old_one_and_reuses_its_fixed_port() {
     assert_eq!(old, Err(oauth_login::copy::CANCELLED.to_string()));
     assert_eq!(
         oauth_login::submit_redirect(&old_state, &redirect_for(port, "c", &old_state)).await,
-        Err(SubmitError::AlreadyCompleted)
+        Err(SubmitError::UnknownState)
     );
 
     oauth_login::submit_redirect(&new_state, &redirect_for(port, "c2", &new_state))
@@ -441,5 +441,27 @@ fn the_older_callers_get_plain_reasons_and_the_stopped_state() {
         Err(copy::outcome_line(&LoginOutcome::SetupFailed(
             "no dns".into()
         )))
+    );
+}
+
+#[tokio::test]
+async fn a_hit_on_a_slot_closed_by_the_deadline_is_expired_and_by_a_stop_is_unknown() {
+    let (slot, _pending, _rx) = oauth_login::register("closed-by-deadline");
+    assert!(slot.close_as(oauth_login::Closing::Expired));
+    assert_eq!(
+        slot.deliver(&code_params("c", "closed-by-deadline")).await,
+        Err(SubmitError::Expired)
+    );
+    let (slot, _pending, _rx) = oauth_login::register("closed-by-stop");
+    assert!(slot.close_as(oauth_login::Closing::Stopped));
+    assert_eq!(
+        slot.deliver(&code_params("c", "closed-by-stop")).await,
+        Err(SubmitError::UnknownState)
+    );
+    let (slot, _pending, _rx) = oauth_login::register("closed-by-disk");
+    assert!(slot.close_as(oauth_login::Closing::Done));
+    assert_eq!(
+        slot.deliver(&code_params("c", "closed-by-disk")).await,
+        Err(SubmitError::AlreadyCompleted)
     );
 }

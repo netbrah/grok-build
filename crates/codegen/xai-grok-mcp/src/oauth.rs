@@ -70,6 +70,7 @@ impl Default for LoginOpts {
             poll_interval: CREDENTIAL_POLL_INTERVAL,
             opener: None,
             on_auth_url: None,
+            on_wait: None,
         }
     }
 }
