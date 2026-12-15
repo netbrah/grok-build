@@ -1094,3 +1094,195 @@ fn the_screen_wording_says_to_press_r() {
         }
     }
 }
+
+// ---------------------------------------------------------------- failed and refused logins: late input, locks, logs
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_late_paste_after_a_failed_exchange_says_it_failed_not_already_signed_in() {
+    let mut run = start(TokenMode::Reject, |_| {}).await;
+    assert!(matches!(
+        submit_redirect(&run.state, &run.redirect("bad")).await,
+        Err(SubmitError::ExchangeFailed(_))
+    ));
+    assert!(matches!(
+        run.outcome().await,
+        LoginOutcome::ExchangeFailed(_)
+    ));
+    assert_eq!(
+        submit_redirect(&run.state, &run.redirect("again")).await,
+        Err(SubmitError::PreviouslyFailed)
+    );
+    assert_eq!(
+        run.mock.token_calls(),
+        1,
+        "the late paste exchanged nothing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_late_paste_after_a_refusal_says_it_was_cancelled_not_already_signed_in() {
+    let mut run = start(TokenMode::Accept, |_| {}).await;
+    let refusal = format!(
+        "http://127.0.0.1:{}/callback?error=access_denied&state={}",
+        run.ev.port, run.state
+    );
+    assert!(matches!(
+        submit_redirect(&run.state, &refusal).await,
+        Err(SubmitError::Denied(_))
+    ));
+    assert!(matches!(run.outcome().await, LoginOutcome::Denied(_)));
+    assert_eq!(
+        submit_redirect(&run.state, &run.redirect("again")).await,
+        Err(SubmitError::PreviouslyDenied)
+    );
+    assert_eq!(run.mock.token_calls(), 0);
+}
+
+#[test]
+fn copy_words_a_late_paste_after_a_failed_or_refused_login() {
+    use xai_grok_mcp::oauth_login::copy;
+    assert_eq!(
+        copy::FAILED_PRESS_R,
+        "That sign-in didn't work. Press r to try again."
+    );
+    assert_eq!(
+        copy::submit_error(&SubmitError::PreviouslyFailed),
+        copy::FAILED
+    );
+    assert_eq!(
+        copy::submit_error(&SubmitError::PreviouslyDenied),
+        copy::DENIED
+    );
+    assert_eq!(
+        copy::submit_error_in_tui(&SubmitError::PreviouslyFailed),
+        copy::FAILED_PRESS_R
+    );
+    assert_eq!(
+        copy::submit_error_in_tui(&SubmitError::ExchangeFailed("x".into())),
+        copy::FAILED_PRESS_R
+    );
+    assert_eq!(
+        copy::submit_error_in_tui(&SubmitError::PreviouslyDenied),
+        copy::DENIED
+    );
+    for error in [SubmitError::PreviouslyFailed, SubmitError::PreviouslyDenied] {
+        assert_ne!(copy::submit_error(&error), copy::ALREADY_SIGNED_IN);
+        assert_ne!(copy::submit_error_in_tui(&error), copy::ALREADY_SIGNED_IN);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_second_login_runs_its_own_attempt_when_the_first_one_failed() {
+    let mut run = start(TokenMode::Reject, |_| {}).await;
+    let (tx, mut rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let waits = Arc::new(AtomicUsize::new(0));
+    let mut opts = quiet_opts(tx);
+    let seen = Arc::clone(&waits);
+    opts.on_wait = Some(Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+    let (n, u) = (run.name.clone(), run.url.clone());
+    let second = tokio::spawn(async move { login_mcp_server(&n, &u, None, opts).await });
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(waits.load(Ordering::SeqCst), 1, "it waits for the first");
+    assert!(
+        rx.try_recv().is_err(),
+        "no second link while the first is open"
+    );
+
+    assert!(matches!(
+        submit_redirect(&run.state, &run.redirect("bad-code")).await,
+        Err(SubmitError::ExchangeFailed(_))
+    ));
+    assert!(matches!(
+        run.outcome().await,
+        LoginOutcome::ExchangeFailed(_)
+    ));
+    let ev2 = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+        .await
+        .expect("a failed login does not hand its result to the waiter; it gets its own link")
+        .unwrap();
+    assert_ne!(auth_url_state(&ev2.auth_url).unwrap(), run.state);
+    assert!(!run.stored_token());
+
+    assert!(cancel_login(&run.name).await);
+    assert_eq!(second.await.unwrap(), LoginOutcome::Cancelled);
+}
+
+/// Collects the fields of every tracing event on this thread.
+struct LogSink(Arc<Mutex<Vec<String>>>);
+
+struct LogFields(String);
+
+impl tracing::field::Visit for LogFields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{}={:?} ", field.name(), value));
+    }
+}
+
+impl tracing::Subscriber for LogSink {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = LogFields(String::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+#[serial]
+async fn a_failed_browser_open_never_writes_the_state_to_the_logs() {
+    xai_grok_mcp::isolate_grok_home_for_tests();
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let _installed = tracing::subscriber::set_default(LogSink(Arc::clone(&logs)));
+    let mock = spawn_mock(true, TokenMode::Accept).await;
+    let url = format!("{}/mcp", mock.base);
+    let name = "log-state-srv";
+
+    let opened = Arc::new(Mutex::new(None::<String>));
+    let mut opts = LoginOpts::default();
+    opts.timeout = Duration::from_secs(30);
+    opts.poll_interval = Duration::from_millis(50);
+    let seen = Arc::clone(&opened);
+    opts.opener = Some(Arc::new(move |link| {
+        *seen.lock().unwrap() = Some(link.to_string());
+        Err("no browser here".to_string())
+    }));
+    let (u, o) = (url.clone(), opts);
+    let login = tokio::spawn(async move { login_mcp_server(name, &u, None, o).await });
+    let link = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(link) = opened.lock().unwrap().clone() {
+                break link;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the opener ran");
+    let state = auth_url_state(&link).expect("the link carries a state");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(cancel_login(name).await);
+    assert_eq!(login.await.unwrap(), LoginOutcome::Cancelled);
+
+    let logs = logs.lock().unwrap().join("\n");
+    assert!(
+        logs.contains("Failed to open browser"),
+        "the failure is logged: {logs}"
+    );
+    assert!(!logs.contains(&state), "the state reached the logs: {logs}");
+    assert!(!logs.contains("state="), "{logs}");
+}
