@@ -11802,6 +11802,52 @@ async fn aux_side_call_matches_the_eligible_turn_tools() {
         .await;
 }
 
+/// A flat discovered tool spelled the way the model returns it: `namespace` equal
+/// to `name`. Measured live 2026-12-15 (gpt-5.4-mini, hosted bare `tool_search`
+/// with a client search pair in input: the output was `function_call crm__list`
+/// with `namespace: "crm__list"`), and the spelling `resolve_function_call`
+/// documents as rule b (tool_name.rs). Dispatch takes no search mode, so the
+/// server-after-resume case and the plain client case are the same call.
+/// Red at 54ccc9dc: both become `mcp-namespace-unresolved:crm__list`.
+#[test]
+fn execution_name_for_a_namespace_equal_to_name_is_the_flat_name() {
+    let after_client_to_server_resume =
+        super::super::turn::execution_tool_name(Some("crm__list"), "crm__list");
+    let plain_client_mode =
+        super::super::turn::execution_tool_name(Some("crm__list"), "crm__list");
+    assert_eq!(
+        (after_client_to_server_resume.as_str(), plain_client_mode.as_str()),
+        ("crm__list", "crm__list"),
+        "a call whose namespace equals its name must dispatch to the flat name"
+    );
+}
+
+/// Control for the namespace-equals-name rule: a real `mcp__<server>` namespace
+/// with a member name keeps mapping to `<server>__<member>`, a namespace that
+/// differs from the name and is not `mcp__` stays unresolved, and a call with no
+/// namespace keeps its stored name. Green at 54ccc9dc and after the fix.
+#[test]
+fn execution_name_for_a_real_mcp_namespace_with_a_member_name_is_unchanged() {
+    use super::super::turn::execution_tool_name;
+    assert_eq!(execution_tool_name(Some("mcp__crm"), "list"), "crm__list");
+    assert_eq!(execution_tool_name(Some("mcp__nope"), "list"), "nope__list");
+    assert_eq!(
+        execution_tool_name(Some("vendor__crm"), "list"),
+        "mcp-namespace-unresolved:list"
+    );
+    assert_eq!(execution_tool_name(None, "crm__list"), "crm__list");
+}
+
+/// An empty namespace is no namespace: `resolve_function_call` treats it as absent, so dispatch
+/// must run the flat name. Red at 54ccc9dc (the empty string fails the mcp__ prefix rule).
+#[test]
+fn execution_name_for_an_empty_namespace_is_the_flat_name() {
+    assert_eq!(
+        super::super::turn::execution_tool_name(Some(""), "crm__list"),
+        "crm__list"
+    );
+}
+
 #[test]
 fn intake_execution_name_is_the_catalog_key() {
     let qualified = super::super::turn::execution_tool_name(Some("mcp__crm"), "list");
