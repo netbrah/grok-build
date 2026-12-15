@@ -52,6 +52,7 @@ pub mod liveness;
 pub mod mcp_http_client;
 pub mod oauth;
 pub mod oauth_config;
+pub mod oauth_login;
 pub mod owned_clients;
 pub mod servers;
 pub mod shared_mcp_state;

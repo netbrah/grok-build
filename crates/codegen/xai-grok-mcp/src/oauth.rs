@@ -4,6 +4,10 @@ use std::sync::Arc;
 
 use tokio::sync::{Mutex, oneshot, watch};
 
+pub use crate::oauth_login::{
+    AuthUrlEvent, AuthUrlHook, BrowserOpener, LoginOpts, LoginOutcome, PasteError, PastedRedirect,
+    SubmitError, auth_url_state, parse_pasted_redirect, set_auth_url_hook, submit_redirect,
+};
 use crate::oauth_config::McpOAuthConfig;
 use crate::rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource,
@@ -15,9 +19,10 @@ const MCP_OAUTH_CLIENT_NAME: &str = "Grok";
 #[cfg(debug_assertions)]
 const CONSENT_URL_FILE_ENV: &str = "GROK_TEST_MCP_CONSENT_URL_FILE";
 
-const CREDENTIAL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+pub const CREDENTIAL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
-const BROWSER_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+/// The single deadline of one login attempt; it covers the browser callback and a pasted redirect alike.
+pub const BROWSER_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 #[cfg(unix)]
 const AUTH_LOCK_WAIT: std::time::Duration =
@@ -45,6 +50,32 @@ pub(crate) async fn discover_metadata_bounded(
                 OAUTH_DISCOVERY_TIMEOUT.as_secs()
             )))
         })
+}
+
+impl Default for LoginOpts {
+    fn default() -> Self {
+        Self {
+            timeout: BROWSER_AUTH_TIMEOUT,
+            poll_interval: CREDENTIAL_POLL_INTERVAL,
+            opener: None,
+            on_auth_url: None,
+        }
+    }
+}
+
+/// Runs one browser login for `server_name` from scratch and reports how it ended.
+///
+/// Fails closed: a discovery error or timeout is returned as [`LoginOutcome::SetupFailed`], never
+/// resolved to "this server has no OAuth". The attempt registers under its OAuth `state` so a pasted
+/// redirect ([`submit_redirect`]) and the loopback callback race for one token exchange.
+pub async fn login_mcp_server(
+    server_name: &str,
+    server_url: &str,
+    byo_config: Option<&McpOAuthConfig>,
+    opts: LoginOpts,
+) -> LoginOutcome {
+    let _ = (server_name, server_url, byo_config, opts);
+    todo!("login_mcp_server")
 }
 
 struct InFlightEntry {
