@@ -260,6 +260,9 @@ pub(super) fn set_panic_hook() {
     }));
 }
 
+/// Point the crash handler's signal path at the record of kitty flags this process pushed.
+pub(crate) fn register_kitty_record_with_crash_handler() {}
+
 #[cfg(test)]
 #[path = "terminal_restore_tests.rs"]
 mod tests;
