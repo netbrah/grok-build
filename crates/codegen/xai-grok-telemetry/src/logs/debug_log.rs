@@ -69,7 +69,8 @@ fn firehose_filter() -> EnvFilter {
     EnvFilter::new(firehose_directives())
 }
 
-// RUST_LOG-respecting filter for the GROK_LOG_FILE source: DEBUG default, honor RUST_LOG, silence sampling_log
+// RUST_LOG-respecting filter for the GROK_LOG_FILE source: DEBUG default, honor RUST_LOG, silence sampling_log,
+// keep rmcp's OAuth exchange at info
 // This preserves GROK_LOG_FILE back-compat
 fn default_file_filter() -> EnvFilter {
     EnvFilter::builder()
@@ -77,6 +78,13 @@ fn default_file_filter() -> EnvFilter {
         .from_env_lossy()
         .add_directive(
             "sampling_log=off"
+                .parse()
+                .expect("static directive is valid"),
+        )
+        // rmcp logs the authorization code at debug in its OAuth exchange; a RUST_LOG that asks for
+        // more cannot reopen it.
+        .add_directive(
+            "rmcp::transport::auth=info"
                 .parse()
                 .expect("static directive is valid"),
         )
