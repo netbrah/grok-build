@@ -212,6 +212,21 @@ impl SessionActor {
         );
         Ok(())
     }
+    /// Handle a pasted OAuth redirect from the client (x.ai/mcp/auth_submit).
+    ///
+    /// The pending login is found by the redirect's `state`; `server_name` only has to be an OAuth-capable server of this session.
+    /// Returns after the token exchange; the `auth_trigger` call that started the login reconnects the server.
+    pub(super) async fn handle_mcp_auth_submit(
+        &self,
+        server_name: &str,
+        redirect_url: &str,
+    ) -> Result<(), crate::extensions::mcp::McpAuthSubmitError> {
+        {
+            let state = self.mcp_state.lock().await;
+            crate::extensions::mcp::check_auth_submit_server(&state.configs, server_name)?;
+        }
+        crate::extensions::mcp::submit_pasted_redirect(redirect_url).await
+    }
     /// `replacing` is the slot as the caller saw it; the install lands only if the slot still holds exactly that.
     async fn rebuild_http_client_with_oauth(
         &self,

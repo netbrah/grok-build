@@ -739,6 +739,12 @@ pub enum SessionCommand {
         server_name: String,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
+    McpAuthSubmit {
+        server_name: String,
+        /// Carries the authorization code and state: never log it.
+        redirect_url: String,
+        respond_to: oneshot::Sender<Result<(), crate::extensions::mcp::McpAuthSubmitError>>,
+    },
     RetryAuthRequiredServers {
         respond_to: oneshot::Sender<()>,
     },

@@ -752,6 +752,30 @@ impl SessionHandle {
         rx.await
             .unwrap_or_else(|_| Err("session closed".to_string()))
     }
+    /// Feed a pasted OAuth redirect (`x.ai/mcp/auth_submit`) to the pending login it belongs to.
+    pub(crate) async fn mcp_auth_submit(
+        &self,
+        server_name: String,
+        redirect_url: String,
+    ) -> Result<(), crate::extensions::mcp::McpAuthSubmitError> {
+        let closed = || crate::extensions::mcp::McpAuthSubmitError {
+            kind: crate::extensions::mcp::McpAuthSubmitErrorKind::Other,
+            message: "session closed".to_string(),
+        };
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::McpAuthSubmit {
+                server_name,
+                redirect_url,
+                respond_to: tx,
+            })
+            .is_err()
+        {
+            return Err(closed());
+        }
+        rx.await.unwrap_or_else(|_| Err(closed()))
+    }
     /// Emit a PluginUpdatesInstalled notification to the session.
     /// Fire-and-forget; no response expected.
     pub(crate) async fn notify_plugin_updates(&self, updates: Vec<(String, String, String)>) {
