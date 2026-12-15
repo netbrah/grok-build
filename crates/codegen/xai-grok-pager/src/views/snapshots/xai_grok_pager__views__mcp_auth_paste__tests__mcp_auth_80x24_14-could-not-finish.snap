@@ -7,7 +7,7 @@ expression: text
 │──────────────────────────────────────────────────────────────────────────────│
 │   Sign in to docs                                                            │
 │                                                                              │
-│   ✗ Couldn't finish signing in. Press r to try again.                        │
+│   ✗ That sign-in didn't work. Press r to try again.                          │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -18,5 +18,5 @@ expression: text
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                   l show link  |  r new link  |  esc close                   │
+│                 r new link  |  l show details  |  esc close                  │
 └──────────────────────────────────────────────────────────────────────────────┘

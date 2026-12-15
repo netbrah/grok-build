@@ -7,8 +7,8 @@ expression: text
 │──────────────────────────────────────────────────────────────────────────────│
 │   Sign in to docs                                          expires in 9:41   │
 │                                                                              │
-│   1. Sign in, in your browser (open the link below if it didn't open).       │
-│   2. It shows an error like "This site can't be reached". That's normal.     │
+│   1. Sign in using the browser window that opened.                           │
+│   2. You'll see "This site can't be reached". Normal, nothing broke.         │
 │   3. Copy the whole address from your browser's address bar.                 │
 │   4. Paste it here and press Enter.                                          │
 │   No browser here? Press c to copy the link, or l to see it.                 │

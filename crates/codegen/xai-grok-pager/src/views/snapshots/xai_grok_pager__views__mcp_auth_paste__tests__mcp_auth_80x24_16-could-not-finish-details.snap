@@ -13,10 +13,10 @@ expression: text
 │   read%20write%20offline_access&state=s1-0123456789abcdef&code_challenge=Z   │
 │   q3x1yV0b7mN4kP2rT8wE6uI9oA5sD1fG3hJ7kL0&code_challenge_method=S256         │
 │   Details: token endpoint returned 400 invalid_grant                         │
-│   Press l to hide the link.                                                  │
 │                                                                              │
-│   ✗ Couldn't finish signing in. Press r to try again.                        │
+│   ✗ That sign-in didn't work. Press r to try again.                          │
 │                                                                              │
 │                                                                              │
-│                   l hide link  |  r new link  |  esc close                   │
+│                                                                              │
+│                 r new link  |  l hide details  |  esc close                  │
 └──────────────────────────────────────────────────────────────────────────────┘
