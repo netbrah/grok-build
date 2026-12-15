@@ -276,16 +276,20 @@ pub(crate) async fn authenticate_mcp_server_dedup(
     )
     .await;
     #[cfg(not(unix))]
-    let result = run_browser_auth_flow(
-        server_name,
-        server_url,
-        auth_manager,
-        byo_config,
-        None,
-        !force,
-        &crate::oauth_login::begin_attempt(server_name, BROWSER_AUTH_TIMEOUT),
-    )
-    .await;
+    let result = {
+        // Only the unix login lock waits on the epoch; without it there is nothing here to compare.
+        let _ = epoch;
+        run_browser_auth_flow(
+            server_name,
+            server_url,
+            auth_manager,
+            byo_config,
+            None,
+            !force,
+            &crate::oauth_login::begin_attempt(server_name, BROWSER_AUTH_TIMEOUT),
+        )
+        .await
+    };
 
     let _ = tx.send(Some(result.clone()));
     let mut in_flight = IN_FLIGHT_AUTH.lock().await;
