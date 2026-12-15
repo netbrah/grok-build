@@ -106,6 +106,25 @@ pub type AcpAgentGatewaySender = AcpGatewaySender<acp::AgentSide>;
 pub type AcpClientGatewayReceiver = AcpGatewayReceiver<acp::ClientSide, acp::ClientSideConnection>;
 pub type AcpClientGatewaySender = AcpGatewaySender<acp::ClientSide>;
 
+/// Extension methods whose params carry OAuth secrets: x.ai/mcp/auth_submit carries the pasted redirect
+/// (authorization code and state), x.ai/mcp/auth_url the authorize URL (state). Their params never reach a
+/// log line at any level; only the method name does.
+pub const SENSITIVE_EXT_METHODS: &[&str] = &["x.ai/mcp/auth_submit", "x.ai/mcp/auth_url"];
+
+pub fn is_sensitive_ext_method(method: &str) -> bool {
+    SENSITIVE_EXT_METHODS.contains(&method)
+}
+
+/// Whether to trace an ext request or notification's params (and its response). A sensitive method gets one
+/// line with its name instead.
+fn ext_trace(method: &str, tracing: bool) -> bool {
+    if tracing && is_sensitive_ext_method(method) {
+        tracing::debug!(method, "ext call (params redacted)");
+        return false;
+    }
+    tracing
+}
+
 fn before_request<T: AcpRequest>(args: &AcpArgs<T>, tracing: bool) -> Option<String> {
     tracing.then(|| {
         let method = crate::common::compact_json(&args.method_name());
@@ -555,6 +574,130 @@ mod tests {
                 acp::TextContent::new(marker),
             ))),
         )
+    }
+
+    /// Captures every field of every event and span at every level, as text.
+    #[derive(Clone, Default)]
+    struct CaptureAll(std::sync::Arc<std::sync::Mutex<String>>);
+
+    struct Rec(std::sync::Arc<std::sync::Mutex<String>>);
+
+    impl tracing::field::Visit for Rec {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0.lock().unwrap(), "{}={value:?} ", field.name());
+        }
+    }
+
+    impl tracing::Subscriber for CaptureAll {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
+        fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            attrs.record(&mut Rec(self.0.clone()));
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+            values.record(&mut Rec(self.0.clone()));
+        }
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut Rec(self.0.clone()));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    struct EchoClient;
+
+    #[async_trait::async_trait(?Send)]
+    impl acp::Client for EchoClient {
+        async fn request_permission(
+            &self,
+            _: acp::RequestPermissionRequest,
+        ) -> acp::Result<acp::RequestPermissionResponse> {
+            unimplemented!()
+        }
+        async fn session_notification(&self, _: acp::SessionNotification) -> acp::Result<()> {
+            Ok(())
+        }
+        async fn ext_method(&self, args: acp::ExtRequest) -> acp::Result<acp::ExtResponse> {
+            // Echo the params back, so the response would leak too if it were traced.
+            Ok(acp::ExtResponse::new(args.params))
+        }
+        async fn ext_notification(&self, _: acp::ExtNotification) -> acp::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn raw(v: serde_json::Value) -> std::sync::Arc<serde_json::value::RawValue> {
+        serde_json::value::to_raw_value(&v).unwrap().into()
+    }
+
+    /// The OAuth code and state in x.ai/mcp/auth_submit (and the state in x.ai/mcp/auth_url) never reach a log
+    /// line at any level, trace through error; an ordinary ext call's params still do (the capture works).
+    #[tokio::test]
+    async fn oauth_code_and_state_never_reach_logs_at_any_level() {
+        let capture = CaptureAll::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                use acp::Client as _;
+                let (sender, receiver) = acp_gateway::<acp::AgentSide, _>(EchoClient);
+                let sender = sender.with_tracing(true);
+                tokio::task::spawn_local(receiver.with_tracing(true).run());
+
+                let submit = serde_json::json!({
+                    "sessionId": "s",
+                    "serverName": "docs",
+                    "redirectUrl": "http://127.0.0.1:41234/callback?code=CODE-7f3a91&state=STATE-c0ffee",
+                });
+                let echoed = sender
+                    .ext_method(acp::ExtRequest::new("x.ai/mcp/auth_submit", raw(submit)))
+                    .await
+                    .expect("auth_submit answered");
+                assert!(echoed.0.get().contains("CODE-7f3a91"), "the call itself still carries the code");
+                sender
+                    .ext_notification(acp::ExtNotification::new(
+                        "x.ai/mcp/auth_url",
+                        raw(serde_json::json!({
+                            "authorizeUrl": "https://mcp.example.com/authorize?state=STATE-c0ffee"
+                        })),
+                    ))
+                    .await
+                    .unwrap();
+                sender
+                    .ext_method(acp::ExtRequest::new(
+                        "x.ai/mcp/list",
+                        raw(serde_json::json!({"marker": "CONTROL-MARKER"})),
+                    ))
+                    .await
+                    .unwrap();
+                // Let the spawned notification handler finish.
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+            })
+            .await;
+        let logs = capture.0.lock().unwrap().clone();
+        assert!(logs.contains("CONTROL-MARKER"), "capture saw nothing: {logs}");
+        for secret in ["CODE-7f3a91", "STATE-c0ffee"] {
+            assert!(!logs.contains(secret), "{secret} reached the logs: {logs}");
+        }
+        assert!(logs.contains("x.ai/mcp/auth_submit"), "the method name is still logged: {logs}");
+    }
+
+    #[test]
+    fn sensitive_ext_methods_are_the_oauth_ones() {
+        assert!(is_sensitive_ext_method("x.ai/mcp/auth_submit"));
+        assert!(is_sensitive_ext_method("x.ai/mcp/auth_url"));
+        assert!(!is_sensitive_ext_method("x.ai/mcp/auth_trigger"));
+        assert!(!ext_trace("x.ai/mcp/auth_submit", true));
+        assert!(ext_trace("x.ai/mcp/list", true));
+        assert!(!ext_trace("x.ai/mcp/list", false));
     }
 
     /// Regression: draining completion receivers preserves notification ordering.
