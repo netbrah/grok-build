@@ -574,9 +574,9 @@ pub(super) fn handle_mcp_auth_trigger_done(
                 let msg = if e.starts_with("To authenticate") {
                     format!("{server_name}: {e}")
                 } else if e.contains(&server_name) {
-                    format!("Auth failed: {e}")
+                    format!("✗ Auth failed: {e}")
                 } else {
-                    format!("{server_name} auth failed: {e}")
+                    format!("✗ {server_name} auth failed: {e}")
                 };
                 if !form_shows_result {
                     modal.modal_message =
