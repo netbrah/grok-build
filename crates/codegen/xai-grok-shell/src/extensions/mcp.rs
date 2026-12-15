@@ -4099,15 +4099,67 @@ mod tests {
     }
 
     #[test]
-    fn trigger_failure_reads_the_login_outcome_words() {
+    fn trigger_failure_reads_the_typed_login_outcome() {
+        use xai_grok_mcp::oauth_login::LoginOutcome;
+        let t = |login: Option<LoginOutcome>, message: &str| {
+            classify_auth_trigger_failure(AuthTriggerError { login, message: message.into() }, None, 0)
+        };
+        assert_eq!(t(Some(LoginOutcome::Cancelled), "stopped"), McpAuthTriggerFailure::Cancelled);
+        assert!(matches!(t(Some(LoginOutcome::Expired), "late"), McpAuthTriggerFailure::Expired(_)));
+        assert!(matches!(t(Some(LoginOutcome::Denied("no".into())), "refused"), McpAuthTriggerFailure::Failed(_)));
+        // The words alone decide nothing any more.
+        assert!(matches!(t(None, login_copy::CANCELLED), McpAuthTriggerFailure::Failed(_)));
+        assert!(matches!(t(None, login_copy::EXPIRED), McpAuthTriggerFailure::Failed(_)));
+    }
+
+    #[test]
+    fn every_submit_error_has_one_kind() {
+        use xai_grok_mcp::oauth::SubmitError as E;
+        use McpAuthSubmitErrorKind as K;
+        for (e, k) in [
+            (E::UnknownState, K::UnknownAttempt),
+            (E::StateMismatch, K::UnknownAttempt),
+            (E::Malformed("x".into()), K::InvalidRedirect),
+            (E::AlreadyCompleted, K::AlreadyCompleted),
+            (E::Expired, K::Expired),
+            (E::Denied("x".into()), K::Denied),
+            (E::ExchangeFailed("x".into()), K::ExchangeFailed),
+            (E::PreviouslyFailed, K::ExchangeFailed),
+            (E::PreviouslyDenied, K::Denied),
+            (E::InProgress, K::InProgress),
+        ] {
+            assert_eq!(submit_error_kind(&e), k, "{e:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_submit_cleans_a_quoted_paste_like_the_cli() {
+        let url = "http://127.0.0.1:41234/callback?code=c&state=nobody-waits";
+        for paste in [
+            format!("\"{url}\""),
+            format!("<{url}>"),
+            format!("`{url}`"),
+            format!("\u{1b}[200~{url}\u{1b}[201~"),
+        ] {
+            let err = submit_pasted_redirect(&paste).await.unwrap_err();
+            assert_eq!(err.kind, McpAuthSubmitErrorKind::UnknownAttempt, "{paste:?}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn a_login_wait_reaches_subscribers_as_auth_waiting() {
+        let mut rx = subscribe_auth_wait_events();
+        on_login_wait("wait-hook-test-server");
+        let mut got = Vec::new();
+        while let Ok(server) = rx.try_recv() {
+            got.push(server);
+        }
+        assert!(got.iter().any(|s| s == "wait-hook-test-server"), "{got:?}");
+        assert_eq!(mcp_methods::AUTH_WAITING, "x.ai/mcp/auth_waiting");
         assert_eq!(
-            classify_auth_trigger_failure(login_copy::CANCELLED.into(), None, 0),
-            McpAuthTriggerFailure::Cancelled
+            serde_json::to_value(auth_waiting_notification("s", "docs")).unwrap(),
+            serde_json::json!({"sessionId": "s", "serverName": "docs"})
         );
-        assert!(matches!(
-            classify_auth_trigger_failure(login_copy::EXPIRED.into(), None, 0),
-            McpAuthTriggerFailure::Expired(_)
-        ));
     }
 
     #[tokio::test]

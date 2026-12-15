@@ -718,6 +718,25 @@
     }
 
     #[test]
+    fn mcp_auth_waiting_says_another_sign_in_is_running() {
+        let notif = acp_fixtures::ext_notification(
+            "x.ai/mcp/auth_waiting",
+            &serde_json::json!({"sessionId": "sess-1", "serverName": "docs"}),
+        );
+        let mut app = make_app_with_agent("sess-1");
+        assert!(!handle_ext_notification(&notif, &mut app), "modal closed");
+        app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = Some(
+            crate::views::extensions_modal::ExtensionsModalState::new(
+                crate::views::extensions_modal::ExtensionsTab::McpServers,
+            ),
+        );
+        assert!(handle_ext_notification(&notif, &mut app));
+        let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+        assert_eq!(modal.pending_action.as_deref(), Some(crate::views::mcp_auth_paste::WAITING_LABEL));
+        assert_eq!(crate::views::mcp_auth_paste::WAITING_LABEL, "waiting for another sign-in…");
+    }
+
+    #[test]
     fn mcp_auth_url_for_another_session_or_a_closed_modal_is_dropped() {
         let mut app = make_app_with_agent("sess-1");
         assert!(!handle_ext_notification(&mcp_auth_url_notif("sess-1"), &mut app), "modal closed");
