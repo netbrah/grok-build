@@ -84,6 +84,27 @@ fn function_call_namespace_survives_capture_storage_and_replay() {
     }
 }
 
+/// A call whose namespace equals its name replays with that namespace verbatim.
+/// Dispatch normalizes the namespace at execution only (`execution_tool_name`); dropping it on replay
+/// is a 400 "Missing namespace" (lab probe inj_t3b_namespace_dropped, input[5].namespace).
+#[test]
+fn function_call_with_namespace_equal_to_name_replays_the_namespace() {
+    let call: ToolCall = serde_json::from_value(serde_json::json!({
+        "id": "call_flat", "name": "crm__list", "arguments": "{}", "namespace": "crm__list"
+    }))
+    .unwrap();
+    assert_eq!(call.namespace.as_deref(), Some("crm__list"));
+    let request = ConversationRequest::from_items(vec![
+        ConversationItem::assistant_tool_calls(vec![call]),
+        ConversationItem::tool_result("call_flat", "ok"),
+    ]);
+    let encoded: rs::CreateResponse = (&request).into();
+    let body = serde_json::to_value(encoded).unwrap();
+    assert_eq!(body["input"][0]["type"], "function_call");
+    assert_eq!(body["input"][0]["name"], "crm__list");
+    assert_eq!(body["input"][0]["namespace"], "crm__list");
+}
+
 #[test]
 fn old_stored_function_call_does_not_infer_namespace_from_name() {
     let old = serde_json::json!({"id": "old_call", "name": "a__b", "arguments": "{}"});
