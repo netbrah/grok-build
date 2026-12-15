@@ -452,3 +452,34 @@ async fn the_command_line_has_no_key_to_press_and_never_says_to() {
         assert!(!out.contains("Press") && !out.contains("press r"), "{out}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_successful_login_says_press_exactly_once_in_the_next_step_hint() {
+    let mut cli = start(TokenMode::Accept, Duration::from_secs(30)).await;
+    let redirect = cli.redirect("code-cli-hint").await;
+    cli.type_line(&redirect).await;
+    assert!(matches!(cli.finish().await, LoginOutcome::Success { .. }));
+
+    let out = cli.out.text();
+    assert!(!out.contains("Press"), "{out}");
+    // The banner's step 4 says "press Enter"; everything after the banner is the outcome.
+    let after_banner: Vec<&str> = out
+        .lines()
+        .skip_while(|l| !l.starts_with("This link works"))
+        .skip(1)
+        .collect();
+    let presses: Vec<&str> = after_banner
+        .iter()
+        .copied()
+        .filter(|l| l.to_lowercase().contains("press"))
+        .collect();
+    assert_eq!(
+        presses,
+        vec![format!(
+            "Next: press r in /mcps, or run `grok mcp doctor {}`.",
+            cli.name
+        )],
+        "{out}"
+    );
+}
