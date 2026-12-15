@@ -19,7 +19,7 @@ use crate::theme::Theme;
 pub use xai_grok_shell::extensions::mcp::McpAuthSubmitErrorKind;
 
 /// The row-level note when an attempt expires with the box hidden or closed.
-pub const EXPIRED_MESSAGE: &str = "sign-in took too long. Press i to try again.";
+pub const EXPIRED_MESSAGE: &str = "That took too long. Press i to try again.";
 
 /// The row while the login waits for another sign-in to the same server (x.ai/mcp/auth_waiting).
 pub const WAITING_LABEL: &str = "waiting for another sign-in…";
@@ -81,9 +81,9 @@ pub fn result_line(
     match result {
         Ok(O::Authenticated { .. }) => Some((true, format!("Connected ✓ {server_name}"))),
         Ok(O::Expired) => Some((false, format!("{server_name}: {EXPIRED_MESSAGE}"))),
-        Ok(O::Cancelled) => Some((false, format!("{server_name}: sign-in was cancelled. Press i to try again."))),
+        Ok(O::Cancelled) => Some((false, format!("{server_name}: Sign-in was cancelled. Press i to try again."))),
         Ok(O::SetupRequired(_)) => None,
-        Err(_) => Some((false, format!("{server_name}: couldn't finish signing in. Press i to try again."))),
+        Err(_) => Some((false, format!("{server_name}: That sign-in didn't work. Press i to try again."))),
     }
 }
 
@@ -1158,8 +1158,8 @@ mod tests {
         assert_eq!(result_line("docs", &Ok(O::Expired)), Some((false, format!("docs: {EXPIRED_MESSAGE}"))));
         let (ok, line) = result_line("docs", &Err("token endpoint returned 400 invalid_grant".into())).unwrap();
         assert!(!ok);
-        assert_eq!(line, "docs: couldn't finish signing in. Press i to try again.");
-        assert_eq!(result_line("docs", &Ok(O::Cancelled)), Some((false, "docs: sign-in was cancelled. Press i to try again.".to_string())));
+        assert_eq!(line, "docs: That sign-in didn't work. Press i to try again.");
+        assert_eq!(result_line("docs", &Ok(O::Cancelled)), Some((false, "docs: Sign-in was cancelled. Press i to try again.".to_string())));
     }
 
     #[test]
