@@ -47,6 +47,7 @@ fn test_actor_inner(
         SessionPersistence {
             legacy_sync_generation: None,
             unpersisted_native_form_latch: None,
+            persisted_search_route: None,
             info,
             storage,
             pending_notification: None,
