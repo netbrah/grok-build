@@ -763,6 +763,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 agent_id: id,
                 session_id,
                 server_name,
+                attempt: None,
             }]
         }
         Action::McpAuthSubmit {

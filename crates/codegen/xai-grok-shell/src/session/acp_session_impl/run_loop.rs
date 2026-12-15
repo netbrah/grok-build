@@ -2005,6 +2005,7 @@ pub(super) async fn run_session(
                             let cancel = crate::extensions::mcp::register_auth_cancel(
                                 session.session_info.id.0.as_ref(),
                                 &server_name,
+                                attempt_id,
                             );
                             tokio::task::spawn_local(async move {
                                 let result = crate::extensions::mcp::run_cancellable(
@@ -2016,7 +2017,7 @@ pub(super) async fn run_session(
                                 let _ = respond_to.send(result);
                             });
                         }
-                        SessionCommand::McpAuthCancel { server_name, respond_to } => {
+                        SessionCommand::McpAuthCancel { server_name, attempt_id, respond_to } => {
                             let session_id = session.session_info.id.0.to_string();
                             tokio::task::spawn_local(async move {
                                 // The login's own stop: closes the latch and the listener, and never
@@ -2026,7 +2027,7 @@ pub(super) async fn run_session(
                                 // Before an attempt registers (discovery, registration) there is nothing
                                 // for cancel_login to stop and no exchange to protect: drop the trigger.
                                 let dropped = !found
-                                    && crate::extensions::mcp::cancel_auth(&session_id, &server_name);
+                                    && crate::extensions::mcp::cancel_auth(&session_id, &server_name, attempt_id);
                                 let _ = respond_to.send(found || dropped);
                             });
                         }
