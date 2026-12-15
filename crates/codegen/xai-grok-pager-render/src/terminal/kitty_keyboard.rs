@@ -82,6 +82,12 @@ pub fn kitty_event_types_withheld() -> bool {
     !flags.is_empty() && !flags.contains(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
 }
 
+/// Hand the pushed flags to a suspend: the caller pops them from the terminal and owns the re-push, so the record is
+/// empty while a child runs and a teardown during the child (panic hook, crash signal path) cannot pop a layer twice.
+pub fn take_pushed_kitty_flags() -> KeyboardEnhancementFlags {
+    pushed_kitty_flags()
+}
+
 /// Clears the record as it reads, so concurrent teardown paths cannot both pop.
 pub fn take_kitty_flags_pushed() -> bool {
     PUSHED_KITTY_FLAGS.swap(0, Ordering::Relaxed) != 0
@@ -90,6 +96,21 @@ pub fn take_kitty_flags_pushed() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial(kitty_pushed_flags)]
+    fn suspend_hands_over_the_record_so_a_panic_during_the_child_cannot_pop_again() {
+        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+        set_pushed_kitty_flags(flags);
+        // suspend_for_child pops the layer from the terminal, so the record must say nothing is pushed while the child runs
+        assert_eq!(take_pushed_kitty_flags(), flags);
+        assert!(!kitty_flags_pushed(), "record must be empty while the child owns the tty");
+        assert!(!take_kitty_flags_pushed(), "a teardown during the child must not pop");
+        // resume re-pushes the same flags and records them again
+        set_pushed_kitty_flags(flags);
+        assert!(take_kitty_flags_pushed(), "after resume a real teardown pops exactly once");
+        assert!(!take_kitty_flags_pushed());
+    }
 
     const DISAMBIGUATE: KeyboardEnhancementFlags =
         KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;

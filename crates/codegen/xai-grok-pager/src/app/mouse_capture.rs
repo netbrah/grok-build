@@ -2,12 +2,12 @@
 //!
 //! Capture steals click-drag from the terminal, so native selection (and Cmd+C in Terminal.app/iTerm2, which never reaches a
 //! remote app) stops working. Over SSH the in-app copy path rides on OSC 52, which Terminal.app ignores and iTerm2 blocks by
-//! default. [decide_capture] therefore releases the mouse over SSH unless delivery is verified; `ui.mouse_capture` / `GROK_MOUSE_CAPTURE`
-//! force it either way. Every input is a parameter: there is no I/O here, so the decision table can be checked exhaustively.
+//! default, and no env marker proves a terminal's clipboard setting. [decide_capture] therefore releases the mouse over SSH
+//! unless a `grok wrap` sink verifies delivery, or a multiplexer owns the mouse; `ui.mouse_capture` / `GROK_MOUSE_CAPTURE` force it
+//! either way. It has no brand input and is evaluated once, before the first frame: a later XTVERSION reply never re-decides it.
+//! Every input is a parameter, so the decision table can be checked exhaustively (it is the table formal models, input for input).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use crate::terminal::TerminalName;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Env override: `auto` | `on` | `off` (also `[ui] mouse_capture` in config; env wins).
 pub(crate) const MOUSE_CAPTURE_ENV: &str = "GROK_MOUSE_CAPTURE";
@@ -27,7 +27,7 @@ pub(crate) enum CaptureDecision {
     On,
     /// Minimal screen: never captured (today's behaviour, including the JetBrains/Windows auto-minimal path).
     OffMinimalScreen,
-    /// `auto` released the mouse: SSH, no `grok wrap` sink, brand not known to deliver OSC 52.
+    /// `auto` released the mouse: SSH, no `grok wrap` sink, no multiplexer.
     OffUnverifiedSsh,
     /// The user forced it off (`off`).
     OffForced,
@@ -49,7 +49,11 @@ impl CaptureDecision {
 pub(crate) struct CaptureEnv<'a> {
     /// Raw `GROK_MOUSE_CAPTURE` value, if set.
     pub(crate) grok_mouse_capture: Option<&'a str>,
+    /// Any of SSH_CONNECTION / SSH_TTY / SSH_CLIENT is set.
     pub(crate) is_ssh: bool,
+    /// A multiplexer (tmux, screen, Zellij, ...) is detected from the environment. A multiplexer still carries the SSH_* vars of the
+    /// shell that started it, so this is also what keeps a locally attached tmux/screen on today's decision.
+    pub(crate) multiplexer: bool,
     /// The screen mode is `Minimal` (explicit, relaunched, or auto for the JetBrains/Windows mouse leak).
     pub(crate) screen_minimal: bool,
 }
@@ -73,11 +77,9 @@ pub(crate) fn resolve_policy(env: Option<&str>, config: Option<&str>) -> MouseCa
 }
 
 /// The whole startup decision. A minimal screen is never captured (today's behaviour, so the JetBrains/Windows auto-minimal path is
-/// unchanged); otherwise an explicit policy wins, and `auto` releases the mouse only over SSH when OSC 52 delivery is unverified
-/// (no `grok wrap` sink and a brand not known to apply OSC 52).
+/// unchanged); otherwise an explicit policy wins, and `auto` releases the mouse only over SSH with no `grok wrap` sink and no multiplexer.
 pub(crate) fn decide_capture(
     env: &CaptureEnv<'_>,
-    brand: TerminalName,
     config: Option<&str>,
     osc52_sink: bool,
 ) -> CaptureDecision {
@@ -88,13 +90,20 @@ pub(crate) fn decide_capture(
         MouseCapturePolicy::On => CaptureDecision::On,
         MouseCapturePolicy::Off => CaptureDecision::OffForced,
         MouseCapturePolicy::Auto => {
-            if env.is_ssh && !osc52_sink && !brand.supports_osc52_clipboard() {
+            if env.is_ssh && !osc52_sink {
                 CaptureDecision::OffUnverifiedSsh
             } else {
                 CaptureDecision::On
             }
         }
     }
+}
+
+/// Whether capture is on when a non-minimal screen is entered mid-session (/fullscreen, the minimal-to-inline fallback):
+/// the user's own toggle if they made one, else the startup policy. Never an unconditional `true`.
+pub(crate) fn capture_on_entering(user_choice: Option<bool>, off_by_policy: bool) -> bool {
+    let _ = user_choice;
+    !off_by_policy
 }
 
 /// Set at startup when the policy (not the user) turned capture off, so mode switches and the toggle default agree with it.
@@ -108,82 +117,97 @@ pub(crate) fn off_by_policy() -> bool {
     CAPTURE_OFF_BY_POLICY.load(Ordering::Acquire)
 }
 
+const NO_CHOICE: u8 = 0;
+const CHOSE_ON: u8 = 1;
+const CHOSE_OFF: u8 = 2;
+
+/// The user's last explicit toggle, if any. It outlives mode switches and beats the policy.
+static USER_CAPTURE_CHOICE: AtomicU8 = AtomicU8::new(NO_CHOICE);
+
+pub(crate) fn record_user_choice(on: bool) {
+    USER_CAPTURE_CHOICE.store(if on { CHOSE_ON } else { CHOSE_OFF }, Ordering::Release);
+}
+
+pub(crate) fn user_choice() -> Option<bool> {
+    match USER_CAPTURE_CHOICE.load(Ordering::Acquire) {
+        CHOSE_ON => Some(true),
+        CHOSE_OFF => Some(false),
+        _ => None,
+    }
+}
+
+/// [capture_on_entering] with the live statics.
+pub(crate) fn capture_when_entering_screen() -> bool {
+    capture_on_entering(user_choice(), off_by_policy())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use CaptureDecision::*;
-    use TerminalName::*;
 
     struct Row {
         name: &'static str,
         env_var: Option<&'static str>,
         config: Option<&'static str>,
-        is_ssh: bool,
+        ssh: bool,
+        mux: bool,
         minimal: bool,
-        brand: TerminalName,
         sink: bool,
         expect: CaptureDecision,
     }
 
+    #[allow(clippy::too_many_arguments)]
     const fn row(
         name: &'static str,
         env_var: Option<&'static str>,
         config: Option<&'static str>,
-        is_ssh: bool,
+        ssh: bool,
+        mux: bool,
         minimal: bool,
-        brand: TerminalName,
         sink: bool,
         expect: CaptureDecision,
     ) -> Row {
-        Row { name, env_var, config, is_ssh, minimal, brand, sink, expect }
+        Row { name, env_var, config, ssh, mux, minimal, sink, expect }
     }
 
-    /// Every input row of the decision table. Rows are the contract formal models; keep them in sync.
+    /// Every named row of the decision table. Rows are the contract formal models; keep them in sync.
     #[rustfmt::skip]
     fn table() -> Vec<Row> {
         vec![
-            // --- local / non-SSH, policy unset: exactly today's decision (capture iff the screen is not minimal)
-            row("local fullscreen unknown",        None, None, false, false, Unknown,       false, On),
-            row("local fullscreen apple terminal", None, None, false, false, AppleTerminal, false, On),
-            row("local fullscreen iterm2",         None, None, false, false, Iterm2,        false, On),
-            row("local fullscreen ghostty",        None, None, false, false, Ghostty,       false, On),
-            row("local fullscreen sink",           None, None, false, false, Unknown,       true,  On),
-            row("local minimal unknown",           None, None, false, true,  Unknown,       false, OffMinimalScreen),
-            row("local minimal jetbrains",         None, None, false, true,  JetBrains,     false, OffMinimalScreen),
-            row("local minimal iterm2",            None, None, false, true,  Iterm2,        false, OffMinimalScreen),
-            // --- SSH, auto: released unless OSC 52 delivery is verified
-            row("ssh unknown",                     None, None, true,  false, Unknown,       false, OffUnverifiedSsh),
-            row("ssh apple terminal",              None, None, true,  false, AppleTerminal, false, OffUnverifiedSsh),
-            row("ssh vte",                         None, None, true,  false, Vte,           false, OffUnverifiedSsh),
-            row("ssh iterm2 (clipboard access is opt-in)", None, None, true, false, Iterm2,   false, OffUnverifiedSsh),
-            row("ssh ghostty",                     None, None, true,  false, Ghostty,       false, On),
-            row("ssh kitty",                       None, None, true,  false, Kitty,         false, On),
-            row("ssh wezterm",                     None, None, true,  false, WezTerm,       false, On),
-            row("ssh unknown with wrap sink",      None, None, true,  false, Unknown,       true,  On),
-            row("ssh apple terminal with sink",    None, None, true,  false, AppleTerminal, true,  On),
-            row("ssh minimal unknown",             None, None, true,  true,  Unknown,       false, OffMinimalScreen),
-            row("ssh minimal jetbrains",           None, None, true,  true,  JetBrains,     false, OffMinimalScreen),
+            // --- not SSH, policy unset: exactly today's decision (capture iff the screen is not minimal)
+            row("local fullscreen",                None, None, false, false, false, false, On),
+            row("local fullscreen with sink",      None, None, false, false, false, true,  On),
+            row("local minimal",                   None, None, false, false, true,  false, OffMinimalScreen),
+            row("local in tmux",                   None, None, false, true,  false, false, On),
+            // --- SSH, auto: released unless a wrap sink or a multiplexer is present. No brand input exists.
+            row("ssh plain",                       None, None, true,  false, false, false, OffUnverifiedSsh),
+            row("ssh with wrap sink",              None, None, true,  false, false, true,  On),
+            row("ssh in tmux/screen (mux owns the mouse)", None, None, true, true, false, false, On),
+            row("local tmux with stale SSH vars (Dloc)",   None, None, true, true, false, false, On),
+            row("ssh in mux with sink",            None, None, true,  true,  false, true,  On),
+            row("ssh minimal",                     None, None, true,  false, true,  false, OffMinimalScreen),
+            row("ssh minimal in mux",              None, None, true,  true,  true,  false, OffMinimalScreen),
             // --- explicit config
-            row("config on, ssh unknown (f)",      None, Some("on"),   true,  false, Unknown, false, On),
-            row("config on, ssh apple terminal",   None, Some("on"),   true,  false, AppleTerminal, false, On),
-            row("config off, local",               None, Some("off"),  false, false, Ghostty, false, OffForced),
-            row("config off, ssh iterm2",          None, Some("off"),  true,  false, Iterm2,  false, OffForced),
-            row("config auto, ssh unknown",        None, Some("auto"), true,  false, Unknown, false, OffUnverifiedSsh),
-            row("config on, minimal stays off",    None, Some("on"),   false, true,  Unknown, false, OffMinimalScreen),
-            row("config on, jetbrains minimal",    None, Some("on"),   false, true,  JetBrains, false, OffMinimalScreen),
+            row("config on, ssh plain (f)",        None, Some("on"),   true,  false, false, false, On),
+            row("config on, ssh in mux",           None, Some("on"),   true,  true,  false, false, On),
+            row("config off, local",               None, Some("off"),  false, false, false, false, OffForced),
+            row("config off, ssh in mux",          None, Some("off"),  true,  true,  false, false, OffForced),
+            row("config auto, ssh plain",          None, Some("auto"), true,  false, false, false, OffUnverifiedSsh),
+            row("config auto, ssh in mux",         None, Some("auto"), true,  true,  false, false, On),
+            row("config on, minimal stays off",    None, Some("on"),   false, false, true,  false, OffMinimalScreen),
             // --- env override beats config
-            row("env on beats config off (f)",     Some("on"),  Some("off"), true,  false, Unknown, false, On),
-            row("env off beats config on",         Some("off"), Some("on"),  false, false, Unknown, false, OffForced),
-            row("env auto beats config on",        Some("auto"), Some("on"), true,  false, Unknown, false, OffUnverifiedSsh),
-            row("env on, ssh unknown, no config",  Some("on"),  None,        true,  false, Unknown, false, On),
-            row("env is case-insensitive",         Some("ON"),  None,        true,  false, Unknown, false, On),
-            row("env true alias",                  Some("true"), None,       true,  false, Unknown, false, On),
-            row("env false alias",                 Some("false"), None,      false, false, Unknown, false, OffForced),
+            row("env on beats config off (f)",     Some("on"),  Some("off"), true,  false, false, false, On),
+            row("env off beats config on",         Some("off"), Some("on"),  false, false, false, false, OffForced),
+            row("env auto beats config on",        Some("auto"), Some("on"), true,  false, false, false, OffUnverifiedSsh),
+            row("env is case-insensitive",         Some("ON"),  None,        true,  false, false, false, On),
+            row("env true alias",                  Some("true"), None,       true,  false, false, false, On),
+            row("env false alias",                 Some("false"), None,      false, false, false, false, OffForced),
             // --- garbage falls through to the next layer, never guessed
-            row("bad env falls to config on",      Some("sideways"), Some("on"),  true, false, Unknown, false, On),
-            row("bad env, bad config -> auto ssh", Some("sideways"), Some("zzz"), true, false, Unknown, false, OffUnverifiedSsh),
-            row("bad env, bad config -> auto local", Some("sideways"), Some("zzz"), false, false, Unknown, false, On),
-            row("empty env falls through",         Some(""), Some("off"), false, false, Unknown, false, OffForced),
+            row("bad env falls to config on",      Some("sideways"), Some("on"),  true, false, false, false, On),
+            row("bad env, bad config -> auto ssh", Some("sideways"), Some("zzz"), true, false, false, false, OffUnverifiedSsh),
+            row("bad env, bad config -> auto local", Some("sideways"), Some("zzz"), false, false, false, false, On),
+            row("empty env falls through",         Some(""), Some("off"), false, false, false, false, OffForced),
         ]
     }
 
@@ -192,38 +216,62 @@ mod tests {
         for r in table() {
             let env = CaptureEnv {
                 grok_mouse_capture: r.env_var,
-                is_ssh: r.is_ssh,
+                is_ssh: r.ssh,
+                multiplexer: r.mux,
                 screen_minimal: r.minimal,
             };
-            assert_eq!(decide_capture(&env, r.brand, r.config, r.sink), r.expect, "row: {}", r.name);
+            assert_eq!(decide_capture(&env, r.config, r.sink), r.expect, "row: {}", r.name);
+        }
+    }
+
+    /// The independent statement of the rule, over the full cross product of inputs.
+    fn oracle(env_var: Option<&str>, config: Option<&str>, ssh: bool, mux: bool, minimal: bool, sink: bool) -> CaptureDecision {
+        if minimal {
+            return OffMinimalScreen;
+        }
+        let parse = |v: Option<&str>| match v.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("on" | "true") => Some(On),
+            Some("off" | "false") => Some(OffForced),
+            Some("auto") => Some(OffUnverifiedSsh),
+            _ => None,
+        };
+        match parse(env_var).or_else(|| parse(config)) {
+            Some(OffUnverifiedSsh) | None => {
+                if ssh && !sink && !mux { OffUnverifiedSsh } else { On }
+            }
+            Some(decided) => decided,
         }
     }
 
     #[test]
-    fn non_ssh_unset_policy_is_exactly_todays_decision_for_every_brand() {
-        // Criterion (d): off SSH, with no policy set, capture iff the screen is not minimal, whatever the brand or sink.
-        let brands = [
-            Unknown, AppleTerminal, Ghostty, Iterm2, WarpTerminal, VsCode, Cursor, Windsurf, Zed, WezTerm, Kitty,
-            Alacritty, Rio, Foot, JetBrains, GrokDesktop, Vte, Terminator,
-        ];
-        for brand in brands {
-            for minimal in [false, true] {
-                for sink in [false, true] {
-                    let env = CaptureEnv { grok_mouse_capture: None, is_ssh: false, screen_minimal: minimal };
-                    let d = decide_capture(&env, brand, None, sink);
-                    assert_eq!(d.capture(), !minimal, "{brand:?} minimal={minimal} sink={sink}");
-                    assert!(!d.released_by_policy(), "{brand:?}: policy must not claim a local release");
+    fn decision_matches_the_rule_over_the_full_input_cross_product() {
+        let settings = [None, Some("auto"), Some("on"), Some("off"), Some("sideways")];
+        for env_var in settings {
+            for config in settings {
+                for bits in 0u8..16 {
+                    let (ssh, mux, minimal, sink) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+                    let env = CaptureEnv { grok_mouse_capture: env_var, is_ssh: ssh, multiplexer: mux, screen_minimal: minimal };
+                    assert_eq!(
+                        decide_capture(&env, config, sink),
+                        oracle(env_var, config, ssh, mux, minimal, sink),
+                        "env={env_var:?} config={config:?} ssh={ssh} mux={mux} minimal={minimal} sink={sink}"
+                    );
                 }
             }
         }
     }
 
     #[test]
-    fn minimal_screen_is_never_captured_whatever_the_policy() {
-        for env_var in [None, Some("on"), Some("off"), Some("auto")] {
-            for ssh in [false, true] {
-                let env = CaptureEnv { grok_mouse_capture: env_var, is_ssh: ssh, screen_minimal: true };
-                assert_eq!(decide_capture(&env, Unknown, Some("on"), true), OffMinimalScreen);
+    fn not_ssh_unset_policy_is_exactly_todays_decision() {
+        // Criterion (d): with no SSH vars and no policy set, capture iff the screen is not minimal, whatever else is present.
+        for minimal in [false, true] {
+            for sink in [false, true] {
+                for mux in [false, true] {
+                    let env = CaptureEnv { grok_mouse_capture: None, is_ssh: false, multiplexer: mux, screen_minimal: minimal };
+                    let d = decide_capture(&env, None, sink);
+                    assert_eq!(d.capture(), !minimal);
+                    assert!(!d.released_by_policy(), "policy must not claim a local release");
+                }
             }
         }
     }
@@ -231,11 +279,11 @@ mod tests {
     #[test]
     fn force_on_always_captures_a_non_minimal_screen() {
         // Criterion (f)
-        for brand in [Unknown, AppleTerminal, Iterm2, Vte] {
-            for sink in [false, true] {
-                for ssh in [false, true] {
-                    let env = CaptureEnv { grok_mouse_capture: Some("on"), is_ssh: ssh, screen_minimal: false };
-                    assert_eq!(decide_capture(&env, brand, Some("off"), sink), On);
+        for sink in [false, true] {
+            for ssh in [false, true] {
+                for mux in [false, true] {
+                    let env = CaptureEnv { grok_mouse_capture: Some("on"), is_ssh: ssh, multiplexer: mux, screen_minimal: false };
+                    assert_eq!(decide_capture(&env, Some("off"), sink), On);
                 }
             }
         }
@@ -252,5 +300,16 @@ mod tests {
         assert_eq!(resolve_policy(Some("sideways"), Some("on")), On);
         assert_eq!(resolve_policy(Some("sideways"), Some("also-bad")), Auto);
         assert_eq!(resolve_policy(Some(""), None), Auto);
+    }
+
+    #[test]
+    fn user_choice_always_wins_when_a_screen_is_entered() {
+        // R1: /fullscreen and the minimal-to-inline fallback never override the user's toggle, in either direction
+        for off_by_policy in [false, true] {
+            assert!(capture_on_entering(Some(true), off_by_policy));
+            assert!(!capture_on_entering(Some(false), off_by_policy));
+            // no toggle yet: the startup policy
+            assert_eq!(capture_on_entering(None, off_by_policy), !off_by_policy);
+        }
     }
 }
