@@ -204,11 +204,14 @@ pub(crate) async fn authenticate_mcp_server_dedup(
     byo_config: Option<&McpOAuthConfig>,
     force: bool,
 ) -> Result<(), LoginOutcome> {
-    if force {
-        // Before anything else, so every login that began earlier sees it; a login that waits for
-        // the lock has no registered attempt for cancel_login to find.
-        crate::oauth_login::supersede_logins(server_name);
-    }
+    // Taken before anything else and carried to the lock, never re-read there: by then another
+    // forced login may have bumped it. A forced login bumps so every login that began earlier sees
+    // it (one that waits for the lock has no registered attempt for cancel_login to find).
+    let epoch = if force {
+        crate::oauth_login::supersede_logins(server_name)
+    } else {
+        crate::oauth_login::login_epoch(server_name)
+    };
     let mut in_flight = IN_FLIGHT_AUTH.lock().await;
 
     if in_flight
@@ -263,8 +266,15 @@ pub(crate) async fn authenticate_mcp_server_dedup(
 
     // A forced login also takes the cross-process lock, but skips the refresh the caller just tried.
     #[cfg(unix)]
-    let result =
-        authenticate_with_fs_lock(server_name, server_url, auth_manager, byo_config, force).await;
+    let result = authenticate_with_fs_lock(
+        server_name,
+        server_url,
+        auth_manager,
+        byo_config,
+        force,
+        epoch,
+    )
+    .await;
     #[cfg(not(unix))]
     let result = run_browser_auth_flow(
         server_name,
@@ -389,8 +399,8 @@ async fn authenticate_with_fs_lock(
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
     force: bool,
+    epoch: u64,
 ) -> Result<(), LoginOutcome> {
-    let epoch = crate::oauth_login::login_epoch(server_name);
     let token_before = stored_access_token(server_name, server_url).await;
     let _lock_guard = match lock_auth(server_name, None, epoch).await {
         Ok(lock) => lock,
