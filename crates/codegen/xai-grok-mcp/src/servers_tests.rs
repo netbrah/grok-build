@@ -5770,7 +5770,7 @@ async fn completed_tool_call_sends_no_cancellation() {
 fn reauth_failures_read_as_plain_reasons() {
     use super::ReauthFailure;
     assert_eq!(
-        ReauthFailure::Login("Sign-in was stopped.".into()).to_string(),
+        ReauthFailure::from_login(crate::oauth_login::LoginOutcome::Cancelled).to_string(),
         "Sign-in was stopped."
     );
     for failure in [

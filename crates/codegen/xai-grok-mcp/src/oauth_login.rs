@@ -386,7 +386,6 @@ pub fn set_wait_hook(hook: Option<ProcessWaitHook>) {
     *WAIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
-#[allow(dead_code)]
 pub(crate) fn process_wait_hook() -> Option<ProcessWaitHook> {
     WAIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
