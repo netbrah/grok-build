@@ -205,7 +205,35 @@ impl SessionActor {
         }
         // Also stops the forwarder when auth_cancel drops this future halfway.
         let forwarder = AbortOnDrop(forwarder.abort_handle());
+        // The login lock's "waiting for another sign-in", for this server, goes to the client too.
+        let waits = {
+            let mut waits = crate::extensions::mcp::subscribe_auth_wait_events();
+            let gateway = self.notifications.gateway.clone();
+            let session_id = self.session_info.id.0.to_string();
+            let server = server_name.to_string();
+            tokio::task::spawn_local(async move {
+                use tokio::sync::broadcast::error::RecvError;
+                loop {
+                    match waits.recv().await {
+                        Ok(waiting) if waiting == server => {
+                            let payload =
+                                crate::extensions::mcp::auth_waiting_notification(&session_id, &server);
+                            if let Ok(params) = serde_json::value::to_raw_value(&payload) {
+                                gateway.forward_fire_and_forget(acp::ExtNotification::new(
+                                    crate::extensions::mcp::mcp_methods::AUTH_WAITING,
+                                    params.into(),
+                                ));
+                            }
+                        }
+                        Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            })
+        };
+        let waits = AbortOnDrop(waits.abort_handle());
         let result = self.run_mcp_auth_trigger(server_name).await;
+        drop(waits);
         drop(forwarder);
         match result {
             Ok(()) => Ok(self.mcp_credential_key(server_name).await),
@@ -240,7 +268,10 @@ impl SessionActor {
         ))
     }
 
-    async fn run_mcp_auth_trigger(&self, server_name: &str) -> Result<(), String> {
+    async fn run_mcp_auth_trigger(
+        &self,
+        server_name: &str,
+    ) -> Result<(), crate::extensions::mcp::AuthTriggerError> {
         self.wait_for_server_settled(server_name).await;
         let existing_client = {
             let state = self.mcp_state.lock().await;
@@ -258,16 +289,11 @@ impl SessionActor {
             }
         };
         if let Err(reason) = client.force_reauth_detailed(true).await {
-            // The login's own words for a stop or an expiry pass through unwrapped, so the trigger can type them.
-            if let xai_grok_mcp::servers::ReauthFailure::Login(ref words) = reason
-                && (words == crate::extensions::mcp::login_copy::CANCELLED
-                    || words == crate::extensions::mcp::login_copy::EXPIRED)
-            {
-                return Err(words.clone());
-            }
-            return Err(format!(
-                "Authentication failed for MCP server '{server_name}': {reason}"
-            ));
+            // The typed outcome rides along, so the trigger tells a stop and an expiry from a failure.
+            return Err(crate::extensions::mcp::AuthTriggerError {
+                login: reason.login_outcome().cloned(),
+                message: format!("Authentication failed for MCP server '{server_name}': {reason}"),
+            });
         }
         let registrations = client
             .get_tool_registrations(self.mcp_state.clone())

@@ -25,6 +25,9 @@ use super::{ExtResult, parse_params, to_ext_response};
 /// They are private to the channel between the agent and the client. They are centralized here only to avoid scattering the same string literal across dispatch and notification send sites.
 /// Sign-in words shared with `grok mcp login` (xai-grok-mcp's oauth_login::copy), re-exported for the pager.
 pub use xai_grok_mcp::oauth_login::copy as login_copy;
+/// The CLI's paste cleaner (quotes, angle brackets, backticks, control characters, paste markers), shared
+/// by the shell and the /mcps box.
+pub use xai_grok_mcp::oauth_login::clean_pasted;
 
 pub mod mcp_methods {
     /// Shared prefix that routes every MCP ext method to this module's dispatcher.
@@ -48,6 +51,9 @@ pub mod mcp_methods {
     pub const INIT_PROGRESS: &str = "x.ai/mcp/init_progress";
     /// Emit-only (agent to client): an OAuth login is waiting; see [`super::McpAuthUrlNotification`].
     pub const AUTH_URL: &str = "x.ai/mcp/auth_url";
+    /// Emit-only (agent to client): the login waits for another sign-in to the same server; see
+    /// [`super::McpAuthWaitingNotification`].
+    pub const AUTH_WAITING: &str = "x.ai/mcp/auth_waiting";
 }
 use crate::agent::MvpAgent;
 use crate::session::mcp_servers::{MCP_TOOL_NAME_DELIMITER, McpClient, McpState, SharedMcpState};
@@ -1666,6 +1672,8 @@ pub enum McpAuthSubmitErrorKind {
     ExchangeFailed,
     /// `server_name` is not an OAuth-capable server of this session.
     UnknownServer,
+    /// Another input's token exchange (the browser's, usually) is still running; the attempt is alive.
+    InProgress,
     #[serde(other)]
     Other,
 }
@@ -1828,10 +1836,7 @@ pub(crate) async fn submit_pasted_redirect(redirect_url: &str) -> Result<(), Mcp
         kind: McpAuthSubmitErrorKind::InvalidRedirect,
         message: message.to_string(),
     };
-    let cleaned: String = redirect_url
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
+    let cleaned = clean_pasted(redirect_url);
     let url = url::Url::parse(&cleaned).map_err(|_| invalid("the redirect is not a valid URL"))?;
     let param = |name: &str| {
         url.query_pairs()
@@ -1847,25 +1852,27 @@ pub(crate) async fn submit_pasted_redirect(redirect_url: &str) -> Result<(), Mcp
     }
     xai_grok_mcp::oauth::submit_redirect(&state, &cleaned)
         .await
-        .map_err(|e| {
-            let kind = match e {
-                SubmitError::UnknownState | SubmitError::StateMismatch => {
-                    McpAuthSubmitErrorKind::UnknownAttempt
-                }
-                SubmitError::Malformed(_) => McpAuthSubmitErrorKind::InvalidRedirect,
-                SubmitError::AlreadyCompleted => McpAuthSubmitErrorKind::AlreadyCompleted,
-                SubmitError::Denied(_) => McpAuthSubmitErrorKind::Denied,
-                SubmitError::ExchangeFailed(_) => McpAuthSubmitErrorKind::ExchangeFailed,
-                SubmitError::Expired => McpAuthSubmitErrorKind::Expired,
-                // A late paste for an attempt that already ended badly reads as that ending.
-                SubmitError::PreviouslyFailed => McpAuthSubmitErrorKind::ExchangeFailed,
-                SubmitError::PreviouslyDenied => McpAuthSubmitErrorKind::Denied,
-            };
-            McpAuthSubmitError {
-                kind,
-                message: scrub_secrets(&e.to_string(), &[&state, &code]),
-            }
+        .map_err(|e| McpAuthSubmitError {
+            kind: submit_error_kind(&e),
+            message: scrub_secrets(&e.to_string(), &[&state, &code]),
         })
+}
+
+/// The wire kind of each way the login registry can turn an address down.
+pub(crate) fn submit_error_kind(e: &xai_grok_mcp::oauth::SubmitError) -> McpAuthSubmitErrorKind {
+    use xai_grok_mcp::oauth::SubmitError;
+    match e {
+        SubmitError::UnknownState | SubmitError::StateMismatch => McpAuthSubmitErrorKind::UnknownAttempt,
+        SubmitError::Malformed(_) => McpAuthSubmitErrorKind::InvalidRedirect,
+        SubmitError::AlreadyCompleted => McpAuthSubmitErrorKind::AlreadyCompleted,
+        SubmitError::Denied(_) => McpAuthSubmitErrorKind::Denied,
+        SubmitError::ExchangeFailed(_) => McpAuthSubmitErrorKind::ExchangeFailed,
+        SubmitError::Expired => McpAuthSubmitErrorKind::Expired,
+        // A late paste for an attempt that already ended badly reads as that ending.
+        SubmitError::PreviouslyFailed => McpAuthSubmitErrorKind::ExchangeFailed,
+        SubmitError::PreviouslyDenied => McpAuthSubmitErrorKind::Denied,
+        SubmitError::InProgress => McpAuthSubmitErrorKind::InProgress,
+    }
 }
 
 /// Every login's auth-URL event, fanned out to the sessions waiting on an auth_trigger.
@@ -1882,6 +1889,37 @@ static AUTH_URL_EVENTS: std::sync::LazyLock<
     )));
     tx
 });
+
+/// Every "waiting for another sign-in" from the login lock, by server name, fanned out like the auth-URL events.
+static AUTH_WAIT_EVENTS: std::sync::LazyLock<tokio::sync::broadcast::Sender<String>> =
+    std::sync::LazyLock::new(|| {
+        xai_grok_mcp::oauth_login::set_wait_hook(Some(Arc::new(on_login_wait)));
+        tokio::sync::broadcast::channel(16).0
+    });
+
+/// The process-wide wait hook: a login for server is queued behind another sign-in.
+pub(crate) fn on_login_wait(server: &str) {
+    let _ = AUTH_WAIT_EVENTS.send(server.to_string());
+}
+
+pub(crate) fn subscribe_auth_wait_events() -> tokio::sync::broadcast::Receiver<String> {
+    AUTH_WAIT_EVENTS.subscribe()
+}
+
+/// x.ai/mcp/auth_waiting: the login for server_name waits on another sign-in. Carries nothing secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuthWaitingNotification {
+    pub session_id: String,
+    pub server_name: String,
+}
+
+pub(crate) fn auth_waiting_notification(session_id: &str, server: &str) -> McpAuthWaitingNotification {
+    McpAuthWaitingNotification {
+        session_id: session_id.to_string(),
+        server_name: server.to_string(),
+    }
+}
 
 pub(crate) fn subscribe_auth_url_events()
 -> tokio::sync::broadcast::Receiver<xai_grok_mcp::oauth::AuthUrlEvent> {
@@ -1917,22 +1955,39 @@ pub enum McpAuthTriggerFailure {
     Cancelled,
 }
 
-/// A failed trigger whose login deadline (from its auth_url event) has passed is an expiry.
+/// Why an auth_trigger stored no credentials: the browser sign-in's typed outcome when that is what ended
+/// it, and a message either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthTriggerError {
+    pub login: Option<xai_grok_mcp::oauth_login::LoginOutcome>,
+    pub message: String,
+}
+
+impl From<String> for AuthTriggerError {
+    fn from(message: String) -> Self {
+        Self { login: None, message }
+    }
+}
+
+impl From<&str> for AuthTriggerError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+/// The login's outcome types a stop or an expiry; otherwise a failure after the login deadline (from its
+/// auth_url event) is an expiry.
 pub(crate) fn classify_auth_trigger_failure(
-    error: String,
+    error: AuthTriggerError,
     deadline_unix_ms: Option<u64>,
     now_unix_ms: u64,
 ) -> McpAuthTriggerFailure {
-    // The login's own words for how it ended (run_browser_auth_flow flattens LoginOutcome into them).
-    if error == login_copy::CANCELLED {
-        return McpAuthTriggerFailure::Cancelled;
-    }
-    if error == login_copy::EXPIRED {
-        return McpAuthTriggerFailure::Expired(error);
-    }
-    match deadline_unix_ms {
-        Some(deadline) if now_unix_ms >= deadline => McpAuthTriggerFailure::Expired(error),
-        _ => McpAuthTriggerFailure::Failed(error),
+    use xai_grok_mcp::oauth_login::LoginOutcome;
+    match (error.login, deadline_unix_ms) {
+        (Some(LoginOutcome::Cancelled), _) => McpAuthTriggerFailure::Cancelled,
+        (Some(LoginOutcome::Expired), _) => McpAuthTriggerFailure::Expired(error.message),
+        (_, Some(deadline)) if now_unix_ms >= deadline => McpAuthTriggerFailure::Expired(error.message),
+        _ => McpAuthTriggerFailure::Failed(error.message),
     }
 }
 

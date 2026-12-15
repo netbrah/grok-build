@@ -269,3 +269,28 @@ pub(super) fn handle_mcp_auth_url(notif: &acp::ExtNotification, app: &mut AppVie
     modal.open_mcp_auth(&payload, crate::views::mcp_auth_paste::now_unix_ms());
     true
 }
+
+/// Handle x.ai/mcp/auth_waiting: another sign-in to the server holds the login lock, so the row says so
+/// until the link arrives. Dropped with the extensions modal closed or a sign-in box already open.
+pub(super) fn handle_mcp_auth_waiting(notif: &acp::ExtNotification, app: &mut AppView) -> bool {
+    let Ok(payload) = serde_json::from_str::<xai_grok_shell::extensions::mcp::McpAuthWaitingNotification>(
+        notif.params.get(),
+    ) else {
+        return false;
+    };
+    let session_id = acp::SessionId::new(payload.session_id.clone());
+    let Some(matched) = find_session_match(app, &session_id) else {
+        return false;
+    };
+    let id = matched.agent_id();
+    let Some(modal) = app
+        .agents
+        .get_mut(&id)
+        .and_then(|a| a.extensions_modal.as_mut())
+        .filter(|m| m.mcp_auth.is_none())
+    else {
+        return false;
+    };
+    modal.pending_action = Some(crate::views::mcp_auth_paste::WAITING_LABEL.to_string());
+    true
+}

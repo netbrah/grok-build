@@ -21,6 +21,9 @@ pub use xai_grok_shell::extensions::mcp::McpAuthSubmitErrorKind;
 /// The row-level note when an attempt expires with the box hidden or closed.
 pub const EXPIRED_MESSAGE: &str = "sign-in took too long. Press i to try again.";
 
+/// The row while the login waits for another sign-in to the same server (x.ai/mcp/auth_waiting).
+pub const WAITING_LABEL: &str = "waiting for another sign-in…";
+
 /// Under "Checking…". Esc only hides the box while a paste is checked; the result still reaches the user.
 pub const CHECKING_HINT: &str = "Esc hides this, still checking.";
 
@@ -255,7 +258,7 @@ fn spinner(now_ms: u64) -> &'static str {
 
 /// Where a paste should go, decided before any round trip. The shell makes the real check.
 pub fn classify_paste(input: &str, callback_port: u16) -> Result<String, LoginNotice> {
-    let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    let cleaned = xai_grok_shell::extensions::mcp::clean_pasted(input);
     if cleaned.is_empty() {
         return Err(LoginNotice::NothingPasted);
     }
@@ -279,8 +282,10 @@ pub fn classify_paste(input: &str, callback_port: u16) -> Result<String, LoginNo
 }
 
 /// The shell's reason for turning a paste down, in the box's words. 1:1 with the formal outcome table.
-pub fn notice_for_submit_error(kind: McpAuthSubmitErrorKind) -> LoginNotice {
-    match kind {
+/// None while another input's exchange is still running: nothing is wrong, the box shows Checking.
+pub fn notice_for_submit_error(kind: McpAuthSubmitErrorKind) -> Option<LoginNotice> {
+    Some(match kind {
+        McpAuthSubmitErrorKind::InProgress => return None,
         McpAuthSubmitErrorKind::InvalidRedirect => LoginNotice::NotAnAddress,
         McpAuthSubmitErrorKind::UnknownAttempt => LoginNotice::OlderAttempt,
         McpAuthSubmitErrorKind::AlreadyCompleted => LoginNotice::AlreadySignedIn,
@@ -290,7 +295,7 @@ pub fn notice_for_submit_error(kind: McpAuthSubmitErrorKind) -> LoginNotice {
         McpAuthSubmitErrorKind::UnknownServer | McpAuthSubmitErrorKind::Other => {
             LoginNotice::CouldNotStart
         }
-    }
+    })
 }
 
 impl McpAuthPasteState {
@@ -464,7 +469,11 @@ impl McpAuthPasteState {
                 self.phase = McpAuthPastePhase::Checking;
             }
             Err((kind, message)) => {
-                let notice = notice_for_submit_error(kind);
+                let Some(notice) = notice_for_submit_error(kind) else {
+                    self.notice = None;
+                    self.phase = McpAuthPastePhase::Checking;
+                    return;
+                };
                 if notice.is_success() {
                     self.notice = None;
                     self.phase = McpAuthPastePhase::AlreadySignedIn;
