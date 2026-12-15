@@ -70,28 +70,86 @@ pub fn mouse_paste_reset_for(alternate_scroll_active: bool) -> std::borrow::Cow<
 }
 
 /// Full escape sequence to restore the terminal to a sane state.
-/// The kitty CSI-u pop precedes `?1049l` per spec (the protocol stack is per-screen).
+/// The kitty CSI-u pop precedes `?1049l` per spec (the protocol stack is per-screen). This is the full table; the signal handler
+/// builds the real sequence with [restore_seq_for], which pops kitty only if a layer was pushed.
 pub const RESTORE_SEQ: &[u8] =
     b"\x1b[?2026l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[<u\x1b[?1049l";
 
-/// [RESTORE_SEQ] with ?1007l after ?1006l, for a process that enabled alternate scroll.
-pub const RESTORE_SEQ_ALTERNATE_SCROLL: &[u8] =
-    b"\x1b[?2026l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1006l\x1b[?1007l\x1b[?2004l\x1b[?1004l\x1b[<u\x1b[?1049l";
+/// Kitty-pop gate for the signal handler. Points at the record of kitty keyboard flags the pager actually pushed, so the
+/// handler reads exactly what the teardown paths read and the two cannot drift. Unregistered means nothing was pushed.
+static KITTY_RECORD: std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicU8> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-/// The restore sequence for the given alternate-scroll state.
-pub fn restore_seq_for(alternate_scroll_active: bool) -> &'static [u8] {
-    if alternate_scroll_active {
-        RESTORE_SEQ_ALTERNATE_SCROLL
-    } else {
-        RESTORE_SEQ
+/// Register the record whose non-zero value means "a kitty keyboard layer is pushed and not yet popped".
+pub fn register_kitty_pushed_record(record: &'static std::sync::atomic::AtomicU8) {
+    KITTY_RECORD.store(
+        record as *const std::sync::atomic::AtomicU8 as *mut std::sync::atomic::AtomicU8,
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+/// Whether this process has a kitty keyboard layer pushed. Atomics only, so the signal handler may call it.
+pub fn kitty_pushed() -> bool {
+    // red: the legacy behaviour, always pop
+    let _ = KITTY_RECORD.load(std::sync::atomic::Ordering::Acquire);
+    true
+}
+
+const RESTORE_HEAD: &[u8] =
+    b"\x1b[?2026l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1006l";
+const RESTORE_MID: &[u8] = b"\x1b[?2004l\x1b[?1004l";
+const KITTY_POP: &[u8] = b"\x1b[<u";
+const RESTORE_TAIL: &[u8] = b"\x1b[?1049l";
+
+/// Capacity of [RestoreSeq]; the longest sequence (every optional part) must fit.
+pub const RESTORE_SEQ_CAP: usize = 128;
+const _: () = assert!(
+    RESTORE_HEAD.len()
+        + ALTERNATE_SCROLL_DISABLE.len()
+        + RESTORE_MID.len()
+        + KITTY_POP.len()
+        + RESTORE_TAIL.len()
+        <= RESTORE_SEQ_CAP
+);
+
+/// A restore sequence assembled on the stack (no allocation), so the signal handler can build it.
+pub struct RestoreSeq {
+    buf: [u8; RESTORE_SEQ_CAP],
+    len: usize,
+}
+
+impl RestoreSeq {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
     }
+}
+
+/// The restore sequence for the current terminal state. ?1007l only when alternate scroll is active; the kitty pop only when we
+/// pushed a layer, because a pop with nothing pushed removes a layer an outer program owns. The pop precedes ?1049l (the stack is per-screen).
+pub fn restore_seq_for(alternate_scroll_active: bool, kitty_pushed: bool) -> RestoreSeq {
+    let mut seq = RestoreSeq { buf: [0; RESTORE_SEQ_CAP], len: 0 };
+    let mut put = |part: &[u8]| {
+        seq.buf[seq.len..seq.len + part.len()].copy_from_slice(part);
+        seq.len += part.len();
+    };
+    put(RESTORE_HEAD);
+    if alternate_scroll_active {
+        put(ALTERNATE_SCROLL_DISABLE);
+    }
+    put(RESTORE_MID);
+    if { let _ = kitty_pushed; true } {
+        put(KITTY_POP);
+    }
+    put(RESTORE_TAIL);
+    seq
 }
 
 /// Write terminal restore sequences to stderr using raw `libc::write`.
 /// Async-signal-safe: only `write(2)` on fd 2. Called from the signal handler after the crash blob.
 #[cfg(unix)]
 pub fn restore_in_signal_handler() {
-    let seq = restore_seq_for(alternate_scroll_active());
+    let restore = restore_seq_for(alternate_scroll_active(), kitty_pushed());
+    let seq = restore.as_bytes();
     unsafe {
         libc::write(
             2, // stderr
@@ -103,7 +161,8 @@ pub fn restore_in_signal_handler() {
 
 #[cfg(windows)]
 pub fn restore_in_signal_handler() {
-    let seq = restore_seq_for(alternate_scroll_active());
+    let restore = restore_seq_for(alternate_scroll_active(), kitty_pushed());
+    let seq = restore.as_bytes();
     unsafe {
         let stderr = windows_sys::Win32::System::Console::GetStdHandle(
             windows_sys::Win32::System::Console::STD_ERROR_HANDLE,
@@ -143,22 +202,49 @@ mod tests {
     }
 
     #[test]
-    fn inactive_alternate_scroll_leaves_every_restore_byte_unchanged() {
-        assert!(!alternate_scroll_active());
-        assert_eq!(restore_seq_for(false), RESTORE_SEQ);
-        assert_eq!(&*mouse_paste_reset_for(false), MOUSE_PASTE_RESET);
+    fn full_state_restore_is_the_canonical_table() {
+        assert_eq!(restore_seq_for(false, true).as_bytes(), RESTORE_SEQ);
         assert!(!String::from_utf8_lossy(RESTORE_SEQ).contains("1007"));
         assert!(!String::from_utf8_lossy(MOUSE_PASTE_RESET).contains("1007"));
+        assert_eq!(&*mouse_paste_reset_for(false), MOUSE_PASTE_RESET);
     }
 
     #[test]
     fn active_alternate_scroll_adds_only_the_1007_reset_before_leaving_the_alt_screen() {
-        let with = String::from_utf8_lossy(restore_seq_for(true)).into_owned();
+        let with = String::from_utf8_lossy(restore_seq_for(true, true).as_bytes()).into_owned();
         assert_eq!(with.replace("\x1b[?1007l", ""), String::from_utf8_lossy(RESTORE_SEQ));
         assert!(with.find("\x1b[?1007l").unwrap() < with.find("\x1b[?1049l").unwrap());
         let reset = mouse_paste_reset_for(true);
         assert!(reset.starts_with(ALTERNATE_SCROLL_DISABLE));
         assert!(reset.ends_with(MOUSE_PASTE_RESET));
+    }
+
+    #[test]
+    fn kitty_pop_is_emitted_only_when_a_layer_was_pushed() {
+        for alt in [false, true] {
+            let pushed = restore_seq_for(alt, true);
+            let pushed = String::from_utf8_lossy(pushed.as_bytes()).into_owned();
+            assert!(pushed.contains("\x1b[<u"), "alt={alt}: a pushed layer must be popped");
+            assert!(pushed.find("\x1b[<u").unwrap() < pushed.find("\x1b[?1049l").unwrap());
+            let not_pushed = restore_seq_for(alt, false);
+            let not_pushed = String::from_utf8_lossy(not_pushed.as_bytes()).into_owned();
+            assert!(!not_pushed.contains("\x1b[<u"), "alt={alt}: nothing pushed, so nothing to pop");
+            assert_eq!(not_pushed.replace("\x1b[?1007l", ""), pushed.replace("\x1b[?1007l", "").replace("\x1b[<u", ""));
+        }
+    }
+
+    static TEST_RECORD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    #[test]
+    fn kitty_pushed_follows_the_registered_record() {
+        use std::sync::atomic::Ordering;
+        assert!(!kitty_pushed(), "unregistered means nothing was pushed");
+        register_kitty_pushed_record(&TEST_RECORD);
+        assert!(!kitty_pushed());
+        TEST_RECORD.store(0b1, Ordering::Relaxed);
+        assert!(kitty_pushed());
+        TEST_RECORD.store(0, Ordering::Relaxed);
+        assert!(!kitty_pushed());
     }
 
     #[test]

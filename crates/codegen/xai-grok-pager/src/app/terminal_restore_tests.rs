@@ -107,3 +107,18 @@ fn restore_bounds_teardown_after_a_timed_out_writer_join() {
     );
     let _ = release_tx.send(());
 }
+
+#[test]
+#[serial_test::serial(kitty_pushed_flags)]
+fn crash_handler_pops_kitty_only_while_the_pager_has_a_layer_pushed() {
+    use crossterm::event::KeyboardEnhancementFlags as Flags;
+    super::register_kitty_record_with_crash_handler();
+    let prev = crate::terminal::pushed_kitty_flags();
+    crate::terminal::set_pushed_kitty_flags(Flags::empty());
+    assert!(!xai_crash_handler::terminal::kitty_pushed(), "nothing pushed, nothing to pop");
+    crate::terminal::set_pushed_kitty_flags(Flags::DISAMBIGUATE_ESCAPE_CODES);
+    assert!(xai_crash_handler::terminal::kitty_pushed());
+    assert!(crate::terminal::take_kitty_flags_pushed());
+    assert!(!xai_crash_handler::terminal::kitty_pushed(), "teardown already popped it");
+    crate::terminal::set_pushed_kitty_flags(prev);
+}

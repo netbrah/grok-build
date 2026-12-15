@@ -62,6 +62,13 @@ pub fn set_pushed_kitty_flags(flags: KeyboardEnhancementFlags) {
     PUSHED_KITTY_FLAGS.store(flags.bits(), Ordering::Relaxed);
 }
 
+/// The record itself, for the crash handler's signal path to read: it must see what the teardown paths see.
+static RED_DUMMY_RECORD: AtomicU8 = AtomicU8::new(0);
+
+pub fn pushed_kitty_record() -> &'static AtomicU8 {
+    &RED_DUMMY_RECORD
+}
+
 /// True only if flags were actually pushed. False means modified keys arrive as legacy bytes.
 /// This is not "key releases arrive"; use [`kitty_releases_reported`].
 pub fn kitty_flags_pushed() -> bool {
@@ -110,6 +117,16 @@ mod tests {
         set_pushed_kitty_flags(flags);
         assert!(take_kitty_flags_pushed(), "after resume a real teardown pops exactly once");
         assert!(!take_kitty_flags_pushed());
+    }
+
+    #[test]
+    #[serial_test::serial(kitty_pushed_flags)]
+    fn the_exposed_record_is_the_one_the_teardown_paths_read() {
+        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+        set_pushed_kitty_flags(flags);
+        assert_ne!(pushed_kitty_record().load(Ordering::Relaxed), 0);
+        assert!(take_kitty_flags_pushed());
+        assert_eq!(pushed_kitty_record().load(Ordering::Relaxed), 0, "a take clears what the signal path reads");
     }
 
     const DISAMBIGUATE: KeyboardEnhancementFlags =
