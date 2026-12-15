@@ -69,7 +69,8 @@ fn firehose_filter() -> EnvFilter {
     EnvFilter::new(firehose_directives())
 }
 
-// RUST_LOG-respecting filter for the GROK_LOG_FILE source: DEBUG default, honor RUST_LOG, silence sampling_log
+// RUST_LOG-respecting filter for the GROK_LOG_FILE source: DEBUG default, honor RUST_LOG, silence sampling_log,
+// keep rmcp's OAuth exchange at info
 // This preserves GROK_LOG_FILE back-compat
 fn default_file_filter() -> EnvFilter {
     EnvFilter::builder()
@@ -77,6 +78,13 @@ fn default_file_filter() -> EnvFilter {
         .from_env_lossy()
         .add_directive(
             "sampling_log=off"
+                .parse()
+                .expect("static directive is valid"),
+        )
+        // rmcp logs the authorization code at debug in its OAuth exchange; a RUST_LOG that asks for
+        // more cannot reopen it.
+        .add_directive(
+            "rmcp::transport::auth=info"
                 .parse()
                 .expect("static directive is valid"),
         )
@@ -519,6 +527,32 @@ mod tests {
         assert!(layer.is_ok());
         assert!(path.parent().unwrap().exists());
         assert!(path.exists());
+    }
+
+    /// rmcp logs the authorization code at debug in its OAuth exchange (transport/auth.rs), and the
+    /// GROK_LOG_FILE default is debug for every target, so that target must stay at info.
+    #[test]
+    fn the_default_file_filter_keeps_the_rmcp_oauth_exchange_out_of_the_log_at_debug() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let _lock = flush_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("debug.log");
+        let layer =
+            build_file_layer::<tracing_subscriber::Registry>(&path, default_file_filter()).unwrap();
+        let subscriber = tracing_subscriber::registry().with(layer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "rmcp::transport::auth", "exchange body secret-code-marker");
+            tracing::debug!(target: "xai_grok_mcp", "other debug line kept");
+            tracing::info!(target: "rmcp::transport::auth", "auth info line kept");
+        });
+        crate::appender::flush_file_log_guards();
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.contains("other debug line kept"), "{log:?}");
+        assert!(log.contains("auth info line kept"), "{log:?}");
+        assert!(!log.contains("secret-code-marker"), "{log:?}");
     }
 
     #[test]

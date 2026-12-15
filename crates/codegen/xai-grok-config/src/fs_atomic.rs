@@ -1288,7 +1288,8 @@ pub fn write_user_file_atomically(
 /// The same write with a say before the rename. The contents are written and synced to
 /// the temp file first, then the gate is called with the rename. The gate decides whether to run it,
 /// and can do so under a lock of its own: when it returns an error without renaming, the temp file is
-/// removed and nothing lands at the final path.
+/// removed and nothing lands at the final path. A gate that returns Ok without a successful rename is
+/// an error and the temp file is removed the same way.
 pub fn write_user_file_atomically_gated(
     final_path: &Path,
     contents: &str,
@@ -1306,7 +1307,21 @@ pub fn write_user_file_atomically_gated(
         if mode.is_none() {
             apply_current_dest_mode(tmp, dest)?;
         }
-        gate(&|| std::fs::rename(tmp, dest))
+        let landed = std::cell::Cell::new(false);
+        gate(&|| {
+            std::fs::rename(tmp, dest)?;
+            landed.set(true);
+            Ok(())
+        })?;
+        // A gate that says Ok without a successful publish would leave the temp file behind and
+        // report a write that never landed.
+        if landed.get() {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "the write gate returned without publishing the file",
+            ))
+        }
     })
 }
 

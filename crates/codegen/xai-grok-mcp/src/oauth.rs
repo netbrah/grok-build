@@ -103,13 +103,19 @@ pub async fn login_mcp_server(
 ) -> LoginOutcome {
     // One login per server at a time, across processes and inside this one. A second caller waits
     // here; if the first one signed in, that is this one's result too, otherwise it starts its own.
+    let epoch = crate::oauth_login::login_epoch(server_name);
     let token_before = stored_access_token(server_name, server_url).await;
-    let _lock = match lock_auth(server_name, opts.on_wait.clone()).await {
+    let _lock = match lock_auth(server_name, opts.on_wait.clone(), epoch).await {
         Ok(lock) => lock,
-        Err(e) => return LoginOutcome::SetupFailed(e.to_string()),
+        Err(e) => return e.into_outcome(),
     };
     // Registered as soon as the lock is held, so a forced login can stop this attempt in any step.
     let attempt = crate::oauth_login::begin_attempt(server_name, opts.timeout);
+    // A forced login that started while this one waited has already looked for an attempt to stop
+    // and found none; checking after registering means any later one finds this attempt instead.
+    if crate::oauth_login::login_epoch(server_name) != epoch {
+        return LoginOutcome::Cancelled;
+    }
     let token_after = stored_access_token(server_name, server_url).await;
     if token_after.is_some() && token_after != token_before {
         tracing::info!(
@@ -198,6 +204,14 @@ pub(crate) async fn authenticate_mcp_server_dedup(
     byo_config: Option<&McpOAuthConfig>,
     force: bool,
 ) -> Result<(), LoginOutcome> {
+    // Taken before anything else and carried to the lock, never re-read there: by then another
+    // forced login may have bumped it. A forced login bumps so every login that began earlier sees
+    // it (one that waits for the lock has no registered attempt for cancel_login to find).
+    let epoch = if force {
+        crate::oauth_login::supersede_logins(server_name)
+    } else {
+        crate::oauth_login::login_epoch(server_name)
+    };
     let mut in_flight = IN_FLIGHT_AUTH.lock().await;
 
     if in_flight
@@ -252,8 +266,15 @@ pub(crate) async fn authenticate_mcp_server_dedup(
 
     // A forced login also takes the cross-process lock, but skips the refresh the caller just tried.
     #[cfg(unix)]
-    let result =
-        authenticate_with_fs_lock(server_name, server_url, auth_manager, byo_config, force).await;
+    let result = authenticate_with_fs_lock(
+        server_name,
+        server_url,
+        auth_manager,
+        byo_config,
+        force,
+        epoch,
+    )
+    .await;
     #[cfg(not(unix))]
     let result = run_browser_auth_flow(
         server_name,
@@ -286,6 +307,18 @@ pub(crate) enum AuthLockError {
     Unavailable(String),
     #[error("another sign-in for this server is still running; try again in a few minutes")]
     Busy,
+    /// A forced login started after this one began waiting.
+    #[error("a newer sign-in took over")]
+    Superseded,
+}
+
+impl AuthLockError {
+    fn into_outcome(self) -> LoginOutcome {
+        match self {
+            Self::Superseded => LoginOutcome::Cancelled,
+            other => LoginOutcome::SetupFailed(other.to_string()),
+        }
+    }
 }
 
 /// Takes this server's cross-process login lock, waiting (bounded) for another login to finish.
@@ -295,6 +328,7 @@ pub(crate) enum AuthLockError {
 async fn lock_auth(
     server_name: &str,
     on_wait: Option<crate::oauth_login::WaitHook>,
+    epoch: u64,
 ) -> Result<Option<std::fs::File>, AuthLockError> {
     let Some(lock_path) = auth_lock_path(server_name) else {
         return Err(AuthLockError::Unavailable(
@@ -325,6 +359,9 @@ async fn lock_auth(
             match err.kind() {
                 std::io::ErrorKind::Interrupted => continue,
                 std::io::ErrorKind::WouldBlock => {
+                    if crate::oauth_login::login_epoch(&server) != epoch {
+                        return Err(AuthLockError::Superseded);
+                    }
                     if !announced {
                         announced = true;
                         if let Some(on_wait) = &on_wait {
@@ -350,6 +387,7 @@ async fn lock_auth(
 async fn lock_auth(
     _server_name: &str,
     _on_wait: Option<crate::oauth_login::WaitHook>,
+    _epoch: u64,
 ) -> Result<Option<std::fs::File>, AuthLockError> {
     Ok(None)
 }
@@ -361,14 +399,18 @@ async fn authenticate_with_fs_lock(
     auth_manager: &Arc<Mutex<AuthorizationManager>>,
     byo_config: Option<&McpOAuthConfig>,
     force: bool,
+    epoch: u64,
 ) -> Result<(), LoginOutcome> {
     let token_before = stored_access_token(server_name, server_url).await;
-    let _lock_guard = match lock_auth(server_name, None).await {
+    let _lock_guard = match lock_auth(server_name, None, epoch).await {
         Ok(lock) => lock,
-        Err(e) => return login_result(LoginOutcome::SetupFailed(e.to_string())),
+        Err(e) => return login_result(e.into_outcome()),
     };
     // Registered as soon as the lock is held, so a forced login can stop this attempt in any step.
     let attempt = crate::oauth_login::begin_attempt(server_name, BROWSER_AUTH_TIMEOUT);
+    if crate::oauth_login::login_epoch(server_name) != epoch {
+        return Err(LoginOutcome::Cancelled);
+    }
 
     if force {
         // The caller already refreshed and hydrated this manager; an explicit re-login goes to the browser.

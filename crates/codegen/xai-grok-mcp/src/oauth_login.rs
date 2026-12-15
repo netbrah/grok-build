@@ -195,6 +195,55 @@ pub mod copy {
     pub const CHECKING: &str = "Checking that sign-in…";
     pub const FAILED_PRESS_R: &str = FAILED;
 
+    /// The one-shot command line has no r key and nothing opens on a headless host, so it keeps each
+    /// shared line's first sentence and swaps the ending (and the first step).
+    pub const STEP_1_CLI: &str = "1. Open the link below and sign in (it may already be open).";
+    pub const STALE_CLI: &str = "This link is from an older attempt. Run the command again.";
+    pub const EXPIRED_CLI: &str = "That took too long. Run the command again.";
+    pub const FAILED_CLI: &str = "That sign-in didn't work. Run the command again.";
+
+    /// [paste_error], worded for the command line.
+    pub fn paste_error_cli(error: &PasteError) -> Option<String> {
+        paste_error_on(Surface::Cli, error)
+    }
+
+    /// [submit_error], worded for the command line.
+    pub fn submit_error_cli(error: &SubmitError) -> String {
+        submit_error_on(Surface::Cli, error)
+    }
+
+    /// [outcome_line], worded for the command line.
+    pub fn outcome_line_cli(outcome: &LoginOutcome) -> String {
+        outcome_line_on(Surface::Cli, outcome)
+    }
+
+    #[derive(Clone, Copy)]
+    enum Surface {
+        Screen,
+        Cli,
+    }
+
+    impl Surface {
+        fn stale(self) -> &'static str {
+            match self {
+                Self::Screen => STALE,
+                Self::Cli => STALE_CLI,
+            }
+        }
+        fn expired(self) -> &'static str {
+            match self {
+                Self::Screen => EXPIRED,
+                Self::Cli => EXPIRED_CLI,
+            }
+        }
+        fn failed(self) -> &'static str {
+            match self {
+                Self::Screen => FAILED,
+                Self::Cli => FAILED_CLI,
+            }
+        }
+    }
+
     /// "Sign in to 'name'".
     pub fn headline(server: &str) -> String {
         format!("Sign in to '{server}'")
@@ -211,29 +260,37 @@ pub mod copy {
 
     /// The one line for a pasted text that was not accepted; None for an empty paste (ignored).
     pub fn paste_error(error: &PasteError) -> Option<String> {
+        paste_error_on(Surface::Screen, error)
+    }
+
+    fn paste_error_on(surface: Surface, error: &PasteError) -> Option<String> {
         Some(match error {
             PasteError::Empty => return None,
             PasteError::NotCallbackUrl { .. } => NOT_A_URL.to_string(),
             // Every attempt listens on its own port, so another port is an older attempt.
-            PasteError::WrongPort { .. } => STALE.to_string(),
+            PasteError::WrongPort { .. } => surface.stale().to_string(),
             PasteError::Incomplete("code") => NO_CODE.to_string(),
             PasteError::Incomplete(_) => NOT_A_URL.to_string(),
             PasteError::OAuthError(message) if message.contains("access_denied") => {
                 DENIED.to_string()
             }
-            PasteError::OAuthError(_) => FAILED.to_string(),
+            PasteError::OAuthError(_) => surface.failed().to_string(),
         })
     }
 
     /// The one line for an address that the attempt refused or could not finish.
     pub fn submit_error(error: &SubmitError) -> String {
+        submit_error_on(Surface::Screen, error)
+    }
+
+    fn submit_error_on(surface: Surface, error: &SubmitError) -> String {
         match error {
-            SubmitError::UnknownState | SubmitError::StateMismatch => STALE.to_string(),
+            SubmitError::UnknownState | SubmitError::StateMismatch => surface.stale().to_string(),
             SubmitError::AlreadyCompleted => ALREADY_SIGNED_IN.to_string(),
-            SubmitError::Expired => EXPIRED.to_string(),
+            SubmitError::Expired => surface.expired().to_string(),
             SubmitError::Denied(_) => DENIED.to_string(),
-            SubmitError::ExchangeFailed(_) => FAILED.to_string(),
-            SubmitError::PreviouslyFailed => FAILED.to_string(),
+            SubmitError::ExchangeFailed(_) => surface.failed().to_string(),
+            SubmitError::PreviouslyFailed => surface.failed().to_string(),
             SubmitError::PreviouslyDenied => DENIED.to_string(),
             SubmitError::InProgress => CHECKING.to_string(),
             SubmitError::Malformed(message) if message.to_lowercase().contains("code") => {
@@ -257,11 +314,15 @@ pub mod copy {
 
     /// The one line that ends a login.
     pub fn outcome_line(outcome: &LoginOutcome) -> String {
+        outcome_line_on(Surface::Screen, outcome)
+    }
+
+    fn outcome_line_on(surface: Surface, outcome: &LoginOutcome) -> String {
         match outcome {
             LoginOutcome::Success { .. } => SIGNED_IN.to_string(),
-            LoginOutcome::Expired => EXPIRED.to_string(),
+            LoginOutcome::Expired => surface.expired().to_string(),
             LoginOutcome::Denied(_) => DENIED.to_string(),
-            LoginOutcome::ExchangeFailed(_) => FAILED.to_string(),
+            LoginOutcome::ExchangeFailed(_) => surface.failed().to_string(),
             LoginOutcome::Cancelled => CANCELLED.to_string(),
             LoginOutcome::SetupFailed(message) => format!("Couldn't start sign-in: {message}"),
         }
@@ -523,6 +584,9 @@ struct Registry {
     by_server: HashMap<String, Arc<AttemptHandle>>,
     /// Recently ended attempts, so a late input reads "already finished" rather than "unknown".
     finished: VecDeque<(String, Closing)>,
+    /// Bumped each time a forced login starts for a server; a login that began earlier and is
+    /// still waiting for the lock gives way when it sees the number moved.
+    epochs: HashMap<String, u64>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
@@ -558,6 +622,28 @@ pub(crate) struct AttemptGuard {
     server: String,
     handle: Arc<AttemptHandle>,
     deadline: tokio::time::Instant,
+}
+
+/// The server's login epoch. A login reads it before it waits for the lock and compares after.
+pub(crate) fn login_epoch(server_name: &str) -> u64 {
+    REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .epochs
+        .get(server_name)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// A forced login is starting: every login of this server that began earlier and has not yet
+/// started its attempt is now out of date and must end as stopped instead of running. Returns the
+/// epoch it set, which is the one the forced login itself runs under: re-reading it later could
+/// pick up a newer forced login's number and hide that this one was superseded.
+pub(crate) fn supersede_logins(server_name: &str) -> u64 {
+    let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = registry.epochs.entry(server_name.to_string()).or_insert(0);
+    *epoch += 1;
+    *epoch
 }
 
 /// Registers the attempt of a server that now holds its login lock.
