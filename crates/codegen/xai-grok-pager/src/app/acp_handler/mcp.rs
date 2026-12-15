@@ -279,6 +279,10 @@ pub(super) fn handle_mcp_auth_url(notif: &acp::ExtNotification, app: &mut AppVie
         );
         return false;
     }
+    if let (None, Some(live)) = (payload.attempt_id, live) {
+        // Only an older agent sends a push without the id; accepted, but a stale link could get through.
+        tracing::info!(server = %payload.server_name, live, "untagged url push");
+    }
     modal.open_mcp_auth(&payload, crate::views::mcp_auth_paste::now_unix_ms());
     true
 }

@@ -1971,6 +1971,13 @@ pub(crate) fn auth_url_notification(
     }
 }
 
+/// The one place a built push becomes the ACP notification. Its payload comes from auth_url_notification,
+/// which requires the attempt id, so an untagged push can only come from an older agent.
+pub(crate) fn auth_url_push(payload: &McpAuthUrlNotification) -> Option<acp::ExtNotification> {
+    let params = serde_json::value::to_raw_value(payload).ok()?;
+    Some(acp::ExtNotification::new(mcp_methods::AUTH_URL, params.into()))
+}
+
 pub(crate) fn unix_ms(t: std::time::SystemTime) -> u64 {
     t.duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -4230,7 +4237,7 @@ mod tests {
                     builds.push((rel.clone(), line.trim().to_string()));
                 }
                 if line.contains("McpAuthUrlNotification {")
-                    && !["struct ", "impl ", "fn "].iter().any(|k| line.contains(k))
+                    && !["struct ", "impl ", "fn ", "-> "].iter().any(|k| line.contains(k))
                 {
                     literals.push(rel.clone());
                 }
