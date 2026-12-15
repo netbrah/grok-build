@@ -898,23 +898,83 @@
         assert!(label.starts_with("authenticating... ") && label.ends_with(" left"), "{label}");
     }
 
+    fn waiting_notif(server: &str) -> acp::ExtNotification {
+        acp_fixtures::ext_notification(
+            "x.ai/mcp/auth_waiting",
+            &serde_json::json!({"sessionId": "sess-1", "serverName": server}),
+        )
+    }
+
+    /// An open /mcps with a sign-in for docs pressed and its link not here yet.
+    fn app_signing_in_to_docs() -> AppView {
+        let mut app = make_app_with_agent("sess-1");
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.mcp_auth_attempts.begin("docs");
+        let mut modal = crate::views::extensions_modal::ExtensionsModalState::new(
+            crate::views::extensions_modal::ExtensionsTab::McpServers,
+        );
+        modal.pending_action = Some("authenticating...".to_string());
+        modal.pending_entry_index = Some(0);
+        agent.extensions_modal = Some(modal);
+        app
+    }
+
+    fn pending(app: &AppView) -> Option<String> {
+        test_agent(app, AgentId(0)).extensions_modal.as_ref().unwrap().pending_action.clone()
+    }
+
     #[test]
     fn mcp_auth_waiting_says_another_sign_in_is_running() {
-        let notif = acp_fixtures::ext_notification(
-            "x.ai/mcp/auth_waiting",
-            &serde_json::json!({"sessionId": "sess-1", "serverName": "docs"}),
-        );
+        let notif = waiting_notif("docs");
         let mut app = make_app_with_agent("sess-1");
         assert!(!handle_ext_notification(&notif, &mut app), "modal closed");
-        app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = Some(
-            crate::views::extensions_modal::ExtensionsModalState::new(
-                crate::views::extensions_modal::ExtensionsTab::McpServers,
-            ),
-        );
+        let mut app = app_signing_in_to_docs();
         assert!(handle_ext_notification(&notif, &mut app));
-        let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
-        assert_eq!(modal.pending_action.as_deref(), Some(crate::views::mcp_auth_paste::WAITING_LABEL));
+        assert_eq!(pending(&app).as_deref(), Some(crate::views::mcp_auth_paste::WAITING_LABEL));
         assert_eq!(crate::views::mcp_auth_paste::WAITING_LABEL, "Waiting for another sign-in…");
+    }
+
+    /// The lock holder's overlay shows the waiting label only for the sign-in it is running: not for another
+    /// server's wait, not with nothing in flight, not over an open box.
+    #[test]
+    fn mcp_auth_waiting_never_labels_another_servers_row_or_an_open_box() {
+        // Another server is waiting.
+        let mut app = app_signing_in_to_docs();
+        assert!(!handle_ext_notification(&waiting_notif("other"), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some("authenticating..."));
+        // Nothing is in flight in this modal (no sign-in pressed, or an unrelated action is running).
+        let mut app = app_signing_in_to_docs();
+        let modal = app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap();
+        modal.pending_action = None;
+        assert!(!handle_ext_notification(&waiting_notif("docs"), &mut app));
+        assert_eq!(pending(&app), None);
+        let mut app = app_signing_in_to_docs();
+        let modal = app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap();
+        modal.pending_action = Some("enabling...".to_string());
+        assert!(!handle_ext_notification(&waiting_notif("docs"), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some("enabling..."));
+        // This agent has no live attempt for the server (its attempt ended, or another agent's login waits).
+        let mut app = app_signing_in_to_docs();
+        app.agents.get_mut(&AgentId(0)).unwrap().mcp_auth_attempts = Default::default();
+        assert!(!handle_ext_notification(&waiting_notif("docs"), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some("authenticating..."));
+        // The box is already open: its own countdown label stays.
+        let mut app = app_signing_in_to_docs();
+        let modal = app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap();
+        modal.open_mcp_auth(
+            &xai_grok_shell::extensions::mcp::McpAuthUrlNotification {
+                session_id: "sess-1".into(),
+                server_name: "docs".into(),
+                authorize_url: "https://mcp.example.com/authorize?state=s1".into(),
+                callback_port: 41234,
+                deadline_unix_ms: crate::views::mcp_auth_paste::now_unix_ms() + 600_000,
+                attempt_id: None,
+            },
+            crate::views::mcp_auth_paste::now_unix_ms(),
+        );
+        let before = pending(&app);
+        assert!(!handle_ext_notification(&waiting_notif("docs"), &mut app));
+        assert_eq!(pending(&app), before);
     }
 
     #[test]
