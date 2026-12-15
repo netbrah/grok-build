@@ -1678,6 +1678,10 @@ mod is_hidden_tests;
 mod head_fields_tests;
 
 #[cfg(test)]
+#[path = "persistence_search_mode_tests.rs"]
+mod persistence_search_mode_tests;
+
+#[cfg(test)]
 #[path = "persistence_generated_title_tests.rs"]
 mod generated_title_tests;
 
