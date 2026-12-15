@@ -1,19 +1,29 @@
-//! Search-mode change on resume (engineering-lead/search-mode-resume, red tests).
+//! Search-mode change on resume (engineering-lead/search-mode-resume): pins.
 //!
 //! The tool-search mode is re-read from the catalog row on every resume and
 //! switch, so a session that ran client-executed search can resume on a
 //! server-search row, and the reverse. The stored history keeps the other
 //! quadrant's discovery pair and calls to tools the new row does not declare.
 //!
-//! Rule under test. HELD: harness-lead (2026-12-14) held both send-time
-//! lowerings. The four lowering tests are `#[ignore]`d (harness-lead ruling
-//! 2026-12-15) and fail when run with `--ignored` until a fix lands. Do not
-//! make them pass by editing an assertion.
-//! - a `tool_search_call`/`tool_search_output` whose `execution` is not the
-//!   request's declared quadrant reaches the wire only as the text placeholder,
-//!   the same lowering the undeclared-server arm already applies;
-//! - no `function_call` reaches the wire for a tool that is neither declared in
-//!   `tools` nor loaded by an on-mode search output (defined below).
+//! Rule pinned here (harness-lead ruling 2026-12-15 00:43 ET, which rejected
+//! send-time lowering and function_call-to-text): across a flip, in both
+//! directions, replay stays raw.
+//! - an off-mode `tool_search_call`/`tool_search_output` (its `execution` is
+//!   not the request's declared quadrant) reaches the wire raw, with its own
+//!   `execution` and `call_id`, not as a text placeholder;
+//! - every `function_call` stays a typed item, including calls to tools the new
+//!   row neither declares nor loads on-mode, and is paired one-to-one by
+//!   `call_id` with its typed `function_call_output`: no orphan either way.
+//!
+//! Wire receipts, gpt-5.4-mini, store:false, every valid cross-mode body
+//! returned 200 (box POSTs 2026-12-14/15, evidence
+//! wt/grok-build/engineering-lead-search-mode-resume.evidence/probes-q and
+//! probes-q3b2): q1 client pair under a hosted declaration; q2 server pair
+//! under a client declaration; q3a namespaced call to an undeclared
+//! namespace; q3b-corrected plain call to a tool absent from `tools[]`. Bodies
+//! from harness-lab knowledge/openai/search-mode-resume/HANDOFF-oai-harness.md
+//! @cb230d4. Lowering would strip search context with no wire reason, so a
+//! future lowering has to change this pinned rule on purpose.
 //!
 //! Definitions, all over the one request body being checked:
 //! - declared quadrant: from the request's own `tools[]` entry of type
@@ -30,12 +40,7 @@
 //!   or a namespace entry named the call's `namespace` whose `tools` contain
 //!   a member named the call's `name`.
 //!
-//! The same-mode control must stay green before and after any fix.
-//!
-//! Requirement on any future lowering fix: no orphan in either direction. A
-//! `function_call` and the `function_call_output` with the same `call_id` are
-//! folded to text or dropped together, so no output is left without its call
-//! and no call without its output. A fix must add that assertion here.
+//! The same-mode control pins the hosted pair raw with no stray call.
 //!
 //! `SEARCH_MODE_RESUME_DUMP`, when set to a directory, receives the encoded
 //! bodies the live probes post. `SEARCH_MODE_RESUME_LIVE`, when set to a JSON
@@ -361,9 +366,65 @@ fn undeclared_unloaded_calls(body: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Every `function_call` and `function_call_output` stays a typed item, and the
+/// two are paired one-to-one by `call_id`: no orphan in either direction.
+fn assert_calls_typed_and_paired(body: &Value) {
+    let ids = |kind: &str| -> Vec<String> {
+        let mut ids: Vec<String> = input_of(body)
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some(kind))
+            .map(|item| {
+                item.get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        ids.sort();
+        ids
+    };
+    let calls = ids("function_call");
+    let outputs = ids("function_call_output");
+    assert!(
+        !calls.is_empty(),
+        "history calls must reach the wire typed: {body}"
+    );
+    let unique: BTreeSet<&String> = calls.iter().collect();
+    assert_eq!(
+        unique.len(),
+        calls.len(),
+        "one function_call per call_id: {calls:?}"
+    );
+    assert_eq!(calls, outputs, "calls and outputs must pair by call_id");
+}
+
+/// The off-mode search items on the wire, as (type, execution, call_id).
+fn off_mode_pair(body: &Value) -> Vec<(String, String, Value)> {
+    let quadrant = declared_quadrant(body);
+    input_of(body)
+        .iter()
+        .filter(|item| is_search_item(item))
+        .filter(|item| item.get("execution").and_then(Value::as_str) != quadrant)
+        .map(|item| {
+            (
+                item.get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                item.get("execution")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                item.get("call_id").cloned().unwrap_or(Value::Null),
+            )
+        })
+        .collect()
+}
+
+/// Pin (receipt q1, 200): a client pair replayed under a hosted declaration
+/// stays raw, with `execution: "client"` and its `call_id`.
 #[test]
-#[ignore = "HELD: search-mode-resume lowering, harness-lead ruling 2026-12-14"]
-fn client_to_server_resume_lowers_the_client_search_pair_to_placeholders() {
+fn client_to_server_resume_replays_the_client_search_pair_raw() {
     let body = encoded(&server_row(
         client_search_history(client_tool_search_call()),
     ));
@@ -372,29 +433,40 @@ fn client_to_server_resume_lowers_the_client_search_pair_to_placeholders() {
         Some("server"),
         "server row declares hosted search"
     );
-    let off_mode = off_mode_search_items(&body);
-    assert!(
-        off_mode.is_empty(),
-        "client-executed search items reached a server-search request: {off_mode:#?}"
+    let id = json!("call_tsc_resume_1");
+    assert_eq!(
+        off_mode_pair(&body),
+        vec![
+            (
+                "tool_search_call".to_owned(),
+                "client".to_owned(),
+                id.clone()
+            ),
+            ("tool_search_output".to_owned(), "client".to_owned(), id),
+        ],
+        "the client pair must reach a server-search request raw: {body}"
     );
 }
 
+/// Pin (receipts q3b-corrected and q1, 200): calls the server row does not
+/// declare (the bridge and the flat CRM call) stay typed and paired.
 #[test]
-#[ignore = "HELD: search-mode-resume lowering, harness-lead ruling 2026-12-14"]
-fn client_to_server_resume_sends_no_call_to_an_undeclared_unloaded_tool() {
+fn client_to_server_resume_keeps_calls_typed_and_paired() {
     let body = encoded(&server_row(
         client_search_history(client_tool_search_call()),
     ));
-    let stray = undeclared_unloaded_calls(&body);
-    assert!(
-        stray.is_empty(),
-        "function_call for tools neither declared nor loaded on-mode: {stray:?}"
+    assert_calls_typed_and_paired(&body);
+    assert_eq!(
+        undeclared_unloaded_calls(&body),
+        vec!["search_tool", "use_tool", "crm__list"],
+        "undeclared calls replay as typed calls, not text"
     );
 }
 
+/// Pin (receipt q2, 200): a hosted pair replayed under a client declaration
+/// stays raw, with `execution: "server"` and a null `call_id`.
 #[test]
-#[ignore = "HELD: search-mode-resume lowering, harness-lead ruling 2026-12-14"]
-fn server_to_client_resume_lowers_the_server_search_pair_to_placeholders() {
+fn server_to_client_resume_replays_the_server_search_pair_raw() {
     let body = encoded(&client_row(
         server_search_history(&fixture_server_history()),
     ));
@@ -403,28 +475,41 @@ fn server_to_client_resume_lowers_the_server_search_pair_to_placeholders() {
         Some("client"),
         "client row declares client search"
     );
-    let off_mode = off_mode_search_items(&body);
-    assert!(
-        off_mode.is_empty(),
-        "server-executed search items reached a client-search request: {off_mode:#?}"
+    assert_eq!(
+        off_mode_pair(&body),
+        vec![
+            (
+                "tool_search_call".to_owned(),
+                "server".to_owned(),
+                Value::Null
+            ),
+            (
+                "tool_search_output".to_owned(),
+                "server".to_owned(),
+                Value::Null
+            ),
+        ],
+        "the hosted pair must reach a client-search request raw: {body}"
     );
 }
 
+/// Pin (receipt q3a, 200): the namespaced call into an undeclared namespace
+/// stays typed, namespace kept, and paired.
 #[test]
-#[ignore = "HELD: search-mode-resume lowering, harness-lead ruling 2026-12-14"]
-fn server_to_client_resume_sends_no_call_to_an_undeclared_unloaded_tool() {
+fn server_to_client_resume_keeps_calls_typed_and_paired() {
     let body = encoded(&client_row(
         server_search_history(&fixture_server_history()),
     ));
-    let stray = undeclared_unloaded_calls(&body);
-    assert!(
-        stray.is_empty(),
-        "function_call for tools neither declared nor loaded on-mode: {stray:?}"
+    assert_calls_typed_and_paired(&body);
+    assert_eq!(
+        undeclared_unloaded_calls(&body),
+        vec!["mcp__crm.list"],
+        "the namespaced call replays typed with its namespace"
     );
 }
 
 /// Control: same-mode replay keeps the hosted pair raw and the namespaced
-/// call, so a fix cannot pass by lowering every search item.
+/// call loaded on-mode, so nothing is off-mode or stray.
 #[test]
 fn same_mode_server_resume_still_replays_the_hosted_pair() {
     let body = encoded(&server_row(
