@@ -706,11 +706,11 @@
 
     fn app_with_live_attempt(live: u64) -> AppView {
         let mut app = make_app_with_agent("sess-1");
-        let mut modal = crate::views::extensions_modal::ExtensionsModalState::new(
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.mcp_auth_attempts.set("docs", live);
+        agent.extensions_modal = Some(crate::views::extensions_modal::ExtensionsModalState::new(
             crate::views::extensions_modal::ExtensionsTab::McpServers,
-        );
-        modal.mcp_auth_attempt = Some(live);
-        app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = Some(modal);
+        ));
         app
     }
 

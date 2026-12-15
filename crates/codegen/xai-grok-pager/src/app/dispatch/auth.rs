@@ -437,8 +437,8 @@ pub(super) fn handle_mcp_auth_trigger_done(
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
-    if let Some(ref mut modal) = agent.extensions_modal
-        && modal.mcp_auth_attempt.is_some_and(|live| live != attempt)
+    if agent.mcp_auth_attempts.is_superseded(&server_name, attempt)
+        && let Some(ref mut modal) = agent.extensions_modal
     {
         // The word of another attempt (one stopped with Esc before this one started). It never lands on the
         // box or clears the live attempt's row; a token it saved is still news, so it is labelled as such.
@@ -489,8 +489,7 @@ pub(super) fn handle_mcp_auth_trigger_done(
                 if restart {
                     // The old attempt's final word; the queued r now starts a fresh one.
                     modal.pending_action = Some("authenticating...".to_string());
-                    let attempt = crate::views::mcp_auth_paste::next_attempt_id();
-                    modal.mcp_auth_attempt = Some(attempt);
+                    let attempt = agent.mcp_auth_attempts.begin(&server_name);
                     return match agent.session.session_id.clone() {
                         Some(session_id) => vec![Effect::McpAuthTrigger {
                             agent_id,
@@ -659,10 +658,7 @@ pub(super) fn handle_mcp_setup_submit_done(
         }
         return vec![];
     };
-    let attempt = crate::views::mcp_auth_paste::next_attempt_id();
-    if let Some(ref mut modal) = agent.extensions_modal {
-        modal.mcp_auth_attempt = Some(attempt);
-    }
+    let attempt = agent.mcp_auth_attempts.begin(&server_name);
     vec![Effect::McpAuthTrigger {
         agent_id,
         session_id,

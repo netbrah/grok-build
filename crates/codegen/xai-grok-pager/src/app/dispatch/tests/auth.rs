@@ -860,7 +860,7 @@ fn mcp_auth_app(hidden: bool) -> AppView {
         crate::views::mcp_auth_paste::now_unix_ms(),
     );
     modal.mcp_auth.as_mut().unwrap().hidden = hidden;
-    modal.mcp_auth_attempt = Some(TEST_ATTEMPT);
+    agent.mcp_auth_attempts.set("docs", TEST_ATTEMPT);
     agent.extensions_modal = Some(modal);
     app
 }

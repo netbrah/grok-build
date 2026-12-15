@@ -741,10 +741,7 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
-            let attempt = crate::views::mcp_auth_paste::next_attempt_id();
-            if let Some(modal) = agent.extensions_modal.as_mut() {
-                modal.mcp_auth_attempt = Some(attempt);
-            }
+            let attempt = agent.mcp_auth_attempts.begin(&server_name);
             vec![Effect::McpAuthTrigger {
                 agent_id: id,
                 session_id,

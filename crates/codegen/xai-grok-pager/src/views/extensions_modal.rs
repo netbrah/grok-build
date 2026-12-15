@@ -1849,9 +1849,6 @@ pub struct ExtensionsModalState {
     pub mcp_setup: Option<McpSetupFormState>,
     /// Paste-back OAuth sign-in for the server being authenticated (see [`crate::views::mcp_auth_paste`]).
     pub mcp_auth: Option<crate::views::mcp_auth_paste::McpAuthPasteState>,
-    /// The id of the live auth_trigger this modal sent (see mcp_auth_paste::next_attempt_id). Final words from
-    /// other attempts, such as one stopped with Esc, never land on the sign-in box.
-    pub mcp_auth_attempt: Option<u64>,
     /// Modal message state (error, confirmation prompt, etc.).
     pub modal_message: Option<ModalMessage>,
     /// Description of an in-flight action (blocks buttons while set).
@@ -1964,7 +1961,6 @@ impl ExtensionsModalState {
             input: None,
             mcp_setup: None,
             mcp_auth: None,
-            mcp_auth_attempt: None,
             modal_message: None,
             pending_action: None,
             pending_entry_index: None,

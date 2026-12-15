@@ -260,15 +260,15 @@ pub(super) fn handle_mcp_auth_url(notif: &acp::ExtNotification, app: &mut AppVie
         return false;
     };
     let id = matched.agent_id();
-    let Some(modal) = app
-        .agents
-        .get_mut(&id)
-        .and_then(|a| a.extensions_modal.as_mut())
-    else {
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return false;
+    };
+    let live = agent.mcp_auth_attempts.live(&payload.server_name);
+    let Some(modal) = agent.extensions_modal.as_mut() else {
         tracing::debug!(server = %payload.server_name, "MCP sign-in URL arrived with the extensions modal closed");
         return false;
     };
-    if let (Some(pushed), Some(live)) = (payload.attempt_id, modal.mcp_auth_attempt)
+    if let (Some(pushed), Some(live)) = (payload.attempt_id, live)
         && pushed != live
     {
         tracing::info!(
