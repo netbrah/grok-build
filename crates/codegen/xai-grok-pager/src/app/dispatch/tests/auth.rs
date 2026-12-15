@@ -838,3 +838,123 @@ fn auth_complete_preserves_show_resolved_model_when_absent() {
 
     assert!(!app.show_resolved_model);
 }
+
+fn mcp_auth_app(hidden: bool) -> AppView {
+    use crate::views::extensions_modal::{ExtensionsModalState, ExtensionsTab};
+    let mut app = test_app_with_agent();
+    let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+    agent.session.session_id = Some(acp::SessionId::new("sess-mcp-auth"));
+    let mut modal = ExtensionsModalState::new(ExtensionsTab::McpServers);
+    modal.open_mcp_auth(
+        &xai_grok_shell::extensions::mcp::McpAuthUrlNotification {
+            session_id: "sess-mcp-auth".into(),
+            server_name: "docs".into(),
+            authorize_url: "https://mcp.example.com/authorize?state=s1".into(),
+            callback_port: 41234,
+            deadline_unix_ms: crate::views::mcp_auth_paste::now_unix_ms() + 600_000,
+        },
+        crate::views::mcp_auth_paste::now_unix_ms(),
+    );
+    modal.mcp_auth.as_mut().unwrap().hidden = hidden;
+    agent.extensions_modal = Some(modal);
+    app
+}
+
+fn mcp_auth_form(app: &AppView) -> Option<&crate::views::mcp_auth_paste::McpAuthPasteState> {
+    test_agent(app, AgentId(0)).extensions_modal.as_ref().unwrap().mcp_auth.as_ref()
+}
+
+#[test]
+fn mcp_auth_submit_action_becomes_an_effect_for_the_session() {
+    let mut app = mcp_auth_app(false);
+    app.active_view = ActiveView::Agent(AgentId(0));
+    let effects = dispatch(
+        Action::McpAuthSubmit {
+            server_name: "docs".into(),
+            redirect_url: crate::views::mcp_auth_paste::PastedRedirectUrl(
+                "http://127.0.0.1:41234/callback?code=c&state=s1".into(),
+            ),
+        },
+        &mut app,
+    );
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::McpAuthSubmit { agent_id: AgentId(0), session_id, server_name, .. }]
+                if session_id.0.as_ref() == "sess-mcp-auth" && server_name == "docs"
+        ),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn mcp_auth_bad_paste_keeps_the_form_then_success_names_the_key() {
+    use crate::views::mcp_auth_paste::{McpAuthPastePhase, McpAuthSubmitErrorKind};
+    let mut app = mcp_auth_app(false);
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::McpAuthSubmitDone {
+            agent_id: AgentId(0),
+            server_name: "docs".into(),
+            result: Err((McpAuthSubmitErrorKind::InvalidRedirect, "the redirect URL is incomplete".into())),
+        }),
+        &mut app,
+    );
+    assert!(effects.is_empty());
+    let form = mcp_auth_form(&app).expect("form stays open");
+    assert_eq!(form.phase, McpAuthPastePhase::AwaitingPaste);
+    assert_eq!(form.error.as_deref(), Some("the redirect URL is incomplete"));
+
+    dispatch(
+        Action::TaskComplete(TaskResult::McpAuthSubmitDone {
+            agent_id: AgentId(0),
+            server_name: "docs".into(),
+            result: Ok(()),
+        }),
+        &mut app,
+    );
+    assert_eq!(mcp_auth_form(&app).unwrap().phase, McpAuthPastePhase::Connecting);
+
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::McpAuthTriggerDone {
+            agent_id: AgentId(0),
+            server_name: "docs".into(),
+            result: Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated {
+                key: Some("docs:https://mcp.example.com/mcp".into()),
+            }),
+        }),
+        &mut app,
+    );
+    assert!(effects.iter().any(|e| matches!(e, Effect::FetchMcpsList { .. })));
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    assert!(modal.pending_action.is_none());
+    assert!(modal.modal_message.is_none());
+    assert_eq!(
+        modal.mcp_auth.as_ref().unwrap().phase,
+        McpAuthPastePhase::Succeeded { key: Some("docs:https://mcp.example.com/mcp".into()) }
+    );
+}
+
+#[test]
+fn mcp_auth_trigger_expired_says_press_i_again() {
+    use crate::views::mcp_auth_paste::McpAuthPastePhase;
+    use crate::views::extensions_modal::ModalMessage;
+    let expired = || {
+        Action::TaskComplete(TaskResult::McpAuthTriggerDone {
+            agent_id: AgentId(0),
+            server_name: "docs".into(),
+            result: Ok(crate::app::actions::McpAuthTriggerOutcome::Expired),
+        })
+    };
+    let mut app = mcp_auth_app(false);
+    dispatch(expired(), &mut app);
+    assert_eq!(mcp_auth_form(&app).unwrap().phase, McpAuthPastePhase::Expired);
+    assert!(test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap().modal_message.is_none());
+
+    let mut app = mcp_auth_app(true);
+    dispatch(expired(), &mut app);
+    assert!(mcp_auth_form(&app).is_none(), "a hidden form is dropped");
+    match &test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap().modal_message {
+        Some(ModalMessage::Error(msg)) => assert!(msg.contains("Press i"), "{msg}"),
+        other => panic!("expected the expiry error, got {other:?}"),
+    }
+}

@@ -3235,3 +3235,57 @@ async fn hydrate_team_capability_adapter_maps_every_reply_to_the_asking_identity
                 .is_err()
         );
 }
+
+#[test]
+fn mcp_auth_submit_params_use_the_shell_wire_shape() {
+    let params = mcp_auth_submit_params(
+        &acp::SessionId::new("s1"),
+        "docs",
+        &crate::views::mcp_auth_paste::PastedRedirectUrl("http://127.0.0.1:41234/callback?code=c&state=s".into()),
+    );
+    assert_eq!(
+        serde_json::to_value(&params).unwrap(),
+        serde_json::json!({
+            "sessionId": "s1",
+            "serverName": "docs",
+            "redirectUrl": "http://127.0.0.1:41234/callback?code=c&state=s",
+        })
+    );
+}
+
+#[test]
+fn parse_mcp_auth_submit_response_reads_ok_and_reason_kinds() {
+    use crate::views::mcp_auth_paste::McpAuthSubmitErrorKind;
+    assert_eq!(parse_mcp_auth_submit_response(r#"{"result":{"ok":true}}"#), Ok(()));
+    assert_eq!(
+        parse_mcp_auth_submit_response(
+            r#"{"result":{"ok":false,"error":{"kind":"invalid_redirect","message":"incomplete"}}}"#
+        ),
+        Err((McpAuthSubmitErrorKind::InvalidRedirect, "incomplete".to_string()))
+    );
+    assert!(matches!(
+        parse_mcp_auth_submit_response(r#"{"error":{}}"#),
+        Err((McpAuthSubmitErrorKind::Other, _))
+    ));
+}
+
+#[test]
+fn parse_mcp_auth_trigger_response_only_authenticated_means_stored() {
+    use crate::app::actions::McpAuthTriggerOutcome;
+    assert!(matches!(
+        parse_mcp_auth_trigger_response(r#"{"result":{"status":"authenticated","key":"docs:https://mcp.example.com/mcp"}}"#),
+        Ok(McpAuthTriggerOutcome::Authenticated { key: Some(k) }) if k == "docs:https://mcp.example.com/mcp"
+    ));
+    assert!(matches!(
+        parse_mcp_auth_trigger_response(r#"{"result":{"status":"authenticated"}}"#),
+        Ok(McpAuthTriggerOutcome::Authenticated { key: None })
+    ));
+    assert!(matches!(
+        parse_mcp_auth_trigger_response(r#"{"result":{"status":"expired"}}"#),
+        Ok(McpAuthTriggerOutcome::Expired)
+    ));
+    assert_eq!(
+        parse_mcp_auth_trigger_response(r#"{"result":{"status":"denied","error":"access_denied"}}"#).unwrap_err(),
+        "access_denied"
+    );
+}
