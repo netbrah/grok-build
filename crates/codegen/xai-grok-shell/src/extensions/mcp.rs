@@ -4009,6 +4009,55 @@ mod tests {
     }
 
     #[test]
+    fn auth_cancel_routes_and_has_camel_case_params() {
+        assert_eq!(route_mcp_method(mcp_methods::AUTH_CANCEL), Some(McpRoute::AuthCancel));
+        let req: McpAuthCancelRequest =
+            serde_json::from_value(serde_json::json!({"sessionId": "s", "serverName": "docs"})).unwrap();
+        assert_eq!(req.server_name, "docs");
+        assert_eq!(
+            serde_json::to_value(McpAuthCancelResponse { cancelled: true }).unwrap(),
+            serde_json::json!({"cancelled": true})
+        );
+    }
+
+    #[test]
+    fn auth_cancel_flips_only_the_matching_live_switch() {
+        let mut a = register_auth_cancel("s1", "docs");
+        let mut b = register_auth_cancel("s2", "docs");
+        assert!(!cancel_auth("s1", "other"));
+        assert!(cancel_auth("s1", "docs"));
+        assert!(a.try_recv().is_ok());
+        assert!(b.try_recv().is_err(), "another session's attempt is untouched");
+        assert!(!cancel_auth("s1", "docs"), "a switch flips once");
+        drop(b);
+        assert!(!cancel_auth("s2", "docs"), "a finished attempt reports nothing to cancel");
+    }
+
+    #[tokio::test]
+    async fn run_cancellable_drops_the_attempt_on_cancel_and_ignores_a_dropped_switch() {
+        struct Flag(std::rc::Rc<std::cell::Cell<bool>>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let dropped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let guard = Flag(dropped.clone());
+        let pending = async move {
+            let _g = guard;
+            std::future::pending::<u8>().await
+        };
+        tx.send(()).unwrap();
+        assert_eq!(run_cancellable(pending, rx).await, None);
+        assert!(dropped.get(), "the cancelled attempt is dropped");
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        drop(tx);
+        assert_eq!(run_cancellable(async { 7u8 }, rx).await, Some(7));
+    }
+
+    #[test]
     fn test_mcp_auth_trigger_response_failure_omits_error_when_none() {
         let resp = McpAuthTriggerResponse {
             status: "failed",

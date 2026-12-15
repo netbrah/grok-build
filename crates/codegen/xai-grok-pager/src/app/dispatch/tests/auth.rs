@@ -889,7 +889,7 @@ fn mcp_auth_submit_action_becomes_an_effect_for_the_session() {
 
 #[test]
 fn mcp_auth_bad_paste_keeps_the_form_then_success_names_the_key() {
-    use crate::views::mcp_auth_paste::{McpAuthPastePhase, McpAuthSubmitErrorKind};
+    use crate::views::mcp_auth_paste::{LoginNotice, McpAuthPastePhase, McpAuthSubmitErrorKind};
     let mut app = mcp_auth_app(false);
     let effects = dispatch(
         Action::TaskComplete(TaskResult::McpAuthSubmitDone {
@@ -901,8 +901,8 @@ fn mcp_auth_bad_paste_keeps_the_form_then_success_names_the_key() {
     );
     assert!(effects.is_empty());
     let form = mcp_auth_form(&app).expect("form stays open");
-    assert_eq!(form.phase, McpAuthPastePhase::AwaitingPaste);
-    assert_eq!(form.error.as_deref(), Some("the redirect URL is incomplete"));
+    assert_eq!(form.phase, McpAuthPastePhase::Waiting);
+    assert_eq!(form.notice, Some(LoginNotice::NotAnAddress));
 
     dispatch(
         Action::TaskComplete(TaskResult::McpAuthSubmitDone {
@@ -912,7 +912,7 @@ fn mcp_auth_bad_paste_keeps_the_form_then_success_names_the_key() {
         }),
         &mut app,
     );
-    assert_eq!(mcp_auth_form(&app).unwrap().phase, McpAuthPastePhase::Connecting);
+    assert_eq!(mcp_auth_form(&app).unwrap().phase, McpAuthPastePhase::Checking);
 
     let effects = dispatch(
         Action::TaskComplete(TaskResult::McpAuthTriggerDone {
@@ -930,7 +930,7 @@ fn mcp_auth_bad_paste_keeps_the_form_then_success_names_the_key() {
     assert!(modal.modal_message.is_none());
     assert_eq!(
         modal.mcp_auth.as_ref().unwrap().phase,
-        McpAuthPastePhase::Succeeded { key: Some("docs:https://mcp.example.com/mcp".into()) }
+        McpAuthPastePhase::Connected { key: Some("docs:https://mcp.example.com/mcp".into()) }
     );
 }
 
@@ -947,7 +947,10 @@ fn mcp_auth_trigger_expired_says_press_i_again() {
     };
     let mut app = mcp_auth_app(false);
     dispatch(expired(), &mut app);
-    assert_eq!(mcp_auth_form(&app).unwrap().phase, McpAuthPastePhase::Expired);
+    assert_eq!(
+        mcp_auth_form(&app).unwrap().phase,
+        McpAuthPastePhase::Problem(crate::views::mcp_auth_paste::LoginNotice::TookTooLong)
+    );
     assert!(test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap().modal_message.is_none());
 
     let mut app = mcp_auth_app(true);
@@ -957,4 +960,36 @@ fn mcp_auth_trigger_expired_says_press_i_again() {
         Some(ModalMessage::Error(msg)) => assert!(msg.contains("Press i"), "{msg}"),
         other => panic!("expected the expiry error, got {other:?}"),
     }
+}
+
+#[test]
+fn mcp_auth_queued_restart_fires_when_the_old_attempt_reports() {
+    use crate::views::mcp_auth_paste::McpAuthPastePhase;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = mcp_auth_app(false);
+    {
+        let form = app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap().mcp_auth.as_mut().unwrap();
+        form.tick(form.deadline_unix_ms);
+        assert_eq!(
+            form.handle_key(&KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
+            crate::views::mcp_auth_paste::McpAuthPasteOutcome::CancelForRestart { server_name: "docs".into() },
+            "the old attempt is still out: stop it first"
+        );
+    }
+    let effects = dispatch(
+        Action::TaskComplete(TaskResult::McpAuthTriggerDone {
+            agent_id: AgentId(0),
+            server_name: "docs".into(),
+            result: Ok(crate::app::actions::McpAuthTriggerOutcome::Expired),
+        }),
+        &mut app,
+    );
+    assert!(
+        matches!(effects.as_slice(), [Effect::McpAuthTrigger { server_name, .. }] if server_name == "docs"),
+        "{effects:?}"
+    );
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    assert_eq!(modal.mcp_auth.as_ref().unwrap().phase, McpAuthPastePhase::Restarting);
+    assert!(modal.modal_message.is_none(), "the stale result never shows");
+    assert!(modal.pending_action.as_deref().is_some_and(|p| p.starts_with("authenticating")));
 }
