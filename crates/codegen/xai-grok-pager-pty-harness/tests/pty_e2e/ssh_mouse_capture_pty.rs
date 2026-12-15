@@ -147,3 +147,20 @@ async fn ctrl_c_semantics_are_identical_local_ssh_and_forced_on() {
             .unwrap_or_else(|e| panic!("{label}: second Ctrl+C must exit: {e:#}"));
     }
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "PTY e2e; run the owning pty_e2e_* Cargo test with --ignored"]
+async fn ssh_inside_a_multiplexer_keeps_the_todays_capture() {
+    // A multiplexer owns the mouse and carries the SSH_* vars of the shell that started it (a local tmux/screen too): auto must not release it
+    let content = ContentController::start().await.expect("start content");
+    let mut env = ssh_unknown_env();
+    env.push(EnvOp::set("TMUX", "/tmp/tmux-1000/default,4242,0"));
+    let mut harness = spawn_at_welcome(&content, &env);
+    let modes = harness.terminal_modes();
+    assert!(modes.alt_screen, "fullscreen stays on");
+    assert!(modes.mouse_reporting, "SSH vars inside a multiplexer must keep today's mouse capture");
+    quit_with_double_ctrl_c(&mut harness);
+    harness.wait_for_exit_and_drain(EXIT_TIMEOUT, DRAIN).expect("exit");
+    assert_all_restored(&harness, "quit");
+}

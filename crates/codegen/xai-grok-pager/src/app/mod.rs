@@ -1040,9 +1040,9 @@ pub async fn run(
             &mouse_capture::CaptureEnv {
                 grok_mouse_capture: env_value.as_deref(),
                 is_ssh: ctx.is_ssh,
+                multiplexer: ctx.multiplexer != crate::terminal::MultiplexerKind::Undetected,
                 screen_minimal: screen_mode.is_minimal(),
             },
-            ctx.effective_brand(),
             raw_config
                 .get("ui")
                 .and_then(|ui| ui.get("mouse_capture"))
