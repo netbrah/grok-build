@@ -616,13 +616,27 @@ pub(super) fn handle_mcp_auth_submit_done(
     app: &mut AppView,
     agent_id: AgentId,
     server_name: String,
-    _attempt: Option<u64>,
+    attempt: Option<u64>,
     result: Result<(), (crate::views::mcp_auth_paste::McpAuthSubmitErrorKind, String)>,
 ) -> Vec<Effect> {
-    if let Some(form) = app
-        .agents
-        .get_mut(&agent_id)
-        .and_then(|agent| agent.extensions_modal.as_mut())
+    let Some(agent) = app.agents.get_mut(&agent_id) else {
+        return vec![];
+    };
+    if let Some(attempt) = attempt
+        && agent.mcp_auth_attempts.is_superseded(&server_name, attempt)
+    {
+        // A's paste answered after B started: it is not B's box's business. Kept for the record: no URL, code,
+        // state or upstream message.
+        tracing::info!(
+            server = %server_name,
+            attempt,
+            "MCP sign-in paste reply from a superseded attempt dropped"
+        );
+        return vec![];
+    }
+    if let Some(form) = agent
+        .extensions_modal
+        .as_mut()
         .and_then(|modal| modal.mcp_auth.as_mut())
         .filter(|form| form.server_name == server_name)
     {
