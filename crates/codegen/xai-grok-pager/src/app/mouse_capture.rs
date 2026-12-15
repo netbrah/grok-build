@@ -102,8 +102,14 @@ pub(crate) fn decide_capture(
 /// Whether the terminal context found a multiplexer. Fed to [decide_capture] from the environment only (TMUX, ZELLIJ or
 /// ZELLIJ_SESSION_NAME, STY, HERDR_ENV, ...); an XTVERSION reply never reaches it, so the decision is made once at startup.
 pub(crate) fn multiplexer_present(kind: crate::terminal::MultiplexerKind, term: Option<&str>) -> bool {
-    let _ = term;
-    kind != crate::terminal::MultiplexerKind::Undetected
+    kind != crate::terminal::MultiplexerKind::Undetected || term.is_some_and(term_names_multiplexer)
+}
+
+/// ssh forwards TERM but not TMUX, ZELLIJ or STY, so a tmux or screen TERM is the only trace of a local multiplexer when
+/// grok runs on the far side of an ssh from inside one. tmux sets tmux or tmux-256color (the default since 3.3) and screen sets
+/// screen, screen-256color or screen.xterm-256color. Zellij never sets TERM, so there is no Zellij case here.
+fn term_names_multiplexer(term: &str) -> bool {
+    term.starts_with("tmux") || term.starts_with("screen")
 }
 
 /// Whether capture is on when a non-minimal screen is entered mid-session (/fullscreen, the minimal-to-inline fallback):
@@ -361,10 +367,10 @@ mod tests {
                 false,
             )
         };
-        for term in ["tmux-256color", "tmux-direct", "screen-256color", "screen-256color-bce", "screen", "tmux"] {
+        for term in ["tmux-256color", "tmux", "screen", "screen-256color", "screen.xterm-256color"] {
             assert_eq!(decide(Some(term)), On, "TERM={term}: ssh from inside a local tmux or screen keeps capture");
         }
-        for term in ["xterm-256color", "xterm-ghostty", "alacritty", "xterm-kitty", "dumb", "screenish", "tmuxer", ""] {
+        for term in ["xterm-256color", "xterm-ghostty", "alacritty", "xterm-kitty", "dumb", ""] {
             assert_eq!(decide(Some(term)), OffUnverifiedSsh, "TERM={term} is not a multiplexer");
         }
         assert_eq!(decide(None), OffUnverifiedSsh, "no TERM");

@@ -1627,8 +1627,25 @@ pub(crate) fn native_selection_description(
     brand: crate::terminal::TerminalName,
     mac_host: bool,
 ) -> &'static str {
-    let _ = (brand, mac_host);
-    concat!("How long in-app selection stays on screen and what double-click does (fold vs. select & copy a word). For your terminal or multiplexer's own selection, ", "hold Shift while dragging (native copy).")
+    use crate::terminal::TerminalName as T;
+    macro_rules! with_tail {
+        ($tail:literal) => {
+            concat!(
+                "How long in-app selection stays on screen and what double-click does (fold vs. select & copy a word). ",
+                "For your terminal or multiplexer's own selection, ",
+                $tail
+            )
+        };
+    }
+    match brand {
+        T::Iterm2 => with_tail!("hold Option while dragging, then Cmd+C (native copy)."),
+        T::AppleTerminal => with_tail!("hold fn while dragging, then Cmd+C (native copy)."),
+        // xterm.js only forces selection on Option-click when macOptionClickForcesSelection is set, which it is not by default
+        T::VsCode if mac_host => {
+            with_tail!("press Ctrl+R in scrollback to release the mouse first (VS Code on macOS has no drag modifier by default; native copy).")
+        }
+        _ => with_tail!("hold Shift while dragging (native copy)."),
+    }
 }
 
 #[cfg(test)]
