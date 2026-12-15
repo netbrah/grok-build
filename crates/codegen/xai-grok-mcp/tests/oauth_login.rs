@@ -846,3 +846,73 @@ async fn a_disk_token_while_a_code_holds_the_latch_waits_for_the_claimant() {
     assert_eq!(run.outcome().await, LoginOutcome::Success { key });
     assert_eq!(run.mock.token_calls(), 1);
 }
+
+// ---------------------------------------------------------------- flushing, slow discovery, stopped logins
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_page_is_flushed_before_the_listener_closes() {
+    let mut run = start(TokenMode::Gated, |_| {}).await;
+    let port = run.ev.port;
+    let query = format!("code=code-flush&state={}", run.state);
+    let page = tokio::spawn(async move { get_page(port, &query).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The attempt finishes the moment the exchange does, and tears its listener down right away.
+    run.mock.st.gate.add_permits(1);
+    let (status, body) = page.await.unwrap();
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("Authorization Complete") && body.contains("</html>"),
+        "the whole page arrives: {body}"
+    );
+    assert!(matches!(run.outcome().await, LoginOutcome::Success { .. }));
+    let closed = async {
+        loop {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), closed)
+        .await
+        .expect("the listener is gone soon after the page is delivered");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_explicit_login_gives_a_slow_proxy_more_than_the_background_five_seconds() {
+    xai_grok_mcp::isolate_grok_home_for_tests();
+    let mock = spawn_mock(true, TokenMode::Accept).await;
+    mock.delay_discovery(6_000);
+    let (tx, mut rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let mut opts = LoginOpts::default();
+    opts.timeout = Duration::from_secs(30);
+    opts.opener = Some(Arc::new(|_| Ok(())));
+    opts.on_auth_url = Some(Arc::new(move |ev| {
+        let _ = tx.send(ev.clone());
+    }));
+    let url = format!("{}/mcp", mock.base);
+    let task =
+        tokio::spawn(async move { login_mcp_server("login-slow-proxy", &url, None, opts).await });
+    let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+    assert!(
+        matches!(ev, Ok(Some(_))),
+        "discovery that takes 6s still reaches the link: {:?}",
+        task.await
+    );
+    task.abort();
+}
+
+#[test]
+fn copy_says_a_stopped_login_in_plain_words() {
+    use xai_grok_mcp::oauth_login::copy;
+    assert_eq!(copy::CANCELLED, "Sign-in was stopped.");
+    assert_eq!(
+        copy::outcome_line(&LoginOutcome::Cancelled),
+        copy::CANCELLED
+    );
+}

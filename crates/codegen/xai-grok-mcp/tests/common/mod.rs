@@ -1,7 +1,7 @@
 //! Shared mock authorization server for the MCP OAuth login tests (127.0.0.1 only).
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
@@ -25,6 +25,8 @@ pub struct MockState {
     pub base: OnceLock<String>,
     pub advertise_oauth: bool,
     pub token_calls: AtomicUsize,
+    /// Milliseconds the authorization-server metadata answer is held back.
+    pub discovery_delay_ms: AtomicU64,
     pub mode: TokenMode,
     pub gate: Semaphore,
 }
@@ -37,6 +39,11 @@ pub struct Mock {
 impl Mock {
     pub fn token_calls(&self) -> usize {
         self.st.token_calls.load(Ordering::SeqCst)
+    }
+
+    /// Holds back the authorization-server metadata answer, like a slow intercepting proxy.
+    pub fn delay_discovery(&self, ms: u64) {
+        self.st.discovery_delay_ms.store(ms, Ordering::SeqCst);
     }
 }
 
@@ -52,6 +59,10 @@ async fn mock_handler(State(st): State<Arc<MockState>>, req: Request) -> Respons
     let path = req.uri().path().to_string();
     let base = st.base.get().expect("base set before serving").clone();
     if path.contains("oauth-authorization-server") && st.advertise_oauth {
+        let delay = st.discovery_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
         return json(
             StatusCode::OK,
             serde_json::json!({
@@ -100,6 +111,7 @@ pub async fn spawn_mock(advertise_oauth: bool, mode: TokenMode) -> Mock {
         base: OnceLock::new(),
         advertise_oauth,
         token_calls: AtomicUsize::new(0),
+        discovery_delay_ms: AtomicU64::new(0),
         mode,
         gate: Semaphore::new(0),
     });
