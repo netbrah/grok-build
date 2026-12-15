@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot, watch};
 
 use crate::oauth::{OAuthCallbackPayload, parse_oauth_callback_params};
 
@@ -336,6 +336,10 @@ pub(crate) struct Delivery {
 pub(crate) struct LoginSlot {
     state: String,
     latch: Mutex<Latch>,
+    /// Set by [cancel_login]; the attempt stops unless a delivery already claimed the latch.
+    cancel: Notify,
+    /// Turns true when the attempt has fully ended (its listener is stopping and it is unregistered).
+    ended: watch::Sender<bool>,
 }
 
 /// One latch per attempt. Open until exactly one party takes it: a delivery (a code or a refusal,
@@ -348,6 +352,11 @@ enum Latch {
 }
 
 impl LoginSlot {
+    /// Resolves when someone asked for this attempt to stop.
+    pub(crate) async fn cancelled(&self) {
+        self.cancel.notified().await;
+    }
+
     /// Closes the latch for a decision that is not a delivery (the disk poll or the deadline).
     /// Returns false when a delivery already holds the latch: that claimant decides the attempt.
     pub(crate) fn close(&self) -> bool {
@@ -407,6 +416,8 @@ const FINISHED_MEMORY: usize = 64;
 #[derive(Default)]
 struct Registry {
     pending: HashMap<String, Arc<LoginSlot>>,
+    /// The newest open attempt of each server, so a forced login or Esc can stop it.
+    by_server: HashMap<String, Arc<LoginSlot>>,
     /// Recently ended attempts, so a late input reads "already finished" rather than "unknown".
     finished: VecDeque<String>,
 }
@@ -416,42 +427,92 @@ static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registr
 /// Keeps the attempt registered; dropping it moves the state to the finished memory.
 pub(crate) struct PendingLogin {
     state: String,
+    server: Option<String>,
+    slot: Arc<LoginSlot>,
 }
 
 impl Drop for PendingLogin {
     fn drop(&mut self) {
         let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         registry.pending.remove(&self.state);
+        if let Some(server) = self.server.take()
+            && registry
+                .by_server
+                .get(&server)
+                .is_some_and(|open| Arc::ptr_eq(open, &self.slot))
+        {
+            registry.by_server.remove(&server);
+        }
         registry.finished.push_back(std::mem::take(&mut self.state));
         while registry.finished.len() > FINISHED_MEMORY {
             registry.finished.pop_front();
         }
+        drop(registry);
+        let _ = self.slot.ended.send(true);
     }
 }
 
+#[cfg(test)]
 pub(crate) fn register(state: &str) -> (Arc<LoginSlot>, PendingLogin, oneshot::Receiver<Delivery>) {
+    register_inner(None, state)
+}
+
+/// Like [register], and remembers the attempt as the open one of `server_name`.
+pub(crate) fn register_for(
+    server_name: &str,
+    state: &str,
+) -> (Arc<LoginSlot>, PendingLogin, oneshot::Receiver<Delivery>) {
+    register_inner(Some(server_name), state)
+}
+
+fn register_inner(
+    server: Option<&str>,
+    state: &str,
+) -> (Arc<LoginSlot>, PendingLogin, oneshot::Receiver<Delivery>) {
     let (tx, rx) = oneshot::channel();
     let slot = Arc::new(LoginSlot {
         state: state.to_string(),
         latch: Mutex::new(Latch::Open(tx)),
+        cancel: Notify::new(),
+        ended: watch::channel(false).0,
     });
-    REGISTRY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pending
-        .insert(state.to_string(), Arc::clone(&slot));
-    (
-        slot,
-        PendingLogin {
-            state: state.to_string(),
-        },
-        rx,
-    )
+    {
+        let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        registry
+            .pending
+            .insert(state.to_string(), Arc::clone(&slot));
+        if let Some(server) = server {
+            registry
+                .by_server
+                .insert(server.to_string(), Arc::clone(&slot));
+        }
+    }
+    let pending = PendingLogin {
+        state: state.to_string(),
+        server: server.map(str::to_string),
+        slot: Arc::clone(&slot),
+    };
+    (slot, pending, rx)
 }
 
-/// Stops the open login attempt for a server and waits (bounded) until its listener is gone.
-/// An attempt whose code is already being exchanged is not interrupted: its claimant decides.
-/// Returns whether an attempt was found.
-pub async fn cancel_login(_server_name: &str) -> bool {
-    false
+/// How long [cancel_login] waits for the stopped attempt to finish tearing down.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
+
+/// Stops the open login attempt for a server and waits (bounded) until it has ended and its listener
+/// is stopping. An attempt whose code is already being exchanged is not interrupted: its claimant
+/// decides. Returns whether an attempt was found.
+pub async fn cancel_login(server_name: &str) -> bool {
+    let slot = REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_server
+        .get(server_name)
+        .cloned();
+    let Some(slot) = slot else {
+        return false;
+    };
+    let mut ended = slot.ended.subscribe();
+    slot.cancel.notify_one();
+    let _ = tokio::time::timeout(CANCEL_WAIT, ended.wait_for(|done| *done)).await;
+    true
 }
