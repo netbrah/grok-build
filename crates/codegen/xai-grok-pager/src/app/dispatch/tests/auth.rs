@@ -1454,3 +1454,21 @@ fn mcp_auth_a_dropped_paste_reply_logs_one_redacted_line() {
         assert!(!all.contains(secret), "{secret} reached the logs: {all}");
     }
 }
+
+/// With no sign-in box to show it, an upstream failure reaches the error overlay as one row. It carries the
+/// box's cross like the other failure rows; the "To authenticate" line is an instruction and keeps its wording.
+#[test]
+fn mcp_auth_the_upstream_failure_rows_lead_with_the_cross() {
+    use crate::views::extensions_modal::ModalMessage;
+    for (upstream, want) in [
+        ("token endpoint said no", "✗ docs auth failed: token endpoint said no"),
+        ("docs refused the token", "✗ Auth failed: docs refused the token"),
+        ("To authenticate, set up the client first", "docs: To authenticate, set up the client first"),
+    ] {
+        let mut app = mcp_auth_app(false);
+        app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap().mcp_auth = None;
+        deliver(&mut app, TEST_ATTEMPT, Err(upstream.to_string()));
+        let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+        assert_eq!(modal.modal_message, Some(ModalMessage::Error(want.to_string())), "{upstream}");
+    }
+}
