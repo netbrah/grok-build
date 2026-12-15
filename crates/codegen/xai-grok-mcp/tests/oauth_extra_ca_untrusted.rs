@@ -5,9 +5,7 @@ mod common;
 
 use std::sync::atomic::Ordering;
 
-use common::{
-    make_http_server, seed_expired_token, session_ctx, spawn_tls_oauth_server,
-};
+use common::{make_http_server, seed_expired_token, session_ctx, spawn_tls_oauth_server};
 use serial_test::serial;
 use xai_grok_mcp::servers::{McpOauthDiscovery, start_mcp_server};
 
@@ -46,7 +44,10 @@ async fn without_the_bundle_the_refresh_grant_never_reaches_the_server() {
     )
     .await;
 
-    assert!(outcome.is_err(), "an untrusted TLS endpoint must not yield a client");
+    assert!(
+        outcome.is_err(),
+        "an untrusted TLS endpoint must not yield a client"
+    );
     assert_eq!(server.token_grants.load(Ordering::SeqCst), 0);
     assert_eq!(server.requests.load(Ordering::SeqCst), 0);
 }

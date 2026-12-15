@@ -702,7 +702,7 @@ mod tests {
     }
 
     async fn manager_ready_for_exchange(token_endpoint: String) -> (AuthorizationManager, String) {
-        let mut mgr = AuthorizationManager::new("http://localhost/mcp")
+        let mut mgr = crate::oauth_http::new_authorization_manager("http://localhost/mcp")
             .await
             .unwrap();
         mgr.set_metadata(require_iss_metadata(token_endpoint));
@@ -813,7 +813,7 @@ mod tests {
 
         let server_url = format!("http://{addr}/mcp");
         let mgr = Arc::new(Mutex::new(
-            AuthorizationManager::new(server_url.as_str())
+            crate::oauth_http::new_authorization_manager(server_url.as_str())
                 .await
                 .unwrap(),
         ));
