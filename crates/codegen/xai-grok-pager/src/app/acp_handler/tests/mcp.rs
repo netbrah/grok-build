@@ -914,7 +914,7 @@
         assert!(handle_ext_notification(&notif, &mut app));
         let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
         assert_eq!(modal.pending_action.as_deref(), Some(crate::views::mcp_auth_paste::WAITING_LABEL));
-        assert_eq!(crate::views::mcp_auth_paste::WAITING_LABEL, "waiting for another sign-in…");
+        assert_eq!(crate::views::mcp_auth_paste::WAITING_LABEL, "Waiting for another sign-in…");
     }
 
     #[test]

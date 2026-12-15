@@ -1035,7 +1035,7 @@ fn mcp_auth_hidden_check_reports_a_friendly_error() {
     let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
     match &modal.modal_message {
         Some(ModalMessage::Error(msg)) => {
-            assert_eq!(msg, "docs: That sign-in didn't work. Press i to try again.");
+            assert_eq!(msg, "✗ docs: That sign-in didn't work. Press i to try again.");
         }
         other => panic!("expected a friendly error, got {other:?}"),
     }
@@ -1065,7 +1065,7 @@ fn mcp_auth_hidden_then_expired_reaches_the_user() {
     let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
     assert_eq!(
         modal.modal_message,
-        Some(ModalMessage::Error("docs: That took too long. Press i to try again.".into()))
+        Some(ModalMessage::Error("✗ docs: That took too long. Press i to try again.".into()))
     );
 }
 
@@ -1076,7 +1076,7 @@ fn mcp_auth_hidden_then_failed_reaches_the_user() {
     let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
     assert_eq!(
         modal.modal_message,
-        Some(ModalMessage::Error("docs: That sign-in didn't work. Press i to try again.".into()))
+        Some(ModalMessage::Error("✗ docs: That sign-in didn't work. Press i to try again.".into()))
     );
 }
 
@@ -1399,7 +1399,9 @@ fn mcp_auth_a_pastes_reply_after_b_started_never_touches_bs_box() {
 }
 
 /// The row-level lines (what /mcps and the toast say once the box is out of sight) read like the box: the same
-/// sentence, led by the server, with the row's key (i) in place of the box's (r).
+/// sentence, led by the server, with the row's key (i) in place of the box's (r). A failure leads with the box's
+/// ✗, so it does not depend on color: the row has no glyph of its own (the error overlay only paints the text red
+/// and the toast has no icon).
 #[test]
 fn mcp_auth_the_row_lines_use_the_boxes_wording() {
     use crate::app::actions::McpAuthTriggerOutcome as O;
@@ -1407,7 +1409,7 @@ fn mcp_auth_the_row_lines_use_the_boxes_wording() {
     let as_row = |notice: LoginNotice| {
         let box_line = notice.text();
         let sentence = box_line.strip_prefix("✗ ").expect("a problem leads with the cross");
-        format!("docs: {}", sentence.replace("Press r", "Press i"))
+        format!("✗ docs: {}", sentence.replace("Press r", "Press i"))
     };
     assert_eq!(result_line("docs", &Ok(O::Expired)), Some((false, as_row(LoginNotice::TookTooLong))));
     assert_eq!(result_line("docs", &Ok(O::Cancelled)), Some((false, as_row(LoginNotice::Cancelled))));
@@ -1417,7 +1419,7 @@ fn mcp_auth_the_row_lines_use_the_boxes_wording() {
     );
     assert_eq!(
         crate::views::mcp_auth_paste::EXPIRED_MESSAGE,
-        as_row(LoginNotice::TookTooLong).strip_prefix("docs: ").unwrap()
+        as_row(LoginNotice::TookTooLong).strip_prefix("✗ docs: ").unwrap()
     );
 }
 

@@ -1155,11 +1155,11 @@ mod tests {
     fn a_result_out_of_sight_gets_one_friendly_line() {
         use crate::app::actions::McpAuthTriggerOutcome as O;
         assert_eq!(result_line("docs", &Ok(O::Authenticated { key: None })), Some((true, "Connected ✓ docs".to_string())));
-        assert_eq!(result_line("docs", &Ok(O::Expired)), Some((false, format!("docs: {EXPIRED_MESSAGE}"))));
+        assert_eq!(result_line("docs", &Ok(O::Expired)), Some((false, format!("✗ docs: {EXPIRED_MESSAGE}"))));
         let (ok, line) = result_line("docs", &Err("token endpoint returned 400 invalid_grant".into())).unwrap();
         assert!(!ok);
-        assert_eq!(line, "docs: That sign-in didn't work. Press i to try again.");
-        assert_eq!(result_line("docs", &Ok(O::Cancelled)), Some((false, "docs: Sign-in was cancelled. Press i to try again.".to_string())));
+        assert_eq!(line, "✗ docs: That sign-in didn't work. Press i to try again.");
+        assert_eq!(result_line("docs", &Ok(O::Cancelled)), Some((false, "✗ docs: Sign-in was cancelled. Press i to try again.".to_string())));
     }
 
     #[test]
