@@ -389,54 +389,11 @@ impl CommitGate {
     }
 }
 
-/// The gate of the login attempt running for each server.
-static COMMIT_GATES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, Arc<CommitGate>>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// Keeps a login attempt's gate installed for its server. Dropped, it removes only its own gate.
-pub(crate) struct CommitGateGuard {
-    server: String,
-    gate: Arc<CommitGate>,
-}
-
-impl CommitGateGuard {
-    pub(crate) fn gate(&self) -> &Arc<CommitGate> {
-        &self.gate
-    }
-}
-
-impl Drop for CommitGateGuard {
-    fn drop(&mut self) {
-        let mut gates = COMMIT_GATES.lock().unwrap_or_else(|e| e.into_inner());
-        if gates
-            .get(&self.server)
-            .is_some_and(|installed| Arc::ptr_eq(installed, &self.gate))
-        {
-            gates.remove(&self.server);
-        }
-    }
-}
-
-/// Saves of this server's credentials go through the returned gate until the guard is dropped.
-pub(crate) fn install_commit_gate(server: &str) -> CommitGateGuard {
-    let gate = CommitGate::new(server);
-    COMMIT_GATES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(server.to_string(), Arc::clone(&gate));
-    CommitGateGuard {
-        server: server.to_string(),
-        gate,
-    }
-}
-
-fn commit_gate_for(server: &str) -> Option<Arc<CommitGate>> {
-    COMMIT_GATES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(server)
-        .cloned()
+tokio::task_local! {
+    /// The gate of the login exchange running on this task. rmcp awaits the credential store's save
+    /// inside that exchange, so a save made there is the login's own; a save from any other task (a
+    /// background refresh) finds no gate and neither commits nor is blocked by it.
+    pub(crate) static LOGIN_COMMIT_GATE: Arc<CommitGate>;
 }
 
 impl McpCredentialStore {
@@ -499,7 +456,7 @@ impl rmcp::transport::auth::CredentialStore for McpCredentialStoreAdapter {
     ) -> std::result::Result<(), rmcp::transport::auth::AuthError> {
         let name = self.server_name.clone();
         let url = self.server_url.clone();
-        let gate = commit_gate_for(&name);
+        let gate = LOGIN_COMMIT_GATE.try_with(Arc::clone).ok();
         tokio::task::spawn_blocking(move || {
             let mut store = McpCredentialStore::load_default().unwrap_or_default();
             store
