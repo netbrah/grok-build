@@ -1905,21 +1905,6 @@ pub(crate) fn submit_error_kind(e: &xai_grok_mcp::oauth::SubmitError) -> McpAuth
     }
 }
 
-/// Every login's auth-URL event, fanned out to the sessions waiting on an auth_trigger.
-/// First use installs the process-wide hook, so the flow hands its URL to the UI instead of only to the log.
-static AUTH_URL_EVENTS: std::sync::LazyLock<
-    tokio::sync::broadcast::Sender<xai_grok_mcp::oauth::AuthUrlEvent>,
-> = std::sync::LazyLock::new(|| {
-    let (tx, _) = tokio::sync::broadcast::channel(16);
-    let hook_tx = tx.clone();
-    xai_grok_mcp::oauth::set_auth_url_hook(Some(Arc::new(
-        move |event: &xai_grok_mcp::oauth::AuthUrlEvent| {
-            let _ = hook_tx.send(event.clone());
-        },
-    )));
-    tx
-});
-
 /// Every "waiting for another sign-in" from the login lock, by server name, fanned out like the auth-URL events.
 static AUTH_WAIT_EVENTS: std::sync::LazyLock<tokio::sync::broadcast::Sender<String>> =
     std::sync::LazyLock::new(|| {
@@ -1951,18 +1936,19 @@ pub(crate) fn auth_waiting_notification(session_id: &str, server: &str) -> McpAu
     }
 }
 
-/// Where one auth_trigger's login runs. Only a login run inside this scope hands its link to this trigger.
-pub(crate) struct AuthUrlScope;
+/// Where one auth_trigger's login runs. Only a login run inside this scope hands its link to this trigger:
+/// not another trigger's login for the same server, and not another session's.
+pub(crate) struct AuthUrlScope(xai_grok_mcp::oauth::AuthUrlHook);
 
 impl AuthUrlScope {
     pub(crate) async fn run<F: std::future::Future>(self, fut: F) -> F::Output {
-        fut.await
+        xai_grok_mcp::oauth::with_auth_url_hook(self.0, fut).await
     }
 }
 
 /// The links of one auth_trigger, as the pushes it forwards, each tagged with that trigger's attempt id.
 pub(crate) struct AuthUrlStream {
-    events: tokio::sync::broadcast::Receiver<xai_grok_mcp::oauth::AuthUrlEvent>,
+    events: tokio::sync::mpsc::UnboundedReceiver<xai_grok_mcp::oauth::AuthUrlEvent>,
     session_id: String,
     server: String,
     attempt_id: Option<u64>,
@@ -1970,15 +1956,11 @@ pub(crate) struct AuthUrlStream {
 
 impl AuthUrlStream {
     pub(crate) async fn next(&mut self) -> Option<McpAuthUrlNotification> {
-        use tokio::sync::broadcast::error::RecvError;
         loop {
-            match self.events.recv().await {
-                Ok(event) if event.server == self.server => {
-                    let attempt_id = self.attempt_id;
-                    return Some(auth_url_notification(&self.session_id, attempt_id, &event));
-                }
-                Ok(_) | Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return None,
+            let event = self.events.recv().await?;
+            if event.server == self.server {
+                let attempt_id = self.attempt_id;
+                return Some(auth_url_notification(&self.session_id, attempt_id, &event));
             }
         }
     }
@@ -1989,13 +1971,17 @@ pub(crate) fn trigger_auth_urls(
     server: &str,
     attempt_id: Option<u64>,
 ) -> (AuthUrlScope, AuthUrlStream) {
+    let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+    let hook: xai_grok_mcp::oauth::AuthUrlHook = Arc::new(move |event| {
+        let _ = tx.send(event.clone());
+    });
     let stream = AuthUrlStream {
-        events: AUTH_URL_EVENTS.subscribe(),
+        events,
         session_id: session_id.to_string(),
         server: server.to_string(),
         attempt_id,
     };
-    (AuthUrlScope, stream)
+    (AuthUrlScope(hook), stream)
 }
 
 pub(crate) fn auth_url_notification(
@@ -4230,7 +4216,11 @@ mod tests {
     }
 
     async fn nothing_more(urls: &mut AuthUrlStream) -> bool {
-        tokio::time::timeout(std::time::Duration::from_millis(50), urls.next()).await.is_err()
+        // Quiet, or closed because the login's scope ended: either way no further push.
+        !matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), urls.next()).await,
+            Ok(Some(_))
+        )
     }
 
     /// Two triggers on the same server (ids 1 and 2, two sessions): the link login 1 makes is forwarded once,

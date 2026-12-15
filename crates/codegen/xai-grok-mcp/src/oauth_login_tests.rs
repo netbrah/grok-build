@@ -997,3 +997,49 @@ async fn a_forced_login_tells_the_process_wait_hook_while_another_process_holds_
     let _ = forced.await;
     assert_eq!(waits, vec![tui.name.clone()], "told once, with the server");
 }
+
+#[tokio::test]
+#[serial]
+async fn a_scoped_link_hook_hears_only_the_logins_run_inside_its_scope() {
+    use std::sync::Mutex;
+    fn event(state: &str) -> AuthUrlEvent {
+        AuthUrlEvent {
+            server: "docs".into(),
+            auth_url: format!("https://mcp.example.com/authorize?state={state}"),
+            port: 41234,
+            expires_in: Duration::from_secs(600),
+            deadline: std::time::SystemTime::now() + Duration::from_secs(600),
+        }
+    }
+    fn recorder() -> (Arc<Mutex<Vec<String>>>, AuthUrlHook) {
+        let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&heard);
+        let hook: AuthUrlHook = Arc::new(move |ev| sink.lock().unwrap().push(ev.auth_url.clone()));
+        (heard, hook)
+    }
+    let (process, process_hook) = recorder();
+    oauth_login::set_auth_url_hook(Some(process_hook));
+    let (one, hook_one) = recorder();
+    let (two, hook_two) = recorder();
+    let opts = LoginOpts::default();
+    tokio::join!(
+        oauth_login::with_auth_url_hook(hook_one, async {
+            tokio::task::yield_now().await;
+            emit_auth_url_event(&opts, &event("one"));
+        }),
+        oauth_login::with_auth_url_hook(hook_two, async {
+            emit_auth_url_event(&opts, &event("two"));
+            tokio::task::yield_now().await;
+        }),
+    );
+    emit_auth_url_event(&opts, &event("outside"));
+    oauth_login::set_auth_url_hook(None);
+    let urls = |h: &Arc<Mutex<Vec<String>>>| h.lock().unwrap().clone();
+    assert_eq!(urls(&one), ["https://mcp.example.com/authorize?state=one"]);
+    assert_eq!(urls(&two), ["https://mcp.example.com/authorize?state=two"]);
+    assert_eq!(
+        urls(&process),
+        ["https://mcp.example.com/authorize?state=outside"],
+        "a scoped login never reaches the process-wide hook, and a login outside every scope only does"
+    );
+}
