@@ -1043,3 +1043,32 @@ async fn a_scoped_link_hook_hears_only_the_logins_run_inside_its_scope() {
         "a scoped login never reaches the process-wide hook, and a login outside every scope only does"
     );
 }
+
+/// A forced login run the way auth_trigger runs it, inside a with_auth_url_hook scope: the scoped hook gets the
+/// link and the process-wide hook does not. The scope is a task-local, so a tokio::spawn anywhere between
+/// the scope and the emit would lose it and send the link to the process-wide hook; this fails loudly then.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_real_forced_login_hands_its_link_to_the_scoped_hook_not_the_process_one() {
+    let (_env, mut process_rx) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let (tx, mut scoped_rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let hook: AuthUrlHook = Arc::new(move |ev| {
+        let _ = tx.send(ev.clone());
+    });
+    let (name, url, mgr, port) = (tui.name.clone(), tui.url.clone(), Arc::clone(&tui.mgr), free_port());
+    let login = tokio::spawn(oauth_login::with_auth_url_hook(hook, async move {
+        authenticate_mcp_server_dedup(&name, &url, &mgr, Some(&byo_on(port)), true).await
+    }));
+    let ev = next_event(&mut scoped_rx, Duration::from_secs(15))
+        .await
+        .expect("the scoped hook gets the link of the login run inside its scope");
+    assert_eq!(ev.server, tui.name);
+    assert_eq!(ev.port, port);
+    assert!(
+        next_event(&mut process_rx, Duration::from_millis(300)).await.is_none(),
+        "the process-wide hook must not hear a scoped login"
+    );
+    assert!(oauth_login::cancel_login(&tui.name).await);
+    let _ = login.await;
+}
