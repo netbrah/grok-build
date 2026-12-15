@@ -105,6 +105,11 @@ pub struct UiConfig {
     /// always on with no toggle shortcut. The prompt keeps `Ctrl+R` for history search; focus scrollback (Esc/Tab) first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse_reporting_toggle: Option<bool>,
+    /// Startup mouse capture policy: `auto` (default), `on` or `off`; `GROK_MOUSE_CAPTURE` overrides it.
+    /// `auto` starts with capture off over SSH unless the outer terminal is known to deliver OSC 52 or `grok wrap` is active, so native click-drag selection and Cmd+C keep working;
+    /// `Ctrl+R` (scrollback) or `/toggle-mouse-reporting` turns capture on again for wheel scrolling, links and in-app selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_capture: Option<String>,
     /// When cancelling a parent turn with running subagents: `always_stop` stops them without prompting, `always_continue` leaves them running.
     /// Unset/`ask` shows the cancel-turn picker.
     /// Written by the pager when the user picks "Always stop" / "Always continue".
@@ -277,6 +282,7 @@ impl Default for UiConfig {
             voice_stt_language: None,
             voice_keybind_enabled: None,
             mouse_reporting_toggle: None,
+            mouse_capture: None,
             remember_tool_approvals: None,
             cancel_subagents_on_turn_cancel: None,
             keep_text_selection: None,
