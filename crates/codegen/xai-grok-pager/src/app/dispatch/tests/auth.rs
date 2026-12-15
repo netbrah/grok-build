@@ -1396,3 +1396,26 @@ fn mcp_auth_a_pastes_reply_after_b_started_never_touches_bs_box() {
         assert_eq!(mcp_auth_form(&app).unwrap().notice, Some(LoginNotice::NotAnAddress));
     }
 }
+
+/// The row-level lines (what /mcps and the toast say once the box is out of sight) read like the box: the same
+/// sentence, led by the server, with the row's key (i) in place of the box's (r).
+#[test]
+fn mcp_auth_the_row_lines_use_the_boxes_wording() {
+    use crate::app::actions::McpAuthTriggerOutcome as O;
+    use crate::views::mcp_auth_paste::{result_line, LoginNotice};
+    let as_row = |notice: LoginNotice| {
+        let box_line = notice.text();
+        let sentence = box_line.strip_prefix("✗ ").expect("a problem leads with the cross");
+        format!("docs: {}", sentence.replace("Press r", "Press i"))
+    };
+    assert_eq!(result_line("docs", &Ok(O::Expired)), Some((false, as_row(LoginNotice::TookTooLong))));
+    assert_eq!(result_line("docs", &Ok(O::Cancelled)), Some((false, as_row(LoginNotice::Cancelled))));
+    assert_eq!(
+        result_line("docs", &Err("any upstream text".to_string())),
+        Some((false, as_row(LoginNotice::CouldNotFinish)))
+    );
+    assert_eq!(
+        crate::views::mcp_auth_paste::EXPIRED_MESSAGE,
+        as_row(LoginNotice::TookTooLong).strip_prefix("docs: ").unwrap()
+    );
+}
