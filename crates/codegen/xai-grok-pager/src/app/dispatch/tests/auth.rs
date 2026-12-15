@@ -1,6 +1,7 @@
 //! Tests for login, logout, account switching, and auth-code dispatchers.
 
 use super::*;
+use crate::test_util::CaptureEvents;
 
 #[test]
 fn cta_mcps_loaded_needs_auth_opens_modal_and_seeds() {
@@ -1152,52 +1153,6 @@ fn mcp_auth_an_old_attempts_failure_is_dropped() {
     assert_eq!(modal.mcp_auth.as_ref().unwrap().phase, McpAuthPastePhase::Waiting);
     assert!(modal.modal_message.is_none());
     assert!(modal.pending_action.is_some());
-}
-
-/// Every event at every level, as (message, fields).
-#[derive(Clone, Default)]
-struct CaptureEvents(std::sync::Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
-
-struct FieldRec(std::collections::BTreeMap<String, String>);
-
-impl tracing::field::Visit for FieldRec {
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.0.insert(field.name().to_string(), value.to_string());
-    }
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        self.0.insert(field.name().to_string(), value.to_string());
-    }
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.0.insert(field.name().to_string(), format!("{value:?}"));
-    }
-}
-
-impl tracing::Subscriber for CaptureEvents {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-        Some(tracing::level_filters::LevelFilter::TRACE)
-    }
-    fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        let mut rec = FieldRec(Default::default());
-        attrs.record(&mut rec);
-        self.0.lock().unwrap().push(rec.0);
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
-        let mut rec = FieldRec(Default::default());
-        values.record(&mut rec);
-        self.0.lock().unwrap().push(rec.0);
-    }
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut rec = FieldRec(Default::default());
-        event.record(&mut rec);
-        self.0.lock().unwrap().push(rec.0);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 #[test]
