@@ -870,6 +870,15 @@ mod tests {
                     f.phase = McpAuthPastePhase::Problem(LoginNotice::Cancelled);
                     ch('r')
                 }
+                KEY_DETAILS => {
+                    f.phase = McpAuthPastePhase::Problem(LoginNotice::CouldNotFinish);
+                    ch('l')
+                }
+                KEY_DETAILS_HIDE => {
+                    f.phase = McpAuthPastePhase::Problem(LoginNotice::CouldNotFinish);
+                    f.show_link = true;
+                    ch('l')
+                }
                 KEY_CANCEL => key(KeyCode::Esc),
                 KEY_HIDE => {
                     f.phase = McpAuthPastePhase::Checking;
@@ -1037,6 +1046,41 @@ mod tests {
         assert!(!ok);
         assert_eq!(line, "docs: couldn't finish signing in. Press i to try again.");
         assert_eq!(result_line("docs", &Ok(O::Cancelled)), Some((false, "docs: sign-in was cancelled. Press i to try again.".to_string())));
+    }
+
+    #[test]
+    fn a_failed_sign_in_uses_the_shared_words() {
+        assert_eq!(LoginNotice::CouldNotFinish.text(), format!("✗ {}", copy::FAILED_PRESS_R));
+    }
+
+    #[test]
+    fn problems_offer_details_not_the_link() {
+        use LoginNotice::*;
+        for n in [Cancelled, TookTooLong, CouldNotFinish, CouldNotStart, LastTryStuck] {
+            let mut f = form();
+            f.phase = McpAuthPastePhase::Problem(n);
+            assert_eq!(f.footer_keys(), vec!["r new link", "l show details", "esc close"], "{n:?}");
+            f.show_link = true;
+            assert!(f.footer_keys().contains(&"l hide details"), "{n:?}");
+        }
+    }
+
+    #[test]
+    fn an_older_link_offers_a_new_one() {
+        let mut f = form();
+        f.notice = Some(LoginNotice::OlderAttempt);
+        assert_eq!(f.footer_keys(), vec!["enter send", "r new link", "c copy link", "l show link", "esc cancel"]);
+        assert_eq!(f.handle_key(&ch('r')), McpAuthPasteOutcome::CancelForRestart { server_name: docs() });
+    }
+
+    #[test]
+    fn the_shown_link_keeps_step_4_and_hide_lives_in_the_footer() {
+        let mut f = form();
+        f.show_link = true;
+        let shown: Vec<String> = f.lines(76, NOW).into_iter().map(|(l, _)| l).collect();
+        assert!(!shown.iter().any(|l| l.contains("Press l to hide")), "{shown:?}");
+        assert!(shown.iter().any(|l| l == copy::STEP_4), "{shown:?}");
+        assert!(f.footer_keys().contains(&"l hide link"));
     }
 
     // ── every state on one 80x24 screen ──
