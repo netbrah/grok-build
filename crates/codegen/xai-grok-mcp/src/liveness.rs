@@ -35,7 +35,7 @@
 //!
 //! ## Why polling, not a `JoinHandle`-on-the-service-loop?
 //!
-//! rmcp 2.1's `RunningService` does not expose a future that resolves on transport shutdown.
+//! rmcp 3.12's `RunningService::waiting` consumes the service, so with the service shared behind an `Arc` there is no future to await on transport shutdown.
 //! The closest signal is `Peer::is_transport_closed()` (a state inspection), which is the same one [`McpClient::is_healthy`] reads.
 //! A `select!` on a per-client `Notify` would require patching rmcp.
 //! Polling avoids that quarantine break, and the overhead is negligible (one mutex acquire and one atomic load per tick).

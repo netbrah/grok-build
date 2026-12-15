@@ -62,7 +62,9 @@ pub use xai_grok_workspace_types::MCP_TOOL_NAME_DELIMITER;
 pub const GROK_AGENT_ID_HEADER: &str = "X-Grok-Agent-ID";
 
 /// Reqwest 0.13 twin of the 0.12 adapters in `xai_grok_extra_ca`.
-fn with_extra_root_certificates(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+pub(crate) fn with_extra_root_certificates(
+    mut builder: reqwest::ClientBuilder,
+) -> reqwest::ClientBuilder {
     xai_grok_extra_ca::ensure_default_crypto_provider();
     builder = builder.tls_backend_rustls();
     for der in xai_grok_extra_ca::extra_root_ders() {
@@ -2298,7 +2300,7 @@ async fn discover_and_prepare_auth(
         crate::credentials::McpCredentialStoreAdapter::new(server_name.to_string(), parsed_url);
     let observed = adapter.observed();
 
-    let mut manager = match rmcp::transport::auth::AuthorizationManager::new(server_url).await {
+    let mut manager = match crate::oauth_http::new_authorization_manager(server_url).await {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(server = server_name, %e, "Failed to create OAuth manager");
@@ -2953,7 +2955,7 @@ enum PendingTransport {
 
 /// A connected MCP service (rmcp's RunningService wrapped in Arc).
 /// Uses [`GrokClientHandler`] rather than rmcp's default `ClientInfo` handler.
-/// rmcp 2.1 parameterizes `RunningService` over the handler type, and `ClientInfo` is only a `ClientHandler` impl with no notification routing.
+/// rmcp 3.12 parameterizes `RunningService` over the handler type, and its stock handlers (`()` and `ClientConfig`) do no notification routing.
 pub type McpService = Arc<RunningService<RoleClient, GrokClientHandler>>;
 
 pub(crate) static MCP_SERVERS_CONNECTED: xai_grok_telemetry::activity::ActivityGauge =
@@ -4135,10 +4137,9 @@ impl McpClient {
         .map_err(|e| McpError::ClientError(format!("Failed to build HTTP client: {e}")))?;
         // `AuthClient::new` wants an owned manager, but ours is shared (`Arc`) with the OAuth flow
         // The struct is non_exhaustive, so build with a throwaway manager and swap in the shared one
-        let placeholder_manager =
-            rmcp::transport::auth::AuthorizationManager::new(config.url.as_str())
-                .await
-                .map_err(|e| McpError::ClientError(format!("Failed to build OAuth client: {e}")))?;
+        let placeholder_manager = crate::oauth_http::new_authorization_manager(config.url.as_str())
+            .await
+            .map_err(|e| McpError::ClientError(format!("Failed to build OAuth client: {e}")))?;
         let mut auth_client =
             rmcp::transport::auth::AuthClient::new(http_client, placeholder_manager);
         auth_client.auth_manager = auth_manager.clone();
@@ -5217,7 +5218,7 @@ impl GrokClientHandler {
 
 impl ClientHandler for GrokClientHandler {
     // NOTE: `async fn` here is sugar for the trait's `-> impl Future<Output = ()> + Send + '_`
-    // We INTENTIONALLY do not use `#[async_trait]` rmcp 2.1's `ClientHandler` declares its notification methods as return-position `impl Future` async_trait would produce a different (incompatible) signature.
+    // We INTENTIONALLY do not use `#[async_trait]` rmcp 3.12's `ClientHandler` declares its notification methods as return-position `impl Future` async_trait would produce a different (incompatible) signature.
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
         self.emit(McpClientEvent::ToolsChanged {
             server: self.server_name.clone(),
