@@ -21,6 +21,29 @@ pub use xai_grok_shell::extensions::mcp::McpAuthSubmitErrorKind;
 /// The row-level note when an attempt expires with the box hidden or closed.
 pub const EXPIRED_MESSAGE: &str = "sign-in took too long. Press i to try again.";
 
+/// Under "Checking…". Esc only hides the box while a paste is checked; the result still reaches the user.
+pub const CHECKING_HINT: &str = "Esc hides this, still checking.";
+
+/// r waits for the old attempt's final word at most until that attempt's deadline, plus this margin for a
+/// word already on its way.
+pub const FINISH_GRACE_MS: u64 = 10_000;
+
+/// The one line that reports a finished attempt once the box is out of sight (hidden with Esc while
+/// checking, or /mcps closed). The bool is true for success. None when the setup form takes over.
+pub fn result_line(
+    server_name: &str,
+    result: &Result<crate::app::actions::McpAuthTriggerOutcome, String>,
+) -> Option<(bool, String)> {
+    use crate::app::actions::McpAuthTriggerOutcome as O;
+    match result {
+        Ok(O::Authenticated { .. }) => Some((true, format!("Connected ✓ {server_name}"))),
+        Ok(O::Expired) => Some((false, format!("{server_name}: {EXPIRED_MESSAGE}"))),
+        Ok(O::Cancelled) => Some((false, format!("{server_name}: sign-in was cancelled. Press i to try again."))),
+        Ok(O::SetupRequired(_)) => None,
+        Err(_) => Some((false, format!("{server_name}: couldn't finish signing in. Press i to try again."))),
+    }
+}
+
 /// Every footer entry, as (id, label). Letter keys act only while nothing is pasted, so an address typed
 /// without bracketed paste (it starts with "h") still lands in the field.
 pub const MCP_AUTH_PASTE_KEYS: &[(&str, &str)] = &[
@@ -67,6 +90,8 @@ pub enum LoginNotice {
     CouldNotFinish,
     /// The sign-in could not even begin.
     CouldNotStart,
+    /// r waited for the old attempt's final word until its deadline, and it never came.
+    LastTryStuck,
 }
 
 impl LoginNotice {
@@ -82,6 +107,7 @@ impl LoginNotice {
             Self::TookTooLong => format!("✗ {}", copy::EXPIRED_PRESS_R),
             Self::CouldNotFinish => "✗ Couldn't finish signing in. Press r to try again.".to_string(),
             Self::CouldNotStart => "✗ Couldn't start signing in. Press r to try again.".to_string(),
+            Self::LastTryStuck => "✗ The last try didn't finish in time. Press r to start again.".to_string(),
         }
     }
 
@@ -175,6 +201,11 @@ pub struct McpAuthPasteState {
     /// The attempt this box belongs to has not reported its final word yet. A restart waits for it, so the
     /// old attempt's result can never land on the new one.
     pub trigger_open: bool,
+    /// r was pressed while the old attempt was still out: its final word starts the new one. One slot, so
+    /// there is never a second live attempt.
+    pub restart_queued: bool,
+    /// Final words still owed by attempts the box gave up waiting for; they are ignored when they come.
+    stale_words: u8,
     /// The pasted address: never rendered, logged or Debug-printed.
     input: String,
     last_shown_secs: Option<u64>,
@@ -276,6 +307,8 @@ impl McpAuthPasteState {
             show_link: false,
             hidden: false,
             trigger_open: true,
+            restart_queued: false,
+            stale_words: 0,
             input: String::new(),
             last_shown_secs: None,
         }
@@ -353,8 +386,10 @@ impl McpAuthPasteState {
             self.show_link = false;
             let server_name = self.server_name.clone();
             return if self.trigger_open {
+                self.restart_queued = true;
                 McpAuthPasteOutcome::CancelForRestart { server_name }
             } else {
+                self.trigger_open = true;
                 McpAuthPasteOutcome::Restart { server_name }
             };
         }
@@ -453,8 +488,16 @@ impl McpAuthPasteState {
         result: &Result<crate::app::actions::McpAuthTriggerOutcome, String>,
     ) -> bool {
         use crate::app::actions::McpAuthTriggerOutcome;
+        if self.stale_words > 0 {
+            // The word of an attempt the box already gave up on; the live one decides.
+            self.stale_words -= 1;
+            return false;
+        }
         self.trigger_open = false;
-        if self.phase == McpAuthPastePhase::Restarting {
+        if self.restart_queued {
+            // The old attempt is done; the new one takes the slot.
+            self.restart_queued = false;
+            self.trigger_open = true;
             return true;
         }
         self.input.clear();
@@ -481,6 +524,15 @@ impl McpAuthPasteState {
 
     /// Per tick. True when something visible changed: a new second, the spinner, or expiry.
     pub fn tick(&mut self, now_ms: u64) -> bool {
+        if self.restart_queued && now_ms >= self.deadline_unix_ms.saturating_add(FINISH_GRACE_MS) {
+            // Past its deadline the old attempt is over (the deadline covers its exchange); stop waiting and
+            // let r start fresh.
+            self.restart_queued = false;
+            self.trigger_open = false;
+            self.stale_words = self.stale_words.saturating_add(1);
+            self.phase = McpAuthPastePhase::Problem(LoginNotice::LastTryStuck);
+            return true;
+        }
         if matches!(self.phase, McpAuthPastePhase::Waiting | McpAuthPastePhase::Checking)
             && now_ms >= self.deadline_unix_ms
         {
@@ -575,6 +627,10 @@ impl McpAuthPasteState {
             }
             McpAuthPastePhase::Checking => {
                 out.push((format!("{} Checking…", spinner(now_ms)), Tone::Body));
+                out.push((CHECKING_HINT.to_string(), Tone::Muted));
+            }
+            McpAuthPastePhase::Restarting if self.restart_queued => {
+                out.push((format!("{} Finishing the last try…", spinner(now_ms)), Tone::Body));
             }
             McpAuthPastePhase::Restarting => {
                 out.push((format!("{} Getting a new link…", spinner(now_ms)), Tone::Body));

@@ -439,7 +439,8 @@ pub(super) fn handle_mcp_auth_trigger_done(
     if let Some(ref mut modal) = agent.extensions_modal {
         modal.pending_action = None;
         modal.pending_entry_index = None;
-        // A visible sign-in form for this server shows the outcome inline; a hidden one is dropped.
+        // A visible sign-in form for this server shows the outcome inline; a hidden one gives way to one
+        // friendly line (the status line on success, the error box otherwise).
         let form_hidden = modal
             .mcp_auth
             .as_ref()
@@ -467,7 +468,22 @@ pub(super) fn handle_mcp_auth_trigger_done(
             }
             Some(true) => {
                 modal.mcp_auth = None;
-                false
+                match crate::views::mcp_auth_paste::result_line(&server_name, &result) {
+                    Some((true, line)) => {
+                        modal.result_notice = Some(crate::views::extensions_modal::ActionResultNotice {
+                            message: line,
+                            entry_index: None,
+                            ticks_remaining: crate::views::extensions_modal::RESULT_NOTICE_TICKS,
+                        });
+                        true
+                    }
+                    Some((false, line)) => {
+                        modal.modal_message =
+                            Some(crate::views::extensions_modal::ModalMessage::Error(line));
+                        true
+                    }
+                    None => false,
+                }
             }
             None => false,
         };
@@ -539,7 +555,13 @@ pub(super) fn handle_mcp_auth_trigger_done(
             }
         }
     }
-    // No toast on success: the row transition from the FetchMcpsList refresh below is the confirmation
+    // /mcps was closed while the sign-in ran: a toast carries the result. A cancel was the user's own doing.
+    if agent.extensions_modal.is_none()
+        && !matches!(result, Ok(crate::app::actions::McpAuthTriggerOutcome::Cancelled))
+        && let Some((_, line)) = crate::views::mcp_auth_paste::result_line(&server_name, &result)
+    {
+        agent.show_toast(&line);
+    }
     let Some(session_id) = agent.session.session_id.clone() else {
         return vec![];
     };
