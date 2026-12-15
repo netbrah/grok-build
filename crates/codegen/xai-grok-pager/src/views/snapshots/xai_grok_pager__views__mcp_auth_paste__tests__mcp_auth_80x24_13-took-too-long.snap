@@ -7,7 +7,7 @@ expression: text
 │──────────────────────────────────────────────────────────────────────────────│
 │   Sign in to docs                                                            │
 │                                                                              │
-│   ✗ Took too long — press r to start again.                                  │
+│   ✗ That took too long. Press r to try again.                                │
 │                                                                              │
 │                                                                              │
 │                                                                              │
@@ -18,5 +18,5 @@ expression: text
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                   l show link  |  r new link  |  esc close                   │
+│                 r new link  |  l show details  |  esc close                  │
 └──────────────────────────────────────────────────────────────────────────────┘

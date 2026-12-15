@@ -12,8 +12,8 @@ expression: text
 │   0123456789&redirect_uri=http%3A%2F%2F127.0.0.1%3A41234%2Fcallback&scope=   │
 │   read%20write%20offline_access&state=s1-0123456789abcdef&code_challenge=Z   │
 │   q3x1yV0b7mN4kP2rT8wE6uI9oA5sD1fG3hJ7kL0&code_challenge_method=S256         │
-│   Press l to hide the link.                                                  │
 │                                                                              │
+│   4. Paste it here and press Enter.                                          │
 │   › Paste the address here                                                   │
 │                                                                              │
 │                                                                              │

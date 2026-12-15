@@ -18,5 +18,5 @@ expression: text
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│                   l show link  |  r new link  |  esc close                   │
+│                 r new link  |  l show details  |  esc close                  │
 └──────────────────────────────────────────────────────────────────────────────┘

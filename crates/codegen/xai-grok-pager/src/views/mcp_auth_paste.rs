@@ -54,6 +54,8 @@ pub const MCP_AUTH_PASTE_KEYS: &[(&str, &str)] = &[
     (KEY_COPY, "c copy link"),
     (KEY_LINK, "l show link"),
     (KEY_LINK_HIDE, "l hide link"),
+    (KEY_DETAILS, "l show details"),
+    (KEY_DETAILS_HIDE, "l hide details"),
     (KEY_RESTART, "r new link"),
     (KEY_CANCEL, "esc cancel"),
     (KEY_CLEAR, "esc clear"),
@@ -65,6 +67,8 @@ pub const KEY_SEND: &str = "send";
 pub const KEY_COPY: &str = "copy";
 pub const KEY_LINK: &str = "link";
 pub const KEY_LINK_HIDE: &str = "link-hide";
+pub const KEY_DETAILS: &str = "details";
+pub const KEY_DETAILS_HIDE: &str = "details-hide";
 pub const KEY_CLEAR: &str = "clear";
 pub const KEY_RESTART: &str = "restart";
 pub const KEY_CANCEL: &str = "cancel";
@@ -108,7 +112,7 @@ impl LoginNotice {
             Self::OlderAttempt => format!("✗ {}", copy::STALE_PRESS_R),
             Self::AlreadySignedIn => copy::ALREADY_SIGNED_IN.to_string(),
             Self::TookTooLong => format!("✗ {}", copy::EXPIRED_PRESS_R),
-            Self::CouldNotFinish => "✗ Couldn't finish signing in. Press r to try again.".to_string(),
+            Self::CouldNotFinish => format!("✗ {}", copy::FAILED_PRESS_R),
             Self::CouldNotStart => "✗ Couldn't start signing in. Press r to try again.".to_string(),
             Self::LastTryStuck => "✗ The last try didn't finish in time. Press r to start again.".to_string(),
         }
@@ -569,18 +573,20 @@ impl McpAuthPasteState {
     /// Footer labels for the current state, from MCP_AUTH_PASTE_KEYS.
     pub fn footer_keys(&self) -> Vec<&'static str> {
         let link = if self.show_link { KEY_LINK_HIDE } else { KEY_LINK };
+        let details = if self.show_link { KEY_DETAILS_HIDE } else { KEY_DETAILS };
         let ids: &[&str] = match self.phase {
             McpAuthPastePhase::Waiting if self.has_input() => &[KEY_SEND, KEY_CLEAR],
+            McpAuthPastePhase::Waiting if self.notice == Some(LoginNotice::OlderAttempt) => {
+                &[KEY_SEND, KEY_RESTART, KEY_COPY, link, KEY_CANCEL]
+            }
             McpAuthPastePhase::Waiting => &[KEY_SEND, KEY_COPY, link, KEY_CANCEL],
             McpAuthPastePhase::Checking => &[KEY_HIDE],
             McpAuthPastePhase::Restarting => &[KEY_CANCEL],
             McpAuthPastePhase::Connected { .. } | McpAuthPastePhase::AlreadySignedIn => &[KEY_CLOSE_ENTER],
-            McpAuthPastePhase::Problem(_) => &[KEY_RESTART, link, KEY_CLOSE_ESC],
+            McpAuthPastePhase::Problem(_) => &[KEY_RESTART, details, KEY_CLOSE_ESC],
         };
-        MCP_AUTH_PASTE_KEYS
-            .iter()
-            .filter(|(id, _)| ids.contains(id))
-            .map(|(_, label)| *label)
+        ids.iter()
+            .filter_map(|id| MCP_AUTH_PASTE_KEYS.iter().find(|(k, _)| k == id).map(|(_, label)| *label))
             .collect()
     }
 
@@ -612,7 +618,6 @@ impl McpAuthPasteState {
             if let Some(ref d) = self.detail {
                 push_wrapped(&mut out, &format!("Details: {d}"), Tone::Muted);
             }
-            out.push(("Press l to hide the link.".to_string(), Tone::Muted));
             out.push((String::new(), Tone::Muted));
         }
         match &self.phase {
@@ -623,6 +628,8 @@ impl McpAuthPasteState {
                     }
                     out.push((NO_BROWSER_HINT.to_string(), Tone::Muted));
                     out.push((String::new(), Tone::Muted));
+                } else {
+                    out.push((copy::STEP_4.to_string(), Tone::Body));
                 }
                 let field = if self.input.is_empty() {
                     "› Paste the address here".to_string()
@@ -928,8 +935,8 @@ mod tests {
         ("P1/P3b: a valid non-winner is already completed", Input::Shell(McpAuthSubmitErrorKind::AlreadyCompleted), LoginNotice::AlreadySignedIn, "success"),
         ("STCHKERR: a refusal with the right state ends it", Input::Shell(McpAuthSubmitErrorKind::Denied), LoginNotice::Cancelled, "problem"),
         ("P7: exchange failed, the attempt reports it", Input::Shell(McpAuthSubmitErrorKind::ExchangeFailed), LoginNotice::CouldNotFinish, "problem"),
-        ("P5/P6: the deadline ends a hung exchange", Input::Shell(McpAuthSubmitErrorKind::Expired), LoginNotice::TookTooLong, "problem"),
-        ("W_Timeout/P7: the attempt expired", Input::Trigger("expired"), LoginNotice::TookTooLong, "problem"),
+        ("W_Timeout + the deadline covers the exchange: a late paste is turned down", Input::Shell(McpAuthSubmitErrorKind::Expired), LoginNotice::TookTooLong, "problem"),
+        ("W_Timeout: the attempt ran out of time", Input::Trigger("expired"), LoginNotice::TookTooLong, "problem"),
         ("P7: the attempt failed without tokens", Input::Trigger("failed"), LoginNotice::CouldNotFinish, "problem"),
     ];
 
@@ -975,7 +982,8 @@ mod tests {
         f.phase = McpAuthPastePhase::Checking;
         f.apply_submit_result(Ok(()));
         assert_eq!(f.phase, McpAuthPastePhase::Checking);
-        // W_Callback: the browser on this machine wins while the box is open; it flips to connected by itself.
+        // W_Ok/W_Disk: the browser on this machine wins while the box is open; the tokens are saved and the box
+        // flips to connected by itself.
         let mut f = form();
         f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Authenticated { key: None }));
         assert_eq!(f.phase, McpAuthPastePhase::Connected { key: None });
@@ -1035,7 +1043,7 @@ mod tests {
         assert!(f.tick(bound));
         assert_eq!(f.phase, McpAuthPastePhase::Problem(LoginNotice::LastTryStuck));
         assert!(!f.restart_queued);
-        // Past its deadline the old attempt is over (P5/P6), so r starts one new attempt.
+        // Past its deadline the old attempt is over (the deadline covers its exchange), so r starts one new attempt.
         assert_eq!(f.handle_key(&ch('r')), McpAuthPasteOutcome::Restart { server_name: docs() });
         assert!(f.trigger_open);
         // A late word from the old attempt is ignored; the new one decides.
