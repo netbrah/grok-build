@@ -41,6 +41,7 @@ pub use xai_grok_telemetry::instrumentation_timer;
 pub mod leader;
 pub use xai_grok_cloud_config::managed_config;
 pub mod mcp_doctor;
+pub mod mcp_login;
 pub use xai_grok_models as models;
 pub mod plugin;
 pub mod relay;

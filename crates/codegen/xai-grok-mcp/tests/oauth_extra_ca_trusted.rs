@@ -4,14 +4,14 @@
 //! TLS-intercepting proxy. Each test drives one manager construction site through the public spawn API and observes the server.
 //! The untrusted twin (`oauth_extra_ca_untrusted.rs`) runs the same scenarios without the bundle.
 
-mod common;
+mod tls_server;
 
 use std::sync::atomic::Ordering;
 
-use common::{
+use serial_test::serial;
+use tls_server::{
     make_http_server, seed_expired_token, seed_stored_token, session_ctx, spawn_tls_oauth_server,
 };
-use serial_test::serial;
 use xai_grok_mcp::servers::{McpOauthDiscovery, start_mcp_server};
 
 /// `discover_and_prepare_auth`: no stored login, so the manager discovers over the network.
@@ -124,4 +124,22 @@ async fn stored_token_handshake_over_extra_ca_tls() {
         .await
         .expect("handshake over the extra-CA-signed endpoint");
     assert!(server.requests.load(Ordering::SeqCst) > 0);
+}
+
+/// `login_mcp_server` (the browser-login path, `ready_login_manager`): fail-closed discovery reaches the extra-CA server.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn browser_login_discovery_reaches_a_tls_server_signed_by_the_extra_ca() {
+    xai_grok_mcp::isolate_grok_home_for_tests();
+    let server = spawn_tls_oauth_server(true);
+    let mut opts = xai_grok_mcp::oauth_login::LoginOpts::default();
+    opts.timeout = std::time::Duration::from_millis(500);
+    opts.opener = Some(std::sync::Arc::new(|_| Ok(())));
+
+    let outcome = xai_grok_mcp::oauth::login_mcp_server("login-ca", &server.url, None, opts).await;
+
+    assert!(
+        server.metadata_hits.load(Ordering::SeqCst) > 0,
+        "login discovery must complete a TLS handshake against the extra-CA-signed server; outcome: {outcome:?}"
+    );
 }

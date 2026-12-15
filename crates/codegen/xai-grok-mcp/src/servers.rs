@@ -3210,6 +3210,47 @@ pub struct McpClientTimeoutOverrides {
     pub expose_image_base64: Option<bool>,
 }
 
+/// Why [McpClient::force_reauth_detailed] did not leave the server signed in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReauthFailure {
+    /// The server has no sign-in to renew (not an HTTP server, or no OAuth manager).
+    Unsupported,
+    /// Renewing the saved sign-in failed on the network; the saved sign-in was kept.
+    Transient,
+    /// The saved sign-in could not be loaded.
+    NotReady,
+    /// The browser sign-in did not finish; the outcome says why.
+    Login(crate::oauth_login::LoginOutcome),
+}
+
+impl ReauthFailure {
+    /// A failed browser sign-in as a value, so callers never match on its wording.
+    pub fn from_login(outcome: crate::oauth_login::LoginOutcome) -> Self {
+        Self::Login(outcome)
+    }
+
+    /// The outcome of a failed browser sign-in, if that is what failed.
+    pub fn login_outcome(&self) -> Option<&crate::oauth_login::LoginOutcome> {
+        match self {
+            Self::Login(outcome) => Some(outcome),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ReauthFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("this server has no sign-in to renew"),
+            Self::Transient => {
+                f.write_str("couldn't reach the server to renew your sign-in; try again")
+            }
+            Self::NotReady => f.write_str("the saved sign-in couldn't be loaded; try again"),
+            Self::Login(outcome) => f.write_str(&crate::oauth_login::copy::outcome_line(outcome)),
+        }
+    }
+}
+
 impl McpClient {
     fn load_timeouts(
         overrides: Option<&McpClientTimeoutOverrides>,
@@ -3383,8 +3424,13 @@ impl McpClient {
     /// Force token acquisition and reset the transport so the next `ensure_initialized` rebuilds it with the fresh token.
     /// Reload from disk (picks up tokens from background auth task); Refresh via refresh_token grant; Full browser-based OAuth flow, unless the refresh failure was a pure network failure ([`mcp_refresh_failure_is_transient`]). The stored refresh token is then still presumed valid. Opening a browser tab / re-running DCR for a Wi-Fi blip right after wake-from-sleep is both useless and destructive. Useless because the IdP is unreachable for the browser too; destructive because it discards a working credential.
     pub async fn force_reauth(&self, force: bool) -> bool {
+        self.force_reauth_detailed(force).await.is_ok()
+    }
+
+    /// [force_reauth] with the reason it failed, for callers that show it to the user.
+    pub async fn force_reauth_detailed(&self, force: bool) -> Result<(), ReauthFailure> {
         let (Some(auth_mgr), Some(config)) = (&self.auth_manager, &self.http_config) else {
-            return false;
+            return Err(ReauthFailure::Unsupported);
         };
 
         let ready = {
@@ -3405,7 +3451,7 @@ impl McpClient {
                     auth_manager: auth_mgr.clone(),
                 }))
                 .await;
-                return true;
+                return Ok(());
             }
             ready
         };
@@ -3427,7 +3473,7 @@ impl McpClient {
                         auth_manager: auth_mgr.clone(),
                     }))
                     .await;
-                    return true;
+                    return Ok(());
                 }
                 Err(ref e) if !force && mcp_refresh_failure_is_transient(e) => {
                     tracing::warn!(
@@ -3435,7 +3481,7 @@ impl McpClient {
                         error = %e,
                         "Token refresh failed transiently (network); skipping browser escalation"
                     );
-                    return false;
+                    return Err(ReauthFailure::Transient);
                 }
                 Err(e) => {
                     tracing::info!(
@@ -3450,7 +3496,7 @@ impl McpClient {
                 server = self.server_name.as_str(),
                 "OAuth client not ready (hydration failed); retrying later instead of browser auth"
             );
-            return false;
+            return Err(ReauthFailure::NotReady);
         }
 
         // Full browser-based OAuth flow.
@@ -3470,10 +3516,10 @@ impl McpClient {
             {
                 tracing::warn!(
                     server = self.server_name.as_str(),
-                    %e,
+                    reason = %crate::oauth_login::copy::outcome_line(&e),
                     "Full re-authentication failed"
                 );
-                return false;
+                return Err(ReauthFailure::from_login(e));
             }
         }
 
@@ -3482,7 +3528,7 @@ impl McpClient {
             auth_manager: auth_mgr.clone(),
         }))
         .await;
-        true
+        Ok(())
     }
 
     /// Reset the transport so the next `ensure_initialized` rebuilds it with a fresh connection.
