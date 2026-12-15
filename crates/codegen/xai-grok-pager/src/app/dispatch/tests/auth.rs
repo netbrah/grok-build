@@ -1238,3 +1238,100 @@ fn mcp_auth_an_old_attempts_failure_logs_one_redacted_line() {
         assert!(modal.modal_message.is_none() && modal.result_notice.is_none());
     }
 }
+
+/// Presses sign-in for docs and returns the attempt id the trigger carries.
+fn press_sign_in(app: &mut AppView) -> u64 {
+    match dispatch(Action::McpAuthTrigger { server_name: "docs".into() }, app).as_slice() {
+        [Effect::McpAuthTrigger { attempt, .. }] => *attempt,
+        other => panic!("expected one trigger, got {other:?}"),
+    }
+}
+
+fn open_box(app: &mut AppView, state: &str) {
+    app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap().open_mcp_auth(
+        &xai_grok_shell::extensions::mcp::McpAuthUrlNotification {
+            session_id: "sess-mcp-auth".into(),
+            server_name: "docs".into(),
+            authorize_url: format!("https://mcp.example.com/authorize?state={state}"),
+            callback_port: 41234,
+            deadline_unix_ms: crate::views::mcp_auth_paste::now_unix_ms() + 600_000,
+            attempt_id: None,
+        },
+        crate::views::mcp_auth_paste::now_unix_ms(),
+    );
+}
+
+fn deliver(app: &mut AppView, attempt: u64, result: Result<crate::app::actions::McpAuthTriggerOutcome, String>) {
+    dispatch(
+        Action::TaskComplete(TaskResult::McpAuthTriggerDone {
+            agent_id: AgentId(0),
+            server_name: "docs".into(),
+            attempt,
+            result,
+        }),
+        app,
+    );
+}
+
+fn superseded_lines(capture: &CaptureEvents) -> Vec<std::collections::BTreeMap<String, String>> {
+    capture.0.lock().unwrap().iter().filter(|e| e.contains_key("closing")).cloned().collect()
+}
+
+/// A stopped sign-in times out after a new one started: one log line for the old, then the new one's word shows.
+#[test]
+fn mcp_auth_a_stopped_attempts_expiry_is_logged_once_then_the_new_attempts_word_shows() {
+    use crate::app::actions::McpAuthTriggerOutcome as O;
+    use crate::views::mcp_auth_paste::{LoginNotice, McpAuthPastePhase};
+    let mut app = mcp_auth_app(false);
+    app.active_view = ActiveView::Agent(AgentId(0));
+    let a = press_sign_in(&mut app);
+    open_box(&mut app, "a");
+    // Esc stops A's box; the row is pressed again before A's word comes.
+    app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap().mcp_auth = None;
+    let b = press_sign_in(&mut app);
+    open_box(&mut app, "b");
+    let capture = CaptureEvents::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    deliver(&mut app, a, Ok(O::Expired));
+    let lines = superseded_lines(&capture);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].get("attempt"), Some(&a.to_string()));
+    assert_eq!(lines[0].get("closing").map(String::as_str), Some("expired"));
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    assert_eq!(modal.mcp_auth.as_ref().unwrap().phase, McpAuthPastePhase::Waiting);
+    assert!(modal.pending_action.is_some() && modal.modal_message.is_none());
+    deliver(&mut app, b, Ok(O::Expired));
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    assert_eq!(modal.mcp_auth.as_ref().unwrap().phase, McpAuthPastePhase::Problem(LoginNotice::TookTooLong));
+}
+
+/// A hidden check on A, /mcps closed and reopened, B started: A's failure is logged once, B's word shows.
+#[test]
+fn mcp_auth_a_hidden_attempts_failure_after_a_reopen_is_logged_once_then_the_new_attempts_word_shows() {
+    use crate::app::actions::McpAuthTriggerOutcome as O;
+    use crate::views::mcp_auth_paste::{LoginNotice, McpAuthPastePhase};
+    let mut app = mcp_auth_app(true);
+    app.active_view = ActiveView::Agent(AgentId(0));
+    let a = press_sign_in(&mut app);
+    {
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.extensions_modal = None;
+        agent.extensions_modal = Some(crate::views::extensions_modal::ExtensionsModalState::new(
+            crate::views::extensions_modal::ExtensionsTab::McpServers,
+        ));
+    }
+    let b = press_sign_in(&mut app);
+    open_box(&mut app, "b");
+    let capture = CaptureEvents::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    deliver(&mut app, a, Err("exchange failed".into()));
+    let lines = superseded_lines(&capture);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].get("closing").map(String::as_str), Some("failed"));
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    assert_eq!(modal.mcp_auth.as_ref().unwrap().phase, McpAuthPastePhase::Waiting);
+    assert!(modal.modal_message.is_none() && modal.result_notice.is_none());
+    deliver(&mut app, b, Ok(O::Expired));
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    assert_eq!(modal.mcp_auth.as_ref().unwrap().phase, McpAuthPastePhase::Problem(LoginNotice::TookTooLong));
+}
