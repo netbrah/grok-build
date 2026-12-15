@@ -787,3 +787,100 @@ async fn a_lock_wait_that_runs_out_is_a_busy_error_not_a_login_without_the_lock(
     }
     drop(holder);
 }
+
+// ---------------------------------------------------------------- typed outcomes for the screen, the process wait hook
+
+impl Tui {
+    fn login_typed(&self, port: u16, force: bool) -> JoinHandle<Result<(), LoginOutcome>> {
+        let (name, url, mgr) = (self.name.clone(), self.url.clone(), Arc::clone(&self.mgr));
+        tokio::spawn(async move {
+            authenticate_mcp_server_dedup_typed(&name, &url, &mgr, Some(&byo_on(port)), force).await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_stopped_login_from_the_screen_reports_cancelled_as_a_typed_outcome() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let login = tui.login_typed(free_port(), false);
+    next_event(&mut events, Duration::from_secs(10))
+        .await
+        .expect("the link");
+    assert!(oauth_login::cancel_login(&tui.name).await);
+    assert_eq!(login.await.unwrap(), Err(LoginOutcome::Cancelled));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_refusal_from_the_screen_reports_denied_as_a_typed_outcome() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let login = tui.login_typed(free_port(), false);
+    let ev = next_event(&mut events, Duration::from_secs(10))
+        .await
+        .expect("the link");
+    let state = auth_url_state(&ev.auth_url).unwrap();
+    let refusal = format!(
+        "http://127.0.0.1:{}/callback?error=access_denied&state={state}",
+        ev.port
+    );
+    assert!(matches!(
+        oauth_login::submit_redirect(&state, &refusal).await,
+        Err(SubmitError::Denied(_))
+    ));
+    assert!(matches!(login.await.unwrap(), Err(LoginOutcome::Denied(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_rejected_code_from_the_screen_reports_exchange_failed_as_a_typed_outcome() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Reject).await;
+    let login = tui.login_typed(free_port(), false);
+    let ev = next_event(&mut events, Duration::from_secs(10))
+        .await
+        .expect("the link");
+    let state = auth_url_state(&ev.auth_url).unwrap();
+    let _ = oauth_login::submit_redirect(&state, &redirect_for(ev.port, "bad", &state)).await;
+    assert!(matches!(
+        login.await.unwrap(),
+        Err(LoginOutcome::ExchangeFailed(_))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_forced_login_tells_the_process_wait_hook_while_another_process_holds_the_lock() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let heard = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&heard);
+    oauth_login::set_wait_hook(Some(Arc::new(move |server| {
+        sink.lock().unwrap().push(server.to_string());
+    })));
+    let lock_path = auth_lock_path(&tui.name).expect("a lock path");
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    {
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    }
+
+    let forced = tui.login(free_port(), true);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let waits = heard.lock().unwrap().clone();
+    drop(held);
+    let _ = next_event(&mut events, Duration::from_secs(10)).await;
+    oauth_login::set_wait_hook(None);
+    assert!(oauth_login::cancel_login(&tui.name).await);
+    let _ = forced.await;
+    assert_eq!(waits, vec![tui.name.clone()], "told once, with the server");
+}

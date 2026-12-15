@@ -376,6 +376,21 @@ pub fn set_auth_url_hook(hook: Option<AuthUrlHook>) {
     *AUTH_URL_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
+/// Called with the server's name when a login has to wait for another one and carries no hook of its own.
+pub type ProcessWaitHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+static WAIT_HOOK: LazyLock<Mutex<Option<ProcessWaitHook>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Installs the process-wide [ProcessWaitHook], like [set_auth_url_hook] does for the link.
+pub fn set_wait_hook(hook: Option<ProcessWaitHook>) {
+    *WAIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[allow(dead_code)]
+pub(crate) fn process_wait_hook() -> Option<ProcessWaitHook> {
+    WAIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub(crate) fn process_auth_url_hook() -> Option<AuthUrlHook> {
     AUTH_URL_HOOK
         .lock()

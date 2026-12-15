@@ -3221,6 +3221,18 @@ pub enum ReauthFailure {
     Login(String),
 }
 
+impl ReauthFailure {
+    /// Red stub: the failed login as a value, not text.
+    pub fn from_login(outcome: crate::oauth_login::LoginOutcome) -> Self {
+        Self::Login(crate::oauth_login::copy::outcome_line(&outcome))
+    }
+
+    /// Red stub: the typed outcome of a failed browser sign-in, if that is what failed.
+    pub fn login_outcome(&self) -> Option<&crate::oauth_login::LoginOutcome> {
+        None
+    }
+}
+
 impl std::fmt::Display for ReauthFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
