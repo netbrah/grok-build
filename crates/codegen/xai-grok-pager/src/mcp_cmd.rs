@@ -98,6 +98,11 @@ pub enum McpCommand {
         /// Server name to check
         name: Option<String>,
     },
+    /// Log in to a remote MCP server with OAuth (prints the URL; paste the redirect if the browser is elsewhere)
+    Login {
+        /// Server name
+        name: String,
+    },
 }
 
 // Everything `mcp add` accepts, before validation; `resolve_add` turns it into a transport config
@@ -154,6 +159,7 @@ pub async fn run(mcp_args: McpArgs) -> Result<()> {
         McpCommand::Enable { name } => run_set_enabled(&name, true).await,
         McpCommand::Disable { name } => run_set_enabled(&name, false).await,
         McpCommand::Doctor { json, name } => run_doctor(json, name).await,
+        McpCommand::Login { name } => run_login(&name).await,
     }
 }
 
@@ -784,6 +790,27 @@ async fn run_doctor(json: bool, name: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Never returns: the stdin reader thread of a finished login must not hold the process open.
+async fn run_login(name: &str) -> Result<()> {
+    use xai_grok_shell::mcp_login::{LoginOutcome, LoginResolveError, run_login_command};
+
+    let cwd = current_dir_or_exit();
+    let code = match run_login_command(&cwd, name).await {
+        Ok(LoginOutcome::Success { .. }) => 0,
+        Ok(_) => 1,
+        Err(err) => {
+            eprintln!("{err}");
+            if let LoginResolveError::NotFound { available, .. } = &err
+                && !available.is_empty()
+            {
+                eprintln!("Available servers: {}", available.join(", "));
+            }
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,6 +825,23 @@ mod tests {
             })) => add,
             other => panic!("expected mcp add, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn login_takes_one_server_name() {
+        let args = PagerArgs::try_parse_from(["grok", "mcp", "login", "docs"]).expect("parses");
+        match args.command {
+            Some(Command::Mcp(McpArgs {
+                command: McpCommand::Login { name },
+            })) => assert_eq!(name, "docs"),
+            other => panic!("expected mcp login, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn login_requires_a_server_name_and_rejects_extras() {
+        assert!(PagerArgs::try_parse_from(["grok", "mcp", "login"]).is_err());
+        assert!(PagerArgs::try_parse_from(["grok", "mcp", "login", "a", "b"]).is_err());
     }
 
     #[test]
