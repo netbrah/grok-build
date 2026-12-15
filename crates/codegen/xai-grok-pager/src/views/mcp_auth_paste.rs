@@ -31,6 +31,35 @@ pub const CHECKING_HINT: &str = "Esc hides this, still checking.";
 /// word already on its way.
 pub const FINISH_GRACE_MS: u64 = 10_000;
 
+/// The attempt each sign-in row of one agent started last, the live one. Kept on the agent, not on the
+/// /mcps modal, so closing and reopening the modal does not forget which attempt is live: a link or a word
+/// tagged with any other id is an older attempt's and never lands on the live box.
+#[derive(Debug, Default)]
+pub struct LiveAttempts(std::collections::HashMap<String, u64>);
+
+impl LiveAttempts {
+    /// Starts a new attempt for server and makes it the live one.
+    pub fn begin(&mut self, server: &str) -> u64 {
+        let attempt = next_attempt_id();
+        self.set(server, attempt);
+        attempt
+    }
+
+    pub fn set(&mut self, server: &str, attempt: u64) {
+        self.0.insert(server.to_string(), attempt);
+    }
+
+    /// None when no attempt for server was started from this agent.
+    pub fn live(&self, server: &str) -> Option<u64> {
+        self.0.get(server).copied()
+    }
+
+    /// True when an attempt is live for server and it is not attempt.
+    pub fn is_superseded(&self, server: &str, attempt: u64) -> bool {
+        self.live(server).is_some_and(|live| live != attempt)
+    }
+}
+
 /// A fresh id for each x.ai/mcp/auth_trigger the pager sends. The box belongs to one attempt; a final word
 /// tagged with another attempt's id never lands on it.
 pub fn next_attempt_id() -> u64 {
