@@ -1033,8 +1033,9 @@ mod tests {
         assert!(!f.trigger_open);
     }
 
-    #[test]
-    fn waiting_for_the_last_try_ends_at_its_deadline() {
+    /// r queued behind an old attempt whose final word is late: past its deadline plus the grace the box says
+    /// so, but keeps the old attempt as the one live attempt.
+    fn stuck_after_the_grace() -> McpAuthPasteState {
         let mut f = form();
         assert_eq!(f.handle_key(&ch('r')), McpAuthPasteOutcome::CancelForRestart { server_name: docs() });
         let bound = f.deadline_unix_ms + FINISH_GRACE_MS;
@@ -1043,15 +1044,52 @@ mod tests {
         assert!(f.tick(bound));
         assert_eq!(f.phase, McpAuthPastePhase::Problem(LoginNotice::LastTryStuck));
         assert!(!f.restart_queued);
-        // Past its deadline the old attempt is over (the deadline covers its exchange), so r starts one new attempt.
-        assert_eq!(f.handle_key(&ch('r')), McpAuthPasteOutcome::Restart { server_name: docs() });
-        assert!(f.trigger_open);
-        // A late word from the old attempt is ignored; the new one decides.
-        assert!(!f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Expired)));
+        assert!(f.trigger_open, "the old latch has not reported closed: still the one live attempt");
+        f
+    }
+
+    #[test]
+    fn the_grace_only_changes_what_the_box_says() {
+        assert_eq!(LAST_TRY_STUCK, "The last try didn't finish. Press r to try again.");
+        assert_eq!(LoginNotice::LastTryStuck.text(), format!("✗ {LAST_TRY_STUCK}"));
+        let mut f = stuck_after_the_grace();
+        // r queues behind the old attempt again; no second attempt starts and the grace does not fire twice.
+        assert_eq!(f.handle_key(&ch('r')), McpAuthPasteOutcome::CancelForRestart { server_name: docs() });
+        assert!(f.restart_queued);
+        f.tick(f.deadline_unix_ms + 10 * FINISH_GRACE_MS);
         assert_eq!(f.phase, McpAuthPastePhase::Restarting);
+        // Its latch closes with a failure: now the new attempt starts.
+        assert!(f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Expired)));
         assert!(f.trigger_open);
-        assert!(!f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Authenticated { key: None })));
-        assert_eq!(f.phase, McpAuthPastePhase::Connected { key: None });
+    }
+
+    #[test]
+    fn a_late_success_after_the_grace_still_shows_connected() {
+        let mut f = stuck_after_the_grace();
+        let key = Some("docs:https://mcp.example.com/mcp".to_string());
+        assert!(!f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Authenticated { key: key.clone() })));
+        assert_eq!(f.phase, McpAuthPastePhase::Connected { key: key.clone() });
+        assert!(!f.trigger_open);
+        // Also when r was queued again: the old attempt's own token wins over a restart.
+        let mut f = stuck_after_the_grace();
+        f.handle_key(&ch('r'));
+        assert!(!f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Authenticated { key: key.clone() })));
+        assert_eq!(f.phase, McpAuthPastePhase::Connected { key });
+        assert!(!f.restart_queued);
+    }
+
+    #[test]
+    fn a_late_failure_after_the_grace_shows_its_closed_reason() {
+        let mut f = stuck_after_the_grace();
+        assert!(!f.apply_trigger_result(&Err("token endpoint said no".into())));
+        assert_eq!(f.phase, McpAuthPastePhase::Problem(LoginNotice::CouldNotFinish));
+        assert_eq!(f.detail.as_deref(), Some("token endpoint said no"));
+        let mut f = stuck_after_the_grace();
+        assert!(!f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Expired)));
+        assert_eq!(f.phase, McpAuthPastePhase::Problem(LoginNotice::TookTooLong));
+        let mut f = stuck_after_the_grace();
+        assert!(!f.apply_trigger_result(&Ok(McpAuthTriggerOutcome::Cancelled)));
+        assert_eq!(f.phase, McpAuthPastePhase::Problem(LoginNotice::Cancelled));
     }
 
     #[test]
