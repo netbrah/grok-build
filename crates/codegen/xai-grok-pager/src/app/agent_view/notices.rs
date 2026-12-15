@@ -314,9 +314,11 @@ impl AgentView {
     /// Tick the extensions modal's transient result notice.
     /// Returns true if it just expired (needs a redraw to erase the badge / status line).
     pub fn tick_extensions_result_notice(&mut self) -> bool {
-        self.extensions_modal
-            .as_mut()
-            .is_some_and(|m| m.tick_result_notice())
+        self.extensions_modal.as_mut().is_some_and(|m| {
+            let notice = m.tick_result_notice();
+            let sign_in = m.tick_mcp_auth(crate::views::mcp_auth_paste::now_unix_ms());
+            notice || sign_in
+        })
     }
 
     /// When the opener cannot run (headless Linux VM, missing `xdg-open`, etc.), push a system message with the full URL so the user can copy it.

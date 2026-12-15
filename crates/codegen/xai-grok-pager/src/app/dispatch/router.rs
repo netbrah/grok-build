@@ -747,6 +747,26 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
                 server_name,
             }]
         }
+        Action::McpAuthSubmit {
+            server_name,
+            redirect_url,
+        } => {
+            let ActiveView::Agent(id) = app.active_view else {
+                return vec![];
+            };
+            let Some(agent) = app.agents.get(&id) else {
+                return vec![];
+            };
+            let Some(session_id) = agent.session.session_id.clone() else {
+                return vec![];
+            };
+            vec![Effect::McpAuthSubmit {
+                agent_id: id,
+                session_id,
+                server_name,
+                redirect_url,
+            }]
+        }
         Action::McpSetupSubmit {
             server_name,
             values,
