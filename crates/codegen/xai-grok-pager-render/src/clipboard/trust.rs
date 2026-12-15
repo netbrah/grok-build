@@ -76,7 +76,7 @@ impl ClipboardEnvironment {
     pub fn osc52_capability(self) -> Osc52Capability {
         if self.osc52_sink || self.brand.supports_osc52_clipboard() {
             Osc52Capability::Supported
-        } else if self.brand == TerminalName::Unknown {
+        } else if matches!(self.brand, TerminalName::Unknown | TerminalName::Iterm2) {
             Osc52Capability::Unknown
         } else {
             Osc52Capability::Unsupported

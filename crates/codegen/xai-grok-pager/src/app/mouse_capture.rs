@@ -155,7 +155,7 @@ mod tests {
             row("ssh unknown",                     None, None, true,  false, Unknown,       false, OffUnverifiedSsh),
             row("ssh apple terminal",              None, None, true,  false, AppleTerminal, false, OffUnverifiedSsh),
             row("ssh vte",                         None, None, true,  false, Vte,           false, OffUnverifiedSsh),
-            row("ssh iterm2 (LC_TERMINAL crossed)", None, None, true, false, Iterm2,        false, On),
+            row("ssh iterm2 (clipboard access is opt-in)", None, None, true, false, Iterm2,   false, OffUnverifiedSsh),
             row("ssh ghostty",                     None, None, true,  false, Ghostty,       false, On),
             row("ssh kitty",                       None, None, true,  false, Kitty,         false, On),
             row("ssh wezterm",                     None, None, true,  false, WezTerm,       false, On),

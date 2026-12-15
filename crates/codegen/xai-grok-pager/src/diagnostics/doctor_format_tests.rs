@@ -195,7 +195,7 @@ fn tmux_config_and_reload_notes_output_is_stable() {
             "Clipboard\n",
             "  native       local (pbcopy)\n",
             "  tmux         on\n",
-            "  osc 52       supported\n",
+            "  osc 52       unknown\n",
             "  wrap         off\n",
             "  status       confirmed\n",
             "\n",
@@ -259,7 +259,7 @@ fn limited_color_output_is_stable() {
 }
 
 #[test]
-fn unwrapped_ssh_recommendation_with_no_issues_output_is_stable() {
+fn confirmed_ssh_copy_gets_no_wrap_recommendation_output_is_stable() {
     let terminal = ghostty(true);
     let output = build_doctor(snapshot(
         &terminal,
@@ -289,13 +289,6 @@ fn unwrapped_ssh_recommendation_with_no_issues_output_is_stable() {
             "  status       confirmed\n",
             "\n",
             "No issues found.\n",
-            "\n",
-            "Recommendations\n",
-            "\n",
-            "  i terminal.ssh-wrap  Use local SSH wrapping for more reliable clipboard copy and terminal recovery\n",
-            "      Automatic setup: `grok doctor fix ssh-wrap`\n",
-            "      One-off: `grok wrap ssh <host>`\n",
-            "      Note: Run this on your local computer instead of plain `ssh`. It forwards copies to your local clipboard and restores terminal modes if the connection drops.\n",
         )
     );
 }
@@ -417,7 +410,7 @@ fn unavailable_and_error_probes_do_not_create_false_issues() {
             "Clipboard\n",
             "  native       local (pbcopy)\n",
             "  tmux         on\n",
-            "  osc 52       supported\n",
+            "  osc 52       unknown\n",
             "  wrap         off\n",
             "  status       confirmed\n",
             "\n",

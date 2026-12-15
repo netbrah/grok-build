@@ -410,10 +410,10 @@ fn sandbox_profile_conflict_warning_from(conflicts: Vec<String>) -> Option<Termi
 /// tests never touch ambient env (pattern: [`diagnose_wayland_data_control`]).
 pub fn ssh_wrap_hint(
     is_ssh: bool,
-    osc52_sink_active: bool,
+    copy_confirmed: bool,
     is_official_vscode_remote: bool,
 ) -> Option<TerminalWarning> {
-    if !is_ssh || osc52_sink_active || is_official_vscode_remote {
+    if !is_ssh || copy_confirmed || is_official_vscode_remote {
         return None;
     }
     let mut warning = TerminalWarning::new(
@@ -524,6 +524,7 @@ pub(crate) fn collect_notification_warnings_with_method(
     if method == NotificationMethod::Auto
         && protocol == NotificationProtocol::Bel
         && ctx.brand == TerminalName::Unknown
+        && !ctx.effective_multiplexer().intercepts_csi_queries()
     {
         let mut warning = TerminalWarning::new(
             WarningCategory::NotificationProtocolFallback,
@@ -2309,6 +2310,28 @@ mod tests {
     }
 
     #[test]
+    fn bel_chosen_for_a_multiplexer_raises_no_protocol_fallback_warning() {
+        let ctx = TerminalContext {
+            brand: TerminalName::Unknown,
+            multiplexer: MultiplexerKind::Zellij,
+            ..plain_terminal_ctx()
+        };
+        let query = FakeTmuxQuery::healthy_modern();
+        let w = collect_notification_warnings(
+            &ctx,
+            NotificationMethod::Auto,
+            NotificationProtocol::Bel,
+            NotificationCondition::Always,
+            &query,
+        );
+        assert!(
+            w.iter()
+                .all(|warning| warning.category != WarningCategory::NotificationProtocolFallback),
+            "{w:?}"
+        );
+    }
+
+    #[test]
     fn notification_runtime_findings_map_to_visible_useful_doctor_entries() {
         let ctx = TerminalContext {
             brand: TerminalName::Unknown,
@@ -2717,7 +2740,7 @@ mod tests {
             allow_passthrough: Some("off".to_owned()),
             ..FakeTmuxQuery::healthy_modern()
         };
-        // BEL on an unknown terminal with the unfocused condition yields the fallback and focus-tracking warnings
+        // BEL is the expected protocol under a multiplexer, so no protocol-fallback warning; focus tracking still warns
         // (BEL doesn't use passthrough, so no passthrough warning)
         let w = collect_notification_warnings(
             &ctx,
@@ -2727,7 +2750,7 @@ mod tests {
             &query,
         );
         let categories: Vec<_> = w.iter().map(|w| w.category).collect();
-        assert!(categories.contains(&WarningCategory::NotificationProtocolFallback));
+        assert!(!categories.contains(&WarningCategory::NotificationProtocolFallback));
         assert!(categories.contains(&WarningCategory::FocusTrackingUnavailable));
     }
 

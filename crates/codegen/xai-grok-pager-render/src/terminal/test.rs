@@ -2158,3 +2158,37 @@ fn effective_brand_prefers_env_then_xtversion() {
         TerminalName::Ghostty
     );
 }
+
+#[test]
+fn iterm2_is_not_a_trusted_osc52_sink() {
+    assert!(!TerminalName::Iterm2.supports_osc52_clipboard());
+    assert!(TerminalName::Kitty.supports_osc52_clipboard());
+}
+
+#[test]
+fn xtversion_zellij_reply_is_a_multiplexer_marker() {
+    let ctx = TerminalContext::default();
+    assert_eq!(ctx.effective_multiplexer_with(None), MultiplexerKind::Undetected);
+    assert_eq!(
+        ctx.effective_multiplexer_with(Some("Zellij(0.46.1)")),
+        MultiplexerKind::Zellij
+    );
+    assert_eq!(
+        ctx.effective_multiplexer_with(Some("tmux 3.2a")),
+        MultiplexerKind::Undetected
+    );
+    assert_eq!(
+        ctx.effective_multiplexer_with(Some("xterm Zellij(0.46.1)")),
+        MultiplexerKind::Undetected,
+        "only a reply that starts with Zellij( counts"
+    );
+    let tmux = TerminalContext {
+        multiplexer: MultiplexerKind::Tmux,
+        ..Default::default()
+    };
+    assert_eq!(
+        tmux.effective_multiplexer_with(Some("Zellij(0.46.1)")),
+        MultiplexerKind::Tmux,
+        "the env-detected multiplexer wins"
+    );
+}
