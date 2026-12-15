@@ -665,3 +665,124 @@ async fn an_evicted_tombstone_reads_as_an_older_attempt_but_a_recent_one_as_fini
         oauth_login::copy::STALE
     );
 }
+
+// ---------------------------------------------------------------- closed reasons, own save, lock
+
+#[tokio::test]
+async fn a_claimed_latch_that_the_deadline_expired_refuses_with_expired() {
+    let (slot, _pending, rx) = oauth_login::register("claimed-then-expired");
+    let claimant = {
+        let slot = Arc::clone(&slot);
+        tokio::spawn(async move {
+            slot.deliver(&code_params("c", "claimed-then-expired"))
+                .await
+        })
+    };
+    let delivery = rx.await.expect("the claim reaches the attempt");
+    assert_eq!(
+        slot.deliver(&code_params("c2", "claimed-then-expired"))
+            .await,
+        Err(SubmitError::InProgress),
+        "while the exchange runs, a second input is told it is being checked"
+    );
+    slot.settle(oauth_login::Closing::Expired);
+    assert_eq!(
+        slot.deliver(&code_params("c3", "claimed-then-expired"))
+            .await,
+        Err(SubmitError::Expired),
+        "once the exchange expired, a second input is told so"
+    );
+    delivery
+        .reply
+        .send(Err(SubmitError::ExchangeFailed("expired".into())))
+        .unwrap();
+    let _ = claimant.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_background_refresh_save_is_not_the_logins_own_token() {
+    use crate::rmcp::transport::auth::CredentialStore as _;
+    let a = start_attempt(TokenMode::Gated, Duration::from_millis(1200)).await;
+    let paste = {
+        let (state, port) = (a.state.clone(), a.port);
+        tokio::spawn(async move {
+            oauth_login::submit_redirect(&state, &redirect_for(port, "code-held", &state)).await
+        })
+    };
+    // The exchange is parked at the token endpoint. Meanwhile something else (a background
+    // refresh) saves a token for the same server, without the login lock.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let url = format!("{}/mcp", a.mock.base);
+    let adapter = crate::credentials::McpCredentialStoreAdapter::new(
+        a.name.clone(),
+        url::Url::parse(&url).unwrap(),
+    );
+    adapter
+        .save(gate_creds())
+        .await
+        .expect("the refresh save lands");
+    assert!(stored_access_token(&a.name, &url).await.is_some());
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), a.task)
+        .await
+        .expect("the attempt ends")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        LoginOutcome::Expired,
+        "a token the login did not exchange is not its success"
+    );
+    assert!(matches!(
+        paste.await.unwrap(),
+        Err(SubmitError::ExchangeFailed(_))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_lock_wait_that_runs_out_is_a_busy_error_not_a_login_without_the_lock() {
+    use std::os::unix::io::AsRawFd as _;
+    crate::isolate_grok_home_for_tests();
+    let mock = spawn_mock(true, TokenMode::Accept).await;
+    let name = format!("busy-srv-{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    let url = format!("{}/mcp", mock.base);
+    let lock_path = auth_lock_path(&name).expect("a home");
+    let holder = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX) }, 0);
+    *AUTH_LOCK_WAIT_OVERRIDE.lock().unwrap() = Some(Duration::from_millis(700));
+
+    let (tx, _rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let mut opts = LoginOpts::default();
+    opts.timeout = Duration::from_secs(30);
+    opts.opener = Some(Arc::new(|_| Ok(())));
+    opts.on_auth_url = Some(Arc::new(move |ev| {
+        let _ = tx.send(ev.clone());
+    }));
+    let mut login = {
+        let (n, u) = (name.clone(), url.clone());
+        tokio::spawn(async move { login_mcp_server(&n, &u, None, opts).await })
+    };
+    let result = tokio::time::timeout(Duration::from_secs(4), &mut login).await;
+    *AUTH_LOCK_WAIT_OVERRIDE.lock().unwrap() = None;
+    match result {
+        Ok(outcome) => {
+            let outcome = outcome.unwrap();
+            assert!(
+                matches!(outcome, LoginOutcome::SetupFailed(_)),
+                "{outcome:?}"
+            );
+        }
+        Err(_) => {
+            let _ = oauth_login::cancel_login(&name).await;
+            panic!("the login went on after its lock wait ran out");
+        }
+    }
+    drop(holder);
+}

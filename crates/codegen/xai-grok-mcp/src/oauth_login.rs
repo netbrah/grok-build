@@ -121,6 +121,9 @@ pub enum SubmitError {
     /// A late input for an attempt that had already been refused.
     #[error("that sign-in was cancelled; run it again")]
     PreviouslyDenied,
+    /// Another input arrived while the first one's token exchange is still running.
+    #[error("that sign-in is still being checked")]
+    InProgress,
 }
 
 /// Why pasted text is not a usable redirect URL for the attempt on `expected_port`.
@@ -190,6 +193,8 @@ pub mod copy {
     pub const EXPIRED: &str = "Took too long — run the command again.";
     pub const FAILED: &str = "Sign-in didn't go through. Run the command again.";
     /// The /mcps wording of a failed sign-in.
+    /// A second input while the first one's exchange is still running.
+    pub const CHECKING: &str = "Checking that sign-in…";
     pub const FAILED_PRESS_R: &str = "That sign-in didn't work. Press r to try again.";
 
     /// "Sign in to 'name'".
@@ -232,6 +237,8 @@ pub mod copy {
             SubmitError::ExchangeFailed(_) => FAILED.to_string(),
             SubmitError::PreviouslyFailed => FAILED.to_string(),
             SubmitError::PreviouslyDenied => DENIED.to_string(),
+            // Red stub: an input during the exchange still reads like a finished attempt.
+            SubmitError::InProgress => ALREADY_SIGNED_IN.to_string(),
             SubmitError::Malformed(message) if message.to_lowercase().contains("code") => {
                 NO_CODE.to_string()
             }
@@ -419,6 +426,9 @@ impl LoginSlot {
             Latch::Claimed => false,
         }
     }
+
+    /// Red stub: records how the attempt ended on its latch, so a late input hears the real reason.
+    pub(crate) fn settle(&self, _reason: Closing) {}
 
     /// Resolves when someone asked for this attempt to stop.
     pub(crate) async fn cancelled(&self) {
