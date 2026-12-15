@@ -94,11 +94,13 @@ pub fn resolve_collapsed_edit_blocks(
 }
 
 /// When enabled, the pager registers `Ctrl+R` (scrollback-focused only) so the user can flip terminal mouse capture. Turning capture off hands selection back to the terminal for native click-drag copy/paste.
-/// Precedence: `GROK_MOUSE_REPORTING_TOGGLE` env > `[ui] mouse_reporting_toggle` > the parsed [`UiConfig`] field > default (`false`). The [`UiConfig`] fallback defends against a partial deserialize.
+/// Precedence: `GROK_MOUSE_REPORTING_TOGGLE` env > `[ui] mouse_reporting_toggle` > the parsed [`UiConfig`] field > `default_on`. The [`UiConfig`] fallback defends against a partial deserialize.
+/// Callers pass `default_on` = true over SSH, where terminals often can't receive OSC 52 and native selection is the reliable copy path; an explicit `false` in config or env still wins.
 /// [`UiConfig`]: crate::agent::config::UiConfig
 pub fn resolve_mouse_reporting_toggle(
     effective_config: Option<&TomlValue>,
     ui: &crate::agent::config::UiConfig,
+    default_on: bool,
 ) -> crate::agent::config::Resolved<bool> {
     use crate::agent::config::BoolFlag;
     let from_effective = effective_config
@@ -107,6 +109,7 @@ pub fn resolve_mouse_reporting_toggle(
         .and_then(|v| v.as_bool());
     BoolFlag::env("GROK_MOUSE_REPORTING_TOGGLE")
         .config(from_effective.or(ui.mouse_reporting_toggle))
+        .default(default_on)
         .resolve()
 }
 
@@ -118,16 +121,38 @@ mod tests {
     #[test]
     fn resolve_mouse_reporting_toggle_defaults_off() {
         use crate::agent::config::{ConfigSource, UiConfig};
-        let resolved = resolve_mouse_reporting_toggle(None, &UiConfig::default());
+        let resolved = resolve_mouse_reporting_toggle(None, &UiConfig::default(), false);
         assert!(!resolved.value);
         assert_eq!(resolved.source, ConfigSource::Default);
+    }
+
+    #[test]
+    fn resolve_mouse_reporting_toggle_defaults_on_when_the_caller_says_so() {
+        use crate::agent::config::{ConfigSource, UiConfig};
+        let resolved = resolve_mouse_reporting_toggle(None, &UiConfig::default(), true);
+        assert!(resolved.value);
+        assert_eq!(resolved.source, ConfigSource::Default);
+    }
+
+    #[test]
+    fn resolve_mouse_reporting_toggle_explicit_off_beats_the_on_default() {
+        use crate::agent::config::{ConfigSource, UiConfig};
+        let effective: TomlValue = toml::from_str("[ui]\nmouse_reporting_toggle = false\n").unwrap();
+        let resolved = resolve_mouse_reporting_toggle(Some(&effective), &UiConfig::default(), true);
+        assert!(!resolved.value);
+        assert_eq!(resolved.source, ConfigSource::Config);
+        let ui = UiConfig {
+            mouse_reporting_toggle: Some(false),
+            ..UiConfig::default()
+        };
+        assert!(!resolve_mouse_reporting_toggle(None, &ui, true).value);
     }
 
     #[test]
     fn resolve_mouse_reporting_toggle_reads_effective_config() {
         use crate::agent::config::{ConfigSource, UiConfig};
         let effective: TomlValue = toml::from_str("[ui]\nmouse_reporting_toggle = true\n").unwrap();
-        let resolved = resolve_mouse_reporting_toggle(Some(&effective), &UiConfig::default());
+        let resolved = resolve_mouse_reporting_toggle(Some(&effective), &UiConfig::default(), false);
         assert!(resolved.value);
         assert_eq!(resolved.source, ConfigSource::Config);
     }
@@ -140,7 +165,7 @@ mod tests {
             ..UiConfig::default()
         };
         // With no effective config, the parsed struct field is the fallback layer
-        let resolved = resolve_mouse_reporting_toggle(None, &ui);
+        let resolved = resolve_mouse_reporting_toggle(None, &ui, false);
         assert!(resolved.value);
     }
 }

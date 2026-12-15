@@ -1033,6 +1033,26 @@ pub async fn run(
         crate::render::draw::spawn_writer_thread()
             .context("failed to spawn the term-writer thread")?;
     let cursor_blink = event_loop::load_initial_ui_config().cursor_blink;
+    let initial_mouse_capture = {
+        let ctx = crate::terminal::terminal_context();
+        let env_value = std::env::var(mouse_capture::MOUSE_CAPTURE_ENV).ok();
+        let decision = mouse_capture::decide_capture(
+            &mouse_capture::CaptureEnv {
+                grok_mouse_capture: env_value.as_deref(),
+                is_ssh: ctx.is_ssh,
+                screen_minimal: screen_mode.is_minimal(),
+            },
+            ctx.effective_brand(),
+            raw_config
+                .get("ui")
+                .and_then(|ui| ui.get("mouse_capture"))
+                .and_then(|v| v.as_str()),
+            crate::clipboard::osc52_sink_active(),
+        );
+        mouse_capture::set_off_by_policy(decision.released_by_policy());
+        tracing::info!(?decision, is_ssh = ctx.is_ssh, "resolved mouse capture decision");
+        decision.capture()
+    };
     let TerminalInit {
         mut terminal,
         screen_mode,
@@ -1044,6 +1064,7 @@ pub async fn run(
         frame_tx,
         writer_sync,
         cursor_blink,
+        initial_mouse_capture,
     )?;
     MINIMAL_SHOW_SWITCH_BACK_TO_FULLSCREEN.store(
         relaunched_into_minimal && screen_mode.is_minimal(),
@@ -1509,6 +1530,7 @@ fn init_terminal(
     frame_tx: WriterSender,
     writer_sync: WriterSync,
     cursor_blink: Option<bool>,
+    initial_mouse_capture: bool,
 ) -> io::Result<TerminalInit> {
     xai_crash_handler::enable_terminal_escape_restore();
     terminal::enable_raw_mode()?;
@@ -1542,7 +1564,9 @@ fn init_terminal(
         }
         xai_grok_shell::util::with_locked_stderr(|stderr| {
             if !want_minimal {
-                execute!(stderr, event::EnableMouseCapture)?;
+                if initial_mouse_capture {
+                    execute!(stderr, event::EnableMouseCapture)?;
+                }
             } else if crate::terminal::terminal_context().mouse_reporting_leaks_as_raw_text() {
                 let _ = stderr.write_all(xai_crash_handler::terminal::MOUSE_TRACKING_RESET);
             }
@@ -1569,7 +1593,7 @@ fn init_terminal(
             CURSOR_STYLE_FORCED.store(policy != CursorStylePolicy::Inherit, Ordering::Release);
             io::Result::Ok(())
         })?;
-        MOUSE_CAPTURE_ENABLED.store(!want_minimal, Ordering::Release);
+        MOUSE_CAPTURE_ENABLED.store(!want_minimal && initial_mouse_capture, Ordering::Release);
         set_current_screen_mode(mode);
         set_panic_hook();
         signal_handler::install(mode);

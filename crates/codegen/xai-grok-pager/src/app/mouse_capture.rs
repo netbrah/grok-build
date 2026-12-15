@@ -54,17 +54,47 @@ pub(crate) struct CaptureEnv<'a> {
     pub(crate) screen_minimal: bool,
 }
 
-pub(crate) fn resolve_policy(_env: Option<&str>, _config: Option<&str>) -> MouseCapturePolicy {
-    MouseCapturePolicy::Auto
+impl MouseCapturePolicy {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "on" | "true" => Some(Self::On),
+            "off" | "false" => Some(Self::Off),
+            _ => None,
+        }
+    }
 }
 
+/// Env beats config; an unparseable or empty value is ignored (falls to the next layer) rather than guessed at.
+pub(crate) fn resolve_policy(env: Option<&str>, config: Option<&str>) -> MouseCapturePolicy {
+    env.and_then(MouseCapturePolicy::parse)
+        .or_else(|| config.and_then(MouseCapturePolicy::parse))
+        .unwrap_or_default()
+}
+
+/// The whole startup decision. A minimal screen is never captured (today's behaviour, so the JetBrains/Windows auto-minimal path is
+/// unchanged); otherwise an explicit policy wins, and `auto` releases the mouse only over SSH when OSC 52 delivery is unverified
+/// (no `grok wrap` sink and a brand not known to apply OSC 52).
 pub(crate) fn decide_capture(
-    _env: &CaptureEnv<'_>,
-    _brand: TerminalName,
-    _config: Option<&str>,
-    _osc52_sink: bool,
+    env: &CaptureEnv<'_>,
+    brand: TerminalName,
+    config: Option<&str>,
+    osc52_sink: bool,
 ) -> CaptureDecision {
-    CaptureDecision::On
+    if env.screen_minimal {
+        return CaptureDecision::OffMinimalScreen;
+    }
+    match resolve_policy(env.grok_mouse_capture, config) {
+        MouseCapturePolicy::On => CaptureDecision::On,
+        MouseCapturePolicy::Off => CaptureDecision::OffForced,
+        MouseCapturePolicy::Auto => {
+            if env.is_ssh && !osc52_sink && !brand.supports_osc52_clipboard() {
+                CaptureDecision::OffUnverifiedSsh
+            } else {
+                CaptureDecision::On
+            }
+        }
+    }
 }
 
 /// Set at startup when the policy (not the user) turned capture off, so mode switches and the toggle default agree with it.

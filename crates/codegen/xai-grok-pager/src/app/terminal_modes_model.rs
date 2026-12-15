@@ -41,8 +41,32 @@ pub(crate) enum ModeEvent {
     SigHup,
 }
 
-pub(crate) fn step(state: ModeState, _event: ModeEvent) -> ModeState {
-    state
+pub(crate) fn step(state: ModeState, event: ModeEvent) -> ModeState {
+    match event {
+        ModeEvent::Startup { screen, capture } => ModeState {
+            raw: true,
+            alt_screen: screen == Screen::Fullscreen,
+            mouse: screen != Screen::Minimal && capture,
+            paste: true,
+            focus: true,
+        },
+        ModeEvent::ToggleCapture => ModeState {
+            mouse: !state.mouse,
+            ..state
+        },
+        ModeEvent::SwitchToMinimal => ModeState {
+            alt_screen: false,
+            mouse: false,
+            ..state
+        },
+        ModeEvent::SwitchToFullscreen { capture } => ModeState {
+            alt_screen: true,
+            mouse: capture,
+            ..state
+        },
+        // One shared teardown: every way out writes the same resets, whatever the current flags say
+        ModeEvent::Quit | ModeEvent::Panic | ModeEvent::SigHup => ModeState::default(),
+    }
 }
 
 #[cfg(test)]

@@ -138,6 +138,41 @@ When Grok cannot identify the outer terminal over SSH, it predicts that OSC 52
 will be sent but marks the route as not verified. The copy toast then names the
 backup file so you can retrieve the text. Run `/doctor` for other copy options.
 
+#### Native selection over SSH
+
+Over SSH, when Grok cannot confirm that the outer terminal applies OSC 52 (and
+`grok wrap` is not active), it starts with mouse capture **off**. The terminal
+then owns click-drag selection, so selecting text and `Cmd+C` copy the way they do
+in any other SSH program. A banner shows how to turn capture back on for wheel
+scrolling, links and in-app selection: `Ctrl+R` from scrollback, or
+`/toggle-mouse-reporting` from anywhere. Wheel scrolling may still work in
+terminals that translate the wheel to arrow keys while mouse reporting is off.
+
+Set `[ui] mouse_capture = "on"` (or `GROK_MOUSE_CAPTURE=on`) to keep capture on
+over SSH, or `"off"` to release it everywhere. The default is `"auto"`.
+Terminals identified only by their XTVERSION reply (iTerm2, kitty, WezTerm,
+Ghostty) are treated as OSC 52-capable for copy feedback and `/doctor`, but the
+capture decision is made at startup from environment markers, before that reply.
+
+#### tmux inside SSH
+
+When Grok runs in tmux, it fills the tmux paste buffer with `tmux load-buffer`.
+From tmux 3.2 it passes `-w`, which makes tmux itself send the text to the outer
+terminal as OSC 52 through its `Ms` capability. That works with the default
+`set-clipboard external` and does not need `allow-passthrough`. Grok also still
+emits OSC 52 wrapped in a tmux DCS passthrough. RHEL 9 ships tmux 3.2a, where DCS
+passthrough works without configuration; from tmux 3.3, `allow-passthrough` is
+`off` by default and tmux drops the wrapped sequence silently, which is why the
+`-w` path matters. Verified against tmux 3.2a and 3.5a by running each in a pty
+and recording what reaches the outer terminal.
+
+Before tmux 3.2 Grok omits `-w` (the flag does not exist there). If copies still
+don't arrive, `set -g set-clipboard on` lets tmux forward OSC 52 from any program,
+and `set -as terminal-features ',xterm-256color:clipboard'` declares the outer
+terminal's clipboard capability. See the tmux
+[Clipboard wiki](https://github.com/tmux/tmux/wiki/Clipboard) and the 3.2 and 3.3
+entries in tmux's `CHANGES`.
+
 #### Apple Terminal over SSH
 
 Apple Terminal does not support OSC 52, so a remote copy cannot reach the local

@@ -1577,13 +1577,24 @@ pub(crate) async fn run(
     let mouse_toggle = xai_grok_shell::util::config::resolve_mouse_reporting_toggle(
         effective_config,
         &app.current_ui,
+        crate::terminal::terminal_context().is_ssh || crate::app::mouse_capture::off_by_policy(),
     );
+    crate::clipboard::set_selection_toggle_available(mouse_toggle.value);
     app.registry = crate::actions::ActionRegistry::defaults_with_config_for(
         term_state.screen_mode,
         mouse_toggle.value,
     );
     crate::app::MOUSE_REPORTING_TOGGLE_ENABLED
         .store(mouse_toggle.value, std::sync::atomic::Ordering::Release);
+    if crate::app::mouse_capture::off_by_policy()
+        && mouse_toggle.value
+        && !app.screen_mode.is_minimal()
+    {
+        // Policy released the mouse at startup: say so, and how to get it back
+        for agent in app.agents.values_mut() {
+            agent.set_sticky_toast_recursive(Some(crate::app::MOUSE_OFF_HINT_SCROLLBACK));
+        }
+    }
     let action_registered = app
         .registry
         .find(crate::actions::ActionId::ToggleMouseCapture)

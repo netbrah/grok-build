@@ -177,11 +177,15 @@ fn perform_screen_transition(
             }
         }
         ScreenMode::Fullscreen => {
+            // Respect a startup policy that released the mouse (unverified SSH, [ui] mouse_capture = "off")
+            let capture = !super::mouse_capture::off_by_policy();
             xai_grok_shell::util::with_locked_stderr(|stderr| {
                 let _ = execute!(stderr, EnterAlternateScreen);
-                let _ = execute!(stderr, event::EnableMouseCapture);
+                if capture {
+                    let _ = execute!(stderr, event::EnableMouseCapture);
+                }
             });
-            super::MOUSE_CAPTURE_ENABLED.store(true, Ordering::Release);
+            super::MOUSE_CAPTURE_ENABLED.store(capture, Ordering::Release);
             // Set before the fallible viewport swap: the exec-fallback teardown must leave the alt screen that is already live
             super::set_current_screen_mode(ScreenMode::Fullscreen);
             match terminal.set_viewport(ratatui::Viewport::Fullscreen) {
