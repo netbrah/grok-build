@@ -6,8 +6,9 @@
 //! quadrant's discovery pair and calls to tools the new row does not declare.
 //!
 //! Rule under test. HELD: harness-lead (2026-12-14) held both send-time
-//! lowerings, so these tests stay red until a ruling lands. Do not make them
-//! pass by editing an assertion.
+//! lowerings. The four lowering tests are `#[ignore]`d (harness-lead ruling
+//! 2026-12-15) and fail when run with `--ignored` until a fix lands. Do not
+//! make them pass by editing an assertion.
 //! - a `tool_search_call`/`tool_search_output` whose `execution` is not the
 //!   request's declared quadrant reaches the wire only as the text placeholder,
 //!   the same lowering the undeclared-server arm already applies;
@@ -30,6 +31,11 @@
 //!   a member named the call's `name`.
 //!
 //! The same-mode control must stay green before and after any fix.
+//!
+//! Requirement on any future lowering fix: no orphan in either direction. A
+//! `function_call` and the `function_call_output` with the same `call_id` are
+//! folded to text or dropped together, so no output is left without its call
+//! and no call without its output. A fix must add that assertion here.
 //!
 //! `SEARCH_MODE_RESUME_DUMP`, when set to a directory, receives the encoded
 //! bodies the live probes post. `SEARCH_MODE_RESUME_LIVE`, when set to a JSON
@@ -356,6 +362,7 @@ fn undeclared_unloaded_calls(body: &Value) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "HELD: search-mode-resume lowering, harness-lead ruling 2026-12-14"]
 fn client_to_server_resume_lowers_the_client_search_pair_to_placeholders() {
     let body = encoded(&server_row(
         client_search_history(client_tool_search_call()),
@@ -373,6 +380,7 @@ fn client_to_server_resume_lowers_the_client_search_pair_to_placeholders() {
 }
 
 #[test]
+#[ignore = "HELD: search-mode-resume lowering, harness-lead ruling 2026-12-14"]
 fn client_to_server_resume_sends_no_call_to_an_undeclared_unloaded_tool() {
     let body = encoded(&server_row(
         client_search_history(client_tool_search_call()),
@@ -385,6 +393,7 @@ fn client_to_server_resume_sends_no_call_to_an_undeclared_unloaded_tool() {
 }
 
 #[test]
+#[ignore = "HELD: search-mode-resume lowering, harness-lead ruling 2026-12-14"]
 fn server_to_client_resume_lowers_the_server_search_pair_to_placeholders() {
     let body = encoded(&client_row(
         server_search_history(&fixture_server_history()),
@@ -402,6 +411,7 @@ fn server_to_client_resume_lowers_the_server_search_pair_to_placeholders() {
 }
 
 #[test]
+#[ignore = "HELD: search-mode-resume lowering, harness-lead ruling 2026-12-14"]
 fn server_to_client_resume_sends_no_call_to_an_undeclared_unloaded_tool() {
     let body = encoded(&client_row(
         server_search_history(&fixture_server_history()),
