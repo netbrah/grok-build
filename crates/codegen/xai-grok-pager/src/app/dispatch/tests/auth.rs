@@ -1151,3 +1151,88 @@ fn mcp_auth_an_old_attempts_failure_is_dropped() {
     assert!(modal.modal_message.is_none());
     assert!(modal.pending_action.is_some());
 }
+
+/// Every event at every level, as (message, fields).
+#[derive(Clone, Default)]
+struct CaptureEvents(std::sync::Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+
+struct FieldRec(std::collections::BTreeMap<String, String>);
+
+impl tracing::field::Visit for FieldRec {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().to_string(), format!("{value:?}"));
+    }
+}
+
+impl tracing::Subscriber for CaptureEvents {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let mut rec = FieldRec(Default::default());
+        attrs.record(&mut rec);
+        self.0.lock().unwrap().push(rec.0);
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        let mut rec = FieldRec(Default::default());
+        values.record(&mut rec);
+        self.0.lock().unwrap().push(rec.0);
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut rec = FieldRec(Default::default());
+        event.record(&mut rec);
+        self.0.lock().unwrap().push(rec.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn mcp_auth_an_old_attempts_failure_logs_one_redacted_line() {
+    for (result, closing) in [
+        (
+            Err("token endpoint https://mcp.example.com/token refused code=SECRETCODE state=SECRETSTATE".to_string()),
+            "failed",
+        ),
+        (Ok(crate::app::actions::McpAuthTriggerOutcome::Expired), "expired"),
+        (Ok(crate::app::actions::McpAuthTriggerOutcome::Cancelled), "cancelled"),
+    ] {
+        let mut app = mcp_auth_app(false);
+        let capture = CaptureEvents::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        dispatch(
+            Action::TaskComplete(TaskResult::McpAuthTriggerDone {
+                agent_id: AgentId(0),
+                server_name: "docs".into(),
+                attempt: TEST_ATTEMPT - 1,
+                result,
+            }),
+            &mut app,
+        );
+        let events = capture.0.lock().unwrap().clone();
+        let lines: Vec<_> = events.iter().filter(|e| e.contains_key("closing")).collect();
+        assert_eq!(lines.len(), 1, "{closing}: exactly one line: {events:?}");
+        let line = lines[0];
+        assert_eq!(line.get("server").map(String::as_str), Some("docs"), "{line:?}");
+        assert_eq!(line.get("attempt"), Some(&(TEST_ATTEMPT - 1).to_string()), "{line:?}");
+        assert_eq!(line.get("closing").map(String::as_str), Some(closing), "{line:?}");
+        let all = format!("{events:?}");
+        for secret in ["SECRETCODE", "SECRETSTATE", "https://", "mcp.example.com"] {
+            assert!(!all.contains(secret), "{closing}: {secret} reached the logs: {all}");
+        }
+        // Still nothing in the UI.
+        let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+        assert!(modal.modal_message.is_none() && modal.result_notice.is_none());
+    }
+}
