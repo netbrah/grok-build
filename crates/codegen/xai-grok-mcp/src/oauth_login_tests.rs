@@ -1,4 +1,8 @@
 //! Race and cleanup tests that need the private attempt function and the manager behind it.
+#![allow(
+    clippy::field_reassign_with_default,
+    reason = "LoginOpts starts from its production Default and each test changes the few fields it needs"
+)]
 
 use std::collections::HashMap;
 use std::sync::Arc;

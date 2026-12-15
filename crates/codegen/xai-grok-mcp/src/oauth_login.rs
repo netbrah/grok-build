@@ -312,10 +312,11 @@ pub async fn submit_redirect(state: &str, redirect_url: &str) -> Result<(), Subm
         let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         match registry.pending.get(state) {
             Some(slot) => Arc::clone(slot),
-            None if registry.finished.iter().any(|s| s == state) => {
-                return Err(SubmitError::AlreadyCompleted);
-            }
-            None => return Err(SubmitError::UnknownState),
+            None => match registry.finished.iter().find(|(s, _)| s == state) {
+                Some((_, Closing::Expired)) => return Err(SubmitError::Expired),
+                Some(_) => return Err(SubmitError::AlreadyCompleted),
+                None => return Err(SubmitError::UnknownState),
+            },
         }
     };
     let cleaned: String = redirect_url
@@ -370,13 +371,21 @@ pub(crate) struct LoginSlot {
 enum Latch {
     Open(oneshot::Sender<Delivery>),
     Claimed,
-    Closed,
+    Closed(Closing),
 }
 
 impl LoginSlot {
     /// Closes the latch for the given reason. Returns false when a delivery already holds it.
-    pub(crate) fn close_as(&self, _reason: Closing) -> bool {
-        self.close()
+    pub(crate) fn close_as(&self, reason: Closing) -> bool {
+        let mut latch = self.latch.lock().unwrap_or_else(|e| e.into_inner());
+        match *latch {
+            Latch::Open(_) => {
+                *latch = Latch::Closed(reason);
+                true
+            }
+            Latch::Closed(_) => true,
+            Latch::Claimed => false,
+        }
     }
 
     /// Resolves when someone asked for this attempt to stop.
@@ -390,10 +399,10 @@ impl LoginSlot {
         let mut latch = self.latch.lock().unwrap_or_else(|e| e.into_inner());
         match *latch {
             Latch::Open(_) => {
-                *latch = Latch::Closed;
+                *latch = Latch::Closed(Closing::Done);
                 true
             }
-            Latch::Closed => true,
+            Latch::Closed(_) => true,
             Latch::Claimed => false,
         }
     }
@@ -426,8 +435,13 @@ impl LoginSlot {
             match std::mem::replace(&mut *latch, Latch::Claimed) {
                 Latch::Open(tx) => tx,
                 taken => {
+                    let refusal = match &taken {
+                        Latch::Closed(Closing::Expired) => SubmitError::Expired,
+                        Latch::Closed(Closing::Stopped) => SubmitError::UnknownState,
+                        _ => SubmitError::AlreadyCompleted,
+                    };
                     *latch = taken;
-                    return Err(SubmitError::AlreadyCompleted);
+                    return Err(refusal);
                 }
             }
         };
@@ -438,7 +452,7 @@ impl LoginSlot {
     }
 }
 
-const FINISHED_MEMORY: usize = 64;
+const FINISHED_MEMORY: usize = 128;
 
 #[derive(Default)]
 struct Registry {
@@ -446,16 +460,24 @@ struct Registry {
     /// The newest open attempt of each server, so a forced login or Esc can stop it.
     by_server: HashMap<String, Arc<LoginSlot>>,
     /// Recently ended attempts, so a late input reads "already finished" rather than "unknown".
-    finished: VecDeque<String>,
+    finished: VecDeque<(String, Closing)>,
 }
 
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
 
 /// Keeps the attempt registered; dropping it moves the state to the finished memory.
 pub(crate) struct PendingLogin {
+    ending: Closing,
     state: String,
     server: Option<String>,
     slot: Arc<LoginSlot>,
+}
+
+impl PendingLogin {
+    /// Records how the attempt ended, so a late input gets the right answer.
+    pub(crate) fn set_ending(&mut self, ending: Closing) {
+        self.ending = ending;
+    }
 }
 
 impl Drop for PendingLogin {
@@ -470,7 +492,12 @@ impl Drop for PendingLogin {
         {
             registry.by_server.remove(&server);
         }
-        registry.finished.push_back(std::mem::take(&mut self.state));
+        // A stopped attempt was never decided, so a late input to it is simply unknown.
+        if self.ending != Closing::Stopped {
+            registry
+                .finished
+                .push_back((std::mem::take(&mut self.state), self.ending));
+        }
         while registry.finished.len() > FINISHED_MEMORY {
             registry.finished.pop_front();
         }
@@ -515,6 +542,7 @@ fn register_inner(
         }
     }
     let pending = PendingLogin {
+        ending: Closing::Done,
         state: state.to_string(),
         server: server.map(str::to_string),
         slot: Arc::clone(&slot),

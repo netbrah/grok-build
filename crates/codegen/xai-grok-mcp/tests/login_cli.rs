@@ -1,5 +1,9 @@
 //! End-to-end tests for the terminal login driver: piped input, a mock authorization server
 //! (discovery, registration, authorize, token) on 127.0.0.1, and the real credential store.
+#![allow(
+    clippy::field_reassign_with_default,
+    reason = "LoginOpts starts from its production Default and each test changes the few fields it needs"
+)]
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -387,6 +391,10 @@ async fn end_of_input_does_not_stop_the_loopback_callback() {
     let mut cli = start(TokenMode::Accept, Duration::from_secs(30)).await;
     let redirect = cli.redirect("code-cli-3").await;
     drop(std::mem::replace(&mut cli.stdin, tokio::io::duplex(1).0));
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "loopback-only test client: no TLS or proxy policy applies to 127.0.0.1"
+    )]
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let resp = client.get(&redirect).send().await.unwrap();
     assert!(resp.status().is_success());
