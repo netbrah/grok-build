@@ -178,10 +178,9 @@ impl SessionActor {
                 .await?
             }
         };
-        if !client.force_reauth(true).await {
+        if let Err(reason) = client.force_reauth_detailed(true).await {
             return Err(format!(
-                "Authentication failed for MCP server '{}'",
-                server_name
+                "Authentication failed for MCP server '{server_name}': {reason}"
             ));
         }
         let registrations = client
