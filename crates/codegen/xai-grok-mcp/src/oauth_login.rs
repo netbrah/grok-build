@@ -242,6 +242,12 @@ pub(crate) struct LoginSlot {
 }
 
 impl LoginSlot {
+    /// Closes the latch for a decision that is not a delivery (the disk poll or the deadline).
+    /// Returns false when a delivery already holds the latch: that claimant decides the attempt.
+    pub(crate) fn close(&self) -> bool {
+        todo!("LoginSlot::close")
+    }
+
     /// Validates the redirect parameters against this attempt and, if they are acceptable and nobody
     /// has won yet, hands them to the attempt and waits for the exchange result. Invalid input is
     /// rejected without consuming the slot.
