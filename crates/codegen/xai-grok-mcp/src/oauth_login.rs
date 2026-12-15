@@ -169,35 +169,31 @@ impl std::fmt::Debug for PastedRedirect {
 pub mod copy {
     use super::{LoginOutcome, PasteError, SubmitError};
 
-    pub const STEP_1: &str = "1. Sign in, in your browser (open the link below if it didn't open).";
-    pub const STEP_2: &str =
-        "2. It shows an error like \"This site can't be reached\". That's normal.";
+    pub const STEP_1: &str = "1. Sign in using the browser window that opened.";
+    pub const STEP_2: &str = "2. You'll see \"This site can't be reached\". Normal, nothing broke.";
     pub const STEP_3: &str = "3. Copy the whole address from your browser's address bar.";
     pub const STEP_4: &str = "4. Paste it here and press Enter.";
     pub const LINK_LABEL: &str = "link:";
 
-    pub const NOT_A_URL: &str =
-        "That doesn't look like the address. Copy the whole thing from the address bar.";
-    pub const NO_CODE: &str =
-        "This is the sign-in page, not the one after. Finish signing in first.";
+    pub const NOT_A_URL: &str = "That's not quite it. Copy the whole address from the address bar.";
+    pub const NO_CODE: &str = "Finish signing in first.";
     pub const DENIED: &str = "Sign-in was cancelled. Run the command again.";
-    pub const STALE: &str = "This link is from an older attempt. Run the command again.";
+    pub const STALE: &str = "This link is from an older attempt. Press r to start fresh.";
     pub const ALREADY_SIGNED_IN: &str = "You're already signed in ✓";
     pub const SIGNED_IN: &str = "Signed in ✓";
     /// The attempt was stopped by a newer login or by the user backing out.
     pub const CANCELLED: &str = "Sign-in was stopped.";
+    /// The CLI and the /mcps screen share these lines; the names below stay for callers that
+    /// asked for the screen's wording.
+    pub const STALE_PRESS_R: &str = STALE;
+    pub const EXPIRED_PRESS_R: &str = EXPIRED;
     /// Shown once when another sign-in for the same server holds the lock.
-    /// The /mcps wording of [STALE].
-    pub const STALE_PRESS_R: &str = "This link is from an older attempt. Press r to start again.";
-    /// The /mcps wording of [EXPIRED].
-    pub const EXPIRED_PRESS_R: &str = "Took too long — press r to start again.";
     pub const WAITING: &str = "Another sign-in for this server is running. Waiting for it…";
-    pub const EXPIRED: &str = "Took too long — run the command again.";
-    pub const FAILED: &str = "Sign-in didn't go through. Run the command again.";
-    /// The /mcps wording of a failed sign-in.
+    pub const EXPIRED: &str = "That took too long. Press r to try again.";
+    pub const FAILED: &str = "That sign-in didn't work. Press r to try again.";
     /// A second input while the first one's exchange is still running.
     pub const CHECKING: &str = "Checking that sign-in…";
-    pub const FAILED_PRESS_R: &str = "That sign-in didn't work. Press r to try again.";
+    pub const FAILED_PRESS_R: &str = FAILED;
 
     /// "Sign in to 'name'".
     pub fn headline(server: &str) -> String {
