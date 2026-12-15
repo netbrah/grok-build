@@ -177,8 +177,8 @@ fn perform_screen_transition(
             }
         }
         ScreenMode::Fullscreen => {
-            // Respect a startup policy that released the mouse (unverified SSH, [ui] mouse_capture = "off")
-            let capture = !super::mouse_capture::off_by_policy();
+            // The user's toggle if any, else the startup policy (unverified SSH, [ui] mouse_capture = "off"); never unconditionally on
+            let capture = super::mouse_capture::capture_when_entering_screen();
             xai_grok_shell::util::with_locked_stderr(|stderr| {
                 let _ = execute!(stderr, EnterAlternateScreen);
                 if capture {

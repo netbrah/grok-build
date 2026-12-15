@@ -1036,21 +1036,30 @@ pub async fn run(
     let initial_mouse_capture = {
         let ctx = crate::terminal::terminal_context();
         let env_value = std::env::var(mouse_capture::MOUSE_CAPTURE_ENV).ok();
-        let decision = mouse_capture::decide_capture(
-            &mouse_capture::CaptureEnv {
-                grok_mouse_capture: env_value.as_deref(),
-                is_ssh: ctx.is_ssh,
-                multiplexer: ctx.multiplexer != crate::terminal::MultiplexerKind::Undetected,
-                screen_minimal: screen_mode.is_minimal(),
-            },
-            raw_config
-                .get("ui")
-                .and_then(|ui| ui.get("mouse_capture"))
-                .and_then(|v| v.as_str()),
-            crate::clipboard::osc52_sink_active(),
-        );
-        mouse_capture::set_off_by_policy(decision.released_by_policy());
-        tracing::info!(?decision, is_ssh = ctx.is_ssh, "resolved mouse capture decision");
+        // Decided once, from the environment only: a later XTVERSION reply never re-decides it.
+        let config_value = raw_config
+            .get("ui")
+            .and_then(|ui| ui.get("mouse_capture"))
+            .and_then(|v| v.as_str());
+        let sink = crate::clipboard::osc52_sink_active();
+        let decide = |screen_minimal: bool| {
+            mouse_capture::decide_capture(
+                &mouse_capture::CaptureEnv {
+                    grok_mouse_capture: env_value.as_deref(),
+                    is_ssh: ctx.is_ssh,
+                    multiplexer: ctx.multiplexer != crate::terminal::MultiplexerKind::Undetected,
+                    screen_minimal,
+                },
+                config_value,
+                sink,
+            )
+        };
+        // The policy for a non-minimal screen outlives a minimal start: /fullscreen and the inline fallback return to it
+        // (unless the user toggles first, see capture_on_entering)
+        let policy = decide(false);
+        mouse_capture::set_off_by_policy(policy.released_by_policy());
+        let decision = decide(screen_mode.is_minimal());
+        tracing::info!(?decision, ?policy, is_ssh = ctx.is_ssh, "resolved mouse capture decision");
         decision.capture()
     };
     let TerminalInit {
@@ -1677,10 +1686,14 @@ fn init_terminal(
                 tracing::warn!(
                     "minimal: inline viewport probe failed; downgrading to full-height inline"
                 );
-                xai_grok_shell::util::with_locked_stderr(|stderr| {
-                    execute!(stderr, event::EnableMouseCapture)
-                })?;
-                MOUSE_CAPTURE_ENABLED.store(true, Ordering::Release);
+                // Not an unconditional capture: the user's toggle if any, else the startup policy
+                let capture = mouse_capture::capture_when_entering_screen();
+                if capture {
+                    xai_grok_shell::util::with_locked_stderr(|stderr| {
+                        execute!(stderr, event::EnableMouseCapture)
+                    })?;
+                }
+                MOUSE_CAPTURE_ENABLED.store(capture, Ordering::Release);
                 let retry_backend = CrosstermBackend::new(
                     TermWriter::new(frame_tx.clone(), writer_sync.clone())
                         .map_err(io::Error::other)?,

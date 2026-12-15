@@ -90,7 +90,7 @@ pub(crate) fn decide_capture(
         MouseCapturePolicy::On => CaptureDecision::On,
         MouseCapturePolicy::Off => CaptureDecision::OffForced,
         MouseCapturePolicy::Auto => {
-            if env.is_ssh && !osc52_sink {
+            if env.is_ssh && !osc52_sink && !env.multiplexer {
                 CaptureDecision::OffUnverifiedSsh
             } else {
                 CaptureDecision::On
@@ -102,8 +102,7 @@ pub(crate) fn decide_capture(
 /// Whether capture is on when a non-minimal screen is entered mid-session (/fullscreen, the minimal-to-inline fallback):
 /// the user's own toggle if they made one, else the startup policy. Never an unconditional `true`.
 pub(crate) fn capture_on_entering(user_choice: Option<bool>, off_by_policy: bool) -> bool {
-    let _ = user_choice;
-    !off_by_policy
+    user_choice.unwrap_or(!off_by_policy)
 }
 
 /// Set at startup when the policy (not the user) turned capture off, so mode switches and the toggle default agree with it.

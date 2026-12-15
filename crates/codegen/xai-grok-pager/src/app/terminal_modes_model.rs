@@ -76,12 +76,12 @@ pub(crate) fn step(state: ModeState, event: ModeEvent) -> ModeState {
         },
         ModeEvent::SwitchToFullscreen => ModeState {
             alt_screen: true,
-            mouse: state.policy_capture,
+            mouse: state.capture_on_entering(),
             ..state
         },
         ModeEvent::FallbackToInline => ModeState {
             alt_screen: false,
-            mouse: true,
+            mouse: state.capture_on_entering(),
             ..state
         },
         // One shared teardown: every way out writes the same resets, whatever the current flags say

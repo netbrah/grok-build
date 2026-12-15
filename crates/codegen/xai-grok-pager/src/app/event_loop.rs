@@ -430,7 +430,10 @@ fn suspend_for_child(
         .is_minimal()
         .then(|| crossterm::cursor::position().ok())
         .flatten();
-    let kitty_pushed = crate::app::kitty_flags_pushed();
+    // Taking the flags empties the record while the child owns the tty: a panic or crash teardown meanwhile must not pop a second layer
+    let kitty_flags = crate::terminal::take_pushed_kitty_flags();
+    let kitty_pushed = !kitty_flags.is_empty();
+    let alternate_scroll = xai_crash_handler::terminal::alternate_scroll_active();
     let mouse_captured = crate::app::MOUSE_CAPTURE_ENABLED.load(Ordering::Acquire);
     xai_grok_shell::util::with_locked_stderr(|stderr| {
         if kitty_pushed {
@@ -443,6 +446,9 @@ fn suspend_for_child(
         );
         if mouse_captured {
             let _ = crossterm::execute!(stderr, crossterm::event::DisableMouseCapture);
+        }
+        if alternate_scroll {
+            let _ = std::io::Write::write_all(stderr, xai_crash_handler::terminal::ALTERNATE_SCROLL_DISABLE);
         }
     });
     let _ = crossterm::terminal::disable_raw_mode();
@@ -457,10 +463,9 @@ fn suspend_for_child(
         if kitty_pushed {
             let _ = crossterm::execute!(
                 stderr,
-                crossterm::event::PushKeyboardEnhancementFlags(
-                    crate::terminal::pushed_kitty_flags()
-                )
+                crossterm::event::PushKeyboardEnhancementFlags(kitty_flags)
             );
+            crate::terminal::set_pushed_kitty_flags(kitty_flags);
         }
         let _ = crossterm::execute!(
             stderr,
@@ -469,6 +474,9 @@ fn suspend_for_child(
         );
         if mouse_captured {
             let _ = crossterm::execute!(stderr, crossterm::event::EnableMouseCapture);
+        }
+        if alternate_scroll {
+            let _ = std::io::Write::write_all(stderr, xai_crash_handler::terminal::ALTERNATE_SCROLL_ENABLE);
         }
     });
     while crossterm::event::poll(Duration::from_millis(0)).unwrap_or(false) {

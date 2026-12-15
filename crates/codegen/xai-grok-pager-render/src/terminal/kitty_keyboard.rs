@@ -85,7 +85,7 @@ pub fn kitty_event_types_withheld() -> bool {
 /// Hand the pushed flags to a suspend: the caller pops them from the terminal and owns the re-push, so the record is
 /// empty while a child runs and a teardown during the child (panic hook, crash signal path) cannot pop a layer twice.
 pub fn take_pushed_kitty_flags() -> KeyboardEnhancementFlags {
-    pushed_kitty_flags()
+    KeyboardEnhancementFlags::from_bits_truncate(PUSHED_KITTY_FLAGS.swap(0, Ordering::Relaxed))
 }
 
 /// Clears the record as it reads, so concurrent teardown paths cannot both pop.
