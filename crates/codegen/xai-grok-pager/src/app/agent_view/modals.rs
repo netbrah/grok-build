@@ -4761,6 +4761,7 @@ mod mcp_auth_form_tests {
                 authorize_url: URL.into(),
                 callback_port: 41234,
                 deadline_unix_ms: now_unix_ms() + 600_000,
+                attempt_id: None,
             },
             now_unix_ms(),
         );

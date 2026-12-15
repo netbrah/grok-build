@@ -1588,6 +1588,9 @@ async fn handle_auth_status(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
 struct McpAuthTriggerRequest {
     session_id: String,
     server_name: String,
+    /// The client's id for this trigger; the login's x.ai/mcp/auth_url push carries it back.
+    #[serde(default)]
+    attempt_id: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -1618,6 +1621,10 @@ pub struct McpAuthUrlNotification {
     pub callback_port: u16,
     /// The attempt's single deadline (browser callback and paste alike), Unix epoch milliseconds.
     pub deadline_unix_ms: u64,
+    /// The id the client put on the auth_trigger that started this login, echoed back. A client drops a
+    /// link whose id is not its live attempt's. Absent when the trigger carried none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<u64>,
 }
 
 impl std::fmt::Debug for McpAuthUrlNotification {
@@ -1628,6 +1635,7 @@ impl std::fmt::Debug for McpAuthUrlNotification {
             .field("authorize_url", &"<redacted>")
             .field("callback_port", &self.callback_port)
             .field("deadline_unix_ms", &self.deadline_unix_ms)
+            .field("attempt_id", &self.attempt_id)
             .finish()
     }
 }
@@ -1928,14 +1936,17 @@ pub(crate) fn subscribe_auth_url_events()
 
 pub(crate) fn auth_url_notification(
     session_id: &str,
+    attempt_id: Option<u64>,
     event: &xai_grok_mcp::oauth::AuthUrlEvent,
 ) -> McpAuthUrlNotification {
+    let _ = attempt_id;
     McpAuthUrlNotification {
         session_id: session_id.to_string(),
         server_name: event.server.clone(),
         authorize_url: event.auth_url.clone(),
         callback_port: event.port,
         deadline_unix_ms: unix_ms(event.deadline),
+        attempt_id: None,
     }
 }
 
@@ -3994,6 +4005,7 @@ mod tests {
             authorize_url: "https://mcp.example.com/authorize?state=SECRETSTATE".into(),
             callback_port: 41234,
             deadline_unix_ms: 1_765_000_000_000,
+            attempt_id: None,
         };
         let json = serde_json::to_value(&n).unwrap();
         assert_eq!(
@@ -4129,12 +4141,54 @@ mod tests {
             expires_in: std::time::Duration::from_secs(600),
             deadline,
         };
-        let n = auth_url_notification("sess-1", &event);
+        let n = auth_url_notification("sess-1", None, &event);
         assert_eq!(n.session_id, "sess-1");
         assert_eq!(n.server_name, "docs");
         assert_eq!(n.callback_port, 41234);
         assert_eq!(n.deadline_unix_ms, 1_765_000_123_456);
         assert_eq!(n.authorize_url, event.auth_url);
+    }
+
+    #[test]
+    fn auth_url_notification_carries_the_triggers_attempt_id() {
+        let event = xai_grok_mcp::oauth::AuthUrlEvent {
+            server: "docs".into(),
+            auth_url: "https://mcp.example.com/authorize?state=s1".into(),
+            port: 41234,
+            expires_in: std::time::Duration::from_secs(600),
+            deadline: std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_765_000_123_456),
+        };
+        assert_eq!(auth_url_notification("sess-1", Some(7), &event).attempt_id, Some(7));
+        assert_eq!(auth_url_notification("sess-1", None, &event).attempt_id, None);
+        let wire = serde_json::to_value(auth_url_notification("sess-1", Some(7), &event)).unwrap();
+        assert_eq!(wire["attemptId"], serde_json::json!(7));
+        let bare = serde_json::to_value(auth_url_notification("sess-1", None, &event)).unwrap();
+        assert!(bare.get("attemptId").is_none(), "no id, no key: {bare}");
+    }
+
+    #[test]
+    fn auth_url_notification_without_an_attempt_id_still_parses() {
+        let json = serde_json::json!({
+            "sessionId": "sess-1",
+            "serverName": "docs",
+            "authorizeUrl": "https://mcp.example.com/authorize?state=s1",
+            "callbackPort": 41234,
+            "deadlineUnixMs": 1_765_000_000_000u64,
+        });
+        let n: McpAuthUrlNotification = serde_json::from_value(json).unwrap();
+        assert_eq!(n.attempt_id, None);
+    }
+
+    #[test]
+    fn auth_trigger_request_takes_the_clients_attempt_id() {
+        let with: McpAuthTriggerRequest = serde_json::from_value(
+            serde_json::json!({"session_id": "s", "server_name": "docs", "attempt_id": 7}),
+        )
+        .unwrap();
+        assert_eq!(with.attempt_id, Some(7));
+        let without: McpAuthTriggerRequest =
+            serde_json::from_value(serde_json::json!({"session_id": "s", "server_name": "docs"})).unwrap();
+        assert_eq!(without.attempt_id, None);
     }
 
     #[test]

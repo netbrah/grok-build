@@ -2455,10 +2455,7 @@ pub(crate) fn execute(
             let tx = acp_tx.clone();
             tasks
                 .spawn(async move {
-                    let params = serde_json::json!({
-                    "session_id": session_id.0.to_string(),
-                    "server_name": server_name,
-                });
+                    let params = mcp_auth_trigger_params(&session_id, &server_name, attempt);
                     let req = acp::ExtRequest::new(
                         "x.ai/mcp/auth_trigger",
                         serde_json::value::to_raw_value(&params)
@@ -5745,6 +5742,19 @@ fn build_interject_params(
     }
     params
 }
+/// Params for `x.ai/mcp/auth_trigger`.
+pub(crate) fn mcp_auth_trigger_params(
+    session_id: &acp::SessionId,
+    server_name: &str,
+    attempt: u64,
+) -> serde_json::Value {
+    let _ = attempt;
+    serde_json::json!({
+        "session_id": session_id.0.to_string(),
+        "server_name": server_name,
+    })
+}
+
 /// Params for `x.ai/mcp/auth_submit`, typed by the shell's wire struct.
 pub(crate) fn mcp_auth_submit_params(
     session_id: &acp::SessionId,
