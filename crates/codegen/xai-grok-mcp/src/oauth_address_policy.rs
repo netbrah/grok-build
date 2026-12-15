@@ -212,12 +212,6 @@ impl MetadataAddressResolver {
             None => true,
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn with_base_classes(mut self, classes: Vec<AddressClass>) -> Self {
-        self.base_classes = classes.into();
-        self
-    }
 }
 
 impl Resolve for MetadataAddressResolver {
