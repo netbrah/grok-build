@@ -190,11 +190,8 @@ impl SessionActor {
                     let payload =
                         crate::extensions::mcp::auth_url_notification(&session_id, attempt_id, &event);
                     deadline.set(Some(payload.deadline_unix_ms));
-                    if let Ok(params) = serde_json::value::to_raw_value(&payload) {
-                        gateway.forward_fire_and_forget(acp::ExtNotification::new(
-                            crate::extensions::mcp::mcp_methods::AUTH_URL,
-                            params.into(),
-                        ));
+                    if let Some(push) = crate::extensions::mcp::auth_url_push(&payload) {
+                        gateway.forward_fire_and_forget(push);
                     }
                 }
             })
