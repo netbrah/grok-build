@@ -1698,6 +1698,20 @@ impl StorageAdapter for JsonlStorageAdapter {
         )
         .await
     }
+    async fn update_search_route(
+        &self,
+        info: &Info,
+        route: crate::session::persistence::PersistedSearchRoute,
+    ) -> io::Result<()> {
+        self.apply_summary_patch(
+            info,
+            super::summary_write::SummaryPatch {
+                search_route: Some(route),
+                ..Default::default()
+            },
+        )
+        .await
+    }
     async fn write_signals(
         &self,
         info: &Info,
