@@ -839,6 +839,9 @@ fn auth_complete_preserves_show_resolved_model_when_absent() {
     assert!(!app.show_resolved_model);
 }
 
+/// The auth_trigger attempt the fixtures' sign-in box belongs to.
+const TEST_ATTEMPT: u64 = 7;
+
 fn mcp_auth_app(hidden: bool) -> AppView {
     use crate::views::extensions_modal::{ExtensionsModalState, ExtensionsTab};
     let mut app = test_app_with_agent();
@@ -856,6 +859,7 @@ fn mcp_auth_app(hidden: bool) -> AppView {
         crate::views::mcp_auth_paste::now_unix_ms(),
     );
     modal.mcp_auth.as_mut().unwrap().hidden = hidden;
+    modal.mcp_auth_attempt = Some(TEST_ATTEMPT);
     agent.extensions_modal = Some(modal);
     app
 }
@@ -918,6 +922,7 @@ fn mcp_auth_bad_paste_keeps_the_form_then_success_names_the_key() {
         Action::TaskComplete(TaskResult::McpAuthTriggerDone {
             agent_id: AgentId(0),
             server_name: "docs".into(),
+            attempt: TEST_ATTEMPT,
             result: Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated {
                 key: Some("docs:https://mcp.example.com/mcp".into()),
             }),
@@ -942,6 +947,7 @@ fn mcp_auth_trigger_expired_says_press_i_again() {
         Action::TaskComplete(TaskResult::McpAuthTriggerDone {
             agent_id: AgentId(0),
             server_name: "docs".into(),
+            attempt: TEST_ATTEMPT,
             result: Ok(crate::app::actions::McpAuthTriggerOutcome::Expired),
         })
     };
@@ -980,6 +986,7 @@ fn mcp_auth_queued_restart_fires_when_the_old_attempt_reports() {
         Action::TaskComplete(TaskResult::McpAuthTriggerDone {
             agent_id: AgentId(0),
             server_name: "docs".into(),
+            attempt: TEST_ATTEMPT,
             result: Ok(crate::app::actions::McpAuthTriggerOutcome::Expired),
         }),
         &mut app,
@@ -999,7 +1006,7 @@ fn hidden_check_finishes(result: Result<crate::app::actions::McpAuthTriggerOutco
     app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap().mcp_auth.as_mut().unwrap().phase =
         crate::views::mcp_auth_paste::McpAuthPastePhase::Checking;
     dispatch(
-        Action::TaskComplete(TaskResult::McpAuthTriggerDone { agent_id: AgentId(0), server_name: "docs".into(), result }),
+        Action::TaskComplete(TaskResult::McpAuthTriggerDone { agent_id: AgentId(0), server_name: "docs".into(), attempt: TEST_ATTEMPT, result }),
         &mut app,
     );
     app
@@ -1038,10 +1045,109 @@ fn mcp_auth_result_with_mcps_closed_shows_a_toast() {
         Action::TaskComplete(TaskResult::McpAuthTriggerDone {
             agent_id: AgentId(0),
             server_name: "docs".into(),
+            attempt: TEST_ATTEMPT,
             result: Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated { key: None }),
         }),
         &mut app,
     );
     let toast = test_agent(&app, AgentId(0)).toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
     assert!(toast.contains("Connected") && toast.contains("docs"), "{toast:?}");
+}
+
+#[test]
+fn mcp_auth_hidden_then_expired_reaches_the_user() {
+    use crate::views::extensions_modal::ModalMessage;
+    let app = hidden_check_finishes(Ok(crate::app::actions::McpAuthTriggerOutcome::Expired));
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    assert_eq!(
+        modal.modal_message,
+        Some(ModalMessage::Error("docs: sign-in took too long. Press i to try again.".into()))
+    );
+}
+
+#[test]
+fn mcp_auth_hidden_then_failed_reaches_the_user() {
+    use crate::views::extensions_modal::ModalMessage;
+    let app = hidden_check_finishes(Err("token endpoint returned 400 invalid_grant".into()));
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    assert_eq!(
+        modal.modal_message,
+        Some(ModalMessage::Error("docs: couldn't finish signing in. Press i to try again.".into()))
+    );
+}
+
+#[test]
+fn mcp_auth_an_old_attempts_success_never_lands_on_the_new_box() {
+    use crate::views::mcp_auth_paste::{LoginNotice, McpAuthPastePhase};
+    let mut app = mcp_auth_app(false);
+    app.active_view = ActiveView::Agent(AgentId(0));
+    let attempt_of = |effects: Vec<Effect>| match effects.as_slice() {
+        [Effect::McpAuthTrigger { attempt, .. }] => *attempt,
+        other => panic!("expected one trigger, got {other:?}"),
+    };
+    let old = attempt_of(dispatch(Action::McpAuthTrigger { server_name: "docs".into() }, &mut app));
+    // Esc closes the box and cancels the old attempt; i starts a new one, which pushes its own link.
+    app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap().mcp_auth = None;
+    let new = attempt_of(dispatch(Action::McpAuthTrigger { server_name: "docs".into() }, &mut app));
+    assert_ne!(old, new);
+    app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap().open_mcp_auth(
+        &xai_grok_shell::extensions::mcp::McpAuthUrlNotification {
+            session_id: "sess-mcp-auth".into(),
+            server_name: "docs".into(),
+            authorize_url: "https://mcp.example.com/authorize?state=s2".into(),
+            callback_port: 41235,
+            deadline_unix_ms: crate::views::mcp_auth_paste::now_unix_ms() + 600_000,
+        },
+        crate::views::mcp_auth_paste::now_unix_ms(),
+    );
+    // The old attempt's exchange was already running and saved a token: labelled, never the new box's result.
+    dispatch(
+        Action::TaskComplete(TaskResult::McpAuthTriggerDone {
+            agent_id: AgentId(0),
+            server_name: "docs".into(),
+            attempt: old,
+            result: Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated {
+                key: Some("docs:https://mcp.example.com/mcp".into()),
+            }),
+        }),
+        &mut app,
+    );
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    assert_eq!(modal.mcp_auth.as_ref().unwrap().phase, McpAuthPastePhase::Waiting);
+    assert!(modal.pending_action.as_deref().is_some_and(|p| p.starts_with("authenticating")));
+    assert_eq!(
+        modal.result_notice.as_ref().map(|n| n.message.as_str()),
+        Some("Connected ✓ docs (an earlier sign-in finished)")
+    );
+    // The new attempt's own word decides the box.
+    dispatch(
+        Action::TaskComplete(TaskResult::McpAuthTriggerDone {
+            agent_id: AgentId(0),
+            server_name: "docs".into(),
+            attempt: new,
+            result: Ok(crate::app::actions::McpAuthTriggerOutcome::Expired),
+        }),
+        &mut app,
+    );
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    assert_eq!(modal.mcp_auth.as_ref().unwrap().phase, McpAuthPastePhase::Problem(LoginNotice::TookTooLong));
+}
+
+#[test]
+fn mcp_auth_an_old_attempts_failure_is_dropped() {
+    use crate::views::mcp_auth_paste::McpAuthPastePhase;
+    let mut app = mcp_auth_app(false);
+    dispatch(
+        Action::TaskComplete(TaskResult::McpAuthTriggerDone {
+            agent_id: AgentId(0),
+            server_name: "docs".into(),
+            attempt: TEST_ATTEMPT - 1,
+            result: Err("token endpoint said no".into()),
+        }),
+        &mut app,
+    );
+    let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+    assert_eq!(modal.mcp_auth.as_ref().unwrap().phase, McpAuthPastePhase::Waiting);
+    assert!(modal.modal_message.is_none());
+    assert!(modal.pending_action.is_some());
 }
