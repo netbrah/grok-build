@@ -31,6 +31,10 @@ pub const CHECKING_HINT: &str = "Esc hides this, still checking.";
 /// word already on its way.
 pub const FINISH_GRACE_MS: u64 = 10_000;
 
+/// Said once the grace has passed with the old attempt's final word still out. TUI-only; like the shared
+/// copy it carries no mark, the box draws the ✗. The late word still shows when it comes.
+pub const LAST_TRY_STUCK: &str = "The last try didn't finish. Press r to try again.";
+
 /// The one line that reports a finished attempt once the box is out of sight (hidden with Esc while
 /// checking, or /mcps closed). The bool is true for success. None when the setup form takes over.
 pub fn result_line(
@@ -114,7 +118,7 @@ impl LoginNotice {
             Self::TookTooLong => format!("✗ {}", copy::EXPIRED_PRESS_R),
             Self::CouldNotFinish => format!("✗ {}", copy::FAILED_PRESS_R),
             Self::CouldNotStart => "✗ Couldn't start signing in. Press r to try again.".to_string(),
-            Self::LastTryStuck => "✗ The last try didn't finish in time. Press r to start again.".to_string(),
+            Self::LastTryStuck => format!("✗ {LAST_TRY_STUCK}"),
         }
     }
 
@@ -211,8 +215,8 @@ pub struct McpAuthPasteState {
     /// r was pressed while the old attempt was still out: its final word starts the new one. One slot, so
     /// there is never a second live attempt.
     pub restart_queued: bool,
-    /// Final words still owed by attempts the box gave up waiting for; they are ignored when they come.
-    stale_words: u8,
+    /// The grace after the old attempt's deadline has already been reported once.
+    grace_spent: bool,
     /// The pasted address: never rendered, logged or Debug-printed.
     input: String,
     last_shown_secs: Option<u64>,
@@ -317,7 +321,7 @@ impl McpAuthPasteState {
             hidden: false,
             trigger_open: true,
             restart_queued: false,
-            stale_words: 0,
+            grace_spent: false,
             input: String::new(),
             last_shown_secs: None,
         }
@@ -501,17 +505,15 @@ impl McpAuthPasteState {
         result: &Result<crate::app::actions::McpAuthTriggerOutcome, String>,
     ) -> bool {
         use crate::app::actions::McpAuthTriggerOutcome;
-        if self.stale_words > 0 {
-            // The word of an attempt the box already gave up on; the live one decides.
-            self.stale_words -= 1;
-            return false;
-        }
         self.trigger_open = false;
         if self.restart_queued {
-            // The old attempt is done; the new one takes the slot.
             self.restart_queued = false;
-            self.trigger_open = true;
-            return true;
+            if !matches!(result, Ok(McpAuthTriggerOutcome::Authenticated { .. })) {
+                // The old attempt's latch closed without a sign-in; the new one takes the slot.
+                self.trigger_open = true;
+                return true;
+            }
+            // The old attempt's own exchange saved a token: that wins over the restart.
         }
         self.input.clear();
         self.notice = None;
@@ -527,7 +529,9 @@ impl McpAuthPasteState {
             Err(e) => {
                 self.detail = Some(e.clone());
                 match &self.phase {
-                    McpAuthPastePhase::Problem(n) => McpAuthPastePhase::Problem(*n),
+                    McpAuthPastePhase::Problem(n) if *n != LoginNotice::LastTryStuck => {
+                        McpAuthPastePhase::Problem(*n)
+                    }
                     _ => McpAuthPastePhase::Problem(LoginNotice::CouldNotFinish),
                 }
             }
@@ -537,12 +541,14 @@ impl McpAuthPasteState {
 
     /// Per tick. True when something visible changed: a new second, the spinner, or expiry.
     pub fn tick(&mut self, now_ms: u64) -> bool {
-        if self.restart_queued && now_ms >= self.deadline_unix_ms.saturating_add(FINISH_GRACE_MS) {
-            // Past its deadline the old attempt is over (the deadline covers its exchange); stop waiting and
-            // let r start fresh.
+        if self.restart_queued
+            && !self.grace_spent
+            && now_ms >= self.deadline_unix_ms.saturating_add(FINISH_GRACE_MS)
+        {
+            // Reporting slack only: say the last try is late. The old attempt stays the one live attempt (its
+            // latch closes by #84's deadline), and its final word still shows when it lands.
             self.restart_queued = false;
-            self.trigger_open = false;
-            self.stale_words = self.stale_words.saturating_add(1);
+            self.grace_spent = true;
             self.phase = McpAuthPastePhase::Problem(LoginNotice::LastTryStuck);
             return true;
         }
