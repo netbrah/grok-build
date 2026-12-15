@@ -161,11 +161,13 @@ impl SessionActor {
     /// Handle explicit auth trigger from the client (x.ai/mcp/auth_trigger).
     ///
     /// Runs force_reauth (browser flow), then re-initializes the server and registers its tools.
-    /// Forwards the login's x.ai/mcp/auth_url push for this session while the flow runs, then reports a typed
+    /// Forwards the login's x.ai/mcp/auth_url push for this session while the flow runs, tagged with the
+    /// client's attempt_id so it can tell a stale link from the live one, then reports a typed
     /// outcome: the credential key on success, an expiry once the login deadline has passed, a failure otherwise.
     pub(super) async fn handle_mcp_auth_trigger(
         &self,
         server_name: &str,
+        attempt_id: Option<u64>,
     ) -> Result<Option<String>, crate::extensions::mcp::McpAuthTriggerFailure> {
         let deadline = std::rc::Rc::new(std::cell::Cell::new(None::<u64>));
         let mut events = crate::extensions::mcp::subscribe_auth_url_events();
@@ -186,7 +188,7 @@ impl SessionActor {
                         continue;
                     }
                     let payload =
-                        crate::extensions::mcp::auth_url_notification(&session_id, None, &event);
+                        crate::extensions::mcp::auth_url_notification(&session_id, attempt_id, &event);
                     deadline.set(Some(payload.deadline_unix_ms));
                     if let Ok(params) = serde_json::value::to_raw_value(&payload) {
                         gateway.forward_fire_and_forget(acp::ExtNotification::new(

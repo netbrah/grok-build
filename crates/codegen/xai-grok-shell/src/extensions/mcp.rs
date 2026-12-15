@@ -1939,14 +1939,13 @@ pub(crate) fn auth_url_notification(
     attempt_id: Option<u64>,
     event: &xai_grok_mcp::oauth::AuthUrlEvent,
 ) -> McpAuthUrlNotification {
-    let _ = attempt_id;
     McpAuthUrlNotification {
         session_id: session_id.to_string(),
         server_name: event.server.clone(),
         authorize_url: event.auth_url.clone(),
         callback_port: event.port,
         deadline_unix_ms: unix_ms(event.deadline),
-        attempt_id: None,
+        attempt_id,
     }
 }
 
@@ -2041,7 +2040,7 @@ async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
             crate::util::config::McpSetupResolution::Resolved(_) => {}
         }
     }
-    match handle.mcp_auth_trigger(req.server_name).await {
+    match handle.mcp_auth_trigger(req.server_name, req.attempt_id).await {
         Ok(key) => to_ext_response(Ok(McpAuthTriggerResponse {
             status: "authenticated",
             setup: None,
