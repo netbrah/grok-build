@@ -1857,6 +1857,9 @@ pub(crate) async fn submit_pasted_redirect(redirect_url: &str) -> Result<(), Mcp
                 SubmitError::Denied(_) => McpAuthSubmitErrorKind::Denied,
                 SubmitError::ExchangeFailed(_) => McpAuthSubmitErrorKind::ExchangeFailed,
                 SubmitError::Expired => McpAuthSubmitErrorKind::Expired,
+                // A late paste for an attempt that already ended badly reads as that ending.
+                SubmitError::PreviouslyFailed => McpAuthSubmitErrorKind::ExchangeFailed,
+                SubmitError::PreviouslyDenied => McpAuthSubmitErrorKind::Denied,
             };
             McpAuthSubmitError {
                 kind,
