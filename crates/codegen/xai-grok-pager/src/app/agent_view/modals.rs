@@ -4791,7 +4791,7 @@ mod mcp_auth_form_tests {
             .mcp_auth
             .as_ref()
             .unwrap();
-        assert_eq!(form.phase, McpAuthPastePhase::Submitting);
+        assert_eq!(form.phase, McpAuthPastePhase::Checking);
     }
 
     #[test]
@@ -4814,8 +4814,10 @@ mod mcp_auth_form_tests {
             .mcp_auth
             .as_ref()
             .unwrap();
-        assert!(form.copy_notice.as_deref().unwrap().contains("OSC 52"));
+        assert!(form.copy_notice.unwrap().contains("Press l"));
 
+        // While a paste is being checked, Esc only steps aside; i brings the box back.
+        agent.extensions_modal.as_mut().unwrap().mcp_auth.as_mut().unwrap().phase = McpAuthPastePhase::Checking;
         assert!(matches!(
             agent.handle_extensions_modal_key(&key(KeyCode::Esc)),
             InputOutcome::Changed
@@ -4840,5 +4842,61 @@ mod mcp_auth_form_tests {
                 .unwrap()
                 .hidden
         );
+    }
+
+    /// The box gets the paste, typed keys and Enter through the real input path while "authenticating..." is
+    /// pending (the list's pending guard would otherwise swallow all of them).
+    #[test]
+    fn paste_typing_and_enter_reach_the_box_through_handle_input_while_auth_is_pending() {
+        use crossterm::event::Event;
+        let mut agent = agent_with_form();
+        assert!(agent.extensions_modal.as_ref().unwrap().pending_action.is_some());
+        let registry = crate::actions::ActionRegistry::defaults();
+        let (head, tail) = REDIRECT.split_at(20);
+        assert!(matches!(
+            agent.handle_input(&Event::Paste(head.to_string()), &registry),
+            InputOutcome::Changed
+        ));
+        for c in tail.chars() {
+            assert!(matches!(
+                agent.handle_input(&Event::Key(key(KeyCode::Char(c))), &registry),
+                InputOutcome::Changed
+            ));
+        }
+        let _ = agent.handle_input(&Event::Paste("
+".to_string()), &registry);
+        match agent.handle_input(&Event::Key(key(KeyCode::Enter)), &registry) {
+            InputOutcome::Action(Action::McpAuthSubmit { server_name, redirect_url }) => {
+                assert_eq!(server_name, "docs");
+                assert_eq!(redirect_url.0, REDIRECT);
+            }
+            _ => panic!("Enter must submit the pasted address"),
+        }
+    }
+
+    #[test]
+    fn esc_closes_the_box_and_cancels_the_attempt() {
+        let mut agent = agent_with_form();
+        match agent.handle_extensions_modal_key(&key(KeyCode::Esc)) {
+            InputOutcome::Action(Action::McpAuthCancel { server_name }) => assert_eq!(server_name, "docs"),
+            _ => panic!("Esc must cancel the pending sign-in"),
+        }
+        let modal = agent.extensions_modal.as_ref().expect("the server list stays open");
+        assert!(modal.mcp_auth.is_none());
+        assert!(modal.pending_action.is_none(), "the list is usable again at once");
+    }
+
+    #[test]
+    fn r_after_a_finished_attempt_asks_for_a_new_link() {
+        let mut agent = agent_with_form();
+        let form = agent.extensions_modal.as_mut().unwrap().mcp_auth.as_mut().unwrap();
+        form.apply_trigger_result(&Ok(crate::app::actions::McpAuthTriggerOutcome::Expired));
+        match agent.handle_extensions_modal_key(&key(KeyCode::Char('r'))) {
+            InputOutcome::Action(Action::McpAuthTrigger { server_name }) => assert_eq!(server_name, "docs"),
+            _ => panic!("r must start a new attempt"),
+        }
+        let modal = agent.extensions_modal.as_ref().unwrap();
+        assert_eq!(modal.mcp_auth.as_ref().unwrap().phase, McpAuthPastePhase::Restarting);
+        assert!(modal.pending_action.as_deref().is_some_and(|p| p.starts_with("authenticating")));
     }
 }
