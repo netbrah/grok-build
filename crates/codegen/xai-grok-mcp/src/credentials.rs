@@ -338,6 +338,8 @@ impl McpCredentialStoreAdapter {
 /// expired under the same lock. Whichever gets there first wins, so the outcome the attempt reports
 /// matches the disk exactly: expired means nothing was written, and a save that won is on disk.
 pub(crate) struct CommitGate {
+    // Read only by the test hook SAVE_DELAY, which delays a save per server inside commit; release
+    // builds never read it.
     #[cfg_attr(not(test), allow(dead_code))]
     server: String,
     state: std::sync::Mutex<GateState>,
