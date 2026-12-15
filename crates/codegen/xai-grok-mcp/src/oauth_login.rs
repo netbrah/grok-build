@@ -275,7 +275,7 @@ pub mod copy {
 /// Strips what terminals and chat apps add around a pasted address: bracketed-paste markers (with or
 /// without their escape byte), control characters, whitespace of any kind (a wrapped address) and
 /// wrapping quotes or angle brackets.
-pub(crate) fn clean_pasted(input: &str) -> String {
+pub fn clean_pasted(input: &str) -> String {
     input
         .replace("\u{1b}[200~", "")
         .replace("\u{1b}[201~", "")
