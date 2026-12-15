@@ -741,6 +741,7 @@ impl SessionHandle {
     pub(crate) async fn mcp_auth_trigger(
         &self,
         server_name: String,
+        attempt_id: Option<u64>,
     ) -> Result<Option<String>, crate::extensions::mcp::McpAuthTriggerFailure> {
         use crate::extensions::mcp::McpAuthTriggerFailure;
         let (tx, rx) = oneshot::channel();
@@ -748,6 +749,7 @@ impl SessionHandle {
             .cmd_tx
             .send(SessionCommand::McpAuthTrigger {
                 server_name,
+                attempt_id,
                 respond_to: tx,
             })
             .is_err()

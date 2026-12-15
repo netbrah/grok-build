@@ -5748,10 +5748,10 @@ pub(crate) fn mcp_auth_trigger_params(
     server_name: &str,
     attempt: u64,
 ) -> serde_json::Value {
-    let _ = attempt;
     serde_json::json!({
         "session_id": session_id.0.to_string(),
         "server_name": server_name,
+        "attempt_id": attempt,
     })
 }
 

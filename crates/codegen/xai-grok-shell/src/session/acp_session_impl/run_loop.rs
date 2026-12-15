@@ -2000,7 +2000,7 @@ pub(super) async fn run_session(
                                 let _ = respond_to.send(entries);
                             });
                         }
-                        SessionCommand::McpAuthTrigger { server_name, respond_to } => {
+                        SessionCommand::McpAuthTrigger { server_name, attempt_id, respond_to } => {
                             let s = session.clone();
                             let cancel = crate::extensions::mcp::register_auth_cancel(
                                 session.session_info.id.0.as_ref(),
@@ -2008,7 +2008,7 @@ pub(super) async fn run_session(
                             );
                             tokio::task::spawn_local(async move {
                                 let result = crate::extensions::mcp::run_cancellable(
-                                    s.handle_mcp_auth_trigger(&server_name),
+                                    s.handle_mcp_auth_trigger(&server_name, attempt_id),
                                     cancel,
                                 )
                                 .await

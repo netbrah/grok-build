@@ -737,6 +737,8 @@ pub enum SessionCommand {
     },
     McpAuthTrigger {
         server_name: String,
+        /// The client's id for this trigger, echoed on the login's auth_url push.
+        attempt_id: Option<u64>,
         respond_to:
             oneshot::Sender<Result<Option<String>, crate::extensions::mcp::McpAuthTriggerFailure>>,
     },

@@ -247,6 +247,8 @@ pub(super) fn handle_mcp_servers_updated(_notif: &acp::ExtNotification, app: &mu
 
 /// Handle `x.ai/mcp/auth_url`: open the paste-back sign-in form on the agent whose session started the login.
 /// With the extensions modal closed the push is dropped; the URL carries the OAuth state, so it never goes to scrollback.
+/// A push tagged with an attempt id other than the modal's live attempt is dropped too: the user stopped that
+/// sign-in, and its link must not open the box or replace the live attempt's link.
 pub(super) fn handle_mcp_auth_url(notif: &acp::ExtNotification, app: &mut AppView) -> bool {
     let Ok(payload) = serde_json::from_str::<xai_grok_shell::extensions::mcp::McpAuthUrlNotification>(
         notif.params.get(),
@@ -266,6 +268,17 @@ pub(super) fn handle_mcp_auth_url(notif: &acp::ExtNotification, app: &mut AppVie
         tracing::debug!(server = %payload.server_name, "MCP sign-in URL arrived with the extensions modal closed");
         return false;
     };
+    if let (Some(pushed), Some(live)) = (payload.attempt_id, modal.mcp_auth_attempt)
+        && pushed != live
+    {
+        tracing::info!(
+            server = %payload.server_name,
+            pushed,
+            live,
+            "MCP sign-in link from a superseded attempt dropped"
+        );
+        return false;
+    }
     modal.open_mcp_auth(&payload, crate::views::mcp_auth_paste::now_unix_ms());
     true
 }
