@@ -2955,7 +2955,7 @@ enum PendingTransport {
 
 /// A connected MCP service (rmcp's RunningService wrapped in Arc).
 /// Uses [`GrokClientHandler`] rather than rmcp's default `ClientInfo` handler.
-/// rmcp 2.1 parameterizes `RunningService` over the handler type, and `ClientInfo` is only a `ClientHandler` impl with no notification routing.
+/// rmcp 3.12 parameterizes `RunningService` over the handler type, and its stock handlers (`()` and `ClientConfig`) do no notification routing.
 pub type McpService = Arc<RunningService<RoleClient, GrokClientHandler>>;
 
 pub(crate) static MCP_SERVERS_CONNECTED: xai_grok_telemetry::activity::ActivityGauge =
@@ -5218,7 +5218,7 @@ impl GrokClientHandler {
 
 impl ClientHandler for GrokClientHandler {
     // NOTE: `async fn` here is sugar for the trait's `-> impl Future<Output = ()> + Send + '_`
-    // We INTENTIONALLY do not use `#[async_trait]` rmcp 2.1's `ClientHandler` declares its notification methods as return-position `impl Future` async_trait would produce a different (incompatible) signature.
+    // We INTENTIONALLY do not use `#[async_trait]` rmcp 3.12's `ClientHandler` declares its notification methods as return-position `impl Future` async_trait would produce a different (incompatible) signature.
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
         self.emit(McpClientEvent::ToolsChanged {
             server: self.server_name.clone(),

@@ -132,9 +132,11 @@ async fn stored_token_handshake_over_extra_ca_tls() {
 async fn browser_login_discovery_reaches_a_tls_server_signed_by_the_extra_ca() {
     xai_grok_mcp::isolate_grok_home_for_tests();
     let server = spawn_tls_oauth_server(true);
-    let mut opts = xai_grok_mcp::oauth_login::LoginOpts::default();
-    opts.timeout = std::time::Duration::from_millis(500);
-    opts.opener = Some(std::sync::Arc::new(|_| Ok(())));
+    let opts = xai_grok_mcp::oauth_login::LoginOpts {
+        timeout: std::time::Duration::from_millis(500),
+        opener: Some(std::sync::Arc::new(|_| Ok(()))),
+        ..Default::default()
+    };
 
     let outcome = xai_grok_mcp::oauth::login_mcp_server("login-ca", &server.url, None, opts).await;
 
