@@ -111,6 +111,12 @@ pub enum SubmitError {
     /// The redirect was accepted but the token exchange failed. This ends the attempt.
     #[error("{0}")]
     ExchangeFailed(String),
+    /// A late input for an attempt whose token exchange had already failed.
+    #[error("that sign-in didn't work; run it again")]
+    PreviouslyFailed,
+    /// A late input for an attempt that had already been refused.
+    #[error("that sign-in was cancelled; run it again")]
+    PreviouslyDenied,
 }
 
 /// Why pasted text is not a usable redirect URL for the attempt on `expected_port`.
@@ -179,6 +185,8 @@ pub mod copy {
     pub const WAITING: &str = "Another sign-in for this server is running. Waiting for it…";
     pub const EXPIRED: &str = "Took too long — run the command again.";
     pub const FAILED: &str = "Sign-in didn't go through. Run the command again.";
+    /// The /mcps wording of a failed sign-in.
+    pub const FAILED_PRESS_R: &str = "That sign-in didn't work. Press r to try again.";
 
     /// "Sign in to 'name'".
     pub fn headline(server: &str) -> String {
@@ -218,6 +226,10 @@ pub mod copy {
             SubmitError::Expired => EXPIRED.to_string(),
             SubmitError::Denied(_) => DENIED.to_string(),
             SubmitError::ExchangeFailed(_) => FAILED.to_string(),
+            // Red stub: answered like any other finished attempt until the closing reasons exist.
+            SubmitError::PreviouslyFailed | SubmitError::PreviouslyDenied => {
+                ALREADY_SIGNED_IN.to_string()
+            }
             SubmitError::Malformed(message) if message.to_lowercase().contains("code") => {
                 NO_CODE.to_string()
             }
