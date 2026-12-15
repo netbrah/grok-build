@@ -36,6 +36,8 @@ pub(crate) fn is_daemon_or_remote_control_row(_source: &str) -> bool {
 pub use xai_prompt_queue as prompt_queue;
 mod acp_handler;
 mod connect_timeout;
+pub(crate) mod mouse_capture;
+pub(crate) mod terminal_modes_model;
 mod csi_filter;
 mod dashboard_session_picker;
 mod dispatch;
