@@ -437,11 +437,10 @@ pub(super) fn handle_mcp_auth_trigger_done(
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
-    if agent.mcp_auth_attempts.is_superseded(&server_name, attempt)
-        && let Some(ref mut modal) = agent.extensions_modal
-    {
-        // The word of another attempt (one stopped with Esc before this one started). It never lands on the
-        // box or clears the live attempt's row; a token it saved is still news, so it is labelled as such.
+    if agent.mcp_auth_attempts.is_superseded(&server_name, attempt) {
+        // The word of another attempt (one stopped with Esc, or hidden while /mcps was closed, before this one
+        // started). Whether /mcps is open or not, it never lands on the box, the row or a toast; a token it
+        // saved is still news, so it is labelled as such.
         use crate::app::actions::McpAuthTriggerOutcome as O;
         let closing = match &result {
             Ok(O::Authenticated { .. }) => None,
@@ -460,15 +459,18 @@ pub(super) fn handle_mcp_auth_trigger_done(
             );
             return vec![];
         }
-        modal.result_notice = Some(crate::views::extensions_modal::ActionResultNotice {
-            message: format!("Connected ✓ {server_name} (an earlier sign-in finished)"),
-            entry_index: None,
-            ticks_remaining: crate::views::extensions_modal::RESULT_NOTICE_TICKS,
-        });
-        return match agent.session.session_id.clone() {
-            Some(session_id) => vec![Effect::FetchMcpsList { agent_id, session_id, cache: false }],
-            None => vec![],
-        };
+        if let Some(ref mut modal) = agent.extensions_modal {
+            modal.result_notice = Some(crate::views::extensions_modal::ActionResultNotice {
+                message: format!("Connected ✓ {server_name} (an earlier sign-in finished)"),
+                entry_index: None,
+                ticks_remaining: crate::views::extensions_modal::RESULT_NOTICE_TICKS,
+            });
+            return match agent.session.session_id.clone() {
+                Some(session_id) => vec![Effect::FetchMcpsList { agent_id, session_id, cache: false }],
+                None => vec![],
+            };
+        }
+        // /mcps is closed: the saved token falls through to the toast below.
     }
     if let Some(ref mut modal) = agent.extensions_modal {
         modal.pending_action = None;
