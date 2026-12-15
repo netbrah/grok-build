@@ -1201,8 +1201,9 @@ pub(super) fn dispatch_task_result(result: TaskResult, app: &mut AppView) -> Vec
         TaskResult::McpAuthTriggerDone {
             agent_id,
             server_name,
+            attempt,
             result,
-        } => handle_mcp_auth_trigger_done(app, agent_id, server_name, result),
+        } => handle_mcp_auth_trigger_done(app, agent_id, server_name, attempt, result),
         TaskResult::McpAuthSubmitDone {
             agent_id,
             server_name,

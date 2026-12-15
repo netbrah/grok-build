@@ -1818,11 +1818,12 @@ pub enum Effect {
         session_id: acp::SessionId,
         server_name: String,
     },
-    /// Trigger MCP OAuth for a server (x.ai/mcp/auth_trigger).
+    /// Trigger MCP OAuth for a server (x.ai/mcp/auth_trigger). attempt tags its final word.
     McpAuthTrigger {
         agent_id: AgentId,
         session_id: acp::SessionId,
         server_name: String,
+        attempt: u64,
     },
     McpSetupSubmit {
         agent_id: AgentId,
@@ -2776,6 +2777,8 @@ pub enum TaskResult {
     McpAuthTriggerDone {
         agent_id: AgentId,
         server_name: String,
+        /// The attempt id of the Effect::McpAuthTrigger this answers.
+        attempt: u64,
         result: Result<McpAuthTriggerOutcome, String>,
     },
     McpSetupSubmitDone {
