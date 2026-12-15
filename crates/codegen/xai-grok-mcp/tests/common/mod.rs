@@ -100,7 +100,14 @@ pub fn spawn_tls_oauth_server(trust_via_env: bool) -> TlsOauthServer {
                 Arc::clone(&requests),
             );
             std::thread::spawn(move || {
-                serve_connection(sock, config, &issuer, &metadata_hits, &token_grants, &requests);
+                serve_connection(
+                    sock,
+                    config,
+                    &issuer,
+                    &metadata_hits,
+                    &token_grants,
+                    &requests,
+                );
             });
         }
     });
@@ -178,77 +185,75 @@ fn serve_connection(
     };
     requests.fetch_add(1, Ordering::SeqCst);
 
-    let (status, extra_header, body): (&str, Option<(&str, &str)>, String) = if req
-        .path
-        .contains("oauth-authorization-server")
-    {
-        metadata_hits.fetch_add(1, Ordering::SeqCst);
-        (
-            "200 OK",
-            None,
-            json!({
-                "issuer": issuer,
-                "authorization_endpoint": format!("{issuer}/authorize"),
-                "token_endpoint": format!("{issuer}/token"),
-                "response_types_supported": ["code"],
-                "code_challenge_methods_supported": ["S256"],
-            })
-            .to_string(),
-        )
-    } else if req.path.contains("oauth-protected-resource") {
-        ("404 Not Found", None, String::new())
-    } else if req.path.ends_with("/token") {
-        token_grants.fetch_add(1, Ordering::SeqCst);
-        (
-            "200 OK",
-            None,
-            json!({
-                "access_token": TOKEN,
-                "token_type": "bearer",
-                "expires_in": 3600,
-                "refresh_token": "rt-fresh",
-            })
-            .to_string(),
-        )
-    } else if req.authorization.as_deref() != Some(&format!("Bearer {TOKEN}")) {
-        ("401 Unauthorized", None, String::new())
-    } else if req.method != "POST" {
-        ("405 Method Not Allowed", None, String::new())
-    } else {
-        let msg: Value = serde_json::from_slice(&req.body).unwrap_or_default();
-        match msg["method"].as_str() {
-            Some("initialize") => (
-                "200 OK",
-                Some(("mcp-session-id", "fake-session-1")),
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": msg["id"],
-                    "result": {
-                        "protocolVersion": msg["params"]["protocolVersion"],
-                        "capabilities": {},
-                        "serverInfo": {"name": "fake", "version": "0.0.0"},
-                    },
-                })
-                .to_string(),
-            ),
-            Some("tools/list") => (
-                "200 OK",
-                None,
-                json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": []}}).to_string(),
-            ),
-            Some("server/discover") => (
+    let (status, extra_header, body): (&str, Option<(&str, &str)>, String) =
+        if req.path.contains("oauth-authorization-server") {
+            metadata_hits.fetch_add(1, Ordering::SeqCst);
+            (
                 "200 OK",
                 None,
                 json!({
-                    "jsonrpc": "2.0",
-                    "id": msg["id"],
-                    "error": {"code": -32601, "message": "Method not found"},
+                    "issuer": issuer,
+                    "authorization_endpoint": format!("{issuer}/authorize"),
+                    "token_endpoint": format!("{issuer}/token"),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
                 })
                 .to_string(),
-            ),
-            _ => ("202 Accepted", None, String::new()),
-        }
-    };
+            )
+        } else if req.path.contains("oauth-protected-resource") {
+            ("404 Not Found", None, String::new())
+        } else if req.path.ends_with("/token") {
+            token_grants.fetch_add(1, Ordering::SeqCst);
+            (
+                "200 OK",
+                None,
+                json!({
+                    "access_token": TOKEN,
+                    "token_type": "bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "rt-fresh",
+                })
+                .to_string(),
+            )
+        } else if req.authorization.as_deref() != Some(&format!("Bearer {TOKEN}")) {
+            ("401 Unauthorized", None, String::new())
+        } else if req.method != "POST" {
+            ("405 Method Not Allowed", None, String::new())
+        } else {
+            let msg: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            match msg["method"].as_str() {
+                Some("initialize") => (
+                    "200 OK",
+                    Some(("mcp-session-id", "fake-session-1")),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "protocolVersion": msg["params"]["protocolVersion"],
+                            "capabilities": {},
+                            "serverInfo": {"name": "fake", "version": "0.0.0"},
+                        },
+                    })
+                    .to_string(),
+                ),
+                Some("tools/list") => (
+                    "200 OK",
+                    None,
+                    json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": []}}).to_string(),
+                ),
+                Some("server/discover") => (
+                    "200 OK",
+                    None,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32601, "message": "Method not found"},
+                    })
+                    .to_string(),
+                ),
+                _ => ("202 Accepted", None, String::new()),
+            }
+        };
 
     let mut head = format!(
         "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
@@ -281,8 +286,13 @@ pub fn session_ctx(
     discovery: McpOauthDiscovery,
 ) -> McpSpawnCtx<'_> {
     xai_grok_mcp::isolate_grok_home_for_tests();
-    McpSpawnCtx::for_session("sess", event_writer, OauthInteractivity::NonInteractive, None)
-        .with_oauth_discovery(discovery)
+    McpSpawnCtx::for_session(
+        "sess",
+        event_writer,
+        OauthInteractivity::NonInteractive,
+        None,
+    )
+    .with_oauth_discovery(discovery)
 }
 
 pub fn seed_stored_token(server_name: &str, url: &str) {
