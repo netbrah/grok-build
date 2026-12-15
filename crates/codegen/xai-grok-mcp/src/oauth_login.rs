@@ -31,6 +31,20 @@ pub enum LoginOutcome {
     Cancelled,
 }
 
+/// Called when a login has to wait for another one.
+pub type WaitHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Why a latch was closed without a delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Closing {
+    /// A token showed up on disk: the login is done.
+    Done,
+    /// The deadline passed.
+    Expired,
+    /// Stopped from outside ([cancel_login]).
+    Stopped,
+}
+
 /// Fired once per attempt, before the browser open is tried.
 /// `auth_url` contains the OAuth `state`; it is for display only and must not be logged.
 #[derive(Clone)]
@@ -69,6 +83,8 @@ pub struct LoginOpts {
     pub opener: Option<BrowserOpener>,
     /// Receives the [`AuthUrlEvent`]; falls back to the process-wide hook when `None`.
     pub on_auth_url: Option<AuthUrlHook>,
+    /// Called once when another login for the same server holds the lock and this one has to wait.
+    pub on_wait: Option<WaitHook>,
 }
 
 /// Why a redirect submitted through [`submit_redirect`] was not accepted.
@@ -86,6 +102,9 @@ pub enum SubmitError {
     /// Another input already finished (or is finishing) this attempt.
     #[error("this login attempt has already finished")]
     AlreadyCompleted,
+    /// The attempt's deadline passed before anyone finished it.
+    #[error("this login took too long; run it again")]
+    Expired,
     /// The redirect reported that authorization was refused. This ends the attempt.
     #[error("{0}")]
     Denied(String),
@@ -152,6 +171,8 @@ pub mod copy {
     pub const SIGNED_IN: &str = "Signed in ✓";
     /// The attempt was stopped by a newer login or by the user backing out.
     pub const CANCELLED: &str = "Sign-in was stopped.";
+    /// Shown once when another sign-in for the same server holds the lock.
+    pub const WAITING: &str = "Another sign-in for this server is running. Waiting for it…";
     pub const EXPIRED: &str = "Took too long — run the command again.";
     pub const FAILED: &str = "Sign-in didn't go through. Run the command again.";
 
@@ -190,6 +211,7 @@ pub mod copy {
         match error {
             SubmitError::UnknownState | SubmitError::StateMismatch => STALE.to_string(),
             SubmitError::AlreadyCompleted => ALREADY_SIGNED_IN.to_string(),
+            SubmitError::Expired => EXPIRED.to_string(),
             SubmitError::Denied(_) => DENIED.to_string(),
             SubmitError::ExchangeFailed(_) => FAILED.to_string(),
             SubmitError::Malformed(message) if message.to_lowercase().contains("code") => {
@@ -352,6 +374,11 @@ enum Latch {
 }
 
 impl LoginSlot {
+    /// Closes the latch for the given reason. Returns false when a delivery already holds it.
+    pub(crate) fn close_as(&self, _reason: Closing) -> bool {
+        self.close()
+    }
+
     /// Resolves when someone asked for this attempt to stop.
     pub(crate) async fn cancelled(&self) {
         self.cancel.notified().await;
