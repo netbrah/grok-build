@@ -22,13 +22,9 @@ const MAX_DISCOVERY_FOLLOWUPS_WITHOUT_PROGRESS: u32 = 4;
 pub(crate) const DISCOVERY_ANSWER_TOOL_CEILING: u64 = 8;
 
 /// Catalog key executed for a stored call, applied before `execute_tool_calls`.
-///
-/// A `mcp__<server>` namespace becomes `<server>__<tool>`. An unknown namespace
-/// or a key that fails admission becomes an error name, not the bare tool and
-/// not a panic. The stored `ToolCall` is left as received.
-///
-/// An empty namespace, or one equal to the name (the spelling the Responses API returns
-/// for a flat discovered tool), is no namespace, as in `resolve_function_call`.
+/// A `mcp__<server>` namespace becomes `<server>__<tool>`; an empty one, or one equal to the name
+/// (a flat discovered tool, as in `resolve_function_call`), is none. An unknown namespace or a key
+/// that fails admission becomes an error name, not the bare tool or a panic. Stored call unchanged.
 pub(super) fn execution_tool_name(namespace: Option<&str>, name: &str) -> String {
     let namespace = namespace.filter(|ns| !ns.is_empty() && *ns != name);
     xai_grok_sampling_types::executed_catalog_key(namespace, name)
