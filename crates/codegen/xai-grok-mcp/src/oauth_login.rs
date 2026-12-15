@@ -447,6 +447,22 @@ pub(crate) fn process_wait_hook() -> Option<ProcessWaitHook> {
     WAIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+tokio::task_local! {
+    static SCOPED_AUTH_URL_HOOK: AuthUrlHook;
+}
+
+/// Runs fut with hook as the link receiver of every login fut itself drives (the login runs inside fut's
+/// own future, not in a spawned task). The link goes to this hook alone: not to the process-wide hook, and
+/// not to the hook of any other scope, so a caller hears only about the login it started.
+pub async fn with_auth_url_hook<F: std::future::Future>(hook: AuthUrlHook, fut: F) -> F::Output {
+    SCOPED_AUTH_URL_HOOK.scope(hook, fut).await
+}
+
+/// The hook of the enclosing with_auth_url_hook scope, if the caller is inside one.
+pub(crate) fn scoped_auth_url_hook() -> Option<AuthUrlHook> {
+    SCOPED_AUTH_URL_HOOK.try_with(Clone::clone).ok()
+}
+
 pub(crate) fn process_auth_url_hook() -> Option<AuthUrlHook> {
     AUTH_URL_HOOK
         .lock()

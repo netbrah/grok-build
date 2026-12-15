@@ -8,7 +8,7 @@ use crate::oauth_config::McpOAuthConfig;
 pub use crate::oauth_login::{
     AuthUrlEvent, AuthUrlHook, BrowserOpener, LoginOpts, LoginOutcome, PasteError, PastedRedirect,
     ProcessWaitHook, SubmitError, auth_url_state, cancel_login, parse_pasted_redirect,
-    set_auth_url_hook, set_wait_hook, submit_redirect,
+    set_auth_url_hook, set_wait_hook, submit_redirect, with_auth_url_hook,
 };
 use crate::rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource,
@@ -711,7 +711,9 @@ fn open_consent_browser(server_name: &str, auth_url: &str, opts: &LoginOpts) {
         // eprintln! corrupts the TUI alternate screen (in-process, fd 2). The URL was already
         // delivered through the auth-URL event; log it here only for callers that installed no hook.
         let has_hook =
-            opts.on_auth_url.is_some() || crate::oauth_login::process_auth_url_hook().is_some();
+            opts.on_auth_url.is_some()
+                || crate::oauth_login::scoped_auth_url_hook().is_some()
+                || crate::oauth_login::process_auth_url_hook().is_some();
         if has_hook {
             tracing::warn!(%e, "Failed to open browser for MCP OAuth; the authorization URL was delivered to the login UI");
         } else {
@@ -793,6 +795,7 @@ pub fn emit_auth_url_event(opts: &LoginOpts, event: &AuthUrlEvent) {
     let hook = opts
         .on_auth_url
         .clone()
+        .or_else(crate::oauth_login::scoped_auth_url_hook)
         .or_else(crate::oauth_login::process_auth_url_hook);
     if let Some(hook) = hook {
         hook(event);
