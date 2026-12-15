@@ -1290,3 +1290,43 @@ fn mcp_auth_a_hidden_attempts_failure_after_a_reopen_is_logged_once_then_the_new
     let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
     assert_eq!(modal.mcp_auth.as_ref().unwrap().phase, McpAuthPastePhase::Problem(LoginNotice::TookTooLong));
 }
+
+/// A hidden check on A, /mcps closed, reopened for B and closed again: A's failure arrives with no /mcps open.
+/// It is B's sign-in now, so A's word is logged once and never toasts; B's own word still does.
+#[test]
+fn mcp_auth_a_superseded_failure_with_mcps_closed_is_logged_once_and_never_toasts() {
+    use crate::app::actions::McpAuthTriggerOutcome as O;
+    for (result, closing) in [
+        (Err("exchange failed".to_string()), "failed"),
+        (Ok(O::Expired), "expired"),
+        (Ok(O::Cancelled), "cancelled"),
+        (Ok(O::SetupRequired(crate::views::mcps_modal::McpSetupConfig { fields: vec![] })), "setup_required"),
+    ] {
+        let mut app = mcp_auth_app(true);
+        app.active_view = ActiveView::Agent(AgentId(0));
+        let a = press_sign_in(&mut app);
+        {
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.extensions_modal = None;
+            agent.extensions_modal = Some(crate::views::extensions_modal::ExtensionsModalState::new(
+                crate::views::extensions_modal::ExtensionsTab::McpServers,
+            ));
+        }
+        let b = press_sign_in(&mut app);
+        open_box(&mut app, "b");
+        app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = None;
+        let capture = CaptureEvents::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        deliver(&mut app, a, result);
+        let lines = superseded_lines(&capture);
+        assert_eq!(lines.len(), 1, "{closing}: exactly one line: {lines:?}");
+        assert_eq!(lines[0].get("closing").map(String::as_str), Some(closing), "{lines:?}");
+        assert_eq!(lines[0].get("attempt"), Some(&a.to_string()), "{lines:?}");
+        assert!(test_agent(&app, AgentId(0)).toast.is_none(), "{closing}: the old attempt's failure toasted");
+        // B's own word still reaches the user.
+        deliver(&mut app, b, Ok(O::Expired));
+        let toast = test_agent(&app, AgentId(0)).toast.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+        let want = crate::views::mcp_auth_paste::result_line("docs", &Ok(O::Expired)).unwrap().1;
+        assert_eq!(toast, want, "{closing}");
+    }
+}
