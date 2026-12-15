@@ -788,7 +788,8 @@ fn credential_key(server_name: &str, server_url: &str) -> String {
     }
 }
 
-fn emit_auth_url_event(opts: &LoginOpts, event: &AuthUrlEvent) {
+/// The one place a login hands its link to a UI. Public so a test can play the login's part.
+pub fn emit_auth_url_event(opts: &LoginOpts, event: &AuthUrlEvent) {
     let hook = opts
         .on_auth_url
         .clone()

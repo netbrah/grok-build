@@ -1951,9 +1951,51 @@ pub(crate) fn auth_waiting_notification(session_id: &str, server: &str) -> McpAu
     }
 }
 
-pub(crate) fn subscribe_auth_url_events()
--> tokio::sync::broadcast::Receiver<xai_grok_mcp::oauth::AuthUrlEvent> {
-    AUTH_URL_EVENTS.subscribe()
+/// Where one auth_trigger's login runs. Only a login run inside this scope hands its link to this trigger.
+pub(crate) struct AuthUrlScope;
+
+impl AuthUrlScope {
+    pub(crate) async fn run<F: std::future::Future>(self, fut: F) -> F::Output {
+        fut.await
+    }
+}
+
+/// The links of one auth_trigger, as the pushes it forwards, each tagged with that trigger's attempt id.
+pub(crate) struct AuthUrlStream {
+    events: tokio::sync::broadcast::Receiver<xai_grok_mcp::oauth::AuthUrlEvent>,
+    session_id: String,
+    server: String,
+    attempt_id: Option<u64>,
+}
+
+impl AuthUrlStream {
+    pub(crate) async fn next(&mut self) -> Option<McpAuthUrlNotification> {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match self.events.recv().await {
+                Ok(event) if event.server == self.server => {
+                    let attempt_id = self.attempt_id;
+                    return Some(auth_url_notification(&self.session_id, attempt_id, &event));
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
+pub(crate) fn trigger_auth_urls(
+    session_id: &str,
+    server: &str,
+    attempt_id: Option<u64>,
+) -> (AuthUrlScope, AuthUrlStream) {
+    let stream = AuthUrlStream {
+        events: AUTH_URL_EVENTS.subscribe(),
+        session_id: session_id.to_string(),
+        server: server.to_string(),
+        attempt_id,
+    };
+    (AuthUrlScope, stream)
 }
 
 pub(crate) fn auth_url_notification(
@@ -4175,6 +4217,46 @@ mod tests {
         assert_eq!(n.callback_port, 41234);
         assert_eq!(n.deadline_unix_ms, 1_765_000_123_456);
         assert_eq!(n.authorize_url, event.auth_url);
+    }
+
+    fn docs_link(state: &str) -> xai_grok_mcp::oauth::AuthUrlEvent {
+        xai_grok_mcp::oauth::AuthUrlEvent {
+            server: "docs".into(),
+            auth_url: format!("https://mcp.example.com/authorize?state={state}"),
+            port: 41234,
+            expires_in: std::time::Duration::from_secs(600),
+            deadline: std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_765_000_123_456),
+        }
+    }
+
+    async fn nothing_more(urls: &mut AuthUrlStream) -> bool {
+        tokio::time::timeout(std::time::Duration::from_millis(50), urls.next()).await.is_err()
+    }
+
+    /// Two triggers on the same server (ids 1 and 2, two sessions): the link login 1 makes is forwarded once,
+    /// by trigger 1, tagged 1. Trigger 2 never sees it, so it cannot re-tag it as its own.
+    #[tokio::test]
+    async fn a_link_reaches_only_the_trigger_whose_login_made_it() {
+        let (scope1, mut urls1) = trigger_auth_urls("sess-1", "docs", Some(1));
+        let (_scope2, mut urls2) = trigger_auth_urls("sess-2", "docs", Some(2));
+        let opts = xai_grok_mcp::oauth::LoginOpts::default();
+        scope1.run(async { xai_grok_mcp::oauth::emit_auth_url_event(&opts, &docs_link("a")) }).await;
+        let push = tokio::time::timeout(std::time::Duration::from_millis(500), urls1.next())
+            .await
+            .expect("trigger 1 forwards its own link")
+            .unwrap();
+        assert_eq!((push.session_id.as_str(), push.attempt_id), ("sess-1", Some(1)));
+        assert!(nothing_more(&mut urls1).await, "exactly one push for trigger 1");
+        assert!(nothing_more(&mut urls2).await, "none for trigger 2");
+    }
+
+    /// A login that no trigger started (another path, or another session's) is nobody's link to forward.
+    #[tokio::test]
+    async fn a_login_outside_every_trigger_reaches_no_one() {
+        let (_scope, mut urls) = trigger_auth_urls("sess-1", "docs", Some(1));
+        let opts = xai_grok_mcp::oauth::LoginOpts::default();
+        xai_grok_mcp::oauth::emit_auth_url_event(&opts, &docs_link("a"));
+        assert!(nothing_more(&mut urls).await);
     }
 
     #[test]
