@@ -101,7 +101,8 @@ pub(crate) fn decide_capture(
 
 /// Whether the terminal context found a multiplexer. Fed to [decide_capture] from the environment only (TMUX, ZELLIJ or
 /// ZELLIJ_SESSION_NAME, STY, HERDR_ENV, ...); an XTVERSION reply never reaches it, so the decision is made once at startup.
-pub(crate) fn multiplexer_present(kind: crate::terminal::MultiplexerKind) -> bool {
+pub(crate) fn multiplexer_present(kind: crate::terminal::MultiplexerKind, term: Option<&str>) -> bool {
+    let _ = term;
     kind != crate::terminal::MultiplexerKind::Undetected
 }
 
@@ -330,7 +331,7 @@ mod tests {
                 &CaptureEnv {
                     grok_mouse_capture: None,
                     is_ssh: true,
-                    multiplexer: multiplexer_present(kind),
+                    multiplexer: multiplexer_present(kind, None),
                     screen_minimal: false,
                 },
                 None,
@@ -343,5 +344,37 @@ mod tests {
         assert_eq!(decide(&[("TMUX", "/tmp/x,1,0")]), On, "tmux, for contrast");
         assert_eq!(decide(&[]), OffUnverifiedSsh, "no multiplexer over SSH releases capture");
         assert_eq!(decide(&[("ZELLIJ_VERSION", "0.46.1")]), OffUnverifiedSsh, "the version var alone is not a marker");
+    }
+
+    #[test]
+    fn forwarded_tmux_or_screen_term_counts_as_a_multiplexer_so_ssh_keeps_capture() {
+        use crate::terminal::MultiplexerKind::Undetected;
+        let decide = |term: Option<&str>| {
+            decide_capture(
+                &CaptureEnv {
+                    grok_mouse_capture: None,
+                    is_ssh: true,
+                    multiplexer: multiplexer_present(Undetected, term),
+                    screen_minimal: false,
+                },
+                None,
+                false,
+            )
+        };
+        for term in ["tmux-256color", "tmux-direct", "screen-256color", "screen-256color-bce", "screen", "tmux"] {
+            assert_eq!(decide(Some(term)), On, "TERM={term}: ssh from inside a local tmux or screen keeps capture");
+        }
+        for term in ["xterm-256color", "xterm-ghostty", "alacritty", "xterm-kitty", "dumb", "screenish", "tmuxer", ""] {
+            assert_eq!(decide(Some(term)), OffUnverifiedSsh, "TERM={term} is not a multiplexer");
+        }
+        assert_eq!(decide(None), OffUnverifiedSsh, "no TERM");
+    }
+
+    #[test]
+    fn term_alone_never_marks_zellij_or_changes_a_detected_multiplexer() {
+        use crate::terminal::MultiplexerKind::{Tmux, Undetected, Zellij};
+        assert!(multiplexer_present(Zellij, Some("xterm-256color")), "a detected Zellij stays a multiplexer under any TERM");
+        assert!(multiplexer_present(Tmux, None));
+        assert!(!multiplexer_present(Undetected, Some("xterm-256color")));
     }
 }
