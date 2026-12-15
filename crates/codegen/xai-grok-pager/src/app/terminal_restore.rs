@@ -50,7 +50,10 @@ fn drain_writer_thread_before_teardown(
 /// Best-effort: failures are silently ignored since this runs on teardown and panic paths where stderr may already be broken.
 fn disable_mouse_paste_raw() {
     xai_grok_shell::util::with_locked_stderr(|stderr| {
-        let _ = stderr.write_all(xai_crash_handler::terminal::MOUSE_PASTE_RESET);
+        let reset = xai_crash_handler::terminal::mouse_paste_reset_for(
+            xai_crash_handler::terminal::alternate_scroll_active(),
+        );
+        let _ = stderr.write_all(&reset);
         let _ = stderr.flush();
     });
 }
