@@ -22,7 +22,7 @@ pub use xai_grok_shell::extensions::mcp::McpAuthSubmitErrorKind;
 pub const EXPIRED_MESSAGE: &str = "That took too long. Press i to try again.";
 
 /// The row while the login waits for another sign-in to the same server (x.ai/mcp/auth_waiting).
-pub const WAITING_LABEL: &str = "waiting for another sign-in…";
+pub const WAITING_LABEL: &str = "Waiting for another sign-in…";
 
 /// Under "Checking…". Esc only hides the box while a paste is checked; the result still reaches the user.
 pub const CHECKING_HINT: &str = "Esc hides this, still checking.";
@@ -80,10 +80,10 @@ pub fn result_line(
     use crate::app::actions::McpAuthTriggerOutcome as O;
     match result {
         Ok(O::Authenticated { .. }) => Some((true, format!("Connected ✓ {server_name}"))),
-        Ok(O::Expired) => Some((false, format!("{server_name}: {EXPIRED_MESSAGE}"))),
-        Ok(O::Cancelled) => Some((false, format!("{server_name}: Sign-in was cancelled. Press i to try again."))),
+        Ok(O::Expired) => Some((false, format!("✗ {server_name}: {EXPIRED_MESSAGE}"))),
+        Ok(O::Cancelled) => Some((false, format!("✗ {server_name}: Sign-in was cancelled. Press i to try again."))),
         Ok(O::SetupRequired(_)) => None,
-        Err(_) => Some((false, format!("{server_name}: That sign-in didn't work. Press i to try again."))),
+        Err(_) => Some((false, format!("✗ {server_name}: That sign-in didn't work. Press i to try again."))),
     }
 }
 
