@@ -1042,12 +1042,14 @@ pub async fn run(
             .and_then(|ui| ui.get("mouse_capture"))
             .and_then(|v| v.as_str());
         let sink = crate::clipboard::osc52_sink_active();
+        // ssh forwards TERM but not TMUX or ZELLIJ, so a tmux-* or screen-* TERM is the only trace of a local multiplexer
+        let term = std::env::var("TERM").ok();
         let decide = |screen_minimal: bool| {
             mouse_capture::decide_capture(
                 &mouse_capture::CaptureEnv {
                     grok_mouse_capture: env_value.as_deref(),
                     is_ssh: ctx.is_ssh,
-                    multiplexer: mouse_capture::multiplexer_present(ctx.multiplexer),
+                    multiplexer: mouse_capture::multiplexer_present(ctx.multiplexer, term.as_deref()),
                     screen_minimal,
                 },
                 config_value,

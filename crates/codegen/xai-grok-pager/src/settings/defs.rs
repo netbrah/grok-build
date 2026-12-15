@@ -1147,7 +1147,7 @@ pub fn default_settings() -> Vec<SettingMeta> {
             category: SettingCategory::Mouse,
             owner: SettingOwner::Shell,
             label: "Text selection",
-            description: "How long in-app selection stays on screen and what double-click does (fold vs. select & copy a word). For your terminal or multiplexer's own selection, hold Shift while dragging (native copy).",
+            description: native_selection_description(crate::terminal::terminal_context().effective_brand(), cfg!(target_os = "macos")),
             keywords: &[
                 "selection",
                 "drag",
@@ -1619,4 +1619,65 @@ pub fn default_settings() -> Vec<SettingMeta> {
             hidden_in_minimal: false,
         },
     ]
+}
+
+/// The text of the "Text selection" setting. Its last sentence names the modifier that bypasses mouse reporting, which
+/// differs per terminal (formal's ssh-copy report, section 3): Shift-drag is wrong for iTerm2 and Terminal.app.
+pub(crate) fn native_selection_description(
+    brand: crate::terminal::TerminalName,
+    mac_host: bool,
+) -> &'static str {
+    let _ = (brand, mac_host);
+    concat!("How long in-app selection stays on screen and what double-click does (fold vs. select & copy a word). For your terminal or multiplexer's own selection, ", "hold Shift while dragging (native copy).")
+}
+
+#[cfg(test)]
+mod native_selection_description_tests {
+    use super::native_selection_description as desc;
+    use crate::terminal::TerminalName as T;
+
+    #[test]
+    fn iterm2_says_option_not_shift() {
+        let d = desc(T::Iterm2, true);
+        assert!(d.contains("Option"), "{d}");
+        assert!(!d.contains("Shift"), "{d}");
+    }
+
+    #[test]
+    fn terminal_app_says_fn_not_shift() {
+        let d = desc(T::AppleTerminal, true);
+        assert!(d.contains("hold fn"), "{d}");
+        assert!(!d.contains("Shift"), "{d}");
+    }
+
+    #[test]
+    fn vscode_on_a_mac_has_no_default_modifier_so_it_points_at_ctrl_r() {
+        let d = desc(T::VsCode, true);
+        assert!(d.contains("Ctrl+R"), "{d}");
+        assert!(!d.contains("Shift"), "{d}");
+    }
+
+    #[test]
+    fn terminals_that_bypass_with_shift_still_say_shift() {
+        for brand in [T::Ghostty, T::WezTerm, T::Kitty, T::Alacritty, T::WindowsTerminal, T::JetBrains, T::Unknown] {
+            assert!(desc(brand, true).contains("hold Shift"), "{brand:?}");
+        }
+        assert!(desc(T::VsCode, false).contains("hold Shift"), "VS Code off macOS bypasses with Shift");
+    }
+
+    #[test]
+    fn every_variant_keeps_the_common_lead_and_a_native_copy_clause() {
+        for brand in [T::Iterm2, T::AppleTerminal, T::VsCode, T::Ghostty, T::Unknown] {
+            let d = desc(brand, true);
+            assert!(d.starts_with("How long in-app selection stays on screen"), "{brand:?}");
+            assert!(d.contains("native"), "{brand:?}");
+        }
+    }
+
+    #[test]
+    fn the_registered_setting_uses_the_hint_for_this_terminal() {
+        let meta = super::default_settings().into_iter().find(|m| m.key == "keep_text_selection").unwrap();
+        let expected = desc(crate::terminal::terminal_context().effective_brand(), cfg!(target_os = "macos"));
+        assert_eq!(meta.description, expected);
+    }
 }
