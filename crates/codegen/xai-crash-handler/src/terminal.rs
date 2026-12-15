@@ -14,6 +14,7 @@
 //   ?1000   Normal mouse tracking (X11 press/release)        EnableMouseCapture
 //   ?1002   Button-event mouse tracking (cell-motion held)   EnableMouseCapture
 //   ?1003   All-motion mouse tracking (any movement)         EnableMouseCapture
+//   ?1007   Alternate scroll (wheel -> arrows), only when active  ALTERNATE_SCROLL_ENABLE
 //   ?1015   RXVT extended mouse reporting (coords >223)      EnableMouseCapture
 //   ?1006   SGR extended mouse reporting format (preferred)  EnableMouseCapture
 //   ?2004   Bracketed paste mode                             EnableBracketedPaste
@@ -38,26 +39,71 @@ pub const MOUSE_TRACKING_RESET: &[u8] = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[
 pub const MOUSE_PASTE_RESET: &[u8] =
     b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1006l\x1b[?2004l";
 
+/// Enable xterm alternate scroll mode (DECSET 1007): the terminal turns wheel notches into Up/Down arrow keys on the alternate screen.
+pub const ALTERNATE_SCROLL_ENABLE: &[u8] = b"\x1b[?1007h";
+
+/// Disable xterm alternate scroll mode (DECRST 1007).
+pub const ALTERNATE_SCROLL_DISABLE: &[u8] = b"\x1b[?1007l";
+
+/// Set while this process has DECSET 1007 enabled. Teardown writes ?1007l only then, so every run that never
+/// enables it (local, minimal, forced capture) keeps byte-identical restore output. Atomic, so the signal handler may read it.
+static ALTERNATE_SCROLL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record that DECSET 1007 was enabled (true) or disabled (false).
+pub fn set_alternate_scroll_active(active: bool) {
+    ALTERNATE_SCROLL_ACTIVE.store(active, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether DECSET 1007 is currently enabled by this process.
+pub fn alternate_scroll_active() -> bool {
+    ALTERNATE_SCROLL_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// [MOUSE_PASTE_RESET] with ?1007l prepended when alternate scroll is active; unchanged bytes otherwise.
+pub fn mouse_paste_reset_for(alternate_scroll_active: bool) -> std::borrow::Cow<'static, [u8]> {
+    if !alternate_scroll_active {
+        return std::borrow::Cow::Borrowed(MOUSE_PASTE_RESET);
+    }
+    let mut bytes = ALTERNATE_SCROLL_DISABLE.to_vec();
+    bytes.extend_from_slice(MOUSE_PASTE_RESET);
+    std::borrow::Cow::Owned(bytes)
+}
+
 /// Full escape sequence to restore the terminal to a sane state.
 /// The kitty CSI-u pop precedes `?1049l` per spec (the protocol stack is per-screen).
 pub const RESTORE_SEQ: &[u8] =
     b"\x1b[?2026l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[<u\x1b[?1049l";
 
+/// [RESTORE_SEQ] with ?1007l after ?1006l, for a process that enabled alternate scroll.
+pub const RESTORE_SEQ_ALTERNATE_SCROLL: &[u8] =
+    b"\x1b[?2026l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1006l\x1b[?1007l\x1b[?2004l\x1b[?1004l\x1b[<u\x1b[?1049l";
+
+/// The restore sequence for the given alternate-scroll state.
+pub fn restore_seq_for(alternate_scroll_active: bool) -> &'static [u8] {
+    if alternate_scroll_active {
+        RESTORE_SEQ_ALTERNATE_SCROLL
+    } else {
+        RESTORE_SEQ
+    }
+}
+
 /// Write terminal restore sequences to stderr using raw `libc::write`.
 /// Async-signal-safe: only `write(2)` on fd 2. Called from the signal handler after the crash blob.
 #[cfg(unix)]
 pub fn restore_in_signal_handler() {
+    let seq = restore_seq_for(alternate_scroll_active());
     unsafe {
         libc::write(
             2, // stderr
-            RESTORE_SEQ.as_ptr() as *const libc::c_void,
-            RESTORE_SEQ.len(),
+            seq.as_ptr() as *const libc::c_void,
+            seq.len(),
         );
     }
 }
 
 #[cfg(windows)]
 pub fn restore_in_signal_handler() {
+    let seq = restore_seq_for(alternate_scroll_active());
     unsafe {
         let stderr = windows_sys::Win32::System::Console::GetStdHandle(
             windows_sys::Win32::System::Console::STD_ERROR_HANDLE,
@@ -66,8 +112,8 @@ pub fn restore_in_signal_handler() {
             let mut written: u32 = 0;
             windows_sys::Win32::Storage::FileSystem::WriteFile(
                 stderr,
-                RESTORE_SEQ.as_ptr(),
-                RESTORE_SEQ.len() as u32,
+                seq.as_ptr(),
+                seq.len() as u32,
                 &mut written,
                 std::ptr::null_mut(),
             );
@@ -94,6 +140,25 @@ mod tests {
                     std::str::from_utf8(needle).unwrap_or("<binary>")
                 )
             })
+    }
+
+    #[test]
+    fn inactive_alternate_scroll_leaves_every_restore_byte_unchanged() {
+        assert!(!alternate_scroll_active());
+        assert_eq!(restore_seq_for(false), RESTORE_SEQ);
+        assert_eq!(&*mouse_paste_reset_for(false), MOUSE_PASTE_RESET);
+        assert!(!String::from_utf8_lossy(RESTORE_SEQ).contains("1007"));
+        assert!(!String::from_utf8_lossy(MOUSE_PASTE_RESET).contains("1007"));
+    }
+
+    #[test]
+    fn active_alternate_scroll_adds_only_the_1007_reset_before_leaving_the_alt_screen() {
+        let with = String::from_utf8_lossy(restore_seq_for(true)).into_owned();
+        assert_eq!(with.replace("\x1b[?1007l", ""), String::from_utf8_lossy(RESTORE_SEQ));
+        assert!(with.find("\x1b[?1007l").unwrap() < with.find("\x1b[?1049l").unwrap());
+        let reset = mouse_paste_reset_for(true);
+        assert!(reset.starts_with(ALTERNATE_SCROLL_DISABLE));
+        assert!(reset.ends_with(MOUSE_PASTE_RESET));
     }
 
     #[test]

@@ -45,6 +45,8 @@ const ALT_1049: u32 = 1 << 12;
 /// Cursor hidden; mode `?25` is tracked INVERTED.
 /// DECTCEM's set side (`?25h`) shows the cursor, so the latched (needs-repair) state is having seen `?25l` without a later `?25h`.
 const CURSOR_HIDDEN: u32 = 1 << 13;
+/// Alternate scroll mode (wheel -> arrow keys in alt screen), ?1007.
+const ALT_SCROLL_1007: u32 = 1 << 14;
 
 /// Mouse/paste/focus disables in the relative order pinned by `xai_crash_handler::terminal::RESTORE_SEQ`'s ordering tests.
 const DISABLE_ORDER: &[(u32, &[u8])] = &[
@@ -55,6 +57,7 @@ const DISABLE_ORDER: &[(u32, &[u8])] = &[
     (MOUSE_1015, b"\x1b[?1015l"),
     (MOUSE_1016, b"\x1b[?1016l"),
     (MOUSE_1006, b"\x1b[?1006l"),
+    (ALT_SCROLL_1007, b"\x1b[?1007l"),
     (PASTE_2004, b"\x1b[?2004l"),
     (FOCUS_1004, b"\x1b[?1004l"),
 ];
@@ -70,6 +73,7 @@ fn mode_bit(mode: u32) -> Option<u32> {
         1004 => FOCUS_1004,
         1005 => MOUSE_1005,
         1006 => MOUSE_1006,
+        1007 => ALT_SCROLL_1007,
         1015 => MOUSE_1015,
         1016 => MOUSE_1016,
         1047 => ALT_1047,
@@ -403,6 +407,13 @@ mod tests {
     fn legacy_alt_screens_are_tracked() {
         assert_eq!(restore_for(&[b"\x1b[?47h"]), b"\x1b[?47l");
         assert_eq!(restore_for(&[b"\x1b[?1047h"]), b"\x1b[?1047l");
+    }
+
+    #[test]
+    fn alternate_scroll_1007_is_tracked_and_cleared() {
+        assert_eq!(restore_for(&[b"\x1b[?1007h"]), b"\x1b[?1007l");
+        assert!(restore_for(&[b"\x1b[?1007h", b"\x1b[?1007l"]).is_empty());
+        assert!(restore_for(&[b"\x1b[?1049h"]).windows(8).all(|w| w != b"\x1b[?1007l"));
     }
 
     #[test]
