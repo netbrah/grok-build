@@ -5097,7 +5097,8 @@ impl AppView {
             let ctx = crate::terminal::terminal_context();
             crate::diagnostics::ssh_wrap_hint(
                 ctx.is_ssh,
-                crate::diagnostics::probes::osc52_sink_active(),
+                crate::diagnostics::probes::osc52_sink_active()
+                    || ctx.effective_brand().supports_osc52_clipboard(),
                 ctx.is_official_vscode_remote,
             )
             .is_some()

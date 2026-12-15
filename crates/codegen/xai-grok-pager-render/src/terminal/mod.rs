@@ -137,6 +137,7 @@ impl TerminalName {
     }
 
     /// Host applies OSC 52 writes to the system pasteboard (fail closed).
+    /// iTerm2 is excluded: its clipboard access is off by default, so a copy over SSH is unverified until the user enables it.
     pub fn supports_osc52_clipboard(self) -> bool {
         matches!(
             self,
@@ -147,7 +148,6 @@ impl TerminalName {
                 | Self::Foot
                 | Self::Rio
                 | Self::WindowsTerminal
-                | Self::Iterm2
                 | Self::VsCode
                 | Self::Cursor
                 | Self::Windsurf
@@ -545,6 +545,22 @@ impl TerminalContext {
         xtversion_reply
             .and_then(xtversion::brand_from_reply)
             .unwrap_or(TerminalName::Unknown)
+    }
+
+    /// Multiplexer for capability decisions: the env-detected one, else a Zellij XTVERSION reply (Zellij(<version>)).
+    /// Zellij sets no env marker that survives an SSH hop, but it answers XTVERSION itself.
+    pub fn effective_multiplexer(&self) -> MultiplexerKind {
+        self.effective_multiplexer_with(xtversion::detected())
+    }
+
+    /// Pure form of [Self::effective_multiplexer] with the XTVERSION reply injected.
+    pub fn effective_multiplexer_with(&self, xtversion_reply: Option<&str>) -> MultiplexerKind {
+        if self.multiplexer != MultiplexerKind::Undetected {
+            return self.multiplexer;
+        }
+        xtversion_reply
+            .and_then(xtversion::multiplexer_from_reply)
+            .unwrap_or(MultiplexerKind::Undetected)
     }
 
     /// The best available terminal version and the source that reported it.

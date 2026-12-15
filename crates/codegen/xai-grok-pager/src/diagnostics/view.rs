@@ -126,7 +126,8 @@ pub fn view(snapshot: DiagnosticSnapshot<'_>) -> DiagnosticReport {
     findings.extend(
         super::ssh_wrap_hint(
             ctx.is_ssh,
-            snapshot.clipboard.osc52_sink_active,
+            snapshot.clipboard.osc52_sink_active
+                || effective_brand(&snapshot).supports_osc52_clipboard(),
             ctx.is_official_vscode_remote,
         )
         .and_then(recommendation),

@@ -820,15 +820,11 @@ fn unknown_brand_over_ssh_names_both_iterm2_setting_and_terminal_app_limit() {
 }
 
 #[test]
-fn xtversion_identified_iterm2_over_ssh_is_confirmed_and_keeps_the_setting_note() {
+fn xtversion_identified_iterm2_over_ssh_stays_unverified_and_keeps_the_setting_note() {
     let report = ssh_report(TerminalName::Unknown, Some("iTerm2 3.5.11"));
     assert_eq!(
-        report.facts.clipboard.delivery,
-        crate::clipboard::ClipboardDelivery::Confirmed
-    );
-    assert_eq!(
         report.facts.clipboard.osc52_capability,
-        crate::clipboard::Osc52Capability::Supported
+        crate::clipboard::Osc52Capability::Unknown
     );
     assert!(finding_with(&report, crate::diagnostics::ITERM2_CLIPBOARD_PERMISSION_ID).is_some());
     assert!(finding_with(&report, crate::diagnostics::TERMINAL_APP_OSC52_ID).is_none());
@@ -850,4 +846,19 @@ fn known_osc52_brand_over_ssh_gets_neither_unknown_brand_caveat() {
     let report = ssh_report(TerminalName::Ghostty, None);
     assert!(finding_with(&report, crate::diagnostics::ITERM2_CLIPBOARD_PERMISSION_ID).is_none());
     assert!(finding_with(&report, crate::diagnostics::TERMINAL_APP_OSC52_ID).is_none());
+}
+
+fn has_wrap_hint(report: &DiagnosticReport) -> bool {
+    report
+        .findings
+        .iter()
+        .any(|finding| finding.id.to_string().contains("ssh-wrap"))
+}
+
+#[test]
+fn ssh_wrap_hint_follows_confirmed_copy_delivery() {
+    assert!(has_wrap_hint(&ssh_report(TerminalName::Unknown, None)));
+    assert!(has_wrap_hint(&ssh_report(TerminalName::Unknown, Some("iTerm2 3.5.11"))));
+    assert!(!has_wrap_hint(&ssh_report(TerminalName::Unknown, Some("kitty(0.35.2)"))));
+    assert!(!has_wrap_hint(&ssh_report(TerminalName::Ghostty, None)));
 }

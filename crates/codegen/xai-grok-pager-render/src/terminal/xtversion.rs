@@ -58,6 +58,13 @@ pub(crate) fn brand_from_reply(reply: &str) -> Option<super::TerminalName> {
     }
 }
 
+/// A reply starting with Zellij( marks a multiplexer that sits between grok and the real terminal.
+pub(crate) fn multiplexer_from_reply(reply: &str) -> Option<super::MultiplexerKind> {
+    reply
+        .starts_with("Zellij(")
+        .then_some(super::MultiplexerKind::Zellij)
+}
+
 /// True when the query was sent and no reply has been recorded yet; the event loop arms its response filter on this.
 pub fn reply_pending() -> bool {
     QUERY_SENT.load(Ordering::Relaxed) && XTVERSION.get().is_none()
