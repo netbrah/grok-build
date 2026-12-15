@@ -1515,3 +1515,75 @@ fn the_address_cleaner_is_public_so_another_screen_can_share_it() {
         "http://127.0.0.1:9/callback?code=ab"
     );
 }
+
+#[test]
+fn the_command_line_keeps_the_stem_of_each_shared_line_and_swaps_the_ending() {
+    use xai_grok_mcp::oauth_login::copy;
+    assert_eq!(
+        copy::STEP_1_CLI,
+        "1. Open the link below and sign in (it may already be open)."
+    );
+    assert_eq!(
+        copy::STEP_1,
+        "1. Sign in using the browser window that opened."
+    );
+    assert_eq!(
+        copy::EXPIRED_CLI,
+        "That took too long. Run the command again."
+    );
+    assert_eq!(
+        copy::FAILED_CLI,
+        "That sign-in didn't work. Run the command again."
+    );
+    assert_eq!(
+        copy::STALE_CLI,
+        "This link is from an older attempt. Run the command again."
+    );
+    for (screen, cli) in [
+        (copy::EXPIRED, copy::EXPIRED_CLI),
+        (copy::FAILED, copy::FAILED_CLI),
+        (copy::STALE, copy::STALE_CLI),
+    ] {
+        let stem = screen.split(". ").next().unwrap();
+        assert!(cli.starts_with(stem), "{cli:?} keeps {stem:?}");
+        assert!(!cli.contains("Press"), "{cli:?}");
+        assert!(cli.chars().count() + 2 <= 80, "{cli:?}");
+    }
+    assert_eq!(
+        copy::submit_error_cli(&SubmitError::Expired),
+        copy::EXPIRED_CLI
+    );
+    assert_eq!(
+        copy::submit_error_cli(&SubmitError::PreviouslyFailed),
+        copy::FAILED_CLI
+    );
+    assert_eq!(
+        copy::submit_error_cli(&SubmitError::StateMismatch),
+        copy::STALE_CLI
+    );
+    assert_eq!(
+        copy::outcome_line_cli(&LoginOutcome::Expired),
+        copy::EXPIRED_CLI
+    );
+    assert_eq!(
+        copy::outcome_line_cli(&LoginOutcome::ExchangeFailed("x".into())),
+        copy::FAILED_CLI
+    );
+    assert_eq!(
+        copy::paste_error_cli(&PasteError::WrongPort {
+            got: 9,
+            expected_port: 1
+        })
+        .as_deref(),
+        Some(copy::STALE_CLI)
+    );
+    assert_eq!(
+        copy::paste_error_cli(&PasteError::OAuthError("bad".into())).as_deref(),
+        Some(copy::FAILED_CLI)
+    );
+    // The screen's lines are untouched.
+    assert_eq!(
+        copy::submit_error_in_tui(&SubmitError::Expired),
+        copy::EXPIRED
+    );
+}

@@ -376,6 +376,107 @@ async fn a_forced_login_still_waits_for_the_cross_process_lock() {
     let _ = forced.await;
 }
 
+/// A login that is still waiting for the cross-process lock has no registered attempt, so a forced
+/// login cannot stop it by cancelling. It must still lose to the forced one when the lock frees.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_login_waiting_for_the_lock_gives_way_to_a_forced_login_started_after_it() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let lock_path = auth_lock_path(&tui.name).expect("a lock path");
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    {
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    }
+
+    let (port_a, port_b) = (free_port(), free_port());
+    let first = tui.login(port_a, false);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let forced = tui.login(port_b, true);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    drop(held);
+
+    let ev = next_event(&mut events, Duration::from_secs(10))
+        .await
+        .expect("a login starts once the lock is free");
+    assert_eq!(ev.port, port_b, "the forced login is the one that runs");
+    let first_result = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("the older waiting login ended while the forced one is still open")
+        .unwrap();
+    assert_eq!(first_result, Err(LoginOutcome::Cancelled));
+    assert!(
+        next_event(&mut events, Duration::from_millis(500))
+            .await
+            .is_none(),
+        "the older login never reached its browser step"
+    );
+    assert!(oauth_login::cancel_login(&tui.name).await);
+    let _ = forced.await;
+}
+
+/// Two forced logins in one process: the second one's bump lands before the first has read the
+/// epoch it was started under. The first must still be the superseded one.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn the_first_of_two_forced_logins_is_superseded_even_when_the_second_bumps_before_it_reads() {
+    let (_env, mut events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let lock_path = auth_lock_path(&tui.name).expect("a lock path");
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    {
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    }
+
+    let (port_a, port_b) = (free_port(), free_port());
+    // Both forced logins bump the epoch and then queue for the in-flight table.
+    let in_flight = IN_FLIGHT_AUTH.lock().await;
+    let first = tui.login(port_a, true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let second = tui.login(port_b, true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(in_flight);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    drop(held);
+
+    let ev = next_event(&mut events, Duration::from_secs(10))
+        .await
+        .expect("a login starts once the lock is free");
+    assert_eq!(
+        ev.port, port_b,
+        "the second forced login is the one that runs"
+    );
+    let first_result = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("the first forced login ended while the second is still open")
+        .unwrap();
+    assert_eq!(first_result, Err(LoginOutcome::Cancelled));
+    assert!(
+        next_event(&mut events, Duration::from_millis(500))
+            .await
+            .is_none(),
+        "the first forced login never reached its browser step"
+    );
+    assert!(oauth_login::cancel_login(&tui.name).await);
+    let _ = second.await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn a_forced_login_does_not_refresh_again_after_the_caller_already_tried() {
