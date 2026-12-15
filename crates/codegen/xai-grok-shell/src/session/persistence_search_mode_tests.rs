@@ -138,20 +138,27 @@ fn server_codex() -> PersistedSearchRoute {
 
 /// The route the resume path hands the check: read from a stored summary.
 fn resumed_route_of(stored: serde_json::Value) -> Option<PersistedSearchRoute> {
-    serde_json::from_value::<Summary>(stored).unwrap().search_route
+    serde_json::from_value::<Summary>(stored)
+        .unwrap()
+        .search_route
 }
 
 #[test]
 fn resume_flip_warns_exactly_once() {
     let mut stored = serde_json::to_value(search_route_summary()).unwrap();
-    stored["search_route"] = serde_json::json!({"tool_search_mode": "client", "responses_dialect": "codex"});
+    stored["search_route"] =
+        serde_json::json!({"tool_search_mode": "client", "responses_dialect": "codex"});
     let mut check = ResumedSearchRouteCheck::new(resumed_route_of(stored));
     let warns = warns_during(|| {
         check.observe(server_codex());
         check.observe(server_codex());
         check.observe(client_codex());
     });
-    assert_eq!(warns.len(), 1, "SMR_RESUME_WARN: one warn per resume on a flip: {warns:?}");
+    assert_eq!(
+        warns.len(),
+        1,
+        "SMR_RESUME_WARN: one warn per resume on a flip: {warns:?}"
+    );
 }
 
 #[test]
@@ -164,7 +171,11 @@ fn resume_dialect_flip_warns_exactly_once() {
         ));
         check.observe(server_codex());
     });
-    assert_eq!(warns.len(), 1, "SMR_RESUME_WARN: a dialect change is a flip: {warns:?}");
+    assert_eq!(
+        warns.len(),
+        1,
+        "SMR_RESUME_WARN: a dialect change is a flip: {warns:?}"
+    );
 }
 
 #[test]
@@ -176,7 +187,10 @@ fn resume_with_unknown_route_stays_silent() {
         check.observe(server_codex());
         check.observe(client_codex());
     });
-    assert!(warns.is_empty(), "unknown route must stay silent: {warns:?}");
+    assert!(
+        warns.is_empty(),
+        "unknown route must stay silent: {warns:?}"
+    );
 }
 
 #[test]
@@ -186,5 +200,8 @@ fn resume_on_the_same_route_stays_silent() {
         check.observe(server_codex());
         check.observe(client_codex());
     });
-    assert!(warns.is_empty(), "same route on resume must stay silent: {warns:?}");
+    assert!(
+        warns.is_empty(),
+        "same route on resume must stay silent: {warns:?}"
+    );
 }

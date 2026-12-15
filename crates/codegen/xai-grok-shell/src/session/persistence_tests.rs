@@ -48,6 +48,7 @@ fn test_actor_inner(
             legacy_sync_generation: None,
             unpersisted_native_form_latch: None,
             persisted_search_route: None,
+            resumed_search_route_check: ResumedSearchRouteCheck::default(),
             info,
             storage,
             pending_notification: None,
