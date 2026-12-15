@@ -1,12 +1,12 @@
 //! Negative control for `oauth_extra_ca_trusted.rs`: the same private-root TLS servers, but `GROK_EXTRA_CA_BUNDLE` is unset.
 //! Nothing may complete a handshake, so the servers must see no request and no credential.
 
-mod common;
+mod tls_server;
 
 use std::sync::atomic::Ordering;
 
-use common::{make_http_server, seed_expired_token, session_ctx, spawn_tls_oauth_server};
 use serial_test::serial;
+use tls_server::{make_http_server, seed_expired_token, session_ctx, spawn_tls_oauth_server};
 use xai_grok_mcp::servers::{McpOauthDiscovery, start_mcp_server};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -71,4 +71,27 @@ async fn without_the_bundle_reauth_never_reaches_the_server() {
 
     assert!(!client.try_reauth_from_disk().await);
     assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn without_the_bundle_browser_login_never_reaches_the_server() {
+    xai_grok_mcp::isolate_grok_home_for_tests();
+    let server = spawn_tls_oauth_server(false);
+    let mut opts = xai_grok_mcp::oauth_login::LoginOpts::default();
+    opts.timeout = std::time::Duration::from_millis(500);
+    opts.opener = Some(std::sync::Arc::new(|_| Ok(())));
+
+    let outcome =
+        xai_grok_mcp::oauth::login_mcp_server("login-no-ca", &server.url, None, opts).await;
+
+    assert!(
+        matches!(
+            outcome,
+            xai_grok_mcp::oauth_login::LoginOutcome::SetupFailed(_)
+        ),
+        "an untrusted TLS server must fail closed at setup: {outcome:?}"
+    );
+    assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(server.metadata_hits.load(Ordering::SeqCst), 0);
 }

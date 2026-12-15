@@ -1705,3 +1705,77 @@ fn write_atomically_replaces_unreadable_slot_leaf() {
     write_atomically(&path, "healed", Some(0o600)).expect("replace unreadable leaf");
     assert_eq!("healed", std::fs::read_to_string(&path).expect("healed"));
 }
+
+#[test]
+fn a_gate_that_declines_leaves_nothing_and_removes_the_temp_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("creds.json");
+    std::fs::write(&path, "old").expect("seed");
+
+    let err = write_user_file_atomically_gated(&path, "new", Some(0o600), |_rename| {
+        Err(std::io::Error::other("declined"))
+    })
+    .expect_err("the gate declined");
+    assert_eq!("declined", err.to_string());
+    assert_eq!("old", std::fs::read_to_string(&path).expect("read"));
+    assert_eq!(
+        1,
+        std::fs::read_dir(dir.path()).expect("dir").count(),
+        "the temp file is removed"
+    );
+}
+
+#[test]
+fn a_gate_that_says_ok_without_publishing_is_an_error_and_removes_the_temp_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("creds.json");
+    std::fs::write(&path, "old").expect("seed");
+
+    let err = write_user_file_atomically_gated(&path, "new", Some(0o600), |_rename| Ok(()))
+        .expect_err("a write that never landed must not report success");
+    assert_eq!(std::io::ErrorKind::Other, err.kind());
+    assert_eq!("old", std::fs::read_to_string(&path).expect("read"));
+    assert_eq!(
+        1,
+        std::fs::read_dir(dir.path()).expect("dir").count(),
+        "the temp file is removed"
+    );
+}
+
+#[test]
+fn a_gate_that_swallows_a_failed_publish_is_an_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("creds.json");
+    std::fs::write(&path, "old").expect("seed");
+
+    let result = write_user_file_atomically_gated(&path, "new", Some(0o600), |rename| {
+        let _ = std::fs::remove_file(
+            std::fs::read_dir(dir.path())
+                .expect("dir")
+                .map(|e| e.expect("entry").path())
+                .find(|p| p != &path)
+                .expect("the temp file"),
+        );
+        let _ = rename();
+        Ok(())
+    });
+    assert!(result.is_err(), "the rename failed and the gate hid it");
+    assert_eq!("old", std::fs::read_to_string(&path).expect("read"));
+}
+
+#[test]
+fn a_gate_that_renames_lands_the_contents() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("creds.json");
+    let seen_temp = std::cell::Cell::new(false);
+
+    write_user_file_atomically_gated(&path, "new", Some(0o600), |rename| {
+        seen_temp.set(std::fs::read_dir(dir.path()).expect("dir").count() == 1);
+        assert!(!path.exists(), "nothing is published before the gate runs");
+        rename()
+    })
+    .expect("write");
+    assert!(seen_temp.get(), "the temp file existed when the gate ran");
+    assert_eq!("new", std::fs::read_to_string(&path).expect("read"));
+    assert_eq!(1, std::fs::read_dir(dir.path()).expect("dir").count());
+}

@@ -5765,3 +5765,35 @@ async fn completed_tool_call_sends_no_cancellation() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(cancellations(&received).is_empty());
 }
+
+#[test]
+fn reauth_failures_read_as_plain_reasons() {
+    use super::ReauthFailure;
+    assert_eq!(
+        ReauthFailure::from_login(crate::oauth_login::LoginOutcome::Cancelled).to_string(),
+        "Sign-in was stopped."
+    );
+    for failure in [
+        ReauthFailure::Unsupported,
+        ReauthFailure::Transient,
+        ReauthFailure::NotReady,
+    ] {
+        let text = failure.to_string();
+        assert!(!text.is_empty() && !text.contains('\n'), "{text:?}");
+        assert!(!text.to_lowercase().contains("oauth"), "{text:?}");
+    }
+}
+
+#[test]
+fn a_failed_sign_in_reaches_callers_as_a_typed_outcome_not_text() {
+    use crate::oauth_login::{LoginOutcome, copy};
+    let failure = super::ReauthFailure::from_login(LoginOutcome::Cancelled);
+    assert_eq!(failure.login_outcome(), Some(&LoginOutcome::Cancelled));
+    assert_eq!(failure.to_string(), copy::CANCELLED);
+    let denied = super::ReauthFailure::from_login(LoginOutcome::Denied("x".into()));
+    assert_eq!(
+        denied.login_outcome(),
+        Some(&LoginOutcome::Denied("x".into()))
+    );
+    assert_eq!(super::ReauthFailure::Transient.login_outcome(), None);
+}
