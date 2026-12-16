@@ -13,9 +13,10 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
 };
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use super::copy_mode_input::{InputParser, Token};
 use super::event_loop::{TimedInputEvent, drain_immediate};
 use super::{PagerTerminal, ScreenMode};
 use crate::app::app_view::AppView;
@@ -87,8 +88,17 @@ fn fence_keeps(timed: &TimedInputEvent) -> bool {
 pub(crate) const PARK_FAILED_FENCE_WINDOW: Duration = Duration::from_secs(2);
 /// How long the exit fence drops Ctrl+C and mouse reports on a local Windows console, whose cursor query has no round trip.
 pub(crate) const WINDOWS_CONSOLE_FENCE_WINDOW: Duration = Duration::from_millis(300);
-/// Replies a probe reads and drops before it gives up on seeing its own.
+/// Cursor replies a probe reads and drops before it gives up on seeing its own.
 const MAX_STALE_CURSOR_REPLIES: usize = 4;
+/// How long a probe waits for its own reply (as long as crossterm's `position()` would).
+const CURSOR_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// After a probe that did not see its reply: how long it keeps reading leftover replies (its own late one among them).
+const LEFTOVER_REPLY_GRACE: Duration = Duration::from_millis(100);
+/// A gap this long with no input ends that read early, and bounds the wait for the rest of a sequence cut off mid-way.
+const LEFTOVER_REPLY_QUIET: Duration = Duration::from_millis(25);
+/// Consecutive probes put their marker on different cells of the top row, so a late reply to one never names the next one's.
+const PROBE_MARKERS: usize = 4;
+static NEXT_PROBE_MARKER: AtomicUsize = AtomicUsize::new(0);
 
 /// How the exit proves that input typed into the copy view has all been read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,73 +135,150 @@ pub(crate) fn apply_exit_fence(
         .collect()
 }
 
-/// The terminal side of a cursor-position probe.
+/// Why a probe did not see its own reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeMiss {
+    /// The terminal size is unknown, so there is no marker cell.
+    NoTerminal,
+    /// The query could not be written in time.
+    Unwritten,
+    /// More older replies than [`MAX_STALE_CURSOR_REPLIES`] arrived first.
+    TooManyStale,
+    /// Nothing more arrived before the probe's deadline.
+    TimedOut,
+}
+
+/// The fence an exit keeps after its probe. A probe that gave up without its reply proved nothing about the input,
+/// so the exit falls back to the drop window a failed park gets. A timeout keeps the fence as it is for now.
+pub(crate) fn fence_after_probe(fence: ExitFence, probe: &Result<usize, ProbeMiss>) -> ExitFence {
+    match probe {
+        Err(ProbeMiss::NoTerminal | ProbeMiss::TooManyStale) => {
+            ExitFence::DropWindow(PARK_FAILED_FENCE_WINDOW)
+        }
+        Ok(_) | Err(ProbeMiss::Unwritten | ProbeMiss::TimedOut) => fence,
+    }
+}
+
+/// The terminal side of a cursor-position probe, at the byte level: the probe reads the input itself.
 pub(crate) trait CursorProbeIo {
     /// Columns and rows, if known.
     fn size(&mut self) -> Option<(u16, u16)>;
-    fn write(&mut self, seq: &str);
-    /// Write a cursor query and return the oldest reply crossterm holds, which may answer an earlier query.
-    fn query(&mut self) -> std::io::Result<(u16, u16)>;
-    /// Wait for one reply without writing a query.
-    fn take_reply(&mut self) -> std::io::Result<(u16, u16)>;
+    /// Write to the terminal before `deadline`; `false` if it was not written in full.
+    fn write(&mut self, bytes: &[u8], deadline: Instant) -> bool;
+    /// The next input byte, or `None` once `deadline` passes.
+    fn read_byte(&mut self, deadline: Instant) -> Option<u8>;
 }
 
-/// Query the cursor at a marker cell until a reply names it. Only a reply to a query written after the move can, so an
-/// older reply still queued (a timed-out query's late answer) is read and dropped instead of ending the wait. Each
-/// dropped reply leaves one of the probe's own in flight; those are read without a new query, so the next query finds
-/// nothing left over. `restore` puts the cursor back (entry: the inline viewport reads the real position next).
-/// `Ok` carries the number of older replies dropped.
-pub(crate) fn probe_cursor(io: &mut impl CursorProbeIo, restore: bool) -> std::io::Result<usize> {
+/// What a probe saw: `Ok` carries how many older replies it dropped; `input` is everything else it read, in order.
+#[derive(Debug)]
+pub(crate) struct CursorProbe {
+    pub(crate) result: Result<usize, ProbeMiss>,
+    pub(crate) input: Vec<Event>,
+}
+
+impl CursorProbe {
+    pub(crate) fn ok(&self) -> Option<usize> {
+        self.result.ok()
+    }
+
+    pub(crate) fn is_ok(&self) -> bool {
+        self.result.is_ok()
+    }
+
+    pub(crate) fn is_err(&self) -> bool {
+        self.result.is_err()
+    }
+}
+
+/// One cursor query at a marker cell, then read the input until a reply names the marker. Only a reply to this query
+/// can, so an older reply still in flight (a timed-out query's late answer) is read and dropped instead of ending the
+/// wait, and no second query is ever written. Every other byte read on the way was typed by the user; it comes back,
+/// decoded and in order, in `input`. A probe that gives up keeps reading briefly so its own late reply and other
+/// leftovers are not left for crossterm. `restore` puts the cursor back in the same write.
+pub(crate) fn probe_cursor(io: &mut impl CursorProbeIo, restore: bool) -> CursorProbe {
+    let mut probe = CursorProbe {
+        result: Err(ProbeMiss::NoTerminal),
+        input: Vec::new(),
+    };
     let Some((width, _)) = io.size() else {
-        return io.query().map(|_| 0);
+        return probe;
     };
-    // Top right: a cell the cursor rarely rests on, so an older reply is unlikely to name it.
-    let marker = (width.saturating_sub(1), 0);
-    let mut setup = String::new();
+    // Top right: cells the cursor rarely rests on, so an older reply is unlikely to name them.
+    let slot = NEXT_PROBE_MARKER.fetch_add(1, Ordering::Relaxed) % PROBE_MARKERS;
+    let marker = (width.saturating_sub(1 + slot as u16), 0);
+    let mut query = String::new();
     if restore {
-        let _ = crossterm::cursor::SavePosition.write_ansi(&mut setup);
+        let _ = crossterm::cursor::SavePosition.write_ansi(&mut query);
     }
-    let _ = crossterm::cursor::MoveTo(marker.0, marker.1).write_ansi(&mut setup);
-    io.write(&setup);
+    let _ = crossterm::cursor::MoveTo(marker.0, marker.1).write_ansi(&mut query);
+    query.push_str("\x1b[6n");
+    if restore {
+        let _ = crossterm::cursor::RestorePosition.write_ansi(&mut query);
+    }
+    let deadline = Instant::now() + CURSOR_PROBE_TIMEOUT;
+    if !io.write(query.as_bytes(), deadline) {
+        probe.result = Err(ProbeMiss::Unwritten);
+        return probe;
+    }
+    let mut parser = InputParser::default();
     let mut stale = 0;
-    let result = loop {
-        match io.query() {
-            Ok(reply) if reply == marker => break Ok(stale),
-            Ok(_) if stale < MAX_STALE_CURSOR_REPLIES => stale += 1,
-            Ok(_) => {
-                break Err(std::io::Error::other(
-                    "no cursor reply named the probe's marker",
-                ));
+    probe.result = loop {
+        let Some(byte) = io.read_byte(deadline) else {
+            break Err(ProbeMiss::TimedOut);
+        };
+        let mut answered = false;
+        for token in parser.push(byte) {
+            match token {
+                Token::Cursor(reply) if reply == marker && !answered => answered = true,
+                Token::Cursor(_) => stale += 1,
+                Token::Event(event) => probe.input.push(event),
             }
-            Err(error) => break Err(error),
+        }
+        if answered {
+            break Ok(stale);
+        }
+        if stale > MAX_STALE_CURSOR_REPLIES {
+            break Err(ProbeMiss::TooManyStale);
         }
     };
-    if result.is_ok() {
-        for _ in 0..stale {
-            if io.take_reply().is_err() {
-                break;
+    let grace_end = Instant::now() + LEFTOVER_REPLY_GRACE;
+    let gave_up = probe.result.is_err();
+    while gave_up || !parser.is_idle() {
+        let quiet = (Instant::now() + LEFTOVER_REPLY_QUIET).min(grace_end);
+        let Some(byte) = io.read_byte(quiet) else {
+            break;
+        };
+        for token in parser.push(byte) {
+            if let Token::Event(event) = token {
+                probe.input.push(event);
             }
         }
     }
-    if restore {
-        let mut back = String::new();
-        let _ = crossterm::cursor::RestorePosition.write_ansi(&mut back);
-        io.write(&back);
+    for token in parser.finish() {
+        if let Token::Event(event) = token {
+            probe.input.push(event);
+        }
     }
-    result
+    probe
 }
 
 /// The exit probe puts the cursor back where the restored alt screen left it, so it is not seen at the marker
 /// before the repaint.
 const EXIT_PROBE_RESTORES_CURSOR: bool = true;
 
-/// The real terminal: queries go through crossterm, which reads stdin itself, so the reader must be parked.
-struct TtyCursor;
+/// The real terminal: the probe writes on the TUI's own output path and reads the tty input crossterm reads, so the
+/// reader must be parked.
+struct TtyCursor {
+    input: crate::terminal::raw_input::RawTtyInput,
+}
 
 impl TtyCursor {
     /// Outside raw mode (tests, a torn-down terminal) there is no tty to probe.
-    fn available() -> bool {
-        crossterm::terminal::is_raw_mode_enabled().unwrap_or(false)
+    fn open() -> Option<Self> {
+        if !crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+            return None;
+        }
+        crate::terminal::raw_input::RawTtyInput::open().map(|input| Self { input })
     }
 }
 
@@ -200,55 +287,26 @@ impl CursorProbeIo for TtyCursor {
         crossterm::terminal::size().ok()
     }
 
-    fn write(&mut self, seq: &str) {
-        write_one(seq);
+    fn write(&mut self, bytes: &[u8], deadline: Instant) -> bool {
+        crate::terminal::raw_input::write_until(bytes, deadline)
     }
 
-    fn query(&mut self) -> std::io::Result<(u16, u16)> {
-        crossterm::cursor::position()
-    }
-
-    fn take_reply(&mut self) -> std::io::Result<(u16, u16)> {
-        take_reply_without_query()
+    fn read_byte(&mut self, deadline: Instant) -> Option<u8> {
+        self.input.read_byte_until(deadline)
     }
 }
 
-/// crossterm reads cursor replies only inside `position()`, which always writes a query first; pointing stdout at
-/// /dev/null for the call keeps that query from reaching the terminal. stdout stays locked, so no other print is lost.
-#[cfg(unix)]
-fn take_reply_without_query() -> std::io::Result<(u16, u16)> {
-    use std::io::Write as _;
-    use std::os::fd::AsRawFd as _;
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    lock.flush()?;
-    let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
-    // SAFETY: plain fd calls on fds this function owns or on fd 1, which stays open throughout.
-    let saved = unsafe { libc::dup(1) };
-    if saved < 0 {
-        return Err(std::io::Error::last_os_error());
+/// Events crossterm has already read and decoded; they are older than anything still unread on the tty.
+fn drain_crossterm(late: &mut Vec<TimedInputEvent>) {
+    while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
+        match crossterm::event::read() {
+            Ok(event) => late.push(TimedInputEvent {
+                event,
+                arrived_at: Instant::now(),
+            }),
+            Err(_) => break,
+        }
     }
-    // SAFETY: as above.
-    if unsafe { libc::dup2(null.as_raw_fd(), 1) } < 0 {
-        let error = std::io::Error::last_os_error();
-        // SAFETY: `saved` came from dup above.
-        unsafe { libc::close(saved) };
-        return Err(error);
-    }
-    let reply = crossterm::cursor::position();
-    let _ = lock.flush();
-    // SAFETY: `saved` is the original fd 1 from dup above.
-    unsafe {
-        libc::dup2(saved, 1);
-        libc::close(saved);
-    }
-    reply
-}
-
-/// The console answers `position()` from its buffer, so nothing is ever queued.
-#[cfg(not(unix))]
-fn take_reply_without_query() -> std::io::Result<(u16, u16)> {
-    crossterm::cursor::position()
 }
 
 /// Ctrl+/ and its legacy encodings: Ctrl+_ (also reported with Shift) and Ctrl+7 (the C0 0x1F byte).
@@ -366,10 +424,6 @@ pub(crate) fn enter(
     // Teardown and the crash handler must not leave an alt screen the terminal is no longer on.
     super::set_current_screen_mode(ScreenMode::Minimal);
     xai_crash_handler::terminal::set_main_screen_active(true);
-    if !cfg!(windows) && TtyCursor::available() {
-        // The inline viewport's cursor query below must read its own reply, not a late one left by an earlier query.
-        let _ = probe_cursor(&mut TtyCursor, true);
-    }
     if let Err(error) = terminal.set_viewport(ratatui::Viewport::Inline(1)) {
         write_one(&exit_sequence(capture_was_on, kitty));
         reclaim_kitty(kitty);
@@ -432,20 +486,20 @@ pub(crate) fn exit(
     }
     let mut late = Vec::new();
     drain_immediate(&mut late, input_rx);
-    if parked && TtyCursor::available() {
+    let mut fence = fence;
+    if parked && let Some(mut tty) = TtyCursor::open() {
+        drain_crossterm(&mut late);
         if fence == ExitFence::CursorReply {
             // Fence: the cursor-position reply comes after every byte typed before the restore landed.
-            let _ = probe_cursor(&mut TtyCursor, EXIT_PROBE_RESTORES_CURSOR);
+            let probe = probe_cursor(&mut tty, EXIT_PROBE_RESTORES_CURSOR);
+            let read_at = Instant::now();
+            late.extend(probe.input.into_iter().map(|event| TimedInputEvent {
+                event,
+                arrived_at: read_at,
+            }));
+            fence = fence_after_probe(fence, &probe.result);
         }
-        while crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false) {
-            match crossterm::event::read() {
-                Ok(event) => late.push(TimedInputEvent {
-                    event,
-                    arrived_at: std::time::Instant::now(),
-                }),
-                Err(_) => break,
-            }
-        }
+        drain_crossterm(&mut late);
     }
     replay.extend(fence_filter(late));
     app.copy_exit_fence = match fence {

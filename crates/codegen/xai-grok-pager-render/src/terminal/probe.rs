@@ -151,7 +151,7 @@ fn file_status_flags(fd: i32) -> Option<i32> {
 
 /// Rounded up, so a `poll` timeout never expires before the deadline itself.
 #[cfg(unix)]
-fn remaining_millis_ceil(remaining: Duration) -> i32 {
+pub(crate) fn remaining_millis_ceil(remaining: Duration) -> i32 {
     let has_fraction = !remaining.subsec_nanos().is_multiple_of(1_000_000);
     let millis = remaining.as_millis() + u128::from(has_fraction);
     millis.min(i32::MAX as u128) as i32
@@ -335,7 +335,7 @@ pub(crate) fn drain_tty_until(
 }
 
 #[cfg(unix)]
-enum PollRead {
+pub(crate) enum PollRead {
     Byte(u8),
     Interrupted,
     Timeout,
@@ -344,7 +344,7 @@ enum PollRead {
 
 /// One EINTR-retrying poll-then-read step for a single byte.
 #[cfg(unix)]
-fn poll_read_byte(fd: i32, timeout_ms: i32) -> PollRead {
+pub(crate) fn poll_read_byte(fd: i32, timeout_ms: i32) -> PollRead {
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
