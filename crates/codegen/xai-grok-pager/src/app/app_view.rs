@@ -1051,6 +1051,10 @@ pub struct AppView {
     pub(crate) screen_mode: super::ScreenMode,
     /// Pending in-process mode-switch target, consumed by the event loop.
     pub(crate) pending_screen_mode_switch: Option<super::ScreenMode>,
+    /// Set by the copy-mode key; the event loop (which owns the terminal) enters copy mode.
+    pub(crate) pending_copy_mode: bool,
+    /// `Some` while copy mode has the terminal on the main screen. Nothing draws meanwhile.
+    pub(crate) copy_mode: Option<super::copy_mode::CopyModeSession>,
     /// Onboarding tutorial overlay, if open.
     /// Top-level (not per-agent) so it works over both the welcome screen and an agent session.
     /// Opened by `/tutorial` (also in the command palette).
@@ -1563,6 +1567,8 @@ impl AppView {
             welcome_doc_viewer: None,
             screen_mode: ScreenMode::Inline,
             pending_screen_mode_switch: None,
+            pending_copy_mode: false,
+            copy_mode: None,
             show_resolved_model: true,
             sharing_enabled: false,
             plugin_cta_enabled: false,
@@ -2901,6 +2907,7 @@ impl AppView {
                 git_ref: None,
             },
             ActionId::OpenDashboard => Action::OpenDashboard,
+            ActionId::CopyMode => Action::EnterCopyMode,
             ActionId::VoiceToggle => {
                 if !self.current_ui.voice_keybind_enabled.unwrap_or(true) {
                     return InputOutcome::Unchanged;

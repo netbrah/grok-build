@@ -21,7 +21,12 @@ pub type MinimalDrawFn = fn(&mut AppView, &mut PagerTerminal);
 pub struct MinimalHooks {
     /// Renders one frame of minimal mode. Called from `AppView::draw`.
     pub draw: MinimalDrawFn,
+    /// Prints copy mode's transcript and banner into native scrollback; the installed implementation is `xai_grok_pager_minimal::copy_mode::print_copy_transcript`.
+    pub copy_print: CopyPrintFn,
 }
+
+/// Prints the read-only copy-mode transcript followed by `banner` into native scrollback.
+pub type CopyPrintFn = fn(&AppView, &mut PagerTerminal, &str) -> std::io::Result<()>;
 
 static HOOKS: OnceLock<MinimalHooks> = OnceLock::new();
 

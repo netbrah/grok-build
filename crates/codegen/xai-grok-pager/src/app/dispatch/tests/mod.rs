@@ -294,6 +294,8 @@ fn test_app() -> AppView {
         welcome_doc_viewer: None,
         screen_mode: crate::app::ScreenMode::Inline,
         pending_screen_mode_switch: None,
+        pending_copy_mode: false,
+        copy_mode: None,
         pending_effects: Vec::new(),
         pending_editor: None,
         pending_pager_path: None,

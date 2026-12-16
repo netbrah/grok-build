@@ -25,6 +25,7 @@
 
 pub mod auth;
 pub mod commit;
+pub mod copy_mode;
 pub mod feedback;
 pub mod full_view;
 pub mod live;
@@ -73,7 +74,10 @@ pub fn draw(app: &mut AppView, terminal: &mut PagerTerminal) {
 /// Register the minimal-mode render hooks with `xai-grok-pager`. It installs the function-pointer hooks so the
 /// pager's `ScreenMode::Minimal` branches dispatch into this crate.
 pub fn install() {
-    xai_grok_pager::minimal_hook::install(xai_grok_pager::minimal_hook::MinimalHooks { draw });
+    xai_grok_pager::minimal_hook::install(xai_grok_pager::minimal_hook::MinimalHooks {
+        draw,
+        copy_print: copy_mode::print_copy_transcript,
+    });
 }
 
 /// Every row of `buf` as text, one line per row, for the render tests' substring assertions.

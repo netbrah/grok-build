@@ -787,6 +787,26 @@ pub(super) fn default_actions(
             ),
         },
         ActionDef {
+            id: ActionId::CopyMode,
+            label: "copy mode",
+            description: "Copy mode",
+            default_key: key!('/', CONTROL),
+            // Legacy encodings of Ctrl+/: 0x1F arrives as Ctrl+_ (sometimes with Shift) or Ctrl+7.
+            alt_keys: vec![
+                key!('_', CONTROL),
+                key!('_', CONTROL | SHIFT),
+                key!('7', CONTROL),
+            ],
+            category: Category::Panels,
+            context: When::Always,
+            hint_priority: None,
+            hint_key_display: None,
+            requires_confirmation: false,
+            long_help: Some(
+                "Prints the conversation into your terminal's own scrollback and hands it the mouse:\ndrag to select, copy with your terminal's copy key.\nAny key comes back to the full-screen view.",
+            ),
+        },
+        ActionDef {
             id: ActionId::CommandPalette,
             label: "commands",
             description: "Command palette",
