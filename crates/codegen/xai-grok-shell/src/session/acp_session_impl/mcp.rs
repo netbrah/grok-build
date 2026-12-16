@@ -199,26 +199,17 @@ impl SessionActor {
         let forwarder = AbortOnDrop(forwarder.abort_handle());
         // The login lock's "waiting for another sign-in", for this server, goes to the client too.
         let waits = {
-            let mut waits = crate::extensions::mcp::subscribe_auth_wait_events();
-            let gateway = self.notifications.gateway.clone();
             let session_id = self.session_info.id.0.to_string();
             let server = server_name.to_string();
+            let mut waits = crate::extensions::mcp::trigger_auth_waits(&session_id, &server, attempt_id);
+            let gateway = self.notifications.gateway.clone();
             tokio::task::spawn_local(async move {
-                use tokio::sync::broadcast::error::RecvError;
-                loop {
-                    match waits.recv().await {
-                        Ok(waiting) if waiting == server => {
-                            let payload =
-                                crate::extensions::mcp::auth_waiting_notification(&session_id, &server);
-                            if let Ok(params) = serde_json::value::to_raw_value(&payload) {
-                                gateway.forward_fire_and_forget(acp::ExtNotification::new(
-                                    crate::extensions::mcp::mcp_methods::AUTH_WAITING,
-                                    params.into(),
-                                ));
-                            }
-                        }
-                        Ok(_) | Err(RecvError::Lagged(_)) => continue,
-                        Err(RecvError::Closed) => break,
+                while let Some(payload) = waits.next().await {
+                    if let Ok(params) = serde_json::value::to_raw_value(&payload) {
+                        gateway.forward_fire_and_forget(acp::ExtNotification::new(
+                            crate::extensions::mcp::mcp_methods::AUTH_WAITING,
+                            params.into(),
+                        ));
                     }
                 }
             })

@@ -1927,12 +1927,44 @@ pub(crate) fn subscribe_auth_wait_events() -> tokio::sync::broadcast::Receiver<S
 pub struct McpAuthWaitingNotification {
     pub session_id: String,
     pub server_name: String,
+    /// The attempt id of the trigger whose login announced the wait. Absent from an older agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<u64>,
 }
 
-pub(crate) fn auth_waiting_notification(session_id: &str, server: &str) -> McpAuthWaitingNotification {
+pub(crate) fn auth_waiting_notification(
+    session_id: &str,
+    server: &str,
+    attempt_id: Option<u64>,
+) -> McpAuthWaitingNotification {
     McpAuthWaitingNotification {
         session_id: session_id.to_string(),
         server_name: server.to_string(),
+        attempt_id,
+    }
+}
+
+/// The waits of one auth_trigger: the "waiting for another sign-in" its own login announced, tagged with
+/// that trigger's attempt id.
+pub(crate) struct AuthWaitStream {
+    events: tokio::sync::broadcast::Receiver<String>,
+    session_id: String,
+    server: String,
+    attempt_id: Option<u64>,
+}
+
+impl AuthWaitStream {
+    pub(crate) async fn next(&mut self) -> Option<McpAuthWaitingNotification> {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match self.events.recv().await {
+                Ok(waiting) if waiting == self.server => {
+                    return Some(auth_waiting_notification(&self.session_id, &self.server, self.attempt_id));
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return None,
+            }
+        }
     }
 }
 
@@ -1982,6 +2014,15 @@ pub(crate) fn trigger_auth_urls(
         attempt_id,
     };
     (AuthUrlScope(hook), stream)
+}
+
+pub(crate) fn trigger_auth_waits(session_id: &str, server: &str, attempt_id: Option<u64>) -> AuthWaitStream {
+    AuthWaitStream {
+        events: subscribe_auth_wait_events(),
+        session_id: session_id.to_string(),
+        server: server.to_string(),
+        attempt_id,
+    }
 }
 
 pub(crate) fn auth_url_notification(
@@ -4240,6 +4281,31 @@ mod tests {
         assert!(nothing_more(&mut urls2).await, "none for trigger 2");
     }
 
+    async fn no_wait(waits: &mut AuthWaitStream) -> bool {
+        !matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), waits.next()).await,
+            Ok(Some(_))
+        )
+    }
+
+    /// Two triggers on the same server (ids 1 and 2, two sessions): the wait login 1 announces is forwarded
+    /// once, by trigger 1, tagged 1. Trigger 2 never sees it, so it cannot put it on its own row.
+    #[tokio::test]
+    async fn a_wait_reaches_only_the_trigger_whose_login_announced_it() {
+        let (scope1, _urls1) = trigger_auth_urls("sess-1", "docs", Some(1));
+        let (_scope2, _urls2) = trigger_auth_urls("sess-2", "docs", Some(2));
+        let mut waits1 = trigger_auth_waits("sess-1", "docs", Some(1));
+        let mut waits2 = trigger_auth_waits("sess-2", "docs", Some(2));
+        scope1.run(async { on_login_wait("docs") }).await;
+        let push = tokio::time::timeout(std::time::Duration::from_millis(500), waits1.next())
+            .await
+            .expect("trigger 1 forwards its own wait")
+            .unwrap();
+        assert_eq!((push.session_id.as_str(), push.attempt_id), ("sess-1", Some(1)));
+        assert!(no_wait(&mut waits1).await, "exactly one push for trigger 1");
+        assert!(no_wait(&mut waits2).await, "none for trigger 2");
+    }
+
     /// A login that no trigger started (another path, or another session's) is nobody's link to forward.
     #[tokio::test]
     async fn a_login_outside_every_trigger_reaches_no_one() {
@@ -4421,7 +4487,7 @@ mod tests {
         assert!(got.iter().any(|s| s == "wait-hook-test-server"), "{got:?}");
         assert_eq!(mcp_methods::AUTH_WAITING, "x.ai/mcp/auth_waiting");
         assert_eq!(
-            serde_json::to_value(auth_waiting_notification("s", "docs")).unwrap(),
+            serde_json::to_value(auth_waiting_notification("s", "docs", None)).unwrap(),
             serde_json::json!({"sessionId": "s", "serverName": "docs"})
         );
     }
