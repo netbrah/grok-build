@@ -855,3 +855,14 @@ fn a_paste_read_during_the_exit_fence_is_kept_like_a_key() {
         ]
     );
 }
+
+#[test]
+fn the_exit_probe_puts_the_cursor_back_before_the_repaint() {
+    let mut term = ScriptedTerminal::new();
+    assert!(probe_cursor(&mut term, EXIT_PROBE_RESTORES_CURSOR).is_ok());
+    assert_eq!(
+        term.cursor,
+        (3, 4),
+        "the cursor is back where the restored alt screen left it, not at the probe's marker"
+    );
+}
