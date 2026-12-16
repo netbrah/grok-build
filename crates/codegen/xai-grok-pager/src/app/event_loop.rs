@@ -920,11 +920,18 @@ fn run_pending_copy_mode(
     terminal: &mut PagerTerminal,
     input_paused: &std::sync::atomic::AtomicBool,
     reader_parked: &std::sync::atomic::AtomicBool,
+    input_replay: &tokio::sync::mpsc::WeakUnboundedSender<TimedInputEvent>,
 ) {
     if !std::mem::take(&mut app.pending_copy_mode) {
         return;
     }
-    if let Err(reason) = super::copy_mode::enter(app, terminal, input_paused, reader_parked) {
+    if let Err(reason) = super::copy_mode::enter(
+        app,
+        terminal,
+        input_paused,
+        reader_parked,
+        Some(input_replay),
+    ) {
         tracing::warn!(%reason, "copy mode: entry aborted");
         if let ActiveView::Agent(id) = app.active_view
             && let Some(agent) = app.agents.get_mut(&id)
@@ -1667,6 +1674,8 @@ pub(crate) async fn run(
     let live_input_started_at = std::time::Instant::now();
     let input_paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader_parked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Copy mode hands back keys it read while the reader was parked; a weak handle leaves the channel's close to the reader.
+    let input_replay = input_tx.downgrade();
     *reader_thread = ReaderThread::spawn(input_tx, input_paused.clone(), reader_parked.clone());
     let mut acp_rx = connection.rx;
     let connection_cancel = connection.cancel;
@@ -1966,7 +1975,13 @@ pub(crate) async fn run(
         ) {
             break;
         }
-        run_pending_copy_mode(&mut app, terminal, &input_paused, &reader_parked);
+        run_pending_copy_mode(
+            &mut app,
+            terminal,
+            &input_paused,
+            &reader_parked,
+            &input_replay,
+        );
         if let VoiceState::ColdStart { hold, target } = app.voice_state {
             if app.voice_cmd_tx.is_none() && app.voice_can_start_pipeline() {
                 let stt_routes = crate::voice::build_stt_routes(voice_auth_factory.clone());
@@ -5432,7 +5447,8 @@ mod tests {
         // No reader acknowledges the park, so entry fails.
         let paused = std::sync::atomic::AtomicBool::new(false);
         let parked = std::sync::atomic::AtomicBool::new(false);
-        run_pending_copy_mode(&mut app, &mut terminal, &paused, &parked);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        run_pending_copy_mode(&mut app, &mut terminal, &paused, &parked, &tx.downgrade());
         assert!(app.copy_mode.is_none());
         let toast = app
             .agents

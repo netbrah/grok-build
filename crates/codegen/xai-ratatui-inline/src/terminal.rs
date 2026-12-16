@@ -1200,6 +1200,17 @@ fn compute_inline_size<B: Backend>(
     offset_in_previous_viewport: u16,
 ) -> io::Result<(Rect, Position)> {
     let pos = backend.get_cursor_position()?;
+    inline_area_at(backend, height, size, offset_in_previous_viewport, pos)
+}
+
+/// [`compute_inline_size`] for a cursor position the caller already knows.
+fn inline_area_at<B: Backend>(
+    backend: &mut B,
+    height: u16,
+    size: Size,
+    offset_in_previous_viewport: u16,
+    pos: Position,
+) -> io::Result<(Rect, Position)> {
     let mut row = pos.y;
 
     let max_height = size.height.min(height);
@@ -1276,6 +1287,16 @@ impl<B: Backend> Terminal<B> {
     /// Switch the viewport kind in place, keeping the backend alive. `Viewport::Inline` issues a cursor-position query
     /// (caller must be the only stdin reader), and both buffers reset — follow with a full redraw.
     pub fn set_viewport(&mut self, viewport: Viewport) -> io::Result<()> {
+        self.switch_viewport(viewport, None)
+    }
+
+    /// [`Self::set_viewport`] to `Viewport::Inline(height)` anchored on a cursor position the caller already read, so no
+    /// cursor query is written (and none can read an older query's late reply).
+    pub fn set_inline_viewport_at(&mut self, height: u16, cursor: Position) -> io::Result<()> {
+        self.switch_viewport(Viewport::Inline(height), Some(cursor))
+    }
+
+    fn switch_viewport(&mut self, viewport: Viewport, cursor: Option<Position>) -> io::Result<()> {
         let area = match viewport {
             Viewport::Fullscreen | Viewport::Inline(_) => {
                 Rect::from((Position::ORIGIN, self.backend.size()?))
@@ -1284,9 +1305,10 @@ impl<B: Backend> Terminal<B> {
         };
         let (viewport_area, cursor_pos) = match viewport {
             Viewport::Fullscreen => (area, Position::ORIGIN),
-            Viewport::Inline(height) => {
-                compute_inline_size(&mut self.backend, height, area.as_size(), 0)?
-            }
+            Viewport::Inline(height) => match cursor {
+                Some(pos) => inline_area_at(&mut self.backend, height, area.as_size(), 0, pos)?,
+                None => compute_inline_size(&mut self.backend, height, area.as_size(), 0)?,
+            },
             Viewport::Fixed(area) => (area, area.as_position()),
         };
         let link_len = (viewport_area.width as usize) * (viewport_area.height as usize);
