@@ -244,3 +244,84 @@ pub(super) fn handle_mcp_servers_updated(_notif: &acp::ExtNotification, app: &mu
     }
     redraw
 }
+
+/// Handle `x.ai/mcp/auth_url`: open the paste-back sign-in form on the agent whose session started the login.
+/// With the extensions modal closed the push is dropped; the URL carries the OAuth state, so it never goes to scrollback.
+/// A push tagged with an attempt id other than the modal's live attempt is dropped too: the user stopped that
+/// sign-in, and its link must not open the box or replace the live attempt's link.
+pub(super) fn handle_mcp_auth_url(notif: &acp::ExtNotification, app: &mut AppView) -> bool {
+    let Ok(payload) = serde_json::from_str::<xai_grok_shell::extensions::mcp::McpAuthUrlNotification>(
+        notif.params.get(),
+    ) else {
+        return false;
+    };
+    let session_id = acp::SessionId::new(payload.session_id.clone());
+    let Some(matched) = find_session_match(app, &session_id) else {
+        return false;
+    };
+    let id = matched.agent_id();
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return false;
+    };
+    let live = agent.mcp_auth_attempts.live(&payload.server_name);
+    let Some(modal) = agent.extensions_modal.as_mut() else {
+        tracing::debug!(server = %payload.server_name, "MCP sign-in URL arrived with the extensions modal closed");
+        return false;
+    };
+    if let (Some(pushed), Some(live)) = (payload.attempt_id, live)
+        && pushed != live
+    {
+        tracing::info!(
+            server = %payload.server_name,
+            pushed,
+            live,
+            "MCP sign-in link from a superseded attempt dropped"
+        );
+        return false;
+    }
+    if let (None, Some(live)) = (payload.attempt_id, live) {
+        // Only an older agent sends a push without the id; accepted, but a stale link could get through.
+        tracing::info!(server = %payload.server_name, live, "untagged url push");
+    }
+    modal.open_mcp_auth(&payload, crate::views::mcp_auth_paste::now_unix_ms());
+    true
+}
+
+/// Handle x.ai/mcp/auth_waiting: another sign-in to the server holds the login lock, so the row says so
+/// until the link arrives. The push names the server and carries no attempt id, so it labels only a sign-in
+/// this agent is running for that server whose link has not arrived: dropped with the extensions modal
+/// closed, a sign-in box already open, no live attempt for the server, or nothing of ours in flight.
+pub(super) fn handle_mcp_auth_waiting(notif: &acp::ExtNotification, app: &mut AppView) -> bool {
+    let Ok(payload) = serde_json::from_str::<xai_grok_shell::extensions::mcp::McpAuthWaitingNotification>(
+        notif.params.get(),
+    ) else {
+        return false;
+    };
+    let session_id = acp::SessionId::new(payload.session_id.clone());
+    let Some(matched) = find_session_match(app, &session_id) else {
+        return false;
+    };
+    let id = matched.agent_id();
+    let Some(agent) = app.agents.get_mut(&id) else {
+        return false;
+    };
+    let live = agent.mcp_auth_attempts.live(&payload.server_name);
+    if live.is_none() {
+        return false;
+    }
+    // The wait is tagged with the attempt whose login announced it (that login may be an older one, still
+    // holding the lock). A tag that is not the live attempt is another attempt's wait: dropped.
+    if payload.attempt_id != live {
+        return false;
+    }
+    let Some(modal) = agent
+        .extensions_modal
+        .as_mut()
+        .filter(|m| m.mcp_auth.is_none())
+        .filter(|m| m.pending_action.as_deref().is_some_and(|p| p.starts_with("authenticating")))
+    else {
+        return false;
+    };
+    modal.pending_action = Some(crate::views::mcp_auth_paste::WAITING_LABEL.to_string());
+    true
+}

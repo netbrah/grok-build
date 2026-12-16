@@ -1,0 +1,22 @@
+---
+source: crates/codegen/xai-grok-pager/src/views/mcp_auth_paste.rs
+expression: text
+---
+┌──────────────────────────────────────────────────────────────────────── [✗] ─┐
+│  Hooks  Plugins  Marketplace  Skills  Workflows  MCP Servers                 │
+│──────────────────────────────────────────────────────────────────────────────│
+│   Sign in to docs                                                            │
+│                                                                              │
+│   ✗ The last try didn't finish. Press r to try again.                        │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                 r new link  |  l show details  |  esc close                  │
+└──────────────────────────────────────────────────────────────────────────────┘

@@ -61,7 +61,7 @@ use interactions::{handle_exit_plan_mode, handle_mcp_elicit};
 #[allow(unused_imports)]
 use mcp::*;
 use mcp::{
-    handle_mcp_elicit_complete, handle_mcp_init_progress, handle_mcp_server_status,
+    handle_mcp_auth_url, handle_mcp_auth_waiting, handle_mcp_elicit_complete, handle_mcp_init_progress, handle_mcp_server_status,
     handle_mcp_servers_updated, handle_mcp_tools_changed, push_server_status_enabled,
 };
 #[cfg(test)]
@@ -650,6 +650,8 @@ fn handle_ext_notification(notif: &acp::ExtNotification, app: &mut AppView) -> b
         }
         "x.ai/mcp/elicit_complete" => handle_mcp_elicit_complete(notif, app),
         "x.ai/mcp/servers_updated" => handle_mcp_servers_updated(notif, app),
+        "x.ai/mcp/auth_url" => handle_mcp_auth_url(notif, app),
+        "x.ai/mcp/auth_waiting" => handle_mcp_auth_waiting(notif, app),
         _ => false,
     }
 }

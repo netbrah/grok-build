@@ -334,3 +334,49 @@ fn copy_dir_all(src: &Path, dst: &Path) {
         }
     }
 }
+
+/// Every event at every level, as (message, fields).
+#[derive(Clone, Default)]
+pub struct CaptureEvents(pub std::sync::Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+
+struct FieldRec(std::collections::BTreeMap<String, String>);
+
+impl tracing::field::Visit for FieldRec {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().to_string(), format!("{value:?}"));
+    }
+}
+
+impl tracing::Subscriber for CaptureEvents {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let mut rec = FieldRec(Default::default());
+        attrs.record(&mut rec);
+        self.0.lock().unwrap().push(rec.0);
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        let mut rec = FieldRec(Default::default());
+        values.record(&mut rec);
+        self.0.lock().unwrap().push(rec.0);
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut rec = FieldRec(Default::default());
+        event.record(&mut rec);
+        self.0.lock().unwrap().push(rec.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}

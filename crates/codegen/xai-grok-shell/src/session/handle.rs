@@ -737,20 +737,67 @@ impl SessionHandle {
         }
         rx.await.unwrap_or_default()
     }
-    pub(crate) async fn mcp_auth_trigger(&self, server_name: String) -> Result<(), String> {
+    /// Run the OAuth login for `server_name`. `Ok` carries the credential-store key once tokens are stored.
+    pub(crate) async fn mcp_auth_trigger(
+        &self,
+        server_name: String,
+        attempt_id: Option<u64>,
+    ) -> Result<Option<String>, crate::extensions::mcp::McpAuthTriggerFailure> {
+        use crate::extensions::mcp::McpAuthTriggerFailure;
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
             .send(SessionCommand::McpAuthTrigger {
                 server_name,
+                attempt_id,
                 respond_to: tx,
             })
             .is_err()
         {
-            return Err("session closed".to_string());
+            return Err(McpAuthTriggerFailure::Failed("session closed".to_string()));
         }
         rx.await
-            .unwrap_or_else(|_| Err("session closed".to_string()))
+            .unwrap_or_else(|_| Err(McpAuthTriggerFailure::Failed("session closed".to_string())))
+    }
+    /// Feed a pasted OAuth redirect (`x.ai/mcp/auth_submit`) to the pending login it belongs to.
+    pub(crate) async fn mcp_auth_submit(
+        &self,
+        server_name: String,
+        redirect_url: String,
+    ) -> Result<(), crate::extensions::mcp::McpAuthSubmitError> {
+        let closed = || crate::extensions::mcp::McpAuthSubmitError {
+            kind: crate::extensions::mcp::McpAuthSubmitErrorKind::Other,
+            message: "session closed".to_string(),
+        };
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::McpAuthSubmit {
+                server_name,
+                redirect_url,
+                respond_to: tx,
+            })
+            .is_err()
+        {
+            return Err(closed());
+        }
+        rx.await.unwrap_or_else(|_| Err(closed()))
+    }
+    /// Stop the pending OAuth login for server_name (x.ai/mcp/auth_cancel). False when nothing was pending.
+    pub(crate) async fn mcp_auth_cancel(&self, server_name: String, attempt_id: Option<u64>) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::McpAuthCancel {
+                server_name,
+                attempt_id,
+                respond_to: tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
     /// Emit a PluginUpdatesInstalled notification to the session.
     /// Fire-and-forget; no response expected.

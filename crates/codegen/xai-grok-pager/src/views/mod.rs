@@ -24,6 +24,7 @@ pub mod list_pane;
 pub(crate) mod location;
 pub mod managed_connectors_wait;
 pub mod mcps_modal;
+pub mod mcp_auth_paste;
 pub mod memory_modal;
 pub mod modal;
 pub(crate) mod modal_list;

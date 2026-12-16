@@ -423,6 +423,26 @@ async fn a_login_waiting_for_the_lock_gives_way_to_a_forced_login_started_after_
     let _ = forced.await;
 }
 
+/// Clears the process-wide wait hook when a test ends, passing or not.
+struct WaitHookReset;
+
+impl Drop for WaitHookReset {
+    fn drop(&mut self) {
+        oauth_login::set_wait_hook(None);
+    }
+}
+
+/// Returns once the server's login epoch has reached at least min: a forced login has bumped it.
+async fn wait_for_epoch(server: &str, min: u64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while oauth_login::login_epoch(server) < min {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the forced login started");
+}
+
 /// Two forced logins in one process: the second one's bump lands before the first has read the
 /// epoch it was started under. The first must still be the superseded one.
 #[cfg(unix)]
@@ -444,15 +464,28 @@ async fn the_first_of_two_forced_logins_is_superseded_even_when_the_second_bumps
         assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
     }
 
+    let (waits_tx, mut waits) = mpsc::unbounded_channel::<String>();
+    oauth_login::set_wait_hook(Some(Arc::new(move |server| {
+        let _ = waits_tx.send(server.to_string());
+    })));
+    let _hook = WaitHookReset;
+
     let (port_a, port_b) = (free_port(), free_port());
-    // Both forced logins bump the epoch and then queue for the in-flight table.
+    // Both forced logins bump the epoch and then queue for the in-flight table. Each bump is the
+    // signal that its login has started; nothing here waits on the clock.
+    let before = oauth_login::login_epoch(&tui.name);
     let in_flight = IN_FLIGHT_AUTH.lock().await;
     let first = tui.login(port_a, true);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_epoch(&tui.name, before + 1).await;
     let second = tui.login(port_b, true);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_epoch(&tui.name, before + 2).await;
     drop(in_flight);
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // The first is already superseded and leaves quietly; the second tells the wait hook once it is
+    // queued behind the held lock, and only then does the lock free.
+    let waiting = tokio::time::timeout(Duration::from_secs(10), waits.recv())
+        .await
+        .expect("the second forced login reaches the lock wait");
+    assert_eq!(waiting.as_deref(), Some(tui.name.as_str()));
     drop(held);
 
     let ev = next_event(&mut events, Duration::from_secs(10))
@@ -963,4 +996,122 @@ async fn a_forced_login_tells_the_process_wait_hook_while_another_process_holds_
     assert!(oauth_login::cancel_login(&tui.name).await);
     let _ = forced.await;
     assert_eq!(waits, vec![tui.name.clone()], "told once, with the server");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_scoped_link_hook_hears_only_the_logins_run_inside_its_scope() {
+    use std::sync::Mutex;
+    fn event(state: &str) -> AuthUrlEvent {
+        AuthUrlEvent {
+            server: "docs".into(),
+            auth_url: format!("https://mcp.example.com/authorize?state={state}"),
+            port: 41234,
+            expires_in: Duration::from_secs(600),
+            deadline: std::time::SystemTime::now() + Duration::from_secs(600),
+        }
+    }
+    fn recorder() -> (Arc<Mutex<Vec<String>>>, AuthUrlHook) {
+        let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&heard);
+        let hook: AuthUrlHook = Arc::new(move |ev| sink.lock().unwrap().push(ev.auth_url.clone()));
+        (heard, hook)
+    }
+    let (process, process_hook) = recorder();
+    oauth_login::set_auth_url_hook(Some(process_hook));
+    let (one, hook_one) = recorder();
+    let (two, hook_two) = recorder();
+    let opts = LoginOpts::default();
+    tokio::join!(
+        oauth_login::with_auth_url_hook(hook_one, async {
+            tokio::task::yield_now().await;
+            emit_auth_url_event(&opts, &event("one"));
+        }),
+        oauth_login::with_auth_url_hook(hook_two, async {
+            emit_auth_url_event(&opts, &event("two"));
+            tokio::task::yield_now().await;
+        }),
+    );
+    emit_auth_url_event(&opts, &event("outside"));
+    oauth_login::set_auth_url_hook(None);
+    let urls = |h: &Arc<Mutex<Vec<String>>>| h.lock().unwrap().clone();
+    assert_eq!(urls(&one), ["https://mcp.example.com/authorize?state=one"]);
+    assert_eq!(urls(&two), ["https://mcp.example.com/authorize?state=two"]);
+    assert_eq!(
+        urls(&process),
+        ["https://mcp.example.com/authorize?state=outside"],
+        "a scoped login never reaches the process-wide hook, and a login outside every scope only does"
+    );
+}
+
+/// A forced login run the way auth_trigger runs it, inside a with_auth_url_hook scope: the scoped hook gets the
+/// link and the process-wide hook does not. The scope is a task-local, so a tokio::spawn anywhere between
+/// the scope and the emit would lose it and send the link to the process-wide hook; this fails loudly then.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_real_forced_login_hands_its_link_to_the_scoped_hook_not_the_process_one() {
+    let (_env, mut process_rx) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let (tx, mut scoped_rx) = mpsc::unbounded_channel::<AuthUrlEvent>();
+    let hook: AuthUrlHook = Arc::new(move |ev| {
+        let _ = tx.send(ev.clone());
+    });
+    let (name, url, mgr, port) = (tui.name.clone(), tui.url.clone(), Arc::clone(&tui.mgr), free_port());
+    let login = tokio::spawn(oauth_login::with_auth_url_hook(hook, async move {
+        authenticate_mcp_server_dedup(&name, &url, &mgr, Some(&byo_on(port)), true).await
+    }));
+    let ev = next_event(&mut scoped_rx, Duration::from_secs(15))
+        .await
+        .expect("the scoped hook gets the link of the login run inside its scope");
+    assert_eq!(ev.server, tui.name);
+    assert_eq!(ev.port, port);
+    assert!(
+        next_event(&mut process_rx, Duration::from_millis(300)).await.is_none(),
+        "the process-wide hook must not hear a scoped login"
+    );
+    assert!(oauth_login::cancel_login(&tui.name).await);
+    let _ = login.await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_real_forced_login_tells_the_scoped_wait_hook_while_another_process_holds_the_lock() {
+    let (_env, _events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let process = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&process);
+    oauth_login::set_wait_hook(Some(Arc::new(move |server| {
+        sink.lock().unwrap().push(server.to_string());
+    })));
+    let lock_path = auth_lock_path(&tui.name).expect("a lock path");
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    {
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    }
+
+    let scoped = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&scoped);
+    let hook: oauth_login::ProcessWaitHook = Arc::new(move |server| {
+        sink.lock().unwrap().push(server.to_string());
+    });
+    let (name, url, mgr, port) = (tui.name.clone(), tui.url.clone(), Arc::clone(&tui.mgr), free_port());
+    let forced = tokio::spawn(oauth_login::with_wait_hook(hook, async move {
+        authenticate_mcp_server_dedup(&name, &url, &mgr, Some(&byo_on(port)), true).await
+    }));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (in_scope, outside) = (scoped.lock().unwrap().clone(), process.lock().unwrap().clone());
+    drop(held);
+    oauth_login::set_wait_hook(None);
+    let _ = oauth_login::cancel_login(&tui.name).await;
+    let _ = forced.await;
+    assert_eq!(in_scope, vec![tui.name.clone()], "the scoped hook hears the wait of the login run inside its scope");
+    assert!(outside.is_empty(), "the process-wide hook does not: {outside:?}");
 }

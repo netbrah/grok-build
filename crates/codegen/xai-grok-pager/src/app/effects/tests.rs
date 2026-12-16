@@ -3235,3 +3235,120 @@ async fn hydrate_team_capability_adapter_maps_every_reply_to_the_asking_identity
                 .is_err()
         );
 }
+
+#[test]
+fn mcp_auth_trigger_params_carry_the_attempt_id() {
+    assert_eq!(
+        mcp_auth_trigger_params(&acp::SessionId::new("s1"), "docs", 7),
+        serde_json::json!({"session_id": "s1", "server_name": "docs", "attempt_id": 7})
+    );
+}
+
+/// The one place the pager sends x.ai/mcp/auth_trigger builds its params from the attempt id, so an
+/// untagged auth_url push can only come from an older agent.
+#[test]
+fn the_only_auth_trigger_send_site_tags_the_request_with_the_attempt_id() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    let mut sites = Vec::new();
+    for file in files {
+        let rel = file.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        let stem = rel.rsplit('/').next().unwrap();
+        if stem == "tests.rs" || stem.ends_with("_test.rs") || stem.ends_with("_tests.rs") || rel.contains("/tests/") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        let live = text.split("#[cfg(test)]\nmod ").next().unwrap();
+        for (n, line) in live.lines().enumerate() {
+            if line.contains("\"x.ai/mcp/auth_trigger\"") && !line.trim_start().starts_with("//") {
+                let before: Vec<&str> = live.lines().take(n).collect();
+                let near = before[before.len().saturating_sub(4)..].join("\n");
+                sites.push((rel.clone(), near));
+            }
+        }
+    }
+    assert_eq!(sites.len(), 1, "one send site: {:?}", sites.iter().map(|s| &s.0).collect::<Vec<_>>());
+    assert_eq!(sites[0].0, "app/effects/mod.rs");
+    assert!(
+        sites[0].1.contains("mcp_auth_trigger_params(&session_id, &server_name, attempt)"),
+        "the request is built with the attempt id: {}",
+        sites[0].1
+    );
+}
+
+#[test]
+fn mcp_auth_cancel_params_carry_the_attempt_id_when_there_is_one() {
+    assert_eq!(
+        mcp_auth_cancel_params(&acp::SessionId::new("s1"), "docs", Some(7)),
+        serde_json::json!({"sessionId": "s1", "serverName": "docs", "attemptId": 7})
+    );
+    assert_eq!(
+        mcp_auth_cancel_params(&acp::SessionId::new("s1"), "docs", None),
+        serde_json::json!({"sessionId": "s1", "serverName": "docs"})
+    );
+}
+
+#[test]
+fn mcp_auth_submit_params_use_the_shell_wire_shape() {
+    let params = mcp_auth_submit_params(
+        &acp::SessionId::new("s1"),
+        "docs",
+        &crate::views::mcp_auth_paste::PastedRedirectUrl("http://127.0.0.1:41234/callback?code=c&state=s".into()),
+    );
+    assert_eq!(
+        serde_json::to_value(&params).unwrap(),
+        serde_json::json!({
+            "sessionId": "s1",
+            "serverName": "docs",
+            "redirectUrl": "http://127.0.0.1:41234/callback?code=c&state=s",
+        })
+    );
+}
+
+#[test]
+fn parse_mcp_auth_submit_response_reads_ok_and_reason_kinds() {
+    use crate::views::mcp_auth_paste::McpAuthSubmitErrorKind;
+    assert_eq!(parse_mcp_auth_submit_response(r#"{"result":{"ok":true}}"#), Ok(()));
+    assert_eq!(
+        parse_mcp_auth_submit_response(
+            r#"{"result":{"ok":false,"error":{"kind":"invalid_redirect","message":"incomplete"}}}"#
+        ),
+        Err((McpAuthSubmitErrorKind::InvalidRedirect, "incomplete".to_string()))
+    );
+    assert!(matches!(
+        parse_mcp_auth_submit_response(r#"{"error":{}}"#),
+        Err((McpAuthSubmitErrorKind::Other, _))
+    ));
+}
+
+#[test]
+fn parse_mcp_auth_trigger_response_only_authenticated_means_stored() {
+    use crate::app::actions::McpAuthTriggerOutcome;
+    assert!(matches!(
+        parse_mcp_auth_trigger_response(r#"{"result":{"status":"authenticated","key":"docs:https://mcp.example.com/mcp"}}"#),
+        Ok(McpAuthTriggerOutcome::Authenticated { key: Some(k) }) if k == "docs:https://mcp.example.com/mcp"
+    ));
+    assert!(matches!(
+        parse_mcp_auth_trigger_response(r#"{"result":{"status":"authenticated"}}"#),
+        Ok(McpAuthTriggerOutcome::Authenticated { key: None })
+    ));
+    assert!(matches!(
+        parse_mcp_auth_trigger_response(r#"{"result":{"status":"expired"}}"#),
+        Ok(McpAuthTriggerOutcome::Expired)
+    ));
+    assert_eq!(
+        parse_mcp_auth_trigger_response(r#"{"result":{"status":"denied","error":"access_denied"}}"#).unwrap_err(),
+        "access_denied"
+    );
+}

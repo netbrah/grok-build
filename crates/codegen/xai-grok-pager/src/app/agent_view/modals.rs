@@ -645,6 +645,25 @@ impl AgentView {
                 .apply_managed_connectors_wait_outcome(outcome, ExtensionsInputMethod::Keyboard);
         }
 
+        // The paste-back sign-in form owns input while visible, even with the "authenticating..." action in flight.
+        if let Some(state) = self.extensions_modal.as_mut()
+            && key.code == KeyCode::Char('i')
+            && let Some(form) = state
+                .mcp_auth
+                .as_mut()
+                .filter(|f| f.hidden && !f.phase.is_terminal())
+        {
+            form.hidden = false;
+            return InputOutcome::Changed;
+        }
+        if self
+            .extensions_modal
+            .as_ref()
+            .is_some_and(|s| s.mcp_auth.as_ref().is_some_and(|f| !f.hidden))
+        {
+            return self.handle_mcp_auth_key(key, crate::clipboard::SystemClipboard::try_set);
+        }
+
         // Handle modal messages (errors and confirmations) first, before the pending_action guard
         // Some error paths (e.g. structured OutcomeStatus::ValidationError) leave pending_action set when they raise the error.
         // That guard would otherwise swallow every key and prevent the user from dismissing the error
@@ -1085,6 +1104,58 @@ impl AgentView {
         }
     }
 
+    pub(super) fn handle_mcp_auth_key(
+        &mut self,
+        key: &KeyEvent,
+        copy: impl FnOnce(&str) -> crate::clipboard::ClipboardDelivery,
+    ) -> InputOutcome {
+        use crate::views::mcp_auth_paste::McpAuthPasteOutcome;
+
+        let Some(ref mut state) = self.extensions_modal else {
+            return InputOutcome::Unchanged;
+        };
+        let Some(ref mut form) = state.mcp_auth else {
+            return InputOutcome::Unchanged;
+        };
+        match form.handle_key(key) {
+            McpAuthPasteOutcome::Changed => InputOutcome::Changed,
+            McpAuthPasteOutcome::Unchanged => InputOutcome::Unchanged,
+            McpAuthPasteOutcome::Copy => {
+                let delivery = copy(&form.authorize_url);
+                form.note_copy(delivery);
+                InputOutcome::Changed
+            }
+            McpAuthPasteOutcome::Hide => {
+                form.hidden = true;
+                InputOutcome::Changed
+            }
+            McpAuthPasteOutcome::Close => {
+                state.mcp_auth = None;
+                InputOutcome::Changed
+            }
+            McpAuthPasteOutcome::Cancel { server_name } => {
+                state.mcp_auth = None;
+                state.pending_action = None;
+                state.pending_entry_index = None;
+                InputOutcome::Action(Action::McpAuthCancel { server_name })
+            }
+            McpAuthPasteOutcome::CancelForRestart { server_name } => {
+                InputOutcome::Action(Action::McpAuthCancel { server_name })
+            }
+            McpAuthPasteOutcome::Restart { server_name } => {
+                state.pending_action = Some("authenticating...".to_string());
+                InputOutcome::Action(Action::McpAuthTrigger { server_name })
+            }
+            McpAuthPasteOutcome::Submit {
+                server_name,
+                redirect_url,
+            } => InputOutcome::Action(Action::McpAuthSubmit {
+                server_name,
+                redirect_url,
+            }),
+        }
+    }
+
     /// Handle key events while the modal is in input mode (text field active).
     fn handle_modal_input_key(&mut self, key: &KeyEvent) -> InputOutcome {
         use crate::views::extensions_modal::ModalInputOutcome;
@@ -1127,6 +1198,13 @@ impl AgentView {
         let Some(ref mut state) = self.extensions_modal else {
             return InputOutcome::Unchanged;
         };
+        if let Some(form) = state.mcp_auth.as_mut().filter(|f| !f.hidden) {
+            return if form.apply_paste(text) {
+                InputOutcome::Changed
+            } else {
+                InputOutcome::Unchanged
+            };
+        }
         if state.modal_message.is_some()
             || state.pending_action.is_some()
             || state.is_managed_connectors_wait()
@@ -4659,5 +4737,180 @@ mod extensions_modal_confirmation_tests {
                 "key {code:?} must dismiss confirmation"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod mcp_auth_form_tests {
+    use crate::app::actions::Action;
+    use crate::app::app_view::InputOutcome;
+    use crate::views::extensions_modal::{ExtensionsModalState, ExtensionsTab};
+    use crate::views::mcp_auth_paste::{McpAuthPastePhase, now_unix_ms};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    const URL: &str = "https://mcp.example.com/authorize?state=s1";
+    const REDIRECT: &str = "http://127.0.0.1:41234/callback?code=c&state=s1";
+
+    fn agent_with_form() -> super::AgentView {
+        let mut agent = super::test_fixtures::make_agent();
+        let mut modal = ExtensionsModalState::new(ExtensionsTab::McpServers);
+        modal.open_mcp_auth(
+            &xai_grok_shell::extensions::mcp::McpAuthUrlNotification {
+                session_id: "s".into(),
+                server_name: "docs".into(),
+                authorize_url: URL.into(),
+                callback_port: 41234,
+                deadline_unix_ms: now_unix_ms() + 600_000,
+                attempt_id: None,
+            },
+            now_unix_ms(),
+        );
+        agent.extensions_modal = Some(modal);
+        agent
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn form_takes_paste_and_enter_while_authenticating_is_in_flight() {
+        let mut agent = agent_with_form();
+        assert!(
+            agent
+                .extensions_modal
+                .as_ref()
+                .unwrap()
+                .pending_action
+                .is_some()
+        );
+        assert!(matches!(
+            agent.handle_extensions_modal_paste(REDIRECT),
+            InputOutcome::Changed
+        ));
+        match agent.handle_extensions_modal_key(&key(KeyCode::Enter)) {
+            InputOutcome::Action(Action::McpAuthSubmit {
+                server_name,
+                redirect_url,
+            }) => {
+                assert_eq!(server_name, "docs");
+                assert_eq!(redirect_url.0, REDIRECT);
+            }
+            _ => panic!("Enter must submit the pasted redirect"),
+        }
+        let form = agent
+            .extensions_modal
+            .as_ref()
+            .unwrap()
+            .mcp_auth
+            .as_ref()
+            .unwrap();
+        assert_eq!(form.phase, McpAuthPastePhase::Checking);
+    }
+
+    #[test]
+    fn copy_key_sends_the_authorize_url_and_esc_hides_until_i() {
+        let mut agent = agent_with_form();
+        let mut copied = String::new();
+        let out = agent.handle_mcp_auth_key(
+            &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            |text| {
+                copied = text.to_string();
+                crate::clipboard::ClipboardDelivery::Unverified
+            },
+        );
+        assert!(matches!(out, InputOutcome::Changed));
+        assert_eq!(copied, URL);
+        let form = agent
+            .extensions_modal
+            .as_ref()
+            .unwrap()
+            .mcp_auth
+            .as_ref()
+            .unwrap();
+        assert!(form.copy_notice.unwrap().contains("Press l"));
+
+        // While a paste is being checked, Esc only steps aside; i brings the box back.
+        agent.extensions_modal.as_mut().unwrap().mcp_auth.as_mut().unwrap().phase = McpAuthPastePhase::Checking;
+        assert!(matches!(
+            agent.handle_extensions_modal_key(&key(KeyCode::Esc)),
+            InputOutcome::Changed
+        ));
+        let modal = agent
+            .extensions_modal
+            .as_ref()
+            .expect("Esc hides the form, not the modal");
+        assert!(modal.mcp_auth.as_ref().unwrap().hidden);
+
+        assert!(matches!(
+            agent.handle_extensions_modal_key(&key(KeyCode::Char('i'))),
+            InputOutcome::Changed
+        ));
+        assert!(
+            !agent
+                .extensions_modal
+                .as_ref()
+                .unwrap()
+                .mcp_auth
+                .as_ref()
+                .unwrap()
+                .hidden
+        );
+    }
+
+    /// The box gets the paste, typed keys and Enter through the real input path while "authenticating..." is
+    /// pending (the list's pending guard would otherwise swallow all of them).
+    #[test]
+    fn paste_typing_and_enter_reach_the_box_through_handle_input_while_auth_is_pending() {
+        use crossterm::event::Event;
+        let mut agent = agent_with_form();
+        assert!(agent.extensions_modal.as_ref().unwrap().pending_action.is_some());
+        let registry = crate::actions::ActionRegistry::defaults();
+        let (head, tail) = REDIRECT.split_at(20);
+        assert!(matches!(
+            agent.handle_input(&Event::Paste(head.to_string()), &registry),
+            InputOutcome::Changed
+        ));
+        for c in tail.chars() {
+            assert!(matches!(
+                agent.handle_input(&Event::Key(key(KeyCode::Char(c))), &registry),
+                InputOutcome::Changed
+            ));
+        }
+        let _ = agent.handle_input(&Event::Paste("
+".to_string()), &registry);
+        match agent.handle_input(&Event::Key(key(KeyCode::Enter)), &registry) {
+            InputOutcome::Action(Action::McpAuthSubmit { server_name, redirect_url }) => {
+                assert_eq!(server_name, "docs");
+                assert_eq!(redirect_url.0, REDIRECT);
+            }
+            _ => panic!("Enter must submit the pasted address"),
+        }
+    }
+
+    #[test]
+    fn esc_closes_the_box_and_cancels_the_attempt() {
+        let mut agent = agent_with_form();
+        match agent.handle_extensions_modal_key(&key(KeyCode::Esc)) {
+            InputOutcome::Action(Action::McpAuthCancel { server_name }) => assert_eq!(server_name, "docs"),
+            _ => panic!("Esc must cancel the pending sign-in"),
+        }
+        let modal = agent.extensions_modal.as_ref().expect("the server list stays open");
+        assert!(modal.mcp_auth.is_none());
+        assert!(modal.pending_action.is_none(), "the list is usable again at once");
+    }
+
+    #[test]
+    fn r_after_a_finished_attempt_asks_for_a_new_link() {
+        let mut agent = agent_with_form();
+        let form = agent.extensions_modal.as_mut().unwrap().mcp_auth.as_mut().unwrap();
+        form.apply_trigger_result(&Ok(crate::app::actions::McpAuthTriggerOutcome::Expired));
+        match agent.handle_extensions_modal_key(&key(KeyCode::Char('r'))) {
+            InputOutcome::Action(Action::McpAuthTrigger { server_name }) => assert_eq!(server_name, "docs"),
+            _ => panic!("r must start a new attempt"),
+        }
+        let modal = agent.extensions_modal.as_ref().unwrap();
+        assert_eq!(modal.mcp_auth.as_ref().unwrap().phase, McpAuthPastePhase::Restarting);
+        assert!(modal.pending_action.as_deref().is_some_and(|p| p.starts_with("authenticating")));
     }
 }
