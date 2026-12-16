@@ -550,7 +550,9 @@ impl MemoryModalState {
     /// painted under the modal).
     pub fn report_copy(&mut self, delivery: &crate::clipboard::CopyDelivery) {
         self.status = Some(MemoryStatusLine {
-            text: delivery.toast_message().into_owned(),
+            text: delivery
+                .toast_message_where(crate::app::current_screen_mode().is_fullscreen())
+                .into_owned(),
             is_error: !delivery.success(),
             ticks_remaining: Some(delivery.toast_ticks()),
         });

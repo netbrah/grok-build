@@ -707,7 +707,11 @@ pub(super) fn dispatch_copy_session_id(app: &mut AppView, index: usize) -> Vec<E
         });
     if let Some(id) = id {
         let delivery = crate::clipboard::copy_text_or_file(&id);
-        app.show_toast(delivery.toast_message().as_ref());
+        app.show_toast(
+            delivery
+                .toast_message_where(app.screen_mode.is_fullscreen())
+                .as_ref(),
+        );
     }
     vec![]
 }
