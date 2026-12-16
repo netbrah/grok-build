@@ -1062,6 +1062,8 @@ struct LandingBackend {
     scrolled: u16,
     /// Where the first transcript bytes were written.
     first_write: Option<(u16, u16)>,
+    /// Cursor queries asked of this backend.
+    queries: usize,
 }
 
 impl std::io::Write for LandingBackend {
@@ -1090,10 +1092,11 @@ impl ratatui::backend::Backend for LandingBackend {
         Ok(())
     }
     fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+        self.queries += 1;
         let (x, y) = self
             .replies
             .pop_front()
-            .expect("a cursor query with no reply");
+            .ok_or_else(|| std::io::Error::other("a cursor query with no reply"))?;
         Ok(ratatui::layout::Position::new(x, y))
     }
     fn set_cursor_position<P: Into<ratatui::layout::Position>>(
@@ -1140,6 +1143,7 @@ fn land_copy_print(
         cursor: ratatui::layout::Position::ORIGIN,
         scrolled: 0,
         first_write: None,
+        queries: 0,
     };
     let mut term = xai_ratatui_inline::Terminal::with_options(
         backend,
@@ -1337,4 +1341,144 @@ fn a_marker_lookalike_inside_a_paste_is_pasted_not_taken_as_the_reply() {
         )]
     );
     assert_eq!(term.last_query_reply_fresh, Some(true));
+}
+
+// Round 6 (harness-lead on 466932363, deviation 1): no crossterm cursor query may run while a copy-mode reply can still
+// be queued. A queued reply from a probe's top-row marker is what a later query would read.
+
+/// A reply a timed-out probe left behind: the marker cell on the top row.
+const LATE_MARKER_REPLY: (u16, u16) = (1, 0);
+
+fn landing_terminal(queued: &[(u16, u16)]) -> xai_ratatui_inline::Terminal<LandingBackend> {
+    xai_ratatui_inline::Terminal::with_options(
+        LandingBackend {
+            size: ratatui::layout::Size::new(80, 24),
+            replies: queued.iter().copied().collect(),
+            cursor: ratatui::layout::Position::ORIGIN,
+            scrolled: 0,
+            first_write: None,
+            queries: 0,
+        },
+        ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fullscreen,
+        },
+    )
+    .expect("terminal")
+}
+
+/// Where the next print into scrollback starts.
+fn print_start(term: &mut xai_ratatui_inline::Terminal<LandingBackend>, rows: u16) -> (u16, u16) {
+    term.backend_mut().first_write = None;
+    let content: Vec<(String, bool, bool)> =
+        (0..rows).map(|i| (format!("t{i}"), false, false)).collect();
+    term.insert_before_rows(&content).expect("print");
+    term.backend().first_write.expect("the print writes")
+}
+
+fn silent_terminal() -> ScriptedTerminal {
+    let mut t = ScriptedTerminal::new();
+    t.answers = false;
+    t.cursor = MAIN_SCREEN_CURSOR;
+    t
+}
+
+/// Copy mode's exit probe timed out, so its reply may still land in crossterm's queue.
+fn after_an_unread_exit_reply(term: &mut xai_ratatui_inline::Terminal<LandingBackend>) {
+    let probe = probe_cursor(&mut silent_terminal(), true);
+    assert!(probe.left_reply_unread());
+    note_unread_reply(term, &probe);
+}
+
+#[test]
+fn a_minimal_switch_after_copy_mode_left_a_stale_reply_never_prints_above_the_real_cursor() {
+    let mut term = landing_terminal(&[LATE_MARKER_REPLY]);
+    after_an_unread_exit_reply(&mut term);
+    let mut tty = ScriptedTerminal::new();
+    tty.cursor = MAIN_SCREEN_CURSOR;
+    let (placed, _) = anchor_inline_viewport(&mut term, 3, Some(&mut tty));
+    placed.expect("minimal viewport");
+    let start = print_start(&mut term, 3);
+    assert!(
+        start.1 >= MAIN_SCREEN_CURSOR.1,
+        "print starts at {start:?}, above the real cursor"
+    );
+    assert_eq!(term.backend().queries, 0, "no crossterm cursor query");
+}
+
+#[test]
+fn a_fallback_after_a_timed_out_entry_probe_never_prints_above_the_real_cursor() {
+    let mut term = landing_terminal(&[LATE_MARKER_REPLY]);
+    let mut tty = silent_terminal();
+    let (placed, _) = anchor_inline_viewport(&mut term, 1, Some(&mut tty));
+    placed.expect("copy viewport");
+    // One probe writes two queries (the cursor, then the marker); the fallback writes none.
+    assert_eq!(tty.queries, 2, "the fallback does not query again");
+    assert_eq!(term.backend().queries, 0, "no crossterm cursor query");
+    assert!(
+        term.cursor_queries_forbidden(),
+        "the unread reply forbids later queries"
+    );
+    let start = print_start(&mut term, 3);
+    assert!(
+        start.1 >= MAIN_SCREEN_CURSOR.1,
+        "print starts at {start:?}, above the real cursor"
+    );
+}
+
+#[test]
+fn after_a_reply_went_unread_a_resize_anchors_without_asking() {
+    let mut term = landing_terminal(&[LATE_MARKER_REPLY]);
+    term.set_inline_viewport_at(3, ratatui::layout::Position::new(0, MAIN_SCREEN_CURSOR.1))
+        .expect("minimal viewport");
+    after_an_unread_exit_reply(&mut term);
+    term.backend_mut().size = ratatui::layout::Size::new(70, 24);
+    term.resize(ratatui::layout::Rect::new(0, 0, 70, 24))
+        .expect("resize");
+    assert_eq!(term.backend().queries, 0, "no crossterm cursor query");
+    let top = term.viewport_area().y;
+    assert!(
+        top >= MAIN_SCREEN_CURSOR.1,
+        "viewport top {top} climbed above the real cursor"
+    );
+    let start = print_start(&mut term, 3);
+    assert!(
+        start.1 >= MAIN_SCREEN_CURSOR.1,
+        "print starts at {start:?}, above the real cursor"
+    );
+}
+
+#[test]
+fn the_suspend_cursor_reads_never_take_a_stale_reply() {
+    let mut term = landing_terminal(&[(0, 0)]);
+    let mut tty = ScriptedTerminal::new().with_stale_reply((0, 0));
+    tty.cursor = MAIN_SCREEN_CURSOR;
+    assert_eq!(
+        read_cursor_position(&mut term, Some(&mut tty)),
+        Some(MAIN_SCREEN_CURSOR)
+    );
+    assert_eq!(term.backend().queries, 0, "no crossterm cursor query");
+}
+
+#[test]
+fn a_reply_read_among_the_leftovers_leaves_nothing_unread() {
+    let probe = probe_cursor(&mut ScriptedTerminal::new(), true);
+    assert!(probe.is_ok());
+    assert!(!probe.left_reply_unread());
+    let mut term = landing_terminal(&[]);
+    note_unread_reply(&mut term, &probe);
+    assert!(!term.cursor_queries_forbidden());
+}
+
+#[test]
+fn the_pager_paths_that_run_after_copy_mode_never_ask_crossterm_for_the_cursor() {
+    for (file, source) in [
+        ("event_loop.rs", include_str!("event_loop.rs")),
+        ("mode_switch.rs", include_str!("mode_switch.rs")),
+        ("copy_mode.rs", include_str!("copy_mode.rs")),
+    ] {
+        assert!(
+            !source.contains("cursor::position("),
+            "{file} asks crossterm for the cursor"
+        );
+    }
 }

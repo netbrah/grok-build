@@ -177,9 +177,17 @@ pub(crate) struct CursorProbe {
     pub(crate) input: Vec<Event>,
     /// [`probe_cursor_position`] only: the cursor as the terminal reported it, before the marker move.
     pub(crate) position: Option<(u16, u16)>,
+    /// The reply naming the marker was read (in the wait or among the leftovers), so no reply to this probe is in flight:
+    /// a terminal answers in order.
+    pub(crate) marker_seen: bool,
 }
 
 impl CursorProbe {
+    /// A query was written and its reply never read: it may still arrive.
+    pub(crate) fn left_reply_unread(&self) -> bool {
+        !self.marker_seen && !matches!(self.result, Err(ProbeMiss::NoTerminal))
+    }
+
     pub(crate) fn ok(&self) -> Option<usize> {
         self.result.ok()
     }
@@ -214,6 +222,7 @@ fn run_probe(io: &mut impl CursorProbeIo, restore: bool, report_position: bool) 
         result: Err(ProbeMiss::NoTerminal),
         input: Vec::new(),
         position: None,
+        marker_seen: false,
     };
     let Some((width, _)) = io.size() else {
         return probe;
@@ -261,6 +270,7 @@ fn run_probe(io: &mut impl CursorProbeIo, restore: bool, report_position: bool) 
             }
         }
         if answered {
+            probe.marker_seen = true;
             if report_position {
                 probe.position = last_before_marker;
             }
@@ -270,14 +280,19 @@ fn run_probe(io: &mut impl CursorProbeIo, restore: bool, report_position: bool) 
             break Err(ProbeMiss::TooManyStale);
         }
     };
-    read_leftovers(io, &mut parser, &mut probe);
+    read_leftovers(io, &mut parser, &mut probe, marker);
     probe
 }
 
 /// After the marker's reply: finish a sequence cut off mid-way. After a probe that gave up: also read leftover replies
 /// for a short grace. A sequence or paste in progress always gets [`MID_SEQUENCE_WAIT`] for its next byte, so a read
 /// boundary inside it never splits it into a lone Esc and stray text.
-fn read_leftovers(io: &mut impl CursorProbeIo, parser: &mut InputParser, probe: &mut CursorProbe) {
+fn read_leftovers(
+    io: &mut impl CursorProbeIo,
+    parser: &mut InputParser,
+    probe: &mut CursorProbe,
+    marker: (u16, u16),
+) {
     let start = Instant::now();
     let grace_end = start + LEFTOVER_REPLY_GRACE;
     let hard_end = start + CURSOR_PROBE_TIMEOUT;
@@ -297,8 +312,9 @@ fn read_leftovers(io: &mut impl CursorProbeIo, parser: &mut InputParser, probe: 
             break;
         };
         for token in parser.push(byte) {
-            if let Token::Event(event) = token {
-                probe.input.push(event);
+            match token {
+                Token::Event(event) => probe.input.push(event),
+                Token::Cursor(reply) => probe.marker_seen |= reply == marker,
             }
         }
     }
@@ -307,6 +323,91 @@ fn read_leftovers(io: &mut impl CursorProbeIo, parser: &mut InputParser, probe: 
             probe.input.push(event);
         }
     }
+}
+
+/// Ask the terminal nothing more once a probe left its reply unread: that reply may still arrive, land in crossterm's
+/// queue (which only a crossterm cursor query reads), and be taken there for the cursor. From then on every inline
+/// viewport anchors without asking (xai-ratatui-inline `Terminal::forbid_cursor_queries`).
+pub(crate) fn note_unread_reply<B: ratatui::backend::Backend>(
+    terminal: &mut xai_ratatui_inline::Terminal<B>,
+    probe: &CursorProbe,
+) {
+    if probe.left_reply_unread() && !terminal.cursor_queries_forbidden() {
+        tracing::info!(result = ?probe.result, "cursor probe reply unread; no more cursor queries");
+        terminal.forbid_cursor_queries();
+    }
+}
+
+/// The bottom row. An inline viewport anchored there sits on the last rows after appending its own height in newlines
+/// from the real cursor, so its top is never above the real cursor row (xai-ratatui-inline `inline_area_at`).
+fn bottom_anchor<B: ratatui::backend::Backend>(
+    terminal: &xai_ratatui_inline::Terminal<B>,
+) -> std::io::Result<ratatui::layout::Position> {
+    let size = terminal.backend().size()?;
+    Ok(ratatui::layout::Position::new(
+        0,
+        size.height.saturating_sub(1),
+    ))
+}
+
+/// Place an inline viewport of `height` rows. With a tty to probe (`io`, reader parked), the tty-fd probe's own reply
+/// anchors it; with no reply, the bottom row does, and no query is written again. Without a tty (raw mode off) the
+/// viewport's own query runs, which the terminal refuses once any probe left a reply unread. `input` is what the probe read.
+pub(crate) fn anchor_inline_viewport<B: ratatui::backend::Backend>(
+    terminal: &mut xai_ratatui_inline::Terminal<B>,
+    height: u16,
+    io: Option<&mut impl CursorProbeIo>,
+) -> (std::io::Result<()>, Vec<Event>) {
+    let Some(io) = io else {
+        return (
+            terminal.set_viewport(ratatui::Viewport::Inline(height)),
+            Vec::new(),
+        );
+    };
+    let probe = probe_cursor_position(io);
+    note_unread_reply(terminal, &probe);
+    let anchor = match probe.position {
+        Some((x, y)) => Ok(ratatui::layout::Position::new(x, y)),
+        None => bottom_anchor(terminal),
+    };
+    let placed = anchor.and_then(|anchor| terminal.set_inline_viewport_at(height, anchor));
+    (placed, probe.input)
+}
+
+/// The cursor as the tty-fd probe read it, or `None`; never a crossterm cursor query. The input it read is dropped:
+/// the suspend path that calls this discards input typed around the child.
+pub(crate) fn read_cursor_position<B: ratatui::backend::Backend>(
+    terminal: &mut xai_ratatui_inline::Terminal<B>,
+    io: Option<&mut impl CursorProbeIo>,
+) -> Option<(u16, u16)> {
+    let probe = probe_cursor_position(io?);
+    note_unread_reply(terminal, &probe);
+    probe.position
+}
+
+/// [`anchor_inline_viewport`] on the real tty: crossterm's already-decoded events come first, then what the probe read.
+/// The reader must be parked.
+pub(crate) fn anchor_inline_viewport_on_tty(
+    terminal: &mut PagerTerminal,
+    height: u16,
+) -> (std::io::Result<()>, Vec<TimedInputEvent>) {
+    let mut held = Vec::new();
+    let mut tty = TtyCursor::open();
+    if tty.is_some() {
+        drain_crossterm(&mut held);
+    }
+    let (placed, input) = anchor_inline_viewport(terminal, height, tty.as_mut());
+    let read_at = Instant::now();
+    held.extend(input.into_iter().map(|event| TimedInputEvent {
+        event,
+        arrived_at: read_at,
+    }));
+    (placed, held)
+}
+
+/// [`read_cursor_position`] on the real tty. The reader must be parked.
+pub(crate) fn read_cursor_position_on_tty(terminal: &mut PagerTerminal) -> Option<(u16, u16)> {
+    read_cursor_position(terminal, TtyCursor::open().as_mut())
 }
 
 /// Input the entry probe read goes back on the reader's queue: behind what the reader sent before it parked, ahead of
@@ -343,7 +444,8 @@ struct TtyCursor {
 impl TtyCursor {
     /// Outside raw mode (tests, a torn-down terminal) there is no tty to probe.
     fn open() -> Option<Self> {
-        if !crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+        // The Windows console reads the cursor through WinAPI: no reply to queue, nothing to probe.
+        if cfg!(windows) || !crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
             return None;
         }
         crate::terminal::raw_input::RawTtyInput::open().map(|input| Self { input })
@@ -495,25 +597,7 @@ pub(crate) fn enter(
     xai_crash_handler::terminal::set_main_screen_active(true);
     // The copy print lands where the viewport is anchored. An older cursor reply taken for the cursor would anchor it
     // above the real cursor and print over the output already on the main screen, so the entry reads its own reply.
-    let mut held = Vec::new();
-    let mut anchor = None;
-    if !cfg!(windows)
-        && let Some(mut tty) = TtyCursor::open()
-    {
-        drain_crossterm(&mut held);
-        let probe = probe_cursor_position(&mut tty);
-        let read_at = Instant::now();
-        held.extend(probe.input.into_iter().map(|event| TimedInputEvent {
-            event,
-            arrived_at: read_at,
-        }));
-        anchor = probe.position;
-    }
-    let placed = match anchor {
-        Some((x, y)) => terminal.set_inline_viewport_at(1, ratatui::layout::Position::new(x, y)),
-        // No reply of its own: the viewport's own query is all there is.
-        None => terminal.set_viewport(ratatui::Viewport::Inline(1)),
-    };
+    let (placed, held) = anchor_inline_viewport_on_tty(terminal, 1);
     if let Err(error) = placed {
         write_one(&exit_sequence(capture_was_on, kitty));
         reclaim_kitty(kitty);
@@ -584,6 +668,7 @@ pub(crate) fn exit(
         if fence == ExitFence::CursorReply {
             // Fence: the cursor-position reply comes after every byte typed before the restore landed.
             let probe = probe_cursor(&mut tty, EXIT_PROBE_RESTORES_CURSOR);
+            note_unread_reply(terminal, &probe);
             let read_at = Instant::now();
             late.extend(probe.input.into_iter().map(|event| TimedInputEvent {
                 event,

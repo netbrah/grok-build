@@ -73,15 +73,21 @@ pub(crate) fn transition_terminal(
     input_paused: &AtomicBool,
     reader_parked: &AtomicBool,
     input_rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::event_loop::TimedInputEvent>,
+    input_replay: Option<
+        &tokio::sync::mpsc::WeakUnboundedSender<super::event_loop::TimedInputEvent>,
+    >,
 ) -> ModeSwitchOutcome {
     if let Err(reason) = park_and_drain(terminal, input_paused, reader_parked) {
         return ModeSwitchOutcome::Aborted(reason);
     }
 
-    let outcome = perform_screen_transition(terminal, from, to, minimal_live_rows);
+    let mut held = Vec::new();
+    let outcome = perform_screen_transition(terminal, from, to, minimal_live_rows, &mut held);
 
     // Only input that raced in before the reader parked can reach this channel; later input stays in the tty
     while input_rx.try_recv().is_ok() {}
+    // Input the viewport probe read off the tty is newer than that, and still the user's.
+    super::copy_mode::hand_back(input_replay, held);
     input_paused.store(false, Ordering::Release);
     outcome
 }
@@ -119,6 +125,7 @@ fn perform_screen_transition(
     from: ScreenMode,
     to: ScreenMode,
     minimal_live_rows: u16,
+    held: &mut Vec<super::event_loop::TimedInputEvent>,
 ) -> ModeSwitchOutcome {
     match to {
         ScreenMode::Minimal => {
@@ -153,8 +160,12 @@ fn perform_screen_transition(
             super::set_current_screen_mode(ScreenMode::Minimal);
             let rows = crossterm::terminal::size().map(|(_, r)| r).unwrap_or(24);
             let viewport_rows = minimal_live_rows.clamp(3, rows.saturating_sub(1).max(3));
-            // CPR query: the parked reader must be the only stdin consumer.
-            match terminal.set_viewport(ratatui::Viewport::Inline(viewport_rows)) {
+            // The tty-fd probe, never a crossterm cursor query: a reply copy mode left in crossterm's queue would anchor
+            // the viewport above the real cursor. The parked reader must be the only stdin consumer.
+            let (placed, input) =
+                super::copy_mode::anchor_inline_viewport_on_tty(terminal, viewport_rows);
+            held.extend(input);
+            match placed {
                 Ok(()) => ModeSwitchOutcome::Switched,
                 Err(error) => {
                     xai_grok_shell::util::with_locked_stderr(|stderr| {
