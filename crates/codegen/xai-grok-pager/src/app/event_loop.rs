@@ -426,9 +426,10 @@ fn suspend_for_child(
             return Err(error);
         }
     }
+    // The tty-fd probe, never a crossterm cursor query: a reply copy mode left queued would be read as the cursor.
     let pre_cursor = screen_mode
         .is_minimal()
-        .then(|| crossterm::cursor::position().ok())
+        .then(|| crate::app::copy_mode::read_cursor_position_on_tty(terminal))
         .flatten();
     let kitty_pushed = crate::app::kitty_flags_pushed();
     let mouse_captured = crate::app::MOUSE_CAPTURE_ENABLED.load(Ordering::Acquire);
@@ -475,7 +476,7 @@ fn suspend_for_child(
         let _ = crossterm::event::read();
     }
     let moved_cursor = pre_cursor.and_then(|pre| {
-        let post = crossterm::cursor::position().ok()?;
+        let post = crate::app::copy_mode::read_cursor_position_on_tty(terminal)?;
         (post != pre).then_some(post)
     });
     while input_rx.try_recv().is_ok() {}
@@ -950,6 +951,7 @@ fn run_pending_mode_switch(
     input_paused: &std::sync::atomic::AtomicBool,
     reader_parked: &std::sync::atomic::AtomicBool,
     input_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TimedInputEvent>,
+    input_replay: &tokio::sync::mpsc::WeakUnboundedSender<TimedInputEvent>,
     presenter: &mut Presenter,
     tasks: &mut JoinSet<TaskResult>,
     progress_tx: &tokio::sync::mpsc::UnboundedSender<effects::RestoreProgressMsg>,
@@ -974,6 +976,7 @@ fn run_pending_mode_switch(
         input_paused,
         reader_parked,
         input_rx,
+        Some(input_replay),
     ) {
         crate::app::mode_switch::ModeSwitchOutcome::Switched => {
             crate::app::mode_switch::reseed_screen_mode(app, target);
@@ -1967,6 +1970,7 @@ pub(crate) async fn run(
             &input_paused,
             &reader_parked,
             &mut input_rx,
+            &input_replay,
             &mut presenter,
             &mut tasks,
             &progress_tx,
@@ -5501,6 +5505,7 @@ mod tests {
             &paused,
             &parked,
             &mut rx,
+            &tokio::sync::mpsc::unbounded_channel::<TimedInputEvent>().0.downgrade(),
             &mut presenter,
             &mut tasks,
             &progress_tx,
