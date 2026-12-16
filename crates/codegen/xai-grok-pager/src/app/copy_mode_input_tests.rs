@@ -60,7 +60,8 @@ fn kitty_keys_keep_their_modifiers_and_event_type() {
     let mut release = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     release.kind = KeyEventKind::Release;
     assert_eq!(
-        decode(b"\x1b[99;5u\x1b[99;5:3u\x1b[27u\x1b[57399u"),
+        // 57376 is F13: kitty's keypad keys decode (round 7), its other functional keys still do not.
+        decode(b"\x1b[99;5u\x1b[99;5:3u\x1b[27u\x1b[57376u"),
         vec![
             k(KeyCode::Char('c'), KeyModifiers::CONTROL),
             Token::Event(Event::Key(release)),
@@ -130,4 +131,86 @@ fn an_escape_at_the_end_of_one_read_joins_the_rest_in_the_next() {
     }
     assert_eq!(out, vec![k(KeyCode::Right, KeyModifiers::CONTROL)]);
     assert!(parser.finish().is_empty());
+}
+
+// Round 7: keys crossterm 0.28.1 decodes that the fence dropped.
+
+fn keypad(code: KeyCode, modifiers: KeyModifiers, state: KeyEventState) -> Token {
+    Token::Event(Event::Key(KeyEvent::new_with_kind_and_state(
+        code,
+        modifiers,
+        KeyEventKind::Press,
+        state,
+    )))
+}
+
+#[test]
+fn kitty_keypad_keys_decode_like_crossterm() {
+    assert_eq!(
+        decode(b"\x1b[57400u\x1b[57414;129u\x1b[57417;5u\x1b[57427u"),
+        vec![
+            keypad(
+                KeyCode::Char('1'),
+                KeyModifiers::NONE,
+                KeyEventState::KEYPAD
+            ),
+            keypad(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                KeyEventState::KEYPAD | KeyEventState::NUM_LOCK
+            ),
+            keypad(KeyCode::Left, KeyModifiers::CONTROL, KeyEventState::KEYPAD),
+            keypad(
+                KeyCode::KeypadBegin,
+                KeyModifiers::NONE,
+                KeyEventState::KEYPAD
+            ),
+        ]
+    );
+}
+
+#[test]
+fn lock_modifiers_become_key_state_like_crossterm() {
+    assert_eq!(
+        decode(b"\x1b[97;65u\x1b[3;129~"),
+        vec![
+            keypad(
+                KeyCode::Char('a'),
+                KeyModifiers::NONE,
+                KeyEventState::CAPS_LOCK
+            ),
+            keypad(KeyCode::Delete, KeyModifiers::NONE, KeyEventState::NUM_LOCK),
+        ]
+    );
+}
+
+#[test]
+fn a_sequence_left_unfinished_comes_back_as_esc_then_its_characters() {
+    assert_eq!(
+        decode(b"\x1b[1;"),
+        vec![
+            k(KeyCode::Esc, KeyModifiers::NONE),
+            k(KeyCode::Char('['), KeyModifiers::NONE),
+            k(KeyCode::Char('1'), KeyModifiers::NONE),
+            k(KeyCode::Char(';'), KeyModifiers::NONE),
+        ]
+    );
+    assert_eq!(
+        decode(b"\x1bO"),
+        vec![
+            k(KeyCode::Esc, KeyModifiers::NONE),
+            k(KeyCode::Char('O'), KeyModifiers::SHIFT),
+        ]
+    );
+}
+
+#[test]
+fn a_status_report_decodes_to_status_and_a_lookalike_inside_a_paste_is_text() {
+    assert_eq!(decode(b"\x1b[0n"), vec![Token::Status]);
+    assert_eq!(
+        decode(b"\x1b[200~\x1b[0n\x1b[201~"),
+        vec![Token::Event(Event::Paste("\x1b[0n".into()))]
+    );
+    // Other status-shaped replies are not this one.
+    assert_eq!(decode(b"\x1b[3n\x1b[?0n"), vec![]);
 }

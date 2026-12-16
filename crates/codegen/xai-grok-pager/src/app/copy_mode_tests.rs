@@ -468,8 +468,9 @@ fn entry_whose_viewport_switch_fails_rolls_back_to_fullscreen() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut app = fullscreen_app();
-    // The channel-backed test terminal has no tty, so the inline viewport's cursor query fails.
+    // With no tty the viewport now anchors on the bottom row without asking (round 7), so the switch is made to fail.
     let (mut terminal, _frames) = crate::test_util::test_terminal();
+    FAIL_ENTRY_VIEWPORT.set(true);
     let prev_mode = crate::app::current_screen_mode();
     let prev_kitty = crate::terminal::pushed_kitty_flags();
     let prev_capture = crate::app::MOUSE_CAPTURE_ENABLED.swap(true, Ordering::AcqRel);
@@ -481,6 +482,7 @@ fn entry_whose_viewport_switch_fails_rolls_back_to_fullscreen() {
             result = enter(&mut app, &mut terminal, paused, parked, None);
         });
     });
+    FAIL_ENTRY_VIEWPORT.set(false);
     let after = (
         crate::app::current_screen_mode(),
         crate::terminal::pushed_kitty_flags(),
@@ -560,6 +562,8 @@ fn exit_without_a_parked_reader_keeps_queued_input_and_drops_ctrl_c_and_mouse() 
 #[derive(Debug)]
 enum Sent {
     Reply((u16, u16), bool),
+    /// A status report (`CSI 0 n`), with whether it answers a query written during this test's probe.
+    Status(bool),
     Typed(Vec<u8>),
     /// Nothing more arrives for this long after the reader reaches it (a read boundary with a pause).
     Gap(std::time::Duration),
@@ -567,7 +571,6 @@ enum Sent {
 
 /// A terminal that answers each cursor query, in order, after anything it already sent; the probe reads its bytes.
 struct ScriptedTerminal {
-    width: u16,
     cursor: (u16, u16),
     saved: Option<(u16, u16)>,
     answers: bool,
@@ -586,7 +589,6 @@ struct ScriptedTerminal {
 impl ScriptedTerminal {
     fn new() -> Self {
         Self {
-            width: 80,
             cursor: (3, 4),
             saved: None,
             answers: true,
@@ -601,6 +603,12 @@ impl ScriptedTerminal {
 
     fn with_stale_reply(mut self, reply: (u16, u16)) -> Self {
         self.queued.push_back(Sent::Reply(reply, false));
+        self
+    }
+
+    /// A status report an earlier probe asked for, arriving late.
+    fn with_stale_status(mut self) -> Self {
+        self.queued.push_back(Sent::Status(false));
         self
     }
 
@@ -624,10 +632,6 @@ impl ScriptedTerminal {
 }
 
 impl CursorProbeIo for ScriptedTerminal {
-    fn size(&mut self) -> Option<(u16, u16)> {
-        Some((self.width, 24))
-    }
-
     fn write(&mut self, bytes: &[u8], _deadline: std::time::Instant) -> bool {
         let seq = std::str::from_utf8(bytes).expect("utf-8 writes");
         let mut rest = seq;
@@ -642,6 +646,12 @@ impl CursorProbeIo for ScriptedTerminal {
                 rest = tail;
             } else if let Some(tail) = rest.strip_prefix("\x1b[6n") {
                 self.query();
+                rest = tail;
+            } else if let Some(tail) = rest.strip_prefix("\x1b[5n") {
+                self.queries += 1;
+                if self.answers {
+                    self.queued.push_back(Sent::Status(true));
+                }
                 rest = tail;
             } else if let Some(tail) = rest.strip_prefix("\x1b[") {
                 let end = tail.find('H').expect("only cursor moves are scripted");
@@ -681,6 +691,10 @@ impl CursorProbeIo for ScriptedTerminal {
                     self.reading
                         .extend(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
                 }
+                Some(Sent::Status(fresh)) => {
+                    self.last_query_reply_fresh = Some(fresh);
+                    self.reading.extend(b"\x1b[0n");
+                }
                 Some(Sent::Typed(bytes)) => self.reading.extend(bytes),
                 Some(Sent::Gap(_)) => unreachable!("gaps are waited out above"),
                 None => {
@@ -696,7 +710,7 @@ impl CursorProbeIo for ScriptedTerminal {
 #[test]
 fn a_stale_cursor_reply_queued_before_the_fence_query_does_not_end_the_fence() {
     let mut term = ScriptedTerminal::new().with_stale_reply((0, 7));
-    let result = probe_cursor(&mut term, false);
+    let result = probe_cursor(&mut term);
     assert_eq!(result.ok(), Some(1), "one stale reply read and dropped");
     assert_eq!(
         term.last_query_reply_fresh,
@@ -710,7 +724,7 @@ fn the_cursor_probe_leaves_no_reply_queued_behind_it() {
     let mut term = ScriptedTerminal::new()
         .with_stale_reply((0, 7))
         .with_stale_reply((12, 2));
-    assert!(probe_cursor(&mut term, false).is_ok());
+    assert!(probe_cursor(&mut term).is_ok());
     assert!(
         term.queued.is_empty(),
         "the next query must not read a leftover: {:?}",
@@ -721,7 +735,7 @@ fn the_cursor_probe_leaves_no_reply_queued_behind_it() {
 #[test]
 fn with_no_stale_reply_the_cursor_probe_costs_one_round_trip() {
     let mut term = ScriptedTerminal::new();
-    assert_eq!(probe_cursor(&mut term, false).ok(), Some(0));
+    assert_eq!(probe_cursor(&mut term).ok(), Some(0));
     assert_eq!(term.queries, 1);
     assert!(term.queued.is_empty());
 }
@@ -729,7 +743,9 @@ fn with_no_stale_reply_the_cursor_probe_costs_one_round_trip() {
 #[test]
 fn the_entry_probe_puts_the_cursor_back_for_the_inline_viewport_query() {
     let mut term = ScriptedTerminal::new().with_stale_reply((0, 7));
-    assert!(probe_cursor(&mut term, true).is_ok());
+    let probe = probe_cursor_position(&mut term);
+    assert!(probe.is_ok());
+    assert_eq!(probe.position, Some((3, 4)));
     assert_eq!(term.cursor, (3, 4), "cursor restored");
     assert!(term.queued.is_empty());
 }
@@ -740,7 +756,7 @@ fn cursor_replies_that_never_answer_the_probe_end_it_after_a_bound() {
     for _ in 0..16 {
         term = term.with_stale_reply((0, 7));
     }
-    let probe = probe_cursor(&mut term, false);
+    let probe = probe_cursor(&mut term);
     assert!(probe.is_err(), "no fresh reply seen");
     assert_eq!(probe.result, Err(ProbeMiss::TooManyStale));
     // R-scm-o1: one query per probe, so the bound is on replies read, not on queries written.
@@ -751,7 +767,7 @@ fn cursor_replies_that_never_answer_the_probe_end_it_after_a_bound() {
 fn a_terminal_that_never_answers_ends_the_probe_on_the_first_timeout() {
     let mut term = ScriptedTerminal::new();
     term.answers = false;
-    assert!(probe_cursor(&mut term, false).is_err());
+    assert!(probe_cursor(&mut term).is_err());
     assert_eq!(term.queries, 1);
 }
 
@@ -763,7 +779,7 @@ fn a_key_typed_between_two_stale_cursor_replies_is_replayed_in_order() {
         .with_typed(b"b\x03")
         .with_stale_reply((12, 2))
         .with_typed("\u{e9}".as_bytes());
-    let probe = probe_cursor(&mut term, false);
+    let probe = probe_cursor(&mut term);
     assert_eq!(probe.ok(), Some(2));
     assert_eq!(
         probe.input,
@@ -782,7 +798,7 @@ fn the_exit_fence_replays_the_bytes_its_probe_read_ahead_of_later_input() {
     let mut term = ScriptedTerminal::new()
         .with_stale_reply((0, 7))
         .with_typed(b"x\x03");
-    let probe = probe_cursor(&mut term, EXIT_PROBE_RESTORES_CURSOR);
+    let probe = probe_cursor(&mut term);
     let read: Vec<TimedInputEvent> = probe.input.into_iter().map(TimedInputEvent::now).collect();
     assert_eq!(
         events(&fence_filter(read)),
@@ -810,7 +826,7 @@ fn stale_cursor_replies_cost_no_timed_out_query() {
     let mut term = ScriptedTerminal::new()
         .with_stale_reply((0, 7))
         .with_stale_reply((12, 2));
-    assert_eq!(probe_cursor(&mut term, false).ok(), Some(2));
+    assert_eq!(probe_cursor(&mut term).ok(), Some(2));
     assert_eq!(
         term.queries, 1,
         "one query, however many older replies came first"
@@ -824,7 +840,7 @@ fn a_probe_that_gives_up_on_stale_replies_falls_back_to_the_drop_window() {
     for _ in 0..16 {
         term = term.with_stale_reply((0, 7));
     }
-    let probe = probe_cursor(&mut term, false);
+    let probe = probe_cursor(&mut term);
     assert_eq!(
         fence_after_probe(ExitFence::CursorReply, &probe.result),
         ExitFence::DropWindow(PARK_FAILED_FENCE_WINDOW)
@@ -848,7 +864,7 @@ fn a_probe_that_times_out_or_cannot_write_falls_back_to_the_drop_window() {
     }
     let mut term = ScriptedTerminal::new();
     term.answers = false;
-    let probe = probe_cursor(&mut term, false);
+    let probe = probe_cursor(&mut term);
     assert_eq!(probe.result, Err(ProbeMiss::TimedOut));
     assert_eq!(
         fence_after_probe(ExitFence::CursorReply, &probe.result),
@@ -863,7 +879,7 @@ fn a_probe_that_gives_up_still_reads_the_leftover_replies() {
         term = term.with_stale_reply((0, 7));
     }
     let mut term = term.with_typed(b"z");
-    let probe = probe_cursor(&mut term, false);
+    let probe = probe_cursor(&mut term);
     assert!(probe.is_err());
     assert!(
         term.queued.is_empty(),
@@ -984,9 +1000,10 @@ fn exit_retries_a_failed_park_before_falling_back_to_the_drop_window() {
         app
     });
     restore_terminal_globals(prev);
-    assert_eq!(
-        app.copy_exit_fence, None,
-        "the retried park succeeded, so the round-trip fence ran instead"
+    // The retried park succeeded, but the test has no tty to probe, so the exit opens the drop window (round 7).
+    assert!(
+        app.copy_exit_fence.is_some(),
+        "parked with no tty to probe: the drop window, not no fence"
     );
     assert!(!input_paused.load(Ordering::Acquire), "input resumed");
 }
@@ -1045,7 +1062,7 @@ fn a_paste_read_during_the_exit_fence_is_kept_like_a_key() {
 #[test]
 fn the_exit_probe_puts_the_cursor_back_before_the_repaint() {
     let mut term = ScriptedTerminal::new();
-    assert!(probe_cursor(&mut term, EXIT_PROBE_RESTORES_CURSOR).is_ok());
+    assert!(probe_cursor(&mut term).is_ok());
     assert_eq!(
         term.cursor,
         (3, 4),
@@ -1277,7 +1294,7 @@ fn a_key_split_across_two_raw_reads_before_the_reply_is_one_key() {
         .with_typed(b"\x1b")
         .with_gap(40)
         .with_typed(b"[A");
-    let probe = probe_cursor(&mut term, false);
+    let probe = probe_cursor(&mut term);
     assert_eq!(probe.ok(), Some(0));
     assert_eq!(
         probe.input,
@@ -1303,7 +1320,7 @@ fn a_key_split_across_two_raw_reads_during_the_leftover_read_is_one_key() {
             .with_gap(60)
             .with_typed(b"[A"),
     );
-    let probe = probe_cursor(&mut term, false);
+    let probe = probe_cursor(&mut term);
     assert_eq!(probe.result, Err(ProbeMiss::TooManyStale));
     assert_eq!(
         probe.input,
@@ -1320,7 +1337,7 @@ fn a_paste_split_across_two_raw_reads_during_the_leftover_read_is_kept_whole() {
             .with_gap(60)
             .with_typed(b"cd\x1b[201~"),
     );
-    let probe = probe_cursor(&mut term, false);
+    let probe = probe_cursor(&mut term);
     assert_eq!(
         probe.input,
         vec![Event::Paste("ab\x1b[12;3xcd".into())],
@@ -1332,7 +1349,7 @@ fn a_paste_split_across_two_raw_reads_during_the_leftover_read_is_kept_whole() {
 fn a_marker_lookalike_inside_a_paste_is_pasted_not_taken_as_the_reply() {
     let mut term = ScriptedTerminal::new()
         .with_typed(b"\x1b[200~\x1b[1;80R\x1b[1;79R\x1b[1;78R\x1b[1;77R\x1b[201~");
-    let probe = probe_cursor(&mut term, false);
+    let probe = probe_cursor(&mut term);
     assert_eq!(probe.ok(), Some(0));
     assert_eq!(
         probe.input,
@@ -1384,7 +1401,7 @@ fn silent_terminal() -> ScriptedTerminal {
 
 /// Copy mode's exit probe timed out, so its reply may still land in crossterm's queue.
 fn after_an_unread_exit_reply(term: &mut xai_ratatui_inline::Terminal<LandingBackend>) {
-    let probe = probe_cursor(&mut silent_terminal(), true);
+    let probe = probe_cursor(&mut silent_terminal());
     assert!(probe.left_reply_unread());
     note_unread_reply(term, &probe);
 }
@@ -1461,7 +1478,7 @@ fn the_suspend_cursor_reads_never_take_a_stale_reply() {
 
 #[test]
 fn a_reply_read_among_the_leftovers_leaves_nothing_unread() {
-    let probe = probe_cursor(&mut ScriptedTerminal::new(), true);
+    let probe = probe_cursor(&mut ScriptedTerminal::new());
     assert!(probe.is_ok());
     assert!(!probe.left_reply_unread());
     let mut term = landing_terminal(&[]);
@@ -1481,4 +1498,194 @@ fn the_pager_paths_that_run_after_copy_mode_never_ask_crossterm_for_the_cursor()
             "{file} asks crossterm for the cursor"
         );
     }
+}
+
+// Round 7 (harness-lead's delta review of d5f90c943). A cursor reply cannot say which query it answers, so no reply
+// may end a probe by naming a cell.
+
+/// The four top-row cells the marker rotated through at d5f90c943, on an 80-column terminal.
+const OLD_MARKER_CELLS: [(u16, u16); 4] = [(79, 0), (78, 0), (77, 0), (76, 0)];
+
+#[test]
+fn the_entry_probe_reads_its_own_reply_wherever_the_cursor_rests() {
+    for cell in OLD_MARKER_CELLS {
+        // Enough probes that any rotation puts a marker on the cell.
+        for _ in 0..OLD_MARKER_CELLS.len() {
+            let mut term = ScriptedTerminal::new();
+            term.cursor = cell;
+            let probe = probe_cursor_position(&mut term);
+            assert_eq!(probe.position, Some(cell), "the cursor at {cell:?}");
+            assert!(probe.is_ok(), "{:?}", probe.result);
+            assert!(!probe.left_reply_unread(), "the probe's own reply was read");
+            assert!(
+                term.queued.is_empty(),
+                "nothing left for crossterm: {:?}",
+                term.queued
+            );
+        }
+    }
+}
+
+#[test]
+fn a_stale_reply_naming_an_old_marker_cell_does_not_end_the_probe() {
+    for cell in OLD_MARKER_CELLS {
+        for _ in 0..OLD_MARKER_CELLS.len() {
+            let mut term = ScriptedTerminal::new().with_stale_reply(cell);
+            let probe = probe_cursor(&mut term);
+            assert_eq!(
+                probe.ok(),
+                Some(1),
+                "the stale {cell:?} is read and dropped"
+            );
+            assert_eq!(
+                term.last_query_reply_fresh,
+                Some(true),
+                "ended on its own reply"
+            );
+            assert!(
+                term.queued.is_empty(),
+                "nothing left for crossterm: {:?}",
+                term.queued
+            );
+
+            let mut term = ScriptedTerminal::new().with_stale_reply(cell);
+            term.cursor = MAIN_SCREEN_CURSOR;
+            let probe = probe_cursor_position(&mut term);
+            assert_eq!(
+                probe.position,
+                Some(MAIN_SCREEN_CURSOR),
+                "not the stale {cell:?}"
+            );
+            assert!(
+                term.queued.is_empty(),
+                "nothing left for crossterm: {:?}",
+                term.queued
+            );
+        }
+    }
+}
+
+#[test]
+fn a_late_reply_from_an_earlier_timed_out_probe_is_never_taken_for_a_later_probes_own() {
+    let mut term = landing_terminal(&[LATE_MARKER_REPLY]);
+    after_an_unread_exit_reply(&mut term);
+    let late = || {
+        ScriptedTerminal::new()
+            .with_stale_reply(LATE_MARKER_REPLY)
+            .with_stale_status()
+            .with_typed(b"\x03")
+    };
+
+    let mut tty = late();
+    let (fence, _) = fence_exit(&mut term, ExitFence::CursorReply, Some(&mut tty));
+    assert_eq!(
+        fence,
+        ExitFence::DropWindow(PARK_FAILED_FENCE_WINDOW),
+        "a late reply could end the fence early, so the exit drops Ctrl+C for the window instead"
+    );
+    assert_eq!(tty.queries, 0, "no probe once a reply went unread");
+
+    let mut tty = late();
+    tty.cursor = MAIN_SCREEN_CURSOR;
+    let (placed, _) = anchor_inline_viewport(&mut term, 1, Some(&mut tty));
+    placed.expect("copy viewport");
+    assert_eq!(tty.queries, 0, "no probe once a reply went unread");
+    assert_eq!(term.backend().queries, 0, "no crossterm cursor query");
+    let start = print_start(&mut term, 3);
+    assert!(
+        start.1 >= MAIN_SCREEN_CURSOR.1,
+        "print starts at {start:?}, above the real cursor"
+    );
+
+    let mut tty = late();
+    assert_eq!(read_cursor_position(&mut term, Some(&mut tty)), None);
+    assert_eq!(tty.queries, 0, "no probe once a reply went unread");
+}
+
+#[test]
+fn an_exit_whose_parked_reader_has_no_tty_to_probe_opens_the_drop_window() {
+    let mut term = landing_terminal(&[]);
+    let (fence, input) = fence_exit(
+        &mut term,
+        ExitFence::CursorReply,
+        None::<&mut ScriptedTerminal>,
+    );
+    assert_eq!(fence, ExitFence::DropWindow(PARK_FAILED_FENCE_WINDOW));
+    assert!(input.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn with_no_tty_to_probe_the_viewport_anchors_on_the_bottom_row_without_asking() {
+    let mut term = landing_terminal(&[LATE_MARKER_REPLY]);
+    let (placed, _) = anchor_inline_viewport(&mut term, 1, None::<&mut ScriptedTerminal>);
+    placed.expect("copy viewport");
+    assert_eq!(term.backend().queries, 0, "no crossterm cursor query");
+    assert!(
+        term.cursor_queries_forbidden(),
+        "nothing was read, so no later query either"
+    );
+    let start = print_start(&mut term, 3);
+    assert!(
+        start.1 >= MAIN_SCREEN_CURSOR.1,
+        "print starts at {start:?}, above the real cursor"
+    );
+}
+
+#[test]
+fn a_paste_with_a_long_pause_inside_during_the_leftover_read_is_kept_whole() {
+    let mut term = gave_up_then(
+        ScriptedTerminal::new()
+            .with_typed(b"\x1b[200~ab")
+            .with_gap(300)
+            .with_typed(b"cd\x1b[201~"),
+    );
+    let probe = probe_cursor(&mut term);
+    assert_eq!(probe.input, vec![Event::Paste("abcd".into())]);
+    assert!(
+        term.queued.is_empty(),
+        "the paste's end was read: {:?}",
+        term.queued
+    );
+}
+
+#[test]
+fn the_entry_probe_takes_its_position_from_a_reply_read_among_the_leftovers() {
+    let mut term = gave_up_then(ScriptedTerminal::new());
+    term.cursor = MAIN_SCREEN_CURSOR;
+    let probe = probe_cursor_position(&mut term);
+    assert_eq!(probe.result, Err(ProbeMiss::TooManyStale));
+    assert!(
+        !probe.left_reply_unread(),
+        "its own reply came among the leftovers"
+    );
+    assert_eq!(probe.position, Some(MAIN_SCREEN_CURSOR));
+}
+
+#[cfg(unix)]
+#[test]
+fn entering_copy_mode_clears_the_last_exit_drop_window() {
+    let _serial = GLOBAL_TERMINAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = fullscreen_app();
+    app.copy_exit_fence = Some(std::time::Instant::now() + PARK_FAILED_FENCE_WINDOW);
+    let (mut terminal, _frames) = crate::test_util::test_terminal();
+    let prev_mode = crate::app::current_screen_mode();
+    let prev_kitty = crate::terminal::pushed_kitty_flags();
+    let prev_capture = crate::app::MOUSE_CAPTURE_ENABLED.load(Ordering::Acquire);
+    crate::app::set_current_screen_mode(ScreenMode::Fullscreen);
+    let _ = with_captured_stderr(|| {
+        with_parking_reader(|paused, parked| {
+            let _ = enter(&mut app, &mut terminal, paused, parked, None);
+        });
+    });
+    crate::app::set_current_screen_mode(prev_mode);
+    crate::terminal::set_pushed_kitty_flags(prev_kitty);
+    crate::app::MOUSE_CAPTURE_ENABLED.store(prev_capture, Ordering::Release);
+    xai_crash_handler::terminal::set_main_screen_active(false);
+    assert_eq!(
+        app.copy_exit_fence, None,
+        "a Ctrl+C typed to leave the new copy view is not dropped by the last exit's window"
+    );
 }
