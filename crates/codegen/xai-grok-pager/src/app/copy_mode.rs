@@ -181,6 +181,10 @@ pub(crate) fn probe_cursor(io: &mut impl CursorProbeIo, restore: bool) -> std::i
     result
 }
 
+/// The exit probe puts the cursor back where the restored alt screen left it, so it is not seen at the marker
+/// before the repaint.
+const EXIT_PROBE_RESTORES_CURSOR: bool = true;
+
 /// The real terminal: queries go through crossterm, which reads stdin itself, so the reader must be parked.
 struct TtyCursor;
 
@@ -431,7 +435,7 @@ pub(crate) fn exit(
     if parked && TtyCursor::available() {
         if fence == ExitFence::CursorReply {
             // Fence: the cursor-position reply comes after every byte typed before the restore landed.
-            let _ = probe_cursor(&mut TtyCursor, false);
+            let _ = probe_cursor(&mut TtyCursor, EXIT_PROBE_RESTORES_CURSOR);
         }
         while crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false) {
             match crossterm::event::read() {
