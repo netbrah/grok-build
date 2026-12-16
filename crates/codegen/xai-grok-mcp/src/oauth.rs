@@ -8,7 +8,7 @@ use crate::oauth_config::McpOAuthConfig;
 pub use crate::oauth_login::{
     AuthUrlEvent, AuthUrlHook, BrowserOpener, LoginOpts, LoginOutcome, PasteError, PastedRedirect,
     ProcessWaitHook, SubmitError, auth_url_state, cancel_login, parse_pasted_redirect,
-    set_auth_url_hook, set_wait_hook, submit_redirect, with_auth_url_hook,
+    set_auth_url_hook, set_wait_hook, submit_redirect, announce_wait, with_auth_url_hook, with_wait_hook,
 };
 use crate::rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource,
@@ -348,6 +348,8 @@ async fn lock_auth(
         .write(true)
         .open(&lock_path)
         .map_err(|e| AuthLockError::Unavailable(e.to_string()))?;
+    // Both hooks are read here, before the blocking thread: a task-local is not visible inside it.
+    let scoped_hook = crate::oauth_login::scoped_wait_hook();
     let process_hook = crate::oauth_login::process_wait_hook();
     let server = server_name.to_string();
     tokio::task::spawn_blocking(move || {
@@ -370,7 +372,7 @@ async fn lock_auth(
                         announced = true;
                         if let Some(on_wait) = &on_wait {
                             on_wait();
-                        } else if let Some(hook) = &process_hook {
+                        } else if let Some(hook) = scoped_hook.as_ref().or(process_hook.as_ref()) {
                             hook(&server);
                         }
                     }

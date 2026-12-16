@@ -1905,22 +1905,6 @@ pub(crate) fn submit_error_kind(e: &xai_grok_mcp::oauth::SubmitError) -> McpAuth
     }
 }
 
-/// Every "waiting for another sign-in" from the login lock, by server name, fanned out like the auth-URL events.
-static AUTH_WAIT_EVENTS: std::sync::LazyLock<tokio::sync::broadcast::Sender<String>> =
-    std::sync::LazyLock::new(|| {
-        xai_grok_mcp::oauth_login::set_wait_hook(Some(Arc::new(on_login_wait)));
-        tokio::sync::broadcast::channel(16).0
-    });
-
-/// The process-wide wait hook: a login for server is queued behind another sign-in.
-pub(crate) fn on_login_wait(server: &str) {
-    let _ = AUTH_WAIT_EVENTS.send(server.to_string());
-}
-
-pub(crate) fn subscribe_auth_wait_events() -> tokio::sync::broadcast::Receiver<String> {
-    AUTH_WAIT_EVENTS.subscribe()
-}
-
 /// x.ai/mcp/auth_waiting: the login for server_name waits on another sign-in. Carries nothing secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1947,7 +1931,7 @@ pub(crate) fn auth_waiting_notification(
 /// The waits of one auth_trigger: the "waiting for another sign-in" its own login announced, tagged with
 /// that trigger's attempt id.
 pub(crate) struct AuthWaitStream {
-    events: tokio::sync::broadcast::Receiver<String>,
+    events: tokio::sync::mpsc::UnboundedReceiver<String>,
     session_id: String,
     server: String,
     attempt_id: Option<u64>,
@@ -1955,14 +1939,10 @@ pub(crate) struct AuthWaitStream {
 
 impl AuthWaitStream {
     pub(crate) async fn next(&mut self) -> Option<McpAuthWaitingNotification> {
-        use tokio::sync::broadcast::error::RecvError;
         loop {
-            match self.events.recv().await {
-                Ok(waiting) if waiting == self.server => {
-                    return Some(auth_waiting_notification(&self.session_id, &self.server, self.attempt_id));
-                }
-                Ok(_) | Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return None,
+            let waiting = self.events.recv().await?;
+            if waiting == self.server {
+                return Some(auth_waiting_notification(&self.session_id, &self.server, self.attempt_id));
             }
         }
     }
@@ -1970,11 +1950,11 @@ impl AuthWaitStream {
 
 /// Where one auth_trigger's login runs. Only a login run inside this scope hands its link to this trigger:
 /// not another trigger's login for the same server, and not another session's.
-pub(crate) struct AuthUrlScope(xai_grok_mcp::oauth::AuthUrlHook);
+pub(crate) struct AuthUrlScope(xai_grok_mcp::oauth::AuthUrlHook, xai_grok_mcp::oauth_login::ProcessWaitHook);
 
 impl AuthUrlScope {
     pub(crate) async fn run<F: std::future::Future>(self, fut: F) -> F::Output {
-        xai_grok_mcp::oauth::with_auth_url_hook(self.0, fut).await
+        xai_grok_mcp::oauth::with_auth_url_hook(self.0, xai_grok_mcp::oauth::with_wait_hook(self.1, fut)).await
     }
 }
 
@@ -2002,10 +1982,14 @@ pub(crate) fn trigger_auth_urls(
     session_id: &str,
     server: &str,
     attempt_id: Option<u64>,
-) -> (AuthUrlScope, AuthUrlStream) {
+) -> (AuthUrlScope, AuthUrlStream, AuthWaitStream) {
     let (tx, events) = tokio::sync::mpsc::unbounded_channel();
     let hook: xai_grok_mcp::oauth::AuthUrlHook = Arc::new(move |event| {
         let _ = tx.send(event.clone());
+    });
+    let (wait_tx, wait_events) = tokio::sync::mpsc::unbounded_channel();
+    let wait_hook: xai_grok_mcp::oauth_login::ProcessWaitHook = Arc::new(move |server: &str| {
+        let _ = wait_tx.send(server.to_string());
     });
     let stream = AuthUrlStream {
         events,
@@ -2013,16 +1997,13 @@ pub(crate) fn trigger_auth_urls(
         server: server.to_string(),
         attempt_id,
     };
-    (AuthUrlScope(hook), stream)
-}
-
-pub(crate) fn trigger_auth_waits(session_id: &str, server: &str, attempt_id: Option<u64>) -> AuthWaitStream {
-    AuthWaitStream {
-        events: subscribe_auth_wait_events(),
+    let waits = AuthWaitStream {
+        events: wait_events,
         session_id: session_id.to_string(),
         server: server.to_string(),
         attempt_id,
-    }
+    };
+    (AuthUrlScope(hook, wait_hook), stream, waits)
 }
 
 pub(crate) fn auth_url_notification(
@@ -4268,8 +4249,8 @@ mod tests {
     /// by trigger 1, tagged 1. Trigger 2 never sees it, so it cannot re-tag it as its own.
     #[tokio::test]
     async fn a_link_reaches_only_the_trigger_whose_login_made_it() {
-        let (scope1, mut urls1) = trigger_auth_urls("sess-1", "docs", Some(1));
-        let (_scope2, mut urls2) = trigger_auth_urls("sess-2", "docs", Some(2));
+        let (scope1, mut urls1, _waits1) = trigger_auth_urls("sess-1", "docs", Some(1));
+        let (_scope2, mut urls2, _waits2) = trigger_auth_urls("sess-2", "docs", Some(2));
         let opts = xai_grok_mcp::oauth::LoginOpts::default();
         scope1.run(async { xai_grok_mcp::oauth::emit_auth_url_event(&opts, &docs_link("a")) }).await;
         let push = tokio::time::timeout(std::time::Duration::from_millis(500), urls1.next())
@@ -4292,11 +4273,9 @@ mod tests {
     /// once, by trigger 1, tagged 1. Trigger 2 never sees it, so it cannot put it on its own row.
     #[tokio::test]
     async fn a_wait_reaches_only_the_trigger_whose_login_announced_it() {
-        let (scope1, _urls1) = trigger_auth_urls("sess-1", "docs", Some(1));
-        let (_scope2, _urls2) = trigger_auth_urls("sess-2", "docs", Some(2));
-        let mut waits1 = trigger_auth_waits("sess-1", "docs", Some(1));
-        let mut waits2 = trigger_auth_waits("sess-2", "docs", Some(2));
-        scope1.run(async { on_login_wait("docs") }).await;
+        let (scope1, _urls1, mut waits1) = trigger_auth_urls("sess-1", "docs", Some(1));
+        let (_scope2, _urls2, mut waits2) = trigger_auth_urls("sess-2", "docs", Some(2));
+        scope1.run(async { xai_grok_mcp::oauth::announce_wait("docs") }).await;
         let push = tokio::time::timeout(std::time::Duration::from_millis(500), waits1.next())
             .await
             .expect("trigger 1 forwards its own wait")
@@ -4309,7 +4288,7 @@ mod tests {
     /// A login that no trigger started (another path, or another session's) is nobody's link to forward.
     #[tokio::test]
     async fn a_login_outside_every_trigger_reaches_no_one() {
-        let (_scope, mut urls) = trigger_auth_urls("sess-1", "docs", Some(1));
+        let (_scope, mut urls, _waits) = trigger_auth_urls("sess-1", "docs", Some(1));
         let opts = xai_grok_mcp::oauth::LoginOpts::default();
         xai_grok_mcp::oauth::emit_auth_url_event(&opts, &docs_link("a"));
         assert!(nothing_more(&mut urls).await);
@@ -4477,18 +4456,15 @@ mod tests {
     }
 
     #[test]
-    fn a_login_wait_reaches_subscribers_as_auth_waiting() {
-        let mut rx = subscribe_auth_wait_events();
-        on_login_wait("wait-hook-test-server");
-        let mut got = Vec::new();
-        while let Ok(server) = rx.try_recv() {
-            got.push(server);
-        }
-        assert!(got.iter().any(|s| s == "wait-hook-test-server"), "{got:?}");
+    fn a_login_wait_is_sent_as_auth_waiting() {
         assert_eq!(mcp_methods::AUTH_WAITING, "x.ai/mcp/auth_waiting");
         assert_eq!(
             serde_json::to_value(auth_waiting_notification("s", "docs", None)).unwrap(),
             serde_json::json!({"sessionId": "s", "serverName": "docs"})
+        );
+        assert_eq!(
+            serde_json::to_value(auth_waiting_notification("s", "docs", Some(4))).unwrap(),
+            serde_json::json!({"sessionId": "s", "serverName": "docs", "attemptId": 4})
         );
     }
 
