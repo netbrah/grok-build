@@ -4363,6 +4363,12 @@ fn fit_toast_text(msg: &str, avail_width: u16) -> Option<String> {
     if msg_chars <= max_msg_chars {
         return Some(format!(" {msg} "));
     }
+    // Copy-mode toasts: the key hint is never cut, so drop the lead instead.
+    const COPY_MODE_HINT: &str = "Press Ctrl+/ for copy mode.";
+    if msg.contains(COPY_MODE_HINT) {
+        return (COPY_MODE_HINT.chars().count() <= max_msg_chars)
+            .then(|| format!(" {COPY_MODE_HINT} "));
+    }
     let truncated: String = msg.chars().take(max_msg_chars.saturating_sub(1)).collect();
     Some(format!(" {}… ", truncated.trim_end()))
 }
@@ -4380,6 +4386,32 @@ mod toast_fit_tests {
         assert!(fitted.chars().count() <= 58);
         assert!(fitted.ends_with("… "));
         assert!(fitted.contains("also saved to"));
+    }
+    #[test]
+    fn narrow_copy_mode_toast_drops_the_lead_and_keeps_the_hint_whole() {
+        let hint = "Press Ctrl+/ for copy mode.";
+        for msg in [
+            "May not be on your clipboard. Press Ctrl+/ for copy mode.",
+            "Couldn't reach your clipboard. Press Ctrl+/ for copy mode.",
+            "Copy failed. Press Ctrl+/ for copy mode.",
+            "Copy failed. Press Ctrl+/ for copy mode. Saved to /c",
+        ] {
+            // The narrowest slot that still holds the padded hint (27 + 4 columns).
+            assert_eq!(
+                fit_toast_text(msg, 31).as_deref(),
+                Some(" Press Ctrl+/ for copy mode. "),
+                "{msg:?}"
+            );
+            // Wide enough: unchanged.
+            let wide = fit_toast_text(msg, 120).expect("fits");
+            assert_eq!(wide, format!(" {msg} "));
+        }
+        // Narrower than the hint itself: never show a cut hint.
+        let too_narrow = fit_toast_text("Copy failed. Press Ctrl+/ for copy mode.", 30);
+        assert!(
+            too_narrow.as_deref().is_none_or(|t| t.contains(hint)),
+            "{too_narrow:?}"
+        );
     }
     #[test]
     fn zero_width_slot_yields_none() {

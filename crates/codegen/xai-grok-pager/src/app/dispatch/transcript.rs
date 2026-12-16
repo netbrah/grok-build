@@ -142,7 +142,12 @@ pub(super) fn dispatch_copy_assistant_message(
                     .push_block(RenderBlock::system(format!("Copy failed{stats}")));
             }
         }
-        agent.show_toast_ticks(delivery.toast_message().as_ref(), delivery.toast_ticks());
+        agent.show_toast_ticks(
+            delivery
+                .toast_message_where(crate::app::current_screen_mode().is_fullscreen())
+                .as_ref(),
+            delivery.toast_ticks(),
+        );
     });
 }
 
