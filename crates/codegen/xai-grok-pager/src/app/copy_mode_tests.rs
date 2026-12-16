@@ -973,6 +973,8 @@ fn exit_whose_reader_never_parks_drops_ctrl_c_and_mouse_for_the_fence_window() {
     assert!(!input_paused.load(Ordering::Acquire), "input resumed");
 }
 
+// R-scm-o2: with no tty to probe, a parked exit opens the drop window; the probe and its fence are covered by
+// a_park_that_succeeds_on_the_retry_runs_the_probe_and_opens_no_drop_window.
 #[test]
 fn exit_retries_a_failed_park_before_falling_back_to_the_drop_window() {
     let _serial = GLOBAL_TERMINAL_STATE
@@ -1688,4 +1690,68 @@ fn entering_copy_mode_clears_the_last_exit_drop_window() {
         app.copy_exit_fence, None,
         "a Ctrl+C typed to leave the new copy view is not dropped by the last exit's window"
     );
+}
+
+// R-scm-o2: retry coverage must not disappear with the oracle change above. A test has no tty, so the exit probes a
+// scripted one (EXIT_PROBE_TTY) and the test reads back what the probe did.
+
+struct SharedScripted(std::rc::Rc<std::cell::RefCell<ScriptedTerminal>>);
+
+impl CursorProbeIo for SharedScripted {
+    fn write(&mut self, bytes: &[u8], deadline: std::time::Instant) -> bool {
+        self.0.borrow_mut().write(bytes, deadline)
+    }
+
+    fn read_byte(&mut self, deadline: std::time::Instant) -> Option<u8> {
+        self.0.borrow_mut().read_byte(deadline)
+    }
+}
+
+#[test]
+fn a_park_that_succeeds_on_the_retry_runs_the_probe_and_opens_no_drop_window() {
+    let _serial = GLOBAL_TERMINAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = terminal_globals();
+    let scripted = std::rc::Rc::new(std::cell::RefCell::new(
+        ScriptedTerminal::new().with_stale_reply((0, 7)),
+    ));
+    EXIT_PROBE_TTY.replace(Some(Box::new(SharedScripted(scripted.clone()))));
+    let input_paused = AtomicBool::new(false);
+    let reader_parked = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let app = std::thread::scope(|scope| {
+        // Busy past the first park's 500 ms, then parks.
+        scope.spawn(|| {
+            while !stop.load(Ordering::Acquire) {
+                if input_paused.load(Ordering::Acquire)
+                    && started.elapsed() > std::time::Duration::from_millis(650)
+                {
+                    reader_parked.store(true, Ordering::Release);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        let (app, _) = exit_copy_mode_with(&input_paused, &reader_parked, Vec::new());
+        stop.store(true, Ordering::Release);
+        app
+    });
+    EXIT_PROBE_TTY.replace(None);
+    restore_terminal_globals(prev);
+    let scripted = scripted.borrow();
+    assert_eq!(
+        scripted.queries, 1,
+        "the retried park succeeded, so the exit probe ran"
+    );
+    assert_eq!(
+        scripted.last_query_reply_fresh,
+        Some(true),
+        "the fence ended on the probe's own reply"
+    );
+    assert_eq!(
+        app.copy_exit_fence, None,
+        "a fence that ended on its own reply needs no drop window"
+    );
+    assert!(!input_paused.load(Ordering::Acquire), "input resumed");
 }
