@@ -686,3 +686,357 @@
         );
     }
 
+    fn mcp_auth_url_notif(session_id: &str) -> acp::ExtNotification {
+        mcp_auth_url_notif_with(session_id, "https://mcp.example.com/authorize?state=s1", None)
+    }
+
+    fn mcp_auth_url_notif_with(session_id: &str, url: &str, attempt_id: Option<u64>) -> acp::ExtNotification {
+        let mut body = serde_json::json!({
+            "sessionId": session_id,
+            "serverName": "docs",
+            "authorizeUrl": url,
+            "callbackPort": 41234,
+            "deadlineUnixMs": crate::views::mcp_auth_paste::now_unix_ms() + 600_000,
+        });
+        if let Some(id) = attempt_id {
+            body["attemptId"] = serde_json::json!(id);
+        }
+        acp_fixtures::ext_notification("x.ai/mcp/auth_url", &body)
+    }
+
+    fn app_with_live_attempt(live: u64) -> AppView {
+        let mut app = make_app_with_agent("sess-1");
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.mcp_auth_attempts.set("docs", live);
+        agent.extensions_modal = Some(crate::views::extensions_modal::ExtensionsModalState::new(
+            crate::views::extensions_modal::ExtensionsTab::McpServers,
+        ));
+        app
+    }
+
+    #[test]
+    fn mcp_auth_url_from_an_older_attempt_never_opens_or_replaces_the_live_link() {
+        let mut app = app_with_live_attempt(2);
+        let old = mcp_auth_url_notif_with("sess-1", "https://mcp.example.com/authorize?state=old", Some(1));
+        assert!(!handle_ext_notification(&old, &mut app), "an older attempt's link is dropped");
+        let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+        assert!(modal.mcp_auth.is_none(), "no box for a link nobody is waiting on");
+        assert!(modal.pending_action.is_none());
+
+        let live = mcp_auth_url_notif_with("sess-1", "https://mcp.example.com/authorize?state=live", Some(2));
+        assert!(handle_ext_notification(&live, &mut app));
+        let late = mcp_auth_url_notif_with("sess-1", "https://mcp.example.com/authorize?state=old", Some(1));
+        assert!(!handle_ext_notification(&late, &mut app), "a late old link does not replace the live one");
+        let form = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap().mcp_auth.as_ref().unwrap();
+        assert!(form.authorize_url.ends_with("state=live"), "{}", form.authorize_url);
+    }
+
+    /// The live attempt survives /mcps being closed and reopened: the sign-in rows of one agent keep their
+    /// attempt ids outside the modal.
+    mod reopened {
+        use super::*;
+        use crate::app::actions::{Action, Effect, McpAuthTriggerOutcome as O, TaskResult};
+        use crate::app::dispatch::dispatch;
+        use crate::views::extensions_modal::{ExtensionsModalState, ExtensionsTab};
+        use crate::views::mcp_auth_paste::{LoginNotice, McpAuthPastePhase};
+
+        fn press_sign_in(app: &mut AppView) -> u64 {
+            match dispatch(Action::McpAuthTrigger { server_name: "docs".into() }, app).as_slice() {
+                [Effect::McpAuthTrigger { attempt, .. }] => *attempt,
+                other => panic!("expected one trigger, got {other:?}"),
+            }
+        }
+
+        fn close_and_reopen_mcps(app: &mut AppView) {
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            agent.extensions_modal = None;
+            agent.extensions_modal = Some(ExtensionsModalState::new(ExtensionsTab::McpServers));
+        }
+
+        fn link(app: &mut AppView, state: &str, attempt: u64) -> bool {
+            let url = format!("https://mcp.example.com/authorize?state={state}");
+            handle_ext_notification(&mcp_auth_url_notif_with("sess-1", &url, Some(attempt)), app)
+        }
+
+        fn word(app: &mut AppView, attempt: u64, result: Result<O, String>) {
+            dispatch(
+                Action::TaskComplete(TaskResult::McpAuthTriggerDone {
+                    agent_id: AgentId(0),
+                    server_name: "docs".into(),
+                    attempt,
+                    result,
+                }),
+                app,
+            );
+        }
+
+        fn box_of(app: &AppView) -> Option<&crate::views::mcp_auth_paste::McpAuthPasteState> {
+            test_agent(app, AgentId(0)).extensions_modal.as_ref().unwrap().mcp_auth.as_ref()
+        }
+
+        /// A signs in, B takes over, /mcps is closed and reopened, B's link opens B's box.
+        fn b_waits_on_its_own_box() -> (AppView, u64, u64) {
+            let mut app = make_app_with_agent("sess-1");
+            app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal =
+                Some(ExtensionsModalState::new(ExtensionsTab::McpServers));
+            let a = press_sign_in(&mut app);
+            close_and_reopen_mcps(&mut app);
+            let b = press_sign_in(&mut app);
+            close_and_reopen_mcps(&mut app);
+            assert!(link(&mut app, "b", b), "B's link opens B's box");
+            assert_eq!(box_of(&app).unwrap().phase, McpAuthPastePhase::Waiting);
+            (app, a, b)
+        }
+
+        #[test]
+        fn esc_cancel_names_the_live_attempt() {
+            let (mut app, _a, b) = b_waits_on_its_own_box();
+            match dispatch(Action::McpAuthCancel { server_name: "docs".into() }, &mut app).as_slice() {
+                [Effect::McpAuthCancel { attempt, .. }] => assert_eq!(*attempt, Some(b)),
+                other => panic!("expected one cancel, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn an_old_attempts_success_never_lands_on_the_new_box_after_a_reopen() {
+            let (mut app, a, _b) = b_waits_on_its_own_box();
+            word(&mut app, a, Ok(O::Authenticated { key: Some("docs:https://mcp.example.com/mcp".into()) }));
+            assert_eq!(box_of(&app).unwrap().phase, McpAuthPastePhase::Waiting);
+            let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+            assert!(modal.pending_action.as_deref().is_some_and(|p| p.starts_with("authenticating")));
+        }
+
+        #[test]
+        fn an_old_attempts_cancelled_never_lands_on_the_new_box_after_a_reopen() {
+            let (mut app, a, _b) = b_waits_on_its_own_box();
+            word(&mut app, a, Ok(O::Cancelled));
+            assert_eq!(box_of(&app).unwrap().phase, McpAuthPastePhase::Waiting);
+        }
+
+        #[test]
+        fn an_old_attempts_link_after_a_reopen_never_replaces_the_new_box() {
+            let (mut app, a, b) = b_waits_on_its_own_box();
+            assert!(!link(&mut app, "a", a), "A's late link is dropped");
+            assert!(box_of(&app).unwrap().authorize_url.ends_with("state=b"));
+            // A's cancel goes to the log; B's own word is the one the user sees.
+            word(&mut app, a, Ok(O::Cancelled));
+            word(&mut app, b, Ok(O::Expired));
+            assert_eq!(box_of(&app).unwrap().phase, McpAuthPastePhase::Problem(LoginNotice::TookTooLong));
+        }
+    }
+
+    /// The lines the handler wrote about an untagged push, with every field of every event for the leak check.
+    fn untagged_lines(
+        events: &[std::collections::BTreeMap<String, String>],
+    ) -> Vec<&std::collections::BTreeMap<String, String>> {
+        events
+            .iter()
+            .filter(|e| e.get("message").is_some_and(|m| m.contains("untagged url push")))
+            .collect()
+    }
+
+    #[test]
+    fn an_untagged_url_push_accepted_while_another_attempt_is_live_logs_one_redacted_line() {
+        let capture = crate::test_util::CaptureEvents::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let mut app = app_with_live_attempt(2);
+        let push = mcp_auth_url_notif_with("sess-1", "https://mcp.example.com/authorize?state=SECRETSTATE", None);
+        assert!(handle_ext_notification(&push, &mut app), "the compat path still opens the box");
+        let events = capture.0.lock().unwrap().clone();
+        let lines = untagged_lines(&events);
+        assert_eq!(lines.len(), 1, "exactly one line: {events:?}");
+        let keys: Vec<&str> = lines[0].keys().map(String::as_str).collect();
+        assert_eq!(keys, ["live", "message", "server"], "{:?}", lines[0]);
+        assert_eq!(lines[0].get("server").map(String::as_str), Some("docs"));
+        assert_eq!(lines[0].get("live").map(String::as_str), Some("2"));
+        let all = format!("{events:?}");
+        for leak in ["SECRETSTATE", "https://", "mcp.example.com", "authorize"] {
+            assert!(!all.contains(leak), "{leak} reached the logs: {all}");
+        }
+    }
+
+    #[test]
+    fn a_tagged_push_or_an_untagged_one_with_no_live_attempt_logs_no_untagged_line() {
+        let capture = crate::test_util::CaptureEvents::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let mut app = app_with_live_attempt(2);
+        let tagged = mcp_auth_url_notif_with("sess-1", "https://mcp.example.com/authorize?state=s", Some(2));
+        assert!(handle_ext_notification(&tagged, &mut app));
+        let mut fresh = make_app_with_agent("sess-1");
+        fresh.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = Some(
+            crate::views::extensions_modal::ExtensionsModalState::new(
+                crate::views::extensions_modal::ExtensionsTab::McpServers,
+            ),
+        );
+        assert!(handle_ext_notification(&mcp_auth_url_notif("sess-1"), &mut fresh));
+        let events = capture.0.lock().unwrap().clone();
+        assert!(untagged_lines(&events).is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn mcp_auth_url_without_an_attempt_id_opens_whatever_the_live_attempt() {
+        let mut app = app_with_live_attempt(2);
+        assert!(handle_ext_notification(&mcp_auth_url_notif("sess-1"), &mut app));
+        assert!(test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap().mcp_auth.is_some());
+    }
+
+    #[test]
+    fn mcp_auth_url_opens_the_sign_in_form_with_the_deadline_label() {
+        let mut app = make_app_with_agent("sess-1");
+        app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = Some(
+            crate::views::extensions_modal::ExtensionsModalState::new(
+                crate::views::extensions_modal::ExtensionsTab::McpServers,
+            ),
+        );
+        assert!(handle_ext_notification(&mcp_auth_url_notif("sess-1"), &mut app));
+        let modal = test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap();
+        let form = modal.mcp_auth.as_ref().expect("sign-in form opens");
+        assert_eq!(form.server_name, "docs");
+        assert_eq!(form.callback_port, 41234);
+        assert!(!form.hidden);
+        let label = modal.pending_action.as_deref().unwrap();
+        assert!(label.starts_with("authenticating... ") && label.ends_with(" left"), "{label}");
+    }
+
+    fn waiting_notif(server: &str) -> acp::ExtNotification {
+        acp_fixtures::ext_notification(
+            "x.ai/mcp/auth_waiting",
+            &serde_json::json!({"sessionId": "sess-1", "serverName": server}),
+        )
+    }
+
+    /// An open /mcps with a sign-in for docs pressed and its link not here yet.
+    fn app_signing_in_to_docs() -> AppView {
+        let mut app = make_app_with_agent("sess-1");
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.mcp_auth_attempts.begin("docs");
+        let mut modal = crate::views::extensions_modal::ExtensionsModalState::new(
+            crate::views::extensions_modal::ExtensionsTab::McpServers,
+        );
+        modal.pending_action = Some("authenticating...".to_string());
+        modal.pending_entry_index = Some(0);
+        agent.extensions_modal = Some(modal);
+        app
+    }
+
+    fn pending(app: &AppView) -> Option<String> {
+        test_agent(app, AgentId(0)).extensions_modal.as_ref().unwrap().pending_action.clone()
+    }
+
+    #[test]
+    fn mcp_auth_waiting_says_another_sign_in_is_running() {
+        let mut app = make_app_with_agent("sess-1");
+        let notif = waiting_notif_tagged("docs", 1);
+        assert!(!handle_ext_notification(&notif, &mut app), "modal closed");
+        let mut app = app_signing_in_to_docs();
+        let notif = waiting_notif_tagged("docs", live_docs(&app));
+        assert!(handle_ext_notification(&notif, &mut app));
+        assert_eq!(pending(&app).as_deref(), Some(crate::views::mcp_auth_paste::WAITING_LABEL));
+        assert_eq!(crate::views::mcp_auth_paste::WAITING_LABEL, "Waiting for another sign-in…");
+    }
+
+    /// The live attempt for docs, which a wait must be tagged with to label the row.
+    fn live_docs(app: &AppView) -> u64 {
+        test_agent(app, AgentId(0)).mcp_auth_attempts.live("docs").unwrap_or(1)
+    }
+
+    fn waiting_notif_tagged(server: &str, attempt: u64) -> acp::ExtNotification {
+        acp_fixtures::ext_notification(
+            "x.ai/mcp/auth_waiting",
+            &serde_json::json!({"sessionId": "sess-1", "serverName": server, "attemptId": attempt}),
+        )
+    }
+
+    /// V13 (K=3): A cancelled while holding the lock, B announces a wait, C supersedes B, and A's trigger
+    /// forwards B's wait. It is tagged with B, which is no longer live, so C's row keeps "authenticating...".
+    /// B's own wait, while B is live, still labels the row.
+    #[test]
+    fn mcp_auth_waiting_from_an_older_attempt_does_not_label_the_live_row() {
+        let mut app = make_app_with_agent("sess-1");
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        let a = agent.mcp_auth_attempts.begin("docs");
+        let b = agent.mcp_auth_attempts.begin("docs");
+        let mut modal = crate::views::extensions_modal::ExtensionsModalState::new(
+            crate::views::extensions_modal::ExtensionsTab::McpServers,
+        );
+        modal.pending_action = Some("authenticating...".to_string());
+        modal.pending_entry_index = Some(0);
+        agent.extensions_modal = Some(modal);
+        // B is live and waiting: its own wait labels the row.
+        assert!(handle_ext_notification(&waiting_notif_tagged("docs", b), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some(crate::views::mcp_auth_paste::WAITING_LABEL));
+        // C supersedes B; the row is "authenticating..." again.
+        let c = {
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            let c = agent.mcp_auth_attempts.begin("docs");
+            let modal = agent.extensions_modal.as_mut().unwrap();
+            modal.pending_action = Some("authenticating...".to_string());
+            c
+        };
+        assert!(a < b && b < c);
+        // B's wait, forwarded late by A's trigger.
+        assert!(!handle_ext_notification(&waiting_notif_tagged("docs", b), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some("authenticating..."), "B's wait labelled C's row");
+        // A's own wait is older still.
+        assert!(!handle_ext_notification(&waiting_notif_tagged("docs", a), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some("authenticating..."));
+        // C's own wait labels its row.
+        assert!(handle_ext_notification(&waiting_notif_tagged("docs", c), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some(crate::views::mcp_auth_paste::WAITING_LABEL));
+    }
+
+    /// The lock holder's overlay shows the waiting label only for the sign-in it is running: not for another
+    /// server's wait, not with nothing in flight, not over an open box.
+    #[test]
+    fn mcp_auth_waiting_never_labels_another_servers_row_or_an_open_box() {
+        // Another server is waiting.
+        let mut app = app_signing_in_to_docs();
+        assert!(!handle_ext_notification(&waiting_notif_tagged("other", 1), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some("authenticating..."));
+        // Nothing is in flight in this modal (no sign-in pressed, or an unrelated action is running).
+        let mut app = app_signing_in_to_docs();
+        let modal = app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap();
+        modal.pending_action = None;
+        assert!(!handle_ext_notification(&waiting_notif_tagged("docs", live_docs(&app)), &mut app));
+        assert_eq!(pending(&app), None);
+        let mut app = app_signing_in_to_docs();
+        let modal = app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap();
+        modal.pending_action = Some("enabling...".to_string());
+        assert!(!handle_ext_notification(&waiting_notif_tagged("docs", live_docs(&app)), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some("enabling..."));
+        // This agent has no live attempt for the server (its attempt ended, or another agent's login waits).
+        let mut app = app_signing_in_to_docs();
+        app.agents.get_mut(&AgentId(0)).unwrap().mcp_auth_attempts = Default::default();
+        assert!(!handle_ext_notification(&waiting_notif_tagged("docs", live_docs(&app)), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some("authenticating..."));
+        // The box is already open: its own countdown label stays.
+        let mut app = app_signing_in_to_docs();
+        let modal = app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal.as_mut().unwrap();
+        modal.open_mcp_auth(
+            &xai_grok_shell::extensions::mcp::McpAuthUrlNotification {
+                session_id: "sess-1".into(),
+                server_name: "docs".into(),
+                authorize_url: "https://mcp.example.com/authorize?state=s1".into(),
+                callback_port: 41234,
+                deadline_unix_ms: crate::views::mcp_auth_paste::now_unix_ms() + 600_000,
+                attempt_id: None,
+            },
+            crate::views::mcp_auth_paste::now_unix_ms(),
+        );
+        let before = pending(&app);
+        assert!(!handle_ext_notification(&waiting_notif_tagged("docs", live_docs(&app)), &mut app));
+        assert_eq!(pending(&app), before);
+    }
+
+    #[test]
+    fn mcp_auth_url_for_another_session_or_a_closed_modal_is_dropped() {
+        let mut app = make_app_with_agent("sess-1");
+        assert!(!handle_ext_notification(&mcp_auth_url_notif("sess-1"), &mut app), "modal closed");
+        app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = Some(
+            crate::views::extensions_modal::ExtensionsModalState::new(
+                crate::views::extensions_modal::ExtensionsTab::McpServers,
+            ),
+        );
+        assert!(!handle_ext_notification(&mcp_auth_url_notif("sess-other"), &mut app));
+        assert!(test_agent(&app, AgentId(0)).extensions_modal.as_ref().unwrap().mcp_auth.is_none());
+    }

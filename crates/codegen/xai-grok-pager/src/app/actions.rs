@@ -382,6 +382,15 @@ pub enum Action {
         server_name: String,
         values: std::collections::HashMap<String, String>,
     },
+    /// Send a pasted OAuth redirect from the `/mcps` sign-in form (x.ai/mcp/auth_submit).
+    McpAuthSubmit {
+        server_name: String,
+        redirect_url: crate::views::mcp_auth_paste::PastedRedirectUrl,
+    },
+    /// Stop a pending sign-in from the `/mcps` sign-in box (x.ai/mcp/auth_cancel).
+    McpAuthCancel {
+        server_name: String,
+    },
     /// Reload skills list from the modal.
     ReloadSkills,
     /// Refresh MCP server list from the modal.
@@ -1799,11 +1808,29 @@ pub enum Effect {
         session_id: acp::SessionId,
         cache: bool,
     },
-    /// Trigger MCP OAuth for a server (x.ai/mcp/auth_trigger).
+    /// Send a pasted OAuth redirect to the shell (x.ai/mcp/auth_submit).
+    McpAuthSubmit {
+        agent_id: AgentId,
+        session_id: acp::SessionId,
+        server_name: String,
+        redirect_url: crate::views::mcp_auth_paste::PastedRedirectUrl,
+        /// The live attempt the paste belongs to, so its reply never lands on a newer attempt's box.
+        attempt: Option<u64>,
+    },
+    /// Stop a pending MCP sign-in (x.ai/mcp/auth_cancel).
+    McpAuthCancel {
+        agent_id: AgentId,
+        session_id: acp::SessionId,
+        server_name: String,
+        /// The live attempt the box belongs to, so the shell stops that one and no newer one.
+        attempt: Option<u64>,
+    },
+    /// Trigger MCP OAuth for a server (x.ai/mcp/auth_trigger). attempt tags its final word.
     McpAuthTrigger {
         agent_id: AgentId,
         session_id: acp::SessionId,
         server_name: String,
+        attempt: u64,
     },
     McpSetupSubmit {
         agent_id: AgentId,
@@ -2329,7 +2356,14 @@ pub enum SubagentKillOutcome {
 }
 #[derive(Debug)]
 pub enum McpAuthTriggerOutcome {
-    Authenticated,
+    /// Credentials stored; `key` is the credential-store key when the shell names one.
+    Authenticated {
+        key: Option<String>,
+    },
+    /// The login deadline passed without a redirect.
+    Expired,
+    /// Stopped by x.ai/mcp/auth_cancel (the user pressed Esc or r).
+    Cancelled,
     SetupRequired(crate::views::mcps_modal::McpSetupConfig),
 }
 #[derive(Clone, Debug)]
@@ -2734,10 +2768,26 @@ pub enum TaskResult {
         agent_id: AgentId,
         result: Result<Vec<crate::views::mcps_modal::McpServerInfo>, String>,
     },
+    /// x.ai/mcp/auth_submit answered. `Err` carries the shell's reason kind and its safe message.
+    McpAuthSubmitDone {
+        agent_id: AgentId,
+        server_name: String,
+        /// The attempt the paste was sent for (None when none was live).
+        attempt: Option<u64>,
+        result: Result<(), (crate::views::mcp_auth_paste::McpAuthSubmitErrorKind, String)>,
+    },
+    /// x.ai/mcp/auth_cancel answered; `cancelled` is false when nothing was pending.
+    McpAuthCancelDone {
+        agent_id: AgentId,
+        server_name: String,
+        cancelled: bool,
+    },
     /// MCP auth trigger completed.
     McpAuthTriggerDone {
         agent_id: AgentId,
         server_name: String,
+        /// The attempt id of the Effect::McpAuthTrigger this answers.
+        attempt: u64,
         result: Result<McpAuthTriggerOutcome, String>,
     },
     McpSetupSubmitDone {

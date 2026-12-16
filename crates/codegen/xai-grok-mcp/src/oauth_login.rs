@@ -447,6 +447,45 @@ pub(crate) fn process_wait_hook() -> Option<ProcessWaitHook> {
     WAIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+tokio::task_local! {
+    static SCOPED_AUTH_URL_HOOK: AuthUrlHook;
+}
+
+/// Runs fut with hook as the link receiver of every login fut itself drives (the login runs inside fut's
+/// own future, not in a spawned task). The link goes to this hook alone: not to the process-wide hook, and
+/// not to the hook of any other scope, so a caller hears only about the login it started.
+pub async fn with_auth_url_hook<F: std::future::Future>(hook: AuthUrlHook, fut: F) -> F::Output {
+    SCOPED_AUTH_URL_HOOK.scope(hook, fut).await
+}
+
+tokio::task_local! {
+    static SCOPED_WAIT_HOOK: ProcessWaitHook;
+}
+
+/// Runs fut with hook told when a login fut itself drives has to wait for another sign-in. Read by the login
+/// before it waits on the lock, so it works although the wait itself runs on a blocking thread.
+pub async fn with_wait_hook<F: std::future::Future>(hook: ProcessWaitHook, fut: F) -> F::Output {
+    SCOPED_WAIT_HOOK.scope(hook, fut).await
+}
+
+/// Announces, as a login inside the enclosing scope would, that server is waiting for another sign-in.
+/// Public so a test can play the login's part.
+pub fn announce_wait(server: &str) {
+    if let Some(hook) = scoped_wait_hook().or_else(process_wait_hook) {
+        hook(server);
+    }
+}
+
+/// The wait hook of the enclosing with_wait_hook scope, if the caller is inside one.
+pub(crate) fn scoped_wait_hook() -> Option<ProcessWaitHook> {
+    SCOPED_WAIT_HOOK.try_with(Clone::clone).ok()
+}
+
+/// The hook of the enclosing with_auth_url_hook scope, if the caller is inside one.
+pub(crate) fn scoped_auth_url_hook() -> Option<AuthUrlHook> {
+    SCOPED_AUTH_URL_HOOK.try_with(Clone::clone).ok()
+}
+
 pub(crate) fn process_auth_url_hook() -> Option<AuthUrlHook> {
     AUTH_URL_HOOK
         .lock()

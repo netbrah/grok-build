@@ -1,0 +1,22 @@
+---
+source: crates/codegen/xai-grok-pager/src/views/mcp_auth_paste.rs
+expression: text
+---
+┌──────────────────────────────────────────────────────────────────────── [✗] ─┐
+│  Hooks  Plugins  Marketplace  Skills  Workflows  MCP Servers                 │
+│──────────────────────────────────────────────────────────────────────────────│
+│   Sign in to docs                                          expires in 9:41   │
+│                                                                              │
+│   ⠋ Checking…                                                                │
+│   Esc hides this, still checking.                                            │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                   esc hide                                   │
+└──────────────────────────────────────────────────────────────────────────────┘
