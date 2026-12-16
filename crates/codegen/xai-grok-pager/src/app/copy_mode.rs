@@ -195,6 +195,7 @@ impl CursorProbe {
     }
 }
 
+// Ruling: R-scm-t1. DSR 5 ends every probe; a cursor reply names a cell, not a query, so it never does.
 /// Every probe ends with a device status report (DSR 5). Its reply, `CSI 0 n`, has a shape no key, mouse report,
 /// paste or cursor reply has, and nothing else in grok asks for it, so the first one read is this probe's. A terminal
 /// answers in order, so every cursor reply before it is older than it, and the last of them answers this probe's own
@@ -710,18 +711,38 @@ pub(crate) fn exit(
     let mut late = Vec::new();
     drain_immediate(&mut late, input_rx);
     let mut tty = if parked { TtyCursor::open() } else { None };
+    #[cfg(test)]
+    if parked && let Some(mut scripted) = EXIT_PROBE_TTY.take() {
+        if tty.is_some() {
+            drain_crossterm(&mut late);
+        }
+        let (fence, input) = fence_exit(terminal, fence, Some(&mut scripted));
+        return finish_exit(app, replay, late, fence, input, input_paused);
+    }
     if tty.is_some() {
         drain_crossterm(&mut late);
     }
     let (fence, input) = fence_exit(terminal, fence, tty.as_mut());
+    if tty.is_some() {
+        drain_crossterm(&mut late);
+    }
+    finish_exit(app, replay, late, fence, input, input_paused)
+}
+
+/// What the exit's fence read joins the replay, and the fence it settled on becomes the drop window, if any.
+fn finish_exit(
+    app: &mut AppView,
+    mut replay: Vec<TimedInputEvent>,
+    mut late: Vec<TimedInputEvent>,
+    fence: ExitFence,
+    input: Vec<Event>,
+    input_paused: &AtomicBool,
+) -> Vec<TimedInputEvent> {
     let read_at = Instant::now();
     late.extend(input.into_iter().map(|event| TimedInputEvent {
         event,
         arrived_at: read_at,
     }));
-    if tty.is_some() {
-        drain_crossterm(&mut late);
-    }
     replay.extend(fence_filter(late));
     app.copy_exit_fence = match fence {
         ExitFence::DropWindow(window) => Some(Instant::now() + window),
@@ -733,9 +754,23 @@ pub(crate) fn exit(
 }
 
 #[cfg(test)]
+#[cfg(test)]
+impl CursorProbeIo for Box<dyn CursorProbeIo> {
+    fn write(&mut self, bytes: &[u8], deadline: Instant) -> bool {
+        (**self).write(bytes, deadline)
+    }
+
+    fn read_byte(&mut self, deadline: Instant) -> Option<u8> {
+        (**self).read_byte(deadline)
+    }
+}
+
 thread_local! {
     /// Tests: the entry's viewport switch fails, as one whose terminal size cannot be read does.
     static FAIL_ENTRY_VIEWPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: a scripted tty the exit probes instead of the real one (a test has none).
+    static EXIT_PROBE_TTY: std::cell::RefCell<Option<Box<dyn CursorProbeIo>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
