@@ -87,13 +87,13 @@ fn caps_at_the_reprint_budget_with_an_earlier_blocks_line() {
     );
     let note = text.get(1).cloned().unwrap_or_default();
     assert!(
-        note.starts_with('\u{2026}') && note.ends_with(" earlier blocks"),
+        note.starts_with('\u{2026}') && note.ends_with(" earlier blocks \u{00b7} /transcript"),
         "second row is the earlier-blocks note: {note:?}"
     );
     let skipped: usize = note
         .trim_start_matches('\u{2026}')
         .trim()
-        .trim_end_matches(" earlier blocks")
+        .trim_end_matches(" earlier blocks \u{00b7} /transcript")
         .parse()
         .expect("count");
     assert!(skipped > 0 && skipped < total, "{skipped}");
