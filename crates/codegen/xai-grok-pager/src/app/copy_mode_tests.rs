@@ -550,15 +550,27 @@ fn exit_without_a_parked_reader_keeps_queued_input_and_drops_ctrl_c_and_mouse() 
     assert!(!input_paused.load(Ordering::Acquire), "input resumed");
 }
 
-/// A terminal that answers each cursor query, in order, after any reply still queued from before.
+/// One thing the scripted terminal sends: a cursor reply (with whether it answers a query written during this test's
+/// probe) or bytes the user typed.
+#[derive(Debug)]
+enum Sent {
+    Reply((u16, u16), bool),
+    Typed(Vec<u8>),
+}
+
+/// A terminal that answers each cursor query, in order, after anything it already sent; the probe reads its bytes.
 struct ScriptedTerminal {
     width: u16,
     cursor: (u16, u16),
     saved: Option<(u16, u16)>,
     answers: bool,
-    /// (reply, answers a query written during this test's probe)
-    queued: std::collections::VecDeque<((u16, u16), bool)>,
+    /// Sent but not yet read, oldest first.
+    queued: std::collections::VecDeque<Sent>,
+    /// Bytes of the item being read.
+    reading: std::collections::VecDeque<u8>,
     queries: usize,
+    /// Reads that found nothing to read before their deadline.
+    timeouts: usize,
     last_query_reply_fresh: Option<bool>,
 }
 
@@ -570,14 +582,28 @@ impl ScriptedTerminal {
             saved: None,
             answers: true,
             queued: Default::default(),
+            reading: Default::default(),
             queries: 0,
+            timeouts: 0,
             last_query_reply_fresh: None,
         }
     }
 
     fn with_stale_reply(mut self, reply: (u16, u16)) -> Self {
-        self.queued.push_back((reply, false));
+        self.queued.push_back(Sent::Reply(reply, false));
         self
+    }
+
+    fn with_typed(mut self, bytes: &[u8]) -> Self {
+        self.queued.push_back(Sent::Typed(bytes.to_vec()));
+        self
+    }
+
+    fn query(&mut self) {
+        self.queries += 1;
+        if self.answers {
+            self.queued.push_back(Sent::Reply(self.cursor, true));
+        }
     }
 }
 
@@ -586,7 +612,8 @@ impl CursorProbeIo for ScriptedTerminal {
         Some((self.width, 24))
     }
 
-    fn write(&mut self, seq: &str) {
+    fn write(&mut self, bytes: &[u8], _deadline: std::time::Instant) -> bool {
+        let seq = std::str::from_utf8(bytes).expect("utf-8 writes");
         let mut rest = seq;
         while !rest.is_empty() {
             if let Some(tail) = rest.strip_prefix("\x1b7") {
@@ -596,6 +623,9 @@ impl CursorProbeIo for ScriptedTerminal {
                 if let Some(saved) = self.saved {
                     self.cursor = saved;
                 }
+                rest = tail;
+            } else if let Some(tail) = rest.strip_prefix("\x1b[6n") {
+                self.query();
                 rest = tail;
             } else if let Some(tail) = rest.strip_prefix("\x1b[") {
                 let end = tail.find('H').expect("only cursor moves are scripted");
@@ -609,26 +639,25 @@ impl CursorProbeIo for ScriptedTerminal {
                 panic!("unscripted write {rest:?}");
             }
         }
+        true
     }
 
-    fn query(&mut self) -> std::io::Result<(u16, u16)> {
-        self.queries += 1;
-        if self.answers {
-            self.queued.push_back((self.cursor, true));
+    fn read_byte(&mut self, _deadline: std::time::Instant) -> Option<u8> {
+        if self.reading.is_empty() {
+            match self.queued.pop_front() {
+                Some(Sent::Reply((col, row), fresh)) => {
+                    self.last_query_reply_fresh = Some(fresh);
+                    self.reading
+                        .extend(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
+                }
+                Some(Sent::Typed(bytes)) => self.reading.extend(bytes),
+                None => {
+                    self.timeouts += 1;
+                    return None;
+                }
+            }
         }
-        let (reply, fresh) = self
-            .queued
-            .pop_front()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "no cursor reply"))?;
-        self.last_query_reply_fresh = Some(fresh);
-        Ok(reply)
-    }
-
-    fn take_reply(&mut self) -> std::io::Result<(u16, u16)> {
-        self.queued
-            .pop_front()
-            .map(|(reply, _)| reply)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "no cursor reply"))
+        self.reading.pop_front()
     }
 }
 
@@ -679,11 +708,11 @@ fn cursor_replies_that_never_answer_the_probe_end_it_after_a_bound() {
     for _ in 0..16 {
         term = term.with_stale_reply((0, 7));
     }
-    assert!(
-        probe_cursor(&mut term, false).is_err(),
-        "no fresh reply seen"
-    );
-    assert_eq!(term.queries, MAX_STALE_CURSOR_REPLIES + 1);
+    let probe = probe_cursor(&mut term, false);
+    assert!(probe.is_err(), "no fresh reply seen");
+    assert_eq!(probe.result, Err(ProbeMiss::TooManyStale));
+    // One query per probe: the bound is on replies read, not on queries written.
+    assert_eq!(term.queries, 1);
 }
 
 #[test]
@@ -692,6 +721,116 @@ fn a_terminal_that_never_answers_ends_the_probe_on_the_first_timeout() {
     term.answers = false;
     assert!(probe_cursor(&mut term, false).is_err());
     assert_eq!(term.queries, 1);
+}
+
+#[test]
+fn a_key_typed_between_two_stale_cursor_replies_is_replayed_in_order() {
+    let mut term = ScriptedTerminal::new()
+        .with_typed(b"a")
+        .with_stale_reply((0, 7))
+        .with_typed(b"b\x03")
+        .with_stale_reply((12, 2))
+        .with_typed("\u{e9}".as_bytes());
+    let probe = probe_cursor(&mut term, false);
+    assert_eq!(probe.ok(), Some(2));
+    assert_eq!(
+        probe.input,
+        vec![
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Char('\u{e9}'), KeyModifiers::NONE)),
+        ],
+        "every byte that is not a cursor reply comes back, decoded and in order"
+    );
+}
+
+#[test]
+fn the_exit_fence_replays_the_bytes_its_probe_read_ahead_of_later_input() {
+    let mut term = ScriptedTerminal::new()
+        .with_stale_reply((0, 7))
+        .with_typed(b"x\x03");
+    let probe = probe_cursor(&mut term, EXIT_PROBE_RESTORES_CURSOR);
+    let read: Vec<TimedInputEvent> = probe.input.into_iter().map(TimedInputEvent::now).collect();
+    assert_eq!(
+        events(&fence_filter(read)),
+        vec![Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE
+        ))],
+        "the key is kept, the Ctrl+C typed into the copy view is dropped"
+    );
+}
+
+#[test]
+fn copy_mode_never_points_stdout_elsewhere() {
+    let source = include_str!("copy_mode.rs");
+    for call in ["libc::dup2", "libc::dup(", "STDOUT_FILENO"] {
+        assert!(
+            !source.contains(call),
+            "copy mode must not redirect fd 1 ({call} found)"
+        );
+    }
+}
+
+#[test]
+fn stale_cursor_replies_cost_no_timed_out_query() {
+    let mut term = ScriptedTerminal::new()
+        .with_stale_reply((0, 7))
+        .with_stale_reply((12, 2));
+    assert_eq!(probe_cursor(&mut term, false).ok(), Some(2));
+    assert_eq!(
+        term.queries, 1,
+        "one query, however many older replies came first"
+    );
+    assert_eq!(term.timeouts, 0, "no read waited out a deadline");
+}
+
+#[test]
+fn a_probe_that_gives_up_on_stale_replies_falls_back_to_the_drop_window() {
+    let mut term = ScriptedTerminal::new();
+    for _ in 0..16 {
+        term = term.with_stale_reply((0, 7));
+    }
+    let probe = probe_cursor(&mut term, false);
+    assert_eq!(
+        fence_after_probe(ExitFence::CursorReply, &probe.result),
+        ExitFence::DropWindow(PARK_FAILED_FENCE_WINDOW)
+    );
+    assert_eq!(
+        fence_after_probe(ExitFence::CursorReply, &Ok(0)),
+        ExitFence::CursorReply,
+        "a probe that saw its reply needs no window"
+    );
+    assert_eq!(
+        fence_after_probe(ExitFence::CursorReply, &Err(ProbeMiss::TimedOut)),
+        ExitFence::CursorReply,
+        "the timeout path is unchanged for now"
+    );
+}
+
+#[test]
+fn a_probe_that_gives_up_still_reads_the_leftover_replies() {
+    let mut term = ScriptedTerminal::new();
+    for _ in 0..8 {
+        term = term.with_stale_reply((0, 7));
+    }
+    let mut term = term.with_typed(b"z");
+    let probe = probe_cursor(&mut term, false);
+    assert!(probe.is_err());
+    assert!(
+        term.queued.is_empty(),
+        "leftover replies, the probe's own included, are read: {:?}",
+        term.queued
+    );
+    assert_eq!(
+        probe.input,
+        vec![Event::Key(KeyEvent::new(
+            KeyCode::Char('z'),
+            KeyModifiers::NONE
+        ))],
+        "a key typed among them is still kept"
+    );
 }
 
 fn exit_copy_mode_with(

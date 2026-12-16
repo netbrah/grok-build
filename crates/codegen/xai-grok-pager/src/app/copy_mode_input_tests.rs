@@ -1,0 +1,109 @@
+//! Unit tests for [`super`]: the tty bytes the exit fence reads decode to the events crossterm would produce.
+
+use super::*;
+
+fn decode(bytes: &[u8]) -> Vec<Token> {
+    let mut parser = InputParser::default();
+    let mut out: Vec<Token> = bytes.iter().flat_map(|&b| parser.push(b)).collect();
+    out.extend(parser.finish());
+    out
+}
+
+fn k(code: KeyCode, modifiers: KeyModifiers) -> Token {
+    Token::Event(Event::Key(KeyEvent::new(code, modifiers)))
+}
+
+#[test]
+fn a_cursor_reply_decodes_to_column_and_row_from_zero() {
+    assert_eq!(decode(b"\x1b[5;80R"), vec![Token::Cursor((79, 4))]);
+}
+
+#[test]
+fn text_and_control_bytes_decode_like_crossterm() {
+    assert_eq!(
+        decode("aZ\u{e9}\r\t\x7f\x03\n\x00\x1f".as_bytes()),
+        vec![
+            k(KeyCode::Char('a'), KeyModifiers::NONE),
+            k(KeyCode::Char('Z'), KeyModifiers::SHIFT),
+            k(KeyCode::Char('\u{e9}'), KeyModifiers::NONE),
+            k(KeyCode::Enter, KeyModifiers::NONE),
+            k(KeyCode::Tab, KeyModifiers::NONE),
+            k(KeyCode::Backspace, KeyModifiers::NONE),
+            k(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            k(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            k(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            k(KeyCode::Char('7'), KeyModifiers::CONTROL),
+        ]
+    );
+}
+
+#[test]
+fn escape_alt_and_cursor_keys_decode_like_crossterm() {
+    assert_eq!(
+        decode(b"\x1bx\x1b[A\x1bOD\x1b[1;5C\x1b[3~\x1b[5;2~\x1b[Z\x1bOP\x1b"),
+        vec![
+            k(KeyCode::Char('x'), KeyModifiers::ALT),
+            k(KeyCode::Up, KeyModifiers::NONE),
+            k(KeyCode::Left, KeyModifiers::NONE),
+            k(KeyCode::Right, KeyModifiers::CONTROL),
+            k(KeyCode::Delete, KeyModifiers::NONE),
+            k(KeyCode::PageUp, KeyModifiers::SHIFT),
+            k(KeyCode::BackTab, KeyModifiers::SHIFT),
+            k(KeyCode::F(1), KeyModifiers::NONE),
+            k(KeyCode::Esc, KeyModifiers::NONE),
+        ]
+    );
+}
+
+#[test]
+fn kitty_keys_keep_their_modifiers_and_event_type() {
+    let mut release = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    release.kind = KeyEventKind::Release;
+    assert_eq!(
+        decode(b"\x1b[99;5u\x1b[99;5:3u\x1b[27u\x1b[57399u"),
+        vec![
+            k(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Token::Event(Event::Key(release)),
+            k(KeyCode::Esc, KeyModifiers::NONE),
+        ],
+        "a private-use functional key is dropped"
+    );
+}
+
+#[test]
+fn mouse_focus_and_paste_decode_like_crossterm() {
+    assert_eq!(
+        decode(b"\x1b[<0;10;5M\x1b[I\x1b[200~hi \x1b[6n there\x1b[201~q"),
+        vec![
+            Token::Event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 9,
+                row: 4,
+                modifiers: KeyModifiers::NONE,
+            })),
+            Token::Event(Event::FocusGained),
+            Token::Event(Event::Paste("hi \x1b[6n there".into())),
+            k(KeyCode::Char('q'), KeyModifiers::NONE),
+        ],
+        "paste text is never read as sequences"
+    );
+}
+
+#[test]
+fn an_unknown_sequence_is_dropped_without_eating_what_follows() {
+    assert_eq!(
+        decode(b"\x1b[?62;4c\x1b[12;3xy"),
+        vec![k(KeyCode::Char('y'), KeyModifiers::NONE)]
+    );
+}
+
+#[test]
+fn a_sequence_split_across_reads_waits_for_its_end() {
+    let mut parser = InputParser::default();
+    assert!(parser.push(0x1b).is_empty());
+    assert!(parser.push(b'[').is_empty());
+    assert!(!parser.is_idle());
+    assert!(parser.push(b'2').is_empty());
+    assert_eq!(parser.push(b'R'), vec![]);
+    assert!(parser.is_idle(), "a malformed reply is dropped");
+}
