@@ -2346,3 +2346,33 @@ fn inline_expand_with_no_help_renders_no_description_line() {
         "empty help must render no description line even when expanded"
     );
 }
+
+#[test]
+fn copy_mode_row_is_listed_only_where_copy_mode_can_open() {
+    let prev = crate::app::current_screen_mode();
+    let lists_copy_mode = |mode: crate::app::ScreenMode| {
+        crate::app::set_current_screen_mode(mode);
+        let registry = ActionRegistry::defaults_for(mode);
+        build_entries(&[When::Always], &registry, false)
+            .iter()
+            .any(|e| {
+                matches!(
+                    e,
+                    ShortcutsHelpEntry::Hint {
+                        action_id: Some(ActionId::CopyMode),
+                        ..
+                    }
+                )
+            })
+    };
+    let full = lists_copy_mode(crate::app::ScreenMode::Fullscreen);
+    let inline = lists_copy_mode(crate::app::ScreenMode::Inline);
+    let minimal = lists_copy_mode(crate::app::ScreenMode::Minimal);
+    crate::app::set_current_screen_mode(prev);
+    assert!(full, "fullscreen lists Ctrl+/ copy mode");
+    assert!(!inline, "inline: Ctrl+/ does nothing, so no copy mode row");
+    assert!(
+        !minimal,
+        "minimal: Ctrl+/ does nothing, so no copy mode row"
+    );
+}

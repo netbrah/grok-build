@@ -178,6 +178,12 @@ pub fn build_entries(
             // The gate goes off via the remote kill switch or `GROK_VOICE_MODE=0`; don't advertise keys that
             // do nothing `Ctrl+Space` decodes the same with or without the Kitty keyboard protocol (it just
             // toggles instead of hold-to-talk). It is therefore shown on every terminal once the gates are on.
+            // Ctrl+/ opens copy mode only in the full-screen view; don't list it where it does nothing.
+            if def.id == crate::actions::ActionId::CopyMode
+                && !crate::app::current_screen_mode().is_fullscreen()
+            {
+                continue;
+            }
             if def.id == crate::actions::ActionId::VoiceToggle
                 && (!crate::app::voice_mode_enabled() || !crate::app::voice_keybind_enabled())
             {
