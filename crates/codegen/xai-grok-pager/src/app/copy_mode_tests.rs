@@ -215,6 +215,21 @@ fn copy_mode_key_matches_ctrl_slash_and_its_legacy_encodings_only() {
 }
 
 #[test]
+fn teardown_cannot_pop_kitty_on_the_main_screen_and_exit_restores_it() {
+    let disambiguate = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+    let prev = crate::terminal::pushed_kitty_flags();
+    crate::terminal::set_pushed_kitty_flags(disambiguate);
+    let held = release_kitty_for_main_screen();
+    let during = crate::terminal::kitty_flags_pushed();
+    reclaim_kitty(held);
+    let after = crate::terminal::pushed_kitty_flags();
+    crate::terminal::set_pushed_kitty_flags(prev);
+    assert_eq!(held, Some(disambiguate));
+    assert!(!during, "teardown must see nothing left to pop while out");
+    assert_eq!(after, disambiguate);
+}
+
+#[test]
 fn banner_names_the_copy_key_per_terminal() {
     let cmd = "Copy mode: drag to select, \u{2318}C to copy. Any key to go back.";
     for brand in [

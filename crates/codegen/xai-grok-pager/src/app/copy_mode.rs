@@ -25,6 +25,8 @@ pub(crate) struct CopyModeSession {
     pub(crate) capture_was_on: bool,
     /// Whether the kitty keyboard flags were pushed at entry (popped for the main screen, re-pushed on return).
     pub(crate) kitty_pushed: bool,
+    /// The flags popped at entry; re-pushed verbatim on return.
+    kitty_flags: Option<KeyboardEnhancementFlags>,
     /// The newest resize seen while out; replayed first on exit so layout sees the real size.
     last_resize: Option<TimedInputEvent>,
 }
@@ -34,6 +36,7 @@ impl CopyModeSession {
         Self {
             capture_was_on,
             kitty_pushed,
+            kitty_flags: None,
             last_resize: None,
         }
     }
@@ -127,6 +130,20 @@ pub(crate) fn exit_sequence(capture_on: bool, kitty: Option<KeyboardEnhancementF
     out
 }
 
+/// Copy mode pops the kitty flags on the alt screen; clearing the pushed record keeps teardown from popping the main screen's stack.
+/// Returns what was pushed, for [`reclaim_kitty`] on the way back.
+fn release_kitty_for_main_screen() -> Option<KeyboardEnhancementFlags> {
+    let flags = crate::terminal::pushed_kitty_flags();
+    crate::terminal::take_kitty_flags_pushed().then_some(flags)
+}
+
+/// Record the re-pushed flags again so later suspends and teardown pop them once, on the alt screen.
+fn reclaim_kitty(flags: Option<KeyboardEnhancementFlags>) {
+    if let Some(flags) = flags {
+        crate::terminal::set_pushed_kitty_flags(flags);
+    }
+}
+
 fn write_one(seq: &str) {
     xai_grok_shell::util::with_locked_stderr(|stderr| {
         use std::io::Write as _;
@@ -148,8 +165,8 @@ pub(crate) fn enter(
     }
     super::mode_switch::park_and_drain(terminal, input_paused, reader_parked)?;
     let capture_was_on = super::MOUSE_CAPTURE_ENABLED.swap(false, Ordering::AcqRel);
-    let kitty_pushed = super::kitty_flags_pushed();
-    let mut entry = enter_sequence(kitty_pushed);
+    let kitty = release_kitty_for_main_screen();
+    let mut entry = enter_sequence(kitty.is_some());
     if crate::terminal::terminal_context().mouse_reporting_leaks_as_raw_text() {
         entry.push_str(&String::from_utf8_lossy(
             xai_crash_handler::terminal::MOUSE_TRACKING_RESET,
@@ -167,10 +184,8 @@ pub(crate) fn enter(
     super::set_current_screen_mode(ScreenMode::Minimal);
     xai_crash_handler::terminal::set_main_screen_active(true);
     if let Err(error) = terminal.set_viewport(ratatui::Viewport::Inline(1)) {
-        write_one(&exit_sequence(
-            capture_was_on,
-            kitty_pushed.then(crate::terminal::pushed_kitty_flags),
-        ));
+        write_one(&exit_sequence(capture_was_on, kitty));
+        reclaim_kitty(kitty);
         super::MOUSE_CAPTURE_ENABLED.store(capture_was_on, Ordering::Release);
         super::set_current_screen_mode(ScreenMode::Fullscreen);
         xai_crash_handler::terminal::set_main_screen_active(false);
@@ -189,7 +204,9 @@ pub(crate) fn enter(
         tracing::warn!(%error, "copy mode: transcript print failed");
     }
     let _ = ratatui::backend::Backend::flush(terminal.backend_mut());
-    app.copy_mode = Some(CopyModeSession::new(capture_was_on, kitty_pushed));
+    let mut session = CopyModeSession::new(capture_was_on, kitty.is_some());
+    session.kitty_flags = kitty;
+    app.copy_mode = Some(session);
     input_paused.store(false, Ordering::Release);
     Ok(())
 }
@@ -207,10 +224,9 @@ pub(crate) fn exit(
         return replay;
     };
     let parked = super::mode_switch::park_and_drain(terminal, input_paused, reader_parked).is_ok();
-    let kitty = session
-        .kitty_pushed
-        .then(crate::terminal::pushed_kitty_flags);
+    let kitty = session.kitty_flags;
     write_one(&exit_sequence(session.capture_was_on, kitty));
+    reclaim_kitty(kitty);
     #[cfg(windows)]
     if session.capture_was_on {
         xai_grok_shell::util::with_locked_stderr(|stderr| {
