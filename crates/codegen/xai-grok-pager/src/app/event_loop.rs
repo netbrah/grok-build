@@ -929,7 +929,7 @@ fn run_pending_copy_mode(
         if let ActiveView::Agent(id) = app.active_view
             && let Some(agent) = app.agents.get_mut(&id)
         {
-            agent.show_toast(&format!("Couldn't open copy mode: {reason}"));
+            agent.show_toast("Couldn't open copy mode. Nothing changed.");
         }
     }
 }
@@ -5420,6 +5420,63 @@ mod tests {
             }
         );
         assert!(presenter.blocked_report_deadline().is_some());
+    }
+    #[test]
+    fn suspend_and_mode_switch_requests_wait_while_copy_mode_is_out() {
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        app.screen_mode = crate::app::ScreenMode::Fullscreen;
+        app.copy_mode = Some(crate::app::copy_mode::CopyModeSession::new(true, false));
+        app.pending_pager_path = Some(std::path::PathBuf::from("transcript.md"));
+        app.pending_screen_mode_switch = Some(crate::app::ScreenMode::Minimal);
+        let (mut terminal, _frames) = crate::test_util::test_terminal();
+        let paused = std::sync::atomic::AtomicBool::new(false);
+        let parked = std::sync::atomic::AtomicBool::new(false);
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut presenter = Presenter::new();
+        let mut retry_after = None;
+        let mut reports = SuspendWaitReports::default();
+        run_pending_suspends(
+            &mut app,
+            &mut terminal,
+            &paused,
+            &parked,
+            &mut rx,
+            &mut presenter,
+            &mut retry_after,
+            &mut reports,
+        )
+        .expect("suspend check");
+        assert!(
+            app.pending_pager_path.is_some(),
+            "the suspend waits for the key that leaves copy mode"
+        );
+        assert!(app.copy_mode.is_some(), "still in copy mode");
+
+        let mut tasks = JoinSet::new();
+        let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut refresh_interval = None;
+        let mut refresh_at = None;
+        let quit = run_pending_mode_switch(
+            &mut app,
+            &mut terminal,
+            8,
+            &paused,
+            &parked,
+            &mut rx,
+            &mut presenter,
+            &mut tasks,
+            &progress_tx,
+            &mut refresh_interval,
+            &mut refresh_at,
+        );
+        assert!(!quit);
+        assert_eq!(
+            app.pending_screen_mode_switch,
+            Some(crate::app::ScreenMode::Minimal),
+            "the mode switch waits for the key that leaves copy mode"
+        );
+        assert!(app.copy_mode.is_some(), "still in copy mode");
+        assert_eq!(app.screen_mode, crate::app::ScreenMode::Fullscreen);
     }
     #[test]
     fn presenter_draws_nothing_while_copy_mode_is_out() {

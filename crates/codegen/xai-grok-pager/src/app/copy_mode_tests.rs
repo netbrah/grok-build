@@ -257,6 +257,33 @@ fn banner_names_the_copy_key_per_terminal() {
     }
 }
 
+#[test]
+fn cmd_c_banner_only_when_grok_runs_on_macos() {
+    let cmd = "Copy mode: drag to select, \u{2318}C to copy. Any key to go back.";
+    let generic = "Copy mode: drag to select, then copy. Any key to go back.";
+    for brand in [
+        TerminalName::AppleTerminal,
+        TerminalName::Iterm2,
+        TerminalName::Ghostty,
+        TerminalName::Kitty,
+    ] {
+        assert_eq!(banner_for(brand, true), cmd, "{brand:?} on macOS");
+        assert_eq!(banner_for(brand, false), generic, "{brand:?} off macOS");
+    }
+    for macos in [true, false] {
+        assert_eq!(
+            banner_for(TerminalName::WindowsTerminal, macos),
+            "Copy mode: drag to select, Ctrl+C to copy. Any key to go back."
+        );
+        assert_eq!(banner_for(TerminalName::Unknown, macos), generic);
+        assert_eq!(banner_for(TerminalName::VsCode, macos), generic);
+    }
+    assert_eq!(
+        banner(TerminalName::Ghostty),
+        banner_for(TerminalName::Ghostty, cfg!(target_os = "macos"))
+    );
+}
+
 fn pos(haystack: &str, needle: &str) -> usize {
     haystack
         .find(needle)
@@ -302,4 +329,223 @@ fn exit_enters_the_alt_screen_before_mouse_and_kitty() {
         "a capture-off user stays off: {off:?}"
     );
     assert!(!off.contains("\x1b[>"), "no push when nothing was pushed");
+}
+
+/// Serializes tests that touch process-wide terminal state (stderr fd, screen mode, kitty record).
+static GLOBAL_TERMINAL_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+fn with_captured_stderr(f: impl FnOnce()) -> String {
+    use std::io::Read as _;
+    use std::os::unix::io::FromRawFd as _;
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+    let saved = unsafe { libc::dup(2) };
+    assert!(saved >= 0);
+    assert_eq!(unsafe { libc::dup2(fds[1], 2) }, 2);
+    unsafe { libc::close(fds[1]) };
+    f();
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    assert_eq!(unsafe { libc::dup2(saved, 2) }, 2);
+    unsafe { libc::close(saved) };
+    let mut reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out).expect("read captured stderr");
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Runs `f` with a fake reader that parks whenever input is paused.
+fn with_parking_reader<T>(f: impl FnOnce(&AtomicBool, &AtomicBool) -> T) -> T {
+    let input_paused = AtomicBool::new(false);
+    let reader_parked = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Acquire) {
+                if input_paused.load(Ordering::Acquire) {
+                    reader_parked.store(true, Ordering::Release);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        let out = f(&input_paused, &reader_parked);
+        stop.store(true, Ordering::Release);
+        out
+    })
+}
+
+fn fullscreen_app() -> AppView {
+    let mut app = crate::app::app_view::tests::test_app_with_agent();
+    app.screen_mode = ScreenMode::Fullscreen;
+    app
+}
+
+#[cfg(unix)]
+#[test]
+fn quit_from_copy_mode_turns_mouse_off_without_leaving_the_alt_screen_or_popping_kitty() {
+    let _serial = GLOBAL_TERMINAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev_mode = crate::app::current_screen_mode();
+    let prev_kitty = crate::terminal::pushed_kitty_flags();
+    let prev_capture = crate::app::MOUSE_CAPTURE_ENABLED.swap(false, Ordering::AcqRel);
+    // The state copy-mode entry leaves behind: main screen recorded, kitty flags popped there.
+    crate::app::set_current_screen_mode(ScreenMode::Minimal);
+    crate::terminal::set_pushed_kitty_flags(KeyboardEnhancementFlags::empty());
+    xai_crash_handler::terminal::set_main_screen_active(true);
+    let out = with_captured_stderr(|| {
+        crate::app::terminal_restore::emit_terminal_teardown_sequences(
+            crate::app::current_screen_mode(),
+            None,
+        );
+    });
+    xai_crash_handler::terminal::set_main_screen_active(false);
+    crate::app::set_current_screen_mode(prev_mode);
+    crate::terminal::set_pushed_kitty_flags(prev_kitty);
+    crate::app::MOUSE_CAPTURE_ENABLED.store(prev_capture, Ordering::Release);
+    assert!(out.contains("\x1b[?1000l"), "mouse tracking off: {out:?}");
+    assert!(
+        !out.contains("\x1b[?1049l"),
+        "already on the main screen: {out:?}"
+    );
+    assert!(
+        !out.contains("\x1b[<u"),
+        "kitty flags were popped on the alt screen: {out:?}"
+    );
+}
+
+#[test]
+fn entry_that_cannot_park_the_reader_stays_fullscreen_with_no_state_change() {
+    let _serial = GLOBAL_TERMINAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = fullscreen_app();
+    let (mut terminal, _frames) = crate::test_util::test_terminal();
+    let prev_mode = crate::app::current_screen_mode();
+    let prev_kitty = crate::terminal::pushed_kitty_flags();
+    let prev_capture = crate::app::MOUSE_CAPTURE_ENABLED.swap(true, Ordering::AcqRel);
+    crate::app::set_current_screen_mode(ScreenMode::Fullscreen);
+    crate::terminal::set_pushed_kitty_flags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES);
+    // No reader acknowledges the park, so entry fails before any terminal write.
+    let input_paused = AtomicBool::new(false);
+    let reader_parked = AtomicBool::new(false);
+    let result = enter(&mut app, &mut terminal, &input_paused, &reader_parked);
+    let after = (
+        crate::app::current_screen_mode(),
+        crate::terminal::pushed_kitty_flags(),
+        crate::app::MOUSE_CAPTURE_ENABLED.load(Ordering::Acquire),
+        input_paused.load(Ordering::Acquire),
+    );
+    crate::app::set_current_screen_mode(prev_mode);
+    crate::terminal::set_pushed_kitty_flags(prev_kitty);
+    crate::app::MOUSE_CAPTURE_ENABLED.store(prev_capture, Ordering::Release);
+    assert!(result.is_err(), "entry must report the park failure");
+    assert!(app.copy_mode.is_none(), "not in copy mode");
+    assert_eq!(app.screen_mode, ScreenMode::Fullscreen);
+    assert_eq!(
+        after.0,
+        ScreenMode::Fullscreen,
+        "teardown still sees fullscreen"
+    );
+    assert_eq!(
+        after.1,
+        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+        "kitty record untouched"
+    );
+    assert!(after.2, "mouse capture untouched");
+    assert!(!after.3, "input resumed");
+}
+
+#[cfg(unix)]
+#[test]
+fn entry_whose_viewport_switch_fails_rolls_back_to_fullscreen() {
+    let _serial = GLOBAL_TERMINAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = fullscreen_app();
+    // The channel-backed test terminal has no tty, so the inline viewport's cursor query fails.
+    let (mut terminal, _frames) = crate::test_util::test_terminal();
+    let prev_mode = crate::app::current_screen_mode();
+    let prev_kitty = crate::terminal::pushed_kitty_flags();
+    let prev_capture = crate::app::MOUSE_CAPTURE_ENABLED.swap(true, Ordering::AcqRel);
+    crate::app::set_current_screen_mode(ScreenMode::Fullscreen);
+    crate::terminal::set_pushed_kitty_flags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES);
+    let mut result = Ok(());
+    let out = with_captured_stderr(|| {
+        with_parking_reader(|paused, parked| {
+            result = enter(&mut app, &mut terminal, paused, parked);
+        });
+    });
+    let after = (
+        crate::app::current_screen_mode(),
+        crate::terminal::pushed_kitty_flags(),
+        crate::app::MOUSE_CAPTURE_ENABLED.load(Ordering::Acquire),
+    );
+    crate::app::set_current_screen_mode(prev_mode);
+    crate::terminal::set_pushed_kitty_flags(prev_kitty);
+    crate::app::MOUSE_CAPTURE_ENABLED.store(prev_capture, Ordering::Release);
+    assert!(
+        result.is_err(),
+        "no tty: the inline viewport fails: {out:?}"
+    );
+    assert!(app.copy_mode.is_none(), "not in copy mode");
+    assert_eq!(after.0, ScreenMode::Fullscreen, "rolled back to fullscreen");
+    assert_eq!(
+        after.1,
+        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+        "kitty record restored"
+    );
+    assert!(after.2, "mouse capture restored");
+    let leave = pos(&out, "\x1b[?1049l");
+    assert!(
+        out[leave..].contains("\x1b[?1049h"),
+        "the rollback re-enters the alt screen: {out:?}"
+    );
+}
+
+/// Exit with nobody parking the reader: records the CURRENT behaviour (the fence is skipped, held for formal's ruling).
+#[test]
+fn exit_without_a_parked_reader_keeps_queued_input_and_drops_ctrl_c_and_mouse() {
+    let _serial = GLOBAL_TERMINAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = fullscreen_app();
+    app.copy_mode = Some(CopyModeSession::new(true, false));
+    let (mut terminal, _frames) = crate::test_util::test_terminal();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(key(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .unwrap();
+    tx.send(TimedInputEvent::now(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 1,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    })))
+    .unwrap();
+    tx.send(key(KeyCode::Char('x'), KeyModifiers::NONE))
+        .unwrap();
+    let input_paused = AtomicBool::new(false);
+    let reader_parked = AtomicBool::new(false);
+    let replay = exit(
+        &mut app,
+        &mut terminal,
+        &input_paused,
+        &reader_parked,
+        &mut rx,
+        vec![key(KeyCode::Char('k'), KeyModifiers::NONE)],
+    );
+    let codes: Vec<KeyCode> = replay
+        .iter()
+        .filter_map(|t| match &t.event {
+            Event::Key(k) => Some(k.code),
+            _ => None,
+        })
+        .collect();
+    assert!(app.copy_mode.is_none());
+    assert_eq!(
+        codes,
+        vec![KeyCode::Char('k'), KeyCode::Char('x')],
+        "replay first, then queued input minus Ctrl+C and mouse"
+    );
+    assert!(!input_paused.load(Ordering::Acquire), "input resumed");
 }
