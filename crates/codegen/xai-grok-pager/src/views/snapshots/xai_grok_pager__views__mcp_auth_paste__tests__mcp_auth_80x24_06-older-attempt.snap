@@ -1,0 +1,22 @@
+---
+source: crates/codegen/xai-grok-pager/src/views/mcp_auth_paste.rs
+expression: text
+---
+┌──────────────────────────────────────────────────────────────────────── [✗] ─┐
+│  Hooks  Plugins  Marketplace  Skills  Workflows  MCP Servers                 │
+│──────────────────────────────────────────────────────────────────────────────│
+│   Sign in to docs                                          expires in 9:41   │
+│                                                                              │
+│   1. Sign in using the browser window that opened.                           │
+│   2. You'll see "This site can't be reached". Normal, nothing broke.         │
+│   3. Copy the whole address from your browser's address bar.                 │
+│   4. Paste it here and press Enter.                                          │
+│   No browser here? Press c to copy the link, or l to see it.                 │
+│                                                                              │
+│   › Paste the address here                                                   │
+│   ✗ This link is from an older attempt. Press r to start fresh.              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│   enter send  |  r new link  |  c copy link  |  l show link  |  esc cancel   │
+└──────────────────────────────────────────────────────────────────────────────┘

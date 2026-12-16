@@ -1181,6 +1181,8 @@ pub struct AgentView {
     /// Active hooks/plugins modal popup. When `Some`, blocks all input and renders as a centered overlay. Opened by `/hooks`, `/plugins`, or `/mcps`.
     /// renders as a centered overlay. Opened by `/hooks`, `/plugins`, or `/mcps`.
     pub(crate) extensions_modal: Option<ExtensionsModalState>,
+    /// The live sign-in attempt per server; outlives the /mcps modal.
+    pub(crate) mcp_auth_attempts: crate::views::mcp_auth_paste::LiveAttempts,
     /// Active feedback composer modal. When `Some`, blocks all input and renders as a centered overlay with its own composer.
     /// renders as a centered overlay with its own composer.
     pub(crate) feedback_modal: Option<FeedbackModalState>,

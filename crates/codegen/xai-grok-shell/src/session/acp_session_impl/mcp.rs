@@ -161,7 +161,97 @@ impl SessionActor {
     /// Handle explicit auth trigger from the client (x.ai/mcp/auth_trigger).
     ///
     /// Runs force_reauth (browser flow), then re-initializes the server and registers its tools.
-    pub(super) async fn handle_mcp_auth_trigger(&self, server_name: &str) -> Result<(), String> {
+    /// Forwards the login's x.ai/mcp/auth_url push for this session while the flow runs, tagged with the
+    /// client's attempt_id so it can tell a stale link from the live one, then reports a typed
+    /// outcome: the credential key on success, an expiry once the login deadline has passed, a failure otherwise.
+    pub(super) async fn handle_mcp_auth_trigger(
+        &self,
+        server_name: &str,
+        attempt_id: Option<u64>,
+    ) -> Result<Option<String>, crate::extensions::mcp::McpAuthTriggerFailure> {
+        let deadline = std::rc::Rc::new(std::cell::Cell::new(None::<u64>));
+        // Only a login run inside url_scope reaches this trigger, so a link is forwarded by the trigger whose
+        // login made it, tagged with that trigger's attempt id, and by no other.
+        let (url_scope, mut urls, mut waits) = crate::extensions::mcp::trigger_auth_urls(
+            &self.session_info.id.0.to_string(),
+            server_name,
+            attempt_id,
+        );
+        let forwarder = {
+            let gateway = self.notifications.gateway.clone();
+            let deadline = std::rc::Rc::clone(&deadline);
+            tokio::task::spawn_local(async move {
+                while let Some(payload) = urls.next().await {
+                    deadline.set(Some(payload.deadline_unix_ms));
+                    if let Some(push) = crate::extensions::mcp::auth_url_push(&payload) {
+                        gateway.forward_fire_and_forget(push);
+                    }
+                }
+            })
+        };
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        // Also stops the forwarder when auth_cancel drops this future halfway.
+        let forwarder = AbortOnDrop(forwarder.abort_handle());
+        // The login lock's "waiting for another sign-in", for this server, goes to the client too.
+        let waits = {
+            let gateway = self.notifications.gateway.clone();
+            tokio::task::spawn_local(async move {
+                while let Some(payload) = waits.next().await {
+                    if let Ok(params) = serde_json::value::to_raw_value(&payload) {
+                        gateway.forward_fire_and_forget(acp::ExtNotification::new(
+                            crate::extensions::mcp::mcp_methods::AUTH_WAITING,
+                            params.into(),
+                        ));
+                    }
+                }
+            })
+        };
+        let waits = AbortOnDrop(waits.abort_handle());
+        let result = url_scope.run(self.run_mcp_auth_trigger(server_name)).await;
+        drop(waits);
+        drop(forwarder);
+        match result {
+            Ok(()) => Ok(self.mcp_credential_key(server_name).await),
+            Err(e) => Err(crate::extensions::mcp::classify_auth_trigger_failure(
+                e,
+                deadline.get(),
+                crate::extensions::mcp::unix_ms(std::time::SystemTime::now()),
+            )),
+        }
+    }
+
+    /// The credential-store key (server:url) an HTTP/SSE server's token is stored under.
+    async fn mcp_credential_key(&self, server_name: &str) -> Option<String> {
+        let state = self.mcp_state.lock().await;
+        let url = state.configs.iter().find_map(|c| match c {
+            acp::McpServer::Http(h)
+                if crate::session::mcp_servers::mcp_server_name(c) == server_name =>
+            {
+                Some(h.url.clone())
+            }
+            acp::McpServer::Sse(s)
+                if crate::session::mcp_servers::mcp_server_name(c) == server_name =>
+            {
+                Some(s.url.clone())
+            }
+            _ => None,
+        })?;
+        let url = url::Url::parse(&url).ok()?;
+        Some(xai_grok_mcp::credentials::McpCredentialStore::key(
+            server_name,
+            &url,
+        ))
+    }
+
+    async fn run_mcp_auth_trigger(
+        &self,
+        server_name: &str,
+    ) -> Result<(), crate::extensions::mcp::AuthTriggerError> {
         self.wait_for_server_settled(server_name).await;
         let existing_client = {
             let state = self.mcp_state.lock().await;
@@ -179,9 +269,11 @@ impl SessionActor {
             }
         };
         if let Err(reason) = client.force_reauth_detailed(true).await {
-            return Err(format!(
-                "Authentication failed for MCP server '{server_name}': {reason}"
-            ));
+            // The typed outcome rides along, so the trigger tells a stop and an expiry from a failure.
+            return Err(crate::extensions::mcp::AuthTriggerError {
+                login: reason.login_outcome().cloned(),
+                message: format!("Authentication failed for MCP server '{server_name}': {reason}"),
+            });
         }
         let registrations = client
             .get_tool_registrations(self.mcp_state.clone())
@@ -211,6 +303,21 @@ impl SessionActor {
             "MCP server authenticated and tools registered via auth_trigger"
         );
         Ok(())
+    }
+    /// Handle a pasted OAuth redirect from the client (x.ai/mcp/auth_submit).
+    ///
+    /// The pending login is found by the redirect's `state`; `server_name` only has to be an OAuth-capable server of this session.
+    /// Returns after the token exchange; the `auth_trigger` call that started the login reconnects the server.
+    pub(super) async fn handle_mcp_auth_submit(
+        &self,
+        server_name: &str,
+        redirect_url: &str,
+    ) -> Result<(), crate::extensions::mcp::McpAuthSubmitError> {
+        {
+            let state = self.mcp_state.lock().await;
+            crate::extensions::mcp::check_auth_submit_server(&state.configs, server_name)?;
+        }
+        crate::extensions::mcp::submit_pasted_redirect(redirect_url).await
     }
     /// `replacing` is the slot as the caller saw it; the install lands only if the slot still holds exactly that.
     async fn rebuild_http_client_with_oauth(

@@ -737,7 +737,23 @@ pub enum SessionCommand {
     },
     McpAuthTrigger {
         server_name: String,
-        respond_to: oneshot::Sender<Result<(), String>>,
+        /// The client's id for this trigger, echoed on the login's auth_url push.
+        attempt_id: Option<u64>,
+        respond_to:
+            oneshot::Sender<Result<Option<String>, crate::extensions::mcp::McpAuthTriggerFailure>>,
+    },
+    McpAuthSubmit {
+        server_name: String,
+        /// Carries the authorization code and state: never log it.
+        redirect_url: String,
+        respond_to: oneshot::Sender<Result<(), crate::extensions::mcp::McpAuthSubmitError>>,
+    },
+    /// Stop the pending auth_trigger for server_name; true when one was waiting.
+    McpAuthCancel {
+        server_name: String,
+        /// The attempt the client means to stop; None stops the latest.
+        attempt_id: Option<u64>,
+        respond_to: oneshot::Sender<bool>,
     },
     RetryAuthRequiredServers {
         respond_to: oneshot::Sender<()>,

@@ -431,17 +431,123 @@ pub(super) fn handle_mcp_auth_trigger_done(
     app: &mut AppView,
     agent_id: AgentId,
     server_name: String,
+    attempt: u64,
     result: Result<crate::app::actions::McpAuthTriggerOutcome, String>,
 ) -> Vec<Effect> {
     let Some(agent) = app.agents.get_mut(&agent_id) else {
         return vec![];
     };
+    if agent.mcp_auth_attempts.is_superseded(&server_name, attempt) {
+        // The word of another attempt (one stopped with Esc, or hidden while /mcps was closed, before this one
+        // started). Whether /mcps is open or not, it never lands on the box, the row or a toast; a token it
+        // saved is still news, so it is labelled as such.
+        use crate::app::actions::McpAuthTriggerOutcome as O;
+        let closing = match &result {
+            Ok(O::Authenticated { .. }) => None,
+            Ok(O::Expired) => Some("expired"),
+            Ok(O::Cancelled) => Some("cancelled"),
+            Ok(O::SetupRequired(_)) => Some("setup_required"),
+            Err(_) => Some("failed"),
+        };
+        if let Some(closing) = closing {
+            // Dropped from the UI, kept for the record: one line, no URL, code, state or upstream message.
+            tracing::info!(
+                server = %server_name,
+                attempt,
+                closing,
+                "MCP sign-in result from a superseded attempt dropped"
+            );
+            return vec![];
+        }
+        if let Some(ref mut modal) = agent.extensions_modal {
+            modal.result_notice = Some(crate::views::extensions_modal::ActionResultNotice {
+                message: format!("Connected ✓ {server_name} (an earlier sign-in finished)"),
+                entry_index: None,
+                ticks_remaining: crate::views::extensions_modal::RESULT_NOTICE_TICKS,
+            });
+            return match agent.session.session_id.clone() {
+                Some(session_id) => vec![Effect::FetchMcpsList { agent_id, session_id, cache: false }],
+                None => vec![],
+            };
+        }
+        // /mcps is closed: the saved token falls through to the toast below.
+    }
     if let Some(ref mut modal) = agent.extensions_modal {
         modal.pending_action = None;
         modal.pending_entry_index = None;
+        // A visible sign-in form for this server shows the outcome inline; a hidden one gives way to one
+        // friendly line (the status line on success, the error box otherwise).
+        let form_hidden = modal
+            .mcp_auth
+            .as_ref()
+            .filter(|f| f.server_name == server_name)
+            .map(|f| f.hidden);
+        let form_shows_result = match form_hidden {
+            Some(false) => {
+                let restart = modal
+                    .mcp_auth
+                    .as_mut()
+                    .is_some_and(|form| form.apply_trigger_result(&result));
+                if restart {
+                    // The old attempt's final word; the queued r now starts a fresh one.
+                    modal.pending_action = Some("authenticating...".to_string());
+                    let attempt = agent.mcp_auth_attempts.begin(&server_name);
+                    return match agent.session.session_id.clone() {
+                        Some(session_id) => vec![Effect::McpAuthTrigger {
+                            agent_id,
+                            session_id,
+                            server_name,
+                            attempt,
+                        }],
+                        None => vec![],
+                    };
+                }
+                true
+            }
+            Some(true) => {
+                modal.mcp_auth = None;
+                match crate::views::mcp_auth_paste::result_line(&server_name, &result) {
+                    Some((true, line)) => {
+                        modal.result_notice = Some(crate::views::extensions_modal::ActionResultNotice {
+                            message: line,
+                            entry_index: None,
+                            ticks_remaining: crate::views::extensions_modal::RESULT_NOTICE_TICKS,
+                        });
+                        true
+                    }
+                    Some((false, line)) => {
+                        modal.modal_message =
+                            Some(crate::views::extensions_modal::ModalMessage::Error(line));
+                        true
+                    }
+                    None => false,
+                }
+            }
+            None => false,
+        };
         match result {
-            Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated) => {}
+            Ok(crate::app::actions::McpAuthTriggerOutcome::Authenticated { .. })
+            | Ok(crate::app::actions::McpAuthTriggerOutcome::Cancelled) => {}
+            Ok(crate::app::actions::McpAuthTriggerOutcome::Expired) => {
+                if !form_shows_result {
+                    modal.modal_message = Some(
+                        crate::views::extensions_modal::ModalMessage::Error(format!(
+                            "✗ {server_name}: {}",
+                            crate::views::mcp_auth_paste::EXPIRED_MESSAGE
+                        )),
+                    );
+                }
+                if let Some(session_id) = agent.session.session_id.clone() {
+                    return vec![Effect::FetchMcpsList {
+                        agent_id,
+                        session_id,
+                        cache: false,
+                    }];
+                }
+                return vec![];
+            }
             Ok(crate::app::actions::McpAuthTriggerOutcome::SetupRequired(setup)) => {
+                modal.mcp_auth = None;
                 let setup_values = match &modal.mcps_data {
                     crate::views::extensions_modal::TabDataState::Loaded(servers) => servers
                         .iter()
@@ -468,12 +574,14 @@ pub(super) fn handle_mcp_auth_trigger_done(
                 let msg = if e.starts_with("To authenticate") {
                     format!("{server_name}: {e}")
                 } else if e.contains(&server_name) {
-                    format!("Auth failed: {e}")
+                    format!("✗ Auth failed: {e}")
                 } else {
-                    format!("{server_name} auth failed: {e}")
+                    format!("✗ {server_name} auth failed: {e}")
                 };
-                modal.modal_message =
-                    Some(crate::views::extensions_modal::ModalMessage::Error(msg));
+                if !form_shows_result {
+                    modal.modal_message =
+                        Some(crate::views::extensions_modal::ModalMessage::Error(msg));
+                }
                 if let Some(session_id) = agent.session.session_id.clone() {
                     return vec![Effect::FetchMcpsList {
                         agent_id,
@@ -485,7 +593,13 @@ pub(super) fn handle_mcp_auth_trigger_done(
             }
         }
     }
-    // No toast on success: the row transition from the FetchMcpsList refresh below is the confirmation
+    // /mcps was closed while the sign-in ran: a toast carries the result. A cancel was the user's own doing.
+    if agent.extensions_modal.is_none()
+        && !matches!(result, Ok(crate::app::actions::McpAuthTriggerOutcome::Cancelled))
+        && let Some((_, line)) = crate::views::mcp_auth_paste::result_line(&server_name, &result)
+    {
+        agent.show_toast(&line);
+    }
     let Some(session_id) = agent.session.session_id.clone() else {
         return vec![];
     };
@@ -494,6 +608,41 @@ pub(super) fn handle_mcp_auth_trigger_done(
         session_id,
         cache: false,
     }]
+}
+
+/// `x.ai/mcp/auth_submit` answered: a bad paste keeps the form open with the reason; success waits for
+/// the `auth_trigger` result, which reconnects the server and names the credential key.
+pub(super) fn handle_mcp_auth_submit_done(
+    app: &mut AppView,
+    agent_id: AgentId,
+    server_name: String,
+    attempt: Option<u64>,
+    result: Result<(), (crate::views::mcp_auth_paste::McpAuthSubmitErrorKind, String)>,
+) -> Vec<Effect> {
+    let Some(agent) = app.agents.get_mut(&agent_id) else {
+        return vec![];
+    };
+    if let Some(attempt) = attempt
+        && agent.mcp_auth_attempts.is_superseded(&server_name, attempt)
+    {
+        // A's paste answered after B started: it is not B's box's business. Kept for the record: no URL, code,
+        // state or upstream message.
+        tracing::info!(
+            server = %server_name,
+            attempt,
+            "MCP sign-in paste reply from a superseded attempt dropped"
+        );
+        return vec![];
+    }
+    if let Some(form) = agent
+        .extensions_modal
+        .as_mut()
+        .and_then(|modal| modal.mcp_auth.as_mut())
+        .filter(|form| form.server_name == server_name)
+    {
+        form.apply_submit_result(result);
+    }
+    vec![]
 }
 
 pub(super) fn handle_mcp_setup_submit_done(
@@ -526,9 +675,11 @@ pub(super) fn handle_mcp_setup_submit_done(
         }
         return vec![];
     };
+    let attempt = agent.mcp_auth_attempts.begin(&server_name);
     vec![Effect::McpAuthTrigger {
         agent_id,
         session_id,
         server_name,
+        attempt,
     }]
 }
