@@ -90,7 +90,7 @@ async fn unknown_ssh_clipboard_delivery_is_unverified() {
         "copy must still emit the response through OSC 52: {payloads:?}"
     );
     harness
-        .wait_for_text("Copy sent", Duration::from_secs(10))
+        .wait_for_text("May not be on your clipboard", Duration::from_secs(10))
         .expect("unverified copy result visible at 80 columns");
     assert!(!harness.contains_text("Copy failed"));
     assert!(!harness.contains_text("Copied!"));
