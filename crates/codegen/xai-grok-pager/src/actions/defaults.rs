@@ -789,7 +789,7 @@ pub(super) fn default_actions(
         ActionDef {
             id: ActionId::CopyMode,
             label: "copy mode",
-            description: "Copy mode",
+            description: "Select text with your mouse",
             default_key: key!('/', CONTROL),
             // Legacy encodings of Ctrl+/: 0x1F arrives as Ctrl+_ (sometimes with Shift) or Ctrl+7.
             alt_keys: vec![
@@ -803,7 +803,7 @@ pub(super) fn default_actions(
             hint_key_display: None,
             requires_confirmation: false,
             long_help: Some(
-                "Prints the conversation into your terminal's own scrollback and hands it the mouse:\ndrag to select, copy with your terminal's copy key.\nAny key comes back to the full-screen view.",
+                "Shows the chat as normal terminal text, so you can select it with the mouse.\nDrag over the text, then copy it the way your terminal does.\nPress any key to go back.",
             ),
         },
         ActionDef {
