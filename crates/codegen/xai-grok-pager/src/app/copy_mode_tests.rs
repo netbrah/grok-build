@@ -549,3 +549,309 @@ fn exit_without_a_parked_reader_keeps_queued_input_and_drops_ctrl_c_and_mouse() 
     );
     assert!(!input_paused.load(Ordering::Acquire), "input resumed");
 }
+
+/// A terminal that answers each cursor query, in order, after any reply still queued from before.
+struct ScriptedTerminal {
+    width: u16,
+    cursor: (u16, u16),
+    saved: Option<(u16, u16)>,
+    answers: bool,
+    /// (reply, answers a query written during this test's probe)
+    queued: std::collections::VecDeque<((u16, u16), bool)>,
+    queries: usize,
+    last_query_reply_fresh: Option<bool>,
+}
+
+impl ScriptedTerminal {
+    fn new() -> Self {
+        Self {
+            width: 80,
+            cursor: (3, 4),
+            saved: None,
+            answers: true,
+            queued: Default::default(),
+            queries: 0,
+            last_query_reply_fresh: None,
+        }
+    }
+
+    fn with_stale_reply(mut self, reply: (u16, u16)) -> Self {
+        self.queued.push_back((reply, false));
+        self
+    }
+}
+
+impl CursorProbeIo for ScriptedTerminal {
+    fn size(&mut self) -> Option<(u16, u16)> {
+        Some((self.width, 24))
+    }
+
+    fn write(&mut self, seq: &str) {
+        let mut rest = seq;
+        while !rest.is_empty() {
+            if let Some(tail) = rest.strip_prefix("\x1b7") {
+                self.saved = Some(self.cursor);
+                rest = tail;
+            } else if let Some(tail) = rest.strip_prefix("\x1b8") {
+                if let Some(saved) = self.saved {
+                    self.cursor = saved;
+                }
+                rest = tail;
+            } else if let Some(tail) = rest.strip_prefix("\x1b[") {
+                let end = tail.find('H').expect("only cursor moves are scripted");
+                let (row, col) = tail[..end].split_once(';').expect("row;col");
+                self.cursor = (
+                    col.parse::<u16>().unwrap() - 1,
+                    row.parse::<u16>().unwrap() - 1,
+                );
+                rest = &tail[end + 1..];
+            } else {
+                panic!("unscripted write {rest:?}");
+            }
+        }
+    }
+
+    fn query(&mut self) -> std::io::Result<(u16, u16)> {
+        self.queries += 1;
+        if self.answers {
+            self.queued.push_back((self.cursor, true));
+        }
+        let (reply, fresh) = self
+            .queued
+            .pop_front()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "no cursor reply"))?;
+        self.last_query_reply_fresh = Some(fresh);
+        Ok(reply)
+    }
+
+    fn take_reply(&mut self) -> std::io::Result<(u16, u16)> {
+        self.queued
+            .pop_front()
+            .map(|(reply, _)| reply)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "no cursor reply"))
+    }
+}
+
+#[test]
+fn a_stale_cursor_reply_queued_before_the_fence_query_does_not_end_the_fence() {
+    let mut term = ScriptedTerminal::new().with_stale_reply((0, 7));
+    let result = probe_cursor(&mut term, false);
+    assert_eq!(result.ok(), Some(1), "one stale reply read and dropped");
+    assert_eq!(
+        term.last_query_reply_fresh,
+        Some(true),
+        "the fence ends only on a reply to its own query"
+    );
+}
+
+#[test]
+fn the_cursor_probe_leaves_no_reply_queued_behind_it() {
+    let mut term = ScriptedTerminal::new()
+        .with_stale_reply((0, 7))
+        .with_stale_reply((12, 2));
+    assert!(probe_cursor(&mut term, false).is_ok());
+    assert!(
+        term.queued.is_empty(),
+        "the next query must not read a leftover: {:?}",
+        term.queued
+    );
+}
+
+#[test]
+fn with_no_stale_reply_the_cursor_probe_costs_one_round_trip() {
+    let mut term = ScriptedTerminal::new();
+    assert_eq!(probe_cursor(&mut term, false).ok(), Some(0));
+    assert_eq!(term.queries, 1);
+    assert!(term.queued.is_empty());
+}
+
+#[test]
+fn the_entry_probe_puts_the_cursor_back_for_the_inline_viewport_query() {
+    let mut term = ScriptedTerminal::new().with_stale_reply((0, 7));
+    assert!(probe_cursor(&mut term, true).is_ok());
+    assert_eq!(term.cursor, (3, 4), "cursor restored");
+    assert!(term.queued.is_empty());
+}
+
+#[test]
+fn cursor_replies_that_never_answer_the_probe_end_it_after_a_bound() {
+    let mut term = ScriptedTerminal::new();
+    for _ in 0..16 {
+        term = term.with_stale_reply((0, 7));
+    }
+    assert!(
+        probe_cursor(&mut term, false).is_err(),
+        "no fresh reply seen"
+    );
+    assert_eq!(term.queries, MAX_STALE_CURSOR_REPLIES + 1);
+}
+
+#[test]
+fn a_terminal_that_never_answers_ends_the_probe_on_the_first_timeout() {
+    let mut term = ScriptedTerminal::new();
+    term.answers = false;
+    assert!(probe_cursor(&mut term, false).is_err());
+    assert_eq!(term.queries, 1);
+}
+
+fn exit_copy_mode_with(
+    input_paused: &AtomicBool,
+    reader_parked: &AtomicBool,
+    queued: Vec<TimedInputEvent>,
+) -> (AppView, Vec<TimedInputEvent>) {
+    let mut app = fullscreen_app();
+    app.copy_mode = Some(CopyModeSession::new(true, false));
+    let (mut terminal, _frames) = crate::test_util::test_terminal();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    for event in queued {
+        tx.send(event).unwrap();
+    }
+    let replay = exit(
+        &mut app,
+        &mut terminal,
+        input_paused,
+        reader_parked,
+        &mut rx,
+        Vec::new(),
+    );
+    (app, replay)
+}
+
+fn restore_terminal_globals(prev: (ScreenMode, KeyboardEnhancementFlags, bool)) {
+    crate::app::set_current_screen_mode(prev.0);
+    crate::terminal::set_pushed_kitty_flags(prev.1);
+    crate::app::MOUSE_CAPTURE_ENABLED.store(prev.2, Ordering::Release);
+    xai_crash_handler::terminal::set_main_screen_active(false);
+}
+
+fn terminal_globals() -> (ScreenMode, KeyboardEnhancementFlags, bool) {
+    (
+        crate::app::current_screen_mode(),
+        crate::terminal::pushed_kitty_flags(),
+        crate::app::MOUSE_CAPTURE_ENABLED.load(Ordering::Acquire),
+    )
+}
+
+#[test]
+fn exit_whose_reader_never_parks_drops_ctrl_c_and_mouse_for_the_fence_window() {
+    let _serial = GLOBAL_TERMINAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = terminal_globals();
+    let input_paused = AtomicBool::new(false);
+    let reader_parked = AtomicBool::new(false);
+    let (mut app, _) = exit_copy_mode_with(&input_paused, &reader_parked, Vec::new());
+    restore_terminal_globals(prev);
+    // Typed into the copy view, read by the unparked reader only after the exit returned.
+    let later = vec![
+        ctrl_c(),
+        mouse(MouseEventKind::Down(MouseButton::Left)),
+        key(KeyCode::Char('x'), KeyModifiers::NONE),
+        TimedInputEvent::now(Event::Paste("p".into())),
+    ];
+    let kept = apply_exit_fence(&mut app, later);
+    assert_eq!(
+        events(&kept),
+        vec![
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            Event::Paste("p".into()),
+        ],
+        "Ctrl+C and mouse dropped, keys and pastes kept"
+    );
+    let window = app.copy_exit_fence.expect("fence window open");
+    let after = TimedInputEvent {
+        event: ctrl_c().event,
+        arrived_at: window + std::time::Duration::from_millis(1),
+    };
+    assert_eq!(
+        apply_exit_fence(&mut app, vec![after]).len(),
+        1,
+        "a Ctrl+C after the window passes"
+    );
+    assert!(!input_paused.load(Ordering::Acquire), "input resumed");
+}
+
+#[test]
+fn exit_retries_a_failed_park_before_falling_back_to_the_drop_window() {
+    let _serial = GLOBAL_TERMINAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = terminal_globals();
+    let input_paused = AtomicBool::new(false);
+    let reader_parked = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let app = std::thread::scope(|scope| {
+        // Busy past the first park's 500 ms, then parks.
+        scope.spawn(|| {
+            while !stop.load(Ordering::Acquire) {
+                if input_paused.load(Ordering::Acquire)
+                    && started.elapsed() > std::time::Duration::from_millis(650)
+                {
+                    reader_parked.store(true, Ordering::Release);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        let (app, _) = exit_copy_mode_with(&input_paused, &reader_parked, Vec::new());
+        stop.store(true, Ordering::Release);
+        app
+    });
+    restore_terminal_globals(prev);
+    assert_eq!(
+        app.copy_exit_fence, None,
+        "the retried park succeeded, so the round-trip fence ran instead"
+    );
+    assert!(!input_paused.load(Ordering::Acquire), "input resumed");
+}
+
+#[test]
+fn a_local_windows_console_drops_ctrl_c_for_a_short_window_after_exit() {
+    match exit_fence(true, true) {
+        ExitFence::DropWindow(window) => assert!(
+            window > std::time::Duration::ZERO && window <= std::time::Duration::from_millis(500),
+            "short and bounded: {window:?}"
+        ),
+        other => panic!("no round trip on the console, so no cursor fence: {other:?}"),
+    }
+    assert_eq!(exit_fence(true, false), ExitFence::CursorReply);
+}
+
+#[test]
+fn a_park_failure_fences_with_the_full_window_on_any_console() {
+    assert_eq!(
+        exit_fence(false, false),
+        ExitFence::DropWindow(PARK_FAILED_FENCE_WINDOW)
+    );
+    assert_eq!(
+        exit_fence(false, true),
+        ExitFence::DropWindow(PARK_FAILED_FENCE_WINDOW)
+    );
+}
+
+#[test]
+fn a_paste_read_during_the_exit_fence_is_kept_like_a_key() {
+    let _serial = GLOBAL_TERMINAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = terminal_globals();
+    let input_paused = AtomicBool::new(false);
+    let reader_parked = AtomicBool::new(false);
+    let (_app, replay) = exit_copy_mode_with(
+        &input_paused,
+        &reader_parked,
+        vec![
+            TimedInputEvent::now(Event::Paste("hello".into())),
+            ctrl_c(),
+            key(KeyCode::Char('y'), KeyModifiers::NONE),
+        ],
+    );
+    restore_terminal_globals(prev);
+    assert_eq!(
+        events(&replay),
+        vec![
+            Event::Paste("hello".into()),
+            Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+        ]
+    );
+}

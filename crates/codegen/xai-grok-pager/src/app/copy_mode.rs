@@ -4,7 +4,9 @@
 //! The terminal-facing writes are single ordered writes (mouse off before `?1049l`; `?1049h` before mouse on), the
 //! print is queued before input is read again, and a key that ends copy mode is handled once, after the restore.
 //! A Ctrl+C typed in the copy view never reaches the session: it ends copy mode only, and the exit fence drops any
-//! Ctrl+C read before the terminal answered the post-restore cursor query.
+//! Ctrl+C read before the terminal answered the post-restore cursor query (older cursor replies are read and dropped
+//! first). With no round trip (the reader would not park, or a local Windows console) it drops Ctrl+C for a bounded
+//! window after the exit instead.
 
 use crossterm::Command as _;
 use crossterm::event::{
@@ -12,6 +14,7 @@ use crossterm::event::{
 };
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use super::event_loop::{TimedInputEvent, drain_immediate};
 use super::{PagerTerminal, ScreenMode};
@@ -68,14 +71,180 @@ impl CopyModeSession {
 
 /// Events read between the exit key and the fence reply were typed into the copy view: drop Ctrl+C and in-flight mouse reports.
 pub(crate) fn fence_filter(events: Vec<TimedInputEvent>) -> Vec<TimedInputEvent> {
-    events
+    events.into_iter().filter(fence_keeps).collect()
+}
+
+/// Keys (Ctrl+C aside), pastes, resizes and focus changes pass the fence.
+fn fence_keeps(timed: &TimedInputEvent) -> bool {
+    match &timed.event {
+        Event::Mouse(_) => false,
+        Event::Key(key) => !is_ctrl_c(key),
+        _ => true,
+    }
+}
+
+/// How long the exit fence drops Ctrl+C and mouse reports when the reader would not park, so no round trip could run.
+pub(crate) const PARK_FAILED_FENCE_WINDOW: Duration = Duration::from_secs(2);
+/// How long the exit fence drops Ctrl+C and mouse reports on a local Windows console, whose cursor query has no round trip.
+pub(crate) const WINDOWS_CONSOLE_FENCE_WINDOW: Duration = Duration::from_millis(300);
+/// Replies a probe reads and drops before it gives up on seeing its own.
+const MAX_STALE_CURSOR_REPLIES: usize = 4;
+
+/// How the exit proves that input typed into the copy view has all been read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExitFence {
+    /// A cursor-position round trip after the restore write.
+    CursorReply,
+    /// No round trip: drop Ctrl+C and mouse reports that arrive within this long of the exit.
+    DropWindow(Duration),
+}
+
+/// The fence for an exit whose reader did or did not park, on a local Windows console or not.
+pub(crate) fn exit_fence(parked: bool, windows_console: bool) -> ExitFence {
+    match (parked, windows_console) {
+        (false, _) => ExitFence::DropWindow(PARK_FAILED_FENCE_WINDOW),
+        (true, true) => ExitFence::DropWindow(WINDOWS_CONSOLE_FENCE_WINDOW),
+        (true, false) => ExitFence::CursorReply,
+    }
+}
+
+/// Drop Ctrl+C and mouse reports that arrived inside the exit's drop window; the window closes once it has passed.
+pub(crate) fn apply_exit_fence(
+    app: &mut AppView,
+    batch: Vec<TimedInputEvent>,
+) -> Vec<TimedInputEvent> {
+    let Some(until) = app.copy_exit_fence else {
+        return batch;
+    };
+    if Instant::now() >= until {
+        app.copy_exit_fence = None;
+    }
+    batch
         .into_iter()
-        .filter(|timed| match &timed.event {
-            Event::Mouse(_) => false,
-            Event::Key(key) => !is_ctrl_c(key),
-            _ => true,
-        })
+        .filter(|timed| timed.arrived_at >= until || fence_keeps(timed))
         .collect()
+}
+
+/// The terminal side of a cursor-position probe.
+pub(crate) trait CursorProbeIo {
+    /// Columns and rows, if known.
+    fn size(&mut self) -> Option<(u16, u16)>;
+    fn write(&mut self, seq: &str);
+    /// Write a cursor query and return the oldest reply crossterm holds, which may answer an earlier query.
+    fn query(&mut self) -> std::io::Result<(u16, u16)>;
+    /// Wait for one reply without writing a query.
+    fn take_reply(&mut self) -> std::io::Result<(u16, u16)>;
+}
+
+/// Query the cursor at a marker cell until a reply names it. Only a reply to a query written after the move can, so an
+/// older reply still queued (a timed-out query's late answer) is read and dropped instead of ending the wait. Each
+/// dropped reply leaves one of the probe's own in flight; those are read without a new query, so the next query finds
+/// nothing left over. `restore` puts the cursor back (entry: the inline viewport reads the real position next).
+/// `Ok` carries the number of older replies dropped.
+pub(crate) fn probe_cursor(io: &mut impl CursorProbeIo, restore: bool) -> std::io::Result<usize> {
+    let Some((width, _)) = io.size() else {
+        return io.query().map(|_| 0);
+    };
+    // Top right: a cell the cursor rarely rests on, so an older reply is unlikely to name it.
+    let marker = (width.saturating_sub(1), 0);
+    let mut setup = String::new();
+    if restore {
+        let _ = crossterm::cursor::SavePosition.write_ansi(&mut setup);
+    }
+    let _ = crossterm::cursor::MoveTo(marker.0, marker.1).write_ansi(&mut setup);
+    io.write(&setup);
+    let mut stale = 0;
+    let result = loop {
+        match io.query() {
+            Ok(reply) if reply == marker => break Ok(stale),
+            Ok(_) if stale < MAX_STALE_CURSOR_REPLIES => stale += 1,
+            Ok(_) => {
+                break Err(std::io::Error::other(
+                    "no cursor reply named the probe's marker",
+                ));
+            }
+            Err(error) => break Err(error),
+        }
+    };
+    if result.is_ok() {
+        for _ in 0..stale {
+            if io.take_reply().is_err() {
+                break;
+            }
+        }
+    }
+    if restore {
+        let mut back = String::new();
+        let _ = crossterm::cursor::RestorePosition.write_ansi(&mut back);
+        io.write(&back);
+    }
+    result
+}
+
+/// The real terminal: queries go through crossterm, which reads stdin itself, so the reader must be parked.
+struct TtyCursor;
+
+impl TtyCursor {
+    /// Outside raw mode (tests, a torn-down terminal) there is no tty to probe.
+    fn available() -> bool {
+        crossterm::terminal::is_raw_mode_enabled().unwrap_or(false)
+    }
+}
+
+impl CursorProbeIo for TtyCursor {
+    fn size(&mut self) -> Option<(u16, u16)> {
+        crossterm::terminal::size().ok()
+    }
+
+    fn write(&mut self, seq: &str) {
+        write_one(seq);
+    }
+
+    fn query(&mut self) -> std::io::Result<(u16, u16)> {
+        crossterm::cursor::position()
+    }
+
+    fn take_reply(&mut self) -> std::io::Result<(u16, u16)> {
+        take_reply_without_query()
+    }
+}
+
+/// crossterm reads cursor replies only inside `position()`, which always writes a query first; pointing stdout at
+/// /dev/null for the call keeps that query from reaching the terminal. stdout stays locked, so no other print is lost.
+#[cfg(unix)]
+fn take_reply_without_query() -> std::io::Result<(u16, u16)> {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    lock.flush()?;
+    let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+    // SAFETY: plain fd calls on fds this function owns or on fd 1, which stays open throughout.
+    let saved = unsafe { libc::dup(1) };
+    if saved < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::dup2(null.as_raw_fd(), 1) } < 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: `saved` came from dup above.
+        unsafe { libc::close(saved) };
+        return Err(error);
+    }
+    let reply = crossterm::cursor::position();
+    let _ = lock.flush();
+    // SAFETY: `saved` is the original fd 1 from dup above.
+    unsafe {
+        libc::dup2(saved, 1);
+        libc::close(saved);
+    }
+    reply
+}
+
+/// The console answers `position()` from its buffer, so nothing is ever queued.
+#[cfg(not(unix))]
+fn take_reply_without_query() -> std::io::Result<(u16, u16)> {
+    crossterm::cursor::position()
 }
 
 /// Ctrl+/ and its legacy encodings: Ctrl+_ (also reported with Shift) and Ctrl+7 (the C0 0x1F byte).
@@ -193,6 +362,10 @@ pub(crate) fn enter(
     // Teardown and the crash handler must not leave an alt screen the terminal is no longer on.
     super::set_current_screen_mode(ScreenMode::Minimal);
     xai_crash_handler::terminal::set_main_screen_active(true);
+    if !cfg!(windows) && TtyCursor::available() {
+        // The inline viewport's cursor query below must read its own reply, not a late one left by an earlier query.
+        let _ = probe_cursor(&mut TtyCursor, true);
+    }
     if let Err(error) = terminal.set_viewport(ratatui::Viewport::Inline(1)) {
         write_one(&exit_sequence(capture_was_on, kitty));
         reclaim_kitty(kitty);
@@ -233,7 +406,11 @@ pub(crate) fn exit(
     let Some(session) = app.copy_mode.take() else {
         return replay;
     };
-    let parked = super::mode_switch::park_and_drain(terminal, input_paused, reader_parked).is_ok();
+    // A reader that missed the park gets one more try; a second miss falls back to the drop window.
+    let parked = super::mode_switch::park_and_drain(terminal, input_paused, reader_parked)
+        .or_else(|_| super::mode_switch::park_and_drain(terminal, input_paused, reader_parked))
+        .is_ok();
+    let fence = exit_fence(parked, cfg!(windows));
     let kitty = session.kitty_flags;
     write_one(&exit_sequence(session.capture_was_on, kitty));
     reclaim_kitty(kitty);
@@ -251,9 +428,11 @@ pub(crate) fn exit(
     }
     let mut late = Vec::new();
     drain_immediate(&mut late, input_rx);
-    if parked {
-        // Fence: the cursor-position reply comes after every byte typed before the restore landed.
-        let _ = crossterm::cursor::position();
+    if parked && TtyCursor::available() {
+        if fence == ExitFence::CursorReply {
+            // Fence: the cursor-position reply comes after every byte typed before the restore landed.
+            let _ = probe_cursor(&mut TtyCursor, false);
+        }
         while crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false) {
             match crossterm::event::read() {
                 Ok(event) => late.push(TimedInputEvent {
@@ -265,6 +444,10 @@ pub(crate) fn exit(
         }
     }
     replay.extend(fence_filter(late));
+    app.copy_exit_fence = match fence {
+        ExitFence::DropWindow(window) => Some(Instant::now() + window),
+        ExitFence::CursorReply => None,
+    };
     app.last_mouse_pos = None;
     input_paused.store(false, Ordering::Release);
     replay
