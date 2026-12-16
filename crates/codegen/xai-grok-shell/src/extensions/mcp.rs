@@ -23,6 +23,12 @@ use super::{ExtResult, parse_params, to_ext_response};
 
 /// Agent-only `x.ai/mcp/*` ACP method/notification names. Unlike [`wire::MCP_CALL`] (the cross-SDK contract, which stays in `xai_grok_mcp::wire`), these methods are NOT spoken by the SDK.
 /// They are private to the channel between the agent and the client. They are centralized here only to avoid scattering the same string literal across dispatch and notification send sites.
+/// Sign-in words shared with `grok mcp login` (xai-grok-mcp's oauth_login::copy), re-exported for the pager.
+pub use xai_grok_mcp::oauth_login::copy as login_copy;
+/// The CLI's paste cleaner (quotes, angle brackets, backticks, control characters, paste markers), shared
+/// by the shell and the /mcps box.
+pub use xai_grok_mcp::oauth_login::clean_pasted;
+
 pub mod mcp_methods {
     /// Shared prefix that routes every MCP ext method to this module's dispatcher.
     pub const PREFIX: &str = "x.ai/mcp/";
@@ -31,6 +37,9 @@ pub mod mcp_methods {
     pub const READ_RESOURCE: &str = "x.ai/mcp/read_resource";
     pub const AUTH_STATUS: &str = "x.ai/mcp/auth_status";
     pub const AUTH_TRIGGER: &str = "x.ai/mcp/auth_trigger";
+    pub const AUTH_SUBMIT: &str = "x.ai/mcp/auth_submit";
+    /// Stop a pending login for a server (the /mcps sign-in box's Esc and r).
+    pub const AUTH_CANCEL: &str = "x.ai/mcp/auth_cancel";
     pub const SETUP: &str = "x.ai/mcp/setup";
     pub const TOGGLE: &str = "x.ai/mcp/toggle";
     pub const TOGGLE_TOOL: &str = "x.ai/mcp/toggle_tool";
@@ -40,6 +49,11 @@ pub mod mcp_methods {
     pub const SERVERS_UPDATED: &str = "x.ai/mcp/servers_updated";
     pub const TOOLS_CHANGED: &str = "x.ai/mcp/tools_changed";
     pub const INIT_PROGRESS: &str = "x.ai/mcp/init_progress";
+    /// Emit-only (agent to client): an OAuth login is waiting; see [`super::McpAuthUrlNotification`].
+    pub const AUTH_URL: &str = "x.ai/mcp/auth_url";
+    /// Emit-only (agent to client): the login waits for another sign-in to the same server; see
+    /// [`super::McpAuthWaitingNotification`].
+    pub const AUTH_WAITING: &str = "x.ai/mcp/auth_waiting";
 }
 use crate::agent::MvpAgent;
 use crate::session::mcp_servers::{MCP_TOOL_NAME_DELIMITER, McpClient, McpState, SharedMcpState};
@@ -319,6 +333,8 @@ enum McpRoute {
     ReadResource,
     AuthStatus,
     AuthTrigger,
+    AuthSubmit,
+    AuthCancel,
     Setup,
     Toggle,
     ToggleTool,
@@ -333,6 +349,8 @@ fn route_mcp_method(method: &str) -> Option<McpRoute> {
         mcp_methods::READ_RESOURCE => McpRoute::ReadResource,
         mcp_methods::AUTH_STATUS => McpRoute::AuthStatus,
         mcp_methods::AUTH_TRIGGER => McpRoute::AuthTrigger,
+        mcp_methods::AUTH_SUBMIT => McpRoute::AuthSubmit,
+        mcp_methods::AUTH_CANCEL => McpRoute::AuthCancel,
         mcp_methods::SETUP => McpRoute::Setup,
         mcp_methods::TOGGLE => McpRoute::Toggle,
         mcp_methods::TOGGLE_TOOL => McpRoute::ToggleTool,
@@ -350,6 +368,8 @@ pub async fn handle(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
         Some(McpRoute::ReadResource) => handle_read_resource(agent, args).await,
         Some(McpRoute::AuthStatus) => handle_auth_status(agent, args).await,
         Some(McpRoute::AuthTrigger) => handle_auth_trigger(agent, args).await,
+        Some(McpRoute::AuthSubmit) => handle_auth_submit(agent, args).await,
+        Some(McpRoute::AuthCancel) => handle_auth_cancel(agent, args).await,
         Some(McpRoute::Setup) => handle_setup(agent, args).await,
         Some(McpRoute::Toggle) => handle_toggle(agent, args).await,
         Some(McpRoute::ToggleTool) => handle_toggle_tool(agent, args).await,
@@ -1568,6 +1588,9 @@ async fn handle_auth_status(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResu
 struct McpAuthTriggerRequest {
     session_id: String,
     server_name: String,
+    /// The client's id for this trigger; the login's x.ai/mcp/auth_url push carries it back.
+    #[serde(default)]
+    attempt_id: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -1579,6 +1602,482 @@ struct McpAuthTriggerResponse {
     /// `None` on success and on failures with no detail; the TUI shows it verbatim.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// Credential-store key (`<server>:<url>`) the token was stored under; set with `authenticated`. Never a token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+}
+
+/// `x.ai/mcp/auth_url` (agent to client): an OAuth login attempt for `server_name` is waiting for consent.
+/// Pushed once per attempt before any browser open is tried, so a headless client can show the URL and take the pasted redirect back
+/// through [`mcp_methods::AUTH_SUBMIT`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuthUrlNotification {
+    pub session_id: String,
+    pub server_name: String,
+    /// Carries the OAuth `state`: display it, never log it.
+    pub authorize_url: String,
+    /// Loopback port of the attempt's `redirect_uri`.
+    pub callback_port: u16,
+    /// The attempt's single deadline (browser callback and paste alike), Unix epoch milliseconds.
+    pub deadline_unix_ms: u64,
+    /// The id the client put on the auth_trigger that started this login, echoed back. A client drops a
+    /// link whose id is not its live attempt's. Absent when the trigger carried none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<u64>,
+}
+
+impl std::fmt::Debug for McpAuthUrlNotification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpAuthUrlNotification")
+            .field("session_id", &self.session_id)
+            .field("server_name", &self.server_name)
+            .field("authorize_url", &"<redacted>")
+            .field("callback_port", &self.callback_port)
+            .field("deadline_unix_ms", &self.deadline_unix_ms)
+            .field("attempt_id", &self.attempt_id)
+            .finish()
+    }
+}
+
+/// `x.ai/mcp/auth_submit` (client to agent): the redirect URL the user's browser landed on.
+/// The pending attempt is found by the URL's `state`; `server_name` is for routing errors and display.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuthSubmitRequest {
+    pub session_id: String,
+    pub server_name: String,
+    /// Carries the authorization code and `state`: never log or echo it.
+    pub redirect_url: String,
+}
+
+impl std::fmt::Debug for McpAuthSubmitRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpAuthSubmitRequest")
+            .field("session_id", &self.session_id)
+            .field("server_name", &self.server_name)
+            .field("redirect_url", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Why `x.ai/mcp/auth_submit` did not complete a login. The client keeps its paste form open for
+/// `InvalidRedirect` and `UnknownAttempt`; the rest end the attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAuthSubmitErrorKind {
+    /// Not a usable authorization response (shape, missing code). The attempt stays alive.
+    InvalidRedirect,
+    /// No attempt is waiting for the URL's `state` (another attempt, or this one ended).
+    UnknownAttempt,
+    /// The browser callback (or an earlier paste) already finished this attempt.
+    AlreadyCompleted,
+    /// The attempt's deadline passed.
+    Expired,
+    /// Authorization was refused.
+    Denied,
+    /// The token exchange failed.
+    ExchangeFailed,
+    /// `server_name` is not an OAuth-capable server of this session.
+    UnknownServer,
+    /// Another input's token exchange (the browser's, usually) is still running; the attempt is alive.
+    InProgress,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthSubmitError {
+    pub kind: McpAuthSubmitErrorKind,
+    /// Safe to show: never contains the code, `state` or a token.
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthSubmitResponse {
+    /// True once the token exchange finished and credentials are stored.
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<McpAuthSubmitError>,
+}
+
+impl McpAuthSubmitResponse {
+    pub fn from_result(result: Result<(), McpAuthSubmitError>) -> Self {
+        match result {
+            Ok(()) => Self {
+                ok: true,
+                error: None,
+            },
+            Err(e) => Self {
+                ok: false,
+                error: Some(e),
+            },
+        }
+    }
+}
+
+/// Replace every non-empty `secrets` occurrence in `message` (an upstream error text) before it crosses the wire.
+pub(crate) fn scrub_secrets(message: &str, secrets: &[&str]) -> String {
+    secrets
+        .iter()
+        .filter(|s| s.len() >= 4)
+        .fold(message.to_string(), |m, s| m.replace(s, "<redacted>"))
+}
+
+/// The `auth_submit` routing check: `server_name` must be an HTTP or SSE server in this session's config.
+pub(crate) fn check_auth_submit_server(
+    configs: &[acp::McpServer],
+    server_name: &str,
+) -> Result<(), McpAuthSubmitError> {
+    let found = configs
+        .iter()
+        .find(|c| crate::session::mcp_servers::mcp_server_name(c) == server_name);
+    match found {
+        Some(acp::McpServer::Http(_) | acp::McpServer::Sse(_)) => Ok(()),
+        Some(_) => Err(McpAuthSubmitError {
+            kind: McpAuthSubmitErrorKind::UnknownServer,
+            message: format!("MCP server '{server_name}' does not use OAuth"),
+        }),
+        None => Err(McpAuthSubmitError {
+            kind: McpAuthSubmitErrorKind::UnknownServer,
+            message: format!("MCP server '{server_name}' is not configured in this session"),
+        }),
+    }
+}
+
+/// Parse auth_submit params without serde's error text, which can quote the input (the redirect URL and its code).
+pub(crate) fn parse_auth_submit_params(raw: &str) -> Result<McpAuthSubmitRequest, acp::Error> {
+    serde_json::from_str(raw).map_err(|_| acp::Error::invalid_params().data("invalid auth_submit params"))
+}
+
+async fn handle_auth_submit(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
+    let req = parse_auth_submit_params(args.params.get())?;
+    let acp_id = acp::SessionId::new(req.session_id);
+    let handle = agent
+        .get_session_handle(&acp_id)
+        .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
+    let result = handle
+        .mcp_auth_submit(req.server_name, req.redirect_url)
+        .await;
+    if let Err(ref e) = result {
+        tracing::info!(kind = ?e.kind, "MCP auth submit not accepted");
+    }
+    to_ext_response(Ok(McpAuthSubmitResponse::from_result(result)))
+}
+
+/// x.ai/mcp/auth_cancel (client to agent): stop the pending login for server_name in this session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuthCancelRequest {
+    pub session_id: String,
+    pub server_name: String,
+    /// The auth_trigger attempt the client means to stop. A cancel for an attempt other than the one now
+    /// waiting stops nothing. Absent: stop the latest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<u64>,
+}
+
+/// cancelled is false when nothing was pending (already finished, or never started).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthCancelResponse {
+    pub cancelled: bool,
+}
+
+async fn handle_auth_cancel(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
+    let req = parse_params::<McpAuthCancelRequest>(args)?;
+    let acp_id = acp::SessionId::new(req.session_id);
+    let handle = agent
+        .get_session_handle(&acp_id)
+        .ok_or_else(|| acp::Error::invalid_params().data("session not found"))?;
+    let cancelled = handle.mcp_auth_cancel(req.server_name, req.attempt_id).await;
+    to_ext_response(Ok(McpAuthCancelResponse { cancelled }))
+}
+
+type AuthCancelKey = (String, String);
+
+thread_local! {
+    /// One cancel switch per pending auth_trigger, keyed by (session, server), with the client's attempt id
+    /// for it. Session actors run on one LocalSet thread, as do their triggers.
+    static AUTH_CANCELS: std::cell::RefCell<HashMap<AuthCancelKey, (Option<u64>, tokio::sync::oneshot::Sender<()>)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Arm a cancel switch for a new auth_trigger; a newer attempt for the same server replaces the old switch.
+pub(crate) fn register_auth_cancel(
+    session: &str,
+    server: &str,
+    attempt_id: Option<u64>,
+) -> tokio::sync::oneshot::Receiver<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    AUTH_CANCELS.with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|_, (_, tx)| !tx.is_closed());
+        m.insert((session.to_string(), server.to_string()), (attempt_id, tx));
+    });
+    rx
+}
+
+/// True when the waiting attempt for (session, server) is another attempt than the one being cancelled.
+pub(crate) fn cancel_is_for_an_older_attempt(session: &str, server: &str, attempt_id: Option<u64>) -> bool {
+    let key = (session.to_string(), server.to_string());
+    AUTH_CANCELS.with(|m| {
+        m.borrow()
+            .get(&key)
+            .is_some_and(|(waiting, _)| matches!((waiting, attempt_id), (Some(w), Some(a)) if *w != a))
+    })
+}
+
+/// Flip the switch. True when an attempt was still waiting on it. A cancel for another attempt than the
+/// one waiting flips nothing; without an id it stops the latest.
+pub(crate) fn cancel_auth(session: &str, server: &str, attempt_id: Option<u64>) -> bool {
+    if cancel_is_for_an_older_attempt(session, server, attempt_id) {
+        return false;
+    }
+    AUTH_CANCELS.with(|m| {
+        m.borrow_mut()
+            .remove(&(session.to_string(), server.to_string()))
+            .is_some_and(|(_, tx)| tx.send(()).is_ok())
+    })
+}
+
+/// Run fut unless the switch flips first; then fut is dropped (its loopback listener stops and its pending
+/// entry leaves the login registry) and the result is None. A dropped switch never cancels.
+pub async fn run_cancellable<F: std::future::Future>(
+    fut: F,
+    cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Option<F::Output> {
+    let cancelled = async move {
+        if cancel.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        out = fut => Some(out),
+        () = cancelled => None,
+    }
+}
+
+/// Feed a pasted redirect URL to the pending login whose OAuth state it carries.
+/// Returns after the token exchange. Error messages are the login registry's own, scrubbed of the code and state.
+pub(crate) async fn submit_pasted_redirect(redirect_url: &str) -> Result<(), McpAuthSubmitError> {
+    use xai_grok_mcp::oauth::SubmitError;
+    let invalid = |message: &str| McpAuthSubmitError {
+        kind: McpAuthSubmitErrorKind::InvalidRedirect,
+        message: message.to_string(),
+    };
+    let cleaned = clean_pasted(redirect_url);
+    let url = url::Url::parse(&cleaned).map_err(|_| invalid("the redirect is not a valid URL"))?;
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default()
+    };
+    let (state, code) = (param("state"), param("code"));
+    if state.is_empty() {
+        return Err(invalid(
+            "the redirect URL is incomplete (no state parameter)",
+        ));
+    }
+    xai_grok_mcp::oauth::submit_redirect(&state, &cleaned)
+        .await
+        .map_err(|e| McpAuthSubmitError {
+            kind: submit_error_kind(&e),
+            message: scrub_secrets(&e.to_string(), &[&state, &code]),
+        })
+}
+
+/// The wire kind of each way the login registry can turn an address down.
+pub(crate) fn submit_error_kind(e: &xai_grok_mcp::oauth::SubmitError) -> McpAuthSubmitErrorKind {
+    use xai_grok_mcp::oauth::SubmitError;
+    match e {
+        SubmitError::UnknownState | SubmitError::StateMismatch => McpAuthSubmitErrorKind::UnknownAttempt,
+        SubmitError::Malformed(_) => McpAuthSubmitErrorKind::InvalidRedirect,
+        SubmitError::AlreadyCompleted => McpAuthSubmitErrorKind::AlreadyCompleted,
+        SubmitError::Denied(_) => McpAuthSubmitErrorKind::Denied,
+        SubmitError::ExchangeFailed(_) => McpAuthSubmitErrorKind::ExchangeFailed,
+        SubmitError::Expired => McpAuthSubmitErrorKind::Expired,
+        // A late paste for an attempt that already ended badly reads as that ending.
+        SubmitError::PreviouslyFailed => McpAuthSubmitErrorKind::ExchangeFailed,
+        SubmitError::PreviouslyDenied => McpAuthSubmitErrorKind::Denied,
+        SubmitError::InProgress => McpAuthSubmitErrorKind::InProgress,
+    }
+}
+
+/// x.ai/mcp/auth_waiting: the login for server_name waits on another sign-in. Carries nothing secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuthWaitingNotification {
+    pub session_id: String,
+    pub server_name: String,
+    /// The attempt id of the trigger whose login announced the wait. Absent from an older agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<u64>,
+}
+
+pub(crate) fn auth_waiting_notification(
+    session_id: &str,
+    server: &str,
+    attempt_id: Option<u64>,
+) -> McpAuthWaitingNotification {
+    McpAuthWaitingNotification {
+        session_id: session_id.to_string(),
+        server_name: server.to_string(),
+        attempt_id,
+    }
+}
+
+/// The waits of one auth_trigger: the "waiting for another sign-in" its own login announced, tagged with
+/// that trigger's attempt id.
+pub(crate) struct AuthWaitStream {
+    events: tokio::sync::mpsc::UnboundedReceiver<String>,
+    session_id: String,
+    server: String,
+    attempt_id: Option<u64>,
+}
+
+impl AuthWaitStream {
+    pub(crate) async fn next(&mut self) -> Option<McpAuthWaitingNotification> {
+        loop {
+            let waiting = self.events.recv().await?;
+            if waiting == self.server {
+                return Some(auth_waiting_notification(&self.session_id, &self.server, self.attempt_id));
+            }
+        }
+    }
+}
+
+/// Where one auth_trigger's login runs. Only a login run inside this scope hands its link to this trigger:
+/// not another trigger's login for the same server, and not another session's.
+pub(crate) struct AuthUrlScope(xai_grok_mcp::oauth::AuthUrlHook, xai_grok_mcp::oauth_login::ProcessWaitHook);
+
+impl AuthUrlScope {
+    pub(crate) async fn run<F: std::future::Future>(self, fut: F) -> F::Output {
+        xai_grok_mcp::oauth::with_auth_url_hook(self.0, xai_grok_mcp::oauth::with_wait_hook(self.1, fut)).await
+    }
+}
+
+/// The links of one auth_trigger, as the pushes it forwards, each tagged with that trigger's attempt id.
+pub(crate) struct AuthUrlStream {
+    events: tokio::sync::mpsc::UnboundedReceiver<xai_grok_mcp::oauth::AuthUrlEvent>,
+    session_id: String,
+    server: String,
+    attempt_id: Option<u64>,
+}
+
+impl AuthUrlStream {
+    pub(crate) async fn next(&mut self) -> Option<McpAuthUrlNotification> {
+        loop {
+            let event = self.events.recv().await?;
+            if event.server == self.server {
+                let attempt_id = self.attempt_id;
+                return Some(auth_url_notification(&self.session_id, attempt_id, &event));
+            }
+        }
+    }
+}
+
+pub(crate) fn trigger_auth_urls(
+    session_id: &str,
+    server: &str,
+    attempt_id: Option<u64>,
+) -> (AuthUrlScope, AuthUrlStream, AuthWaitStream) {
+    let (tx, events) = tokio::sync::mpsc::unbounded_channel();
+    let hook: xai_grok_mcp::oauth::AuthUrlHook = Arc::new(move |event| {
+        let _ = tx.send(event.clone());
+    });
+    let (wait_tx, wait_events) = tokio::sync::mpsc::unbounded_channel();
+    let wait_hook: xai_grok_mcp::oauth_login::ProcessWaitHook = Arc::new(move |server: &str| {
+        let _ = wait_tx.send(server.to_string());
+    });
+    let stream = AuthUrlStream {
+        events,
+        session_id: session_id.to_string(),
+        server: server.to_string(),
+        attempt_id,
+    };
+    let waits = AuthWaitStream {
+        events: wait_events,
+        session_id: session_id.to_string(),
+        server: server.to_string(),
+        attempt_id,
+    };
+    (AuthUrlScope(hook, wait_hook), stream, waits)
+}
+
+pub(crate) fn auth_url_notification(
+    session_id: &str,
+    attempt_id: Option<u64>,
+    event: &xai_grok_mcp::oauth::AuthUrlEvent,
+) -> McpAuthUrlNotification {
+    McpAuthUrlNotification {
+        session_id: session_id.to_string(),
+        server_name: event.server.clone(),
+        authorize_url: event.auth_url.clone(),
+        callback_port: event.port,
+        deadline_unix_ms: unix_ms(event.deadline),
+        attempt_id,
+    }
+}
+
+/// The one place a built push becomes the ACP notification. Its payload comes from auth_url_notification,
+/// which requires the attempt id, so an untagged push can only come from an older agent.
+pub(crate) fn auth_url_push(payload: &McpAuthUrlNotification) -> Option<acp::ExtNotification> {
+    let params = serde_json::value::to_raw_value(payload).ok()?;
+    Some(acp::ExtNotification::new(mcp_methods::AUTH_URL, params.into()))
+}
+
+pub(crate) fn unix_ms(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// How an auth_trigger that stored no credentials ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAuthTriggerFailure {
+    /// The login's deadline passed; the client says "press i again".
+    Expired(String),
+    Failed(String),
+    /// Stopped by x.ai/mcp/auth_cancel; the client asked for it, so it shows nothing.
+    Cancelled,
+}
+
+/// Why an auth_trigger stored no credentials: the browser sign-in's typed outcome when that is what ended
+/// it, and a message either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthTriggerError {
+    pub login: Option<xai_grok_mcp::oauth_login::LoginOutcome>,
+    pub message: String,
+}
+
+impl From<String> for AuthTriggerError {
+    fn from(message: String) -> Self {
+        Self { login: None, message }
+    }
+}
+
+impl From<&str> for AuthTriggerError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+/// The login's outcome types a stop or an expiry; otherwise a failure after the login deadline (from its
+/// auth_url event) is an expiry.
+pub(crate) fn classify_auth_trigger_failure(
+    error: AuthTriggerError,
+    deadline_unix_ms: Option<u64>,
+    now_unix_ms: u64,
+) -> McpAuthTriggerFailure {
+    use xai_grok_mcp::oauth_login::LoginOutcome;
+    match (error.login, deadline_unix_ms) {
+        (Some(LoginOutcome::Cancelled), _) => McpAuthTriggerFailure::Cancelled,
+        (Some(LoginOutcome::Expired), _) => McpAuthTriggerFailure::Expired(error.message),
+        (_, Some(deadline)) if now_unix_ms >= deadline => McpAuthTriggerFailure::Expired(error.message),
+        _ => McpAuthTriggerFailure::Failed(error.message),
+    }
 }
 
 async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
@@ -1606,6 +2105,7 @@ async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
                     status: "setup_required",
                     setup: Some(setup),
                     error: None,
+                    key: None,
                 }));
             }
             crate::util::config::McpSetupResolution::Invalid(reason) => {
@@ -1613,23 +2113,44 @@ async fn handle_auth_trigger(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
                     status: "setup_required",
                     setup: entry.config.setup.clone(),
                     error: Some(reason),
+                    key: None,
                 }));
             }
             crate::util::config::McpSetupResolution::Resolved(_) => {}
         }
     }
-    match handle.mcp_auth_trigger(req.server_name).await {
-        Ok(()) => to_ext_response(Ok(McpAuthTriggerResponse {
+    match handle.mcp_auth_trigger(req.server_name, req.attempt_id).await {
+        Ok(key) => to_ext_response(Ok(McpAuthTriggerResponse {
             status: "authenticated",
             setup: None,
             error: None,
+            key,
         })),
-        Err(e) => {
+        Err(McpAuthTriggerFailure::Expired(e)) => {
+            tracing::info!(%e, "MCP auth trigger expired");
+            to_ext_response(Ok(McpAuthTriggerResponse {
+                status: "expired",
+                setup: None,
+                error: Some(e),
+                key: None,
+            }))
+        }
+        Err(McpAuthTriggerFailure::Cancelled) => {
+            tracing::info!("MCP auth trigger cancelled by the client");
+            to_ext_response(Ok(McpAuthTriggerResponse {
+                status: "cancelled",
+                setup: None,
+                error: None,
+                key: None,
+            }))
+        }
+        Err(McpAuthTriggerFailure::Failed(e)) => {
             tracing::warn!(%e, "MCP auth trigger failed");
             to_ext_response(Ok(McpAuthTriggerResponse {
                 status: "failed",
                 setup: None,
                 error: Some(e),
+                key: None,
             }))
         }
     }
@@ -3522,6 +4043,7 @@ mod tests {
             status: "authenticated",
             setup: None,
             error: None,
+            key: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(
@@ -3540,6 +4062,7 @@ mod tests {
             status: "failed",
             setup: None,
             error: Some("MCP server 'linear' does not use OAuth".to_string()),
+            key: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json.get("status"), Some(&serde_json::json!("failed")));
@@ -3550,12 +4073,537 @@ mod tests {
         );
     }
 
+    // ── auth_url / auth_submit wire shapes ──
+
+    #[test]
+    fn mcp_auth_url_notification_is_camel_case_and_redacts_debug() {
+        let n = McpAuthUrlNotification {
+            session_id: "sess-1".into(),
+            server_name: "docs".into(),
+            authorize_url: "https://mcp.example.com/authorize?state=SECRETSTATE".into(),
+            callback_port: 41234,
+            deadline_unix_ms: 1_765_000_000_000,
+            attempt_id: None,
+        };
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "sessionId": "sess-1",
+                "serverName": "docs",
+                "authorizeUrl": "https://mcp.example.com/authorize?state=SECRETSTATE",
+                "callbackPort": 41234,
+                "deadlineUnixMs": 1_765_000_000_000u64,
+            })
+        );
+        let back: McpAuthUrlNotification = serde_json::from_value(json).unwrap();
+        assert_eq!(back, n);
+        assert!(!format!("{n:?}").contains("SECRET"));
+        assert_eq!(mcp_methods::AUTH_URL, "x.ai/mcp/auth_url");
+    }
+
+    #[test]
+    fn mcp_auth_submit_request_shape_and_debug_redaction() {
+        let req: McpAuthSubmitRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": "sess-1",
+            "serverName": "docs",
+            "redirectUrl": "http://127.0.0.1:41234/callback?code=SECRETCODE&state=SECRETSTATE",
+        }))
+        .unwrap();
+        assert_eq!(req.server_name, "docs");
+        assert!(req.redirect_url.contains("code=SECRETCODE"));
+        assert!(!format!("{req:?}").contains("SECRET"));
+        assert!(
+            serde_json::from_value::<McpAuthSubmitRequest>(serde_json::json!({
+                "sessionId": "s", "serverName": "docs",
+            }))
+            .is_err(),
+            "redirectUrl is required"
+        );
+        assert_eq!(mcp_methods::AUTH_SUBMIT, "x.ai/mcp/auth_submit");
+    }
+
+    #[test]
+    fn mcp_auth_submit_response_shapes() {
+        let ok = serde_json::to_value(McpAuthSubmitResponse::from_result(Ok(()))).unwrap();
+        assert_eq!(ok, serde_json::json!({ "ok": true }));
+        let err = serde_json::to_value(McpAuthSubmitResponse::from_result(Err(
+            McpAuthSubmitError {
+                kind: McpAuthSubmitErrorKind::AlreadyCompleted,
+                message: "this login attempt has already finished".into(),
+            },
+        )))
+        .unwrap();
+        assert_eq!(
+            err,
+            serde_json::json!({
+                "ok": false,
+                "error": { "kind": "already_completed", "message": "this login attempt has already finished" },
+            })
+        );
+        let future: McpAuthSubmitResponse = serde_json::from_value(serde_json::json!({
+            "ok": false, "error": { "kind": "something_new", "message": "m" },
+        }))
+        .unwrap();
+        assert_eq!(future.error.unwrap().kind, McpAuthSubmitErrorKind::Other);
+    }
+
+    #[test]
+    fn auth_submit_routes_and_auth_url_is_emit_only() {
+        assert_eq!(
+            route_mcp_method(mcp_methods::AUTH_SUBMIT),
+            Some(McpRoute::AuthSubmit)
+        );
+        assert_eq!(route_mcp_method(mcp_methods::AUTH_URL), None);
+    }
+
+    #[test]
+    fn auth_submit_rejects_an_unknown_or_non_oauth_server() {
+        let configs = vec![
+            acp::McpServer::Http(acp::McpServerHttp::new(
+                "docs",
+                "https://mcp.example.com/mcp",
+            )),
+            acp::McpServer::Stdio(acp::McpServerStdio::new("local".to_string(), "true")),
+        ];
+        assert_eq!(check_auth_submit_server(&configs, "docs"), Ok(()));
+        let unknown = check_auth_submit_server(&configs, "nope").unwrap_err();
+        assert_eq!(unknown.kind, McpAuthSubmitErrorKind::UnknownServer);
+        assert!(unknown.message.contains("'nope'"), "{}", unknown.message);
+        let stdio = check_auth_submit_server(&configs, "local").unwrap_err();
+        assert_eq!(stdio.kind, McpAuthSubmitErrorKind::UnknownServer);
+        assert!(stdio.message.contains("does not use OAuth"));
+    }
+
+    #[test]
+    fn scrub_secrets_removes_code_and_state() {
+        let msg = scrub_secrets(
+            "exchange failed for code SECRETCODE (state SECRETSTATE)",
+            &["SECRETCODE", "SECRETSTATE", ""],
+        );
+        assert!(!msg.contains("SECRET"), "{msg}");
+        assert!(msg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn mcp_auth_trigger_response_carries_the_credential_key_and_typed_status() {
+        let ok = serde_json::to_value(McpAuthTriggerResponse {
+            status: "authenticated",
+            setup: None,
+            error: None,
+            key: Some("docs:https://mcp.example.com/mcp".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            ok.get("key"),
+            Some(&serde_json::json!("docs:https://mcp.example.com/mcp"))
+        );
+        let expired = serde_json::to_value(McpAuthTriggerResponse {
+            status: "expired",
+            setup: None,
+            error: Some("no redirect arrived before the deadline".into()),
+            key: None,
+        })
+        .unwrap();
+        assert_eq!(expired.get("status"), Some(&serde_json::json!("expired")));
+        assert!(expired.get("key").is_none());
+    }
+
+    #[test]
+    fn auth_url_event_maps_to_the_notification_with_a_unix_ms_deadline() {
+        let deadline = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_765_000_123_456);
+        let event = xai_grok_mcp::oauth::AuthUrlEvent {
+            server: "docs".into(),
+            auth_url: "https://mcp.example.com/authorize?state=s1".into(),
+            port: 41234,
+            expires_in: std::time::Duration::from_secs(600),
+            deadline,
+        };
+        let n = auth_url_notification("sess-1", None, &event);
+        assert_eq!(n.session_id, "sess-1");
+        assert_eq!(n.server_name, "docs");
+        assert_eq!(n.callback_port, 41234);
+        assert_eq!(n.deadline_unix_ms, 1_765_000_123_456);
+        assert_eq!(n.authorize_url, event.auth_url);
+    }
+
+    fn docs_link(state: &str) -> xai_grok_mcp::oauth::AuthUrlEvent {
+        xai_grok_mcp::oauth::AuthUrlEvent {
+            server: "docs".into(),
+            auth_url: format!("https://mcp.example.com/authorize?state={state}"),
+            port: 41234,
+            expires_in: std::time::Duration::from_secs(600),
+            deadline: std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_765_000_123_456),
+        }
+    }
+
+    async fn nothing_more(urls: &mut AuthUrlStream) -> bool {
+        // Quiet, or closed because the login's scope ended: either way no further push.
+        !matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), urls.next()).await,
+            Ok(Some(_))
+        )
+    }
+
+    /// Two triggers on the same server (ids 1 and 2, two sessions): the link login 1 makes is forwarded once,
+    /// by trigger 1, tagged 1. Trigger 2 never sees it, so it cannot re-tag it as its own.
+    #[tokio::test]
+    async fn a_link_reaches_only_the_trigger_whose_login_made_it() {
+        let (scope1, mut urls1, _waits1) = trigger_auth_urls("sess-1", "docs", Some(1));
+        let (_scope2, mut urls2, _waits2) = trigger_auth_urls("sess-2", "docs", Some(2));
+        let opts = xai_grok_mcp::oauth::LoginOpts::default();
+        scope1.run(async { xai_grok_mcp::oauth::emit_auth_url_event(&opts, &docs_link("a")) }).await;
+        let push = tokio::time::timeout(std::time::Duration::from_millis(500), urls1.next())
+            .await
+            .expect("trigger 1 forwards its own link")
+            .unwrap();
+        assert_eq!((push.session_id.as_str(), push.attempt_id), ("sess-1", Some(1)));
+        assert!(nothing_more(&mut urls1).await, "exactly one push for trigger 1");
+        assert!(nothing_more(&mut urls2).await, "none for trigger 2");
+    }
+
+    async fn no_wait(waits: &mut AuthWaitStream) -> bool {
+        !matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), waits.next()).await,
+            Ok(Some(_))
+        )
+    }
+
+    /// Two triggers on the same server (ids 1 and 2, two sessions): the wait login 1 announces is forwarded
+    /// once, by trigger 1, tagged 1. Trigger 2 never sees it, so it cannot put it on its own row.
+    #[tokio::test]
+    async fn a_wait_reaches_only_the_trigger_whose_login_announced_it() {
+        let (scope1, _urls1, mut waits1) = trigger_auth_urls("sess-1", "docs", Some(1));
+        let (_scope2, _urls2, mut waits2) = trigger_auth_urls("sess-2", "docs", Some(2));
+        scope1.run(async { xai_grok_mcp::oauth::announce_wait("docs") }).await;
+        let push = tokio::time::timeout(std::time::Duration::from_millis(500), waits1.next())
+            .await
+            .expect("trigger 1 forwards its own wait")
+            .unwrap();
+        assert_eq!((push.session_id.as_str(), push.attempt_id), ("sess-1", Some(1)));
+        assert!(no_wait(&mut waits1).await, "exactly one push for trigger 1");
+        assert!(no_wait(&mut waits2).await, "none for trigger 2");
+    }
+
+    /// A login that no trigger started (another path, or another session's) is nobody's link to forward.
+    #[tokio::test]
+    async fn a_login_outside_every_trigger_reaches_no_one() {
+        let (_scope, mut urls, _waits) = trigger_auth_urls("sess-1", "docs", Some(1));
+        let opts = xai_grok_mcp::oauth::LoginOpts::default();
+        xai_grok_mcp::oauth::emit_auth_url_event(&opts, &docs_link("a"));
+        assert!(nothing_more(&mut urls).await);
+    }
+
+    #[test]
+    fn auth_url_notification_carries_the_triggers_attempt_id() {
+        let event = xai_grok_mcp::oauth::AuthUrlEvent {
+            server: "docs".into(),
+            auth_url: "https://mcp.example.com/authorize?state=s1".into(),
+            port: 41234,
+            expires_in: std::time::Duration::from_secs(600),
+            deadline: std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_765_000_123_456),
+        };
+        assert_eq!(auth_url_notification("sess-1", Some(7), &event).attempt_id, Some(7));
+        assert_eq!(auth_url_notification("sess-1", None, &event).attempt_id, None);
+        let wire = serde_json::to_value(auth_url_notification("sess-1", Some(7), &event)).unwrap();
+        assert_eq!(wire["attemptId"], serde_json::json!(7));
+        let bare = serde_json::to_value(auth_url_notification("sess-1", None, &event)).unwrap();
+        assert!(bare.get("attemptId").is_none(), "no id, no key: {bare}");
+    }
+
+    /// Source files of this crate that ship in the binary, as (path under src, text before the inline tests).
+    fn shipped_sources() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        let mut shipped = Vec::new();
+        for file in files {
+            let rel = file.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            let stem = rel.rsplit('/').next().unwrap();
+            if stem == "tests.rs" || stem.ends_with("_test.rs") || stem.ends_with("_tests.rs") || rel.contains("/tests/") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            let live = text.split("#[cfg(test)]\nmod ").next().unwrap().to_string();
+            shipped.push((rel, live));
+        }
+        shipped
+    }
+
+    /// An untagged auth_url push can only come from an older agent: the one place that builds the push
+    /// takes the attempt id, and the one place that sends it sends what that builds.
+    #[test]
+    fn every_send_site_of_the_auth_url_push_tags_it_with_the_attempt_id() {
+        let (mut sends, mut builds, mut literals) = (Vec::new(), Vec::new(), Vec::new());
+        for (rel, live) in shipped_sources() {
+            for line in live.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                if line.contains("mcp_methods::AUTH_URL") {
+                    sends.push(rel.clone());
+                }
+                if line.contains("auth_url_notification(") && !line.contains("fn ") {
+                    builds.push((rel.clone(), line.trim().to_string()));
+                }
+                if line.contains("McpAuthUrlNotification {")
+                    && !["struct ", "impl ", "fn ", "-> "].iter().any(|k| line.contains(k))
+                {
+                    literals.push(rel.clone());
+                }
+            }
+        }
+        assert_eq!(sends, ["extensions/mcp.rs"], "the push is sent from one place, which takes a built push");
+        assert_eq!(literals, ["extensions/mcp.rs"], "the push is built from one place");
+        assert_eq!(builds.len(), 1, "one caller builds it: {builds:?}");
+        assert!(builds[0].1.contains(", attempt_id,"), "and it passes the attempt id: {builds:?}");
+    }
+
+    #[test]
+    fn auth_url_notification_without_an_attempt_id_still_parses() {
+        let json = serde_json::json!({
+            "sessionId": "sess-1",
+            "serverName": "docs",
+            "authorizeUrl": "https://mcp.example.com/authorize?state=s1",
+            "callbackPort": 41234,
+            "deadlineUnixMs": 1_765_000_000_000u64,
+        });
+        let n: McpAuthUrlNotification = serde_json::from_value(json).unwrap();
+        assert_eq!(n.attempt_id, None);
+    }
+
+    #[test]
+    fn auth_trigger_request_takes_the_clients_attempt_id() {
+        let with: McpAuthTriggerRequest = serde_json::from_value(
+            serde_json::json!({"session_id": "s", "server_name": "docs", "attempt_id": 7}),
+        )
+        .unwrap();
+        assert_eq!(with.attempt_id, Some(7));
+        let without: McpAuthTriggerRequest =
+            serde_json::from_value(serde_json::json!({"session_id": "s", "server_name": "docs"})).unwrap();
+        assert_eq!(without.attempt_id, None);
+    }
+
+    #[test]
+    fn auth_trigger_failure_after_the_deadline_is_an_expiry() {
+        assert_eq!(
+            classify_auth_trigger_failure("timed out".into(), Some(1_000), 1_000),
+            McpAuthTriggerFailure::Expired("timed out".into())
+        );
+        assert_eq!(
+            classify_auth_trigger_failure("denied".into(), Some(1_000), 999),
+            McpAuthTriggerFailure::Failed("denied".into())
+        );
+        assert_eq!(
+            classify_auth_trigger_failure("no url".into(), None, 5_000),
+            McpAuthTriggerFailure::Failed("no url".into())
+        );
+    }
+
+    #[test]
+    fn trigger_failure_reads_the_typed_login_outcome() {
+        use xai_grok_mcp::oauth_login::LoginOutcome;
+        let t = |login: Option<LoginOutcome>, message: &str| {
+            classify_auth_trigger_failure(AuthTriggerError { login, message: message.into() }, None, 0)
+        };
+        assert_eq!(t(Some(LoginOutcome::Cancelled), "stopped"), McpAuthTriggerFailure::Cancelled);
+        assert!(matches!(t(Some(LoginOutcome::Expired), "late"), McpAuthTriggerFailure::Expired(_)));
+        assert!(matches!(t(Some(LoginOutcome::Denied("no".into())), "refused"), McpAuthTriggerFailure::Failed(_)));
+        // The words alone decide nothing any more.
+        assert!(matches!(t(None, login_copy::CANCELLED), McpAuthTriggerFailure::Failed(_)));
+        assert!(matches!(t(None, login_copy::EXPIRED), McpAuthTriggerFailure::Failed(_)));
+    }
+
+    #[test]
+    fn every_submit_error_has_one_kind() {
+        use xai_grok_mcp::oauth::SubmitError as E;
+        use McpAuthSubmitErrorKind as K;
+        for (e, k) in [
+            (E::UnknownState, K::UnknownAttempt),
+            (E::StateMismatch, K::UnknownAttempt),
+            (E::Malformed("x".into()), K::InvalidRedirect),
+            (E::AlreadyCompleted, K::AlreadyCompleted),
+            (E::Expired, K::Expired),
+            (E::Denied("x".into()), K::Denied),
+            (E::ExchangeFailed("x".into()), K::ExchangeFailed),
+            (E::PreviouslyFailed, K::ExchangeFailed),
+            (E::PreviouslyDenied, K::Denied),
+            (E::InProgress, K::InProgress),
+        ] {
+            assert_eq!(submit_error_kind(&e), k, "{e:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_submit_cleans_a_quoted_paste_like_the_cli() {
+        let url = "http://127.0.0.1:41234/callback?code=c&state=nobody-waits";
+        for paste in [
+            format!("\"{url}\""),
+            format!("<{url}>"),
+            format!("`{url}`"),
+            format!("\u{1b}[200~{url}\u{1b}[201~"),
+        ] {
+            let err = submit_pasted_redirect(&paste).await.unwrap_err();
+            assert_eq!(err.kind, McpAuthSubmitErrorKind::UnknownAttempt, "{paste:?}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn a_login_wait_is_sent_as_auth_waiting() {
+        assert_eq!(mcp_methods::AUTH_WAITING, "x.ai/mcp/auth_waiting");
+        assert_eq!(
+            serde_json::to_value(auth_waiting_notification("s", "docs", None)).unwrap(),
+            serde_json::json!({"sessionId": "s", "serverName": "docs"})
+        );
+        assert_eq!(
+            serde_json::to_value(auth_waiting_notification("s", "docs", Some(4))).unwrap(),
+            serde_json::json!({"sessionId": "s", "serverName": "docs", "attemptId": 4})
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_pasted_redirect_without_a_pending_login_is_unknown_and_safe() {
+        let err = submit_pasted_redirect(
+            "http://127.0.0.1:41234/callback?code=SECRETCODE&state=SECRETSTATE-NOT-PENDING",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, McpAuthSubmitErrorKind::UnknownAttempt);
+        assert!(!err.message.contains("SECRET"), "{}", err.message);
+        let err = submit_pasted_redirect("http://127.0.0.1:41234/callback?code=SECRETCODE")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, McpAuthSubmitErrorKind::InvalidRedirect);
+        assert!(!err.message.contains("SECRET"), "{}", err.message);
+    }
+
+    /// Every way a paste can fail answers without the code, the state or the address itself: in the error,
+    /// its Debug, the wire response, and the request's own Debug.
+    #[tokio::test]
+    async fn auth_submit_errors_never_echo_the_code_or_state() {
+        let pastes = [
+            "http://127.0.0.1:41234/callback?code=SECRETCODE-1&state=SECRETSTATE-1",
+            "http://127.0.0.1:41234/callback?code=SECRETCODE-2",
+            "http://127.0.0.1:41234/callback?error=access_denied&state=SECRETSTATE-3",
+            "not a url SECRETCODE-4 SECRETSTATE-4",
+            "ftp://127.0.0.1:41234/callback?code=SECRETCODE-5&state=SECRETSTATE-5",
+        ];
+        for paste in pastes {
+            let err = submit_pasted_redirect(paste).await.unwrap_err();
+            let wire = serde_json::to_string(&McpAuthSubmitResponse::from_result(Err(err.clone()))).unwrap();
+            for shown in [err.message.clone(), format!("{err:?}"), wire] {
+                assert!(!shown.contains("SECRET"), "{paste:?} echoed a secret: {shown}");
+                assert!(!shown.contains("127.0.0.1:41234"), "{paste:?} echoed the address: {shown}");
+            }
+            let req = McpAuthSubmitRequest {
+                session_id: "s".into(),
+                server_name: "docs".into(),
+                redirect_url: paste.into(),
+            };
+            assert!(!format!("{req:?}").contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn auth_submit_bad_params_never_echo_the_redirect() {
+        for raw in [
+            r#"{"sessionId":"s","redirectUrl":"http://127.0.0.1:41234/callback?code=SECRETCODE&state=SECRETSTATE"}"#,
+            r#"{"sessionId":"s","serverName":"docs","redirectUrl":{"u":"SECRETCODE"}}"#,
+            r#"{"sessionId":"s","serverName":"docs","redirectUrl":"SECRETCODE"#,
+        ] {
+            let err = parse_auth_submit_params(raw).unwrap_err();
+            assert!(!format!("{err:?}").contains("SECRET"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn auth_cancel_routes_and_has_camel_case_params() {
+        assert_eq!(route_mcp_method(mcp_methods::AUTH_CANCEL), Some(McpRoute::AuthCancel));
+        let req: McpAuthCancelRequest =
+            serde_json::from_value(serde_json::json!({"sessionId": "s", "serverName": "docs"})).unwrap();
+        assert_eq!(req.server_name, "docs");
+        assert_eq!(
+            serde_json::to_value(McpAuthCancelResponse { cancelled: true }).unwrap(),
+            serde_json::json!({"cancelled": true})
+        );
+    }
+
+    #[test]
+    fn auth_cancel_flips_only_the_matching_live_switch() {
+        let mut a = register_auth_cancel("s1", "docs", None);
+        let mut b = register_auth_cancel("s2", "docs", None);
+        assert!(!cancel_auth("s1", "other", None));
+        assert!(cancel_auth("s1", "docs", None));
+        assert!(a.try_recv().is_ok());
+        assert!(b.try_recv().is_err(), "another session's attempt is untouched");
+        assert!(!cancel_auth("s1", "docs", None), "a switch flips once");
+        drop(b);
+        assert!(!cancel_auth("s2", "docs", None), "a finished attempt reports nothing to cancel");
+    }
+
+    #[test]
+    fn auth_cancel_for_an_older_attempt_leaves_the_newer_attempts_switch() {
+        let _old = register_auth_cancel("s1", "docs", Some(1));
+        let mut newer = register_auth_cancel("s1", "docs", Some(2));
+        assert!(cancel_is_for_an_older_attempt("s1", "docs", Some(1)));
+        assert!(!cancel_auth("s1", "docs", Some(1)), "attempt 1 is not the one waiting");
+        assert!(newer.try_recv().is_err(), "attempt 2's switch is untouched");
+        assert!(!cancel_is_for_an_older_attempt("s1", "docs", Some(2)));
+        assert!(!cancel_is_for_an_older_attempt("s1", "docs", None), "no id: stop the latest");
+        assert!(cancel_auth("s1", "docs", Some(2)));
+        assert!(newer.try_recv().is_ok());
+    }
+
+    #[test]
+    fn auth_cancel_without_an_attempt_id_stops_the_latest_and_the_request_takes_one() {
+        let mut latest = register_auth_cancel("s1", "docs", Some(5));
+        assert!(cancel_auth("s1", "docs", None));
+        assert!(latest.try_recv().is_ok());
+        let req: McpAuthCancelRequest = serde_json::from_value(
+            serde_json::json!({"sessionId": "s", "serverName": "docs", "attemptId": 5}),
+        )
+        .unwrap();
+        assert_eq!(req.attempt_id, Some(5));
+    }
+
+    #[tokio::test]
+    async fn run_cancellable_drops_the_attempt_on_cancel_and_ignores_a_dropped_switch() {
+        struct Flag(std::rc::Rc<std::cell::Cell<bool>>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let dropped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let guard = Flag(dropped.clone());
+        let pending = async move {
+            let _g = guard;
+            std::future::pending::<u8>().await
+        };
+        tx.send(()).unwrap();
+        assert_eq!(run_cancellable(pending, rx).await, None);
+        assert!(dropped.get(), "the cancelled attempt is dropped");
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        drop(tx);
+        assert_eq!(run_cancellable(async { 7u8 }, rx).await, Some(7));
+    }
+
     #[test]
     fn test_mcp_auth_trigger_response_failure_omits_error_when_none() {
         let resp = McpAuthTriggerResponse {
             status: "failed",
             setup: None,
             error: None,
+            key: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json.get("status"), Some(&serde_json::json!("failed")));

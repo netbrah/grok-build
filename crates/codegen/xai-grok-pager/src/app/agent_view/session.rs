@@ -324,6 +324,7 @@ impl AgentView {
             terminal_size_stale: false,
             inline_media_hits: InlineMediaHitAreas::default(),
             extensions_modal: None,
+            mcp_auth_attempts: Default::default(),
             feedback_modal: None,
             pending_feedback_trace_uploads: Default::default(),
             parked_feedback_trace_consents: Default::default(),

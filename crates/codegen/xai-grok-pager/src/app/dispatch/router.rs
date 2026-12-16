@@ -741,10 +741,52 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             let Some(session_id) = agent.session.session_id.clone() else {
                 return vec![];
             };
+            let attempt = agent.mcp_auth_attempts.begin(&server_name);
             vec![Effect::McpAuthTrigger {
                 agent_id: id,
                 session_id,
                 server_name,
+                attempt,
+            }]
+        }
+        Action::McpAuthCancel { server_name } => {
+            let ActiveView::Agent(id) = app.active_view else {
+                return vec![];
+            };
+            let Some(agent) = app.agents.get(&id) else {
+                return vec![];
+            };
+            let Some(session_id) = agent.session.session_id.clone() else {
+                return vec![];
+            };
+            let attempt = agent.mcp_auth_attempts.live(&server_name);
+            vec![Effect::McpAuthCancel {
+                agent_id: id,
+                session_id,
+                server_name,
+                attempt,
+            }]
+        }
+        Action::McpAuthSubmit {
+            server_name,
+            redirect_url,
+        } => {
+            let ActiveView::Agent(id) = app.active_view else {
+                return vec![];
+            };
+            let Some(agent) = app.agents.get(&id) else {
+                return vec![];
+            };
+            let Some(session_id) = agent.session.session_id.clone() else {
+                return vec![];
+            };
+            let attempt = agent.mcp_auth_attempts.live(&server_name);
+            vec![Effect::McpAuthSubmit {
+                agent_id: id,
+                session_id,
+                server_name,
+                redirect_url,
+                attempt,
             }]
         }
         Action::McpSetupSubmit {

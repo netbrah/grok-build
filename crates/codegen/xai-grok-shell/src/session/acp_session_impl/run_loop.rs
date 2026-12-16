@@ -2000,10 +2000,51 @@ pub(super) async fn run_session(
                                 let _ = respond_to.send(entries);
                             });
                         }
-                        SessionCommand::McpAuthTrigger { server_name, respond_to } => {
+                        SessionCommand::McpAuthTrigger { server_name, attempt_id, respond_to } => {
+                            let s = session.clone();
+                            let cancel = crate::extensions::mcp::register_auth_cancel(
+                                session.session_info.id.0.as_ref(),
+                                &server_name,
+                                attempt_id,
+                            );
+                            tokio::task::spawn_local(async move {
+                                let result = crate::extensions::mcp::run_cancellable(
+                                    s.handle_mcp_auth_trigger(&server_name, attempt_id),
+                                    cancel,
+                                )
+                                .await
+                                .unwrap_or(Err(crate::extensions::mcp::McpAuthTriggerFailure::Cancelled));
+                                let _ = respond_to.send(result);
+                            });
+                        }
+                        SessionCommand::McpAuthCancel { server_name, attempt_id, respond_to } => {
+                            let session_id = session.session_info.id.0.to_string();
+                            tokio::task::spawn_local(async move {
+                                // The login's own stop: closes the latch and the listener, and never
+                                // interrupts a code exchange already under way. The trigger then ends
+                                // with LoginOutcome::Cancelled.
+                                if crate::extensions::mcp::cancel_is_for_an_older_attempt(
+                                    &session_id,
+                                    &server_name,
+                                    attempt_id,
+                                ) {
+                                    // That attempt is already gone and a newer one now waits: not this
+                                    // cancel's to stop.
+                                    let _ = respond_to.send(false);
+                                    return;
+                                }
+                                let found = xai_grok_mcp::oauth::cancel_login(&server_name).await;
+                                // Before an attempt registers (discovery, registration) there is nothing
+                                // for cancel_login to stop and no exchange to protect: drop the trigger.
+                                let dropped = !found
+                                    && crate::extensions::mcp::cancel_auth(&session_id, &server_name, attempt_id);
+                                let _ = respond_to.send(found || dropped);
+                            });
+                        }
+                        SessionCommand::McpAuthSubmit { server_name, redirect_url, respond_to } => {
                             let s = session.clone();
                             tokio::task::spawn_local(async move {
-                                let result = s.handle_mcp_auth_trigger(&server_name).await;
+                                let result = s.handle_mcp_auth_submit(&server_name, &redirect_url).await;
                                 let _ = respond_to.send(result);
                             });
                         }
