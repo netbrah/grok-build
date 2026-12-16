@@ -28,8 +28,9 @@
 //! its event stream. Every byte it reads before its own reply was typed by the user and must still be handled, so this
 //! decodes the subset of crossterm's unix parser (crossterm 0.28 `event/sys/unix/parse.rs`) that a terminal sends while a
 //! person types: UTF-8 text, C0 controls, Alt+key, SS3 and CSI cursor/function keys (with xterm modifiers), CSI-u
-//! (kitty) keys with event types, SGR mouse, focus and bracketed paste. Cursor-position replies come out as
-//! [`Token::Cursor`]. A sequence outside that subset is dropped.
+//! (kitty) keys with event types and kitty keypad keys, SGR mouse, focus and bracketed paste. Cursor-position replies
+//! come out as [`Token::Cursor`] and status reports as [`Token::Status`]. A complete sequence outside that subset is
+//! dropped; one left unfinished comes back as Esc and its characters, as crossterm reads a lone ESC.
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
@@ -46,6 +47,8 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 pub(crate) enum Token {
     /// A cursor-position report, as crossterm reports it: (column, row), 0-based.
     Cursor((u16, u16)),
+    /// A device status report, `CSI 0 n`: the reply to `CSI 5 n`.
+    Status,
     Event(Event),
 }
 
@@ -110,7 +113,14 @@ impl InputParser {
         self.pending.is_empty() && self.paste.is_none()
     }
 
-    /// No more bytes are coming: a lone ESC is the Esc key, an unfinished paste is still pasted, a partial sequence is dropped.
+    /// Inside a bracketed paste whose end marker has not come yet.
+    pub(crate) fn in_paste(&self) -> bool {
+        self.paste.is_some()
+    }
+
+    /// No more bytes are coming: an unfinished paste is still pasted, and a sequence left unfinished is the Esc key
+    /// followed by its other bytes as typed characters (crossterm reads an ESC with nothing after it as Esc). An
+    /// unfinished UTF-8 character is dropped.
     pub(crate) fn finish(&mut self) -> Vec<Token> {
         let mut out = Vec::new();
         if let Some(text) = self.paste.take() {
@@ -118,10 +128,15 @@ impl InputParser {
                 String::from_utf8_lossy(&text).into_owned(),
             )));
         }
-        if self.pending == [0x1b] {
+        let pending = std::mem::take(&mut self.pending);
+        if let Some((&0x1b, rest)) = pending.split_first() {
             out.push(key(KeyCode::Esc, KeyModifiers::NONE));
+            let mut tail = InputParser::default();
+            for &byte in rest {
+                out.extend(tail.push(byte));
+            }
+            out.extend(tail.finish());
         }
-        self.pending.clear();
         out
     }
 }
@@ -277,13 +292,64 @@ fn modifiers_and_kind(field: Option<&str>) -> (KeyModifiers, KeyEventKind) {
     (modifiers, kind)
 }
 
-fn key_with(code: KeyCode, (modifiers, kind): (KeyModifiers, KeyEventKind)) -> Token {
+fn key_with(code: KeyCode, modifiers_and_kind: (KeyModifiers, KeyEventKind)) -> Token {
+    key_in_state(code, modifiers_and_kind, KeyEventState::NONE)
+}
+
+fn key_in_state(
+    code: KeyCode,
+    (modifiers, kind): (KeyModifiers, KeyEventKind),
+    state: KeyEventState,
+) -> Token {
     Token::Event(Event::Key(KeyEvent::new_with_kind_and_state(
-        code,
-        modifiers,
-        kind,
-        KeyEventState::NONE,
+        code, modifiers, kind, state,
     )))
+}
+
+/// Caps Lock and Num Lock from the modifier field, as crossterm 0.28.1 reads them for CSI u and CSI ~ keys
+/// (`parse_modifiers_to_state`).
+fn lock_state(field: Option<&str>) -> KeyEventState {
+    let mask = field
+        .and_then(|f| f.split(':').next())
+        .and_then(|m| m.parse::<u8>().ok())
+        .unwrap_or(1)
+        .saturating_sub(1);
+    let mut state = KeyEventState::NONE;
+    if mask & 64 != 0 {
+        state |= KeyEventState::CAPS_LOCK;
+    }
+    if mask & 128 != 0 {
+        state |= KeyEventState::NUM_LOCK;
+    }
+    state
+}
+
+/// Kitty's keypad keys, as crossterm 0.28.1 maps them (`translate_functional_key_code`, state `KEYPAD`).
+fn kitty_keypad(codepoint: u32) -> Option<KeyCode> {
+    let code = match codepoint {
+        57399..=57408 => KeyCode::Char(char::from_digit(codepoint - 57399, 10)?),
+        57409 => KeyCode::Char('.'),
+        57410 => KeyCode::Char('/'),
+        57411 => KeyCode::Char('*'),
+        57412 => KeyCode::Char('-'),
+        57413 => KeyCode::Char('+'),
+        57414 => KeyCode::Enter,
+        57415 => KeyCode::Char('='),
+        57416 => KeyCode::Char(','),
+        57417 => KeyCode::Left,
+        57418 => KeyCode::Right,
+        57419 => KeyCode::Up,
+        57420 => KeyCode::Down,
+        57421 => KeyCode::PageUp,
+        57422 => KeyCode::PageDown,
+        57423 => KeyCode::Home,
+        57424 => KeyCode::End,
+        57425 => KeyCode::Insert,
+        57426 => KeyCode::Delete,
+        57427 => KeyCode::KeypadBegin,
+        _ => return None,
+    };
+    Some(code)
 }
 
 fn csi_token(seq: &[u8]) -> Option<Token> {
@@ -304,6 +370,7 @@ fn csi_token(seq: &[u8]) -> Option<Token> {
             let col = second?.parse::<u16>().ok()?.checked_sub(1)?;
             Some(Token::Cursor((col, row)))
         }
+        b'n' if body == "0" => Some(Token::Status),
         b'I' if body.is_empty() => Some(Token::Event(Event::FocusGained)),
         b'O' if body.is_empty() => Some(Token::Event(Event::FocusLost)),
         b'Z' => Some(Token::Event(Event::Key(KeyEvent::new_with_kind(
@@ -340,20 +407,36 @@ fn csi_token(seq: &[u8]) -> Option<Token> {
                 n @ 31..=34 => KeyCode::F(n - 17),
                 _ => return None,
             };
-            Some(key_with(code, modifiers_and_kind(second)))
+            Some(key_in_state(
+                code,
+                modifiers_and_kind(second),
+                lock_state(second),
+            ))
         }
         b'u' => {
             let codepoint = first.split(':').next()?.parse::<u32>().ok()?;
+            if let Some(code) = kitty_keypad(codepoint) {
+                return Some(key_in_state(
+                    code,
+                    modifiers_and_kind(second),
+                    lock_state(second) | KeyEventState::KEYPAD,
+                ));
+            }
             let code = match codepoint {
                 9 => KeyCode::Tab,
                 13 => KeyCode::Enter,
                 27 => KeyCode::Esc,
                 127 => KeyCode::Backspace,
-                // Kitty's functional keys live in the private-use area; the fence has no use for them.
+                // Kitty's other functional keys (F13 and up, media, lone modifiers) live in the private-use area and
+                // are not decoded.
                 0xe000..=0xf8ff => return None,
                 c => KeyCode::Char(char::from_u32(c)?),
             };
-            Some(key_with(code, modifiers_and_kind(second)))
+            Some(key_in_state(
+                code,
+                modifiers_and_kind(second),
+                lock_state(second),
+            ))
         }
         _ => None,
     }
