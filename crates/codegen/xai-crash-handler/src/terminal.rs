@@ -55,7 +55,8 @@ pub fn set_main_screen_active(active: bool) {
 
 /// [`RESTORE_SEQ`], minus the trailing `?1049l` while copy mode is on the main screen. Async-signal-safe (one atomic load).
 pub fn restore_seq() -> &'static [u8] {
-    const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[?1049l";
+    // Copy mode already popped the kitty flags on the alt screen, so the pop goes too.
+    const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[<u\x1b[?1049l";
     if MAIN_SCREEN_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         RESTORE_SEQ
             .strip_suffix(LEAVE_ALT_SCREEN)
@@ -162,6 +163,23 @@ mod tests {
         assert!(
             has(restore_seq(), leave),
             "leaving copy mode restores the full sequence"
+        );
+    }
+
+    #[test]
+    fn restore_seq_skips_the_kitty_pop_while_copy_mode_is_on_the_main_screen() {
+        let pop = b"\x1b[<u".as_slice();
+        let has = |seq: &[u8], needle: &[u8]| seq.windows(needle.len()).any(|w| w == needle);
+        assert!(
+            has(restore_seq(), pop),
+            "default restore pops the kitty flags"
+        );
+        set_main_screen_active(true);
+        let on_main = restore_seq();
+        set_main_screen_active(false);
+        assert!(
+            !has(on_main, pop),
+            "copy mode popped them on the alt screen; a second pop would hit the main screen's stack"
         );
     }
 
