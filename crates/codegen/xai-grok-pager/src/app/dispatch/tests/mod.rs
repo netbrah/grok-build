@@ -296,6 +296,7 @@ fn test_app() -> AppView {
         pending_screen_mode_switch: None,
         pending_copy_mode: false,
         copy_mode: None,
+        copy_exit_fence: None,
         pending_effects: Vec::new(),
         pending_editor: None,
         pending_pager_path: None,

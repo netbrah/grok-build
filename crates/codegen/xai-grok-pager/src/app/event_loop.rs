@@ -2444,6 +2444,7 @@ pub(crate) async fn run(
                 let stall_activity = super::event_loop_stall::StallActivity::read();
                 let mut raw_events = vec![ev];
                 drain_immediate(&mut raw_events, &mut input_rx);
+                raw_events = super::copy_mode::apply_exit_fence(&mut app, raw_events);
                 if app.copy_mode.is_some() {
                     raw_events = match app.copy_mode.as_mut().and_then(|s| s.on_batch(raw_events)) {
                         None => Vec::new(),

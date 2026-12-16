@@ -1055,6 +1055,8 @@ pub struct AppView {
     pub(crate) pending_copy_mode: bool,
     /// `Some` while copy mode has the terminal on the main screen. Nothing draws meanwhile.
     pub(crate) copy_mode: Option<super::copy_mode::CopyModeSession>,
+    /// Until then, Ctrl+C and mouse reports are dropped: an exit that had no cursor round trip to fence with.
+    pub(crate) copy_exit_fence: Option<std::time::Instant>,
     /// Onboarding tutorial overlay, if open.
     /// Top-level (not per-agent) so it works over both the welcome screen and an agent session.
     /// Opened by `/tutorial` (also in the command palette).
@@ -1569,6 +1571,7 @@ impl AppView {
             pending_screen_mode_switch: None,
             pending_copy_mode: false,
             copy_mode: None,
+            copy_exit_fence: None,
             show_resolved_model: true,
             sharing_enabled: false,
             plugin_cta_enabled: false,
