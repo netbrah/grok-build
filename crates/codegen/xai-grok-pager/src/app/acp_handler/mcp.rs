@@ -305,7 +305,13 @@ pub(super) fn handle_mcp_auth_waiting(notif: &acp::ExtNotification, app: &mut Ap
     let Some(agent) = app.agents.get_mut(&id) else {
         return false;
     };
-    if agent.mcp_auth_attempts.live(&payload.server_name).is_none() {
+    let live = agent.mcp_auth_attempts.live(&payload.server_name);
+    if live.is_none() {
+        return false;
+    }
+    // The wait is tagged with the attempt whose login announced it (that login may be an older one, still
+    // holding the lock). A tag that is not the live attempt is another attempt's wait: dropped.
+    if payload.attempt_id != live {
         return false;
     }
     let Some(modal) = agent

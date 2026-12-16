@@ -172,7 +172,7 @@ impl SessionActor {
         let deadline = std::rc::Rc::new(std::cell::Cell::new(None::<u64>));
         // Only a login run inside url_scope reaches this trigger, so a link is forwarded by the trigger whose
         // login made it, tagged with that trigger's attempt id, and by no other.
-        let (url_scope, mut urls) = crate::extensions::mcp::trigger_auth_urls(
+        let (url_scope, mut urls, mut waits) = crate::extensions::mcp::trigger_auth_urls(
             &self.session_info.id.0.to_string(),
             server_name,
             attempt_id,
@@ -199,9 +199,6 @@ impl SessionActor {
         let forwarder = AbortOnDrop(forwarder.abort_handle());
         // The login lock's "waiting for another sign-in", for this server, goes to the client too.
         let waits = {
-            let session_id = self.session_info.id.0.to_string();
-            let server = server_name.to_string();
-            let mut waits = crate::extensions::mcp::trigger_auth_waits(&session_id, &server, attempt_id);
             let gateway = self.notifications.gateway.clone();
             tokio::task::spawn_local(async move {
                 while let Some(payload) = waits.next().await {
