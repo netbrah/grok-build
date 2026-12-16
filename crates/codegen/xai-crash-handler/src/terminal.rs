@@ -43,6 +43,28 @@ pub const MOUSE_PASTE_RESET: &[u8] =
 pub const RESTORE_SEQ: &[u8] =
     b"\x1b[?2026l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[<u\x1b[?1049l";
 
+/// Set while copy mode has the terminal on the main screen with the transcript printed there.
+/// A crash then must not send `?1049l`: on the main screen it can restore a saved cursor over the print.
+static MAIN_SCREEN_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Record whether copy mode has left the alternate screen (read by [`restore_seq`] from the signal handler).
+pub fn set_main_screen_active(active: bool) {
+    MAIN_SCREEN_ACTIVE.store(active, std::sync::atomic::Ordering::Release);
+}
+
+/// [`RESTORE_SEQ`], minus the trailing `?1049l` while copy mode is on the main screen. Async-signal-safe (one atomic load).
+pub fn restore_seq() -> &'static [u8] {
+    const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[?1049l";
+    if MAIN_SCREEN_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        RESTORE_SEQ
+            .strip_suffix(LEAVE_ALT_SCREEN)
+            .unwrap_or(RESTORE_SEQ)
+    } else {
+        RESTORE_SEQ
+    }
+}
+
 /// Write terminal restore sequences to stderr using raw `libc::write`.
 /// Async-signal-safe: only `write(2)` on fd 2. Called from the signal handler after the crash blob.
 #[cfg(unix)]
@@ -50,8 +72,8 @@ pub fn restore_in_signal_handler() {
     unsafe {
         libc::write(
             2, // stderr
-            RESTORE_SEQ.as_ptr() as *const libc::c_void,
-            RESTORE_SEQ.len(),
+            restore_seq().as_ptr() as *const libc::c_void,
+            restore_seq().len(),
         );
     }
 }
@@ -66,8 +88,8 @@ pub fn restore_in_signal_handler() {
             let mut written: u32 = 0;
             windows_sys::Win32::Storage::FileSystem::WriteFile(
                 stderr,
-                RESTORE_SEQ.as_ptr(),
-                RESTORE_SEQ.len() as u32,
+                restore_seq().as_ptr(),
+                restore_seq().len() as u32,
                 &mut written,
                 std::ptr::null_mut(),
             );
@@ -118,6 +140,29 @@ mod tests {
         ] {
             position_of(needle);
         }
+    }
+
+    #[test]
+    fn restore_seq_skips_alt_screen_leave_only_while_copy_mode_is_on_the_main_screen() {
+        let leave = b"\x1b[?1049l".as_slice();
+        let has = |seq: &[u8], needle: &[u8]| seq.windows(needle.len()).any(|w| w == needle);
+        assert!(
+            has(restore_seq(), leave),
+            "default restore leaves the alt screen"
+        );
+        set_main_screen_active(true);
+        let on_main = restore_seq();
+        set_main_screen_active(false);
+        assert!(
+            !has(on_main, leave),
+            "copy mode is already on the main screen"
+        );
+        assert!(has(on_main, b"\x1b[?1000l"), "mouse tracking still reset");
+        assert!(has(on_main, b"\x1b[?2004l"), "bracketed paste still reset");
+        assert!(
+            has(restore_seq(), leave),
+            "leaving copy mode restores the full sequence"
+        );
     }
 
     #[test]
