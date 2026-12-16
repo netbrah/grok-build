@@ -94,15 +94,25 @@ fn is_ctrl_c(key: &KeyEvent) -> bool {
 
 /// The one line printed under the transcript. Only the copy key differs by terminal.
 pub(crate) fn banner(brand: TerminalName) -> &'static str {
+    banner_for(brand, cfg!(target_os = "macos"))
+}
+
+/// [`banner`] for a grok running on macOS (`macos`) or elsewhere. ⌘C is only named on a Mac.
+fn banner_for(brand: TerminalName, macos: bool) -> &'static str {
+    const GENERIC: &str = "Copy mode: drag to select, then copy. Any key to go back.";
     match brand {
         TerminalName::AppleTerminal
         | TerminalName::Iterm2
         | TerminalName::Ghostty
-        | TerminalName::Kitty => "Copy mode: drag to select, ⌘C to copy. Any key to go back.",
+        | TerminalName::Kitty
+            if macos =>
+        {
+            "Copy mode: drag to select, ⌘C to copy. Any key to go back."
+        }
         TerminalName::WindowsTerminal => {
             "Copy mode: drag to select, Ctrl+C to copy. Any key to go back."
         }
-        _ => "Copy mode: drag to select, then copy. Any key to go back.",
+        _ => GENERIC,
     }
 }
 
