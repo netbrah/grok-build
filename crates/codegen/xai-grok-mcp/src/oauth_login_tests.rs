@@ -1072,3 +1072,46 @@ async fn a_real_forced_login_hands_its_link_to_the_scoped_hook_not_the_process_o
     assert!(oauth_login::cancel_login(&tui.name).await);
     let _ = login.await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn a_real_forced_login_tells_the_scoped_wait_hook_while_another_process_holds_the_lock() {
+    let (_env, _events) = TuiPathEnv::install();
+    let tui = tui_server(TokenMode::Accept).await;
+    let process = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&process);
+    oauth_login::set_wait_hook(Some(Arc::new(move |server| {
+        sink.lock().unwrap().push(server.to_string());
+    })));
+    let lock_path = auth_lock_path(&tui.name).expect("a lock path");
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    {
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    }
+
+    let scoped = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&scoped);
+    let hook: oauth_login::ProcessWaitHook = Arc::new(move |server| {
+        sink.lock().unwrap().push(server.to_string());
+    });
+    let (name, url, mgr, port) = (tui.name.clone(), tui.url.clone(), Arc::clone(&tui.mgr), free_port());
+    let forced = tokio::spawn(oauth_login::with_wait_hook(hook, async move {
+        authenticate_mcp_server_dedup(&name, &url, &mgr, Some(&byo_on(port)), true).await
+    }));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (in_scope, outside) = (scoped.lock().unwrap().clone(), process.lock().unwrap().clone());
+    drop(held);
+    oauth_login::set_wait_hook(None);
+    let _ = oauth_login::cancel_login(&tui.name).await;
+    let _ = forced.await;
+    assert_eq!(in_scope, vec![tui.name.clone()], "the scoped hook hears the wait of the login run inside its scope");
+    assert!(outside.is_empty(), "the process-wide hook does not: {outside:?}");
+}
