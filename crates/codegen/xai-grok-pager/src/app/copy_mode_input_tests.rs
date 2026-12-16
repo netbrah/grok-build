@@ -107,3 +107,27 @@ fn a_sequence_split_across_reads_waits_for_its_end() {
     assert_eq!(parser.push(b'R'), vec![]);
     assert!(parser.is_idle(), "a malformed reply is dropped");
 }
+
+#[test]
+fn a_bracketed_paste_keeps_every_byte_even_unknown_sequences() {
+    let body = "\x1b[?62c\x1b[12;3x\x1b]0;t\x07\x1b\x1bO\x00\x03\x1b[5;80R\x1b[200~z\r\n\t\x7f";
+    let mut input = b"\x1b[200~".to_vec();
+    input.extend_from_slice(body.as_bytes());
+    input.extend_from_slice(b"\x1b[201~");
+    assert_eq!(
+        decode(&input),
+        vec![Token::Event(Event::Paste(body.into()))]
+    );
+}
+
+#[test]
+fn an_escape_at_the_end_of_one_read_joins_the_rest_in_the_next() {
+    let mut parser = InputParser::default();
+    assert!(parser.push(0x1b).is_empty(), "a trailing ESC waits");
+    let mut out = Vec::new();
+    for &b in b"[1;5C" {
+        out.extend(parser.push(b));
+    }
+    assert_eq!(out, vec![k(KeyCode::Right, KeyModifiers::CONTROL)]);
+    assert!(parser.finish().is_empty());
+}

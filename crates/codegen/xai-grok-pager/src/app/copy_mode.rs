@@ -96,6 +96,8 @@ const CURSOR_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const LEFTOVER_REPLY_GRACE: Duration = Duration::from_millis(100);
 /// A gap this long with no input ends that read early, and bounds the wait for the rest of a sequence cut off mid-way.
 const LEFTOVER_REPLY_QUIET: Duration = Duration::from_millis(25);
+/// A sequence or paste cut off mid-way: how long the probe waits for its next byte before giving it up.
+const MID_SEQUENCE_WAIT: Duration = Duration::from_millis(100);
 /// Consecutive probes put their marker on different cells of the top row, so a late reply to one never names the next one's.
 const PROBE_MARKERS: usize = 4;
 static NEXT_PROBE_MARKER: AtomicUsize = AtomicUsize::new(0);
@@ -148,14 +150,13 @@ pub(crate) enum ProbeMiss {
     TimedOut,
 }
 
-/// The fence an exit keeps after its probe. A probe that gave up without its reply proved nothing about the input,
-/// so the exit falls back to the drop window a failed park gets. A timeout keeps the fence as it is for now.
+/// The fence an exit keeps after its probe. A probe that ended without its reply (gave up, timed out, or could not
+/// write) proved nothing about the input, so the exit falls back to the drop window a failed park gets. A Ctrl+C whose
+/// bytes arrive after that window can still cancel; that residual is accepted.
 pub(crate) fn fence_after_probe(fence: ExitFence, probe: &Result<usize, ProbeMiss>) -> ExitFence {
     match probe {
-        Err(ProbeMiss::NoTerminal | ProbeMiss::TooManyStale) => {
-            ExitFence::DropWindow(PARK_FAILED_FENCE_WINDOW)
-        }
-        Ok(_) | Err(ProbeMiss::Unwritten | ProbeMiss::TimedOut) => fence,
+        Ok(_) => fence,
+        Err(_) => ExitFence::DropWindow(PARK_FAILED_FENCE_WINDOW),
     }
 }
 
@@ -174,6 +175,8 @@ pub(crate) trait CursorProbeIo {
 pub(crate) struct CursorProbe {
     pub(crate) result: Result<usize, ProbeMiss>,
     pub(crate) input: Vec<Event>,
+    /// [`probe_cursor_position`] only: the cursor as the terminal reported it, before the marker move.
+    pub(crate) position: Option<(u16, u16)>,
 }
 
 impl CursorProbe {
@@ -196,9 +199,21 @@ impl CursorProbe {
 /// decoded and in order, in `input`. A probe that gives up keeps reading briefly so its own late reply and other
 /// leftovers are not left for crossterm. `restore` puts the cursor back in the same write.
 pub(crate) fn probe_cursor(io: &mut impl CursorProbeIo, restore: bool) -> CursorProbe {
+    run_probe(io, restore, false)
+}
+
+/// The entry probe: where the cursor is, without trusting the oldest reply. One write queries the cursor in place, then
+/// at a marker cell, then puts it back. A terminal answers in order, so the reply just before the marker's answers the
+/// first query and every reply before it is older. `position` is that reply.
+pub(crate) fn probe_cursor_position(io: &mut impl CursorProbeIo) -> CursorProbe {
+    run_probe(io, true, true)
+}
+
+fn run_probe(io: &mut impl CursorProbeIo, restore: bool, report_position: bool) -> CursorProbe {
     let mut probe = CursorProbe {
         result: Err(ProbeMiss::NoTerminal),
         input: Vec::new(),
+        position: None,
     };
     let Some((width, _)) = io.size() else {
         return probe;
@@ -207,6 +222,9 @@ pub(crate) fn probe_cursor(io: &mut impl CursorProbeIo, restore: bool) -> Cursor
     let slot = NEXT_PROBE_MARKER.fetch_add(1, Ordering::Relaxed) % PROBE_MARKERS;
     let marker = (width.saturating_sub(1 + slot as u16), 0);
     let mut query = String::new();
+    if report_position {
+        query.push_str("\x1b[6n");
+    }
     if restore {
         let _ = crossterm::cursor::SavePosition.write_ansi(&mut query);
     }
@@ -221,7 +239,10 @@ pub(crate) fn probe_cursor(io: &mut impl CursorProbeIo, restore: bool) -> Cursor
         return probe;
     }
     let mut parser = InputParser::default();
-    let mut stale = 0;
+    // The position query's own reply is one more before the marker's.
+    let bound = MAX_STALE_CURSOR_REPLIES + usize::from(report_position);
+    let mut before_marker: usize = 0;
+    let mut last_before_marker = None;
     probe.result = loop {
         let Some(byte) = io.read_byte(deadline) else {
             break Err(ProbeMiss::TimedOut);
@@ -230,22 +251,49 @@ pub(crate) fn probe_cursor(io: &mut impl CursorProbeIo, restore: bool) -> Cursor
         for token in parser.push(byte) {
             match token {
                 Token::Cursor(reply) if reply == marker && !answered => answered = true,
-                Token::Cursor(_) => stale += 1,
+                Token::Cursor(reply) => {
+                    if !answered {
+                        last_before_marker = Some(reply);
+                    }
+                    before_marker += 1;
+                }
                 Token::Event(event) => probe.input.push(event),
             }
         }
         if answered {
-            break Ok(stale);
+            if report_position {
+                probe.position = last_before_marker;
+            }
+            break Ok(before_marker.saturating_sub(usize::from(report_position)));
         }
-        if stale > MAX_STALE_CURSOR_REPLIES {
+        if before_marker > bound {
             break Err(ProbeMiss::TooManyStale);
         }
     };
-    let grace_end = Instant::now() + LEFTOVER_REPLY_GRACE;
+    read_leftovers(io, &mut parser, &mut probe);
+    probe
+}
+
+/// After the marker's reply: finish a sequence cut off mid-way. After a probe that gave up: also read leftover replies
+/// for a short grace. A sequence or paste in progress always gets [`MID_SEQUENCE_WAIT`] for its next byte, so a read
+/// boundary inside it never splits it into a lone Esc and stray text.
+fn read_leftovers(io: &mut impl CursorProbeIo, parser: &mut InputParser, probe: &mut CursorProbe) {
+    let start = Instant::now();
+    let grace_end = start + LEFTOVER_REPLY_GRACE;
+    let hard_end = start + CURSOR_PROBE_TIMEOUT;
     let gave_up = probe.result.is_err();
-    while gave_up || !parser.is_idle() {
-        let quiet = (Instant::now() + LEFTOVER_REPLY_QUIET).min(grace_end);
-        let Some(byte) = io.read_byte(quiet) else {
+    loop {
+        let mid_sequence = !parser.is_idle();
+        if !gave_up && !mid_sequence {
+            break;
+        }
+        let now = Instant::now();
+        let until = if mid_sequence {
+            (now + MID_SEQUENCE_WAIT).min(hard_end)
+        } else {
+            (now + LEFTOVER_REPLY_QUIET).min(grace_end)
+        };
+        let Some(byte) = io.read_byte(until) else {
             break;
         };
         for token in parser.push(byte) {
@@ -259,7 +307,27 @@ pub(crate) fn probe_cursor(io: &mut impl CursorProbeIo, restore: bool) -> Cursor
             probe.input.push(event);
         }
     }
-    probe
+}
+
+/// Input the entry probe read goes back on the reader's queue: behind what the reader sent before it parked, ahead of
+/// anything it reads once it resumes.
+pub(crate) fn hand_back(
+    input_replay: Option<&tokio::sync::mpsc::WeakUnboundedSender<TimedInputEvent>>,
+    held: Vec<TimedInputEvent>,
+) {
+    if held.is_empty() {
+        return;
+    }
+    let Some(tx) = input_replay.and_then(|weak| weak.upgrade()) else {
+        tracing::warn!(
+            dropped = held.len(),
+            "copy mode: no input queue for keys read at entry"
+        );
+        return;
+    };
+    for event in held {
+        let _ = tx.send(event);
+    }
 }
 
 /// The exit probe puts the cursor back where the restored alt screen left it, so it is not seen at the marker
@@ -400,6 +468,7 @@ pub(crate) fn enter(
     terminal: &mut PagerTerminal,
     input_paused: &AtomicBool,
     reader_parked: &AtomicBool,
+    input_replay: Option<&tokio::sync::mpsc::WeakUnboundedSender<TimedInputEvent>>,
 ) -> Result<(), String> {
     if app.copy_mode.is_some() || !app.screen_mode.is_fullscreen() {
         return Ok(());
@@ -424,12 +493,34 @@ pub(crate) fn enter(
     // Teardown and the crash handler must not leave an alt screen the terminal is no longer on.
     super::set_current_screen_mode(ScreenMode::Minimal);
     xai_crash_handler::terminal::set_main_screen_active(true);
-    if let Err(error) = terminal.set_viewport(ratatui::Viewport::Inline(1)) {
+    // The copy print lands where the viewport is anchored. An older cursor reply taken for the cursor would anchor it
+    // above the real cursor and print over the output already on the main screen, so the entry reads its own reply.
+    let mut held = Vec::new();
+    let mut anchor = None;
+    if !cfg!(windows)
+        && let Some(mut tty) = TtyCursor::open()
+    {
+        drain_crossterm(&mut held);
+        let probe = probe_cursor_position(&mut tty);
+        let read_at = Instant::now();
+        held.extend(probe.input.into_iter().map(|event| TimedInputEvent {
+            event,
+            arrived_at: read_at,
+        }));
+        anchor = probe.position;
+    }
+    let placed = match anchor {
+        Some((x, y)) => terminal.set_inline_viewport_at(1, ratatui::layout::Position::new(x, y)),
+        // No reply of its own: the viewport's own query is all there is.
+        None => terminal.set_viewport(ratatui::Viewport::Inline(1)),
+    };
+    if let Err(error) = placed {
         write_one(&exit_sequence(capture_was_on, kitty));
         reclaim_kitty(kitty);
         super::MOUSE_CAPTURE_ENABLED.store(capture_was_on, Ordering::Release);
         super::set_current_screen_mode(ScreenMode::Fullscreen);
         xai_crash_handler::terminal::set_main_screen_active(false);
+        hand_back(input_replay, held);
         input_paused.store(false, Ordering::Release);
         return Err(format!("couldn't leave the full-screen view: {error}"));
     }
@@ -448,6 +539,7 @@ pub(crate) fn enter(
     let mut session = CopyModeSession::new(capture_was_on, kitty.is_some());
     session.kitty_flags = kitty;
     app.copy_mode = Some(session);
+    hand_back(input_replay, held);
     input_paused.store(false, Ordering::Release);
     Ok(())
 }
