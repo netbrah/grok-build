@@ -5422,6 +5422,27 @@ mod tests {
         assert!(presenter.blocked_report_deadline().is_some());
     }
     #[test]
+    fn entry_failure_toast_says_nothing_changed() {
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        app.screen_mode = crate::app::ScreenMode::Fullscreen;
+        app.active_view = crate::app::app_view::ActiveView::Agent(crate::app::agent::AgentId(0));
+        app.pending_copy_mode = true;
+        let (mut terminal, _frames) = crate::test_util::test_terminal();
+        // No reader acknowledges the park, so entry fails.
+        let paused = std::sync::atomic::AtomicBool::new(false);
+        let parked = std::sync::atomic::AtomicBool::new(false);
+        run_pending_copy_mode(&mut app, &mut terminal, &paused, &parked);
+        assert!(app.copy_mode.is_none());
+        let toast = app
+            .agents
+            .get(&crate::app::agent::AgentId(0))
+            .and_then(|a| a.toast.as_ref().map(|(m, _)| m.clone()));
+        assert_eq!(
+            toast.as_deref(),
+            Some("Couldn't open copy mode. Nothing changed.")
+        );
+    }
+    #[test]
     fn suspend_and_mode_switch_requests_wait_while_copy_mode_is_out() {
         let mut app = crate::app::app_view::tests::test_app_with_agent();
         app.screen_mode = crate::app::ScreenMode::Fullscreen;
