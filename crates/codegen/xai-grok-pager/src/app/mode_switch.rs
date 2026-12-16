@@ -74,26 +74,7 @@ pub(crate) fn transition_terminal(
     reader_parked: &AtomicBool,
     input_rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::event_loop::TimedInputEvent>,
 ) -> ModeSwitchOutcome {
-    if !super::event_loop::park_input_reader(
-        input_paused,
-        reader_parked,
-        Duration::from_millis(500),
-    ) {
-        input_paused.store(false, Ordering::Release);
-        return ModeSwitchOutcome::Aborted(
-            "terminal input reader did not park before the mode switch".to_owned(),
-        );
-    }
-    let writer_sync = terminal.backend_mut().writer_mut().writer_sync().clone();
-    let drained = match writer_sync.wait_drained(Duration::from_millis(750)) {
-        Ok(crate::render::draw::WriterDrain::Drained) => Ok(()),
-        Ok(crate::render::draw::WriterDrain::TimedOut) => {
-            Err("terminal writer did not drain before the mode switch".to_owned())
-        }
-        Err(error) => Err(format!("terminal writer failed: {error}")),
-    };
-    if let Err(reason) = drained {
-        input_paused.store(false, Ordering::Release);
+    if let Err(reason) = park_and_drain(terminal, input_paused, reader_parked) {
         return ModeSwitchOutcome::Aborted(reason);
     }
 
@@ -103,6 +84,34 @@ pub(crate) fn transition_terminal(
     while input_rx.try_recv().is_ok() {}
     input_paused.store(false, Ordering::Release);
     outcome
+}
+
+/// Park the terminal reader and wait for queued frames to reach the tty. On `Err` the reader is resumed; on `Ok` it stays parked for the caller to resume.
+pub(crate) fn park_and_drain(
+    terminal: &mut PagerTerminal,
+    input_paused: &AtomicBool,
+    reader_parked: &AtomicBool,
+) -> Result<(), String> {
+    if !super::event_loop::park_input_reader(
+        input_paused,
+        reader_parked,
+        Duration::from_millis(500),
+    ) {
+        input_paused.store(false, Ordering::Release);
+        return Err("terminal input reader did not park before the mode switch".to_owned());
+    }
+    let writer_sync = terminal.backend_mut().writer_mut().writer_sync().clone();
+    let drained = match writer_sync.wait_drained(Duration::from_millis(750)) {
+        Ok(crate::render::draw::WriterDrain::Drained) => Ok(()),
+        Ok(crate::render::draw::WriterDrain::TimedOut) => {
+            Err("terminal writer did not drain before the mode switch".to_owned())
+        }
+        Err(error) => Err(format!("terminal writer failed: {error}")),
+    };
+    if drained.is_err() {
+        input_paused.store(false, Ordering::Release);
+    }
+    drained
 }
 
 fn perform_screen_transition(

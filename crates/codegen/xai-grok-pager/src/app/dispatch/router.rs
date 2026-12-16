@@ -656,6 +656,13 @@ fn dispatch_inner(action: Action, app: &mut AppView) -> Vec<Effect> {
             dispatch_toggle_mouse_capture(app);
             vec![]
         }
+        Action::EnterCopyMode => {
+            // Fullscreen only: minimal and inline already live in native scrollback.
+            if app.screen_mode.is_fullscreen() && app.copy_mode.is_none() {
+                app.pending_copy_mode = true;
+            }
+            vec![]
+        }
         Action::ToggleScrollDebugHud => {
             app.scroll_debug_hud.toggle();
             vec![]

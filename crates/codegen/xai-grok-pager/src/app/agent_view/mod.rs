@@ -1975,6 +1975,7 @@ fn resolve_action(action_id: Option<ActionId>) -> Option<InputOutcome> {
         | ActionId::Rewind
         | ActionId::KillBgTask
         | ActionId::OpenDashboard
+        | ActionId::CopyMode
         | ActionId::DashboardSelectNext
         | ActionId::DashboardSelectPrev
         | ActionId::DashboardTogglePin

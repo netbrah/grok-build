@@ -329,6 +329,9 @@ pub enum Action {
     /// Disabling it lets the terminal handle native click-drag text selection and copy-paste; re-enabling restores in-app mouse handling.
     /// Bound to Ctrl+R while the scrollback pane is focused.
     ToggleMouseCapture,
+    /// Copy mode: leave the alt screen, print the transcript into native scrollback, give the mouse to the terminal.
+    /// The next key press returns. Bound globally to Ctrl+/ (aliases Ctrl+_ and Ctrl+7).
+    EnterCopyMode,
     /// Toggle the scroll-diagnostics HUD (`/debug scroll`; `GROK_SCROLL_DEBUG=1` enables it from startup).
     ToggleScrollDebugHud,
     /// Toggle the release-safe FPS HUD (`/debug fps`).
