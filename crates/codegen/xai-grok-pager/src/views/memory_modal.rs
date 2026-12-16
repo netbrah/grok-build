@@ -2267,11 +2267,11 @@ mod tests {
         });
         let status = state.status.clone().expect("status line set");
         assert!(
-            status.text.starts_with("Clipboard unreachable"),
+            status.text.starts_with("Couldn't reach your clipboard"),
             "{status:?}"
         );
         assert!(!status.is_error);
-        assert!(render_full(&mut state).contains("Clipboard unreachable"));
+        assert!(render_full(&mut state).contains("Couldn't reach your clipboard"));
         // Copy messages expire like a toast; other status text does not tick.
         let ticks = status.ticks_remaining.expect("copy message is transient");
         for _ in 0..ticks {
