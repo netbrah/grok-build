@@ -447,9 +447,6 @@ impl CopyDelivery {
                 (ClipboardDelivery::Unverified, Some(path)) => {
                     with_saved_suffix(result.message, path)
                 }
-                (_, Some(path)) if result.message.contains(COPY_MODE_HINT) => {
-                    with_saved_suffix(result.message, path)
-                }
                 _ => Cow::Borrowed(result.message),
             },
             Self::File { path } => with_saved_suffix(CLIPBOARD_UNREACHABLE_MESSAGE, path),
@@ -2634,50 +2631,6 @@ mod tests {
         assert_eq!(
             short.toast_message(),
             "Couldn't reach your clipboard. Press Ctrl+/ for copy mode. Saved to /c"
-        );
-    }
-
-    /// A failed copy whose backup file was written names it when the whole toast stays within 72 characters.
-    #[test]
-    fn failed_copy_toast_names_the_saved_backup_when_it_fits() {
-        let failed_with_backup = |path: &str| CopyDelivery::Clipboard {
-            result: ClipboardFeedback::Failed.to_result(),
-            file: Some(std::path::PathBuf::from(path)),
-        };
-        assert_eq!(
-            failed_with_backup("/c").toast_message(),
-            "Copy failed. Press Ctrl+/ for copy mode. Saved to /c"
-        );
-        let default_path =
-            std::path::PathBuf::from(shellexpand::tilde("~/.grok/last-copy.txt").as_ref());
-        let shown = display_copy_path(&default_path);
-        let fitted = failed_with_backup(&default_path.to_string_lossy())
-            .toast_message()
-            .into_owned();
-        assert!(fitted.chars().count() <= 72, "{fitted:?}");
-        if format!("Copy failed. Press Ctrl+/ for copy mode. Saved to {shown}")
-            .chars()
-            .count()
-            <= 72
-        {
-            assert_eq!(
-                fitted,
-                format!("Copy failed. Press Ctrl+/ for copy mode. Saved to {shown}")
-            );
-        } else {
-            assert_eq!(fitted, "Copy failed. Press Ctrl+/ for copy mode.");
-        }
-        let long = failed_with_backup(&format!("/{}c", "d/".repeat(30)))
-            .toast_message()
-            .into_owned();
-        assert_eq!(long, "Copy failed. Press Ctrl+/ for copy mode.");
-        let no_file = CopyDelivery::Failed {
-            clipboard: ClipboardFeedback::Failed.to_result(),
-            file_error: std::io::Error::other("nope"),
-        };
-        assert_eq!(
-            no_file.toast_message(),
-            "Copy failed. Press Ctrl+/ for copy mode."
         );
     }
 
