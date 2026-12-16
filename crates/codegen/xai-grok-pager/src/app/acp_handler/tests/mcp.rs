@@ -934,6 +934,51 @@
         assert_eq!(crate::views::mcp_auth_paste::WAITING_LABEL, "Waiting for another sign-in…");
     }
 
+    fn waiting_notif_tagged(server: &str, attempt: u64) -> acp::ExtNotification {
+        acp_fixtures::ext_notification(
+            "x.ai/mcp/auth_waiting",
+            &serde_json::json!({"sessionId": "sess-1", "serverName": server, "attemptId": attempt}),
+        )
+    }
+
+    /// V13 (K=3): A cancelled while holding the lock, B announces a wait, C supersedes B, and A's trigger
+    /// forwards B's wait. It is tagged with B, which is no longer live, so C's row keeps "authenticating...".
+    /// B's own wait, while B is live, still labels the row.
+    #[test]
+    fn mcp_auth_waiting_from_an_older_attempt_does_not_label_the_live_row() {
+        let mut app = make_app_with_agent("sess-1");
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        let a = agent.mcp_auth_attempts.begin("docs");
+        let b = agent.mcp_auth_attempts.begin("docs");
+        let mut modal = crate::views::extensions_modal::ExtensionsModalState::new(
+            crate::views::extensions_modal::ExtensionsTab::McpServers,
+        );
+        modal.pending_action = Some("authenticating...".to_string());
+        modal.pending_entry_index = Some(0);
+        agent.extensions_modal = Some(modal);
+        // B is live and waiting: its own wait labels the row.
+        assert!(handle_ext_notification(&waiting_notif_tagged("docs", b), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some(crate::views::mcp_auth_paste::WAITING_LABEL));
+        // C supersedes B; the row is "authenticating..." again.
+        let c = {
+            let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+            let c = agent.mcp_auth_attempts.begin("docs");
+            let modal = agent.extensions_modal.as_mut().unwrap();
+            modal.pending_action = Some("authenticating...".to_string());
+            c
+        };
+        assert!(a < b && b < c);
+        // B's wait, forwarded late by A's trigger.
+        assert!(!handle_ext_notification(&waiting_notif_tagged("docs", b), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some("authenticating..."), "B's wait labelled C's row");
+        // A's own wait is older still.
+        assert!(!handle_ext_notification(&waiting_notif_tagged("docs", a), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some("authenticating..."));
+        // C's own wait labels its row.
+        assert!(handle_ext_notification(&waiting_notif_tagged("docs", c), &mut app));
+        assert_eq!(pending(&app).as_deref(), Some(crate::views::mcp_auth_paste::WAITING_LABEL));
+    }
+
     /// The lock holder's overlay shows the waiting label only for the sign-in it is running: not for another
     /// server's wait, not with nothing in flight, not over an open box.
     #[test]
