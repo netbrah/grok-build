@@ -98,7 +98,7 @@ pub(crate) fn copy_transcript_rows(
     )];
     if first > 0 {
         out.push(text_row(
-            &format!("\u{2026} {first} earlier blocks"),
+            &format!("\u{2026} {first} earlier blocks \u{00b7} /transcript"),
             footer_style,
             width,
         ));
