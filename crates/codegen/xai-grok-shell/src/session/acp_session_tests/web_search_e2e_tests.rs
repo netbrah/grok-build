@@ -103,6 +103,12 @@ async fn web_search_uses_model_override_from_config_end_to_end() {
             api_key: web_search_sampling.api_key.clone().unwrap(),
             base_url: web_search_sampling.base_url.clone(),
             model: web_search_sampling.model.clone(),
+            api_backend: Some(crate::agent::config::to_utility_api_backend(
+                &web_search_sampling.api_backend,
+            )),
+            auth_scheme: crate::agent::config::to_utility_auth_scheme(
+                web_search_sampling.auth_scheme,
+            ),
             extra_headers: web_search_sampling.extra_headers.clone(),
             // `SamplerConfig` does not carry the optional extra access key
             // The shell passes that key through `Credentials` when it spawns a session

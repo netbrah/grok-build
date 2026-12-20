@@ -17,6 +17,8 @@ pub enum ToolConsumer {
     VideoGenPoll,
     #[strum(serialize = "WebSearch")]
     WebSearch,
+    #[strum(serialize = "WebFetch")]
+    WebFetch,
 }
 /// 401 attribution callback. Shell wires this to emit telemetry.
 pub trait Auth401AttributionCallback: Send + Sync + std::fmt::Debug {
@@ -51,5 +53,6 @@ mod tests {
         assert_eq!(ToolConsumer::VideoGenStart.as_ref(), "VideoGen.start");
         assert_eq!(ToolConsumer::VideoGenPoll.as_ref(), "VideoGen.poll");
         assert_eq!(ToolConsumer::WebSearch.as_ref(), "WebSearch");
+        assert_eq!(ToolConsumer::WebFetch.as_ref(), "WebFetch");
     }
 }

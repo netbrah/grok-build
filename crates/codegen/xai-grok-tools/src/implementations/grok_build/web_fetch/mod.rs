@@ -25,6 +25,24 @@ pub use error::WebFetchError;
 // Config enum (feature flag gating)
 // ───────────────────────────────────────────────────────────────────────────
 
+use indexmap::IndexMap;
+
+use crate::implementations::web_search::{UtilityApiBackend, UtilityAuthScheme};
+
+/// Optional remote Google `url_context` route for `web_fetch` (`U6`).
+///
+/// Credentials (`api_key`, `auth_scheme`, `extra_headers`) live EXCLUSIVELY here inside
+/// `WebFetchConfig::Enabled` and NEVER inside persisted/serialized `WebFetchParams`.
+#[derive(Debug, Clone)]
+pub struct WebFetchRemoteRoute {
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_backend: UtilityApiBackend,
+    pub auth_scheme: UtilityAuthScheme,
+    pub extra_headers: IndexMap<String, String>,
+}
+
 /// Configuration for the `web_fetch` tool. When `Enabled`, the tool is registered and a
 /// `WebFetchClient` is injected into `Resources`. When `Disabled` (default), the tool is not
 /// registered.
@@ -33,8 +51,12 @@ pub enum WebFetchConfig {
     #[default]
     Disabled,
     Enabled {
-        /// Runtime parameters (allowed_domains, proxy_endpoint, timeouts, etc.)
+        /// Runtime parameters (allowed_domains, proxy_endpoint, timeouts, etc.).
+        /// NEVER carries credentials (`U6`).
         params: WebFetchParams,
+        /// Optional Google `url_context` route (credentials live here, never in `WebFetchParams`).
+        /// `None` uses the local `reqwest`+`htmd` path.
+        remote_route: Option<WebFetchRemoteRoute>,
     },
 }
 
@@ -180,14 +202,27 @@ impl xai_tool_runtime::Tool for WebFetchTool {
             (client, session_folder, read_tool_name, execute_tool_name)
         };
 
-        let output = client
+        let output = match client
             .fetch(
                 &input.url,
                 session_folder.as_deref(),
                 read_tool_name.as_deref(),
                 execute_tool_name.as_deref(),
             )
-            .await?;
+            .await
+        {
+            Ok(output) => output,
+            Err(WebFetchError::Unauthorized { body }) => {
+                return Err(xai_tool_runtime::ToolError::unauthorized(format!(
+                    "url_context returned 401 Unauthorized: {body}"
+                ))
+                .with_details(serde_json::json!({
+                    "tool_id": "web_fetch",
+                    "status": 401,
+                })));
+            }
+            Err(other) => return Err(other.into()),
+        };
         Ok(output)
     }
 }

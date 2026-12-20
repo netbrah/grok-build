@@ -734,6 +734,10 @@ pub struct RemoteSettings {
     /// It is the fallback when no local `[toolset.web_fetch] allowed_domains` is set.
     #[serde(default)]
     pub web_fetch_allowed_domains: Option<Vec<String>>,
+    /// Optional Google `url_context` model override for the `web_fetch` tool.
+    /// Precedence: `GROK_WEB_FETCH_MODEL` > `[models] web_fetch` > `remote.web_fetch_model` > baked default.
+    #[serde(default)]
+    pub web_fetch_model: Option<String>,
     /// When `Some(false)`, hide the resolved model ID in /session-info.
     #[serde(default)]
     pub show_resolved_model: Option<bool>,

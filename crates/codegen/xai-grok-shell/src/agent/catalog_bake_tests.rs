@@ -41,8 +41,8 @@ use crate::agent::config::{
 use crate::models::DefaultModelEntry;
 use crate::sampling::ApiBackend;
 
-/// Two Claude, four Gemini, three OpenAI and one Grok row.
-const BUNDLED_ROW_COUNT: usize = 10;
+/// Two Claude, five Gemini, three OpenAI and one Grok row.
+const BUNDLED_ROW_COUNT: usize = 11;
 
 /// A synthetic prefetched (live) row: the proxy omitted `context_window`
 /// (the fetch hydration placeholder — seam-eligible for donor inheritance)
@@ -102,7 +102,7 @@ fn baked_context_windows_and_native_transport_survive_the_seed_mapping() {
 #[test]
 fn baked_context_windows_and_native_transport_match_toml_rows() {
     let raw = r#"[model.gemini-4-argon]
-api_backend = "generate_content"
+api_backend = "interactions"
 auth_scheme = "x_goog_api_key"
 base_url = "https://generativelanguage.googleapis.com/v1beta"
 server_tools = "code_execution"
@@ -125,6 +125,16 @@ context_windows = [262144, 500000, 1048576]
     assert_eq!(
         read(&baked["gemini-4-argon"].info),
         read(&resolved["gemini-4-argon"].info)
+    );
+    // Explicit generate_content TOML override remains intact for alternate overlays / Vertex AI.
+    let gc_raw = r#"[model.gemini-4-argon]
+api_backend = "generate_content"
+"#;
+    let gc_cfg = Config::new_from_toml_cfg(&toml::from_str(gc_raw).unwrap()).unwrap();
+    let gc_resolved = resolve_model_list(&gc_cfg, None);
+    assert_eq!(
+        gc_resolved["gemini-4-argon"].info.api_backend,
+        ApiBackend::GenerateContent
     );
 }
 
@@ -227,7 +237,11 @@ fn bundled_catalog_parses_rich_rows() {
     // apex-ayl.129 cut; gemini-3.8-flash is their stand-in for the
     // "explicit pin + generated caps" shape.
     let gem = &entries["gemini-3.8-flash"].info;
-    assert_eq!(gem.api_backend, ApiBackend::GenerateContent);
+    assert_eq!(gem.api_backend, ApiBackend::Interactions);
+    assert_eq!(
+        gem.tool_search,
+        xai_grok_sampling_types::ToolSearchMode::Client
+    );
     assert_eq!(
         gem.auth_scheme,
         xai_grok_sampling_types::AuthScheme::XGoogApiKey
@@ -240,6 +254,32 @@ fn bundled_catalog_parses_rich_rows() {
     assert_eq!(gem.model_family.as_deref(), Some("google"));
     assert_eq!(gem.context_window, NonZeroU64::new(1_048_576).unwrap());
     assert_eq!(gem.max_completion_tokens, Some(65_536));
+
+    let helium = &entries["gemini-helium"].info;
+    assert_eq!(helium.api_backend, ApiBackend::Interactions);
+    assert_eq!(
+        helium.tool_search,
+        xai_grok_sampling_types::ToolSearchMode::Client
+    );
+    assert_eq!(
+        helium.auth_scheme,
+        xai_grok_sampling_types::AuthScheme::XGoogApiKey
+    );
+    let helium_efforts: Vec<xai_grok_sampling_types::ReasoningEffort> = helium
+        .reasoning_efforts
+        .iter()
+        .map(|o| o.value)
+        .collect();
+    assert_eq!(
+        helium_efforts,
+        vec![
+            xai_grok_sampling_types::ReasoningEffort::Minimal,
+            xai_grok_sampling_types::ReasoningEffort::Low,
+            xai_grok_sampling_types::ReasoningEffort::Medium,
+            xai_grok_sampling_types::ReasoningEffort::High,
+            xai_grok_sampling_types::ReasoningEffort::Xhigh,
+        ]
+    );
 }
 
 #[test]
@@ -482,11 +522,16 @@ fn role_pins_come_from_the_baked_file() {
         crate::models::default_session_summary_model(),
         "gpt-6.1-terra"
     );
+    assert_eq!(
+        crate::models::default_web_fetch_model(),
+        Some("gemini-3.8-flash")
+    );
     let root: serde_json::Value =
         serde_json::from_str(crate::models::DEFAULT_MODELS_JSON).expect("baked catalog JSON");
     for (pin, model) in [
         ("default", "gpt-6.1-terra"),
         ("web_search", "gemini-3.8-flash"),
+        ("web_fetch", "gemini-3.8-flash"),
         ("image_description", "gpt-6.1-terra"),
         ("session_summary", "gpt-6.1-terra"),
     ] {
@@ -506,7 +551,7 @@ fn role_pins_come_from_the_baked_file() {
             web.server_tools.as_deref()
         ),
         (
-            &ApiBackend::GenerateContent,
+            &ApiBackend::Interactions,
             xai_grok_sampling_types::AuthScheme::XGoogApiKey,
             "https://generativelanguage.googleapis.com/v1beta",
             Some("code_execution")
@@ -537,6 +582,7 @@ fn grok_bake_is_historical() -> bool {
         "gemini-3.8-flash",
         "gemini-4-argon",
         "gemini-4-carbon",
+        "gemini-helium",
         "gpt-6-luna",
         "gpt-6.1-sol",
         "gpt-6.1-terra",
