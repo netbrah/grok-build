@@ -2977,6 +2977,9 @@ pub(super) fn native_item_shape(
             Some("server") => NativeReplayFamily::ResponsesServer,
             _ => return Err(NativeUnavailable::UnknownIdentity),
         },
+        ToolSearchKind::InteractionsCall | ToolSearchKind::InteractionsOutput => {
+            return Err(NativeUnavailable::UnknownIdentity);
+        }
     };
     let keyless_server =
         family == NativeReplayFamily::ResponsesServer && fields.join_field.is_none();

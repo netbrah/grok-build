@@ -260,12 +260,16 @@ impl SessionActor {
         tests::record_auxiliary_build(&request);
         // Auxiliary calls project bridge declarations on rows that withhold the
         // bridge (Responses, Codex dialect, `server` search, namespaced members)
-        // AND on admitted Responses calls (`responses_btw_bridge_cutover`).
+        // AND on admitted Responses/Interactions calls (`responses_btw_bridge_cutover`,
+        // `SideCallPrefixParity` P7).
         // All other auxiliary calls run only site-3 observation/projection so
         // Messages side calls keep `search_tool`/`use_tool` (#37 / F2).
         let bridge_projection_result = if bridge_withhold_eligible(&request, &call.backend)
-            || (call.backend == xai_grok_sampling_types::ApiBackend::Responses
-                && search_admission.is_some_and(xai_grok_sampling_types::SearchAdmission::admitted))
+            || (matches!(
+                call.backend,
+                xai_grok_sampling_types::ApiBackend::Responses
+                    | xai_grok_sampling_types::ApiBackend::Interactions
+            ) && search_admission.is_some_and(xai_grok_sampling_types::SearchAdmission::admitted))
         {
             self.project_bridge_declarations(
                 &mut request,
@@ -2962,6 +2966,114 @@ pub(super) mod tests {
                 }
                 assert!(fixture.server_a.requests().is_empty());
                 assert!(fixture.server_b.requests().is_empty());
+            })
+            .await;
+    }
+
+    /// Wave 3 PR-B (`P1`, `P3`, `P4`, `P6`, `P7`):
+    /// - `ApiBackend::Interactions` always resolves `NativeHistoryRequirement::Inactive` (`P1`).
+    /// - Admitted `Interactions` primary & auxiliary side calls withhold `search_tool`/`use_tool`
+    ///   (`P6 NoDualSearchAd`, `P7 SideCallPrefixParity`) while preserving `SiteAgreement`/`SiteAgreementU3` (`P3`).
+    /// - `demote_selected_for_client_discovery` demotes `Selected` Messages on `InteractionsCall`
+    ///   and `InteractionsOutput` (`P4`).
+    #[tokio::test(flavor = "current_thread")]
+    async fn pr_b_interactions_bridge_withhold_primary_sidecall_and_messages_demote() {
+        use xai_grok_sampling_types::ApiBackend;
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+        use xai_grok_sampling_types::conversation::tool_search::{ToolSearchItem, ToolSearchKind};
+        use xai_grok_sampling_types::ConversationItem;
+
+        // P1: Interactions always Inactive
+        assert_eq!(
+            super::super::switch_projection::row_native_history_eligible(
+                ApiBackend::Interactions,
+                true,
+                true,
+            ),
+            NativeHistoryRequirement::Inactive
+        );
+
+        // P4: InteractionsCall / InteractionsOutput demote Selected Messages
+        let i_call = ToolSearchItem::interactions_call(
+            "call_i_p4",
+            xai_grok_sampling_types::conversation::INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
+            serde_json::json!({"query": "git"}),
+            None,
+        );
+        let i_out = ToolSearchItem::interactions_answer(
+            "call_i_p4",
+            xai_grok_sampling_types::conversation::INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
+            vec![serde_json::json!({
+                "type": "function",
+                "name": "git_status",
+                "description": "status",
+                "parameters": {"type": "object"}
+            })],
+        );
+        assert_eq!(i_call.kind(), ToolSearchKind::InteractionsCall);
+        assert_eq!(i_out.kind(), ToolSearchKind::InteractionsOutput);
+        assert!(i_call.is_client_call());
+        assert!(i_out.is_client_output());
+        assert_eq!(
+            super::super::switch_projection::demote_selected_for_client_discovery(
+                NativeHistoryRequirement::Selected,
+                &[ConversationItem::Discovery { item: i_call.clone() }],
+            ),
+            NativeHistoryRequirement::Inactive
+        );
+        assert_eq!(
+            super::super::switch_projection::demote_selected_for_client_discovery(
+                NativeHistoryRequirement::Selected,
+                &[ConversationItem::Discovery { item: i_out.clone() }],
+            ),
+            NativeHistoryRequirement::Inactive
+        );
+
+        // P6 + P7 + P3: Admitted Interactions auxiliary side call withholds search_tool/use_tool
+        // while staying Inactive and preserving SiteAgreement.
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = auxiliary_fixture(ApiBackend::Interactions, true).await;
+                let actor = &fixture.actor;
+                let call = super::AuxCall {
+                    items: vec![
+                        ConversationItem::user("auxiliary question"),
+                        ConversationItem::Discovery { item: i_call },
+                        ConversationItem::Discovery { item: i_out },
+                    ],
+                    tools: actor.prepare_parent_tool_bundle(),
+                    hosted_tools: Vec::new(),
+                    model: fixture.a.config.model.clone(),
+                    supports_search_tool: true,
+                    tool_search_variants: None,
+                    reasoning_effort: fixture.a.config.reasoning_effort,
+                    ultra_wire_effort: fixture.a.config.ultra_wire_effort,
+                    backend: ApiBackend::Interactions,
+                    responses_dialect: None,
+                    conv_id: "pr-b-conv".into(),
+                    req_id: "pr-b-req".into(),
+                    pending_switch: None,
+                };
+                let req = actor
+                    .parent_cached_request_with_history_entry(
+                        call,
+                        &xai_chat_state::NativeHistoryEntry::send_only(
+                            NativeHistoryRequirement::Inactive,
+                        ),
+                    )
+                    .expect("admitted Interactions side call builds cleanly");
+                assert!(
+                    req.search_admission
+                        .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted),
+                    "admitted Interactions side call must record admitted SearchAdmission"
+                );
+                assert!(
+                    !req.tools
+                        .iter()
+                        .any(|t| t.name == "search_tool" || t.name == "use_tool"),
+                    "P6/P7: admitted Interactions primary/side call must withhold search_tool/use_tool: {:?}",
+                    req.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>()
+                );
             })
             .await;
     }
