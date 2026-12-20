@@ -2399,3 +2399,222 @@ fn stop_notice_waits_for_late_interjection_admitted_during_bookkeeping() {
         });
     });
 }
+
+/// Wave 3 PR-B e2e (`turn.rs` + `stream/interactions.rs` + `conversation/interactions.rs` + `P5`/`P6`/NIT-4):
+/// Drives a full Interactions `ToolSearchMode::Client` turn:
+/// - Request 1 advertises `{"type":"tool_search","execution":"client","name":"tool_search",...}` and withholds bridge tools (`P6`).
+/// - Turn 1 returns a `Step::FunctionCall { name: "tool_search" }` over SSE; `turn.rs` executes `tool_search_results` and appends Shape B `InteractionsOutput`.
+/// - Request 2 replays `Step::Thought` -> `Step::FunctionCall` -> `Step::FunctionResult` whose `result` is an UNWRAPPED JSON array `[{"type":"function",...}]` (NIT-4), and latches `native_form_latch.d2_sent_since_cut = true` (`P5`).
+#[test]
+fn pr_b_interactions_turn_loop_answers_client_search_emits_unwrapped_array_and_latches_p5() {
+    on_session_stack(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let captured: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let captured_srv = captured.clone();
+
+            let turn1_sse = concat!(
+                "event: step.start\n",
+                "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\",\"signature\":\"SIG_INTER_T1\"}}\n\n",
+                "event: step.stop\n",
+                "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+                "event: step.start\n",
+                "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"call_inter_ts_1\",\"name\":\"tool_search\",\"arguments\":{}}}\n\n",
+                "event: step.delta\n",
+                "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"query\\\":\\\"shipping ETA\\\",\\\"limit\\\":4}\"}}\n\n",
+                "event: step.stop\n",
+                "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+                "event: interaction.completed\n",
+                "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"\",\"status\":\"requires_action\"}}\n\n",
+                "event: done\n",
+                "data: [DONE]\n\n",
+            );
+            let turn2_sse = concat!(
+                "event: step.start\n",
+                "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"Loaded lookup_eta.\"}]}}\n\n",
+                "event: step.stop\n",
+                "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+                "event: interaction.completed\n",
+                "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"\",\"status\":\"completed\"}}\n\n",
+                "event: done\n",
+                "data: [DONE]\n\n",
+            );
+
+            let app = axum::Router::new().route(
+                "/v1beta/interactions",
+                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let captured_srv = captured_srv.clone();
+                    async move {
+                        let req_idx = {
+                            let mut guard = captured_srv.lock().unwrap();
+                            guard.push(body);
+                            guard.len()
+                        };
+                        let sse = if req_idx == 1 { turn1_sse } else { turn2_sse };
+                        axum::response::Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::from(sse))
+                            .unwrap()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_task = tokio::task::spawn_local(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let base_url = format!("http://{addr}/v1beta");
+
+            let sampling_cfg = xai_grok_sampler::SamplerConfig {
+                base_url: base_url.clone(),
+                api_key: Some("test-key".to_string()),
+                model: "gemini-helium".to_string(),
+                api_backend: xai_grok_sampler::ApiBackend::Interactions,
+                auth_scheme: xai_grok_sampling_types::AuthScheme::XGoogApiKey,
+                context_window: 256_000,
+                max_retries: Some(0),
+                idle_timeout_secs: Some(30),
+                ..Default::default()
+            };
+            let (sampler_event_tx, mut sampler_event_rx) =
+                tokio::sync::mpsc::unbounded_channel::<xai_grok_sampler::SamplingEvent>();
+            let sampler_handle = xai_grok_sampler::SamplerActor::spawn(
+                sampling_cfg,
+                sampler_no_retries(),
+                sampler_event_tx,
+            );
+            let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            super::support::drain_gateway(gateway_rx);
+            let (persistence_tx, persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            super::support::drain_persistence(persistence_rx);
+
+            let mut actor = super::support::create_test_actor(
+                0,
+                256_000,
+                85,
+                gateway_tx,
+                persistence_tx,
+            )
+            .await;
+            actor.sampler_handle = sampler_handle;
+            actor.max_retries = 0;
+            actor.supports_backend_search.set(true);
+            install_ordinary_tool(&actor).await;
+
+            let mut entry = crate::agent::config::ModelEntry::fallback(
+                "gemini-helium",
+                &crate::agent::config::EndpointsConfig::default(),
+            );
+            entry.info.model_family = Some("google".to_string());
+            entry.info.api_backend = crate::sampling::ApiBackend::Interactions;
+            entry.info.auth_scheme = xai_grok_sampling_types::AuthScheme::XGoogApiKey;
+            entry.info.supports_search_tool = true;
+            entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Client;
+            entry.api_base_url = Some(base_url.clone());
+            entry.api_key = Some("test-key".to_string());
+            actor
+                .models_manager
+                .insert_test_entry("gemini-helium", entry);
+            actor
+                .models_manager
+                .set_current_model_id(acp::ModelId::new("gemini-helium"));
+
+            let mut cfg = actor
+                .chat_state_handle
+                .get_sampling_config()
+                .await
+                .expect("sampling config");
+            cfg.base_url = base_url;
+            cfg.api_backend = xai_grok_sampling_types::ApiBackend::Interactions;
+            cfg.model = "gemini-helium".to_string();
+            cfg.supports_search_tool = true;
+            cfg.tool_search = xai_grok_sampling_types::ToolSearchMode::Client;
+            actor.chat_state_handle.update_sampling_config(cfg);
+            seed_searchable_mcp(&actor);
+            actor
+                .chat_state_handle
+                .push_user_message(ConversationItem::user("find shipping ETA tool"));
+
+            let actor = Arc::new(actor);
+            let drainer = actor.clone();
+            tokio::task::spawn_local(async move {
+                while let Some(event) = sampler_event_rx.recv().await {
+                    drainer.handle_sampling_event(event).await;
+                }
+            });
+
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(30),
+                actor.process_conversation_turn_with_recovery(
+                    "req-pr-b-inter",
+                    None,
+                    None,
+                    None,
+                    &mut length_salvage::LengthSalvage::new(None),
+                    &mut Default::default(),
+                ),
+            )
+            .await
+            .expect("turn must finish within timeout");
+            pump_local_tasks().await;
+            server_task.abort();
+
+            assert!(
+                outcome.is_ok(),
+                "Interactions client tool_search turn must succeed: {:?}",
+                outcome.as_ref().err()
+            );
+
+            let bodies = captured.lock().unwrap().clone();
+            assert_eq!(bodies.len(), 2, "must execute Turn 1 + Turn 2 re-entry");
+
+            // Request 1: stateless, client tool_search declared, bridge withheld (P6)
+            assert_eq!(bodies[0]["store"], serde_json::json!(false));
+            let tools0 = bodies[0]["tools"].as_array().expect("tools array");
+            assert!(
+                tools0.iter().any(|t| {
+                    t["type"] == "tool_search"
+                        && t["execution"] == "client"
+                        && t["name"] == "tool_search"
+                }),
+                "Request 1 must declare client tool_search: {tools0:?}"
+            );
+            assert!(
+                !tools0
+                    .iter()
+                    .any(|t| t["name"] == "search_tool" || t["name"] == "use_tool"),
+                "P6: Request 1 must withhold search_tool/use_tool bridge: {tools0:?}"
+            );
+
+            // Request 2: replays Thought -> FunctionCall(tool_search) -> FunctionResult(unwrapped array, NIT-4)
+            let input1 = bodies[1]["input"].as_array().expect("input steps array");
+            let fr = input1
+                .iter()
+                .find(|s| s["type"] == "function_result" && s["call_id"] == "call_inter_ts_1")
+                .expect("Turn 2 must replay function_result for call_inter_ts_1");
+            let result_arr = fr["result"]
+                .as_array()
+                .expect("NIT-4: function_result.result MUST be an unwrapped JSON array");
+            assert_eq!(result_arr.len(), 1);
+            assert_eq!(result_arr[0]["type"], "function");
+            assert_eq!(result_arr[0]["name"], "shipping__lookup_eta");
+
+            // Transcript holds Shape B InteractionsCall + InteractionsOutput
+            let disc = transcript_discovery_items(&actor).await;
+            assert_eq!(disc.len(), 2);
+            assert_eq!(disc[0]["type"], "interactions_tool_search_call");
+            assert_eq!(disc[1]["type"], "interactions_tool_search_output");
+
+            // P5: Inactive Interactions primary turn sending Discovery latched d2_sent_since_cut
+            assert!(
+                actor.native_form_latch.lock().d2_sent_since_cut,
+                "P5: Inactive Interactions primary turn carrying Discovery must set d2_sent_since_cut"
+            );
+        }));
+    });
+}

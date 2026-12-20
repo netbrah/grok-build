@@ -104,12 +104,12 @@ pub fn local_tool_search_guard_with_live_pending(
                         }
                         outputs.push(id);
                     }
-                    ToolSearchKind::Call => {
+                    ToolSearchKind::Call | ToolSearchKind::InteractionsCall => {
                         if !id.is_empty() {
                             calls.push(id);
                         }
                     }
-                    ToolSearchKind::Output => {
+                    ToolSearchKind::Output | ToolSearchKind::InteractionsOutput => {
                         if id.is_empty() || !calls.iter().any(|call| call == &id) {
                             return Err(LocalBlock::OutputBeforeCall);
                         }

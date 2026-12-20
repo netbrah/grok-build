@@ -690,7 +690,10 @@ impl SessionActor {
                         self.send_tool_search_close(call_id, status, raw_output)
                             .await;
                     }
-                    ToolSearchKind::Call | ToolSearchKind::Output => {}
+                    ToolSearchKind::Call
+                    | ToolSearchKind::Output
+                    | ToolSearchKind::InteractionsCall
+                    | ToolSearchKind::InteractionsOutput => {}
                 }
             }
             // ── Client-executed tool discovery ─────────────────────

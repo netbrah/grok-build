@@ -864,7 +864,7 @@ fn d2_answer_reference_names(item: &tool_search::ToolSearchItem) -> Vec<String> 
     let mut names: Vec<String> = Vec::new();
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     match item.kind() {
-        tool_search::ToolSearchKind::Output => {
+        tool_search::ToolSearchKind::Output | tool_search::ToolSearchKind::InteractionsOutput => {
             for tool in item.tools() {
                 let namespace = match tool.kind() {
                     tool_search::DiscoveredToolKind::Namespace => tool.name(),
@@ -1087,7 +1087,10 @@ pub fn has_non_raw_messages_discovery(items: &[ConversationItem]) -> bool {
             continue;
         };
         match item.kind() {
-            tool_search::ToolSearchKind::Call | tool_search::ToolSearchKind::Output => {
+            tool_search::ToolSearchKind::Call
+            | tool_search::ToolSearchKind::Output
+            | tool_search::ToolSearchKind::InteractionsCall
+            | tool_search::ToolSearchKind::InteractionsOutput => {
                 return true;
             }
             tool_search::ToolSearchKind::ServerToolUse => {
@@ -1175,7 +1178,10 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                         .filter(|id| native_calls.contains(*id))
                         .is_none_or(|id| !native_answers.insert(id.to_owned()));
                 }
-                tool_search::ToolSearchKind::Call | tool_search::ToolSearchKind::Output => {}
+                tool_search::ToolSearchKind::Call
+                | tool_search::ToolSearchKind::Output
+                | tool_search::ToolSearchKind::InteractionsCall
+                | tool_search::ToolSearchKind::InteractionsOutput => {}
             }
         }
     }
@@ -1634,7 +1640,8 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 }
                 match item.kind() {
                     tool_search::ToolSearchKind::ServerToolUse
-                    | tool_search::ToolSearchKind::Call => {
+                    | tool_search::ToolSearchKind::Call
+                    | tool_search::ToolSearchKind::InteractionsCall => {
                         // CALL half: the tool_use naming the discovery tool.
                         let name = match item.kind() {
                             tool_search::ToolSearchKind::ServerToolUse => item
@@ -1679,7 +1686,8 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                         }
                     }
                     tool_search::ToolSearchKind::Output
-                    | tool_search::ToolSearchKind::ToolSearchToolResult => {
+                    | tool_search::ToolSearchKind::ToolSearchToolResult
+                    | tool_search::ToolSearchKind::InteractionsOutput => {
                         // ANSWER half: the tool_result with the
                         // tool_reference list.
                         let names = d2_answer_reference_names(item);

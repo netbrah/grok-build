@@ -1253,7 +1253,7 @@ pub enum ToolSearchMode {
     Off,
     /// Server-executed search for this row's wire family.
     Server,
-    /// Client-executed search. Valid on Responses. Rejected on Messages.
+    /// Client-executed search. Valid on Responses and Gemini Interactions. Rejected on Messages.
     Client,
 }
 
@@ -1266,12 +1266,10 @@ impl ToolSearchMode {
         }
         match backend {
             ApiBackend::Messages => Self::Server,
-            ApiBackend::Responses => Self::Client,
+            ApiBackend::Responses | ApiBackend::Interactions => Self::Client,
             // Those wires have no legacy tool_search declaration. Leave the
             // flag's admission bit alone; the mode stays off.
-            ApiBackend::ChatCompletions
-            | ApiBackend::GenerateContent
-            | ApiBackend::Interactions => Self::Off,
+            ApiBackend::ChatCompletions | ApiBackend::GenerateContent => Self::Off,
         }
     }
 
@@ -1284,13 +1282,15 @@ impl ToolSearchMode {
     pub fn legacy_admission_bit(self, backend: ApiBackend) -> bool {
         matches!(
             (self, backend),
-            (Self::Client, ApiBackend::Responses) | (Self::Server, ApiBackend::Messages)
+            (Self::Client, ApiBackend::Responses | ApiBackend::Interactions)
+                | (Self::Server, ApiBackend::Messages)
         )
     }
 
     /// Hard error for an explicit mode the wire cannot carry.
     ///
-    /// Messages `client` is unimplemented (`tool_reference`). Chat Completions
+    /// Messages `client` is unimplemented (`tool_reference`). Gemini Interactions
+    /// supports only `client` or `off` (`server` is rejected). Chat Completions
     /// and Gemini `generateContent` have no tool_search declaration, so any
     /// explicit value other than `off` is a contradiction. An unset mode never
     /// reaches this check. A Responses or Messages `server`/`client` pair that
@@ -1303,18 +1303,21 @@ impl ToolSearchMode {
                  (only \"server\" (Anthropic bm25) or \"off\"); the tool_reference client mode is unimplemented"
             ));
         }
+        if self == Self::Server && backend == ApiBackend::Interactions {
+            return Err(format!(
+                "model.{model_id}.tool_search = \"server\" is not supported on the Gemini Interactions wire \
+                 (only \"client\" or \"off\")"
+            ));
+        }
         if self != Self::Off
             && matches!(
                 backend,
-                ApiBackend::ChatCompletions
-                    | ApiBackend::GenerateContent
-                    | ApiBackend::Interactions
+                ApiBackend::ChatCompletions | ApiBackend::GenerateContent
             )
         {
             let wire = match backend {
                 ApiBackend::ChatCompletions => "Chat Completions",
                 ApiBackend::GenerateContent => "Gemini generateContent",
-                ApiBackend::Interactions => "Gemini Interactions",
                 _ => "this",
             };
             let mode = match self {
