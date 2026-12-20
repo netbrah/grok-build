@@ -55,6 +55,12 @@ pub enum WebSearchConfig {
         api_backend: Option<UtilityApiBackend>,
         #[serde(default)]
         auth_scheme: UtilityAuthScheme,
+        /// True ONLY when this utility route uses the active xAI session token on a
+        /// session-eligible first-party/proxy `Bearer` endpoint (`B1` / `U4`). When `false`
+        /// (default), runtime `ApiKeyProvider` session refresh is never consulted so
+        /// `x-goog-api-key` and BYOK third-party `Bearer` credentials cannot be clobbered.
+        #[serde(default)]
+        use_session_provider: bool,
         #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
         extra_headers: IndexMap<String, String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,6 +94,7 @@ impl WebSearchConfig {
                 model,
                 api_backend,
                 auth_scheme,
+                use_session_provider,
                 extra_headers,
                 allowed_domains,
                 excluded_domains,
@@ -98,6 +105,7 @@ impl WebSearchConfig {
                 model: model.clone(),
                 api_backend: *api_backend,
                 auth_scheme: *auth_scheme,
+                use_session_provider: *use_session_provider,
                 extra_headers: extra_headers.clone(),
                 alpha_test_key: None,
                 allowed_domains: allowed_domains.clone(),
@@ -127,6 +135,7 @@ mod tests {
             model: "test-web-search-model".to_string(),
             api_backend: Some(UtilityApiBackend::Interactions),
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: headers,
             alpha_test_key: Some("alpha-secret".to_string()),
             allowed_domains: Some(vec!["docs.x.ai".to_string()]),
@@ -140,6 +149,7 @@ mod tests {
                 model,
                 api_backend,
                 auth_scheme,
+                use_session_provider,
                 extra_headers,
                 alpha_test_key,
                 allowed_domains,
@@ -150,6 +160,7 @@ mod tests {
                 assert_eq!(model, "test-web-search-model");
                 assert_eq!(api_backend, Some(UtilityApiBackend::Interactions));
                 assert_eq!(auth_scheme, UtilityAuthScheme::XGoogApiKey);
+                assert!(!use_session_provider);
                 assert_eq!(extra_headers.get("X-Custom").unwrap(), "value");
                 assert!(alpha_test_key.is_none());
                 // Domain filters survive redaction (not secrets).
@@ -168,6 +179,7 @@ mod tests {
             model: "test-web-search-model".to_string(),
             api_backend: Some(UtilityApiBackend::Interactions),
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: None,

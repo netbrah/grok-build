@@ -2370,12 +2370,16 @@ impl MvpAgent {
         };
         let remote_route = self.prepare_web_fetch_sampling_config().and_then(|rcfg| {
             let api_key = rcfg.api_key?;
+            let use_session_provider = rcfg.uses_session_token
+                && rcfg.auth_scheme == xai_grok_sampling_types::AuthScheme::Bearer
+                && crate::util::is_xai_api_bearer_url(&rcfg.base_url);
             Some(WebFetchRemoteRoute {
                 api_key,
                 base_url: rcfg.base_url,
                 model: rcfg.model,
                 api_backend: config::to_utility_api_backend(&rcfg.api_backend),
                 auth_scheme: config::to_utility_auth_scheme(rcfg.auth_scheme),
+                use_session_provider,
                 extra_headers: rcfg.extra_headers,
             })
         });

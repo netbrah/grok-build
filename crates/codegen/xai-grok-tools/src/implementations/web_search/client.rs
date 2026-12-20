@@ -113,10 +113,12 @@ pub(crate) fn apply_utility_auth_header(
 #[derive(Clone)]
 pub struct WebSearchClient {
     http: reqwest::Client,
+    api_key: String,
     base_url: String,
     model: String,
     api_backend: Option<UtilityApiBackend>,
     auth_scheme: UtilityAuthScheme,
+    use_session_provider: bool,
     /// Authoritative domain allowlist from `[toolset.web_search] allowed_domains`. When set it
     /// governs the search and the model's per-call `allowed_domains` is ignored (see
     /// [`Self::resolve_filters`]). Mutually exclusive with `default_excluded_domains`.
@@ -156,6 +158,7 @@ impl WebSearchClient {
             model,
             api_backend,
             auth_scheme,
+            use_session_provider,
             extra_headers,
             alpha_test_key,
             allowed_domains,
@@ -217,10 +220,12 @@ impl WebSearchClient {
         Ok(Self {
             http,
             gemini_http,
+            api_key: api_key.clone(),
             base_url: base_url.clone(),
             model: model.clone(),
             api_backend: *api_backend,
             auth_scheme: *auth_scheme,
+            use_session_provider: *use_session_provider,
             default_allowed_domains: allowed_domains.clone(),
             default_excluded_domains: excluded_domains.clone(),
             api_key_provider,
@@ -308,7 +313,13 @@ impl WebSearchClient {
         self
     }
     async fn current_bearer(&self) -> Option<String> {
+        if self.auth_scheme != UtilityAuthScheme::Bearer || !self.use_session_provider {
+            return None;
+        }
         crate::types::api_key_provider::resolve_bearer(self.api_key_provider.as_ref()).await
+    }
+    fn effective_key_for_401<'a>(&'a self, sent_key: Option<&'a str>) -> Option<&'a str> {
+        sent_key.or_else(|| (!self.api_key.is_empty()).then_some(self.api_key.as_str()))
     }
     fn record_401_attribution(&self, sent_bearer: Option<&str>) {
         crate::attribution::emit_401(
@@ -418,7 +429,7 @@ impl WebSearchClient {
             .map_err(|e| err(format!("{wire_label} request failed: {e}")))?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.record_401_attribution(sent_key.as_deref());
+            self.record_401_attribution(self.effective_key_for_401(sent_key.as_deref()));
             let body = response
                 .text()
                 .await
@@ -490,7 +501,7 @@ impl WebSearchClient {
         })?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.record_401_attribution(sent_bearer.as_deref());
+            self.record_401_attribution(self.effective_key_for_401(sent_bearer.as_deref()));
             let body = response
                 .text()
                 .await
@@ -570,7 +581,7 @@ impl WebSearchClient {
         })?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.record_401_attribution(sent_bearer.as_deref());
+            self.record_401_attribution(self.effective_key_for_401(sent_bearer.as_deref()));
             let body = response
                 .text()
                 .await
@@ -739,6 +750,7 @@ mod tests {
             model: "test-model".to_string(),
             api_backend: None,
             auth_scheme: UtilityAuthScheme::Bearer,
+            use_session_provider: false,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: allowed,
@@ -825,6 +837,7 @@ mod tests {
             model: "custom-enterprise-model".to_string(),
             api_backend: None,
             auth_scheme: UtilityAuthScheme::Bearer,
+            use_session_provider: false,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: None,
@@ -859,6 +872,7 @@ mod tests {
             model: "test-model".to_string(),
             api_backend: None,
             auth_scheme: UtilityAuthScheme::Bearer,
+            use_session_provider: false,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: None,
@@ -890,6 +904,7 @@ mod tests {
             model: "test-model".to_string(),
             api_backend: None,
             auth_scheme: UtilityAuthScheme::Bearer,
+            use_session_provider: false,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: None,
@@ -1158,6 +1173,7 @@ mod tests {
             model: "test-model".to_string(),
             api_backend: None,
             auth_scheme: UtilityAuthScheme::Bearer,
+            use_session_provider: true,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: None,
@@ -1212,6 +1228,7 @@ mod tests {
             model: "test-model".to_string(),
             api_backend: None,
             auth_scheme: UtilityAuthScheme::Bearer,
+            use_session_provider: true,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: None,
@@ -1268,6 +1285,7 @@ mod tests {
             model: G3_MODEL.to_string(),
             api_backend: None,
             auth_scheme: UtilityAuthScheme::Bearer,
+            use_session_provider: false,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: None,
@@ -1353,6 +1371,7 @@ mod tests {
             model: T3_MODEL.to_string(),
             api_backend: Some(UtilityApiBackend::GenerateContent),
             auth_scheme: UtilityAuthScheme::Bearer,
+            use_session_provider: false,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: allowed,
@@ -1437,6 +1456,7 @@ mod tests {
                 model: T3_MODEL.to_owned(),
                 api_backend: Some(UtilityApiBackend::GenerateContent),
                 auth_scheme: UtilityAuthScheme::Bearer,
+                use_session_provider: false,
                 extra_headers: IndexMap::new(),
                 alpha_test_key: None,
                 allowed_domains: None,
@@ -1787,6 +1807,7 @@ mod tests {
                 model: model.to_string(),
                 api_backend: None,
                 auth_scheme: UtilityAuthScheme::Bearer,
+                use_session_provider: false,
                 extra_headers: IndexMap::new(),
                 alpha_test_key: None,
                 allowed_domains: None,
@@ -1857,6 +1878,7 @@ mod tests {
             model: "gemini-3.8-flash".to_string(),
             api_backend: None,
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: None,
@@ -1912,6 +1934,7 @@ mod tests {
             model: "gemini-4-argon".to_string(),
             api_backend: Some(UtilityApiBackend::Interactions),
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: None,
@@ -1954,16 +1977,17 @@ mod tests {
         struct FixedProvider;
         impl crate::types::ApiKeyProvider for FixedProvider {
             fn current_api_key(&self) -> Option<String> {
-                Some("bad-goog-key-1234567890".to_string())
+                Some("xai-session-should-not-attribute".to_string())
             }
         }
         let cb = std::sync::Arc::new(CountingCallback::default());
         let config = WebSearchConfig::Enabled {
-            api_key: "initial".to_string(),
+            api_key: "bad-goog-key-1234567890".to_string(),
             base_url: server.uri(),
             model: "gemini-3.8-flash".to_string(),
             api_backend: Some(UtilityApiBackend::Interactions),
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: None,
@@ -1977,6 +2001,129 @@ mod tests {
         let calls = cb.invocations.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, ToolConsumer::WebSearch);
+        assert_eq!(
+            calls[0].1.as_deref(),
+            Some("y-1234567890"),
+            "formal N1: 401 attribution on static XGoogApiKey must record route api_key suffix"
+        );
+    }
+
+    #[tokio::test]
+    async fn pr_c_r2_b1_web_search_x_goog_api_key_never_clobbered_by_session_provider() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        struct SessionSecretProvider;
+        impl crate::types::api_key_provider::ApiKeyProvider for SessionSecretProvider {
+            fn current_api_key(&self) -> Option<String> {
+                Some("xai-session-secret".to_string())
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions"))
+            .and(header("x-goog-api-key", "google-api-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "inter_b1_ws",
+                "status": "completed",
+                "steps": [
+                    {
+                        "type": "google_search_result",
+                        "result": [{"url": "https://example.org/b1", "title": "B1"}]
+                    },
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": "B1 ok"}]
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let config = WebSearchConfig::Enabled {
+            api_key: "google-api-key".to_string(),
+            base_url: format!("{}/v1beta", server.uri()),
+            model: "gemini-3.8-flash".to_string(),
+            api_backend: Some(UtilityApiBackend::Interactions),
+            auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
+            extra_headers: IndexMap::new(),
+            alpha_test_key: None,
+            allowed_domains: None,
+            excluded_domains: None,
+        };
+        let provider: SharedApiKeyProvider = std::sync::Arc::new(SessionSecretProvider);
+        let client = WebSearchClient::new(&config, Some(provider)).unwrap();
+        let (text, citations) = client
+            .search("b1 test", None)
+            .await
+            .expect("B1: x-goog-api-key must not be clobbered by xAI session provider");
+        assert_eq!(text, "B1 ok");
+        assert_eq!(citations, vec!["https://example.org/b1".to_string()]);
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
+            Some("google-api-key")
+        );
+        assert!(!reqs[0].headers.contains_key("authorization"));
+    }
+
+    #[tokio::test]
+    async fn pr_c_r2_b1_web_search_byok_bearer_never_clobbered_by_session_provider() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        struct SessionSecretProvider;
+        impl crate::types::api_key_provider::ApiKeyProvider for SessionSecretProvider {
+            fn current_api_key(&self) -> Option<String> {
+                Some("xai-session-secret".to_string())
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions"))
+            .and(header("authorization", "Bearer vertex-tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "inter_b1_byok_ws",
+                "status": "completed",
+                "steps": [
+                    {
+                        "type": "google_search_result",
+                        "result": [{"url": "https://example.org/byok", "title": "BYOK"}]
+                    },
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": "BYOK bearer ok"}]
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = WebSearchConfig::Enabled {
+            api_key: "vertex-tok".to_string(),
+            base_url: format!("{}/v1beta", server.uri()),
+            model: "gemini-3.8-flash".to_string(),
+            api_backend: Some(UtilityApiBackend::Interactions),
+            auth_scheme: UtilityAuthScheme::Bearer,
+            use_session_provider: false,
+            extra_headers: IndexMap::new(),
+            alpha_test_key: None,
+            allowed_domains: None,
+            excluded_domains: None,
+        };
+        let provider: SharedApiKeyProvider = std::sync::Arc::new(SessionSecretProvider);
+        let client = WebSearchClient::new(&config, Some(provider)).unwrap();
+        let (text, citations) = client
+            .search("byok bearer test", None)
+            .await
+            .expect("B1: BYOK Bearer must not be clobbered by xAI session provider");
+        assert_eq!(text, "BYOK bearer ok");
+        assert_eq!(citations, vec!["https://example.org/byok".to_string()]);
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer vertex-tok")
+        );
     }
 
     // ── Kernel #8 (`resolve_web_search_route` + `decide_web_search_grounding_outcome`) ──
@@ -2049,6 +2196,9 @@ mod tests {
         }
         if grounding_fn(false, false, true, true) != WebSearchGroundingOutcome::ReturnResults {
             return Err("grounded retry with text rejected");
+        }
+        if grounding_fn(true, true, true, true) != WebSearchGroundingOutcome::ReturnResults {
+            return Err("MAX_TOKENS first attempt with grounded retry rejected");
         }
         Ok(())
     }
