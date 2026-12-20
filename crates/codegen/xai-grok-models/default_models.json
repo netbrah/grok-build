@@ -1,6 +1,7 @@
 {
  "default": "gpt-6.1-terra",
  "web_search": "gemini-3.8-flash",
+ "web_fetch": "gemini-3.8-flash",
  "image_description": "gpt-6.1-terra",
  "session_summary": "gpt-6.1-terra",
  "models": [
@@ -129,7 +130,7 @@
    "model": "gemini-3.1-pro-preview",
    "context_window": 1048576,
    "max_completion_tokens": 65536,
-   "api_backend": "generate_content",
+   "api_backend": "interactions",
    "auth_scheme": "x_goog_api_key",
    "auto_compact_threshold_percent": 80,
    "base_url": "https://generativelanguage.googleapis.com/v1beta",
@@ -184,7 +185,7 @@
    "model": "gemini-3.8-flash",
    "context_window": 1048576,
    "max_completion_tokens": 65536,
-   "api_backend": "generate_content",
+   "api_backend": "interactions",
    "auth_scheme": "x_goog_api_key",
    "auto_compact_threshold_percent": 80,
    "base_url": "https://generativelanguage.googleapis.com/v1beta",
@@ -232,12 +233,13 @@
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
    "supports_search_tool": false,
-   "system_prompt_label": "Gemini 3.8 Flash"
+   "system_prompt_label": "Gemini 3.8 Flash",
+   "tool_search": "client"
   },
   {
    "id": "gemini-4-argon",
    "model": "gemini-4-argon",
-   "api_backend": "generate_content",
+   "api_backend": "interactions",
    "auth_scheme": "x_goog_api_key",
    "auto_compact_threshold_percent": 80,
    "base_url": "https://generativelanguage.googleapis.com/v1beta",
@@ -250,7 +252,7 @@
     500000,
     1048576
    ],
-   "description": "Google Gemini 4 Argon; native generateContent; 1M context, 65K output.",
+   "description": "Google Gemini 4 Argon; native Interactions API (canonicalized to gemini-4-carbon on wire); 1M context, 65K output.",
    "extra_headers": {},
    "max_completion_tokens": 65536,
    "model_family": "google",
@@ -293,7 +295,7 @@
   {
    "id": "gemini-4-carbon",
    "model": "gemini-4-carbon",
-   "api_backend": "generate_content",
+   "api_backend": "interactions",
    "auth_scheme": "x_goog_api_key",
    "auto_compact_threshold_percent": 80,
    "base_url": "https://generativelanguage.googleapis.com/v1beta",
@@ -306,7 +308,7 @@
     500000,
     1048576
    ],
-   "description": "Google Gemini 4 Carbon; native generateContent; 1M context, 65K output.",
+   "description": "Google Gemini 4 Carbon; native Interactions API; 1M context, 65K output.",
    "extra_headers": {},
    "max_completion_tokens": 65536,
    "model_family": "google",
@@ -344,7 +346,71 @@
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
    "supports_search_tool": false,
-   "system_prompt_label": "Gemini 3.8 Flash"
+   "system_prompt_label": "Gemini 3.8 Flash",
+   "tool_search": "client"
+  },
+  {
+   "id": "gemini-helium",
+   "model": "gemini-helium",
+   "api_backend": "interactions",
+   "auth_scheme": "x_goog_api_key",
+   "auto_compact_threshold_percent": 80,
+   "base_url": "https://generativelanguage.googleapis.com/v1beta",
+   "cache_ttl": null,
+   "compaction_at_tokens": true,
+   "compactions_remaining": 1,
+   "context_window": 1048576,
+   "context_windows": [
+    262144,
+    500000,
+    1048576
+   ],
+   "description": "Google Gemini Helium; native Interactions API; 1M context, 65K output.",
+   "extra_headers": {},
+   "max_completion_tokens": 65536,
+   "model_family": "google",
+   "multi_agent_v2": false,
+   "name": "Gemini Helium",
+   "reasoning_effort": "medium",
+   "reasoning_efforts": [
+    {
+     "id": "minimal",
+     "value": "minimal",
+     "label": "Minimal Effort",
+     "default": false
+    },
+    {
+     "id": "low",
+     "value": "low",
+     "label": "Low Effort",
+     "default": false
+    },
+    {
+     "id": "medium",
+     "value": "medium",
+     "label": "Medium Effort",
+     "default": true
+    },
+    {
+     "id": "high",
+     "value": "high",
+     "label": "High Effort",
+     "default": false
+    },
+    {
+     "id": "xhigh",
+     "value": "xhigh",
+     "label": "Extra High Effort",
+     "default": false
+    }
+   ],
+   "server_tools": "code_execution",
+   "strict_responses_input": false,
+   "supports_backend_search": false,
+   "supports_reasoning_effort": true,
+   "supports_search_tool": false,
+   "system_prompt_label": "Gemini Helium",
+   "tool_search": "client"
   },
   {
    "id": "gpt-6-luna",

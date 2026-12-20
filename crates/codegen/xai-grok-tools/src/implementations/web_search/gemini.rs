@@ -10,9 +10,12 @@
 //! 2026-09-30 live probe (SDD §9) in their `{probed_at, error, headers,
 //! http_status, body}` envelope; parser tests read `.body`.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use url::Url;
 
 /// Per-attempt connect timeout (SDD §4.1, cf M6), mirroring web_fetch/http.rs.
 pub const CONNECT_TIMEOUT_SECS: u64 = 10;
@@ -108,6 +111,68 @@ impl GeminiUtilityRequest {
         }
         body
     }
+
+    /// The stateless `/v1beta/interactions` request body (`I1`, `I3`):
+    /// `store: false`, no `previous_interaction_id`, post-2026-06-08 `Step[]` `input`,
+    /// canonicalized model slug (`gemini-4-argon` -> `gemini-4-carbon`), and
+    /// `{"type": "google_search"}` or `{"type": "url_context"}`.
+    pub fn interactions_body(&self) -> Value {
+        let tool: Value = match self.tool_kind {
+            GeminiToolKind::GoogleSearch => json!({"type": "google_search"}),
+            GeminiToolKind::UrlContext => json!({"type": "url_context"}),
+        };
+        let model = canonical_utility_interactions_model_slug(&self.model);
+        let mut body = json!({
+            "model": model.as_ref(),
+            "store": false,
+            "input": [{
+                "type": "user_input",
+                "content": [{
+                    "type": "text",
+                    "text": self.prompt,
+                }],
+            }],
+            "tools": [tool],
+            "generation_config": {
+                "max_output_tokens": self.max_output_tokens,
+                "temperature": self.temperature,
+            },
+        });
+        if let Some(instruction) = &self.system_instruction {
+            body["system_instruction"] = json!(instruction);
+        }
+        body
+    }
+}
+
+/// Canonical model slug for `/v1beta/interactions` utility calls (`I3` `NoDeprecatedArgon`).
+/// Aliases deprecated `gemini-4-argon` (and suffixed variants) to `gemini-4-carbon`,
+/// preserving any `models/` prefix.
+pub fn canonical_utility_interactions_model_slug(model_slug: &str) -> Cow<'_, str> {
+    let trimmed = model_slug.trim();
+    let (prefix, leaf) = match trimmed.rsplit_once('/') {
+        Some((p, l)) => (Some(p), l),
+        None => (None, trimmed),
+    };
+    let lower = leaf.to_ascii_lowercase();
+    if lower == "gemini-4-argon" || lower.starts_with("gemini-4-argon-") {
+        let suffix = leaf.get("gemini-4-argon".len()..).unwrap_or_default();
+        let replacement = format!("gemini-4-carbon{suffix}");
+        return match prefix {
+            Some(p) => Cow::Owned(format!("{p}/{replacement}")),
+            None => Cow::Owned(replacement),
+        };
+    }
+    Cow::Borrowed(trimmed)
+}
+
+/// Outcome of parsing a Gemini `url_context` utility response (`web_fetch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlContextParseOutcome {
+    /// Successfully retrieved and grounded page text.
+    Content(String),
+    /// Unretrievable, paywalled, unsafe, binary, empty, or failed status -> local fallback (`U11`).
+    PaywallOrUnsupported,
 }
 
 /// One `groundingMetadata.groundingChunks[].web` entry (SDD §4.2).
@@ -186,6 +251,248 @@ impl GeminiUtilityResult {
             finish_reason,
             chunks,
         })
+    }
+
+    /// Parse a post-2026-06-08 `/v1beta/interactions` response body for `google_search`.
+    ///
+    /// Extracts text from `model_output` steps and grounding chunks from both
+    /// `url_citation` annotations on `model_output` text blocks and any URL-bearing
+    /// entries inside `google_search_result` steps. Returns `None` on missing `steps`,
+    /// `status == "failed"`, or an error payload so callers never surface false-green results.
+    pub fn parse_interactions(value: &Value) -> Option<Self> {
+        if value.get("error").is_some_and(|e| !e.is_null()) {
+            return None;
+        }
+        let status = value
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if status.eq_ignore_ascii_case("failed") {
+            return None;
+        }
+        let steps = value.get("steps")?.as_array()?;
+        let mut texts: Vec<String> = Vec::new();
+        let mut chunks: Vec<GroundingChunk> = Vec::new();
+        let mut seen_uris: HashSet<String> = HashSet::new();
+
+        let mut push_chunk = |uri: String, title: String, domain: Option<String>| {
+            let trimmed = uri.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if seen_uris.insert(trimmed.to_owned()) {
+                let derived_domain = domain.or_else(|| {
+                    Url::parse(trimmed)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_owned))
+                });
+                chunks.push(GroundingChunk {
+                    uri: trimmed.to_owned(),
+                    title,
+                    domain: derived_domain,
+                });
+            }
+        };
+
+        for step in steps {
+            let step_type = step.get("type").and_then(Value::as_str).unwrap_or_default();
+            match step_type {
+                "model_output" => {
+                    if let Some(contents) = step.get("content").and_then(Value::as_array) {
+                        for item in contents {
+                            if item.get("type").and_then(Value::as_str) == Some("text") {
+                                if let Some(t) = item.get("text").and_then(Value::as_str)
+                                    && !t.is_empty()
+                                {
+                                    texts.push(t.to_owned());
+                                }
+                                if let Some(anns) =
+                                    item.get("annotations").and_then(Value::as_array)
+                                {
+                                    for ann in anns {
+                                        if ann.get("type").and_then(Value::as_str)
+                                            == Some("url_citation")
+                                        {
+                                            let uri = ann
+                                                .get("url")
+                                                .or_else(|| ann.get("uri"))
+                                                .and_then(Value::as_str)
+                                                .unwrap_or_default()
+                                                .to_owned();
+                                            let title = ann
+                                                .get("title")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or_default()
+                                                .to_owned();
+                                            let domain = ann
+                                                .get("domain")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_owned);
+                                            push_chunk(uri, title, domain);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "google_search_result" => {
+                    if step.get("is_error").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    if let Some(results) = step.get("result").and_then(Value::as_array) {
+                        for entry in results {
+                            let uri = entry
+                                .get("url")
+                                .or_else(|| entry.get("uri"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            if !uri.trim().is_empty() {
+                                let title = entry
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let domain = entry
+                                    .get("domain")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                                push_chunk(uri, title, domain);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let finish_reason = if status.eq_ignore_ascii_case("incomplete") {
+            "MAX_TOKENS".to_owned()
+        } else {
+            status.to_owned()
+        };
+
+        Some(Self {
+            text: texts.join("\n"),
+            finish_reason,
+            chunks,
+        })
+    }
+}
+
+/// Parse a `/v1beta/interactions` response for `web_fetch` `url_context`.
+///
+/// Requires at least one `url_context_result` step with `status == "success"` (and no
+/// `is_error`, `"paywall"`, `"error"`, or `"unsafe"` entries) plus non-empty `model_output`
+/// text; otherwise returns [`UrlContextParseOutcome::PaywallOrUnsupported`] so the caller
+/// falls back cleanly to local `reqwest`+`htmd` (`U11`).
+pub fn parse_interactions_url_context(value: &Value) -> UrlContextParseOutcome {
+    if value.get("error").is_some_and(|e| !e.is_null()) {
+        return UrlContextParseOutcome::PaywallOrUnsupported;
+    }
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if status.eq_ignore_ascii_case("failed") {
+        return UrlContextParseOutcome::PaywallOrUnsupported;
+    }
+    let Some(steps) = value.get("steps").and_then(Value::as_array) else {
+        return UrlContextParseOutcome::PaywallOrUnsupported;
+    };
+
+    let mut saw_success = false;
+    let mut texts: Vec<String> = Vec::new();
+
+    for step in steps {
+        let step_type = step.get("type").and_then(Value::as_str).unwrap_or_default();
+        match step_type {
+            "url_context_result" => {
+                if step.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    return UrlContextParseOutcome::PaywallOrUnsupported;
+                }
+                let Some(results) = step.get("result").and_then(Value::as_array) else {
+                    return UrlContextParseOutcome::PaywallOrUnsupported;
+                };
+                for entry in results {
+                    let st = entry
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if st.eq_ignore_ascii_case("success") {
+                        saw_success = true;
+                    } else {
+                        return UrlContextParseOutcome::PaywallOrUnsupported;
+                    }
+                }
+            }
+            "model_output" => {
+                if let Some(contents) = step.get("content").and_then(Value::as_array) {
+                    for item in contents {
+                        if item.get("type").and_then(Value::as_str) == Some("text")
+                            && let Some(t) = item.get("text").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            texts.push(t.to_owned());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let joined = texts.join("\n");
+    if !saw_success || joined.trim().is_empty() {
+        return UrlContextParseOutcome::PaywallOrUnsupported;
+    }
+    UrlContextParseOutcome::Content(joined)
+}
+
+/// Parse a `:generateContent` response for `web_fetch` `urlContext`.
+pub fn parse_generate_content_url_context(value: &Value) -> UrlContextParseOutcome {
+    let Some(parsed) = GeminiUtilityResult::parse(value) else {
+        return UrlContextParseOutcome::PaywallOrUnsupported;
+    };
+    if parsed.text.trim().is_empty() {
+        return UrlContextParseOutcome::PaywallOrUnsupported;
+    }
+    if let Some(meta) = value
+        .pointer("/candidates/0/urlContextMetadata/urlMetadata")
+        .and_then(Value::as_array)
+    {
+        let mut saw_success = false;
+        for entry in meta {
+            let st = entry
+                .get("urlRetrievalStatus")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if st == "URL_RETRIEVAL_STATUS_SUCCESS" {
+                saw_success = true;
+            } else {
+                return UrlContextParseOutcome::PaywallOrUnsupported;
+            }
+        }
+        if !saw_success {
+            return UrlContextParseOutcome::PaywallOrUnsupported;
+        }
+    } else if !parsed.grounded() {
+        return UrlContextParseOutcome::PaywallOrUnsupported;
+    }
+    UrlContextParseOutcome::Content(parsed.text)
+}
+
+/// Resolve the `/v1beta/interactions` endpoint URL from a configured `base_url`.
+///
+/// Vertex AI project/location bases append `/interactions` directly; Gemini Developer API
+/// and proxy bases normalize through [`url_root`] and append `/v1beta/interactions`.
+pub fn interactions_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    if trimmed.contains("/projects/") && trimmed.contains("/locations/") {
+        format!("{trimmed}/interactions")
+    } else {
+        format!("{}/v1beta/interactions", url_root(trimmed))
     }
 }
 

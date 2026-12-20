@@ -514,7 +514,7 @@ pub(crate) async fn spawn_session_actor(
             (handle, dummy_rx, deny_read_globs)
         } else {
             let web_fetch_allowed_domains = match &web_fetch_config {
-                WebFetchConfig::Enabled { params } => params.allowed_domains(),
+                WebFetchConfig::Enabled { params, .. } => params.allowed_domains(),
                 WebFetchConfig::Disabled => vec![],
             };
             let project_trusted = if prefetch.scan().is_gathered() {
@@ -691,6 +691,8 @@ pub(crate) async fn spawn_session_actor(
                 api_key,
                 base_url: cfg.base_url,
                 model: cfg.model,
+                api_backend: Some(crate::agent::config::to_utility_api_backend(&cfg.api_backend)),
+                auth_scheme: crate::agent::config::to_utility_auth_scheme(cfg.auth_scheme),
                 extra_headers: cfg.extra_headers,
                 alpha_test_key: credentials.alpha_test_key.clone(),
                 allowed_domains: web_search_domains

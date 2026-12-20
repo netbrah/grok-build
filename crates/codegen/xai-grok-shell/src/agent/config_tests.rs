@@ -458,11 +458,54 @@ fn hidden_default_web_search_resolution_is_explicit_and_responses_only() {
     .expect("hidden default web search model should resolve");
     assert_eq!(resolved.model, crate::models::default_web_search_model());
     assert_eq!(resolved.base_url, endpoints.proxy_url());
-    assert_eq!(resolved.api_backend, ApiBackend::Responses);
+    // U2 (`GeminiWireRoutingLegal`): Gemini hidden default must route to Interactions,
+    // never fall into legacy Responses.
+    let expected_backend = if resolved.model.to_ascii_lowercase().starts_with("gemini") {
+        ApiBackend::Interactions
+    } else {
+        ApiBackend::Responses
+    };
+    assert_eq!(resolved.api_backend, expected_backend);
     assert_eq!(
         resolved.api_key.as_deref(),
         Some("session-token"),
         "hidden default should still use normal credential resolution"
+    );
+}
+
+#[test]
+fn resolve_web_fetch_sampling_config_requires_gemini_catalog_row_and_credentials() {
+    let cfg = Config::default();
+    let models = resolve_model_list(&cfg, None);
+    // Absent or local sentinel cleanly returns None (local reqwest+htmd).
+    assert!(resolve_web_fetch_sampling_config(None, &models, Some("tok"), false, None, None).is_none());
+    assert!(resolve_web_fetch_sampling_config(Some(""), &models, Some("tok"), false, None, None).is_none());
+    assert!(resolve_web_fetch_sampling_config(Some("local"), &models, Some("tok"), false, None, None).is_none());
+    // Non-Gemini model returns None (never routes non-Gemini to Google url_context).
+    assert!(resolve_web_fetch_sampling_config(Some("gpt-6.1-terra"), &models, Some("tok"), false, None, None).is_none());
+    // Missing model returns None (no hidden fallback).
+    assert!(resolve_web_fetch_sampling_config(Some("gemini-nonexistent"), &models, Some("tok"), false, None, None).is_none());
+    // Gemini catalog row with credentials resolves to Interactions + XGoogApiKey.
+    let resolved = resolve_web_fetch_sampling_config(
+        Some("gemini-3.8-flash"),
+        &models,
+        Some("goog-session-key"),
+        false,
+        None,
+        None,
+    )
+    .expect("gemini-3.8-flash should resolve for web_fetch");
+    assert_eq!(resolved.model, "gemini-3.8-flash");
+    assert_eq!(resolved.api_backend, ApiBackend::Interactions);
+    assert_eq!(
+        resolved.auth_scheme,
+        xai_grok_sampling_types::AuthScheme::XGoogApiKey
+    );
+    assert_eq!(resolved.api_key.as_deref(), Some("goog-session-key"));
+    // Missing credentials returns None -> falls back to local reqwest+htmd.
+    assert!(
+        resolve_web_fetch_sampling_config(Some("gemini-3.8-flash"), &models, None, false, None, None)
+            .is_none()
     );
 }
 #[test]

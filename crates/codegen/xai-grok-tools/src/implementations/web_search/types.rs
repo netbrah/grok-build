@@ -1,5 +1,43 @@
 use indexmap::IndexMap;
 
+/// Wire backend for Gemini-capable utility tools (`web_search`, `web_fetch`).
+/// Mirrors `xai_grok_sampling_types::ApiBackend` without coupling `xai-grok-tools`
+/// to `xai-grok-sampling-types`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UtilityApiBackend {
+    ChatCompletions,
+    Responses,
+    Messages,
+    GenerateContent,
+    Interactions,
+}
+
+/// Authentication header scheme for utility tool requests.
+/// Mirrors `xai_grok_sampling_types::AuthScheme`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UtilityAuthScheme {
+    /// `Authorization: Bearer <token>` (default; proxy and Vertex OAuth).
+    #[default]
+    Bearer,
+    /// `x-api-key: <key>`.
+    XApiKey,
+    /// `x-goog-api-key: <key>` (Google Gemini Developer API).
+    XGoogApiKey,
+}
+
+impl UtilityAuthScheme {
+    /// Header name for key-style schemes (`x-api-key`, `x-goog-api-key`), or `None` for `Bearer`.
+    pub const fn key_header_name(self) -> Option<&'static str> {
+        match self {
+            Self::Bearer => None,
+            Self::XApiKey => Some("x-api-key"),
+            Self::XGoogApiKey => Some("x-goog-api-key"),
+        }
+    }
+}
+
 /// Configuration for the web search tool. Use `Disabled` when no API key is available or web search should be turned off. The `Enabled` variant
 /// is inherently large (credentials, headers, domain filters) while `Disabled` is empty, but this config is built once per session and never
 /// stored in bulk collections, so boxing would add indirection for no real benefit.
@@ -13,6 +51,10 @@ pub enum WebSearchConfig {
         api_key: String,
         base_url: String,
         model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_backend: Option<UtilityApiBackend>,
+        #[serde(default)]
+        auth_scheme: UtilityAuthScheme,
         #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
         extra_headers: IndexMap<String, String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,6 +86,8 @@ impl WebSearchConfig {
             Self::Enabled {
                 base_url,
                 model,
+                api_backend,
+                auth_scheme,
                 extra_headers,
                 allowed_domains,
                 excluded_domains,
@@ -52,6 +96,8 @@ impl WebSearchConfig {
                 api_key: "***REDACTED***".to_string(),
                 base_url: base_url.clone(),
                 model: model.clone(),
+                api_backend: *api_backend,
+                auth_scheme: *auth_scheme,
                 extra_headers: extra_headers.clone(),
                 alpha_test_key: None,
                 allowed_domains: allowed_domains.clone(),
@@ -79,6 +125,8 @@ mod tests {
             api_key: "secret-key-12345".to_string(),
             base_url: "https://api.x.ai/v1".to_string(),
             model: "test-web-search-model".to_string(),
+            api_backend: Some(UtilityApiBackend::Interactions),
+            auth_scheme: UtilityAuthScheme::XGoogApiKey,
             extra_headers: headers,
             alpha_test_key: Some("alpha-secret".to_string()),
             allowed_domains: Some(vec!["docs.x.ai".to_string()]),
@@ -90,6 +138,8 @@ mod tests {
                 api_key,
                 base_url,
                 model,
+                api_backend,
+                auth_scheme,
                 extra_headers,
                 alpha_test_key,
                 allowed_domains,
@@ -98,6 +148,8 @@ mod tests {
                 assert_eq!(api_key, "***REDACTED***");
                 assert_eq!(base_url, "https://api.x.ai/v1");
                 assert_eq!(model, "test-web-search-model");
+                assert_eq!(api_backend, Some(UtilityApiBackend::Interactions));
+                assert_eq!(auth_scheme, UtilityAuthScheme::XGoogApiKey);
                 assert_eq!(extra_headers.get("X-Custom").unwrap(), "value");
                 assert!(alpha_test_key.is_none());
                 // Domain filters survive redaction (not secrets).
@@ -114,6 +166,8 @@ mod tests {
             api_key: "key".to_string(),
             base_url: "https://api.x.ai/v1".to_string(),
             model: "test-web-search-model".to_string(),
+            api_backend: Some(UtilityApiBackend::Interactions),
+            auth_scheme: UtilityAuthScheme::XGoogApiKey,
             extra_headers: IndexMap::new(),
             alpha_test_key: None,
             allowed_domains: None,
@@ -122,6 +176,17 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         let parsed: WebSearchConfig = serde_json::from_str(&json).unwrap();
         assert!(parsed.is_enabled());
+        match parsed {
+            WebSearchConfig::Enabled {
+                api_backend,
+                auth_scheme,
+                ..
+            } => {
+                assert_eq!(api_backend, Some(UtilityApiBackend::Interactions));
+                assert_eq!(auth_scheme, UtilityAuthScheme::XGoogApiKey);
+            }
+            _ => panic!("Expected Enabled variant"),
+        }
     }
 
     #[test]
@@ -134,5 +199,16 @@ mod tests {
         }"#;
         let config: WebSearchConfig = serde_json::from_str(json).unwrap();
         assert!(config.is_enabled());
+        match config {
+            WebSearchConfig::Enabled {
+                api_backend,
+                auth_scheme,
+                ..
+            } => {
+                assert_eq!(api_backend, None);
+                assert_eq!(auth_scheme, UtilityAuthScheme::Bearer);
+            }
+            _ => panic!("Expected Enabled variant"),
+        }
     }
 }
