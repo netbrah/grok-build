@@ -1063,7 +1063,11 @@ async fn run_one_attempt(
             .into()
         }
         ApiBackend::Interactions => {
-            let model = client.generate_content_model(request.model.as_deref());
+            let raw_model = client.generate_content_model(request.model.as_deref());
+            let model = xai_grok_sampling_types::conversation::canonical_interactions_model_slug(
+                &raw_model,
+            )
+            .into_owned();
             let (raw, metadata) = match client.conversation_stream_interactions(request).await {
                 Ok(pair) => pair,
                 Err(e) => return AttemptOutcome::InitFailed { error: e }.into(),
@@ -3426,6 +3430,7 @@ mod tests {
                         status: None,
                     },
                     mint_tag: None,
+                    source_backend: None,
                 }),
                 t::ConversationItem::BackendToolCall(t::BackendToolCallItem {
                     kind: t::BackendToolKind::WebSearch(web_search),
@@ -4004,6 +4009,7 @@ mod enc_boundary_mf6_tests {
                         status: None,
                     },
                     mint_tag: Some("East US 2".to_string()),
+                    source_backend: None,
                 }),
                 t::ConversationItem::assistant("a1"),
                 t::ConversationItem::Reasoning(t::ReasoningItemStore {
@@ -4017,6 +4023,7 @@ mod enc_boundary_mf6_tests {
                         status: None,
                     },
                     mint_tag: None,
+                    source_backend: None,
                 }),
                 t::ConversationItem::BackendToolCall(t::BackendToolCallItem {
                     kind: t::BackendToolKind::CodexRawInput(t::CodexRawInputItem {
