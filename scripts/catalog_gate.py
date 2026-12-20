@@ -167,12 +167,24 @@ REQUIRED_FIELDS = [
 # kills the manual copy the ZC-RECON-MASTERSCHEMA-1 census flagged).
 # The api_backend values the gate wire-cross-checks (the schema enum);
 # unknown values fall through to the schema validator.
-API_BACKENDS = ["responses", "messages", "chat_completions"]
+API_BACKENDS = [
+    "responses",
+    "messages",
+    "chat_completions",
+    "generate_content",
+    "interactions",
+]
 # Documented cache TTL tiers (the schema's cache_ttl description: "5m"
 # or "1h"); null = no TTL override.
 CACHE_TTL_TIERS = ["5m", "1h"]
 # The upstream default_models.json role pins (canonical artifact order).
-ROLE_PIN_KEYS = ("default", "web_search", "image_description", "session_summary")
+ROLE_PIN_KEYS = (
+    "default",
+    "web_search",
+    "web_fetch",
+    "image_description",
+    "session_summary",
+)
 # The gate bakes IN PLACE into the file the seed path already reads (D1).
 DEFAULT_OUT_NAME = "default_models.json"
 # v4: the drift report bakes next to the artifact (committed with every
@@ -278,7 +290,7 @@ def _is_uint(value, lo, hi):
 
 def _slug_family(slug):
     """Python mirror of catalog_wire.rs `catalog_family` (case-insensitive
-    slug prefixes): xai / openai / anthropic / other."""
+    slug prefixes): xai / openai / anthropic / google / other."""
     mid = slug.lower()
     if mid.startswith("grok"):
         return "xai"
@@ -287,6 +299,8 @@ def _slug_family(slug):
         return "openai"
     if mid.startswith("claude"):
         return "anthropic"
+    if mid.startswith("gemini"):
+        return "google"
     return "other"
 
 
@@ -609,6 +623,10 @@ def _wire_problems(mid, entry):
     if family == "anthropic" and backend not in ("chat_completions", "messages"):
         return [f"api_backend must be 'chat_completions' or 'messages' "
                 f"for a claude* slug (got '{backend}')"]
+    if family == "google" and backend not in (
+            "chat_completions", "generate_content", "interactions"):
+        return [f"api_backend must be 'chat_completions', 'generate_content', "
+                f"or 'interactions' for a gemini* slug (got '{backend}')"]
     return []
 
 
@@ -1084,10 +1102,17 @@ def build_drift_report(generated_path, overlay_path, schema_path, digest_path,
                     "captured_at": digest_captured_at}
                    if digest_path is not None else None),
     }
+    home = os.path.expanduser("~")
+
+    def _portable_path(p):
+        if isinstance(p, str) and home and p.startswith(home + os.sep):
+            return "~" + p[len(home):]
+        return p
+
     if digest_path:
         effort_advisory = {
             "status": "ok",
-            "source": digest_path,
+            "source": _portable_path(digest_path),
             "skip_reason": None,
             "advisories": advisories,
         }
@@ -1098,7 +1123,7 @@ def build_drift_report(generated_path, overlay_path, schema_path, digest_path,
             "skip_reason": ("catalog-digest.json not found (searched the "
                             "documented candidate paths) — effort advisory "
                             "skipped; the bake proceeds without it"),
-            "searched": _digest_candidates(),
+            "searched": [_portable_path(p) for p in _digest_candidates()],
             "advisories": [],
         }
     return {

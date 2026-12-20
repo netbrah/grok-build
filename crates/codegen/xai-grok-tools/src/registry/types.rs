@@ -1165,10 +1165,17 @@ impl ToolRegistryBuilder {
                 }
             }
         }
-        if let crate::implementations::grok_build::web_fetch::WebFetchConfig::Enabled { params } =
-            &ctx.web_fetch_config
+        if let crate::implementations::grok_build::web_fetch::WebFetchConfig::Enabled {
+            params,
+            remote_route,
+        } = &ctx.web_fetch_config
         {
-            match crate::implementations::grok_build::web_fetch::WebFetchClient::new(params) {
+            match crate::implementations::grok_build::web_fetch::WebFetchClient::new_with_remote(
+                params,
+                remote_route.clone(),
+                ctx.api_key_provider.clone(),
+                ctx.attribution_callback.clone(),
+            ) {
                 Ok(client) => {
                     resources.insert(client);
                 }

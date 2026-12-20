@@ -197,6 +197,11 @@ pub struct SamplerConfig {
     /// (the config layer hard-refuses a pairing violation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_toolset_server: Option<String>,
+    /// True only when this sampler's credential came from the active xAI IdP
+    /// session (`AuthType::SessionToken`) rather than a model-owned key/provider
+    /// or ambient API key. Skipped by serde/JsonSchema so config schema is unchanged.
+    #[serde(skip)]
+    pub uses_session_token: bool,
 }
 
 impl Default for SamplerConfig {
@@ -253,6 +258,7 @@ impl Default for SamplerConfig {
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
+            uses_session_token: false,
         }
     }
 }

@@ -452,16 +452,28 @@ impl SessionContextFactory for WorkspaceSessionContextFactory {
         use xai_grok_tools::implementations::grok_build::app_builder::AppBuilderDeployerConfig;
         use xai_grok_tools::implementations::grok_build::image_gen::ImageGenConfig;
         use xai_grok_tools::implementations::grok_build::video_gen::VideoGenConfig;
-        use xai_grok_tools::implementations::web_search::WebSearchConfig;
+        use xai_grok_tools::implementations::web_search::{
+            UtilityApiBackend, UtilityAuthScheme, WebSearchConfig,
+        };
         let fs = Arc::new(xai_grok_tools::computer::local::LocalFs)
             as Arc<dyn xai_grok_tools::computer::types::AsyncFileSystem>;
         let notification_handle = xai_grok_tools::notification::ToolNotificationHandle::noop();
+        let mut web_fetch_remote_creds: Option<(String, String, indexmap::IndexMap<String, String>)> =
+            None;
         let (image_gen_config, video_gen_config, web_search_config, app_builder_deployer_config) =
             if let (Some(auth), Some(url)) = (&self.auth, &self.api_base_url) {
                 let cred = auth.current();
                 match cred {
                     xai_computer_hub_sdk::AuthCredential::Bearer { token, .. } => {
                         let headers = build_proxy_headers(url);
+                        web_fetch_remote_creds =
+                            Some((token.clone(), url.clone(), headers.clone()));
+                        let ws_model = default_web_search_model();
+                        let ws_backend = if ws_model.to_ascii_lowercase().starts_with("gemini") {
+                            Some(UtilityApiBackend::Interactions)
+                        } else {
+                            None
+                        };
                         (
                             ImageGenConfig::Enabled {
                                 api_key: Some(token.clone()),
@@ -484,7 +496,10 @@ impl SessionContextFactory for WorkspaceSessionContextFactory {
                             WebSearchConfig::Enabled {
                                 api_key: token,
                                 base_url: url.clone(),
-                                model: default_web_search_model(),
+                                model: ws_model,
+                                api_backend: ws_backend,
+                                auth_scheme: UtilityAuthScheme::Bearer,
+                                use_session_provider: true,
                                 extra_headers: headers,
                                 alpha_test_key: None,
                                 allowed_domains: None,
@@ -522,7 +537,7 @@ impl SessionContextFactory for WorkspaceSessionContextFactory {
             state_path: self.resolve_state_path(session_id),
             memory_backend: None,
             web_search_config,
-            web_fetch_config: build_web_fetch_config(),
+            web_fetch_config: build_web_fetch_config(web_fetch_remote_creds),
             lsp: None,
             image_gen_config,
             video_gen_config,
@@ -578,9 +593,16 @@ fn build_proxy_headers(base_url: &str) -> indexmap::IndexMap<String, String> {
     headers
 }
 /// Enabled with default params unless `GROK_DISABLE_WEB_FETCH=1` is set.
-fn build_web_fetch_config() -> xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig
-{
-    use xai_grok_tools::implementations::grok_build::web_fetch::{WebFetchConfig, WebFetchParams};
+/// When `GROK_WEB_FETCH_MODEL` is set to a Gemini model and workspace bearer credentials + base URL
+/// are present, attaches a `WebFetchRemoteRoute` on `/v1beta/interactions`; otherwise stays pure
+/// local `reqwest`+`htmd`.
+fn build_web_fetch_config(
+    remote_creds: Option<(String, String, indexmap::IndexMap<String, String>)>,
+) -> xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig {
+    use xai_grok_tools::implementations::grok_build::web_fetch::{
+        WebFetchConfig, WebFetchParams, WebFetchRemoteRoute,
+    };
+    use xai_grok_tools::implementations::web_search::{UtilityApiBackend, UtilityAuthScheme};
     if std::env::var("GROK_DISABLE_WEB_FETCH").is_ok_and(|v| v == "1" || v == "true") {
         return WebFetchConfig::Disabled;
     }
@@ -591,7 +613,26 @@ fn build_web_fetch_config() -> xai_grok_tools::implementations::grok_build::web_
     if xai_grok_config::env_bool("GROK_WEB_FETCH_ALLOW_LOCAL") == Some(true) {
         params.allow_local = Some(true);
     }
-    WebFetchConfig::Enabled { params }
+    let remote_route = std::env::var("GROK_WEB_FETCH_MODEL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("local"))
+        .filter(|m| m.to_ascii_lowercase().starts_with("gemini"))
+        .and_then(|model| {
+            remote_creds.map(|(api_key, base_url, extra_headers)| WebFetchRemoteRoute {
+                api_key,
+                base_url,
+                model,
+                api_backend: UtilityApiBackend::Interactions,
+                auth_scheme: UtilityAuthScheme::Bearer,
+                use_session_provider: true,
+                extra_headers,
+            })
+        });
+    WebFetchConfig::Enabled {
+        params,
+        remote_route,
+    }
 }
 fn default_web_search_model() -> String {
     std::env::var("GROK_WEB_SEARCH_MODEL").unwrap_or_else(|_| "grok-4.5".to_string())

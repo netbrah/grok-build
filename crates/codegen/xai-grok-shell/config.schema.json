@@ -3036,6 +3036,13 @@
             "null"
           ]
         },
+        "web_fetch": {
+          "description": "Optional Google `url_context` model pin for `web_fetch` (set to `\"\"` or `\"local\"` to force local `reqwest`+`htmd`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "web_search": {
           "type": [
             "string",

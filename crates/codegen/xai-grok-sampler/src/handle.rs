@@ -279,6 +279,7 @@ mod tests {
             top_p: Some(0.75),
             api_backend: ApiBackend::Messages,
             auth_scheme: AuthScheme::XApiKey,
+            uses_session_token: false,
             extra_headers: [("x-u2-header".into(), "a-header".into())].into(),
             extra_response_includes: vec!["reasoning.encrypted_content".into()],
             query_params: [("u2-query".into(), "a-query".into())].into(),

@@ -1663,6 +1663,7 @@ impl SessionActor {
             top_p: cfg.top_p,
             api_backend: cfg.api_backend,
             auth_scheme,
+            uses_session_token: use_bearer_resolver,
             request_compression,
             extra_headers,
             conversation_group_id: cfg.conversation_group_id,
