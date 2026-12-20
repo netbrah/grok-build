@@ -507,7 +507,7 @@ pub(crate) fn production_native_replay_domain(
             ),
             "/responses",
         ),
-        ApiBackend::ChatCompletions | ApiBackend::GenerateContent => return None,
+        ApiBackend::ChatCompletions | ApiBackend::GenerateContent | ApiBackend::Interactions => return None,
     };
     let domain = NativeReplayDomain {
         backend: config.api_backend.clone(),

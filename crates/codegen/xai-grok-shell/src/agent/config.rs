@@ -5646,7 +5646,7 @@ impl ConfigModelOverride {
         } else if !entry.info.supports_reasoning_effort
             && matches!(
                 entry.info.api_backend,
-                ApiBackend::Messages | ApiBackend::GenerateContent
+                ApiBackend::Messages | ApiBackend::GenerateContent | ApiBackend::Interactions
             )
         {
             entry.info.supports_reasoning_effort = true;
@@ -7005,6 +7005,10 @@ fn resolve_server_tool_slugs(model_name: &str, raw: &str, backend: &ApiBackend) 
         .filter_map(|token| {
             let canonical = match backend {
                 ApiBackend::GenerateContent => (token == "code_execution").then_some(token),
+                ApiBackend::Interactions => {
+                    matches!(token, "code_execution" | "google_search" | "url_context")
+                        .then_some(token)
+                }
                 ApiBackend::Messages | ApiBackend::Responses | ApiBackend::ChatCompletions => {
                     canonical_server_tool_slug(token)
                 }
@@ -7075,6 +7079,7 @@ fn tool_search_variants_error(
         ApiBackend::Responses => "responses",
         ApiBackend::ChatCompletions => "chat_completions",
         ApiBackend::GenerateContent => "generate_content",
+        ApiBackend::Interactions => "interactions",
     };
     Some(format!(
         "model.{model_id}.tool_search_variants requires api_backend = \"messages\" with \

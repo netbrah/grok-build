@@ -17,6 +17,7 @@ pub mod conversation;
 pub mod doom_loop;
 pub mod error;
 pub mod gemini;
+pub mod interactions;
 pub mod messages;
 pub mod messages_model;
 pub mod provider_error;

@@ -73,6 +73,11 @@
           "const": "generate_content",
           "description": "Use the Google Gemini `generateContent` API natively (`models/{model}:streamGenerateContent?alt=sse` under the configured `base_url`; the Gemini Developer API and Vertex AI share the shape). Opt-in only: no slug inference routes here, so existing Gemini rows served through OpenAI-compatible proxies keep their wire.",
           "type": "string"
+        },
+        {
+          "const": "interactions",
+          "description": "Use the Google Gemini Interactions API natively (`/v1beta/interactions`, stateless `Step[]` replay with `store: false` and no `previous_interaction_id`). Opt-in only: no slug inference routes here.",
+          "type": "string"
         }
       ]
     },

@@ -911,14 +911,14 @@ pub(crate) fn parse_remote_model_value(
         .or_else(|| meta.and_then(|m| get_string(m, "agentType")))
         .or_else(|| meta.and_then(|m| get_string(m, "agent_type")))
         .unwrap_or_else(crate::agent::config::default_agent_type);
+    // Parse an explicit remote-feed `api_backend` (`responses`, `chat_completions`,
+    // `messages`, `generate_content`, `interactions`). Unknown values stay `None`
+    // so caller fallback / donor backend resolution continues to apply.
     let feed_api_backend = get_string(obj, "apiBackend")
         .or_else(|| get_string(obj, "api_backend"))
-        .and_then(|s| match s.as_str() {
-            "responses" => Some(crate::sampling::ApiBackend::Responses),
-            "chat_completions" => Some(crate::sampling::ApiBackend::ChatCompletions),
-            "messages" => Some(crate::sampling::ApiBackend::Messages),
-            "generate_content" => Some(crate::sampling::ApiBackend::GenerateContent),
-            _ => None,
+        .and_then(|s| {
+            let trimmed = s.trim();
+            crate::sampling::ApiBackend::from_wire_str(trimmed)
         });
     let api_backend = feed_api_backend.clone().unwrap_or_default();
     let explicit_tool_search = obj

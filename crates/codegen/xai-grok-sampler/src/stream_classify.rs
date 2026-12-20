@@ -258,3 +258,18 @@ pub(crate) fn generate_content_chunk_class(
         ItemClass::Other
     }
 }
+
+/// Gemini Interactions API (`/v1beta/interactions`) SSE event classification:
+/// step events carrying model output, thoughts, function calls, or server tools
+/// are content; `interaction.completed` is end; `error` is error; heartbeats and
+/// `interaction.created` / `interaction.status_update` are `Other`.
+pub(crate) fn interactions_event_class(
+    event: &xai_grok_sampling_types::interactions::InteractionsSseEvent,
+) -> ItemClass {
+    match event.event_type.as_str() {
+        "step.start" | "step.delta" | "step.stop" => ItemClass::Content,
+        "interaction.completed" => ItemClass::End,
+        "error" => ItemClass::Error,
+        _ => ItemClass::Other,
+    }
+}
