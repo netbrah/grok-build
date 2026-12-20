@@ -2573,16 +2573,21 @@ fn pr_b_interactions_turn_loop_answers_client_search_emits_unwrapped_array_and_l
             let bodies = captured.lock().unwrap().clone();
             assert_eq!(bodies.len(), 2, "must execute Turn 1 + Turn 2 re-entry");
 
-            // Request 1: stateless, client tool_search declared, bridge withheld (P6)
+            // Request 1: stateless, client tool_search declared (limit: integer), bridge withheld (P6)
             assert_eq!(bodies[0]["store"], serde_json::json!(false));
             let tools0 = bodies[0]["tools"].as_array().expect("tools array");
-            assert!(
-                tools0.iter().any(|t| {
+            let ts_decl = tools0
+                .iter()
+                .find(|t| {
                     t["type"] == "tool_search"
                         && t["execution"] == "client"
                         && t["name"] == "tool_search"
-                }),
-                "Request 1 must declare client tool_search: {tools0:?}"
+                })
+                .expect("Request 1 must declare client tool_search");
+            assert_eq!(
+                ts_decl["parameters"]["properties"]["limit"]["type"],
+                serde_json::json!("integer"),
+                "NIT-3: client tool_search limit schema type must be integer"
             );
             assert!(
                 !tools0
@@ -2591,8 +2596,17 @@ fn pr_b_interactions_turn_loop_answers_client_search_emits_unwrapped_array_and_l
                 "P6: Request 1 must withhold search_tool/use_tool bridge: {tools0:?}"
             );
 
-            // Request 2: replays Thought -> FunctionCall(tool_search) -> FunctionResult(unwrapped array, NIT-4)
+            // Request 2: replays Thought("SIG_INTER_T1", B1) -> FunctionCall(tool_search) -> FunctionResult(unwrapped array, NIT-4)
             let input1 = bodies[1]["input"].as_array().expect("input steps array");
+            let thought_step = input1
+                .iter()
+                .find(|s| s["type"] == "thought")
+                .expect("Turn 2 must replay Step::Thought");
+            assert_eq!(
+                thought_step["signature"],
+                serde_json::json!("SIG_INTER_T1"),
+                "B1: Turn 2 must preserve genuine Turn-1 thought signature, not skip sentinel: {input1:?}"
+            );
             let fr = input1
                 .iter()
                 .find(|s| s["type"] == "function_result" && s["call_id"] == "call_inter_ts_1")

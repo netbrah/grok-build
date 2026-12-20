@@ -441,7 +441,7 @@ fn interactions_client_tool_search_declaration() -> InteractionTool {
                     "description": "Search query for deferred tools."
                 },
                 "limit": {
-                    "type": "number",
+                    "type": "integer",
                     "description": format!(
                         "Maximum number of tools to return. Defaults to {INTERACTIONS_CLIENT_TOOL_SEARCH_DEFAULT_LIMIT}."
                     )
@@ -450,6 +450,94 @@ fn interactions_client_tool_search_declaration() -> InteractionTool {
             "required": ["query"]
         })),
     }
+}
+
+/// Run the same Assistant<->ToolResult orphan filtering as `messages::clean_orphaned_items`,
+/// while preserving forward `model_id` owner attribution computed over `raw_items` BEFORE
+/// empty `Assistant { content: "", tool_calls: [], model_id: Some(...) }` shells are dropped.
+///
+/// On a text-free client `tool_search` turn, `stream_interactions` emits
+/// `[Reasoning(sig), Discovery(InteractionsCall), Assistant("", [], Some(model))]` and
+/// `turn.rs` appends `Discovery(InteractionsOutput)`. Preserving pre-cleanup forward owner
+/// ensures Turn-2 `Step::Thought` replays the genuine Turn-1 signature instead of falling
+/// back to the skip sentinel (or dropping the pair under `ForeignFcPolicy::DropOrCompact`).
+fn clean_orphaned_items_with_owners(
+    raw_items: &[ConversationItem],
+) -> (Vec<ConversationItem>, Vec<Option<&str>>) {
+    use super::tool_search::ToolSearchKind;
+
+    let mut raw_owners: Vec<Option<&str>> = vec![None; raw_items.len()];
+    let mut next_owner: Option<&str> = None;
+    for (idx, item) in raw_items.iter().enumerate().rev() {
+        raw_owners[idx] = next_owner;
+        match item {
+            ConversationItem::Assistant(a) => {
+                if let Some(model_id) = a.model_id.as_deref() {
+                    next_owner = Some(model_id);
+                }
+            }
+            ConversationItem::Discovery { item: disc }
+                if disc.kind() == ToolSearchKind::InteractionsOutput =>
+            {
+                next_owner = None;
+            }
+            ConversationItem::User(_) | ConversationItem::ToolResult(_) => {
+                next_owner = None;
+            }
+            _ => {}
+        }
+    }
+
+    let mut call_ids: HashSet<&str> = HashSet::new();
+    let mut result_ids: HashSet<&str> = HashSet::new();
+    for item in raw_items {
+        match item {
+            ConversationItem::Assistant(a) => {
+                for tc in &a.tool_calls {
+                    call_ids.insert(&tc.id);
+                }
+            }
+            ConversationItem::ToolResult(t) => {
+                result_ids.insert(&t.tool_call_id);
+            }
+            _ => {}
+        }
+    }
+    let paired: HashSet<&str> = call_ids.intersection(&result_ids).copied().collect();
+
+    let mut items = Vec::with_capacity(raw_items.len());
+    let mut owners = Vec::with_capacity(raw_items.len());
+    for (item, owner) in raw_items.iter().zip(raw_owners) {
+        match item {
+            ConversationItem::Assistant(a) => {
+                let kept_calls: Vec<crate::ToolCall> = a
+                    .tool_calls
+                    .iter()
+                    .filter(|tc| paired.contains(tc.id.as_ref()))
+                    .cloned()
+                    .collect();
+                if kept_calls.is_empty() && a.content.is_empty() {
+                    continue;
+                }
+                items.push(ConversationItem::Assistant(super::AssistantItem {
+                    tool_calls: kept_calls,
+                    ..a.clone()
+                }));
+                owners.push(owner);
+            }
+            ConversationItem::ToolResult(t) => {
+                if paired.contains(t.tool_call_id.as_str()) {
+                    items.push(item.clone());
+                    owners.push(owner);
+                }
+            }
+            _ => {
+                items.push(item.clone());
+                owners.push(owner);
+            }
+        }
+    }
+    (items, owners)
 }
 
 fn build_interactions_request_with_options(
@@ -462,7 +550,7 @@ fn build_interactions_request_with_options(
     use super::tool_search::{ToolSearchKind, ToolSearchStatus};
     use std::collections::HashMap;
 
-    let items = super::messages::clean_orphaned_items(&req.items);
+    let (items, pre_clean_owners) = clean_orphaned_items_with_owners(&req.items);
     let raw_model = req.model.as_deref().unwrap_or_default();
     let model = canonical_interactions_model_slug(raw_model).into_owned();
 
@@ -495,15 +583,21 @@ fn build_interactions_request_with_options(
 
     // Forward-owner lookup: per index, the model_id and whether the nearest forward
     // Assistant (or paired InteractionsCall) in the same turn carries any client function calls
-    // (`I15 NoUnsignedFunctionCall`). Resets across User / ToolResult / InteractionsOutput turn
-    // boundaries and skips `model_id: None` neutral assistants when propagating owner
-    // (matching `projection::forward_owner_models`).
+    // (`I15 NoUnsignedFunctionCall`). Preserves `pre_clean_owners` from `&req.items` across
+    // dropped empty-Assistant shells (e.g. text-free Turn-1 client `tool_search` turns), resets
+    // across User / ToolResult / InteractionsOutput turn boundaries, and skips `model_id: None`
+    // neutral assistants when propagating owner (matching `projection::forward_owner_models`).
     let forward_assistant: Vec<(Option<&str>, bool)> = {
         let mut lookup = vec![(None, false); items.len()];
         let mut next: (Option<&str>, bool) = (None, false);
         for (idx, item) in items.iter().enumerate().rev() {
+            let owner = pre_clean_owners
+                .get(idx)
+                .copied()
+                .flatten()
+                .or(next.0);
             if let Some(slot) = lookup.get_mut(idx) {
-                *slot = next;
+                *slot = (owner, next.1);
             }
             match item {
                 ConversationItem::Assistant(a) => {
@@ -832,11 +926,20 @@ fn build_interactions_request_with_options(
                             .unwrap_or(INTERACTIONS_CLIENT_TOOL_SEARCH_NAME)
                             .to_owned();
                         // NIT-4: client tool_search returns an unwrapped JSON array
-                        // `[{"type":"function",...}]` directly in `function_result.result`.
+                        // `[{"type":"function",...}]` directly in `function_result.result`,
+                        // with `rewrite_const_as_enum` applied to each tool's `parameters` (NIT-2).
+                        let mut result = item.interactions_result_tools_value();
+                        if let Some(arr) = result.as_array_mut() {
+                            for tool in arr {
+                                if let Some(params) = tool.get_mut("parameters") {
+                                    *params = rewrite_const_as_enum(params);
+                                }
+                            }
+                        }
                         steps.push(Step::FunctionResult {
                             call_id: cid.to_owned(),
                             name: Some(name),
-                            result: item.interactions_result_tools_value(),
+                            result,
                             is_error: (item.status() == ToolSearchStatus::Error).then_some(true),
                             signature: None,
                         });
@@ -3033,7 +3136,10 @@ mod tests {
             "description": "Retrieve billing history",
             "parameters": {
                 "type": "object",
-                "properties": { "account_id": { "type": "string" } },
+                "properties": {
+                    "account_id": { "type": "string" },
+                    "api_version": { "const": "v1" }
+                },
                 "required": ["account_id"]
             }
         });
@@ -3070,6 +3176,14 @@ mod tests {
                 source_backend: Some(ApiBackend::Interactions),
             }),
             ConversationItem::Discovery { item: i_call },
+            // Text-free Turn-1 Assistant shell emitted by stream_interactions carrying model_id
+            ConversationItem::Assistant(crate::conversation::AssistantItem {
+                content: "".into(),
+                tool_calls: vec![],
+                model_id: Some("gemini-helium".to_owned()),
+                model_fingerprint: None,
+                reasoning_effort: None,
+            }),
             ConversationItem::Discovery { item: i_out },
         ]);
         req.model = Some("gemini-helium".to_owned());
@@ -3085,7 +3199,36 @@ mod tests {
 
         // 1. Default Turn3PromoteMode::HistoryOnly:
         let out_hist = build_interactions_request(&req);
+        // NIT-3: client tool_search `limit` schema must use "integer" (matching as_u64).
+        let ts_decl_params = out_hist
+            .tools
+            .iter()
+            .find_map(|t| match t {
+                InteractionTool::ToolSearch { parameters, .. } => parameters.as_ref(),
+                _ => None,
+            })
+            .expect("client tool_search declaration must carry parameters");
+        assert_eq!(
+            ts_decl_params["properties"]["limit"]["type"],
+            json!("integer"),
+            "NIT-3: client tool_search limit parameter type must be integer"
+        );
+        // B1: Turn-2 Step::Thought must preserve genuine "SIG_TURN1" (NOT skip sentinel)
+        // even when Turn-1 Assistant had empty content/tool_calls.
+        let thought_sig = out_hist
+            .input
+            .iter()
+            .find_map(|s| match s {
+                Step::Thought { signature, .. } => signature.as_deref(),
+                _ => None,
+            })
+            .expect("Turn 2 must replay Step::Thought");
+        assert_eq!(
+            thought_sig, "SIG_TURN1",
+            "B1: genuine Turn-1 thought signature must survive empty-Assistant cleanup"
+        );
         // Verify Step::FunctionCall + Step::FunctionResult with BARE JSON array (NIT-4!)
+        // and rewrite_const_as_enum applied to dynamic Function[].parameters (NIT-2!).
         let fr = out_hist
             .input
             .iter()
@@ -3105,7 +3248,46 @@ mod tests {
             "NIT-4: Interactions client tool_search FunctionResult.result MUST be an unwrapped JSON array, not {:#?}",
             fr.1
         );
-        assert_eq!(fr.1.as_array().unwrap()[0], discovered_fn);
+        let lowered_fn = &fr.1.as_array().unwrap()[0];
+        assert_eq!(lowered_fn["name"], "get_billing_history");
+        assert_eq!(
+            lowered_fn["parameters"]["properties"]["api_version"],
+            json!({ "enum": ["v1"] }),
+            "NIT-2: rewrite_const_as_enum must normalize const inside dynamic FunctionResult.result"
+        );
+        // B1 under DropOrCompact: genuine same-model Turn-1 signature must NOT trigger
+        // DropOrCompactTurn and must keep Thought("SIG_TURN1") + FunctionCall + FunctionResult.
+        let out_drop = build_interactions_request_with_options(
+            &req,
+            false,
+            ThoughtReplayPolicy {
+                foreign_fc_policy: ForeignFcPolicy::DropOrCompact,
+                ..ThoughtReplayPolicy::default()
+            },
+            ServerToolReplayRegime::default(),
+            Turn3PromoteMode::HistoryOnly,
+        );
+        assert!(
+            out_drop.input.iter().any(|s| matches!(
+                s,
+                Step::Thought { signature: Some(sig), .. } if sig == "SIG_TURN1"
+            )),
+            "B1 DropOrCompact: genuine Turn-1 thought signature must be preserved"
+        );
+        assert!(
+            out_drop.input.iter().any(|s| matches!(
+                s,
+                Step::FunctionCall { id: Some(cid), .. } if cid == "call_search_1"
+            )),
+            "B1 DropOrCompact: same-model InteractionsCall must not be dropped"
+        );
+        assert!(
+            out_drop.input.iter().any(|s| matches!(
+                s,
+                Step::FunctionResult { call_id, .. } if call_id == "call_search_1"
+            )),
+            "B1 DropOrCompact: same-model InteractionsOutput must not be dropped"
+        );
         // Under HistoryOnly, discovered tool stays in history only (not promoted to top-level tools[])
         assert!(
             !out_hist.tools.iter().any(|t| matches!(
@@ -3135,6 +3317,96 @@ mod tests {
             fn_names,
             vec!["eager_tool", "get_billing_history"],
             "I13/I14: PromoteTopLevel must promote discovered tools without duplicating base tools"
+        );
+    }
+
+    #[test]
+    fn pr_b_r2_b1_preserves_turn1_thought_sig_across_empty_assistant_cleanup_and_drop_or_compact() {
+        use crate::conversation::tool_search::ToolSearchItem;
+
+        let i_call = ToolSearchItem::interactions_call(
+            "call_b1_1",
+            INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
+            json!({"query": "eta", "limit": 4}),
+            None,
+        );
+        let i_out = ToolSearchItem::interactions_answer(
+            "call_b1_1",
+            INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
+            vec![json!({
+                "type": "function",
+                "name": "lookup_eta",
+                "description": "Look up ETA",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "kind": { "const": "parcel" } }
+                }
+            })],
+        );
+
+        let mut req = ConversationRequest::from_items(vec![
+            ConversationItem::user("check eta"),
+            ConversationItem::Reasoning(crate::conversation::ReasoningItemStore {
+                item: crate::rs::ReasoningItem {
+                    id: Some("r_b1".to_owned()),
+                    summary: vec![],
+                    content: None,
+                    encrypted_content: Some("SIG_B1_REAL".to_owned()),
+                    status: None,
+                },
+                mint_tag: None,
+                source_backend: Some(ApiBackend::Interactions),
+            }),
+            ConversationItem::Discovery { item: i_call },
+            ConversationItem::Assistant(crate::conversation::AssistantItem {
+                content: "".into(),
+                tool_calls: vec![],
+                model_id: Some("gemini-4-carbon".to_owned()),
+                model_fingerprint: None,
+                reasoning_effort: None,
+            }),
+            ConversationItem::Discovery { item: i_out },
+        ]);
+        // Cross-model Interactions -> Interactions switch (V03/V07) must also preserve SIG_B1_REAL
+        req.model = Some("gemini-helium".to_owned());
+        req.tool_search = crate::ToolSearchMode::Client;
+
+        let out_default = build_interactions_request(&req);
+        let sig = out_default
+            .input
+            .iter()
+            .find_map(|s| match s {
+                Step::Thought { signature, .. } => signature.as_deref(),
+                _ => None,
+            })
+            .expect("Turn 2 must replay Step::Thought");
+        assert_eq!(
+            sig, "SIG_B1_REAL",
+            "B1: genuine Turn-1 signature must NOT be overwritten with skip_thought_signature_validator"
+        );
+
+        let out_drop = build_interactions_request_with_options(
+            &req,
+            false,
+            ThoughtReplayPolicy {
+                foreign_fc_policy: ForeignFcPolicy::DropOrCompact,
+                ..ThoughtReplayPolicy::default()
+            },
+            ServerToolReplayRegime::default(),
+            Turn3PromoteMode::HistoryOnly,
+        );
+        assert!(
+            out_drop.input.iter().any(|s| matches!(
+                s,
+                Step::Thought { signature: Some(sig), .. } if sig == "SIG_B1_REAL"
+            )) && out_drop.input.iter().any(|s| matches!(
+                s,
+                Step::FunctionCall { id: Some(cid), .. } if cid == "call_b1_1"
+            )) && out_drop.input.iter().any(|s| matches!(
+                s,
+                Step::FunctionResult { call_id, .. } if call_id == "call_b1_1"
+            )),
+            "B1 DropOrCompact: genuine Turn-1 thought + discovery pair must be retained"
         );
     }
 
