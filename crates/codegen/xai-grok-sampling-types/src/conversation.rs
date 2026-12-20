@@ -115,6 +115,9 @@ pub struct ReasoningItemStore {
     pub item: rs::ReasoningItem,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mint_tag: Option<String>,
+    /// Wire backend that minted `item.encrypted_content` (`None` = unknown/legacy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_backend: Option<crate::ApiBackend>,
 }
 
 impl std::ops::Deref for ReasoningItemStore {
@@ -132,10 +135,7 @@ impl std::ops::DerefMut for ReasoningItemStore {
 
 impl From<rs::ReasoningItem> for ReasoningItemStore {
     fn from(item: rs::ReasoningItem) -> Self {
-        Self {
-            item,
-            mint_tag: None,
-        }
+        Self { item, mint_tag: None, source_backend: None }
     }
 }
 
@@ -8130,6 +8130,7 @@ mod enc_affinity_mf6_tests {
                 status: None,
             },
             mint_tag: mint_tag.map(str::to_owned),
+            source_backend: None,
         })
     }
 
@@ -8145,6 +8146,7 @@ mod enc_affinity_mf6_tests {
                 status: None,
             },
             mint_tag: mint_tag.map(str::to_owned),
+            source_backend: None,
         })
     }
 

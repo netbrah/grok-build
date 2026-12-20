@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 use xai_grok_sampling_types::interactions::{
-    InteractionContent, InteractionStatus, InteractionUsage, InteractionsSseEvent, Step, StepDelta,
-    StepKind,
+    InteractionContent, InteractionErrorDetail, InteractionStatus, InteractionUsage,
+    InteractionsSseEvent, Step, StepDelta, StepKind,
 };
 use xai_grok_sampling_types::{
-    AssistantItem, BackendToolCallItem, BackendToolKind, ConversationItem, ConversationResponse,
-    GeminiInteractionsServerToolItem, ResponseModelMetadata, SamplingError, StopReason, ToolCall,
-    rs,
+    ApiBackend, ApiErrorCode, AssistantItem, BackendToolCallItem, BackendToolKind,
+    ConversationItem, ConversationResponse, GeminiInteractionsServerToolItem, ReasoningItemStore,
+    ResponseModelMetadata, SamplingError, StopReason, ToolCall, rs,
 };
 
 use crate::events::{SamplingChannel, SamplingErrorInfo, SamplingEvent};
@@ -336,6 +336,58 @@ fn resolve_call_id(wire_id: Option<String>, taken: &[ToolCall]) -> String {
     }
 }
 
+/// Map an Interactions SSE `error` or failed `interaction.completed` payload onto
+/// [`SamplingError`], preserving the Interactions error code and marking deterministic
+/// client/billing/auth errors non-retryable.
+fn interactions_error_to_sampling_error(
+    detail: Option<InteractionErrorDetail>,
+    fallback_msg: &str,
+) -> SamplingError {
+    let detail = detail.unwrap_or_default();
+    let code_str = detail
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let message = detail
+        .message
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| fallback_msg.to_owned());
+    let non_retryable_status = match code_str.map(str::to_ascii_lowercase).as_deref() {
+        Some("invalid_request" | "invalid_argument" | "missing_thought_signature" | "bad_request") => {
+            Some(reqwest::StatusCode::BAD_REQUEST)
+        }
+        Some("authentication" | "unauthenticated" | "unauthorized") => {
+            Some(reqwest::StatusCode::UNAUTHORIZED)
+        }
+        Some("payment_required") => Some(reqwest::StatusCode::PAYMENT_REQUIRED),
+        Some("permission_denied" | "forbidden") => Some(reqwest::StatusCode::FORBIDDEN),
+        Some("not_found") => Some(reqwest::StatusCode::NOT_FOUND),
+        Some("unprocessable_entity") => Some(reqwest::StatusCode::UNPROCESSABLE_ENTITY),
+        _ => None,
+    };
+    if let Some(status) = non_retryable_status {
+        let code_slug = code_str.unwrap_or("interactions_error");
+        return SamplingError::Api {
+            status,
+            message: format!("{code_slug}: {message}"),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: Some(false),
+            error_code: Some(ApiErrorCode::parse(code_slug)),
+        };
+    }
+    let error_type = code_str
+        .unwrap_or("interactions_stream_error")
+        .to_owned();
+    let code = code_str.map(ApiErrorCode::parse);
+    SamplingError::StreamError {
+        error_type,
+        message,
+        code,
+    }
+}
+
 /// Transform a raw Gemini `/v1beta/interactions` SSE event stream into a stream
 /// of [`SamplingEvent`]s. Yields exactly one terminal event (`Completed` or `Failed`).
 pub fn stream_interactions<'a>(
@@ -370,11 +422,17 @@ pub fn stream_interactions<'a>(
             };
         }
 
+        let canonical_requested_model =
+            xai_grok_sampling_types::conversation::canonical_interactions_model_slug(
+                &requested_model,
+            )
+            .into_owned();
         let mut steps_by_index: BTreeMap<usize, StepFoldState> = BTreeMap::new();
         let mut final_status = InteractionStatus::InProgress;
         let mut final_model: Option<String> = None;
         let mut final_interaction_id: Option<String> = None;
         let mut final_usage: Option<InteractionUsage> = None;
+        let mut final_error: Option<InteractionErrorDetail> = None;
         let mut completed_steps: Vec<Step> = Vec::new();
 
         let mut chunk_index: u64 = 0;
@@ -627,23 +685,19 @@ pub fn stream_interactions<'a>(
                         if inter.usage.is_some() {
                             final_usage = inter.usage;
                         }
+                        if inter.error.is_some() {
+                            final_error = inter.error;
+                        }
                         if !inter.steps.is_empty() {
                             completed_steps = inter.steps;
                         }
                     }
                 }
                 "error" => {
-                    let detail = ev.error.unwrap_or_default();
-                    let err = SamplingError::StreamError {
-                        error_type: detail
-                            .code
-                            .clone()
-                            .unwrap_or_else(|| "interactions_stream_error".to_owned()),
-                        message: detail
-                            .message
-                            .unwrap_or_else(|| "Interactions stream error".to_owned()),
-                        code: None,
-                    };
+                    let err = interactions_error_to_sampling_error(
+                        ev.error,
+                        "Interactions stream error",
+                    );
                     yield SamplingEvent::Failed {
                         request_id: request_id.clone(),
                         error: SamplingErrorInfo::from(&err),
@@ -667,6 +721,16 @@ pub fn stream_interactions<'a>(
             return;
         }
 
+        if final_status == InteractionStatus::Failed || final_error.is_some() {
+            let err =
+                interactions_error_to_sampling_error(final_error, "Interaction failed");
+            yield SamplingEvent::Failed {
+                request_id: request_id.clone(),
+                error: SamplingErrorInfo::from(&err),
+            };
+            return;
+        }
+
         // If `steps_by_index` is empty (e.g. buffered unary JSON fallback wrapped into `interaction.completed`),
         // synthesize folded states from `completed_steps`.
         if steps_by_index.is_empty() && !completed_steps.is_empty() {
@@ -677,12 +741,45 @@ pub fn stream_interactions<'a>(
             }
         }
 
+        // Preserve exact wire step ordering across interleaved `Step::Thought` and server-tool
+        // steps (e.g. V11: `thought(SIG_1) -> code_execution_* -> thought(SIG_2) -> function_call`).
+        let mut items: Vec<ConversationItem> = Vec::new();
         let mut assistant_text = String::new();
-        let mut thought_summary = String::new();
-        let mut thought_signature: Option<String> = None;
         let mut assistant_tool_calls: Vec<ToolCall> = Vec::new();
-        let mut server_tool_steps: Vec<Step> = Vec::new();
+        let mut pending_server_tool_steps: Vec<Step> = Vec::new();
+        let mut server_tool_group_idx: usize = 0;
+        let mut reasoning_signatures: Vec<String> = Vec::new();
+        let mut thought_seen_for_pending_fc = false;
         let mut step_kinds: Vec<StepKind> = Vec::new();
+
+        let flush_server_tools = |items: &mut Vec<ConversationItem>,
+                                  pending: &mut Vec<Step>,
+                                  group_idx: &mut usize,
+                                  interaction_id: &Option<String>,
+                                  owner_model: &str| {
+            if pending.is_empty() {
+                return;
+            }
+            let base_id = interaction_id
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(mint_call_id);
+            let carrier_id = if *group_idx == 0 {
+                base_id
+            } else {
+                format!("{base_id}_{}", *group_idx)
+            };
+            *group_idx += 1;
+            items.push(ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::GeminiInteractionsServerTool(
+                    GeminiInteractionsServerToolItem {
+                        id: carrier_id,
+                        model_id: owner_model.to_owned(),
+                        steps: std::mem::take(pending),
+                    },
+                ),
+            }));
+        };
 
         for (_idx, folded) in steps_by_index {
             if let Some(kind) = folded.kind {
@@ -690,28 +787,80 @@ pub fn stream_interactions<'a>(
             }
             match folded.kind {
                 Some(StepKind::Thought) => {
-                    if !folded.summary.is_empty() {
-                        if !thought_summary.is_empty() {
-                            thought_summary.push('\n');
-                        }
-                        thought_summary.push_str(&folded.summary);
+                    flush_server_tools(
+                        &mut items,
+                        &mut pending_server_tool_steps,
+                        &mut server_tool_group_idx,
+                        &final_interaction_id,
+                        &canonical_requested_model,
+                    );
+                    let sig = folded.signature.filter(|s| !s.is_empty());
+                    if let Some(s) = sig.as_ref() {
+                        reasoning_signatures.push(s.clone());
+                        thought_seen_for_pending_fc = true;
                     }
-                    if let Some(sig) = folded.signature.filter(|s| !s.is_empty()) {
-                        thought_signature = Some(sig);
+                    if !folded.summary.is_empty() || sig.is_some() {
+                        let summary = if folded.summary.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                                text: folded.summary,
+                            })]
+                        };
+                        items.push(ConversationItem::Reasoning(ReasoningItemStore {
+                            item: rs::ReasoningItem {
+                                id: Some(String::new()),
+                                summary,
+                                content: None,
+                                encrypted_content: sig,
+                                status: None,
+                            },
+                            mint_tag: None,
+                            source_backend: Some(ApiBackend::Interactions),
+                        }));
                     }
                 }
                 Some(StepKind::ModelOutput) => {
+                    flush_server_tools(
+                        &mut items,
+                        &mut pending_server_tool_steps,
+                        &mut server_tool_group_idx,
+                        &final_interaction_id,
+                        &canonical_requested_model,
+                    );
                     assistant_text.push_str(&folded.content);
                 }
                 Some(StepKind::FunctionCall) => {
+                    flush_server_tools(
+                        &mut items,
+                        &mut pending_server_tool_steps,
+                        &mut server_tool_group_idx,
+                        &final_interaction_id,
+                        &canonical_requested_model,
+                    );
                     let id = resolve_call_id(folded.call_id, &assistant_tool_calls);
                     let name = folded.name.unwrap_or_default();
                     let args_val = folded
                         .parsed_arguments
                         .unwrap_or_else(|| serde_json::json!({}));
-                    let args_str = serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_owned());
-                    if thought_signature.is_none() {
-                        thought_signature = folded.signature.filter(|s| !s.is_empty());
+                    let args_str =
+                        serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_owned());
+                    if !thought_seen_for_pending_fc
+                        && let Some(sig) = folded.signature.filter(|s| !s.is_empty())
+                    {
+                        reasoning_signatures.push(sig.clone());
+                        thought_seen_for_pending_fc = true;
+                        items.push(ConversationItem::Reasoning(ReasoningItemStore {
+                            item: rs::ReasoningItem {
+                                id: Some(String::new()),
+                                summary: Vec::new(),
+                                content: None,
+                                encrypted_content: Some(sig),
+                                status: None,
+                            },
+                            mint_tag: None,
+                            source_backend: Some(ApiBackend::Interactions),
+                        }));
                     }
                     assistant_tool_calls.push(ToolCall {
                         namespace: None,
@@ -729,61 +878,32 @@ pub fn stream_interactions<'a>(
                     | StepKind::UrlContextResult,
                 ) => {
                     if let Some(step) = folded.step {
-                        server_tool_steps.push(step);
+                        pending_server_tool_steps.push(step);
                     }
                 }
                 _ => {}
             }
         }
 
-        if let Some(sig) = thought_signature.as_ref() {
+        flush_server_tools(
+            &mut items,
+            &mut pending_server_tool_steps,
+            &mut server_tool_group_idx,
+            &final_interaction_id,
+            &canonical_requested_model,
+        );
+
+        for sig in reasoning_signatures {
             yield SamplingEvent::ReasoningCompleted {
                 request_id: request_id.clone(),
-                signature: sig.clone(),
+                signature: sig,
             };
-        }
-
-        let mut items: Vec<ConversationItem> = Vec::new();
-        if !thought_summary.is_empty() || thought_signature.is_some() {
-            let summary = if thought_summary.is_empty() {
-                Vec::new()
-            } else {
-                vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                    text: thought_summary,
-                })]
-            };
-            items.push(ConversationItem::Reasoning(
-                rs::ReasoningItem {
-                    id: Some(String::new()),
-                    summary,
-                    content: None,
-                    encrypted_content: thought_signature,
-                    status: None,
-                }
-                .into(),
-            ));
-        }
-
-        if !server_tool_steps.is_empty() {
-            let carrier_id = final_interaction_id
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(mint_call_id);
-            items.push(ConversationItem::BackendToolCall(BackendToolCallItem {
-                kind: BackendToolKind::GeminiInteractionsServerTool(
-                    GeminiInteractionsServerToolItem {
-                        id: carrier_id,
-                        model_id: requested_model.clone(),
-                        steps: server_tool_steps,
-                    },
-                ),
-            }));
         }
 
         items.push(ConversationItem::Assistant(AssistantItem {
             content: std::sync::Arc::<str>::from(assistant_text),
             tool_calls: assistant_tool_calls,
-            model_id: Some(requested_model),
+            model_id: Some(canonical_requested_model),
             model_fingerprint: None,
             reasoning_effort: None,
         }));
@@ -795,12 +915,12 @@ pub fn stream_interactions<'a>(
         } else {
             match final_status {
                 InteractionStatus::Incomplete => Some(StopReason::Length),
-                InteractionStatus::Completed | InteractionStatus::InProgress => {
-                    Some(StopReason::Stop)
-                }
-                InteractionStatus::RequiresAction => Some(StopReason::ToolCalls),
-                InteractionStatus::Failed | InteractionStatus::Cancelled => Some(StopReason::Stop),
-                InteractionStatus::Unknown => Some(StopReason::Stop),
+                InteractionStatus::Completed
+                | InteractionStatus::InProgress
+                | InteractionStatus::RequiresAction
+                | InteractionStatus::Cancelled
+                | InteractionStatus::Unknown => Some(StopReason::Stop),
+                InteractionStatus::Failed => unreachable!("handled above"),
             }
         };
 
@@ -1266,5 +1386,445 @@ mod tests {
         assert_eq!(usage.reasoning_tokens, 21);
         assert_eq!(usage.completion_tokens, 40);
         assert_eq!(usage.total_tokens, 143);
+    }
+
+    #[tokio::test]
+    async fn b2_create_interactions_stream_aliases_gemini_4_argon_and_roundtrips_server_tool() {
+        let captured_model = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let cap = captured_model.clone();
+        let sse = concat!(
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"code_execution_call\",\"id\":\"ce_1\",\"arguments\":{\"code\":\"print(7)\"}}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"code_execution_result\",\"call_id\":\"ce_1\",\"result\":{\"stdout\":\"7\"}}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"7\"}]}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":2}\n\n",
+            "event: interaction.completed\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"\",\"status\":\"completed\"}}\n\n",
+            "event: done\n",
+            "data: [DONE]\n\n",
+        );
+
+        let app = axum::Router::new().route(
+            "/v1beta/interactions",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let cap = cap.clone();
+                async move {
+                    *cap.lock().unwrap() = body
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(sse))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = crate::SamplingClient::new(crate::SamplerConfig {
+            base_url: format!("http://{addr}/v1beta"),
+            api_key: Some("test-key".to_owned()),
+            model: "gemini-4-argon".to_owned(),
+            api_backend: crate::ApiBackend::Interactions,
+            auth_scheme: crate::AuthScheme::XGoogApiKey,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Direct create_interactions_stream with empty/argon model must alias to gemini-4-carbon (I3).
+        let direct_wrapper = xai_grok_sampling_types::InteractionsRequestWrapper::new(
+            xai_grok_sampling_types::interactions::InteractionsRequest {
+                model: String::new(),
+                input: vec![Step::UserInput {
+                    content: vec![InteractionContent::text("hi")],
+                }],
+                store: false,
+                stream: true,
+                ..Default::default()
+            },
+        );
+        let (mut raw, _) = client
+            .create_interactions_stream(direct_wrapper)
+            .await
+            .expect("direct stream opens");
+        while raw.next().await.is_some() {}
+        assert_eq!(
+            captured_model.lock().unwrap().as_deref(),
+            Some("gemini-4-carbon"),
+            "direct create_interactions_stream must canonicalize gemini-4-argon -> gemini-4-carbon"
+        );
+
+        // Turn-1 collect on gemini-4-argon -> Turn-2 lowering must preserve server-tool steps.
+        let mut req1 = xai_grok_sampling_types::ConversationRequest::from_items(vec![
+            ConversationItem::user("run code"),
+        ]);
+        req1.model = Some("gemini-4-argon".to_owned());
+        let resp1 = client
+            .conversation_collect(req1)
+            .await
+            .expect("collect turn 1");
+        server.abort();
+
+        let mut turn2_items = vec![ConversationItem::user("run code")];
+        turn2_items.extend(resp1.items);
+        turn2_items.push(ConversationItem::user("explain"));
+        let mut req2 = xai_grok_sampling_types::ConversationRequest::from_items(turn2_items);
+        req2.model = Some("gemini-4-argon".to_owned());
+        let lowered2 = xai_grok_sampling_types::conversation::build_interactions_request(&req2);
+        assert_eq!(lowered2.model, "gemini-4-carbon");
+        assert!(
+            lowered2
+                .input
+                .iter()
+                .any(|s| matches!(s, Step::CodeExecutionCall { .. })),
+            "Turn-2 replay on gemini-4-argon must retain Turn-1 server-tool steps: {:?}",
+            lowered2.input
+        );
+    }
+
+    #[tokio::test]
+    async fn b3_v11_multi_thought_and_server_tool_interleaving_preserves_order_and_both_sigs() {
+        // Exact 5-step live V11 trace: thought(SIG_1) -> ce_call -> ce_result -> thought(SIG_2) -> function_call
+        let sse = concat!(
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n",
+            "event: step.delta\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"SIG_1\"}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"code_execution_call\",\"id\":\"ce_v11\",\"arguments\":{\"code\":\"print(42)\"}}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"code_execution_result\",\"call_id\":\"ce_v11\",\"result\":{\"stdout\":\"42\"}}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":2}\n\n",
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":3,\"step\":{\"type\":\"thought\"}}\n\n",
+            "event: step.delta\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":3,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"SIG_2\"}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":3}\n\n",
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":4,\"step\":{\"type\":\"function_call\",\"id\":\"fc_v11\",\"name\":\"save_answer\",\"arguments\":{}}}\n\n",
+            "event: step.delta\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":4,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"value\\\":42}\"}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":4}\n\n",
+            "event: interaction.completed\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"\",\"status\":\"requires_action\"}}\n\n",
+            "event: done\n",
+            "data: [DONE]\n\n",
+        );
+
+        let app = axum::Router::new().route(
+            "/v1beta/interactions",
+            axum::routing::post(move || async move {
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(sse))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = crate::SamplingClient::new(crate::SamplerConfig {
+            base_url: format!("http://{addr}/v1beta"),
+            api_key: Some("test-key".to_owned()),
+            model: "gemini-4-carbon".to_owned(),
+            api_backend: crate::ApiBackend::Interactions,
+            auth_scheme: crate::AuthScheme::XGoogApiKey,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let resp = client
+            .conversation_collect(xai_grok_sampling_types::ConversationRequest::from_items(
+                vec![ConversationItem::user("compute and save")],
+            ))
+            .await
+            .expect("collect V11 response");
+        server.abort();
+
+        let mut turn2_items = vec![ConversationItem::user("compute and save")];
+        turn2_items.extend(resp.items);
+        turn2_items.push(ConversationItem::tool_result("fc_v11", "saved"));
+        let mut req2 = xai_grok_sampling_types::ConversationRequest::from_items(turn2_items);
+        req2.model = Some("gemini-4-carbon".to_owned());
+        let lowered = xai_grok_sampling_types::conversation::build_interactions_request(&req2);
+
+        // Expect exact wire order:
+        // [0] UserInput, [1] Thought(SIG_1), [2] CodeExecutionCall, [3] CodeExecutionResult,
+        // [4] Thought(SIG_2), [5] FunctionCall(fc_v11), [6] FunctionResult(fc_v11)
+        assert_eq!(lowered.input.len(), 7, "lowered steps: {:?}", lowered.input);
+        assert!(matches!(&lowered.input[1], Step::Thought { signature: Some(s), .. } if s == "SIG_1"));
+        assert!(matches!(&lowered.input[2], Step::CodeExecutionCall { .. }));
+        assert!(matches!(&lowered.input[3], Step::CodeExecutionResult { .. }));
+        assert!(matches!(&lowered.input[4], Step::Thought { signature: Some(s), .. } if s == "SIG_2"));
+        assert!(matches!(&lowered.input[5], Step::FunctionCall { name, .. } if name == "save_answer"));
+        assert!(matches!(&lowered.input[6], Step::FunctionResult { call_id, .. } if call_id == "fc_v11"));
+    }
+
+    #[tokio::test]
+    async fn b4_sse_error_event_preserves_code_and_non_retryable_and_failed_status_fails_stream() {
+        // Case 1: SSE event: error with deterministic code "payment_required" must NOT become
+        // error_type "unknown" and must NOT be retryable.
+        let sse_payment_err = concat!(
+            "event: error\n",
+            "data: {\"event_type\":\"error\",\"error\":{\"code\":\"payment_required\",\"message\":\"prepay credits exhausted\"}}\n\n",
+        );
+        // Case 2: SSE event: error with transient code "internal_error" preserves code in message.
+        let sse_transient_err = concat!(
+            "event: error\n",
+            "data: {\"event_type\":\"error\",\"error\":{\"code\":\"internal_error\",\"message\":\"backend hiccup\"}}\n\n",
+        );
+        // Case 3: interaction.completed with status: "failed" must emit SamplingEvent::Failed.
+        let sse_completed_failed = concat!(
+            "event: interaction.completed\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_fail\",\"status\":\"failed\",\"error\":{\"code\":\"invalid_request\",\"message\":\"bad input\"}}}\n\n",
+            "event: done\n",
+            "data: [DONE]\n\n",
+        );
+
+        let app = axum::Router::new()
+            .route(
+                "/case1/interactions",
+                axum::routing::post(move || async move {
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(sse_payment_err))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/case2/interactions",
+                axum::routing::post(move || async move {
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(sse_transient_err))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/case3/interactions",
+                axum::routing::post(move || async move {
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(sse_completed_failed))
+                        .unwrap()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Case 1: payment_required -> non-retryable Failed carrying "payment_required"
+        let client1 = crate::SamplingClient::new(crate::SamplerConfig {
+            base_url: format!("http://{addr}/case1"),
+            api_key: Some("test-key".to_owned()),
+            model: "gemini-4-carbon".to_owned(),
+            api_backend: crate::ApiBackend::Interactions,
+            auth_scheme: crate::AuthScheme::XGoogApiKey,
+            ..Default::default()
+        })
+        .unwrap();
+        let (raw1, meta1) = client1
+            .conversation_stream_interactions(
+                xai_grok_sampling_types::ConversationRequest::from_items(vec![
+                    ConversationItem::user("hi"),
+                ]),
+            )
+            .await
+            .unwrap();
+        let evs1: Vec<_> = stream_interactions(
+            raw1,
+            meta1,
+            "gemini-4-carbon".to_owned(),
+            RequestId::random(),
+            Duration::from_secs(5),
+        )
+        .collect()
+        .await;
+        let err1 = evs1
+            .iter()
+            .find_map(|e| match e {
+                SamplingEvent::Failed { error, .. } => Some(error),
+                _ => None,
+            })
+            .expect("case1 must emit Failed");
+        assert!(
+            err1.message.contains("payment_required") && !err1.message.contains("unknown"),
+            "case1 error must preserve payment_required code (not unknown): {:?}",
+            err1
+        );
+        assert!(
+            !err1.is_retryable,
+            "deterministic payment_required SSE error must not be retryable: {:?}",
+            err1
+        );
+
+        // Case 2: internal_error -> retryable Failed preserving "internal_error" (not "unknown")
+        let client2 = crate::SamplingClient::new(crate::SamplerConfig {
+            base_url: format!("http://{addr}/case2"),
+            api_key: Some("test-key".to_owned()),
+            model: "gemini-4-carbon".to_owned(),
+            api_backend: crate::ApiBackend::Interactions,
+            auth_scheme: crate::AuthScheme::XGoogApiKey,
+            ..Default::default()
+        })
+        .unwrap();
+        let (raw2, meta2) = client2
+            .conversation_stream_interactions(
+                xai_grok_sampling_types::ConversationRequest::from_items(vec![
+                    ConversationItem::user("hi"),
+                ]),
+            )
+            .await
+            .unwrap();
+        let evs2: Vec<_> = stream_interactions(
+            raw2,
+            meta2,
+            "gemini-4-carbon".to_owned(),
+            RequestId::random(),
+            Duration::from_secs(5),
+        )
+        .collect()
+        .await;
+        let err2 = evs2
+            .iter()
+            .find_map(|e| match e {
+                SamplingEvent::Failed { error, .. } => Some(error),
+                _ => None,
+            })
+            .expect("case2 must emit Failed");
+        assert!(
+            err2.message.contains("internal_error") && !err2.message.contains("unknown"),
+            "case2 error must preserve internal_error code (not unknown): {:?}",
+            err2
+        );
+        assert!(err2.is_retryable, "transient internal_error stays retryable");
+
+        // Case 3: interaction.completed status: "failed" -> SamplingEvent::Failed (not Completed)
+        let client3 = crate::SamplingClient::new(crate::SamplerConfig {
+            base_url: format!("http://{addr}/case3"),
+            api_key: Some("test-key".to_owned()),
+            model: "gemini-4-carbon".to_owned(),
+            api_backend: crate::ApiBackend::Interactions,
+            auth_scheme: crate::AuthScheme::XGoogApiKey,
+            ..Default::default()
+        })
+        .unwrap();
+        let (raw3, meta3) = client3
+            .conversation_stream_interactions(
+                xai_grok_sampling_types::ConversationRequest::from_items(vec![
+                    ConversationItem::user("hi"),
+                ]),
+            )
+            .await
+            .unwrap();
+        let evs3: Vec<_> = stream_interactions(
+            raw3,
+            meta3,
+            "gemini-4-carbon".to_owned(),
+            RequestId::random(),
+            Duration::from_secs(5),
+        )
+        .collect()
+        .await;
+        server.abort();
+        assert!(
+            !evs3.iter().any(|e| matches!(e, SamplingEvent::Completed { .. })),
+            "failed interaction.completed must not emit Completed: {:?}",
+            evs3
+        );
+        let err3 = evs3
+            .iter()
+            .find_map(|e| match e {
+                SamplingEvent::Failed { error, .. } => Some(error),
+                _ => None,
+            })
+            .expect("case3 must emit Failed");
+        assert!(err3.message.contains("invalid_request"));
+        assert!(!err3.is_retryable);
+    }
+
+    #[tokio::test]
+    async fn b5_requires_action_without_client_function_calls_maps_to_stop_not_tool_calls() {
+        let sse = concat!(
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"code_execution_call\",\"id\":\"ce_only\",\"arguments\":{\"code\":\"1+1\"}}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"code_execution_result\",\"call_id\":\"ce_only\",\"result\":{\"stdout\":\"2\"}}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"2\"}]}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":2}\n\n",
+            "event: interaction.completed\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"\",\"status\":\"requires_action\"}}\n\n",
+            "event: done\n",
+            "data: [DONE]\n\n",
+        );
+        let app = axum::Router::new().route(
+            "/v1beta/interactions",
+            axum::routing::post(move || async move {
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(sse))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = crate::SamplingClient::new(crate::SamplerConfig {
+            base_url: format!("http://{addr}/v1beta"),
+            api_key: Some("test-key".to_owned()),
+            model: "gemini-4-carbon".to_owned(),
+            api_backend: crate::ApiBackend::Interactions,
+            auth_scheme: crate::AuthScheme::XGoogApiKey,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let resp = client
+            .conversation_collect(xai_grok_sampling_types::ConversationRequest::from_items(
+                vec![ConversationItem::user("run code only")],
+            ))
+            .await
+            .expect("collect server-tool-only response");
+        server.abort();
+
+        assert!(resp.assistant().unwrap().tool_calls.is_empty());
+        assert_eq!(
+            resp.stop_reason,
+            Some(StopReason::Stop),
+            "I9: RequiresAction with zero client FunctionCall steps must map to StopReason::Stop"
+        );
     }
 }

@@ -652,29 +652,51 @@ pub(crate) fn decode_generate_content_json_body(
 }
 
 /// Parse one Gemini `/v1beta/interactions` SSE `data:` payload.
+///
+/// Deserializes `InteractionsSseEvent` before falling back to generic `try_parse_stream_error`
+/// so first-party `{"event_type": "error", "error": {"code": "...", "message": "..."}}` frames
+/// reach `stream_interactions` with their Interactions error code preserved.
 pub(crate) fn parse_interactions_event(
     event_name: &str,
     data: &str,
 ) -> Result<InteractionsSseEvent> {
-    if let Some(stream_error) = try_parse_stream_error(data) {
-        return Err(stream_error);
+    match serde_json::from_str::<InteractionsSseEvent>(data) {
+        Ok(mut parsed) => {
+            if parsed.event_type.is_empty() && !event_name.is_empty() {
+                parsed.event_type = event_name.to_owned();
+            }
+            if parsed.event_type.is_empty() && parsed.error.is_some() {
+                parsed.event_type = "error".to_owned();
+            }
+            if !parsed.event_type.is_empty()
+                || parsed.step.is_some()
+                || parsed.delta.is_some()
+                || parsed.interaction.is_some()
+                || parsed.error.is_some()
+            {
+                return Ok(parsed);
+            }
+            if let Some(stream_error) = try_parse_stream_error(data) {
+                return Err(stream_error);
+            }
+            Ok(parsed)
+        }
+        Err(e) => {
+            if let Some(stream_error) = try_parse_stream_error(data) {
+                return Err(stream_error);
+            }
+            tracing::error!(
+                error = %e,
+                raw_data = %SamplingClient::body_preview(data.as_bytes()),
+                "Failed to deserialize InteractionsSseEvent from stream"
+            );
+            Err(SamplingError::Serialization(e))
+        }
     }
-    let mut parsed = serde_json::from_str::<InteractionsSseEvent>(data).map_err(|e| {
-        tracing::error!(
-            error = %e,
-            raw_data = %SamplingClient::body_preview(data.as_bytes()),
-            "Failed to deserialize InteractionsSseEvent from stream"
-        );
-        SamplingError::Serialization(e)
-    })?;
-    if parsed.event_type.is_empty() && !event_name.is_empty() {
-        parsed.event_type = event_name.to_owned();
-    }
-    Ok(parsed)
 }
 
 /// Decode a 2xx Interactions body that arrived as unary JSON rather than SSE
-/// into a single `interaction.completed` event (or stream error envelope).
+/// into a single `interaction.completed` (or `error`) event.
 pub(crate) fn decode_interactions_json_body(bytes: &[u8]) -> Vec<Result<InteractionsSseEvent>> {
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => text.trim_start_matches('\u{feff}').trim(),
@@ -684,6 +706,16 @@ pub(crate) fn decode_interactions_json_body(bytes: &[u8]) -> Vec<Result<Interact
             )))];
         }
     };
+    if let Ok(err_body) =
+        serde_json::from_str::<xai_grok_sampling_types::interactions::InteractionErrorBody>(text)
+        && (err_body.error.code.is_some() || err_body.error.message.is_some())
+    {
+        return vec![Ok(InteractionsSseEvent {
+            event_type: "error".to_owned(),
+            error: Some(err_body.error),
+            ..Default::default()
+        })];
+    }
     if let Some(stream_error) = try_parse_stream_error(text) {
         return vec![Err(stream_error)];
     }
@@ -5482,12 +5514,13 @@ impl SamplingClient {
         Option<ResponseModelMetadata>,
     )> {
         request.trace.take();
-        let model = self.generate_content_model(
+        let raw_model = self.generate_content_model(
             (!request.inner.model.is_empty()).then_some(request.inner.model.as_str()),
         );
-        if request.inner.model.is_empty() {
-            request.inner.model = model.clone();
-        }
+        let model =
+            xai_grok_sampling_types::conversation::canonical_interactions_model_slug(&raw_model)
+                .into_owned();
+        request.inner.model = model.clone();
         request.inner.store = false;
         request.inner.stream = true;
         let url = self.interactions_url();
@@ -5766,7 +5799,12 @@ impl SamplingClient {
                 crate::stream::collect_response(events).await
             }
             ApiBackend::Interactions => {
-                let model = self.generate_content_model(request.model.as_deref());
+                let raw_model = self.generate_content_model(request.model.as_deref());
+                let model =
+                    xai_grok_sampling_types::conversation::canonical_interactions_model_slug(
+                        &raw_model,
+                    )
+                    .into_owned();
                 let (raw, meta) = self.conversation_stream_interactions(request).await?;
                 let events = crate::stream::stream_interactions(
                     raw,

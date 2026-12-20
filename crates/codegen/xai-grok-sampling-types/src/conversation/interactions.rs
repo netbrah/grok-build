@@ -268,6 +268,18 @@ pub fn resolve_interactions_tool_config(
     }
 }
 
+/// Whether `slug` identifies a Google Gemini model (leaf `gemini` / `gemini-*` / `*-gemini-*`).
+/// Used to guard `CrossModelSigPolicy::Passthrough` so non-Gemini ciphertexts can never pass.
+fn is_gemini_model_slug(slug: &str) -> bool {
+    let leaf = slug
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    leaf == "gemini" || leaf.starts_with("gemini-") || leaf.contains("-gemini-")
+}
+
 /// Kernel #3 (`I10`, `I11`, `I15`, `I17`): decide how a historical reasoning/thought item
 /// is projected onto an Interactions request.
 pub fn project_interactions_thought(
@@ -290,9 +302,16 @@ pub fn project_interactions_thought(
         Some(_) | None => false,
     };
 
-    let same_model = owner.is_some_and(|o| same_gemini_model(o, target_model));
+    let canonical_target = canonical_interactions_model_slug(target_model);
+    let canonical_owner = owner.map(canonical_interactions_model_slug);
+    let owner_is_gemini = canonical_owner
+        .as_deref()
+        .is_some_and(is_gemini_model_slug);
+    let same_model = canonical_owner
+        .as_deref()
+        .is_some_and(|o| same_gemini_model(o, canonical_target.as_ref()));
 
-    if backend_compatible && has_sig {
+    if backend_compatible && has_sig && owner_is_gemini {
         if same_model || policy.cross_model_sig == CrossModelSigPolicy::Passthrough {
             return ThoughtAction::ReplayWithSignature { include_summary };
         }
@@ -329,7 +348,9 @@ pub fn project_server_tool_carrier(
     target_model: &str,
     regime: ServerToolReplayRegime,
 ) -> ServerToolDecision {
-    if !same_gemini_model(owner, target_model) {
+    let canonical_owner = canonical_interactions_model_slug(owner);
+    let canonical_target = canonical_interactions_model_slug(target_model);
+    if !same_gemini_model(canonical_owner.as_ref(), canonical_target.as_ref()) {
         return ServerToolDecision::DropForeign;
     }
 
@@ -402,7 +423,9 @@ fn build_interactions_request_with_options(
     let model = canonical_interactions_model_slug(raw_model).into_owned();
 
     // Forward-owner lookup: per index, the model_id and whether the nearest forward
-    // Assistant carries any client function calls (`I15 NoUnsignedFunctionCall`).
+    // Assistant in the same turn carries any client function calls (`I15 NoUnsignedFunctionCall`).
+    // Resets across User / ToolResult turn boundaries and skips `model_id: None` neutral
+    // assistants when propagating owner (matching `projection::forward_owner_models`).
     let forward_assistant: Vec<(Option<&str>, bool)> = {
         let mut lookup = vec![(None, false); items.len()];
         let mut next: (Option<&str>, bool) = (None, false);
@@ -410,8 +433,19 @@ fn build_interactions_request_with_options(
             if let Some(slot) = lookup.get_mut(idx) {
                 *slot = next;
             }
-            if let ConversationItem::Assistant(a) = item {
-                next = (a.model_id.as_deref(), !a.tool_calls.is_empty());
+            match item {
+                ConversationItem::Assistant(a) => {
+                    let turn_has_fc = !a.tool_calls.is_empty();
+                    if let Some(model_id) = a.model_id.as_deref() {
+                        next = (Some(model_id), turn_has_fc);
+                    } else if turn_has_fc {
+                        next.1 = true;
+                    }
+                }
+                ConversationItem::User(_) | ConversationItem::ToolResult(_) => {
+                    next = (None, false);
+                }
+                _ => {}
             }
         }
         lookup
@@ -421,8 +455,18 @@ fn build_interactions_request_with_options(
     let mut steps: Vec<Step> = Vec::new();
     let mut seen_non_system = false;
     let mut thought_emitted_for_next_assistant = false;
+    let mut drop_next_assistant_fc_turn = false;
+    let mut dropped_call_ids: HashSet<String> = HashSet::new();
+    let mut pending_tool_result_media: Vec<InteractionContent> = Vec::new();
 
     for (idx, item) in items.iter().enumerate() {
+        if !matches!(item, ConversationItem::ToolResult(_))
+            && !pending_tool_result_media.is_empty()
+        {
+            steps.push(Step::UserInput {
+                content: std::mem::take(&mut pending_tool_result_media),
+            });
+        }
         match item {
             ConversationItem::System(s) => {
                 if !s.content.is_empty() {
@@ -438,6 +482,7 @@ fn build_interactions_request_with_options(
             ConversationItem::User(u) => {
                 seen_non_system = true;
                 thought_emitted_for_next_assistant = false;
+                drop_next_assistant_fc_turn = false;
                 let content = content_parts_to_interactions(&u.content);
                 if !content.is_empty() {
                     steps.push(Step::UserInput { content });
@@ -459,7 +504,7 @@ fn build_interactions_request_with_options(
                         (!t.text.is_empty()).then(|| InteractionContent::text(t.text.as_str()))
                     })
                     .collect();
-                let src_backend = owner.map(|_| ApiBackend::Interactions);
+                let src_backend = r.source_backend.clone();
                 let action = project_interactions_thought(
                     owner,
                     src_backend,
@@ -481,6 +526,7 @@ fn build_interactions_request_with_options(
                                 },
                             });
                             thought_emitted_for_next_assistant = true;
+                            drop_next_assistant_fc_turn = false;
                         }
                     }
                     ThoughtAction::ReplayWithSkipSentinel { include_summary } => {
@@ -493,8 +539,12 @@ fn build_interactions_request_with_options(
                             },
                         });
                         thought_emitted_for_next_assistant = true;
+                        drop_next_assistant_fc_turn = false;
                     }
-                    ThoughtAction::Omit | ThoughtAction::DropOrCompactTurn => {}
+                    ThoughtAction::DropOrCompactTurn => {
+                        drop_next_assistant_fc_turn = true;
+                    }
+                    ThoughtAction::Omit => {}
                 }
             }
             ConversationItem::BackendToolCall(BackendToolCallItem { kind }) => {
@@ -540,43 +590,66 @@ fn build_interactions_request_with_options(
             }
             ConversationItem::Assistant(a) => {
                 seen_non_system = true;
+                let mut skip_tool_calls = false;
                 // I15 (`NoUnsignedFunctionCall`): if this assistant turn carries client
                 // `function_call` steps without a preceding `Step::Thought`, apply Kernel #3
-                // so a sentinel thought is injected rather than sending an unsigned call.
-                if !a.tool_calls.is_empty() && !thought_emitted_for_next_assistant {
-                    let action = project_interactions_thought(
-                        a.model_id.as_deref(),
-                        None,
-                        &model,
-                        false,
-                        false,
-                        true,
-                        thought_policy,
-                    );
-                    if let ThoughtAction::ReplayWithSkipSentinel { .. } = action {
-                        steps.push(Step::Thought {
-                            signature: Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR.to_owned()),
-                            summary: Vec::new(),
-                        });
+                // so a sentinel thought is injected or the unsigned tool-call turn is dropped.
+                if !a.tool_calls.is_empty() {
+                    if drop_next_assistant_fc_turn {
+                        skip_tool_calls = true;
+                    } else if !thought_emitted_for_next_assistant {
+                        let action = project_interactions_thought(
+                            a.model_id.as_deref(),
+                            None,
+                            &model,
+                            false,
+                            false,
+                            true,
+                            thought_policy,
+                        );
+                        match action {
+                            ThoughtAction::ReplayWithSkipSentinel { .. } => {
+                                steps.push(Step::Thought {
+                                    signature: Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR.to_owned()),
+                                    summary: Vec::new(),
+                                });
+                            }
+                            ThoughtAction::DropOrCompactTurn => {
+                                skip_tool_calls = true;
+                            }
+                            ThoughtAction::ReplayWithSignature { .. } | ThoughtAction::Omit => {}
+                        }
                     }
                 }
                 thought_emitted_for_next_assistant = false;
+                drop_next_assistant_fc_turn = false;
                 if !a.content.is_empty() {
                     steps.push(Step::ModelOutput {
                         content: vec![InteractionContent::text(a.content.as_ref())],
                     });
                 }
-                for tc in &a.tool_calls {
-                    steps.push(Step::FunctionCall {
-                        id: (!tc.id.is_empty()).then(|| tc.id.to_string()),
-                        name: tc.name.clone(),
-                        arguments: parse_tool_call_arguments(&tc.arguments, &tc.name),
-                        signature: None,
-                    });
+                if skip_tool_calls {
+                    for tc in &a.tool_calls {
+                        if !tc.id.is_empty() {
+                            dropped_call_ids.insert(tc.id.to_string());
+                        }
+                    }
+                } else {
+                    for tc in &a.tool_calls {
+                        steps.push(Step::FunctionCall {
+                            id: (!tc.id.is_empty()).then(|| tc.id.to_string()),
+                            name: tc.name.clone(),
+                            arguments: parse_tool_call_arguments(&tc.arguments, &tc.name),
+                            signature: None,
+                        });
+                    }
                 }
             }
             ConversationItem::ToolResult(t) => {
                 seen_non_system = true;
+                if dropped_call_ids.contains(&t.tool_call_id) {
+                    continue;
+                }
                 let fn_name = function_name_for_result(&items, &t.tool_call_id);
                 let result = function_result_payload(&t.content, t.is_error);
                 steps.push(Step::FunctionResult {
@@ -586,22 +659,15 @@ fn build_interactions_request_with_options(
                     is_error: t.is_error.then_some(true),
                     signature: None,
                 });
-                // Any attached images on the tool result ride as a trailing user_input step
-                // so multimodal tool outputs remain visible in stateless replay.
-                let media: Vec<InteractionContent> = t
-                    .images
-                    .iter()
-                    .filter_map(|p| match p {
-                        ContentPart::Image { url } => Some(image_content_or_fallback(url)),
-                        ContentPart::Text { text } if !text.is_empty() => {
-                            Some(InteractionContent::text(text.as_ref()))
-                        }
-                        ContentPart::Text { .. } => None,
-                    })
-                    .collect();
-                if !media.is_empty() {
-                    steps.push(Step::UserInput { content: media });
-                }
+                // Defer any attached tool-result images until after contiguous parallel
+                // `function_result` steps so we never wedge `user_input` between siblings.
+                pending_tool_result_media.extend(t.images.iter().filter_map(|p| match p {
+                    ContentPart::Image { url } => Some(image_content_or_fallback(url)),
+                    ContentPart::Text { text } if !text.is_empty() => {
+                        Some(InteractionContent::text(text.as_ref()))
+                    }
+                    ContentPart::Text { .. } => None,
+                }));
             }
             ConversationItem::Discovery { item } => {
                 seen_non_system = true;
@@ -613,6 +679,11 @@ fn build_interactions_request_with_options(
                 }
             }
         }
+    }
+    if !pending_tool_result_media.is_empty() {
+        steps.push(Step::UserInput {
+            content: pending_tool_result_media,
+        });
     }
 
     let system_instruction = (!leading_system.is_empty()).then(|| leading_system.join("\n\n"));
@@ -1419,8 +1490,8 @@ mod tests {
         let mut req = ConversationRequest::from_items(vec![
             ConversationItem::system("Be concise."),
             ConversationItem::user("Run python"),
-            ConversationItem::Reasoning(
-                crate::rs::ReasoningItem {
+            ConversationItem::Reasoning(crate::conversation::ReasoningItemStore {
+                item: crate::rs::ReasoningItem {
                     id: Some(String::new()),
                     summary: vec![crate::rs::SummaryPart::SummaryText(
                         crate::rs::SummaryTextContent {
@@ -1430,9 +1501,10 @@ mod tests {
                     content: None,
                     encrypted_content: Some("sig_t1".to_owned()),
                     status: None,
-                }
-                .into(),
-            ),
+                },
+                mint_tag: None,
+                source_backend: Some(ApiBackend::Interactions),
+            }),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::GeminiCodeExecution(GeminiCodeExecutionItem {
                     id: "gc_1".to_owned(),
@@ -1613,8 +1685,8 @@ mod tests {
         // I17: default strip_summary=true omits summary while preserving real signature
         let mut req_with_summary = ConversationRequest::from_items(vec![
             ConversationItem::user("hi"),
-            ConversationItem::Reasoning(
-                crate::rs::ReasoningItem {
+            ConversationItem::Reasoning(crate::conversation::ReasoningItemStore {
+                item: crate::rs::ReasoningItem {
                     id: Some(String::new()),
                     summary: vec![crate::rs::SummaryPart::SummaryText(
                         crate::rs::SummaryTextContent {
@@ -1624,9 +1696,10 @@ mod tests {
                     content: None,
                     encrypted_content: Some("SIG_REAL".to_owned()),
                     status: None,
-                }
-                .into(),
-            ),
+                },
+                mint_tag: None,
+                source_backend: Some(ApiBackend::Interactions),
+            }),
             ConversationItem::Assistant(AssistantItem {
                 content: Arc::from("ok"),
                 tool_calls: vec![],
@@ -1784,5 +1857,439 @@ mod tests {
                 }
             }
         }
+
+        #[test]
+        fn prop_kernel3_thought_invariants_i10_i11_i15_i17(
+            owner in prop_oneof![
+                Just(None),
+                Just(Some("gemini-4-carbon")),
+                Just(Some("gemini-4-argon")),
+                Just(Some("gemini-helium")),
+                Just(Some("claude-opus-4-6")),
+                Just(Some("gpt-5.4")),
+                Just(Some("grok-4")),
+            ],
+            src_backend in prop_oneof![
+                Just(None),
+                Just(Some(ApiBackend::Interactions)),
+                Just(Some(ApiBackend::GenerateContent)),
+                Just(Some(ApiBackend::Messages)),
+                Just(Some(ApiBackend::Responses)),
+                Just(Some(ApiBackend::ChatCompletions)),
+            ],
+            target_model in prop_oneof![
+                Just("gemini-4-carbon"),
+                Just("gemini-4-argon"),
+                Just("gemini-helium"),
+            ],
+            has_sig in any::<bool>(),
+            has_summary in any::<bool>(),
+            turn_has_fc in any::<bool>(),
+            gc_sig_compat in any::<bool>(),
+            strip_summary in any::<bool>(),
+            cross_model_sig in prop_oneof![
+                Just(CrossModelSigPolicy::Passthrough),
+                Just(CrossModelSigPolicy::StripOmit),
+                Just(CrossModelSigPolicy::SkipSentinel),
+            ],
+            foreign_fc_policy in prop_oneof![
+                Just(ForeignFcPolicy::SkipSentinel),
+                Just(ForeignFcPolicy::DropOrCompact),
+            ],
+        ) {
+            let policy = ThoughtReplayPolicy {
+                gc_sig_compat,
+                strip_summary,
+                cross_model_sig,
+                foreign_fc_policy,
+            };
+            let action = project_interactions_thought(
+                owner,
+                src_backend.clone(),
+                target_model,
+                has_sig,
+                has_summary,
+                turn_has_fc,
+                policy,
+            );
+            let owner_is_gemini = owner.is_some_and(|o| o.contains("gemini"));
+            if let ThoughtAction::ReplayWithSignature { include_summary } = action {
+                // I10 + I11: never replay signature without sig, without Gemini owner, or from foreign backend.
+                prop_assert!(has_sig);
+                prop_assert!(owner_is_gemini);
+                let backend_ok = matches!(src_backend, Some(ApiBackend::Interactions))
+                    || (matches!(src_backend, Some(ApiBackend::GenerateContent)) && gc_sig_compat);
+                prop_assert!(backend_ok);
+                // I17: strip_summary=true always suppresses summary.
+                if strip_summary {
+                    prop_assert!(!include_summary);
+                }
+            }
+            if let ThoughtAction::ReplayWithSkipSentinel { include_summary } = action {
+                if strip_summary {
+                    prop_assert!(!include_summary);
+                }
+            }
+            // I15: function_call turns must never omit preceding thought.
+            if turn_has_fc {
+                prop_assert_ne!(action, ThoughtAction::Omit);
+            }
+        }
+
+        #[test]
+        fn prop_kernel4_server_tool_carrier_invariants_i12_h2(
+            carrier in prop_oneof![
+                Just(GeminiServerToolKind::GenerateContentCodeExecution),
+                Just(GeminiServerToolKind::InteractionsServerTool),
+            ],
+            owner in prop_oneof![
+                Just("gemini-4-carbon"),
+                Just("gemini-4-argon"),
+                Just("gemini-helium"),
+                Just("claude-opus-4-6"),
+            ],
+            target_backend in prop_oneof![
+                Just(ApiBackend::Interactions),
+                Just(ApiBackend::GenerateContent),
+                Just(ApiBackend::Responses),
+                Just(ApiBackend::Messages),
+            ],
+            target_model in prop_oneof![
+                Just("gemini-4-carbon"),
+                Just("gemini-4-argon"),
+                Just("gemini-helium"),
+            ],
+            regime in prop_oneof![
+                Just(ServerToolReplayRegime::VerbatimWithSig),
+                Just(ServerToolReplayRegime::StripSig),
+                Just(ServerToolReplayRegime::OmitSteps),
+            ],
+        ) {
+            let decision = project_server_tool_carrier(
+                carrier,
+                owner,
+                target_backend.clone(),
+                target_model,
+                regime,
+            );
+            let canonical_same = same_gemini_model(
+                canonical_interactions_model_slug(owner).as_ref(),
+                canonical_interactions_model_slug(target_model).as_ref(),
+            );
+            if !canonical_same {
+                prop_assert_eq!(decision, ServerToolDecision::DropForeign);
+            } else {
+                match (carrier, target_backend) {
+                    (GeminiServerToolKind::GenerateContentCodeExecution, ApiBackend::GenerateContent) => {
+                        prop_assert_eq!(decision, ServerToolDecision::ReplayVerbatimWithSig);
+                    }
+                    (GeminiServerToolKind::InteractionsServerTool, ApiBackend::Interactions) => {
+                        let expected = match regime {
+                            ServerToolReplayRegime::VerbatimWithSig => ServerToolDecision::ReplayVerbatimWithSig,
+                            ServerToolReplayRegime::StripSig => ServerToolDecision::ReplayStripSig,
+                            ServerToolReplayRegime::OmitSteps => ServerToolDecision::Omit,
+                        };
+                        prop_assert_eq!(decision, expected);
+                    }
+                    _ => prop_assert_eq!(decision, ServerToolDecision::DropForeign),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b1_lowering_never_leaks_foreign_or_generate_content_signatures() {
+        // 1. Non-Gemini (claude-opus-4-6) reasoning ciphertext on text-only turn must be omitted.
+        let mut req = ConversationRequest::from_items(vec![
+            ConversationItem::user("hello"),
+            ConversationItem::Reasoning(
+                crate::rs::ReasoningItem {
+                    id: Some("rs_claude".to_owned()),
+                    summary: vec![crate::rs::SummaryPart::SummaryText(
+                        crate::rs::SummaryTextContent {
+                            text: "claude thought".to_owned(),
+                        },
+                    )],
+                    content: None,
+                    encrypted_content: Some("CLAUDE_FOREIGN_SIG".to_owned()),
+                    status: None,
+                }
+                .into(),
+            ),
+            ConversationItem::Assistant(crate::conversation::AssistantItem {
+                content: "hi".into(),
+                tool_calls: vec![],
+                model_id: Some("claude-opus-4-6".to_owned()),
+                model_fingerprint: None,
+                reasoning_effort: None,
+            }),
+            ConversationItem::user("switch to gemini"),
+        ]);
+        req.model = Some("gemini-helium".to_owned());
+        let out = build_interactions_request(&req);
+        assert!(
+            !out.input.iter().any(|s| matches!(
+                s,
+                Step::Thought { signature: Some(sig), .. } if sig == "CLAUDE_FOREIGN_SIG"
+            )),
+            "foreign claude ciphertext must never leak into Step::Thought: {:?}",
+            out.input
+        );
+
+        // 2. Same-model GenerateContent/untagged reasoning ciphertext on FC turn must NOT leak
+        //    under gc_sig_compat=false; must inject SKIP_THOUGHT_SIGNATURE_VALIDATOR (I10 + I15).
+        let mut gc_req = ConversationRequest::from_items(vec![
+            ConversationItem::user("run tool"),
+            ConversationItem::Reasoning(
+                crate::rs::ReasoningItem {
+                    id: Some("rs_gc".to_owned()),
+                    summary: vec![],
+                    content: None,
+                    encrypted_content: Some("GC_NATIVE_SIG".to_owned()),
+                    status: None,
+                }
+                .into(),
+            ),
+            ConversationItem::Assistant(crate::conversation::AssistantItem {
+                content: "".into(),
+                tool_calls: vec![crate::conversation::ToolCall {
+                    namespace: None,
+                    id: "call_gc".into(),
+                    name: "read_file".to_owned(),
+                    arguments: r#"{"path":"a"}"#.into(),
+                }],
+                model_id: Some("gemini-4-carbon".to_owned()),
+                model_fingerprint: None,
+                reasoning_effort: None,
+            }),
+            ConversationItem::tool_result("call_gc", "ok"),
+        ]);
+        gc_req.model = Some("gemini-4-carbon".to_owned());
+        let gc_out = build_interactions_request(&gc_req);
+        assert!(
+            !gc_out.input.iter().any(|s| matches!(
+                s,
+                Step::Thought { signature: Some(sig), .. } if sig == "GC_NATIVE_SIG"
+            )),
+            "untagged/GenerateContent sig must not pass onto Interactions under gc_sig_compat=false: {:?}",
+            gc_out.input
+        );
+        assert!(
+            gc_out.input.iter().any(|s| matches!(
+                s,
+                Step::Thought { signature: Some(sig), .. } if sig == SKIP_THOUGHT_SIGNATURE_VALIDATOR
+            )),
+            "I15 requires skip sentinel before function_call when foreign/GC sig is rejected: {:?}",
+            gc_out.input
+        );
+    }
+
+    #[test]
+    fn b2_argon_canonicalization_preserves_turn2_server_tool_replay() {
+        assert_eq!(
+            project_server_tool_carrier(
+                GeminiServerToolKind::InteractionsServerTool,
+                "gemini-4-argon",
+                ApiBackend::Interactions,
+                "gemini-4-carbon",
+                ServerToolReplayRegime::VerbatimWithSig,
+            ),
+            ServerToolDecision::ReplayVerbatimWithSig
+        );
+
+        let mut req = ConversationRequest::from_items(vec![
+            ConversationItem::user("compute 2+2"),
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::GeminiInteractionsServerTool(
+                    crate::conversation::GeminiInteractionsServerToolItem {
+                        id: "ist_argon".to_owned(),
+                        model_id: "gemini-4-argon".to_owned(),
+                        steps: vec![
+                            Step::CodeExecutionCall {
+                                id: Some("ce_1".to_owned()),
+                                arguments: serde_json::json!({"code":"print(4)"}),
+                                signature: None,
+                            },
+                            Step::CodeExecutionResult {
+                                call_id: Some("ce_1".to_owned()),
+                                result: serde_json::json!({"stdout":"4"}),
+                                is_error: None,
+                                signature: None,
+                            },
+                        ],
+                    },
+                ),
+            }),
+            ConversationItem::Assistant(crate::conversation::AssistantItem {
+                content: "4".into(),
+                tool_calls: vec![],
+                model_id: Some("gemini-4-argon".to_owned()),
+                model_fingerprint: None,
+                reasoning_effort: None,
+            }),
+            ConversationItem::user("next"),
+        ]);
+        req.model = Some("gemini-4-argon".to_owned());
+        let out = build_interactions_request(&req);
+        assert_eq!(out.model, "gemini-4-carbon");
+        assert!(
+            out.input
+                .iter()
+                .any(|s| matches!(s, Step::CodeExecutionCall { .. })),
+            "aliased gemini-4-argon server-tool step must survive Turn-2 replay: {:?}",
+            out.input
+        );
+    }
+
+    #[test]
+    fn b6_drop_or_compact_skips_unsigned_fc_and_paired_tool_result() {
+        let mut req = ConversationRequest::from_items(vec![
+            ConversationItem::user("first"),
+            ConversationItem::Reasoning(
+                crate::rs::ReasoningItem {
+                    id: Some("rs_foreign".to_owned()),
+                    summary: vec![],
+                    content: None,
+                    encrypted_content: Some("FOREIGN_SIG".to_owned()),
+                    status: None,
+                }
+                .into(),
+            ),
+            ConversationItem::Assistant(crate::conversation::AssistantItem {
+                content: "".into(),
+                tool_calls: vec![crate::conversation::ToolCall {
+                    namespace: None,
+                    id: "call_drop_1".into(),
+                    name: "read_file".to_owned(),
+                    arguments: r#"{"path":"x"}"#.into(),
+                }],
+                model_id: Some("claude-opus-4-6".to_owned()),
+                model_fingerprint: None,
+                reasoning_effort: None,
+            }),
+            ConversationItem::tool_result("call_drop_1", "contents"),
+            ConversationItem::user("second"),
+        ]);
+        req.model = Some("gemini-4-carbon".to_owned());
+        let policy = ThoughtReplayPolicy {
+            foreign_fc_policy: ForeignFcPolicy::DropOrCompact,
+            ..ThoughtReplayPolicy::default()
+        };
+        let out = build_interactions_request_with_options(
+            &req,
+            false,
+            policy,
+            ServerToolReplayRegime::default(),
+        );
+        assert!(
+            !out.input
+                .iter()
+                .any(|s| matches!(s, Step::FunctionCall { .. })),
+            "I15 DropOrCompact must not emit unsigned FunctionCall: {:?}",
+            out.input
+        );
+        assert!(
+            !out.input
+                .iter()
+                .any(|s| matches!(s, Step::FunctionResult { .. })),
+            "DropOrCompact must co-skip paired FunctionResult: {:?}",
+            out.input
+        );
+    }
+
+    #[test]
+    fn nit_forward_assistant_resets_across_user_and_keeps_owner_across_none_model() {
+        // Orphaned Reasoning before a User turn must NOT inherit the subsequent turn's FC flag.
+        let mut req = ConversationRequest::from_items(vec![
+            ConversationItem::Reasoning(
+                crate::rs::ReasoningItem {
+                    id: Some("rs_orphan".to_owned()),
+                    summary: vec![],
+                    content: None,
+                    encrypted_content: None,
+                    status: None,
+                }
+                .into(),
+            ),
+            ConversationItem::user("fresh turn"),
+            ConversationItem::Assistant(crate::conversation::AssistantItem {
+                content: "".into(),
+                tool_calls: vec![crate::conversation::ToolCall {
+                    namespace: None,
+                    id: "call_later".into(),
+                    name: "read_file".to_owned(),
+                    arguments: r#"{"path":"y"}"#.into(),
+                }],
+                model_id: Some("gemini-4-carbon".to_owned()),
+                model_fingerprint: None,
+                reasoning_effort: None,
+            }),
+            ConversationItem::tool_result("call_later", "ok"),
+        ]);
+        req.model = Some("gemini-4-carbon".to_owned());
+        let out = build_interactions_request(&req);
+        // Orphaned Reasoning before User must be omitted (not emit a skip sentinel before UserInput).
+        assert!(
+            matches!(out.input.first(), Some(Step::UserInput { .. })),
+            "orphaned reasoning before User must not inherit next turn's turn_has_fc: {:?}",
+            out.input
+        );
+    }
+
+    #[test]
+    fn nit_parallel_tool_result_images_deferred_after_contiguous_function_results() {
+        let mut req = ConversationRequest::from_items(vec![
+            ConversationItem::user("inspect two files"),
+            ConversationItem::Assistant(crate::conversation::AssistantItem {
+                content: "".into(),
+                tool_calls: vec![
+                    crate::conversation::ToolCall {
+                        namespace: None,
+                        id: "c1".into(),
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"a.png"}"#.into(),
+                    },
+                    crate::conversation::ToolCall {
+                        namespace: None,
+                        id: "c2".into(),
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"b.txt"}"#.into(),
+                    },
+                ],
+                model_id: Some("gemini-4-carbon".to_owned()),
+                model_fingerprint: None,
+                reasoning_effort: None,
+            }),
+            ConversationItem::ToolResult(crate::conversation::ToolResultItem {
+                tool_call_id: "c1".to_owned(),
+                content: "image attached".into(),
+                images: vec![ContentPart::Image {
+                    url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                }],
+                is_error: false,
+                repair: None,
+            }),
+            ConversationItem::tool_result("c2", "plain text"),
+        ]);
+        req.model = Some("gemini-4-carbon".to_owned());
+        let out = build_interactions_request(&req);
+        let fr_positions: Vec<usize> = out
+            .input
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| matches!(s, Step::FunctionResult { .. }).then_some(i))
+            .collect();
+        assert_eq!(fr_positions.len(), 2);
+        assert_eq!(
+            fr_positions[1],
+            fr_positions[0] + 1,
+            "contiguous parallel FunctionResult steps must not have UserInput wedged between them: {:?}",
+            out.input
+        );
+        assert!(
+            matches!(out.input.get(fr_positions[1] + 1), Some(Step::UserInput { .. })),
+            "deferred image UserInput must follow the contiguous FunctionResult run: {:?}",
+            out.input
+        );
     }
 }
