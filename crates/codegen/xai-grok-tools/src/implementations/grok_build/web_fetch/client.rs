@@ -231,7 +231,12 @@ impl WebFetchClient {
         })
     }
 
-    async fn current_remote_key(&self) -> Option<String> {
+    async fn current_remote_key(&self, route: &WebFetchRemoteRoute) -> Option<String> {
+        if route.auth_scheme != crate::implementations::web_search::UtilityAuthScheme::Bearer
+            || !route.use_session_provider
+        {
+            return None;
+        }
         crate::types::api_key_provider::resolve_bearer(self.api_key_provider.as_ref()).await
     }
 
@@ -268,7 +273,7 @@ impl WebFetchClient {
                 false,
             ),
         };
-        let sent_key = self.current_remote_key().await;
+        let sent_key = self.current_remote_key(route).await;
         let mut req = client
             .post(&endpoint)
             .json(&body)
@@ -2006,6 +2011,7 @@ mod tests {
             model: "gemini-3.8-flash".to_string(),
             api_backend: UtilityApiBackend::Interactions,
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: indexmap::IndexMap::new(),
         };
         let client = WebFetchClient::new_with_remote(&params, Some(route), None, None).unwrap();
@@ -2058,6 +2064,7 @@ mod tests {
             model: "gemini-3.8-flash".to_string(),
             api_backend: UtilityApiBackend::Interactions,
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: indexmap::IndexMap::new(),
         };
         let client = WebFetchClient::new_with_remote(&params, Some(route), None, None).unwrap();
@@ -2103,6 +2110,7 @@ mod tests {
             model: "gemini-3.8-flash".to_string(),
             api_backend: UtilityApiBackend::Interactions,
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: indexmap::IndexMap::new(),
         };
         let client = WebFetchClient::new_with_remote(&params, Some(route), None, None).unwrap();
@@ -2144,6 +2152,7 @@ mod tests {
             model: "gemini-3.8-flash".to_string(),
             api_backend: UtilityApiBackend::Interactions,
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: indexmap::IndexMap::new(),
         };
         let client = WebFetchClient::new_with_remote(&params, Some(route), None, None).unwrap();
@@ -2199,6 +2208,7 @@ mod tests {
             model: "gemini-4-argon".to_string(),
             api_backend: UtilityApiBackend::Interactions,
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: indexmap::IndexMap::new(),
         };
         let client = WebFetchClient::new_with_remote(&params, Some(route), None, None).unwrap();
@@ -2268,6 +2278,7 @@ mod tests {
             model: "gemini-3.8-flash".to_string(),
             api_backend: UtilityApiBackend::GenerateContent,
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: indexmap::IndexMap::new(),
         };
         let client =
@@ -2317,6 +2328,7 @@ mod tests {
             model: "gemini-3.8-flash".to_string(),
             api_backend: UtilityApiBackend::Interactions,
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: indexmap::IndexMap::new(),
         };
         let client = WebFetchClient::new_with_remote(
@@ -2386,6 +2398,7 @@ mod tests {
             model: "gemini-3.8-flash".to_string(),
             api_backend: UtilityApiBackend::Interactions,
             auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
             extra_headers: indexmap::IndexMap::new(),
         };
         let client = WebFetchClient::new_with_remote(&params, Some(route), None, None).unwrap();
@@ -2404,6 +2417,190 @@ mod tests {
             }
             other => panic!("expected Content, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn pr_c_r2_b1_web_fetch_x_goog_api_key_never_clobbered_by_session_provider() {
+        use crate::implementations::web_search::UtilityAuthScheme;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        struct SessionSecretProvider;
+        impl crate::types::api_key_provider::ApiKeyProvider for SessionSecretProvider {
+            fn current_api_key(&self) -> Option<String> {
+                Some("xai-session-secret".to_string())
+            }
+        }
+        let google_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions"))
+            .and(header("x-goog-api-key", "google-api-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "inter_b1_wf",
+                "status": "completed",
+                "steps": [
+                    {
+                        "type": "url_context_result",
+                        "call_id": "ucc_b1",
+                        "result": [{"url": "https://example.invalid/docs", "status": "success"}]
+                    },
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": "Fetched cleanly with google-api-key"}]
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&google_server)
+            .await;
+
+        let params = WebFetchParams::default();
+        let route = WebFetchRemoteRoute {
+            api_key: "google-api-key".to_string(),
+            base_url: format!("{}/v1beta", google_server.uri()),
+            model: "gemini-3.8-flash".to_string(),
+            api_backend: UtilityApiBackend::Interactions,
+            auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
+            extra_headers: indexmap::IndexMap::new(),
+        };
+        let client = WebFetchClient::new_with_remote(
+            &params,
+            Some(route),
+            Some(std::sync::Arc::new(SessionSecretProvider)),
+            None,
+        )
+        .unwrap();
+        let url = Url::parse("https://example.invalid/docs").unwrap();
+        let out = client
+            .fetch_classified(
+                &url,
+                "https://example.invalid/docs",
+                FetchUrlClass::Public,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("B1: x-goog-api-key must not be clobbered by session provider");
+        match out {
+            WebFetchOutput::Content(c) => {
+                assert!(c.content.contains("Fetched cleanly with google-api-key"));
+            }
+            other => panic!("expected Content, got {other:?}"),
+        }
+        let requests = google_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("x-goog-api-key")
+                .and_then(|v| v.to_str().ok()),
+            Some("google-api-key")
+        );
+        assert!(
+            requests[0].headers.get("authorization").is_none(),
+            "B1: Authorization must not be sent on XGoogApiKey route"
+        );
+    }
+
+    #[tokio::test]
+    async fn pr_c_r2_b1_web_fetch_byok_bearer_never_clobbered_by_session_provider() {
+        use crate::implementations::web_search::UtilityAuthScheme;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        struct SessionSecretProvider;
+        impl crate::types::api_key_provider::ApiKeyProvider for SessionSecretProvider {
+            fn current_api_key(&self) -> Option<String> {
+                Some("xai-session-secret".to_string())
+            }
+        }
+        let google_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions"))
+            .and(header("authorization", "Bearer vertex-tok"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "inter_b1_byok_wf",
+                "status": "completed",
+                "steps": [
+                    {
+                        "type": "url_context_result",
+                        "call_id": "ucc_byok",
+                        "result": [{"url": "https://example.invalid/byok", "status": "success"}]
+                    },
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": "Fetched cleanly with vertex-tok"}]
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&google_server)
+            .await;
+
+        let params = WebFetchParams::default();
+        let route = WebFetchRemoteRoute {
+            api_key: "vertex-tok".to_string(),
+            base_url: format!("{}/v1beta", google_server.uri()),
+            model: "gemini-3.8-flash".to_string(),
+            api_backend: UtilityApiBackend::Interactions,
+            auth_scheme: UtilityAuthScheme::Bearer,
+            use_session_provider: false,
+            extra_headers: indexmap::IndexMap::new(),
+        };
+        let client = WebFetchClient::new_with_remote(
+            &params,
+            Some(route),
+            Some(std::sync::Arc::new(SessionSecretProvider)),
+            None,
+        )
+        .unwrap();
+        let url = Url::parse("https://example.invalid/byok").unwrap();
+        let out = client
+            .fetch_classified(
+                &url,
+                "https://example.invalid/byok",
+                FetchUrlClass::Public,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("B1: BYOK Bearer must not be clobbered by session provider");
+        match out {
+            WebFetchOutput::Content(c) => {
+                assert!(c.content.contains("Fetched cleanly with vertex-tok"));
+            }
+            other => panic!("expected Content, got {other:?}"),
+        }
+        let requests = google_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer vertex-tok")
+        );
+    }
+
+    #[test]
+    fn pr_c_r2_n1_web_fetch_remote_route_debug_redacts_api_key() {
+        use crate::implementations::web_search::UtilityAuthScheme;
+        let route = WebFetchRemoteRoute {
+            api_key: "super-secret-google-key-987654".to_string(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+            model: "gemini-3.8-flash".to_string(),
+            api_backend: UtilityApiBackend::Interactions,
+            auth_scheme: UtilityAuthScheme::XGoogApiKey,
+            use_session_provider: false,
+            extra_headers: indexmap::IndexMap::new(),
+        };
+        let rendered = format!("{route:?}");
+        assert!(rendered.contains("***REDACTED***"), "got: {rendered}");
+        assert!(
+            !rendered.contains("super-secret-google-key-987654"),
+            "apex N1: Debug output must never leak api_key: {rendered}"
+        );
     }
 
     // ── Kernel #9 (`decide_web_fetch_route` + `decide_web_fetch_fallback`) ──

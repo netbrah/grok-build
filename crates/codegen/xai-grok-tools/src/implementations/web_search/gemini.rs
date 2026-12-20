@@ -135,7 +135,6 @@ impl GeminiUtilityRequest {
             "tools": [tool],
             "generation_config": {
                 "max_output_tokens": self.max_output_tokens,
-                "temperature": self.temperature,
             },
         });
         if let Some(instruction) = &self.system_instruction {
@@ -258,7 +257,8 @@ impl GeminiUtilityResult {
     /// Extracts text from `model_output` steps and grounding chunks from both
     /// `url_citation` annotations on `model_output` text blocks and any URL-bearing
     /// entries inside `google_search_result` steps. Returns `None` on missing `steps`,
-    /// `status == "failed"`, or an error payload so callers never surface false-green results.
+    /// `status == "failed"` / `"cancelled"`, or an error payload so callers never surface
+    /// false-green results.
     pub fn parse_interactions(value: &Value) -> Option<Self> {
         if value.get("error").is_some_and(|e| !e.is_null()) {
             return None;
@@ -267,7 +267,7 @@ impl GeminiUtilityResult {
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if status.eq_ignore_ascii_case("failed") {
+        if status.eq_ignore_ascii_case("failed") || status.eq_ignore_ascii_case("cancelled") {
             return None;
         }
         let steps = value.get("steps")?.as_array()?;
@@ -395,7 +395,10 @@ pub fn parse_interactions_url_context(value: &Value) -> UrlContextParseOutcome {
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if status.eq_ignore_ascii_case("failed") {
+    if status.eq_ignore_ascii_case("failed")
+        || status.eq_ignore_ascii_case("cancelled")
+        || status.eq_ignore_ascii_case("incomplete")
+    {
         return UrlContextParseOutcome::PaywallOrUnsupported;
     }
     let Some(steps) = value.get("steps").and_then(Value::as_array) else {
@@ -727,5 +730,50 @@ mod tests {
     fn t2_attempt_timeouts_pin_the_spec_values() {
         assert_eq!(CONNECT_TIMEOUT_SECS, 10);
         assert_eq!(ATTEMPT_TIMEOUT_SECS, 60);
+    }
+
+    #[test]
+    fn pr_c_r2_interactions_body_omits_deprecated_temperature_and_keeps_max_output_tokens() {
+        let body = t2_request().interactions_body();
+        let gen_cfg = body["generation_config"]
+            .as_object()
+            .expect("generation_config must be an object");
+        assert_eq!(gen_cfg.get("max_output_tokens"), Some(&json!(8192)));
+        assert!(
+            !gen_cfg.contains_key("temperature"),
+            "google NIT-1: Interactions generation_config must omit deprecated temperature"
+        );
+    }
+
+    #[test]
+    fn pr_c_r2_interactions_parsers_reject_cancelled_and_incomplete_url_context() {
+        let cancelled_search = json!({
+            "id": "inter_cancel",
+            "status": "cancelled",
+            "steps": [
+                {"type": "google_search_result", "result": [{"url": "https://example.org", "title": "Ex"}]},
+                {"type": "model_output", "content": [{"type": "text", "text": "partial"}]}
+            ]
+        });
+        assert!(
+            GeminiUtilityResult::parse_interactions(&cancelled_search).is_none(),
+            "google NIT-2 / formal N2: cancelled interactions search must not surface"
+        );
+
+        for terminal in ["failed", "cancelled", "incomplete"] {
+            let url_ctx = json!({
+                "id": "inter_uc",
+                "status": terminal,
+                "steps": [
+                    {"type": "url_context_result", "result": [{"url": "https://example.org", "status": "success"}]},
+                    {"type": "model_output", "content": [{"type": "text", "text": "truncated summary"}]}
+                ]
+            });
+            assert_eq!(
+                parse_interactions_url_context(&url_ctx),
+                UrlContextParseOutcome::PaywallOrUnsupported,
+                "url_context status={terminal} must trigger local reqwest+htmd fallback"
+            );
+        }
     }
 }

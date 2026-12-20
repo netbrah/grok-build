@@ -725,6 +725,7 @@ mod legacy_tests {
                 model: "grok-4".to_string(),
                 api_backend: None,
                 auth_scheme: Default::default(),
+                use_session_provider: false,
                 extra_headers: Default::default(),
                 alpha_test_key: None,
                 allowed_domains: None,

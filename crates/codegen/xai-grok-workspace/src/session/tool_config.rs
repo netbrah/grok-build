@@ -499,6 +499,7 @@ impl SessionContextFactory for WorkspaceSessionContextFactory {
                                 model: ws_model,
                                 api_backend: ws_backend,
                                 auth_scheme: UtilityAuthScheme::Bearer,
+                                use_session_provider: true,
                                 extra_headers: headers,
                                 alpha_test_key: None,
                                 allowed_domains: None,
@@ -624,6 +625,7 @@ fn build_web_fetch_config(
                 model,
                 api_backend: UtilityApiBackend::Interactions,
                 auth_scheme: UtilityAuthScheme::Bearer,
+                use_session_provider: true,
                 extra_headers,
             })
         });

@@ -474,9 +474,13 @@ fn hidden_default_web_search_resolution_is_explicit_and_responses_only() {
 }
 
 #[test]
+#[serial]
 fn resolve_web_fetch_sampling_config_requires_gemini_catalog_row_and_credentials() {
+    use crate::agent::auth_method::{LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR};
+    let _xai = EnvGuard::set(XAI_API_KEY_ENV_VAR, "ambient-xai-secret");
+    let _legacy = EnvGuard::unset(LEGACY_XAI_API_KEY_ENV_VAR);
     let cfg = Config::default();
-    let models = resolve_model_list(&cfg, None);
+    let mut models = resolve_model_list(&cfg, None);
     // Absent or local sentinel cleanly returns None (local reqwest+htmd).
     assert!(resolve_web_fetch_sampling_config(None, &models, Some("tok"), false, None, None).is_none());
     assert!(resolve_web_fetch_sampling_config(Some(""), &models, Some("tok"), false, None, None).is_none());
@@ -485,28 +489,156 @@ fn resolve_web_fetch_sampling_config_requires_gemini_catalog_row_and_credentials
     assert!(resolve_web_fetch_sampling_config(Some("gpt-6.1-terra"), &models, Some("tok"), false, None, None).is_none());
     // Missing model returns None (no hidden fallback).
     assert!(resolve_web_fetch_sampling_config(Some("gemini-nonexistent"), &models, Some("tok"), false, None, None).is_none());
-    // Gemini catalog row with credentials resolves to Interactions + XGoogApiKey.
+    // (a) Baked gemini-3.8-flash (generativelanguage.googleapis.com, XGoogApiKey) without its
+    // own credentials returns None even when session_key and ambient XAI_API_KEY are set (B2).
+    assert!(
+        resolve_web_fetch_sampling_config(
+            Some("gemini-3.8-flash"),
+            &models,
+            Some("xai-session-tok"),
+            false,
+            None,
+            None,
+        )
+        .is_none()
+    );
+    // (b) Gemini catalog row with its own api_key resolves to Interactions + XGoogApiKey
+    // and marks uses_session_token == false (B1/B2).
+    models
+        .get_mut("gemini-3.8-flash")
+        .expect("baked gemini-3.8-flash row")
+        .api_key = Some("goog-own-api-key".to_string());
     let resolved = resolve_web_fetch_sampling_config(
         Some("gemini-3.8-flash"),
         &models,
-        Some("goog-session-key"),
+        Some("xai-session-tok"),
         false,
         None,
         None,
     )
-    .expect("gemini-3.8-flash should resolve for web_fetch");
+    .expect("gemini-3.8-flash with own api_key should resolve for web_fetch");
     assert_eq!(resolved.model, "gemini-3.8-flash");
     assert_eq!(resolved.api_backend, ApiBackend::Interactions);
     assert_eq!(
         resolved.auth_scheme,
         xai_grok_sampling_types::AuthScheme::XGoogApiKey
     );
-    assert_eq!(resolved.api_key.as_deref(), Some("goog-session-key"));
-    // Missing credentials returns None -> falls back to local reqwest+htmd.
-    assert!(
-        resolve_web_fetch_sampling_config(Some("gemini-3.8-flash"), &models, None, false, None, None)
-            .is_none()
+    assert_eq!(resolved.api_key.as_deref(), Some("goog-own-api-key"));
+    assert!(!resolved.uses_session_token);
+    // (c) Proxy-routed Gemini row (is_xai_api_url + Bearer) with session_key resolves Some
+    // with uses_session_token == true.
+    let mut proxy_gemini = test_model_entry(
+        "gemini-3.8-flash",
+        "https://api.x.ai/v1",
+        None,
+        None,
+        None,
     );
+    proxy_gemini.info.api_backend = ApiBackend::Interactions;
+    proxy_gemini.info.auth_scheme = xai_grok_sampling_types::AuthScheme::Bearer;
+    models.insert("gemini-proxy".to_string(), proxy_gemini);
+    let proxied = resolve_web_fetch_sampling_config(
+        Some("gemini-proxy"),
+        &models,
+        Some("xai-session-tok"),
+        false,
+        None,
+        None,
+    )
+    .expect("proxy-routed Gemini Bearer row with session_key should resolve");
+    assert_eq!(proxied.api_backend, ApiBackend::Interactions);
+    assert_eq!(
+        proxied.auth_scheme,
+        xai_grok_sampling_types::AuthScheme::Bearer
+    );
+    assert_eq!(proxied.api_key.as_deref(), Some("xai-session-tok"));
+    assert!(proxied.uses_session_token);
+}
+
+#[test]
+#[serial]
+fn pr_c_r2_b2_unconfigured_baked_gemini_never_inherits_xai_session_or_env_key() {
+    use crate::agent::auth_method::{LEGACY_XAI_API_KEY_ENV_VAR, XAI_API_KEY_ENV_VAR};
+    const GOOG_ENV: &str = "PR_C_R2_B2_TEST_GEMINI_KEY";
+    let _xai = EnvGuard::set(XAI_API_KEY_ENV_VAR, "ambient-xai-env-key");
+    let _legacy = EnvGuard::unset(LEGACY_XAI_API_KEY_ENV_VAR);
+    let _goog = EnvGuard::unset(GOOG_ENV);
+
+    let cfg = Config::default();
+    let mut models = resolve_model_list(&cfg, None);
+    let endpoints = EndpointsConfig::default();
+    // (a) Baked gemini-3.8-flash points at generativelanguage.googleapis.com with XGoogApiKey
+    // and NO own credentials: neither xAI session_key nor ambient XAI_API_KEY may attach.
+    assert!(
+        resolve_web_fetch_sampling_config(
+            Some("gemini-3.8-flash"),
+            &models,
+            Some("xai-session-tok"),
+            false,
+            None,
+            None,
+        )
+        .is_none(),
+        "B2: unconfigured baked Google web_fetch row must return None (local fallback), never inherit xAI session_key or XAI_API_KEY"
+    );
+    assert!(
+        resolve_web_search_sampling_config(
+            "gemini-3.8-flash",
+            &models,
+            Some("xai-session-tok"),
+            false,
+            None,
+            None,
+            &endpoints,
+        )
+        .is_none(),
+        "B2: unconfigured baked Google web_search row must return None, never inherit xAI session_key or XAI_API_KEY"
+    );
+    // (b) Configuring own env_key and setting it unlocks both web_fetch and web_search cleanly.
+    models
+        .get_mut("gemini-3.8-flash")
+        .expect("baked gemini-3.8-flash row")
+        .env_key = Some(EnvKeys::One(GOOG_ENV.to_string()));
+    // Unset env_key still fails closed (never falls through to session_key or XAI_API_KEY).
+    assert!(
+        resolve_web_fetch_sampling_config(
+            Some("gemini-3.8-flash"),
+            &models,
+            Some("xai-session-tok"),
+            false,
+            None,
+            None,
+        )
+        .is_none()
+    );
+    let _goog_set = EnvGuard::set(GOOG_ENV, "real-google-env-key");
+    let wf = resolve_web_fetch_sampling_config(
+        Some("gemini-3.8-flash"),
+        &models,
+        Some("xai-session-tok"),
+        false,
+        None,
+        None,
+    )
+    .expect("gemini-3.8-flash with set env_key must resolve for web_fetch");
+    assert_eq!(wf.api_key.as_deref(), Some("real-google-env-key"));
+    assert_eq!(wf.api_backend, ApiBackend::Interactions);
+    assert_eq!(wf.auth_scheme, xai_grok_sampling_types::AuthScheme::XGoogApiKey);
+    assert!(!wf.uses_session_token);
+    let ws = resolve_web_search_sampling_config(
+        "gemini-3.8-flash",
+        &models,
+        Some("xai-session-tok"),
+        false,
+        None,
+        None,
+        &endpoints,
+    )
+    .expect("gemini-3.8-flash with set env_key must resolve for web_search");
+    assert_eq!(ws.api_key.as_deref(), Some("real-google-env-key"));
+    assert_eq!(ws.api_backend, ApiBackend::Interactions);
+    assert_eq!(ws.auth_scheme, xai_grok_sampling_types::AuthScheme::XGoogApiKey);
+    assert!(!ws.uses_session_token);
 }
 #[test]
 fn finalize_image_describe_sampler_none_uses_active_session_model_not_forced_helper() {

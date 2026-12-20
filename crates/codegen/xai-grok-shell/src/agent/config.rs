@@ -7338,6 +7338,7 @@ pub(crate) fn sampling_config_for_model(
         mcp_servers: info.mcp_servers.clone(),
         mcp_toolset_server,
         auth_scheme: credentials.auth_scheme,
+        uses_session_token: credentials.auth_type == xai_chat_state::AuthType::SessionToken,
         request_compression,
         extra_headers,
         extra_response_includes,
@@ -7488,6 +7489,22 @@ fn resolve_hidden_default_web_search_sampling_config(
         None,
     )
 }
+/// Fail-closed credential guard for utility tools (`web_search`, `web_fetch`, `B2`):
+/// returns `false` if the catalog row routes to a non-xAI endpoint without its own
+/// credentials (`custom_endpoint_credential_error`) OR uses a non-`Bearer` auth scheme
+/// (`XGoogApiKey`/`XApiKey`) without its own credentials, preventing ambient `XAI_API_KEY`
+/// or an xAI `session_key` from ever leaking onto unconfigured baked Google/BYOK rows.
+fn utility_entry_has_valid_credentials(entry: &ModelEntry) -> bool {
+    if custom_endpoint_credential_error(entry).is_some() {
+        return false;
+    }
+    if entry.info.auth_scheme != xai_grok_sampling_types::AuthScheme::Bearer
+        && !entry.has_own_credentials()
+    {
+        return false;
+    }
+    true
+}
 pub(crate) fn resolve_web_search_sampling_config(
     model_id: &str,
     models: &IndexMap<String, ModelEntry>,
@@ -7498,6 +7515,13 @@ pub(crate) fn resolve_web_search_sampling_config(
     endpoints: &EndpointsConfig,
 ) -> Option<SamplerConfig> {
     let resolved = if let Some(entry) = find_model_by_id(models, model_id).cloned() {
+        if !utility_entry_has_valid_credentials(&entry) {
+            tracing::warn!(
+                web_search_model = %model_id,
+                "web search model routes to a custom or non-Bearer endpoint with no own credentials; disabling web search"
+            );
+            return None;
+        }
         let credentials = resolve_credentials_enforced(&entry, session_key, disable_api_key_auth);
         if credentials.api_key.is_none() && entry.effective_auth_provider().is_some() {
             tracing::warn!(
@@ -7582,6 +7606,9 @@ pub(crate) fn resolve_web_fetch_sampling_config(
         return None;
     }
     if !entry.info.api_backend.is_gemini_native() {
+        return None;
+    }
+    if !utility_entry_has_valid_credentials(&entry) {
         return None;
     }
     let credentials = resolve_credentials_enforced(&entry, session_key, disable_api_key_auth);
