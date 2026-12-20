@@ -902,8 +902,9 @@ pub(super) mod tests {
             xai_grok_sampling_types::ApiBackend::Messages => "/v1/messages",
             xai_grok_sampling_types::ApiBackend::Responses => "/v1/responses",
             xai_grok_sampling_types::ApiBackend::ChatCompletions => "/v1/chat/completions",
-            xai_grok_sampling_types::ApiBackend::GenerateContent => {
-                unreachable!("fixture backends are path-only (no GenerateContent row)")
+            xai_grok_sampling_types::ApiBackend::GenerateContent
+            | xai_grok_sampling_types::ApiBackend::Interactions => {
+                unreachable!("fixture backends are path-only (no GenerateContent/Interactions row)")
             }
         };
         assert_eq!(request.path, expected_path);
@@ -1260,6 +1261,10 @@ pub(super) mod tests {
             }
             ApiBackend::GenerateContent => serde_json::to_value(
                 xai_grok_sampling_types::conversation::build_generate_content_request(request),
+            )
+            .unwrap(),
+            ApiBackend::Interactions => serde_json::to_value(
+                xai_grok_sampling_types::conversation::build_interactions_request(request),
             )
             .unwrap(),
         }
@@ -1993,8 +1998,9 @@ pub(super) mod tests {
             xai_grok_sampling_types::ApiBackend::Messages => "/v1/messages",
             xai_grok_sampling_types::ApiBackend::Responses => "/v1/responses",
             xai_grok_sampling_types::ApiBackend::ChatCompletions => "/v1/chat/completions",
-            xai_grok_sampling_types::ApiBackend::GenerateContent => {
-                unreachable!("fixture backends are path-only (no GenerateContent row)")
+            xai_grok_sampling_types::ApiBackend::GenerateContent
+            | xai_grok_sampling_types::ApiBackend::Interactions => {
+                unreachable!("fixture backends are path-only (no GenerateContent/Interactions row)")
             }
         };
         assert_eq!(exchange.path, expected_path);

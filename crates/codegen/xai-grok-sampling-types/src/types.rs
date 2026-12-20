@@ -1178,9 +1178,23 @@ pub enum ApiBackend {
     Messages,
     /// Use the Google Gemini `generateContent` API natively (`models/{model}:streamGenerateContent?alt=sse` under the configured `base_url`; the Gemini Developer API and Vertex AI share the shape). Opt-in only: no slug inference routes here, so existing Gemini rows served through OpenAI-compatible proxies keep their wire.
     GenerateContent,
+    /// Use the Google Gemini Interactions API natively (`/v1beta/interactions`, stateless `Step[]` replay with `store: false` and no `previous_interaction_id`). Opt-in only: no slug inference routes here.
+    Interactions,
 }
 
 impl ApiBackend {
+    /// Parse a wire/config backend identifier (`snake_case`).
+    pub fn from_wire_str(s: &str) -> Option<Self> {
+        match s {
+            "responses" => Some(Self::Responses),
+            "chat_completions" => Some(Self::ChatCompletions),
+            "messages" => Some(Self::Messages),
+            "generate_content" => Some(Self::GenerateContent),
+            "interactions" => Some(Self::Interactions),
+            _ => None,
+        }
+    }
+
     /// Whether the backend enforces a response JSON schema natively alongside tool calls.
     /// The Messages API does not (a schema there blocks tool use), so structured output there goes through the StructuredOutput tool.
     /// Gemini likewise refuses `responseSchema` together with function declarations, so it takes the same tool-based route.
@@ -1191,6 +1205,16 @@ impl ApiBackend {
     /// Whether this is the native Gemini `generateContent` wire.
     pub fn is_generate_content(&self) -> bool {
         matches!(self, Self::GenerateContent)
+    }
+
+    /// Whether this is the native Gemini Interactions wire.
+    pub fn is_interactions(&self) -> bool {
+        matches!(self, Self::Interactions)
+    }
+
+    /// Whether this is either native Google Gemini wire (`generateContent` or `interactions`).
+    pub fn is_gemini_native(&self) -> bool {
+        matches!(self, Self::GenerateContent | Self::Interactions)
     }
 
     /// Whether [`ConversationRequest::prompt_cache_key`] reaches the wire. Only the Responses mapping sends it, so a key set elsewhere is inert.
@@ -1206,7 +1230,7 @@ impl ApiBackend {
         match self {
             Self::ChatCompletions | Self::Responses => NonZeroU64::new(50 * 1024 * 1024).unwrap(),
             Self::Messages => NonZeroU64::new(30_000_000).unwrap(),
-            Self::GenerateContent => NonZeroU64::new(20_000_000).unwrap(),
+            Self::GenerateContent | Self::Interactions => NonZeroU64::new(20_000_000).unwrap(),
         }
     }
 }
@@ -1245,7 +1269,9 @@ impl ToolSearchMode {
             ApiBackend::Responses => Self::Client,
             // Those wires have no legacy tool_search declaration. Leave the
             // flag's admission bit alone; the mode stays off.
-            ApiBackend::ChatCompletions | ApiBackend::GenerateContent => Self::Off,
+            ApiBackend::ChatCompletions
+            | ApiBackend::GenerateContent
+            | ApiBackend::Interactions => Self::Off,
         }
     }
 
@@ -1280,12 +1306,15 @@ impl ToolSearchMode {
         if self != Self::Off
             && matches!(
                 backend,
-                ApiBackend::ChatCompletions | ApiBackend::GenerateContent
+                ApiBackend::ChatCompletions
+                    | ApiBackend::GenerateContent
+                    | ApiBackend::Interactions
             )
         {
             let wire = match backend {
                 ApiBackend::ChatCompletions => "Chat Completions",
                 ApiBackend::GenerateContent => "Gemini generateContent",
+                ApiBackend::Interactions => "Gemini Interactions",
                 _ => "this",
             };
             let mode = match self {
@@ -1693,6 +1722,43 @@ impl GenerateContentRequestWrapper {
 
 impl From<crate::gemini::GenerateContentRequest> for GenerateContentRequestWrapper {
     fn from(inner: crate::gemini::GenerateContentRequest) -> Self {
+        Self::new(inner)
+    }
+}
+
+// ============ Gemini Interactions wrapper ============
+
+/// Wrapper around a Gemini [`InteractionsRequest`](crate::interactions::InteractionsRequest)
+/// that adds the xAI tracking-header fields, analogous to [`GenerateContentRequestWrapper`].
+#[derive(Debug, Clone, Default)]
+pub struct InteractionsRequestWrapper {
+    /// The inner `/v1beta/interactions` request body.
+    pub inner: crate::interactions::InteractionsRequest,
+
+    pub x_grok_conv_id: Option<String>,
+    pub x_grok_req_id: Option<String>,
+    pub x_grok_session_id: Option<String>,
+    pub x_grok_turn_idx: Option<String>,
+    pub x_grok_transient_retry: Option<String>,
+    pub x_grok_agent_id: Option<String>,
+    pub x_grok_deployment_id: Option<String>,
+    pub x_grok_user_id: Option<String>,
+
+    /// Optional tracing context (e.g., where to persist the finalized request payload).
+    pub trace: Option<Box<dyn TraceContext>>,
+}
+
+impl InteractionsRequestWrapper {
+    pub fn new(inner: crate::interactions::InteractionsRequest) -> Self {
+        Self {
+            inner,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<crate::interactions::InteractionsRequest> for InteractionsRequestWrapper {
+    fn from(inner: crate::interactions::InteractionsRequest) -> Self {
         Self::new(inner)
     }
 }

@@ -3922,7 +3922,9 @@ impl NativeLoweredHistory {
             crate::ApiBackend::Responses => serde_json::to_value(
                 async_openai::types::responses::CreateResponse::from(request),
             ),
-            crate::ApiBackend::ChatCompletions | crate::ApiBackend::GenerateContent => {
+            crate::ApiBackend::ChatCompletions
+            | crate::ApiBackend::GenerateContent
+            | crate::ApiBackend::Interactions => {
                 return Err(NativePlanRefusal::InvalidQualification);
             }
         }
@@ -3934,7 +3936,9 @@ impl NativeLoweredHistory {
         let (conversation, instructions) = match backend {
             crate::ApiBackend::Messages => ("messages", "system"),
             crate::ApiBackend::Responses => ("input", "instructions"),
-            crate::ApiBackend::ChatCompletions | crate::ApiBackend::GenerateContent => {
+            crate::ApiBackend::ChatCompletions
+            | crate::ApiBackend::GenerateContent
+            | crate::ApiBackend::Interactions => {
                 return Err(NativePlanRefusal::InvalidQualification);
             }
         };
@@ -3981,7 +3985,9 @@ impl NativeFinalizationEvidence {
             crate::ApiBackend::Responses => serde_json::to_value(
                 async_openai::types::responses::CreateResponse::from(request),
             ),
-            crate::ApiBackend::ChatCompletions | crate::ApiBackend::GenerateContent => {
+            crate::ApiBackend::ChatCompletions
+            | crate::ApiBackend::GenerateContent
+            | crate::ApiBackend::Interactions => {
                 return Err(NativePlanRefusal::InvalidQualification);
             }
         }
@@ -6125,6 +6131,7 @@ pub enum NativeDomainBackend {
     Messages,
     ChatCompletions,
     GenerateContent,
+    Interactions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -6169,6 +6176,7 @@ impl From<&NativeReplayDomain> for NativeProjectionDomain {
                 crate::ApiBackend::Messages => NativeDomainBackend::Messages,
                 crate::ApiBackend::ChatCompletions => NativeDomainBackend::ChatCompletions,
                 crate::ApiBackend::GenerateContent => NativeDomainBackend::GenerateContent,
+                crate::ApiBackend::Interactions => NativeDomainBackend::Interactions,
             },
             dialect: match &domain.dialect {
                 NativeReplayDialect::Messages => NativeDomainDialect::Messages,
@@ -6199,6 +6207,7 @@ impl NativeProjectionDomain {
                 NativeDomainBackend::Messages => crate::ApiBackend::Messages,
                 NativeDomainBackend::ChatCompletions => crate::ApiBackend::ChatCompletions,
                 NativeDomainBackend::GenerateContent => crate::ApiBackend::GenerateContent,
+                NativeDomainBackend::Interactions => crate::ApiBackend::Interactions,
             },
             dialect: match self.dialect {
                 NativeDomainDialect::Messages => NativeReplayDialect::Messages,

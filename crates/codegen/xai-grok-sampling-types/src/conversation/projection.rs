@@ -481,6 +481,9 @@ fn project_reasoning(
         None
     };
 
+    let source_backend = encrypted_content
+        .as_ref()
+        .and_then(|_| r.source_backend.clone());
     ReasoningItemStore {
         item: ReasoningItem {
             // 0.42.1 widened `rs::ReasoningItem.id` to `Option<String>`; the store
@@ -492,6 +495,7 @@ fn project_reasoning(
             status: r.status.clone(),
         },
         mint_tag: r.mint_tag.clone(),
+        source_backend,
     }
 }
 
@@ -953,7 +957,7 @@ pub(super) fn discovery_tier(
     if !messages_keep_route
         && (matches!(
             target.backend,
-            ApiBackend::ChatCompletions | ApiBackend::GenerateContent
+            ApiBackend::ChatCompletions | ApiBackend::GenerateContent | ApiBackend::Interactions
         ) || !target.admission.admitted()
             || (target.backend == ApiBackend::Responses && target.boundary == Boundary::Vertex)
             || (target.backend == ApiBackend::Messages && target.boundary != Boundary::Vertex))

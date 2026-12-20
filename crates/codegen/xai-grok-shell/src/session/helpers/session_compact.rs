@@ -1081,6 +1081,134 @@ pub(crate) async fn generate_session_compact(
                 itl_max_ms: timing.itl_max_ms(),
             }
         }
+        ApiBackend::Interactions => {
+            use xai_grok_sampling_types::interactions::{InteractionStatus, Step, StepDelta};
+            let request = ConversationRequest {
+                items: chat_history,
+                // Prefix-cache alignment (see doc comment).
+                tools,
+                hosted_tools,
+                search_admission,
+                tool_search,
+                tool_choice: Some(conversation_tool_choice),
+                model: Some(sampling_config.model.to_owned()),
+                temperature: Some(1.0),
+                x_grok_conv_id: Some(session_id.to_string()),
+                x_grok_req_id: Some(format!("xai-compact-{}", uuid::Uuid::new_v4())),
+                x_grok_session_id: Some(session_id.to_string()),
+                x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
+                ..Default::default()
+            };
+            let (mut stream, _metadata) = await_unless_cancelled(
+                cancel,
+                client.conversation_stream_interactions(request),
+            )
+            .await?
+            .map_err(classify_sampling_error)?;
+            let mut timing = StreamTiming::new();
+            let mut truncated = false;
+            let mut stop_reason: Option<String> = None;
+            let mut content = String::new();
+            let mut last_progress_at = std::time::Instant::now();
+            loop {
+                let idle_remaining = idle_timeout.saturating_sub(last_progress_at.elapsed());
+                let ev_result = match next_stream_step(&mut stream, idle_remaining, cancel).await? {
+                    StreamStep::Item(item) => item,
+                    StreamStep::Ended => break,
+                    StreamStep::IdleTimeout => {
+                        return Err(CompactFailure::Transient(
+                            acp::Error::internal_error().data(format!(
+                                "{COMPACT_FAILED_PREFIX}stream idle timeout after {idle_timeout:?} ({} chars received)",
+                                content.chars().count()
+                            )),
+                        ));
+                    }
+                };
+                if wall_clock_budget_secs > 0 && timing.elapsed_secs() >= wall_clock_budget_secs {
+                    return Err(CompactFailure::Transient(
+                        acp::Error::internal_error().data(format!(
+                            "{COMPACT_FAILED_PREFIX}exceeded wall-clock budget {wall_clock_budget_secs}s (runaway generation)"
+                        )),
+                    ));
+                }
+                match ev_result {
+                    Ok(ev) => {
+                        last_progress_at = std::time::Instant::now();
+                        match ev.event_type.as_str() {
+                            "step.start" => {
+                                if let Some(Step::ModelOutput {
+                                    content: step_content,
+                                }) = ev.step
+                                {
+                                    for part in step_content {
+                                        if let Some(text) = part.as_text()
+                                            && !text.is_empty()
+                                        {
+                                            timing.record_delta();
+                                            content.push_str(text);
+                                        }
+                                    }
+                                }
+                            }
+                            "step.delta" => {
+                                if let Some(StepDelta::Text { text, .. }) = ev.delta
+                                    && !text.is_empty()
+                                {
+                                    timing.record_delta();
+                                    content.push_str(&text);
+                                }
+                            }
+                            "interaction.completed" => {
+                                if let Some(inter) = ev.interaction {
+                                    if content.is_empty() {
+                                        for step in inter.steps {
+                                            if let Step::ModelOutput {
+                                                content: step_content,
+                                            } = step
+                                            {
+                                                for part in step_content {
+                                                    if let Some(text) = part.as_text()
+                                                        && !text.is_empty()
+                                                    {
+                                                        timing.record_delta();
+                                                        content.push_str(text);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(status) = inter.status {
+                                        truncated = matches!(status, InteractionStatus::Incomplete);
+                                        stop_reason = Some(format!("{status:?}"));
+                                    }
+                                }
+                            }
+                            "error" => {
+                                let msg = ev
+                                    .error
+                                    .and_then(|e| e.message)
+                                    .unwrap_or_else(|| "Interactions compaction stream error".to_owned());
+                                return Err(CompactFailure::Transient(
+                                    acp::Error::internal_error()
+                                        .data(format!("{COMPACT_FAILED_PREFIX}{msg}")),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(e) => return Err(classify_sampling_error(e)),
+                }
+            }
+            CompactOutput {
+                content,
+                stop_reason,
+                truncated,
+                ttft_ms: timing.ttft_ms(),
+                stream_ms: timing.stream_ms(),
+                delta_count: timing.count,
+                itl_max_ms: timing.itl_max_ms(),
+            }
+        }
     };
 
     if output.content.is_empty() {
