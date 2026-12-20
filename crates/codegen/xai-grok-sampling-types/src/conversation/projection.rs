@@ -194,8 +194,10 @@ pub struct ProjectedHistory {
 ///
 /// `route` (apex-waj.35, SPEC-W2 PA-1) is the target row's route tuple: which API the
 /// switch lands on, which boundary regime that row is, and whether its admission gate
-/// serves native discovery. Its backend gates native Gemini code replay and the hosted
-/// tool-search family drop. The four `DiscoveryTier` arms remain apex-waj.2, and
+/// serves native discovery. Its backend gates native Gemini server-tool replay
+/// (`GeminiCodeExecution` on `GenerateContent`, `GeminiInteractionsServerTool` on
+/// `Interactions`), Interactions thought-signature retention, and the 3-way hosted
+/// tool-search family drop (`Responses`, `Messages`, `Interactions`). The four `DiscoveryTier` arms remain apex-waj.2, and
 /// `boundary` deliberately stays a separate argument rather than folding into
 /// `route.boundary`, because it is load-bearing for the three shipped T1/T3 arms
 /// (`discovery_tier` reads the tuple, these arms read the argument) and re-deriving it
@@ -286,6 +288,7 @@ pub fn project_switch_history(
                     boundary,
                     reasoning_ord,
                     target_pin,
+                    &route.backend(),
                 )));
                 reasoning_ord += 1;
             }
@@ -294,6 +297,25 @@ pub fn project_switch_history(
             }) => {
                 if route.backend() == ApiBackend::GenerateContent
                     && super::gemini::same_gemini_model(&native.model_id, target_model_id)
+                {
+                    projected.push(item.clone());
+                } else {
+                    drops.push(ProjectionDrop {
+                        index: idx,
+                        reason: DropReason::ForeignGeminiCodeExecution,
+                    });
+                }
+            }
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::GeminiInteractionsServerTool(native),
+            }) => {
+                if super::interactions::project_server_tool_carrier(
+                    super::interactions::GeminiServerToolKind::InteractionsServerTool,
+                    &native.model_id,
+                    route.backend(),
+                    target_model_id,
+                    super::interactions::ServerToolReplayRegime::VerbatimWithSig,
+                ) != super::interactions::ServerToolDecision::DropForeign
                 {
                     projected.push(item.clone());
                 } else {
@@ -350,22 +372,28 @@ pub fn project_switch_history(
     }
 }
 
-/// Whether a hosted discovery kind is legal on `backend`.
+/// Kernel #5 (`H1`, `H5`, `P4`): whether a hosted discovery kind is legal on `backend`.
 ///
-/// Responses and Messages each own one pair, and each drops only the other's.
-/// Chat Completions and GenerateContent own neither and keep both: their
-/// encoders render the D3 text stub (`chat_completions.rs`, `gemini.rs`
-/// `text_summary()`), so R→CC→R stays lossless. The two halves of a pair are
-/// one family, which is what makes the drop pair-atomic without a second pass.
-fn discovery_kind_belongs_on_target(
+/// Responses, Messages, and Interactions each own one pair, and each drops the other
+/// two families (`ForeignHostedToolSearch`). Chat Completions and GenerateContent own
+/// none and keep all three: their encoders render the D3 text stub (`chat_completions.rs`,
+/// `gemini.rs` `text_summary()`), so `R->CC->R` and `I->CC->I` stay lossless while
+/// `I->CC->M` drops upon entering `Messages`. Both halves of a family share the same
+/// decision, keeping the drop pair-atomic without a second pass.
+pub fn discovery_kind_belongs_on_target(
     kind: super::tool_search::ToolSearchKind,
     backend: &ApiBackend,
 ) -> bool {
     use super::tool_search::ToolSearchKind;
     match kind {
-        ToolSearchKind::Call | ToolSearchKind::Output => *backend != ApiBackend::Messages,
+        ToolSearchKind::Call | ToolSearchKind::Output => {
+            !matches!(backend, ApiBackend::Messages | ApiBackend::Interactions)
+        }
         ToolSearchKind::ServerToolUse | ToolSearchKind::ToolSearchToolResult => {
-            *backend != ApiBackend::Responses
+            !matches!(backend, ApiBackend::Responses | ApiBackend::Interactions)
+        }
+        ToolSearchKind::InteractionsCall | ToolSearchKind::InteractionsOutput => {
+            !matches!(backend, ApiBackend::Responses | ApiBackend::Messages)
         }
     }
 }
@@ -436,21 +464,33 @@ fn project_reasoning(
     boundary: Boundary,
     ord: usize,
     target_pin: Option<&str>,
+    target_backend: &ApiBackend,
 ) -> ReasoningItemStore {
     // T0 — same model = same boundary (sdd-71 §2 rule (i); post-.75
     // same-boundary KEEP default): verbatim, id + field markers kept (and
-    // the mint tag along) — the gate is never consulted for T0.
-    if owner == Some(target_model_id) {
+    // the mint tag along) — EXCEPT cross-backend `GenerateContent <-> Interactions`
+    // switches (even on the same model slug), which must strip `encrypted_content`
+    // and clear `source_backend` (`I10 NoForeignBackendSig`).
+    let interactions_backend_mismatch = (*target_backend == ApiBackend::Interactions)
+        != (r.source_backend == Some(ApiBackend::Interactions));
+    if owner == Some(target_model_id) && !interactions_backend_mismatch {
         return r.clone();
     }
 
     // Cross-boundary (or cross-deployment within one boundary): T1 —
     // encrypted_content stripped proactively (D-ENC's job, moved to switch
-    // time) + re-key — EXCEPT the one no-re-key row, AZ -> AZ: on strict
-    // targets the strict projector IS the strip (id+content removed
-    // pre-send), so the store keeps the original id.
+    // time) + re-key — EXCEPT:
+    //  1) AZ -> AZ (strict targets keep the original id and consult enc_affinity_gate)
+    //  2) Google-to-Google same-backend `Interactions -> Interactions` switches
+    //     (live-verified V03/V07: stripping a thought signature across Gemini models
+    //     on `/v1beta/interactions` causes HTTP 400 on function-call turns, while
+    //     passthrough succeeds 200).
     let keep_original_id = boundary == Boundary::AzStrict
         && owner.map(model_boundary_class) == Some(Boundary::AzStrict);
+    let keep_interactions_cross_model_sig = *target_backend == ApiBackend::Interactions
+        && r.source_backend == Some(ApiBackend::Interactions)
+        && owner.is_some_and(super::interactions::is_gemini_model_slug)
+        && super::interactions::is_gemini_model_slug(target_model_id);
     let mut id = if keep_original_id {
         // 0.42.1 widened `Reasoning.id` to `Option<String>`; an absent id is the
         // empty-id anomaly the next guard already repairs with the T1 synthesis.
@@ -470,12 +510,15 @@ fn project_reasoning(
     // XW-ENC-AFFINITY-1 (apex-mf6, design §3.4): the AZ -> AZ row is the
     // one where the store may keep the ciphertext — the gate decides by
     // (target row pin x item mint tag); Retain / RetainOptimistic keep it,
-    // Strip (and every non-AZ -> AZ tier) removes it (the .71 behavior).
-    let encrypted_content = if keep_original_id
-        && matches!(
-            enc_affinity_gate(target_pin, r.mint_tag.as_deref()),
-            EncAffinityVerdict::Retain | EncAffinityVerdict::RetainOptimistic
-        ) {
+    // Strip (and every non-AZ -> AZ tier) removes it (the .71 behavior),
+    // except Google-to-Google same-backend Interactions switches (`V03`/`V07`).
+    let encrypted_content = if keep_interactions_cross_model_sig
+        || (keep_original_id
+            && matches!(
+                enc_affinity_gate(target_pin, r.mint_tag.as_deref()),
+                EncAffinityVerdict::Retain | EncAffinityVerdict::RetainOptimistic
+            ))
+    {
         r.item.encrypted_content.clone()
     } else {
         None

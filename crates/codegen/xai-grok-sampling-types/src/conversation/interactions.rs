@@ -25,6 +25,15 @@ use crate::types::{ApiBackend, ReasoningEffort};
 
 use super::gemini::{rewrite_const_as_enum, same_gemini_model};
 
+/// Canonical function name for Gemini Interactions client-side `tool_search` declarations.
+///
+/// The model invokes this name via a regular `Step::FunctionCall`, which `stream_interactions`
+/// routes into `ConversationItem::Discovery` (`ToolSearchKind::InteractionsCall`, Shape B).
+pub const INTERACTIONS_CLIENT_TOOL_SEARCH_NAME: &str = "tool_search";
+
+/// Default `limit` documented on the Interactions client `tool_search` schema.
+const INTERACTIONS_CLIENT_TOOL_SEARCH_DEFAULT_LIMIT: usize = 8;
+
 /// Canonical model slug for `/v1beta/interactions`.
 ///
 /// Enforces `I3` (`NoDeprecatedArgon`): deprecated `gemini-4-argon` is rejected
@@ -251,10 +260,11 @@ pub fn resolve_interactions_tool_config(
         && !has_file_ref
         && !has_non_function_tool;
 
-    // I6: combining built-in tools with custom functions (or enabling streamed args)
-    // requires `validated` instead of `auto`.
-    let must_upgrade_auto =
-        (mask.has_builtin() && mask.has_function) || stream_function_call_arguments;
+    // I6: combining built-in tools with custom functions or client tool_search
+    // (or enabling streamed args) requires `validated` instead of `auto`.
+    let must_upgrade_auto = (mask.has_builtin()
+        && (mask.has_function || mask.has_client_tool_search))
+        || stream_function_call_arguments;
     let tool_choice = if must_upgrade_auto && requested_choice == InteractionToolChoiceMode::Auto {
         InteractionToolChoiceMode::Validated
     } else {
@@ -269,8 +279,9 @@ pub fn resolve_interactions_tool_config(
 }
 
 /// Whether `slug` identifies a Google Gemini model (leaf `gemini` / `gemini-*` / `*-gemini-*`).
-/// Used to guard `CrossModelSigPolicy::Passthrough` so non-Gemini ciphertexts can never pass.
-fn is_gemini_model_slug(slug: &str) -> bool {
+/// Used to guard `CrossModelSigPolicy::Passthrough` and switch-time `project_reasoning` so
+/// non-Gemini ciphertexts can never pass.
+pub(super) fn is_gemini_model_slug(slug: &str) -> bool {
     let leaf = slug
         .trim()
         .rsplit('/')
@@ -399,6 +410,7 @@ pub fn build_interactions_request(req: &ConversationRequest) -> InteractionsRequ
         false,
         ThoughtReplayPolicy::default(),
         ServerToolReplayRegime::default(),
+        Turn3PromoteMode::default(),
     )
 }
 
@@ -409,7 +421,35 @@ pub fn build_interactions_stream_request(req: &ConversationRequest) -> Interacti
         true,
         ThoughtReplayPolicy::default(),
         ServerToolReplayRegime::default(),
+        Turn3PromoteMode::default(),
     )
+}
+
+fn interactions_client_tool_search_declaration() -> InteractionTool {
+    InteractionTool::ToolSearch {
+        execution: Some(super::tool_search::CLIENT_EXECUTION.to_owned()),
+        name: Some(INTERACTIONS_CLIENT_TOOL_SEARCH_NAME.to_owned()),
+        description: Some(
+            "Searches over deferred tool metadata and returns matching tool definitions for subsequent turns."
+                .to_owned(),
+        ),
+        parameters: Some(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query for deferred tools."
+                },
+                "limit": {
+                    "type": "number",
+                    "description": format!(
+                        "Maximum number of tools to return. Defaults to {INTERACTIONS_CLIENT_TOOL_SEARCH_DEFAULT_LIMIT}."
+                    )
+                }
+            },
+            "required": ["query"]
+        })),
+    }
 }
 
 fn build_interactions_request_with_options(
@@ -417,15 +457,47 @@ fn build_interactions_request_with_options(
     stream: bool,
     thought_policy: ThoughtReplayPolicy,
     server_tool_regime: ServerToolReplayRegime,
+    turn3_promote_mode: Turn3PromoteMode,
 ) -> InteractionsRequest {
+    use super::tool_search::{ToolSearchKind, ToolSearchStatus};
+    use std::collections::HashMap;
+
     let items = super::messages::clean_orphaned_items(&req.items);
     let raw_model = req.model.as_deref().unwrap_or_default();
     let model = canonical_interactions_model_slug(raw_model).into_owned();
 
+    // H5 (`PairingKept`): only replay Interactions client discovery pairs whose CALL
+    // is followed by a matching OUTPUT on the same `call_id`.
+    let paired_interactions_discovery_ids: HashSet<String> = {
+        let mut seen_calls: HashSet<&str> = HashSet::new();
+        let mut paired: HashSet<String> = HashSet::new();
+        for item in &items {
+            if let ConversationItem::Discovery { item: disc } = item {
+                match disc.kind() {
+                    ToolSearchKind::InteractionsCall => {
+                        if let Some(cid) = disc.call_id() {
+                            seen_calls.insert(cid);
+                        }
+                    }
+                    ToolSearchKind::InteractionsOutput => {
+                        if let Some(cid) = disc.call_id()
+                            && seen_calls.contains(cid)
+                        {
+                            paired.insert(cid.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        paired
+    };
+
     // Forward-owner lookup: per index, the model_id and whether the nearest forward
-    // Assistant in the same turn carries any client function calls (`I15 NoUnsignedFunctionCall`).
-    // Resets across User / ToolResult turn boundaries and skips `model_id: None` neutral
-    // assistants when propagating owner (matching `projection::forward_owner_models`).
+    // Assistant (or paired InteractionsCall) in the same turn carries any client function calls
+    // (`I15 NoUnsignedFunctionCall`). Resets across User / ToolResult / InteractionsOutput turn
+    // boundaries and skips `model_id: None` neutral assistants when propagating owner
+    // (matching `projection::forward_owner_models`).
     let forward_assistant: Vec<(Option<&str>, bool)> = {
         let mut lookup = vec![(None, false); items.len()];
         let mut next: (Option<&str>, bool) = (None, false);
@@ -441,6 +513,19 @@ fn build_interactions_request_with_options(
                     } else if turn_has_fc {
                         next.1 = true;
                     }
+                }
+                ConversationItem::Discovery { item: disc }
+                    if disc.kind() == ToolSearchKind::InteractionsCall
+                        && disc
+                            .call_id()
+                            .is_some_and(|cid| paired_interactions_discovery_ids.contains(cid)) =>
+                {
+                    next.1 = true;
+                }
+                ConversationItem::Discovery { item: disc }
+                    if disc.kind() == ToolSearchKind::InteractionsOutput =>
+                {
+                    next = (None, false);
                 }
                 ConversationItem::User(_) | ConversationItem::ToolResult(_) => {
                     next = (None, false);
@@ -671,11 +756,102 @@ fn build_interactions_request_with_options(
             }
             ConversationItem::Discovery { item } => {
                 seen_non_system = true;
-                let summary = item.text_summary();
-                if !summary.is_empty() {
-                    steps.push(Step::ModelOutput {
-                        content: vec![InteractionContent::text(summary)],
-                    });
+                match item.kind() {
+                    ToolSearchKind::InteractionsCall => {
+                        let Some(cid) = item.call_id() else {
+                            continue;
+                        };
+                        if !paired_interactions_discovery_ids.contains(cid) {
+                            continue;
+                        }
+                        if drop_next_assistant_fc_turn {
+                            dropped_call_ids.insert(cid.to_owned());
+                            continue;
+                        }
+                        if !thought_emitted_for_next_assistant {
+                            let (owner, _) = forward_assistant
+                                .get(idx)
+                                .copied()
+                                .unwrap_or((None, false));
+                            match project_interactions_thought(
+                                owner,
+                                None,
+                                &model,
+                                false,
+                                false,
+                                true,
+                                thought_policy,
+                            ) {
+                                ThoughtAction::ReplayWithSkipSentinel { .. } => {
+                                    steps.push(Step::Thought {
+                                        signature: Some(
+                                            SKIP_THOUGHT_SIGNATURE_VALIDATOR.to_owned(),
+                                        ),
+                                        summary: Vec::new(),
+                                    });
+                                    thought_emitted_for_next_assistant = true;
+                                }
+                                ThoughtAction::DropOrCompactTurn => {
+                                    dropped_call_ids.insert(cid.to_owned());
+                                    continue;
+                                }
+                                ThoughtAction::ReplayWithSignature { .. }
+                                | ThoughtAction::Omit => {}
+                            }
+                        }
+                        let name = item
+                            .interactions_tool_name()
+                            .unwrap_or(INTERACTIONS_CLIENT_TOOL_SEARCH_NAME)
+                            .to_owned();
+                        let arguments = item
+                            .raw()
+                            .get("arguments")
+                            .filter(|v| v.is_object())
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        steps.push(Step::FunctionCall {
+                            id: Some(cid.to_owned()),
+                            name,
+                            arguments,
+                            signature: item.interactions_signature().map(str::to_owned),
+                        });
+                    }
+                    ToolSearchKind::InteractionsOutput => {
+                        thought_emitted_for_next_assistant = false;
+                        drop_next_assistant_fc_turn = false;
+                        let Some(cid) = item.call_id() else {
+                            continue;
+                        };
+                        if !paired_interactions_discovery_ids.contains(cid)
+                            || dropped_call_ids.contains(cid)
+                        {
+                            continue;
+                        }
+                        let name = item
+                            .interactions_tool_name()
+                            .unwrap_or(INTERACTIONS_CLIENT_TOOL_SEARCH_NAME)
+                            .to_owned();
+                        // NIT-4: client tool_search returns an unwrapped JSON array
+                        // `[{"type":"function",...}]` directly in `function_result.result`.
+                        steps.push(Step::FunctionResult {
+                            call_id: cid.to_owned(),
+                            name: Some(name),
+                            result: item.interactions_result_tools_value(),
+                            is_error: (item.status() == ToolSearchStatus::Error).then_some(true),
+                            signature: None,
+                        });
+                    }
+                    ToolSearchKind::Call
+                    | ToolSearchKind::Output
+                    | ToolSearchKind::ServerToolUse
+                    | ToolSearchKind::ToolSearchToolResult => {
+                        let summary = item.text_summary();
+                        if !summary.is_empty() {
+                            steps.push(Step::ModelOutput {
+                                content: vec![InteractionContent::text(summary)],
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -688,22 +864,108 @@ fn build_interactions_request_with_options(
 
     let system_instruction = (!leading_system.is_empty()).then(|| leading_system.join("\n\n"));
 
-    let mut tools: Vec<InteractionTool> = Vec::new();
+    let emit_client_tool_search = req.tool_search == crate::ToolSearchMode::Client
+        && req
+            .search_admission
+            .is_some_and(crate::SearchAdmission::admitted);
+
+    let mut base_tool_ids: Vec<ToolId> = Vec::with_capacity(req.tools.len() + 1);
+    let mut base_specs_by_name: HashMap<&str, &crate::conversation::ToolSpec> =
+        HashMap::with_capacity(req.tools.len());
+
+    if emit_client_tool_search {
+        base_tool_ids.push(INTERACTIONS_CLIENT_TOOL_SEARCH_NAME.to_owned());
+    }
+    for spec in &req.tools {
+        // I7: client tool_search forbids `defer_loading: true`; deferred tools are omitted
+        // from eager `tools[]` and returned dynamically via Turn-2 `function_result.result`.
+        if emit_client_tool_search && spec.exposure == crate::ToolExposure::Deferred {
+            continue;
+        }
+        base_tool_ids.push(spec.name.clone());
+        base_specs_by_name.entry(spec.name.as_str()).or_insert(spec);
+    }
+
+    // Collect discovered tool definitions from paired, completed InteractionsOutput items
+    // so Kernel #7 (`select_turn3_top_level_tools`) can deterministically deduplicate base
+    // tools and (under `PromoteTopLevel`) promote discovered tools without duplication.
+    let mut discovered_tool_ids: Vec<ToolId> = Vec::new();
+    let mut discovered_defs_by_name: HashMap<String, serde_json::Value> = HashMap::new();
+    for item in &items {
+        let ConversationItem::Discovery { item: disc } = item else {
+            continue;
+        };
+        if disc.kind() != ToolSearchKind::InteractionsOutput || !disc.is_completed() {
+            continue;
+        }
+        let Some(cid) = disc.call_id() else {
+            continue;
+        };
+        if !paired_interactions_discovery_ids.contains(cid) || dropped_call_ids.contains(cid) {
+            continue;
+        }
+        for tool in disc.tools() {
+            for def in tool.callable_definitions() {
+                if let Some(name) = def
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !discovered_defs_by_name.contains_key(name) {
+                        discovered_tool_ids.push(name.to_owned());
+                        discovered_defs_by_name.insert(name.to_owned(), def.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Kernel #7 (`I13`, `I14`): deterministic top-level `tools[]` selection (`TURN3_PROMOTE`).
+    let selected_tool_ids =
+        select_turn3_top_level_tools(&base_tool_ids, &discovered_tool_ids, turn3_promote_mode);
+
+    let mut tools: Vec<InteractionTool> = Vec::with_capacity(selected_tool_ids.len() + 3);
     let mut mask = InteractionsToolMask::default();
     let mut has_file_ref = false;
 
-    for spec in &req.tools {
-        mask.has_function = true;
-        let params = rewrite_const_as_enum(&spec.parameters);
-        if schema_mentions_file_reference(&params) {
-            has_file_ref = true;
+    for id in &selected_tool_ids {
+        if emit_client_tool_search && id.as_str() == INTERACTIONS_CLIENT_TOOL_SEARCH_NAME {
+            mask.has_client_tool_search = true;
+            tools.push(interactions_client_tool_search_declaration());
+        } else if let Some(spec) = base_specs_by_name.get(id.as_str()) {
+            mask.has_function = true;
+            let params = rewrite_const_as_enum(&spec.parameters);
+            if schema_mentions_file_reference(&params) {
+                has_file_ref = true;
+            }
+            tools.push(InteractionTool::Function {
+                name: spec.name.clone(),
+                description: spec.description.clone(),
+                parameters: Some(params),
+                defer_loading: None,
+            });
+        } else if let Some(def) = discovered_defs_by_name.get(id.as_str()) {
+            mask.has_function = true;
+            let raw_params = def
+                .get("parameters")
+                .cloned()
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| serde_json::json!({"type": "object"}));
+            let params = rewrite_const_as_enum(&raw_params);
+            if schema_mentions_file_reference(&params) {
+                has_file_ref = true;
+            }
+            let description = def
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            tools.push(InteractionTool::Function {
+                name: id.as_str().to_owned(),
+                description,
+                parameters: Some(params),
+                defer_loading: None,
+            });
         }
-        tools.push(InteractionTool::Function {
-            name: spec.name.clone(),
-            description: spec.description.clone(),
-            parameters: Some(params),
-            defer_loading: None,
-        });
     }
 
     if let Some(server_tools) = req.server_tools.as_deref() {
@@ -752,7 +1014,7 @@ fn build_interactions_request_with_options(
                 (InteractionToolChoiceMode::Any, Some(name.clone()))
             }
         };
-        let decision = resolve_interactions_tool_config(
+        let mut decision = resolve_interactions_tool_config(
             stream,
             mask,
             requested_mode,
@@ -760,6 +1022,34 @@ fn build_interactions_request_with_options(
             false,
             true,
         );
+        // N2 (`I7 ToolSearchDeclLegal`): actively enforce `decision.tool_search_valid` in
+        // production lowering so `client` tool_search never ships alongside `defer_loading`
+        // or server-side `tool_search`.
+        if !decision.tool_search_valid {
+            for tool in &mut tools {
+                if let InteractionTool::Function { defer_loading, .. } = tool {
+                    *defer_loading = None;
+                }
+            }
+            tools.retain(|t| {
+                !matches!(
+                    t,
+                    InteractionTool::ToolSearch { execution, .. }
+                        if execution.as_deref() != Some(super::tool_search::CLIENT_EXECUTION)
+                )
+            });
+            mask.has_defer_loading = false;
+            mask.has_server_tool_search = false;
+            decision = resolve_interactions_tool_config(
+                stream,
+                mask,
+                requested_mode,
+                has_file_ref,
+                false,
+                true,
+            );
+        }
+        debug_assert!(decision.tool_search_valid);
         if let Some(fn_name) = forced_fn {
             gen_cfg.tool_choice = Some(InteractionToolChoice::allowed_function(fn_name));
         } else if req.tool_choice.is_some()
@@ -2180,6 +2470,7 @@ mod tests {
             false,
             policy,
             ServerToolReplayRegime::default(),
+            Turn3PromoteMode::default(),
         );
         assert!(
             !out.input
@@ -2291,5 +2582,675 @@ mod tests {
             "deferred image UserInput must follow the contiguous FunctionResult run: {:?}",
             out.input
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 3 PR-B RED->GREEN tests (Client tool_search, K2 NIT-5, projection hardening)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn pr_b_tool_search_mode_opens_client_on_interactions_and_rejects_server() {
+        use crate::ToolSearchMode;
+        assert_eq!(
+            ToolSearchMode::from_legacy_flag(true, ApiBackend::Interactions),
+            ToolSearchMode::Client
+        );
+        assert_eq!(
+            ToolSearchMode::from_legacy_flag(false, ApiBackend::Interactions),
+            ToolSearchMode::Off
+        );
+        assert!(ToolSearchMode::Client.legacy_admission_bit(ApiBackend::Interactions));
+        assert!(!ToolSearchMode::Server.legacy_admission_bit(ApiBackend::Interactions));
+        assert!(
+            ToolSearchMode::Client
+                .reject_unsupported("gemini-helium", ApiBackend::Interactions)
+                .is_ok()
+        );
+        assert!(
+            ToolSearchMode::Off
+                .reject_unsupported("gemini-helium", ApiBackend::Interactions)
+                .is_ok()
+        );
+        assert!(
+            ToolSearchMode::Server
+                .reject_unsupported("gemini-helium", ApiBackend::Interactions)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pr_b_kernel2_nit5_builtin_plus_client_tool_search_upgrades_auto_to_validated() {
+        let mask = InteractionsToolMask {
+            has_google_search: true,
+            has_client_tool_search: true,
+            ..Default::default()
+        };
+        let decision = resolve_interactions_tool_config(
+            true,
+            mask,
+            InteractionToolChoiceMode::Auto,
+            false,
+            true,
+            true,
+        );
+        assert!(decision.tool_search_valid);
+        assert!(!decision.stream_function_call_arguments);
+        assert_eq!(
+            decision.tool_choice,
+            InteractionToolChoiceMode::Validated,
+            "NIT-5: built-in + client tool_search must upgrade Auto -> Validated even without static functions"
+        );
+    }
+
+    #[test]
+    fn pr_b_lowering_emits_client_tool_search_omits_deferred_and_enforces_i5_i6_i7() {
+        let mut req = ConversationRequest::from_items(vec![ConversationItem::user("find tools")]);
+        req.model = Some("gemini-helium".to_owned());
+        req.tool_search = crate::ToolSearchMode::Client;
+        req.tools = vec![
+            ToolSpec {
+                name: "eager_tool".to_owned(),
+                description: Some("always available".to_owned()),
+                parameters: json!({"type": "object"}),
+                exposure: crate::ToolExposure::Immediate,
+                namespace: None,
+            },
+            ToolSpec {
+                name: "deferred_tool".to_owned(),
+                description: Some("loaded via tool_search".to_owned()),
+                parameters: json!({"type": "object"}),
+                exposure: crate::ToolExposure::Deferred,
+                namespace: None,
+            },
+        ];
+        req.search_admission = Some(crate::SearchAdmission::for_row(true, &req.tools));
+        req.server_tools = Some(vec!["code_execution".to_owned()]);
+
+        let out = build_interactions_stream_request(&req);
+        assert!(
+            out.tools.iter().any(|t| matches!(
+                t,
+                InteractionTool::ToolSearch {
+                    execution: Some(exec),
+                    name: Some(name),
+                    parameters: Some(_),
+                    ..
+                } if exec == "client" && name == "tool_search"
+            )),
+            "admitted Interactions Client row must emit client ToolSearch declaration: {:?}",
+            out.tools
+        );
+        assert!(
+            out.tools
+                .iter()
+                .any(|t| matches!(t, InteractionTool::Function { name, defer_loading: None, .. } if name == "eager_tool")),
+            "immediate function tool must be emitted without defer_loading"
+        );
+        assert!(
+            !out.tools
+                .iter()
+                .any(|t| matches!(t, InteractionTool::Function { name, .. } if name == "deferred_tool")),
+            "I7: deferred tool must not be emitted with defer_loading on client tool_search"
+        );
+        assert!(
+            out.tools
+                .iter()
+                .all(|t| !matches!(t, InteractionTool::Function { defer_loading: Some(true), .. })),
+            "I7: no tool may carry defer_loading: true alongside client tool_search"
+        );
+        let gen_cfg = out.generation_config.as_ref().expect("generation_config");
+        assert_eq!(gen_cfg.stream_function_call_arguments, None);
+        assert_eq!(
+            gen_cfg.tool_choice,
+            Some(InteractionToolChoice::Mode(InteractionToolChoiceMode::Validated))
+        );
+    }
+
+    #[test]
+    fn pr_b_projection_server_tool_carrier_symmetric_drop_across_backends() {
+        use crate::conversation::projection::{
+            Boundary, DropReason, TargetRoute, project_switch_history,
+        };
+        let ist = ConversationItem::BackendToolCall(BackendToolCallItem {
+            kind: BackendToolKind::GeminiInteractionsServerTool(GeminiInteractionsServerToolItem {
+                id: "inter_ce_1".to_owned(),
+                model_id: "gemini-4-carbon".to_owned(),
+                steps: vec![Step::CodeExecutionCall {
+                    id: Some("ce_1".to_owned()),
+                    arguments: json!({"code": "1+1"}),
+                    signature: None,
+                }],
+            }),
+        });
+        let gce = ConversationItem::BackendToolCall(BackendToolCallItem {
+            kind: BackendToolKind::GeminiCodeExecution(GeminiCodeExecutionItem {
+                id: "gc_ce_1".to_owned(),
+                model_id: "gemini-4-carbon".to_owned(),
+                parts: vec![],
+            }),
+        });
+        let history = vec![ConversationItem::user("hi"), ist, gce];
+
+        let closed_adm = crate::SearchAdmission::for_row(false, &[] as &[ToolSpec]);
+        // Target: Interactions same model -> keeps IST, drops GCE
+        let to_inter = TargetRoute::new(ApiBackend::Interactions, Boundary::VLLenient, closed_adm);
+        let proj_inter = project_switch_history(
+            &history,
+            "gemini-4-carbon",
+            Boundary::VLLenient,
+            None,
+            &to_inter,
+        );
+        assert_eq!(proj_inter.drops.len(), 1);
+        assert_eq!(proj_inter.drops[0].index, 2);
+        assert_eq!(proj_inter.drops[0].reason, DropReason::ForeignGeminiCodeExecution);
+        assert!(proj_inter.items.iter().any(|i| matches!(
+            i,
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::GeminiInteractionsServerTool(_)
+            })
+        )));
+
+        // Target: GenerateContent same model -> drops IST, keeps GCE
+        let to_gc = TargetRoute::new(ApiBackend::GenerateContent, Boundary::VLLenient, closed_adm);
+        let proj_gc = project_switch_history(
+            &history,
+            "gemini-4-carbon",
+            Boundary::VLLenient,
+            None,
+            &to_gc,
+        );
+        assert_eq!(proj_gc.drops.len(), 1);
+        assert_eq!(proj_gc.drops[0].index, 1);
+        assert_eq!(proj_gc.drops[0].reason, DropReason::ForeignGeminiCodeExecution);
+        assert!(proj_gc.items.iter().any(|i| matches!(
+            i,
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::GeminiCodeExecution(_)
+            })
+        )));
+
+        // Target: Interactions different Gemini model -> drops both IST and GCE
+        let proj_other_gemini = project_switch_history(
+            &history,
+            "gemini-helium",
+            Boundary::VLLenient,
+            None,
+            &to_inter,
+        );
+        assert_eq!(proj_other_gemini.drops.len(), 2);
+    }
+
+    #[test]
+    fn pr_b_projection_reasoning_preserves_interactions_google_switches_and_strips_cross_backend() {
+        use crate::conversation::projection::{Boundary, TargetRoute, project_switch_history};
+
+        let inter_reasoning = ConversationItem::Reasoning(crate::conversation::ReasoningItemStore {
+            item: crate::rs::ReasoningItem {
+                id: Some("r_inter".to_owned()),
+                summary: vec![crate::rs::SummaryPart::SummaryText(
+                    crate::rs::SummaryTextContent {
+                        text: "thought".to_owned(),
+                    },
+                )],
+                content: None,
+                encrypted_content: Some("INTER_SIG_V03".to_owned()),
+                status: None,
+            },
+            mint_tag: None,
+            source_backend: Some(ApiBackend::Interactions),
+        });
+        let gc_reasoning = ConversationItem::Reasoning(crate::conversation::ReasoningItemStore {
+            item: crate::rs::ReasoningItem {
+                id: Some("r_gc".to_owned()),
+                summary: vec![],
+                content: None,
+                encrypted_content: Some("GC_SIG_LEGACY".to_owned()),
+                status: None,
+            },
+            mint_tag: None,
+            source_backend: None,
+        });
+        let owner_assistant = ConversationItem::Assistant(AssistantItem {
+            content: "ok".into(),
+            tool_calls: vec![],
+            model_id: Some("gemini-4-carbon".to_owned()),
+            model_fingerprint: None,
+            reasoning_effort: None,
+        });
+
+        let closed_adm = crate::SearchAdmission::for_row(false, &[] as &[ToolSpec]);
+        let to_inter = TargetRoute::new(ApiBackend::Interactions, Boundary::VLLenient, closed_adm);
+        let to_gc = TargetRoute::new(ApiBackend::GenerateContent, Boundary::VLLenient, closed_adm);
+
+        // 1. Google-to-Google same-backend Interactions -> Interactions cross-model (V03/V07): PRESERVE
+        let hist_inter = vec![inter_reasoning.clone(), owner_assistant.clone()];
+        let proj_v03 = project_switch_history(
+            &hist_inter,
+            "gemini-helium",
+            Boundary::VLLenient,
+            None,
+            &to_inter,
+        );
+        let ConversationItem::Reasoning(r_v03) = &proj_v03.items[0] else {
+            panic!("expected reasoning");
+        };
+        assert_eq!(
+            r_v03.encrypted_content.as_deref(),
+            Some("INTER_SIG_V03"),
+            "V03/V07: Google-to-Google Interactions->Interactions must preserve encrypted_content"
+        );
+        assert_eq!(r_v03.source_backend, Some(ApiBackend::Interactions));
+
+        // 2. Cross-backend same-model GenerateContent -> Interactions: STRIP + clear source_backend
+        let hist_gc = vec![gc_reasoning, owner_assistant.clone()];
+        let proj_gc_to_i = project_switch_history(
+            &hist_gc,
+            "gemini-4-carbon",
+            Boundary::VLLenient,
+            None,
+            &to_inter,
+        );
+        let ConversationItem::Reasoning(r_gc_to_i) = &proj_gc_to_i.items[0] else {
+            panic!("expected reasoning");
+        };
+        assert_eq!(
+            r_gc_to_i.encrypted_content, None,
+            "I10: GenerateContent->Interactions must strip encrypted_content even on same model slug"
+        );
+        assert_eq!(r_gc_to_i.source_backend, None);
+
+        // 3. Cross-backend same-model Interactions -> GenerateContent: STRIP + clear source_backend
+        let proj_i_to_gc = project_switch_history(
+            &hist_inter,
+            "gemini-4-carbon",
+            Boundary::VLLenient,
+            None,
+            &to_gc,
+        );
+        let ConversationItem::Reasoning(r_i_to_gc) = &proj_i_to_gc.items[0] else {
+            panic!("expected reasoning");
+        };
+        assert_eq!(
+            r_i_to_gc.encrypted_content, None,
+            "Interactions->GenerateContent must strip encrypted_content even on same model slug"
+        );
+        assert_eq!(r_i_to_gc.source_backend, None);
+    }
+
+    // -------------------------------------------------------------------------
+    // Kernel #5 tests (`H1`, `H5`, `P4`: 3-way discovery partition + Messages demote)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn kernel5_discovery_kind_three_way_partition_and_has_non_raw_messages_discovery() {
+        use crate::conversation::messages::has_non_raw_messages_discovery;
+        use crate::conversation::projection::{
+            Boundary, DropReason, TargetRoute, discovery_kind_belongs_on_target,
+            project_switch_history,
+        };
+        use crate::conversation::tool_search::{ToolSearchItem, ToolSearchKind};
+
+        let all_backends = [
+            ApiBackend::Responses,
+            ApiBackend::Messages,
+            ApiBackend::Interactions,
+            ApiBackend::ChatCompletions,
+            ApiBackend::GenerateContent,
+        ];
+
+        // Pair-atomicity (H5) & 3-way partition (H1) across all 6 kinds x 5 backends:
+        for backend in &all_backends {
+            // Responses pair: belongs on Responses + neutral {CC, GC}; dropped on Messages & Interactions
+            let expect_resp = !matches!(backend, ApiBackend::Messages | ApiBackend::Interactions);
+            assert_eq!(
+                discovery_kind_belongs_on_target(ToolSearchKind::Call, backend),
+                expect_resp
+            );
+            assert_eq!(
+                discovery_kind_belongs_on_target(ToolSearchKind::Output, backend),
+                expect_resp
+            );
+
+            // Messages pair: belongs on Messages + neutral {CC, GC}; dropped on Responses & Interactions
+            let expect_msgs = !matches!(backend, ApiBackend::Responses | ApiBackend::Interactions);
+            assert_eq!(
+                discovery_kind_belongs_on_target(ToolSearchKind::ServerToolUse, backend),
+                expect_msgs
+            );
+            assert_eq!(
+                discovery_kind_belongs_on_target(ToolSearchKind::ToolSearchToolResult, backend),
+                expect_msgs
+            );
+
+            // Interactions pair: belongs on Interactions + neutral {CC, GC}; dropped on Responses & Messages
+            let expect_inter = !matches!(backend, ApiBackend::Responses | ApiBackend::Messages);
+            assert_eq!(
+                discovery_kind_belongs_on_target(ToolSearchKind::InteractionsCall, backend),
+                expect_inter
+            );
+            assert_eq!(
+                discovery_kind_belongs_on_target(ToolSearchKind::InteractionsOutput, backend),
+                expect_inter
+            );
+        }
+
+        // P4: has_non_raw_messages_discovery MUST return true for InteractionsCall & InteractionsOutput
+        let i_call = ToolSearchItem::interactions_call(
+            "call_i_1",
+            INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
+            json!({"query": "weather"}),
+            None,
+        );
+        let i_out = ToolSearchItem::interactions_answer(
+            "call_i_1",
+            INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
+            vec![json!({
+                "type": "function",
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": {"type": "object"}
+            })],
+        );
+        assert!(has_non_raw_messages_discovery(&[ConversationItem::Discovery {
+            item: i_call.clone(),
+        }]));
+        assert!(has_non_raw_messages_discovery(&[ConversationItem::Discovery {
+            item: i_out.clone(),
+        }]));
+
+        // Neutral roundtrip I -> CC -> I keeps Interactions pair lossless; I -> CC -> M drops both halves!
+        let closed_adm = crate::SearchAdmission::for_row(false, &[] as &[ToolSpec]);
+        let hist = vec![
+            ConversationItem::user("find weather"),
+            ConversationItem::Discovery { item: i_call.clone() },
+            ConversationItem::Discovery { item: i_out.clone() },
+        ];
+        let to_cc = TargetRoute::new(ApiBackend::ChatCompletions, Boundary::VLLenient, closed_adm);
+        let proj_cc = project_switch_history(&hist, "grok-4", Boundary::VLLenient, None, &to_cc);
+        assert!(proj_cc.drops.is_empty(), "neutral CC hop must keep Interactions pair");
+
+        let to_inter = TargetRoute::new(ApiBackend::Interactions, Boundary::VLLenient, closed_adm);
+        let proj_back_i = project_switch_history(
+            &proj_cc.items,
+            "gemini-helium",
+            Boundary::VLLenient,
+            None,
+            &to_inter,
+        );
+        assert!(proj_back_i.drops.is_empty(), "I -> CC -> I roundtrip must be lossless");
+
+        let to_msgs = TargetRoute::new(ApiBackend::Messages, Boundary::Vertex, closed_adm);
+        let proj_m = project_switch_history(
+            &proj_cc.items,
+            "claude-opus-4-6",
+            Boundary::Vertex,
+            None,
+            &to_msgs,
+        );
+        assert_eq!(proj_m.drops.len(), 2);
+        assert!(
+            proj_m
+                .drops
+                .iter()
+                .all(|d| d.reason == DropReason::ForeignHostedToolSearch),
+            "I -> CC -> M must drop both Interactions discovery halves as ForeignHostedToolSearch"
+        );
+
+        // H1 (`HCS3_m_shape_a_leak`): Interactions items NEVER splice raw into Responses Codex input!
+        let mut resp_req = ConversationRequest::from_items(hist);
+        resp_req.responses_dialect = Some(crate::ResponsesReplayDialect::Codex);
+        let replacements =
+            resp_req.raw_responses_input_replacements(crate::ResponsesReplayDialect::Codex);
+        assert!(
+            replacements.is_empty(),
+            "Shape B must never splice InteractionsCall/InteractionsOutput raw onto Responses: {replacements:?}"
+        );
+
+        // Lone InteractionsCall is meaningful output (never resampled as empty)
+        let lone_resp = crate::ConversationResponse {
+            items: vec![ConversationItem::Discovery { item: i_call }],
+            stop_reason: Some(crate::StopReason::ToolCalls),
+            usage: None,
+            cost_usd_ticks: None,
+            message_chunks_emitted: 0,
+            doom_loop_signals: Vec::new(),
+            stop_message: None,
+            message_id: None,
+            raw_stop_reason: None,
+            stop_sequence: None,
+        };
+        assert_eq!(lone_resp.empty_reason(), None);
+    }
+
+    #[test]
+    fn pr_b_turn2_interactions_discovery_lowers_unwrapped_array_nit4_and_kernel7_n1() {
+        use crate::conversation::tool_search::ToolSearchItem;
+
+        let discovered_fn = json!({
+            "type": "function",
+            "name": "get_billing_history",
+            "description": "Retrieve billing history",
+            "parameters": {
+                "type": "object",
+                "properties": { "account_id": { "type": "string" } },
+                "required": ["account_id"]
+            }
+        });
+        let duplicate_base_fn = json!({
+            "type": "function",
+            "name": "eager_tool",
+            "description": "Duplicate of base tool",
+            "parameters": { "type": "object" }
+        });
+
+        let i_call = ToolSearchItem::interactions_call(
+            "call_search_1",
+            INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
+            json!({"query": "billing", "limit": 5}),
+            None,
+        );
+        let i_out = ToolSearchItem::interactions_answer(
+            "call_search_1",
+            INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
+            vec![discovered_fn.clone(), duplicate_base_fn],
+        );
+
+        let mut req = ConversationRequest::from_items(vec![
+            ConversationItem::user("check my billing"),
+            ConversationItem::Reasoning(crate::conversation::ReasoningItemStore {
+                item: crate::rs::ReasoningItem {
+                    id: Some("r1".to_owned()),
+                    summary: vec![],
+                    content: None,
+                    encrypted_content: Some("SIG_TURN1".to_owned()),
+                    status: None,
+                },
+                mint_tag: None,
+                source_backend: Some(ApiBackend::Interactions),
+            }),
+            ConversationItem::Discovery { item: i_call },
+            ConversationItem::Discovery { item: i_out },
+        ]);
+        req.model = Some("gemini-helium".to_owned());
+        req.tool_search = crate::ToolSearchMode::Client;
+        req.tools = vec![ToolSpec {
+            name: "eager_tool".to_owned(),
+            description: Some("always loaded".to_owned()),
+            parameters: json!({"type": "object"}),
+            exposure: crate::ToolExposure::Immediate,
+            namespace: None,
+        }];
+        req.search_admission = Some(crate::SearchAdmission::for_row(true, &req.tools));
+
+        // 1. Default Turn3PromoteMode::HistoryOnly:
+        let out_hist = build_interactions_request(&req);
+        // Verify Step::FunctionCall + Step::FunctionResult with BARE JSON array (NIT-4!)
+        let fr = out_hist
+            .input
+            .iter()
+            .find_map(|s| match s {
+                Step::FunctionResult {
+                    call_id,
+                    name,
+                    result,
+                    ..
+                } if call_id == "call_search_1" => Some((name.as_deref(), result)),
+                _ => None,
+            })
+            .expect("paired InteractionsOutput must lower to Step::FunctionResult");
+        assert_eq!(fr.0, Some(INTERACTIONS_CLIENT_TOOL_SEARCH_NAME));
+        assert!(
+            fr.1.is_array(),
+            "NIT-4: Interactions client tool_search FunctionResult.result MUST be an unwrapped JSON array, not {:#?}",
+            fr.1
+        );
+        assert_eq!(fr.1.as_array().unwrap()[0], discovered_fn);
+        // Under HistoryOnly, discovered tool stays in history only (not promoted to top-level tools[])
+        assert!(
+            !out_hist.tools.iter().any(|t| matches!(
+                t,
+                InteractionTool::Function { name, .. } if name == "get_billing_history"
+            )),
+            "HistoryOnly must not promote discovered tools to top-level tools[]"
+        );
+
+        // 2. Turn3PromoteMode::PromoteTopLevel (Kernel #7 live in production lowering, N1):
+        let out_prom = build_interactions_request_with_options(
+            &req,
+            false,
+            ThoughtReplayPolicy::default(),
+            ServerToolReplayRegime::default(),
+            Turn3PromoteMode::PromoteTopLevel,
+        );
+        let fn_names: Vec<&str> = out_prom
+            .tools
+            .iter()
+            .filter_map(|t| match t {
+                InteractionTool::Function { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fn_names,
+            vec!["eager_tool", "get_billing_history"],
+            "I13/I14: PromoteTopLevel must promote discovered tools without duplicating base tools"
+        );
+    }
+
+    #[test]
+    fn pr_b_i15_enforced_on_interactions_discovery_call_skip_sentinel_and_drop_or_compact() {
+        use crate::conversation::tool_search::ToolSearchItem;
+
+        let i_call = ToolSearchItem::interactions_call(
+            "call_unsigned_ts",
+            INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
+            json!({"query": "files"}),
+            None,
+        );
+        let i_out = ToolSearchItem::interactions_answer(
+            "call_unsigned_ts",
+            INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
+            vec![json!({"type": "function", "name": "read_file", "parameters": {"type": "object"}})],
+        );
+        let mut req = ConversationRequest::from_items(vec![
+            ConversationItem::user("find file tools"),
+            ConversationItem::Discovery { item: i_call },
+            ConversationItem::Discovery { item: i_out },
+        ]);
+        req.model = Some("gemini-4-carbon".to_owned());
+
+        // Default SkipSentinel injects sentinel Step::Thought immediately before FunctionCall
+        let out_sentinel = build_interactions_request(&req);
+        let fc_idx = out_sentinel
+            .input
+            .iter()
+            .position(|s| matches!(s, Step::FunctionCall { id: Some(id), .. } if id == "call_unsigned_ts"))
+            .expect("FunctionCall emitted under SkipSentinel");
+        assert!(
+            matches!(
+                out_sentinel.input.get(fc_idx.saturating_sub(1)),
+                Some(Step::Thought { signature: Some(sig), .. }) if sig == SKIP_THOUGHT_SIGNATURE_VALIDATOR
+            ),
+            "I15: unsigned InteractionsCall must be preceded by sentinel Step::Thought: {:?}",
+            out_sentinel.input
+        );
+
+        // DropOrCompact skips both the unsigned InteractionsCall and its paired InteractionsOutput
+        let drop_policy = ThoughtReplayPolicy {
+            foreign_fc_policy: ForeignFcPolicy::DropOrCompact,
+            ..Default::default()
+        };
+        let out_drop = build_interactions_request_with_options(
+            &req,
+            false,
+            drop_policy,
+            ServerToolReplayRegime::default(),
+            Turn3PromoteMode::default(),
+        );
+        assert!(
+            !out_drop
+                .input
+                .iter()
+                .any(|s| matches!(s, Step::FunctionCall { .. } | Step::FunctionResult { .. })),
+            "I15 DropOrCompact must drop unsigned InteractionsCall and co-skip InteractionsOutput: {:?}",
+            out_drop.input
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn prop_kernel5_three_way_discovery_partition_is_pair_atomic_and_closed(
+            backend_idx in 0usize..5,
+            kind_idx in 0usize..6,
+        ) {
+            use crate::conversation::projection::discovery_kind_belongs_on_target;
+            use crate::conversation::tool_search::ToolSearchKind;
+
+            let backends = [
+                ApiBackend::Responses,
+                ApiBackend::Messages,
+                ApiBackend::Interactions,
+                ApiBackend::ChatCompletions,
+                ApiBackend::GenerateContent,
+            ];
+            let pairs = [
+                (ToolSearchKind::Call, ToolSearchKind::Output),
+                (ToolSearchKind::ServerToolUse, ToolSearchKind::ToolSearchToolResult),
+                (ToolSearchKind::InteractionsCall, ToolSearchKind::InteractionsOutput),
+            ];
+            let backend = &backends[backend_idx];
+            let (call_k, out_k) = pairs[kind_idx % 3];
+
+            // H5: call and output halves of every family always agree
+            prop_assert_eq!(
+                discovery_kind_belongs_on_target(call_k, backend),
+                discovery_kind_belongs_on_target(out_k, backend)
+            );
+            // H1: each discovery wire accepts ONLY its own family (never the other two)
+            match backend {
+                ApiBackend::Responses => {
+                    prop_assert_eq!(
+                        discovery_kind_belongs_on_target(call_k, backend),
+                        call_k == ToolSearchKind::Call
+                    );
+                }
+                ApiBackend::Messages => {
+                    prop_assert_eq!(
+                        discovery_kind_belongs_on_target(call_k, backend),
+                        call_k == ToolSearchKind::ServerToolUse
+                    );
+                }
+                ApiBackend::Interactions => {
+                    prop_assert_eq!(
+                        discovery_kind_belongs_on_target(call_k, backend),
+                        call_k == ToolSearchKind::InteractionsCall
+                    );
+                }
+                ApiBackend::ChatCompletions | ApiBackend::GenerateContent => {
+                    prop_assert!(discovery_kind_belongs_on_target(call_k, backend));
+                }
+            }
+        }
     }
 }

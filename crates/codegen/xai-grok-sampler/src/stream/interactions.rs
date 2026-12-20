@@ -567,16 +567,20 @@ pub fn stream_interactions<'a>(
                                 };
                             }
                             Step::FunctionCall { id, name, .. } => {
-                                let ti = next_tool_index;
-                                next_tool_index = next_tool_index.saturating_add(1);
-                                tool_index_by_step.insert(idx, ti);
-                                yield SamplingEvent::ToolCallDelta {
-                                    request_id: request_id.clone(),
-                                    tool_index: ti,
-                                    id: id.clone(),
-                                    name: Some(name.clone()),
-                                    arguments_delta: None,
-                                };
+                                if name
+                                    != xai_grok_sampling_types::conversation::INTERACTIONS_CLIENT_TOOL_SEARCH_NAME
+                                {
+                                    let ti = next_tool_index;
+                                    next_tool_index = next_tool_index.saturating_add(1);
+                                    tool_index_by_step.insert(idx, ti);
+                                    yield SamplingEvent::ToolCallDelta {
+                                        request_id: request_id.clone(),
+                                        tool_index: ti,
+                                        id: id.clone(),
+                                        name: Some(name.clone()),
+                                        arguments_delta: None,
+                                    };
+                                }
                             }
                             _ => {}
                         }
@@ -627,14 +631,15 @@ pub fn stream_interactions<'a>(
                                 }
                             }
                             StepDelta::ArgumentsDelta { arguments } if !arguments.is_empty() => {
-                                let ti = *tool_index_by_step.get(&idx).unwrap_or(&0);
-                                yield SamplingEvent::ToolCallDelta {
-                                    request_id: request_id.clone(),
-                                    tool_index: ti,
-                                    id: None,
-                                    name: None,
-                                    arguments_delta: Some(arguments.clone()),
-                                };
+                                if let Some(&ti) = tool_index_by_step.get(&idx) {
+                                    yield SamplingEvent::ToolCallDelta {
+                                        request_id: request_id.clone(),
+                                        tool_index: ti,
+                                        id: None,
+                                        name: None,
+                                        arguments_delta: Some(arguments.clone()),
+                                    };
+                                }
                             }
                             _ => {}
                         }
@@ -749,6 +754,7 @@ pub fn stream_interactions<'a>(
         let mut pending_server_tool_steps: Vec<Step> = Vec::new();
         let mut server_tool_group_idx: usize = 0;
         let mut reasoning_signatures: Vec<String> = Vec::new();
+        let mut discovery_call_events: Vec<(String, String, u64)> = Vec::new();
         let mut thought_seen_for_pending_fc = false;
         let mut step_kinds: Vec<StepKind> = Vec::new();
 
@@ -843,10 +849,9 @@ pub fn stream_interactions<'a>(
                     let args_val = folded
                         .parsed_arguments
                         .unwrap_or_else(|| serde_json::json!({}));
-                    let args_str =
-                        serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_owned());
+                    let sig_opt = folded.signature.filter(|s| !s.is_empty());
                     if !thought_seen_for_pending_fc
-                        && let Some(sig) = folded.signature.filter(|s| !s.is_empty())
+                        && let Some(sig) = sig_opt.as_ref()
                     {
                         reasoning_signatures.push(sig.clone());
                         thought_seen_for_pending_fc = true;
@@ -855,19 +860,37 @@ pub fn stream_interactions<'a>(
                                 id: Some(String::new()),
                                 summary: Vec::new(),
                                 content: None,
-                                encrypted_content: Some(sig),
+                                encrypted_content: Some(sig.clone()),
                                 status: None,
                             },
                             mint_tag: None,
                             source_backend: Some(ApiBackend::Interactions),
                         }));
                     }
-                    assistant_tool_calls.push(ToolCall {
-                        namespace: None,
-                        id: std::sync::Arc::<str>::from(id.as_str()),
-                        name,
-                        arguments: std::sync::Arc::<str>::from(args_str.as_str()),
-                    });
+                    if name
+                        == xai_grok_sampling_types::conversation::INTERACTIONS_CLIENT_TOOL_SEARCH_NAME
+                    {
+                        let disc =
+                            xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::interactions_call(
+                                &id,
+                                &name,
+                                args_val,
+                                sig_opt.as_deref(),
+                            );
+                        let query = disc.query().unwrap_or_default().to_owned();
+                        let limit = disc.limit().unwrap_or(8);
+                        discovery_call_events.push((id, query, limit));
+                        items.push(ConversationItem::Discovery { item: disc });
+                    } else {
+                        let args_str =
+                            serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_owned());
+                        assistant_tool_calls.push(ToolCall {
+                            namespace: None,
+                            id: std::sync::Arc::<str>::from(id.as_str()),
+                            name,
+                            arguments: std::sync::Arc::<str>::from(args_str.as_str()),
+                        });
+                    }
                 }
                 Some(
                     StepKind::CodeExecutionCall
@@ -897,6 +920,15 @@ pub fn stream_interactions<'a>(
             yield SamplingEvent::ReasoningCompleted {
                 request_id: request_id.clone(),
                 signature: sig,
+            };
+        }
+
+        for (call_id, query, limit) in discovery_call_events {
+            yield SamplingEvent::ToolSearchCallReceived {
+                request_id: request_id.clone(),
+                call_id,
+                query,
+                limit,
             };
         }
 
@@ -1826,5 +1858,96 @@ mod tests {
             Some(StopReason::Stop),
             "I9: RequiresAction with zero client FunctionCall steps must map to StopReason::Stop"
         );
+    }
+
+    #[tokio::test]
+    async fn pr_b_stream_interactions_emits_discovery_item_for_client_tool_search_call() {
+        let sse = concat!(
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\",\"signature\":\"SIG_TS_1\"}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"call_ts_1\",\"name\":\"tool_search\",\"arguments\":{}}}\n\n",
+            "event: step.delta\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"query\\\":\\\"billing\\\",\\\"limit\\\":4}\"}}\n\n",
+            "event: step.stop\n",
+            "data: {\"event_type\":\"step.stop\",\"index\":1}\n\n",
+            "event: interaction.completed\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"\",\"status\":\"requires_action\"}}\n\n",
+            "event: done\n",
+            "data: [DONE]\n\n",
+        );
+        let app = axum::Router::new().route(
+            "/v1beta/interactions",
+            axum::routing::post(move || async move {
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(sse))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = crate::SamplingClient::new(crate::SamplerConfig {
+            base_url: format!("http://{addr}/v1beta"),
+            api_key: Some("test-key".to_owned()),
+            model: "gemini-helium".to_owned(),
+            api_backend: crate::ApiBackend::Interactions,
+            auth_scheme: crate::AuthScheme::XGoogApiKey,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (raw, meta) = client
+            .conversation_stream_interactions(
+                xai_grok_sampling_types::ConversationRequest::from_items(vec![
+                    ConversationItem::user("find billing tools"),
+                ]),
+            )
+            .await
+            .expect("open interactions stream");
+        let events: Vec<_> = stream_interactions(
+            raw,
+            meta,
+            "gemini-helium".to_owned(),
+            crate::RequestId::from("req-ts-1"),
+            Duration::from_secs(5),
+        )
+        .collect()
+        .await;
+        server.abort();
+
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                SamplingEvent::ToolSearchCallReceived { call_id, query, limit, .. }
+                if call_id == "call_ts_1" && query == "billing" && *limit == 4
+            )),
+            "stream_interactions must emit ToolSearchCallReceived for client tool_search call"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SamplingEvent::ToolCallDelta { .. })),
+            "client tool_search call must not emit ordinary ToolCallDelta events"
+        );
+        let completed = events
+            .iter()
+            .find_map(|e| match e {
+                SamplingEvent::Completed { response, .. } => Some(response),
+                _ => None,
+            })
+            .expect("must emit Completed");
+        assert!(
+            completed.assistant().unwrap().tool_calls.is_empty(),
+            "client tool_search must be routed to Discovery, not Assistant.tool_calls"
+        );
+        assert_eq!(completed.discovery_items().count(), 1);
+        assert_eq!(completed.empty_reason(), None);
     }
 }

@@ -909,11 +909,11 @@ pub struct GeminiInteractionsServerToolItem {
 
 pub mod interactions;
 pub use interactions::{
-    CrossModelSigPolicy, ForeignFcPolicy, GeminiServerToolKind, InteractionsToolConfigDecision,
-    InteractionsToolMask, ServerToolDecision, ServerToolReplayRegime, ThoughtAction,
-    ThoughtReplayPolicy, ToolId, Turn3PromoteMode, build_interactions_request,
-    build_interactions_stream_request, canonical_interactions_model_slug,
-    project_interactions_thought, project_server_tool_carrier,
+    CrossModelSigPolicy, ForeignFcPolicy, GeminiServerToolKind,
+    INTERACTIONS_CLIENT_TOOL_SEARCH_NAME, InteractionsToolConfigDecision, InteractionsToolMask,
+    ServerToolDecision, ServerToolReplayRegime, ThoughtAction, ThoughtReplayPolicy, ToolId,
+    Turn3PromoteMode, build_interactions_request, build_interactions_stream_request,
+    canonical_interactions_model_slug, project_interactions_thought, project_server_tool_carrier,
     resolve_interactions_thinking_level, resolve_interactions_tool_config,
     select_turn3_top_level_tools,
 };
@@ -2076,9 +2076,7 @@ impl ConversationResponse {
         // tool search), so the response is not empty: the lone in-flight client call admitted
         // by the decode seam (the D19 R1 carve-out) must reach the turn loop for the answer
         // arm to fire, not be resampled as empty.
-        if self.discovery_items().any(|item| {
-            item.kind() == tool_search::ToolSearchKind::Call && item.is_client_executed()
-        }) {
+        if self.discovery_items().any(|item| item.is_client_call()) {
             return None;
         }
         // Native execution is visible backend output even without assistant text.
@@ -3036,7 +3034,9 @@ impl ConversationRequest {
                             }
                         }
                         tool_search::ToolSearchKind::ServerToolUse
-                        | tool_search::ToolSearchKind::ToolSearchToolResult => None,
+                        | tool_search::ToolSearchKind::ToolSearchToolResult
+                        | tool_search::ToolSearchKind::InteractionsCall
+                        | tool_search::ToolSearchKind::InteractionsOutput => None,
                     },
                     // No captured grok row models either item type; splicing an
                     // un-modelled input type is a hard 400 (the `compaction`
