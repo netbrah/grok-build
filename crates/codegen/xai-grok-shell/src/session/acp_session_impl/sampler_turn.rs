@@ -688,6 +688,7 @@ impl SessionActor {
                     backend,
                     xai_grok_sampling_types::ApiBackend::Responses
                         | xai_grok_sampling_types::ApiBackend::Messages
+                        | xai_grok_sampling_types::ApiBackend::Interactions
                 )
                 || (*backend == xai_grok_sampling_types::ApiBackend::Messages
                     && !request.tools.iter().any(|tool| {

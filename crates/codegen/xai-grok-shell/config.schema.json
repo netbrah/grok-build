@@ -4543,7 +4543,7 @@
         },
         {
           "const": "client",
-          "description": "Client-executed search. Valid on Responses. Rejected on Messages.",
+          "description": "Client-executed search. Valid on Responses and Gemini Interactions. Rejected on Messages.",
           "type": "string"
         }
       ]
