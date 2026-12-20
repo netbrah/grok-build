@@ -13273,3 +13273,40 @@ fn toml_tool_search_maps_and_rejects_messages_client() {
         ApiBackend::ChatCompletions
     );
 }
+
+#[test]
+fn interactions_backend_config_defaults_and_server_tools() {
+    let toml_cfg: toml::Value = toml::from_str(
+        r#"
+            [model.custom-helium]
+            api_backend = "interactions"
+            server_tools = "code_execution, google_search, url_context, unknown_tool"
+        "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&toml_cfg).expect("interactions config parses");
+    let resolved = resolve_model_list(&cfg, None);
+    let entry = &resolved["custom-helium"];
+    assert_eq!(entry.info.api_backend, ApiBackend::Interactions);
+    assert!(
+        entry.info.supports_reasoning_effort,
+        "Interactions rows default supports_reasoning_effort = true"
+    );
+    let sampling = sampling_config_for_model(
+        entry,
+        resolve_credentials(entry, None),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        sampling.server_tools,
+        Some(vec![
+            "code_execution".to_owned(),
+            "google_search".to_owned(),
+            "url_context".to_owned(),
+        ])
+    );
+    assert_eq!(entry.info.tool_search, ToolSearchMode::Off);
+}

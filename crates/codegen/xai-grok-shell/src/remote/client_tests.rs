@@ -1505,3 +1505,22 @@ fn never_null_exported_metadata_serializes_to_object() {
     let value = serde_json::to_value(&metadata).unwrap();
     assert!(value.is_object(), "ExportedMetadata must never serialize to null: {value}");
 }
+
+#[test]
+fn parse_remote_model_value_parses_interactions_backend() {
+    let value = serde_json::json!({
+        "id": "gemini-helium",
+        "api_backend": "interactions"
+    });
+    let result =
+        parse_remote_model_value(&value, "https://generativelanguage.googleapis.com/v1beta", &indexmap::IndexMap::new())
+            .expect("interactions row parses");
+    assert_eq!(
+        result.api_backend,
+        crate::sampling::ApiBackend::Interactions
+    );
+    assert_eq!(
+        result.feed_api_backend,
+        Some(crate::sampling::ApiBackend::Interactions)
+    );
+}
