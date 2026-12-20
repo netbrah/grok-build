@@ -7602,6 +7602,10 @@ fn bound_candidate_body(
             xai_grok_sampling_types::conversation::build_generate_content_request(request),
         )
         .unwrap(),
+        ApiBackend::Interactions => serde_json::to_value(
+            xai_grok_sampling_types::conversation::build_interactions_request(request),
+        )
+        .unwrap(),
     }
 }
 

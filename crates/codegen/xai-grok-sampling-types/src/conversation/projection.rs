@@ -953,7 +953,7 @@ pub(super) fn discovery_tier(
     if !messages_keep_route
         && (matches!(
             target.backend,
-            ApiBackend::ChatCompletions | ApiBackend::GenerateContent
+            ApiBackend::ChatCompletions | ApiBackend::GenerateContent | ApiBackend::Interactions
         ) || !target.admission.admitted()
             || (target.backend == ApiBackend::Responses && target.boundary == Boundary::Vertex)
             || (target.backend == ApiBackend::Messages && target.boundary != Boundary::Vertex))

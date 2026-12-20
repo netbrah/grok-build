@@ -2326,6 +2326,10 @@ fn native_lowered_body(request: &ConversationRequest, backend: &ApiBackend) -> s
             xai_grok_sampling_types::conversation::build_generate_content_request(request),
         )
         .unwrap(),
+        ApiBackend::Interactions => serde_json::to_value(
+            xai_grok_sampling_types::conversation::build_interactions_request(request),
+        )
+        .unwrap(),
     }
 }
 
@@ -3883,8 +3887,9 @@ fn parent_golden_capture_body(
         xai_grok_sampling_types::ApiBackend::Messages => "/v1/messages",
         xai_grok_sampling_types::ApiBackend::Responses => "/v1/responses",
         xai_grok_sampling_types::ApiBackend::ChatCompletions => "/v1/chat/completions",
-        xai_grok_sampling_types::ApiBackend::GenerateContent => {
-            unreachable!("fixture backends are path-only (no GenerateContent row)")
+        xai_grok_sampling_types::ApiBackend::GenerateContent
+        | xai_grok_sampling_types::ApiBackend::Interactions => {
+            unreachable!("fixture backends are path-only (no GenerateContent/Interactions row)")
         }
     };
     assert_eq!(exchange.path, expected_path);
@@ -5260,6 +5265,14 @@ async fn a2_received_body(
             let events: Vec<_> = futures::TryStreamExt::try_collect(stream).await.unwrap();
             assert!(!events.is_empty());
         }
+        ApiBackend::Interactions => {
+            let (stream, _) = client
+                .conversation_stream_interactions(request.clone())
+                .await
+                .unwrap();
+            let events: Vec<_> = futures::TryStreamExt::try_collect(stream).await.unwrap();
+            assert!(!events.is_empty());
+        }
     }
     let exchanges = wire.exchanges.borrow();
     assert_eq!(
@@ -6019,6 +6032,13 @@ async fn a3_unprojected_wire(
                 .unwrap();
             let _: Vec<_> = futures::TryStreamExt::try_collect(stream).await.unwrap();
         }
+        ApiBackend::Interactions => {
+            let (stream, _) = client
+                .conversation_stream_interactions(original)
+                .await
+                .unwrap();
+            let _: Vec<_> = futures::TryStreamExt::try_collect(stream).await.unwrap();
+        }
     }
     let requests = server.requests();
     assert_eq!(
@@ -6063,8 +6083,8 @@ fn a3_backend_path(backend: &ApiBackend) -> &'static str {
         ApiBackend::Responses => "/v1/responses",
         ApiBackend::Messages => "/v1/messages",
         ApiBackend::ChatCompletions => "/v1/chat/completions",
-        ApiBackend::GenerateContent => {
-            unreachable!("A3 fixtures are path-only (no GenerateContent row)")
+        ApiBackend::GenerateContent | ApiBackend::Interactions => {
+            unreachable!("A3 fixtures are path-only (no GenerateContent/Interactions row)")
         }
     }
 }
