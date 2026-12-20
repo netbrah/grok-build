@@ -1603,7 +1603,9 @@ async fn steer_slots_full_maps_saturation_and_releases_accounting() {
         request: ActiveAgentMessageRequest::try_new_with_operation(
             "full-slots", "follow up", ActiveAgentMessageOperation::Steer,
         ).unwrap(),
-        parent_session_id: "parent".to_owned(),
+        sender_context: ActiveMessageSenderContext::RootSession {
+            session_id: Arc::from("parent"),
+        },
         respond_to,
     }).expect("H6_Q3_STEER_INGRESS");
     let ingress = coordinator.active_message_ingress.as_mut()

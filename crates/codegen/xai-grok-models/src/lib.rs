@@ -40,6 +40,8 @@ struct DefaultModels {
     default: String,
     /// Falls back to `default` if not specified in JSON.
     web_search: Option<String>,
+    /// Optional Google `url_context` model pin for `web_fetch`. Absent = local `reqwest`+`htmd` (never falls back to `default`).
+    web_fetch: Option<String>,
     /// Falls back to `default` if not specified in JSON.
     image_description: Option<String>,
     /// Falls back to `default` if not specified in JSON.
@@ -160,6 +162,13 @@ pub fn default_web_search_model() -> &'static str {
     DEFAULTS.web_search.as_deref().unwrap_or(&DEFAULTS.default)
 }
 
+/// Optional model pin for `web_fetch` (`url_context`).
+/// Returns `None` when absent in `default_models.json` (never falls back to `default_model()`),
+/// so absence cleanly selects the local `reqwest`+`htmd` path.
+pub fn default_web_fetch_model() -> Option<&'static str> {
+    DEFAULTS.web_fetch.as_deref()
+}
+
 /// Model for image describe. Falls back to default model.
 pub fn default_image_description_model() -> &'static str {
     DEFAULTS
@@ -223,6 +232,7 @@ mod tests {
             "gemini-3.8-flash",
             "gemini-4-argon",
             "gemini-4-carbon",
+            "gemini-helium",
             "grok-4.7",
         ] {
             let row = m
@@ -233,9 +243,31 @@ mod tests {
             assert_eq!(
                 row.supports_search_tool,
                 Some(false),
-                "{id}: preparation is search-off"
+                "{id}: legacy supports_search_tool flag stays false"
             );
         }
+        // Baked Interactions rows with explicit client tool_search resolve to Client;
+        // gemini-3.1-pro-preview and gemini-4-argon stay Off.
+        for id in ["gemini-3.8-flash", "gemini-4-carbon", "gemini-helium"] {
+            let row = m
+                .models
+                .iter()
+                .find(|e| e.id.as_deref() == Some(id))
+                .unwrap();
+            assert_eq!(row.api_backend, Some(ApiBackend::Interactions), "{id}");
+            assert_eq!(row.tool_search, Some(ToolSearchMode::Client), "{id}");
+            assert_eq!(row.resolved_tool_search(), ToolSearchMode::Client, "{id}");
+        }
+        for id in ["gemini-3.1-pro-preview", "gemini-4-argon"] {
+            let row = m
+                .models
+                .iter()
+                .find(|e| e.id.as_deref() == Some(id))
+                .unwrap();
+            assert_eq!(row.api_backend, Some(ApiBackend::Interactions), "{id}");
+            assert_eq!(row.resolved_tool_search(), ToolSearchMode::Off, "{id}");
+        }
+        assert_eq!(default_web_fetch_model(), Some("gemini-3.8-flash"));
         // The renamed Grok row remains explicitly off.
         let off_row = m
             .models

@@ -56,6 +56,9 @@ pub enum WebFetchError {
 
     #[error("content body does not match claimed content type {content_type} from {url}")]
     ContentTypeMismatch { content_type: String, url: String },
+
+    #[error("url_context returned 401 Unauthorized: {body}")]
+    Unauthorized { body: String },
 }
 
 /// Extra recovery guidance appended to an [`WebFetchError::SsrfBlocked`] message. `web_fetch` can't reach internal/private hosts, but GitHub /

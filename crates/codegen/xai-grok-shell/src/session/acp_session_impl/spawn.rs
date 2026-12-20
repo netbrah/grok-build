@@ -514,7 +514,7 @@ pub(crate) async fn spawn_session_actor(
             (handle, dummy_rx, deny_read_globs)
         } else {
             let web_fetch_allowed_domains = match &web_fetch_config {
-                WebFetchConfig::Enabled { params } => params.allowed_domains(),
+                WebFetchConfig::Enabled { params, .. } => params.allowed_domains(),
                 WebFetchConfig::Disabled => vec![],
             };
             let project_trusted = if prefetch.scan().is_gathered() {
@@ -687,10 +687,16 @@ pub(crate) async fn spawn_session_actor(
         xai_grok_tools::implementations::WebSearchConfig::Disabled
     } else if let Some(cfg) = web_search_sampling_config {
         if let Some(api_key) = cfg.api_key {
+            let use_session_provider = cfg.uses_session_token
+                && cfg.auth_scheme == xai_grok_sampling_types::AuthScheme::Bearer
+                && crate::util::is_xai_api_bearer_url(&cfg.base_url);
             xai_grok_tools::implementations::WebSearchConfig::Enabled {
                 api_key,
                 base_url: cfg.base_url,
                 model: cfg.model,
+                api_backend: Some(crate::agent::config::to_utility_api_backend(&cfg.api_backend)),
+                auth_scheme: crate::agent::config::to_utility_auth_scheme(cfg.auth_scheme),
+                use_session_provider,
                 extra_headers: cfg.extra_headers,
                 alpha_test_key: credentials.alpha_test_key.clone(),
                 allowed_domains: web_search_domains
