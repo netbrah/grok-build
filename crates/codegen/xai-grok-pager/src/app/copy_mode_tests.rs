@@ -973,6 +973,30 @@ fn exit_whose_reader_never_parks_drops_ctrl_c_and_mouse_for_the_fence_window() {
     assert!(!input_paused.load(Ordering::Acquire), "input resumed");
 }
 
+/// A reader that ignores the first park request and parks on the second. Each park request clears reader_parked and
+/// then sets input_paused (park_input_reader), and a failed park clears input_paused, so requests are counted on the
+/// rise of input_paused; no clock decides which request parks. It spins rather than sleeps, so it cannot miss the
+/// moment between the failed first park and the retry, when input_paused is briefly false.
+fn parks_on_second_request(
+    input_paused: &AtomicBool,
+    reader_parked: &AtomicBool,
+    stop: &AtomicBool,
+) {
+    let mut requests = 0;
+    let mut was_paused = false;
+    while !stop.load(Ordering::Acquire) {
+        let paused = input_paused.load(Ordering::Acquire);
+        if paused && !was_paused {
+            requests += 1;
+        }
+        std::hint::spin_loop();
+        was_paused = paused;
+        if paused && requests >= 2 {
+            reader_parked.store(true, Ordering::Release);
+        }
+    }
+}
+
 // R-scm-o2: with no tty to probe, a parked exit opens the drop window; the probe and its fence are covered by
 // a_park_that_succeeds_on_the_retry_runs_the_probe_and_opens_no_drop_window.
 #[test]
@@ -984,19 +1008,8 @@ fn exit_retries_a_failed_park_before_falling_back_to_the_drop_window() {
     let input_paused = AtomicBool::new(false);
     let reader_parked = AtomicBool::new(false);
     let stop = AtomicBool::new(false);
-    let started = std::time::Instant::now();
     let app = std::thread::scope(|scope| {
-        // Busy past the first park's 500 ms, then parks.
-        scope.spawn(|| {
-            while !stop.load(Ordering::Acquire) {
-                if input_paused.load(Ordering::Acquire)
-                    && started.elapsed() > std::time::Duration::from_millis(650)
-                {
-                    reader_parked.store(true, Ordering::Release);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        });
+        scope.spawn(|| parks_on_second_request(&input_paused, &reader_parked, &stop));
         let (app, _) = exit_copy_mode_with(&input_paused, &reader_parked, Vec::new());
         stop.store(true, Ordering::Release);
         app
@@ -1720,19 +1733,8 @@ fn a_park_that_succeeds_on_the_retry_runs_the_probe_and_opens_no_drop_window() {
     let input_paused = AtomicBool::new(false);
     let reader_parked = AtomicBool::new(false);
     let stop = AtomicBool::new(false);
-    let started = std::time::Instant::now();
     let app = std::thread::scope(|scope| {
-        // Busy past the first park's 500 ms, then parks.
-        scope.spawn(|| {
-            while !stop.load(Ordering::Acquire) {
-                if input_paused.load(Ordering::Acquire)
-                    && started.elapsed() > std::time::Duration::from_millis(650)
-                {
-                    reader_parked.store(true, Ordering::Release);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        });
+        scope.spawn(|| parks_on_second_request(&input_paused, &reader_parked, &stop));
         let (app, _) = exit_copy_mode_with(&input_paused, &reader_parked, Vec::new());
         stop.store(true, Ordering::Release);
         app
@@ -1754,4 +1756,76 @@ fn a_park_that_succeeds_on_the_retry_runs_the_probe_and_opens_no_drop_window() {
         "a fence that ended on its own reply needs no drop window"
     );
     assert!(!input_paused.load(Ordering::Acquire), "input resumed");
+}
+
+// harness-lead's delta review of 748353594: an entry that aborts leaves the user in fullscreen, so the last exit's drop
+// window must still drop a late Ctrl+C from the earlier copy view.
+
+/// Exit copy mode with nobody parking the reader, which opens the drop window.
+fn exited_with_drop_window() -> AppView {
+    let input_paused = AtomicBool::new(false);
+    let reader_parked = AtomicBool::new(false);
+    let (app, _) = exit_copy_mode_with(&input_paused, &reader_parked, Vec::new());
+    assert!(
+        app.copy_exit_fence.is_some(),
+        "the exit opened its drop window"
+    );
+    app
+}
+
+fn assert_late_ctrl_c_still_dropped(app: &mut AppView, path: &str) {
+    assert!(
+        apply_exit_fence(app, vec![ctrl_c()]).is_empty(),
+        "{path}: a late Ctrl+C from the earlier copy view is still dropped"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_entry_whose_viewport_switch_fails_keeps_the_last_exit_drop_window() {
+    let _serial = GLOBAL_TERMINAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = terminal_globals();
+    let mut app = exited_with_drop_window();
+    let (mut terminal, _frames) = crate::test_util::test_terminal();
+    FAIL_ENTRY_VIEWPORT.set(true);
+    let mut result = Ok(());
+    let _ = with_captured_stderr(|| {
+        with_parking_reader(|paused, parked| {
+            result = enter(&mut app, &mut terminal, paused, parked, None);
+        });
+    });
+    FAIL_ENTRY_VIEWPORT.set(false);
+    restore_terminal_globals(prev);
+    assert!(result.is_err(), "the entry aborted");
+    assert!(
+        app.copy_mode.is_none(),
+        "back in fullscreen, not in copy mode"
+    );
+    assert_late_ctrl_c_still_dropped(&mut app, "viewport switch failed");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_entry_whose_reader_does_not_park_keeps_the_last_exit_drop_window() {
+    let _serial = GLOBAL_TERMINAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = terminal_globals();
+    let mut app = exited_with_drop_window();
+    let (mut terminal, _frames) = crate::test_util::test_terminal();
+    let input_paused = AtomicBool::new(false);
+    let reader_parked = AtomicBool::new(false);
+    let mut result = Ok(());
+    let _ = with_captured_stderr(|| {
+        result = enter(&mut app, &mut terminal, &input_paused, &reader_parked, None);
+    });
+    restore_terminal_globals(prev);
+    assert!(
+        result.is_err(),
+        "the entry aborted: the reader never parked"
+    );
+    assert!(app.copy_mode.is_none(), "still in fullscreen");
+    assert_late_ctrl_c_still_dropped(&mut app, "reader did not park");
 }
