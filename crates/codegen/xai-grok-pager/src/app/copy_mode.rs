@@ -615,8 +615,6 @@ pub(crate) fn enter(
     if app.copy_mode.is_some() || !app.screen_mode.is_fullscreen() {
         return Ok(());
     }
-    // The last exit's window drops Ctrl+C typed into that copy view; one typed into this one must still leave it.
-    app.copy_exit_fence = None;
     super::mode_switch::park_and_drain(terminal, input_paused, reader_parked)?;
     let capture_was_on = super::MOUSE_CAPTURE_ENABLED.swap(false, Ordering::AcqRel);
     let kitty = release_kitty_for_main_screen();
@@ -670,6 +668,9 @@ pub(crate) fn enter(
     let _ = ratatui::backend::Backend::flush(terminal.backend_mut());
     let mut session = CopyModeSession::new(capture_was_on, kitty.is_some());
     session.kitty_flags = kitty;
+    // Only once the entry has succeeded: the last exit's window drops Ctrl+C typed into that copy view, and one typed
+    // into this one must still leave it. An entry that aborted leaves the user in fullscreen with the window in place.
+    app.copy_exit_fence = None;
     app.copy_mode = Some(session);
     hand_back(input_replay, held);
     input_paused.store(false, Ordering::Release);
@@ -754,7 +755,6 @@ fn finish_exit(
 }
 
 #[cfg(test)]
-#[cfg(test)]
 impl CursorProbeIo for Box<dyn CursorProbeIo> {
     fn write(&mut self, bytes: &[u8], deadline: Instant) -> bool {
         (**self).write(bytes, deadline)
@@ -765,6 +765,7 @@ impl CursorProbeIo for Box<dyn CursorProbeIo> {
     }
 }
 
+#[cfg(test)]
 thread_local! {
     /// Tests: the entry's viewport switch fails, as one whose terminal size cannot be read does.
     static FAIL_ENTRY_VIEWPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
