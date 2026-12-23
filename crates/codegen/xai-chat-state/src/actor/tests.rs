@@ -13941,7 +13941,12 @@ impl crate::ChatPersistence for KpbPersistence {
         Result<crate::persistence::native::NativeRead, S3lUnavailable>,
     > {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        if self.0.hold_read.load(std::sync::atomic::Ordering::SeqCst) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.0.hold_read.load(SeqCst)
+            || ((self.0.hold_native.load(SeqCst) || self.0.apply_then_hold.load(SeqCst))
+                && !self.0.held.lock().unwrap().is_empty())
+            || (self.0.defer_native.load(SeqCst) && !self.0.deferred.lock().unwrap().is_empty())
+        {
             self.0.held_reads.lock().unwrap().push(tx);
             return rx;
         }
@@ -18281,30 +18286,46 @@ async fn kpih_released_capture_write_leaves_disk_ahead_of_an_unavailable_actor()
         "the held write has not reached the disk when the limit expires"
     );
 
-    // The slow write finishes after the actor gave up.
+    // The slow write finishes after the actor gave up. Under the stage-1 recovery policy
+    // (C1-C6), once the queued write has drained on the FIFO channel and matches history, the same
+    // actor reloads it, rejects the dead lease's orphan Pending primary (C4), clears `unavailable`,
+    // and resumes native captures without restart.
     disk.release_deferred();
     let landed = kpih_stored_generation(&disk);
     assert!(landed > before, "before={before:?} landed={landed:?}");
-    assert_eq!(
-        handle.read_native_history().await.err(),
-        Some(NativeUnavailable::Indeterminate),
-        "the actor stays unavailable; it never learned the write landed"
+    let reloaded = handle.read_native_history().await;
+    assert!(
+        reloaded.is_ok(),
+        "once the deferred capture write drains, the same actor reloads and clears unavailable: {reloaded:?}"
     );
-    assert_eq!(
+    let rejected = kpih_stored_generation(&disk);
+    assert!(
+        rejected > landed,
+        "C4: in-process reload rejects the dead lease's orphan Pending primary: landed={landed:?} rejected={rejected:?}"
+    );
+    assert!(
+        reloaded
+            .unwrap()
+            .checkpoint
+            .unwrap()
+            .pending_primary_keys()
+            .is_empty(),
+        "C4: orphan Pending primary is resolved Rejected on reload"
+    );
+    assert!(
         handle
             .begin_native_primary_capture("mock".into(), "kpih-later".into(), 2, None)
             .await
-            .err(),
-        Some(NativeUnavailable::Indeterminate)
+            .is_ok(),
+        "captures resume in the same actor after FIFO reload clears unavailable"
     );
     token.cancel();
 
-    // Reopen: the generation on disk loads, and the session is available.
+    // Reopen: the already-rejected generation on disk loads cleanly and a fresh actor extends it.
     let history = disk.history.lock().unwrap().clone();
     let reopened = kpb_actor_with(history, &disk, test_config()).await;
-    // R-n17-k1: the landed capture is an owner-less Pending primary; the reopen rejects it.
-    kpih_assert_boot_rejected(&reopened, &disk, landed, "kpih-held");
-    let rejected = kpih_stored_generation(&disk);
+    assert_eq!(reopened.state.native.unavailable, None);
+    assert_eq!(kpih_stored_generation(&disk), rejected);
 
     // A fresh actor's first append writes the next generation against the rejected one.
     let (fresh, fresh_token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
@@ -20493,7 +20514,8 @@ async fn fleet_compaction_primary_timeout_never_landed_control_and_recovers() {
             .await,
         crate::CompactionInstall::Installed
     );
-    assert_eq!(kpih_stored_generation(&disk), Some(2));
+    // C4 rejects the dead lease's still-Pending primary (gen 1 -> gen 2) before compaction (gen 3).
+    assert_eq!(kpih_stored_generation(&disk), Some(3));
     let read = handle.read_native_history().await;
     assert!(
         read.is_ok(),
@@ -20501,7 +20523,7 @@ async fn fleet_compaction_primary_timeout_never_landed_control_and_recovers() {
     );
     assert_eq!(
         read.unwrap().checkpoint.map(|c| c.record.generation),
-        Some(2)
+        Some(3)
     );
 
     token.cancel();
@@ -20560,10 +20582,10 @@ async fn fleet_compaction_late_capture_write_recovers_in_same_actor() {
         read.is_ok(),
         "late-landing capture_write must reload and clear unavailable once drained: {read:?}"
     );
-    assert_eq!(
-        read.unwrap().checkpoint.map(|c| c.record.generation),
-        Some(1)
-    );
+    // C4 rejects the dead lease's Pending primary from gen 1 -> gen 2 on reload.
+    let reloaded = read.unwrap().checkpoint.unwrap();
+    assert_eq!(reloaded.record.generation, 2);
+    assert!(reloaded.pending_primary_keys().is_empty());
     let installed = handle
         .install_compaction(vec![ConversationItem::user("[compacted after capture]")], snapshot)
         .await;
@@ -20572,7 +20594,7 @@ async fn fleet_compaction_late_capture_write_recovers_in_same_actor() {
         crate::CompactionInstall::Installed,
         "compaction must succeed after late-landing capture_write reloads"
     );
-    assert_eq!(kpih_stored_generation(&disk), Some(2));
+    assert_eq!(kpih_stored_generation(&disk), Some(3));
 
     token.cancel();
     worker.abort();

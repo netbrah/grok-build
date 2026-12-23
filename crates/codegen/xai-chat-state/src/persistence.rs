@@ -256,10 +256,27 @@ pub mod native {
         /// A prefix rewrite computed but not yet committed (n15, RECON=split). Memory keeps its
         /// history until the native compound is acknowledged.
         pub pending_rewrite: Option<NativeRewriteIntent>,
+        /// C3 (formal fleet-compaction fix): a compaction/prefix rewrite whose outcome was unknown
+        /// after both deadlines. Kept until the FIFO-barriered reload decides whether it landed
+        /// (adopt it) or did not (discard it).
+        pub timed_out_rewrite: Option<NativeTimedOutRewrite>,
+        /// Most recent native-history timeout site recorded by this actor (observability only).
+        pub last_timeout_site: Option<&'static str>,
         /// kp-wedge item 1 (c_raw): the raw bytes the load read, as len + digest state. Cleared by
         /// every whole-file write and every installed rewrite; checked against memory's prefix at
         /// use.
         pub loaded_pin: Option<LoadedHistoryPin>,
+    }
+
+    /// Snapshot of an unacknowledged rewrite retained for C3 late-landing adoption.
+    #[derive(Debug, Clone)]
+    pub(crate) struct NativeTimedOutRewrite {
+        pub intent: NativeRewriteIntent,
+        pub expected_authority_digest: Option<String>,
+        pub expected_checkpoint_bytes: Option<Arc<[u8]>>,
+        pub issued_before_len: usize,
+        pub issued_before_boundary: Option<NativeHistoryBoundary>,
+        pub issued_after: Vec<ConversationItem>,
     }
 
     /// A rewrite of memory's first `base_len` items into `image`, waiting for its compound.

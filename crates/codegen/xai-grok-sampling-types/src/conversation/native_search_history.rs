@@ -1335,6 +1335,13 @@ impl NativeCaptureLease {
             allowance.unavailable.get_or_insert(reason);
         }
     }
+    pub fn is_unavailable(&self) -> bool {
+        self.0
+            .allowance
+            .lock()
+            .map(|allowance| allowance.unavailable.is_some())
+            .unwrap_or(true)
+    }
     pub fn finish(&self) {
         if let Ok(mut allowance) = self.0.allowance.lock() {
             allowance.ended = true;

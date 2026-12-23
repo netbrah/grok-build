@@ -365,6 +365,23 @@ impl ChatStateActor {
         }
     }
 
+    /// Log an expired native-history wait, remember the site for compaction refusal telemetry,
+    /// and notify the session run loop so `unified.jsonl` records the timeout with `session_id`.
+    pub(super) fn record_native_timeout(
+        &mut self,
+        site: &'static str,
+        limit: std::time::Duration,
+        started: tokio::time::Instant,
+    ) {
+        warn_native_timeout(site, limit, started);
+        self.state.native.last_timeout_site = Some(site);
+        self.send_event(ChatStateEvent::NativeHistoryTimeout {
+            site,
+            limit_ms: u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+
     /// Spawn the actor and return a handle to communicate with it.
     pub fn spawn(
         initial_conversation: Vec<ConversationItem>,
@@ -505,31 +522,178 @@ impl ChatStateActor {
     }
 
     /// Dispatch a command to the appropriate mutation or query handler.
-    /// q2 (v_reloadAfterTimeout): after a boot reject write timed out, re-read the disk before
-    /// this command does anything. The read is served after the queued reject write. Memory is
-    /// installed only if it matches history; then the flag is cleared and the held load cancel
-    /// runs. A failed or mismatched read keeps the flag for the next command.
+    /// q2 (v_reloadAfterTimeout) + formal fleet-compaction C1-C6:
+    /// After a boot reject failure or a runtime unknown-outcome write failure (`Indeterminate` on
+    /// capture, primary, or compaction rewrite), re-read the disk through the FIFO persistence
+    /// channel (C1) so the read executes strictly after any queued write drains.
+    /// - C6: never clear known-bad `unavailable` reasons (only `None` or `Indeterminate`).
+    /// - C5: require lineage match plus `matches_history` (or C3 adopt); a mismatch keeps the flag
+    ///   and leaves `unavailable` failed closed.
+    /// - C3: if disk holds the authority/checkpoint of our own `timed_out_rewrite` and memory still
+    ///   starts with `issued_before_boundary`, adopt the landed rewrite plus memory's tail.
+    /// - C4: after clearing a runtime `unavailable`, reject any orphan `Pending` primaries whose
+    ///   lease is dead (`is_unavailable()`) or gone, never rejecting a live available lease.
     async fn reload_after_reject_timeout(&mut self) {
-        if !self.state.native.reload_after_reject || self.state.native.unavailable.is_some() {
-            return;
-        }
-        let read = await_native_reply(
-            "reload_read",
-            self.native_timeouts().reload_read,
-            self.persistence.read_native_history(),
-        )
-        .await;
-        let Ok(read) = read else {
-            return;
-        };
-        if let Some(checkpoint) = &read.checkpoint
-            && checkpoint.matches_history(&self.state.conversation).is_err()
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        if !self.state.native.reload_after_reject
+            || matches!(
+                self.state.native.unavailable,
+                Some(reason) if reason != NativeUnavailable::Indeterminate
+            )
         {
             return;
         }
+        let was_unavailable = self.state.native.unavailable == Some(NativeUnavailable::Indeterminate);
+        let limit = self.native_timeouts().reload_read;
+        let started = tokio::time::Instant::now();
+        let read = match tokio::time::timeout(limit, self.persistence.read_native_history()).await {
+            Ok(Ok(Ok(read))) => read,
+            Ok(Ok(Err(_))) => return,
+            Ok(Err(_)) => {
+                tracing::warn!(
+                    site = "reload_read",
+                    source = "reply_dropped",
+                    elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "native history persistence dropped its reply; native history fails closed as Indeterminate"
+                );
+                return;
+            }
+            Err(_) => {
+                self.record_native_timeout("reload_read", limit, started);
+                return;
+            }
+        };
+        // C5: lineage must match when memory already established one, and disk must not regress
+        // below a generation memory already knows was committed.
+        if self
+            .state
+            .native
+            .lineage
+            .as_deref()
+            .is_some_and(|expected| expected != read.lineage)
+        {
+            return;
+        }
+        let memory_gen = self
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .map_or(0, |checkpoint| checkpoint.record.generation);
+        let disk_gen = read
+            .checkpoint
+            .as_ref()
+            .map_or(0, |checkpoint| checkpoint.record.generation);
+        if disk_gen < memory_gen {
+            return;
+        }
+        let direct_match = read
+            .checkpoint
+            .as_ref()
+            .is_none_or(|checkpoint| checkpoint.matches_history(&self.state.conversation).is_ok());
+        let adopted_rewrite = if direct_match {
+            None
+        } else {
+            // C3: check whether disk landed our own timed-out rewrite.
+            let adoptable = self
+                .state
+                .native
+                .timed_out_rewrite
+                .as_ref()
+                .and_then(|pending| {
+                    let checkpoint = read.checkpoint.as_ref()?;
+                    let expected_authority = pending.expected_authority_digest.as_deref()?;
+                    if checkpoint.authority_digest.as_deref() != Some(expected_authority)
+                        || pending.expected_checkpoint_bytes.as_deref()
+                            != Some(checkpoint.bytes.as_ref())
+                    {
+                        return None;
+                    }
+                    let expected_before = pending.issued_before_boundary.as_ref()?;
+                    if self.state.conversation.len() < pending.issued_before_len
+                        || crate::persistence::native::history_boundary(
+                            &self.state.conversation[..pending.issued_before_len],
+                        )
+                        .ok()
+                        .as_ref()
+                            != Some(expected_before)
+                    {
+                        return None;
+                    }
+                    let mut adopted = pending.issued_after.clone();
+                    adopted.extend_from_slice(&self.state.conversation[pending.issued_before_len..]);
+                    checkpoint.matches_history(&adopted).ok()?;
+                    Some(adopted)
+                });
+            match adoptable {
+                Some(adopted) => {
+                    let pending = self.state.native.timed_out_rewrite.take().unwrap();
+                    Some((adopted, pending.intent.compaction, pending.intent.reseed))
+                }
+                // C5: mismatch keeps the flag and stays failed closed.
+                None => return,
+            }
+        };
         self.state.native.lineage = Some(read.lineage);
         self.state.native.checkpoint = read.checkpoint;
+        self.state.native.timed_out_rewrite = None;
         self.state.native.reload_after_reject = false;
+        let producing = self
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .map_or(0, |checkpoint| {
+                checkpoint
+                    .source
+                    .producing_bindings
+                    .iter()
+                    .filter_map(|binding| binding.generation)
+                    .max()
+                    .unwrap_or(0)
+            });
+        let compound = self
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.compound_proof.as_ref())
+            .map_or(0, |proof| proof.metadata().binding_generation);
+        if let Some(floor) = producing.max(compound).checked_add(1) {
+            self.state.native.install_generation = self.state.native.install_generation.max(floor);
+            self.state.native.binding_generation = self.state.native.binding_generation.max(floor);
+        }
+        if was_unavailable {
+            self.state.native.unavailable = None;
+            self.state.native.last_timeout_site = None;
+        }
+        if let Some((adopted, compaction, reseed)) = adopted_rewrite {
+            self.install_rewritten_conversation(adopted, compaction, reseed);
+        }
+        if was_unavailable {
+            // C4: reject orphan Pending primaries whose lease is dead (`is_unavailable`) or gone,
+            // never rejecting a record owned by a live, available lease.
+            let orphans: Vec<_> = self
+                .state
+                .native
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.pending_primary_keys())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(request, lease_ordinal, _)| {
+                    !self.state.native.leases.get(lease_ordinal).is_some_and(|owner| {
+                        owner.capability.request() == request
+                            && !owner.capability.is_unavailable()
+                            && owner.primary_decision.is_none()
+                    })
+                })
+                .collect();
+            if !orphans.is_empty() {
+                self.state.native.orphan_primaries = orphans;
+                self.apply_native_orphan_primary_rejects(false).await;
+            }
+        }
         self.apply_native_load_cancels(false);
     }
 
@@ -1017,16 +1181,15 @@ impl ChatStateActor {
                     return;
                 }
                 self.replace_conversation(items, true);
-                let installed = if self.state.native.pending_rewrite.is_some() {
-                    self.settle_native_rewrite().await
+                let outcome = if self.state.native.pending_rewrite.is_some() {
+                    match self.settle_native_rewrite_detailed().await {
+                        Ok(()) => crate::CompactionInstall::Installed,
+                        Err(refusal) => crate::CompactionInstall::NotAcked(refusal),
+                    }
                 } else {
-                    true
-                };
-                let _ = reply.send(if installed {
                     crate::CompactionInstall::Installed
-                } else {
-                    crate::CompactionInstall::NotAcked
-                });
+                };
+                let _ = reply.send(outcome);
             }
             ChatStateCommand::RepairHistory {
                 dry_run,

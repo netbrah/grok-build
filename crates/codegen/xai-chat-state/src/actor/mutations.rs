@@ -492,16 +492,63 @@ impl ChatStateActor {
 
     /// Commit the waiting rewrite as one native compound (n15, RECON=split): CAS on the
     /// authority memory knows, then the rewritten checkpoint and history behind the authority
-    /// rename. Memory takes the image (plus anything appended since) only when the write is
-    /// acknowledged. A stale authority (a landed projection is pending, or disk moved) or a
-    /// failed write changes nothing; the rewrite runs again at its next trigger. Returns whether
+    /// Commit the pending rewrite through its compound (native) or plain guarded path before
+    /// memory takes the image. Memory takes the image (plus anything appended since) only when the
+    /// write is acknowledged. A stale authority (a landed projection is pending, or disk moved) or
+    /// a failed write changes nothing; the rewrite runs again at its next trigger. Returns whether
     /// memory took the rewrite.
     pub(super) async fn settle_native_rewrite(&mut self) -> bool {
-        use crate::persistence::native::{NativeHistoryRewrite, history_boundary};
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let Some(mut intent) = self.state.native.pending_rewrite.take() else {
-            return false;
+        self.settle_native_rewrite_detailed().await.is_ok()
+    }
+
+    pub(super) async fn settle_native_rewrite_detailed(
+        &mut self,
+    ) -> Result<(), crate::NativeRewriteRefusal> {
+        use crate::persistence::native::{
+            NativeHistoryRewrite, NativeTimedOutRewrite, digest, history_boundary,
         };
+        use crate::{NativeRewriteRefusal, NativeRewriteRefusalBranch};
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let make_refusal =
+            |actor: &Self,
+             branch: NativeRewriteRefusalBranch,
+             disk_generation: Option<u64>,
+             compound_route: bool| {
+                NativeRewriteRefusal {
+                    branch,
+                    unavailable: actor.state.native.unavailable,
+                    last_timeout_site: actor.state.native.last_timeout_site,
+                    memory_generation: actor
+                        .state
+                        .native
+                        .checkpoint
+                        .as_ref()
+                        .map(|checkpoint| checkpoint.record.generation),
+                    disk_generation,
+                    compound_route,
+                }
+            };
+        let Some(mut intent) = self.state.native.pending_rewrite.take() else {
+            return Err(make_refusal(
+                self,
+                NativeRewriteRefusalBranch::NoIntent,
+                None,
+                false,
+            ));
+        };
+        if self.state.native.reload_after_reject {
+            let compound_route = self.native_rewrites_are_compound();
+            tracing::info!(
+                kind = intent.kind,
+                "native rewrite deferred: reload after timeout is still pending"
+            );
+            return Err(make_refusal(
+                self,
+                NativeRewriteRefusalBranch::ReloadPending,
+                None,
+                compound_route,
+            ));
+        }
         let mut reconciled = false;
         loop {
             let conversation = &self.state.conversation;
@@ -510,7 +557,12 @@ impl ChatStateActor {
                     != Some(intent.base_boundary.clone())
             {
                 tracing::info!(kind = intent.kind, "native rewrite dropped: memory changed under it");
-                return false;
+                return Err(make_refusal(
+                    self,
+                    NativeRewriteRefusalBranch::MemoryChanged,
+                    None,
+                    self.native_rewrites_are_compound(),
+                ));
             }
             let before = conversation.clone();
             let mut after = intent.image.clone();
@@ -525,27 +577,57 @@ impl ChatStateActor {
                 .and_then(|pin| pin.before(&before))
                 .map_or_else(|| crate::persistence::native::canonical_before(&before), Ok)
             else {
-                return false;
+                return Err(make_refusal(
+                    self,
+                    NativeRewriteRefusalBranch::BeforeEncodeFailed,
+                    None,
+                    self.native_rewrites_are_compound(),
+                ));
             };
             // The plain path (no pending projection, no compound lineage) is the guarded replace:
             // the storage refuses it under a compound authority and checks `before`.
-            let write = if self.native_rewrites_are_compound() {
+            let compound_route = self.native_rewrites_are_compound();
+            let write = if compound_route {
+                let read_limit = std::time::Duration::from_secs(5);
+                let read_started = tokio::time::Instant::now();
                 let read = match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                    read_limit,
                     self.persistence.read_native_history(),
                 )
                 .await
                 {
                     Ok(Ok(Ok(read))) => read,
+                    Err(_) => {
+                        self.record_native_timeout("rewrite_read", read_limit, read_started);
+                        tracing::info!(
+                            kind = intent.kind,
+                            "native rewrite deferred: the disk authority could not be read"
+                        );
+                        return Err(make_refusal(
+                            self,
+                            NativeRewriteRefusalBranch::DiskReadFailed,
+                            None,
+                            true,
+                        ));
+                    }
                     other => {
                         tracing::info!(
                             kind = intent.kind,
                             reason = ?other.map(|reply| reply.map(|read| read.map(|_| ()))),
                             "native rewrite deferred: the disk authority could not be read"
                         );
-                        return false;
+                        return Err(make_refusal(
+                            self,
+                            NativeRewriteRefusalBranch::DiskReadFailed,
+                            None,
+                            true,
+                        ));
                     }
                 };
+                let disk_generation = read
+                    .checkpoint
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.record.generation);
                 let known =
                     self.state.native.checkpoint.as_ref().map(|checkpoint| &checkpoint.bytes);
                 if read.checkpoint.as_ref().map(|checkpoint| &checkpoint.bytes) != known {
@@ -578,13 +660,23 @@ impl ChatStateActor {
                             ?result,
                             "native rewrite dropped: the pending projection was reconciled under it"
                         );
-                        return false;
+                        return Err(make_refusal(
+                            self,
+                            NativeRewriteRefusalBranch::PendingProjectionReconciled,
+                            disk_generation,
+                            true,
+                        ));
                     }
                     tracing::info!(
                         kind = intent.kind,
                         "native rewrite deferred: the disk authority is not the one memory knows"
                     );
-                    return false;
+                    return Err(make_refusal(
+                        self,
+                        NativeRewriteRefusalBranch::DiskAuthorityMismatch,
+                        disk_generation,
+                        true,
+                    ));
                 }
                 // kp-wedge (B_anchor): the first compound CASes on the legacy head memory knows,
                 // not on whichever head the read found (formal's WedgeFix CasOK: Disk = mak).
@@ -604,14 +696,24 @@ impl ChatStateActor {
                         kind = intent.kind,
                         "native rewrite deferred: the disk's legacy head is not the one memory knows"
                     );
-                    return false;
+                    return Err(make_refusal(
+                        self,
+                        NativeRewriteRefusalBranch::LegacyAnchorMismatch,
+                        disk_generation,
+                        true,
+                    ));
                 }
                 match &read.checkpoint {
                     Some(checkpoint) => match checkpoint.prepare_rewrite_from(before_file.clone(), &before, &after) {
                         Ok(write) => Some(write),
                         Err(reason) => {
                             tracing::warn!(kind = intent.kind, ?reason, "native rewrite deferred: compound refused");
-                            return false;
+                            return Err(make_refusal(
+                                self,
+                                NativeRewriteRefusalBranch::CompoundRefused,
+                                disk_generation,
+                                true,
+                            ));
                         }
                     },
                     None => None,
@@ -622,15 +724,25 @@ impl ChatStateActor {
             // kp-wedge item 2: the storage decides a plain rewrite under a legacy head from the
             // disk (formal's `stalehead`); memory sends no flag.
             let Ok(rewrite) = NativeHistoryRewrite::with_before(before_file, &after, write.clone()) else {
-                return false;
+                return Err(make_refusal(
+                    self,
+                    NativeRewriteRefusalBranch::RewriteBuildFailed,
+                    None,
+                    compound_route,
+                ));
             };
             // Ruling A: a strip intent has the storage write the durable pre-strip copy first.
             let rewrite = rewrite.with_pre_strip_backup(intent.strip_backup);
+            let write_limit = std::time::Duration::from_secs(5);
+            let write_started = tokio::time::Instant::now();
             let acknowledged = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
+                write_limit,
                 self.persistence.persist_native_rewrite_and_ack(rewrite.clone()),
             )
             .await;
+            if acknowledged.is_err() {
+                self.record_native_timeout("rewrite_write", write_limit, write_started);
+            }
             let landed = match acknowledged {
                 Ok(Ok(Ok(()))) => Some(true),
                 // Refused before any write: the CAS on the authority, or a pre-strip copy that
@@ -644,24 +756,49 @@ impl ChatStateActor {
                 Some(true) => {}
                 Some(false) => {
                     tracing::info!(kind = intent.kind, "native rewrite deferred: the rewrite did not commit");
-                    return false;
+                    return Err(make_refusal(
+                        self,
+                        NativeRewriteRefusalBranch::CommitRefused,
+                        None,
+                        compound_route,
+                    ));
                 }
                 None => {
-                    // The write may still land after both deadlines (formal's LATE): disk would
-                    // be rewritten with memory on the old history, so fail native closed.
+                    // The write may still land after both deadlines (formal's LATE): fail native
+                    // closed and keep the intent so the FIFO-barriered reload can adopt it (C3)
+                    // if it lands, or recover if it did not land (C2).
                     tracing::error!(
                         kind = intent.kind,
                         "native rewrite outcome unknown: native history fails closed"
                     );
+                    self.state.native.timed_out_rewrite = Some(NativeTimedOutRewrite {
+                        intent,
+                        expected_authority_digest: write
+                            .as_ref()
+                            .map(|w| digest(&w.authority_bytes)),
+                        expected_checkpoint_bytes: write
+                            .as_ref()
+                            .map(|w| w.checkpoint.bytes.clone()),
+                        issued_before_len: before.len(),
+                        issued_before_boundary: history_boundary(&before).ok(),
+                        issued_after: after,
+                    });
                     self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
-                    return false;
+                    self.state.native.reload_after_reject = true;
+                    return Err(make_refusal(
+                        self,
+                        NativeRewriteRefusalBranch::OutcomeUnknown,
+                        None,
+                        compound_route,
+                    ));
                 }
             }
+            self.state.native.timed_out_rewrite = None;
             if let Some(write) = write {
                 self.state.native.checkpoint = Some(write.checkpoint);
             }
             self.install_rewritten_conversation(after, intent.compaction, intent.reseed);
-            return true;
+            return Ok(());
         }
     }
 
@@ -670,12 +807,14 @@ impl ChatStateActor {
         &mut self,
         rewrite: &crate::persistence::native::NativeHistoryRewrite,
     ) -> Option<bool> {
-        let Ok(Ok(Ok(read))) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.persistence.read_native_reconcile(),
-        )
-        .await
-        else {
+        let limit = std::time::Duration::from_secs(5);
+        let started = tokio::time::Instant::now();
+        let reply = tokio::time::timeout(limit, self.persistence.read_native_reconcile()).await;
+        if reply.is_err() {
+            self.record_native_timeout("rewrite_reconcile_read", limit, started);
+            return None;
+        }
+        let Ok(Ok(Ok(read))) = reply else {
             return None;
         };
         Some(match &rewrite.write {
@@ -685,7 +824,7 @@ impl ChatStateActor {
     }
 
     /// Memory takes a committed rewrite; a compaction or a full replace also reseeds token totals.
-    fn install_rewritten_conversation(
+    pub(super) fn install_rewritten_conversation(
         &mut self,
         items: Vec<ConversationItem>,
         compaction: bool,
@@ -721,7 +860,7 @@ impl ChatStateActor {
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(limit, self.persistence.read_native_history()).await;
         if result.is_err() {
-            super::warn_native_timeout("bootstrap_read", limit, started);
+            self.record_native_timeout("bootstrap_read", limit, started);
         }
         match result {
             Ok(Ok(Ok(read))) => {
@@ -864,7 +1003,7 @@ impl ChatStateActor {
             .native
             .leases
             .values()
-            .filter(|lease| !lease.capability.is_finished())
+            .filter(|lease| !lease.capability.is_finished() && !lease.capability.is_unavailable())
             .try_fold(0u64, |total, lease| {
                 total
                     .checked_add(lease.reserved_bytes)
@@ -1104,6 +1243,12 @@ impl ChatStateActor {
         .await;
         if result.is_err() {
             super::warn_native_timeout("capture_write", limit, started);
+            self.state.native.last_timeout_site = Some("capture_write");
+            let _ = self.event_tx.send(ChatStateEvent::NativeHistoryTimeout {
+                site: "capture_write",
+                limit_ms: u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
         }
         match result {
             Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
@@ -1138,6 +1283,9 @@ impl ChatStateActor {
                             "native capture write acknowledged but not installed; native history fails closed"
                         );
                         self.state.native.unavailable = Some(reason);
+                        if reason == NativeUnavailable::Indeterminate {
+                            self.state.native.reload_after_reject = true;
+                        }
                         lease.unavailable(reason);
                         return Err(reason);
                     }
@@ -1148,11 +1296,17 @@ impl ChatStateActor {
             }
             Ok(Ok(Err(reason))) => {
                 self.state.native.unavailable = Some(reason);
+                if reason == NativeUnavailable::Indeterminate {
+                    // C2 (`errPub`): authority may have published before a post-publish mirror
+                    // error mapped to `Indeterminate`.
+                    self.state.native.reload_after_reject = true;
+                }
                 lease.unavailable(reason);
                 Err(reason)
             }
             _ => {
                 self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+                self.state.native.reload_after_reject = true;
                 lease.unavailable(NativeUnavailable::Indeterminate);
                 Err(NativeUnavailable::Indeterminate)
             }
@@ -1245,7 +1399,7 @@ impl ChatStateActor {
         )
         .await;
         if result.is_err() {
-            super::warn_native_timeout("primary_write", limit, started);
+            self.record_native_timeout("primary_write", limit, started);
         }
         match result {
             Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
@@ -1266,11 +1420,17 @@ impl ChatStateActor {
             }
             Ok(Ok(Err(reason))) => {
                 self.state.native.unavailable = Some(reason);
+                if reason == NativeUnavailable::Indeterminate {
+                    // C2 (`errPub`): authority may have published before a post-publish mirror
+                    // error mapped to `Indeterminate`.
+                    self.state.native.reload_after_reject = true;
+                }
                 lease.unavailable(reason);
                 Err(reason)
             }
             _ => {
                 self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+                self.state.native.reload_after_reject = true;
                 lease.unavailable(NativeUnavailable::Indeterminate);
                 Err(NativeUnavailable::Indeterminate)
             }
@@ -1557,7 +1717,7 @@ impl ChatStateActor {
         for ack in acks {
             let received = tokio::time::timeout_at(deadline, ack.receiver).await;
             if received.is_err() && !std::mem::replace(&mut warned, true) {
-                super::warn_native_timeout("cancel_ack_settle", limit, started);
+                self.record_native_timeout("cancel_ack_settle", limit, started);
             }
             let failure = match received {
                 Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))

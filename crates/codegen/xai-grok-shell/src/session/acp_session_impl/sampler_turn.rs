@@ -3465,6 +3465,14 @@ impl SessionActor {
             Err(_) => {
                 receipt.lease.unavailable(NativeUnavailable::Indeterminate);
                 tracing::warn!("native primary resolution acknowledgement timed out");
+                xai_grok_telemetry::unified_log::warn(
+                    "shell.native_history.timeout",
+                    Some(self.session_info.id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "site": "shell_primary_wait",
+                        "limit_ms": 6000u64,
+                    })),
+                );
             }
         }
     }
