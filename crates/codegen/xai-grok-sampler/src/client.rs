@@ -39,13 +39,14 @@ use xai_grok_sampling_types::request_validation::{
     EncodedMessagesRequest, NativeHistoryRequest, RequestValidationError,
     check_native_history_request, validate_native_messages_send,
 };
+use xai_grok_sampling_types::interactions::{InteractionResponse, InteractionsSseEvent};
 use xai_grok_sampling_types::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ConversationRequest,
     ConversationResponse, CreateResponseWrapper, DEFAULT_EXACT_REPETITION_MIN_TOKENS,
     DOOM_LOOP_CHECK_HEADER, EXACT_REPETITION_CHECK_HEADER, GenerateContentRequestWrapper,
-    MessagesRequestWrapper, ReasoningEffort, ResponseModelMetadata, Result, SamplingError,
-    SentCredential, build_generate_content_request, build_messages_request, is_check_event,
-    messages, rs,
+    InteractionsRequestWrapper, MessagesRequestWrapper, ReasoningEffort, ResponseModelMetadata,
+    Result, SamplingError, SentCredential, build_generate_content_request,
+    build_interactions_stream_request, build_messages_request, is_check_event, messages, rs,
 };
 
 use crate::config::{AuthScheme, OriginClientInfo, RequestCompression, SamplerConfig};
@@ -57,7 +58,7 @@ use crate::provider::{
 use crate::request_compression::{compress_body, should_compress};
 use crate::span_timing::{ERROR, STATUS_CODE, SUCCESS, StreamSpanTiming};
 use crate::stream_classify::{
-    chat_chunk_class, generate_content_chunk_class, message_event_class,
+    chat_chunk_class, generate_content_chunk_class, interactions_event_class, message_event_class,
     responses_stream_item_class,
 };
 use crate::types::ResponsesStreamItem;
@@ -648,6 +649,91 @@ pub(crate) fn decode_generate_content_json_body(
         };
     }
     vec![parse_generate_content_chunk(text)]
+}
+
+/// Parse one Gemini `/v1beta/interactions` SSE `data:` payload.
+///
+/// Deserializes `InteractionsSseEvent` before falling back to generic `try_parse_stream_error`
+/// so first-party `{"event_type": "error", "error": {"code": "...", "message": "..."}}` frames
+/// reach `stream_interactions` with their Interactions error code preserved.
+pub(crate) fn parse_interactions_event(
+    event_name: &str,
+    data: &str,
+) -> Result<InteractionsSseEvent> {
+    match serde_json::from_str::<InteractionsSseEvent>(data) {
+        Ok(mut parsed) => {
+            if parsed.event_type.is_empty() && !event_name.is_empty() {
+                parsed.event_type = event_name.to_owned();
+            }
+            if parsed.event_type.is_empty() && parsed.error.is_some() {
+                parsed.event_type = "error".to_owned();
+            }
+            if !parsed.event_type.is_empty()
+                || parsed.step.is_some()
+                || parsed.delta.is_some()
+                || parsed.interaction.is_some()
+                || parsed.error.is_some()
+            {
+                return Ok(parsed);
+            }
+            if let Some(stream_error) = try_parse_stream_error(data) {
+                return Err(stream_error);
+            }
+            Ok(parsed)
+        }
+        Err(e) => {
+            if let Some(stream_error) = try_parse_stream_error(data) {
+                return Err(stream_error);
+            }
+            tracing::error!(
+                error = %e,
+                raw_data = %SamplingClient::body_preview(data.as_bytes()),
+                "Failed to deserialize InteractionsSseEvent from stream"
+            );
+            Err(SamplingError::Serialization(e))
+        }
+    }
+}
+
+/// Decode a 2xx Interactions body that arrived as unary JSON rather than SSE
+/// into a single `interaction.completed` (or `error`) event.
+pub(crate) fn decode_interactions_json_body(bytes: &[u8]) -> Vec<Result<InteractionsSseEvent>> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text.trim_start_matches('\u{feff}').trim(),
+        Err(e) => {
+            return vec![Err(SamplingError::EventStreamError(format!(
+                "non-UTF-8 interactions response body: {e}"
+            )))];
+        }
+    };
+    if let Ok(err_body) =
+        serde_json::from_str::<xai_grok_sampling_types::interactions::InteractionErrorBody>(text)
+        && (err_body.error.code.is_some() || err_body.error.message.is_some())
+    {
+        return vec![Ok(InteractionsSseEvent {
+            event_type: "error".to_owned(),
+            error: Some(err_body.error),
+            ..Default::default()
+        })];
+    }
+    if let Some(stream_error) = try_parse_stream_error(text) {
+        return vec![Err(stream_error)];
+    }
+    match serde_json::from_str::<InteractionResponse>(text) {
+        Ok(interaction) => vec![Ok(InteractionsSseEvent {
+            event_type: "interaction.completed".to_owned(),
+            interaction: Some(interaction),
+            ..Default::default()
+        })],
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                raw_data = %SamplingClient::body_preview(bytes),
+                "Failed to deserialize unary InteractionResponse body"
+            );
+            vec![Err(SamplingError::Serialization(e))]
+        }
+    }
 }
 
 /// Inspect diagnostic envelopes before permissive response deserialization
@@ -4643,7 +4729,7 @@ impl SamplingClient {
         // Gemini is exempt: an omitted `maxOutputTokens` means the model's
         // own ceiling, and the service rejects a value above it, so the
         // Responses-shaped floor would turn into a 400 on smaller models.
-        if request.max_output_tokens.is_none() && self.api_backend() != ApiBackend::GenerateContent
+        if request.max_output_tokens.is_none() && !self.api_backend().is_gemini_native()
         {
             let model = request.model.as_deref().unwrap_or_default();
             request.max_output_tokens =
@@ -5386,6 +5472,255 @@ impl SamplingClient {
         ))
     }
 
+    /// `{base}/interactions` — Gemini Interactions API endpoint under `base_url`
+    /// (e.g. `https://generativelanguage.googleapis.com/v1beta/interactions`).
+    /// Omits `Api-Revision` header so requests default to the post-2026-06-08 `Step[]` schema.
+    fn interactions_url(&self) -> String {
+        self.endpoint("interactions")
+    }
+
+    /// Send a conversation request using the Google Gemini Interactions API (`/v1beta/interactions`, SSE).
+    pub async fn conversation_stream_interactions(
+        &self,
+        mut request: ConversationRequest,
+    ) -> Result<(
+        BoxStream<'static, Result<InteractionsSseEvent>>,
+        Option<ResponseModelMetadata>,
+    )> {
+        self.apply_conversation_defaults(&mut request)?;
+
+        let trace = request.trace.take();
+        let mut wrapper =
+            InteractionsRequestWrapper::new(build_interactions_stream_request(&request));
+        wrapper.x_grok_conv_id = request.x_grok_conv_id.clone();
+        wrapper.x_grok_req_id = request.x_grok_req_id.clone();
+        wrapper.x_grok_session_id = request.x_grok_session_id.clone();
+        wrapper.x_grok_turn_idx = request.x_grok_turn_idx.clone();
+        wrapper.x_grok_transient_retry = request.x_grok_transient_retry.clone();
+        wrapper.x_grok_agent_id = request.x_grok_agent_id.clone();
+        wrapper.x_grok_deployment_id = request.x_grok_deployment_id.clone();
+        wrapper.x_grok_user_id = request.x_grok_user_id.clone();
+        wrapper.trace = trace;
+
+        self.create_interactions_stream(wrapper).await
+    }
+
+    /// Open a streaming `/v1beta/interactions` request (plain JSON, no `Api-Revision` header).
+    pub async fn create_interactions_stream(
+        &self,
+        mut request: InteractionsRequestWrapper,
+    ) -> Result<(
+        BoxStream<'static, Result<InteractionsSseEvent>>,
+        Option<ResponseModelMetadata>,
+    )> {
+        request.trace.take();
+        let raw_model = self.generate_content_model(
+            (!request.inner.model.is_empty()).then_some(request.inner.model.as_str()),
+        );
+        let model =
+            xai_grok_sampling_types::conversation::canonical_interactions_model_slug(&raw_model)
+                .into_owned();
+        request.inner.model = model.clone();
+        request.inner.store = false;
+        request.inner.stream = true;
+        let url = self.interactions_url();
+        let region = crate::span_timing::Region::from_span(tracing::info_span!(
+            "sampling.interactions_stream",
+            status_code = tracing::field::Empty,
+            success = tracing::field::Empty,
+            error = tracing::field::Empty,
+            model_id = %model,
+        ));
+        if region.span().is_disabled() {
+            self.create_interactions_stream_inner(&request, model, url, region)
+                .await
+        } else {
+            let span = region.span().clone();
+            self.create_interactions_stream_inner(&request, model, url, region)
+                .instrument(span)
+                .await
+        }
+    }
+
+    async fn create_interactions_stream_inner(
+        &self,
+        request: &InteractionsRequestWrapper,
+        model_id: String,
+        url: String,
+        region: crate::span_timing::Region,
+    ) -> Result<(
+        BoxStream<'static, Result<InteractionsSseEvent>>,
+        Option<ResponseModelMetadata>,
+    )> {
+        let mut span_timing = StreamSpanTiming::start(region);
+        let body = serde_json::to_vec(&request.inner)?;
+
+        tracing::debug!(
+            base_url = %self.base_url,
+            model_id = model_id.as_str(),
+            "Sending Gemini Interactions stream request"
+        );
+
+        let grok_headers = GrokRequestHeaders {
+            conv_id: request.x_grok_conv_id.as_deref().unwrap_or_default(),
+            req_id: request.x_grok_req_id.as_deref().unwrap_or_default(),
+            model_id: &model_id,
+            session_id: request.x_grok_session_id.as_deref().unwrap_or_default(),
+            turn_idx: request.x_grok_turn_idx.as_deref(),
+            transient_retry: request.x_grok_transient_retry.as_deref(),
+            agent_id: request.x_grok_agent_id.as_deref().unwrap_or_default(),
+            deployment_id: request.x_grok_deployment_id.as_deref(),
+            user_id: request.x_grok_user_id.as_deref(),
+        };
+        self.prepare_bearer().await;
+        let SentRequest {
+            builder,
+            sent_bearer,
+        } = self.post(url.as_str());
+        // Never send `Api-Revision` header (`I2 NoLegacyRevision`).
+        let http_request = grok_headers
+            .apply(builder)
+            .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
+            .body(body);
+
+        let built_request = http_request.build().map_err(|e| {
+            tracing::error!("Failed to build HTTP request: {}", e);
+            SamplingError::Http(e)
+        })?;
+
+        Self::log_request_headers(&built_request, "interactions");
+        let response = self
+            .execute_stream_request(built_request, &mut span_timing)
+            .await?;
+
+        let status = response.status();
+        span_timing
+            .span()
+            .record(STATUS_CODE, status.as_u16() as i64);
+        span_timing.span().record(SUCCESS, status.is_success());
+        if !status.is_success() {
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                span_timing.span().record(ERROR, "unauthorized (401)");
+                self.record_401_attribution(
+                    crate::attribution::SamplingConsumer::InteractionsStream,
+                    sent_bearer.as_deref(),
+                );
+                let body = response.bytes().await.unwrap_or_default();
+                let server_message = user_facing_api_error_message(status, body.as_ref());
+                return Err(auth_rejected(
+                    format!("Unauthorized (401) from {url}: {server_message}"),
+                    sent_bearer.as_deref(),
+                ));
+            }
+            let model_metadata = extract_model_metadata(response.headers());
+            let should_retry = extract_should_retry(response.headers());
+            let header_retry_after = extract_retry_after(response.headers());
+            let bytes = response.bytes().await?;
+            let retry_after_secs =
+                header_retry_after.or_else(|| parse_error_retry_delay(bytes.as_ref()));
+            let message = user_facing_api_error_message(status, bytes.as_ref());
+            span_timing.span().record(ERROR, message.as_str());
+            tracing::error!(
+                status = %status,
+                error_message = %message,
+                body_preview = %Self::body_preview(bytes.as_ref()),
+                model_id = %model_id,
+                "Interactions API error"
+            );
+            return Err(SamplingError::Api {
+                status,
+                message,
+                model_metadata,
+                retry_after_secs,
+                should_retry,
+                error_code: parse_error_code(bytes.as_ref()),
+            });
+        }
+
+        let model_metadata = extract_model_metadata(response.headers());
+
+        if !is_event_stream_response(response.headers()) {
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let events = async_stream::try_stream! {
+                let bytes = response.bytes().await?;
+                tracing::warn!(
+                    content_type = %content_type,
+                    body_preview = %Self::body_preview(bytes.as_ref()),
+                    model_id = %model_id,
+                    "interactions 2xx response is not an event stream; decoding the buffered body"
+                );
+                for event in decode_interactions_json_body(bytes.as_ref()) {
+                    yield event?;
+                }
+            }
+            .boxed();
+            return Ok((
+                span_timing.hold_until_first_content(events, interactions_event_class),
+                model_metadata,
+            ));
+        }
+
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        let mut is_first = true;
+        let byte_stream = response.bytes_stream().map(move |result| {
+            result.map(|bytes| {
+                if is_first {
+                    is_first = false;
+                    if bytes.starts_with(UTF8_BOM) {
+                        return bytes.slice(UTF8_BOM.len()..);
+                    }
+                }
+                bytes
+            })
+        });
+
+        let events = byte_stream
+            .eventsource()
+            .scan(false, |had_transport_error, event_res| {
+                if *had_transport_error {
+                    return std::future::ready(None);
+                }
+                let item = match event_res {
+                    Ok(event) => {
+                        let data = event.data.trim();
+                        if data.is_empty() || crate::stream::interactions::is_interactions_sse_done(data) {
+                            None
+                        } else {
+                            if tracing::enabled!(
+                                target: crate::sampling_log::TARGET,
+                                tracing::Level::INFO
+                            ) {
+                                tracing::info!(
+                                    target: crate::sampling_log::TARGET,
+                                    event = "sse_chunk",
+                                    backend = "interactions",
+                                    data = %Self::body_preview(data.as_bytes()),
+                                );
+                            }
+                            Some(parse_interactions_event(&event.event, data))
+                        }
+                    }
+                    Err(e) => {
+                        *had_transport_error = true;
+                        Some(Err(SamplingError::EventStreamError(e.to_string())))
+                    }
+                };
+                std::future::ready(Some(item))
+            })
+            .filter_map(std::future::ready)
+            .boxed();
+
+        Ok((
+            span_timing.hold_until_first_content(events, interactions_event_class),
+            model_metadata,
+        ))
+    }
+
     /// Backend-aware streaming call that collects the full response.
     /// Honors the request's [`LengthPolicy`](xai_grok_sampling_types::LengthPolicy) like the actor path.
     /// The default still fails a text-only or empty `Length` stop, so side callers never persist a silently truncated result.
@@ -5455,6 +5790,23 @@ impl SamplingClient {
                 let model = self.generate_content_model(request.model.as_deref());
                 let (raw, meta) = self.conversation_stream_generate_content(request).await?;
                 let events = crate::stream::stream_generate_content(
+                    raw,
+                    meta,
+                    model,
+                    request_id,
+                    idle_timeout,
+                );
+                crate::stream::collect_response(events).await
+            }
+            ApiBackend::Interactions => {
+                let raw_model = self.generate_content_model(request.model.as_deref());
+                let model =
+                    xai_grok_sampling_types::conversation::canonical_interactions_model_slug(
+                        &raw_model,
+                    )
+                    .into_owned();
+                let (raw, meta) = self.conversation_stream_interactions(request).await?;
+                let events = crate::stream::stream_interactions(
                     raw,
                     meta,
                     model,
@@ -8399,7 +8751,9 @@ mod tests {
                 ApiBackend::ChatCompletions => "/v1/chat/completions",
                 ApiBackend::Responses => "/v1/responses",
                 ApiBackend::Messages => "/v1/messages",
-                ApiBackend::GenerateContent => unreachable!("no V3n5Path maps to GenerateContent"),
+                ApiBackend::GenerateContent | ApiBackend::Interactions => {
+                    unreachable!("no V3n5Path maps to GenerateContent/Interactions")
+                }
             }
         }
 
@@ -8714,7 +9068,9 @@ mod tests {
                 }),
                 ApiBackend::Responses => response,
                 ApiBackend::Messages => message,
-                ApiBackend::GenerateContent => unreachable!("no V3n5Path maps to GenerateContent"),
+                ApiBackend::GenerateContent | ApiBackend::Interactions => {
+                    unreachable!("no V3n5Path maps to GenerateContent/Interactions")
+                }
             };
             return ("application/json", body.to_string());
         }
@@ -8762,7 +9118,9 @@ mod tests {
                         serde_json::json!({"type":"message_stop"}),
                     ]
                 }
-                ApiBackend::GenerateContent => unreachable!("no V3n5Path maps to GenerateContent"),
+                ApiBackend::GenerateContent | ApiBackend::Interactions => {
+                    unreachable!("no V3n5Path maps to GenerateContent/Interactions")
+                }
             }
         };
         let mut body = String::new();
@@ -10539,6 +10897,10 @@ mod tests {
                 "text/event-stream",
                 "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
             ),
+            (_, ApiBackend::Interactions) => (
+                "text/event-stream",
+                "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i_1\",\"status\":\"completed\"}}\n\n",
+            ),
             (true, _) => ("text/event-stream", "data: [DONE]\n\n"),
             (false, ApiBackend::Responses) => ("application/json", EMPTY_RESPONSE_JSON),
             (false, ApiBackend::ChatCompletions) => {
@@ -10562,7 +10924,8 @@ mod tests {
             .route("/v1/chat/completions", handler.clone())
             .route("/v1/responses", handler.clone())
             .route("/v1/messages", handler.clone())
-            .route("/v1/models/test-model:streamGenerateContent", handler);
+            .route("/v1/models/test-model:streamGenerateContent", handler.clone())
+            .route("/v1/interactions", handler);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -10604,6 +10967,16 @@ mod tests {
             (_, ApiBackend::GenerateContent) => {
                 let (mut stream, _) = client
                     .conversation_stream_generate_content(request)
+                    .await
+                    .unwrap();
+                while let Some(chunk) = stream.next().await {
+                    chunk.unwrap();
+                }
+                Ok(())
+            }
+            (_, ApiBackend::Interactions) => {
+                let (mut stream, _) = client
+                    .conversation_stream_interactions(request)
                     .await
                     .unwrap();
                 while let Some(chunk) = stream.next().await {

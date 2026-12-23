@@ -1809,6 +1809,67 @@ fn model_overrides_remote_settings_applies_without_local_config() {
     );
 }
 #[test]
+fn web_fetch_override_precedence_and_local_sentinel() {
+    with_model_overrides_env(None, None, None, || {
+        // Guard against stray GROK_WEB_FETCH_MODEL in test runner env.
+        let prev = std::env::var("GROK_WEB_FETCH_MODEL").ok();
+        unsafe { std::env::remove_var("GROK_WEB_FETCH_MODEL") };
+
+        let empty = toml::Value::Table(toml::map::Map::new());
+        // 1. Baked default rides when nothing else is set.
+        let base = ModelOverrideConfig::resolve(None, None, &empty, None);
+        assert_eq!(
+            base.web_fetch.as_deref(),
+            crate::models::default_web_fetch_model()
+        );
+
+        // 2. Remote beats baked default.
+        let remote = crate::util::config::RemoteSettings {
+            web_fetch_model: Some("gemini-4-carbon".to_owned()),
+            ..Default::default()
+        };
+        let from_remote = ModelOverrideConfig::resolve(None, None, &empty, Some(&remote));
+        assert_eq!(from_remote.web_fetch.as_deref(), Some("gemini-4-carbon"));
+
+        // 3. [models] web_fetch in TOML beats remote, and "local" / "" forces None.
+        let local_toml: toml::Value = toml::from_str(
+            r#"
+            [models]
+            web_fetch = "gemini-helium"
+            "#,
+        )
+        .unwrap();
+        let from_toml = ModelOverrideConfig::resolve(None, None, &local_toml, Some(&remote));
+        assert_eq!(from_toml.web_fetch.as_deref(), Some("gemini-helium"));
+
+        let sentinel_toml: toml::Value = toml::from_str(
+            r#"
+            [models]
+            web_fetch = "local"
+            "#,
+        )
+        .unwrap();
+        let from_sentinel =
+            ModelOverrideConfig::resolve(None, None, &sentinel_toml, Some(&remote));
+        assert_eq!(from_sentinel.web_fetch, None);
+
+        // 4. GROK_WEB_FETCH_MODEL env beats TOML, and empty string forces None.
+        unsafe { std::env::set_var("GROK_WEB_FETCH_MODEL", "gemini-3.8-flash") };
+        let from_env = ModelOverrideConfig::resolve(None, None, &sentinel_toml, Some(&remote));
+        assert_eq!(from_env.web_fetch.as_deref(), Some("gemini-3.8-flash"));
+
+        unsafe { std::env::set_var("GROK_WEB_FETCH_MODEL", "") };
+        let from_empty_env =
+            ModelOverrideConfig::resolve(None, None, &local_toml, Some(&remote));
+        assert_eq!(from_empty_env.web_fetch, None);
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("GROK_WEB_FETCH_MODEL", v) },
+            None => unsafe { std::env::remove_var("GROK_WEB_FETCH_MODEL") },
+        }
+    });
+}
+#[test]
 fn model_overrides_local_image_description_wins_over_remote() {
     with_model_overrides_env(
         None,

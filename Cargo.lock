@@ -14647,6 +14647,7 @@ dependencies = [
  "async-openai",
  "chrono",
  "indexmap",
+ "proptest",
  "reqwest 0.12.24",
  "schemars 1.0.4",
  "serde",

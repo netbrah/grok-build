@@ -396,9 +396,7 @@ fn enforce_discovery_pair_law(
         .iter()
         .enumerate()
         .filter_map(|(index, item)| Some((index, item.discovery()?)))
-        .filter(|(_, half)| {
-            !matches!(half.kind(), tool_search::ToolSearchKind::Call) || !half.is_client_executed()
-        })
+        .filter(|(_, half)| !half.is_client_call())
         .find(|(index, _)| unpaired.contains(index))
         .map(|(_, half)| half)
     else {
@@ -415,6 +413,12 @@ fn enforce_discovery_pair_law(
         }
         tool_search::ToolSearchKind::ToolSearchToolResult => {
             tool_search::ToolSearchKind::ServerToolUse
+        }
+        tool_search::ToolSearchKind::InteractionsCall => {
+            tool_search::ToolSearchKind::InteractionsOutput
+        }
+        tool_search::ToolSearchKind::InteractionsOutput => {
+            tool_search::ToolSearchKind::InteractionsCall
         }
     };
     Err(crate::SamplingError::serialization_message(format_args!(
@@ -736,7 +740,7 @@ pub(super) fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<r
                 BackendToolKind::CodeInterpreter(ci) => {
                     rs::InputItem::Item(rs::Item::CodeInterpreterCall(ci.clone()))
                 }
-                BackendToolKind::GeminiCodeExecution(_) => return Vec::new(),
+                BackendToolKind::GeminiCodeExecution(_) | BackendToolKind::GeminiInteractionsServerTool(_) => return Vec::new(),
                 // async-openai does not model the `compaction` input item (or
                 // future replacement-history variants). Emit one typed,
                 // harmless placeholder here; the sampler replaces this exact

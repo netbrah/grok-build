@@ -1004,6 +1004,7 @@ impl AgentBuilder {
         }
         if let xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig::Enabled {
             ref params,
+            ..
         } = self.web_fetch_config
             && let Ok(params_value) = serde_json::to_value(params)
             && let Some(obj) = params_value.as_object()
@@ -3072,6 +3073,9 @@ mod tests {
             api_key: "test-key".into(),
             base_url: "https://api.x.ai/v1".into(),
             model: "test-web-search-model".into(),
+            api_backend: None,
+            auth_scheme: Default::default(),
+            use_session_provider: false,
             extra_headers: Default::default(),
             alpha_test_key: None,
             allowed_domains: None,
@@ -3079,6 +3083,7 @@ mod tests {
         })
         .with_web_fetch_config(WebFetchConfig::Enabled {
             params: Default::default(),
+            remote_route: None,
         })
         .build()
         .await
@@ -3190,6 +3195,9 @@ mod tests {
                 api_key: "test-key".into(),
                 base_url: "https://api.x.ai/v1".into(),
                 model: "test-web-search-model".into(),
+                api_backend: None,
+                auth_scheme: Default::default(),
+                use_session_provider: false,
                 extra_headers: Default::default(),
                 alpha_test_key: None,
                 allowed_domains: None,

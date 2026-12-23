@@ -98,8 +98,10 @@ fn discovery_turn_text(item: &xai_grok_sampling_types::conversation::tool_search
         DiscoveredToolKind, ToolSearchKind, invocable_names,
     };
     match item.kind() {
-        ToolSearchKind::Call | ToolSearchKind::ServerToolUse => item.text_summary(),
-        ToolSearchKind::Output => {
+        ToolSearchKind::Call
+        | ToolSearchKind::ServerToolUse
+        | ToolSearchKind::InteractionsCall => item.text_summary(),
+        ToolSearchKind::Output | ToolSearchKind::InteractionsOutput => {
             let names = invocable_names(std::iter::once(item));
             let total = names.len();
             let mut shown: Vec<&str> = names.iter().map(|(name, _)| *name).collect();

@@ -4275,32 +4275,35 @@ impl SessionActor {
                 .items
                 .iter()
                 .filter_map(|item| match item {
-                    ConversationItem::Discovery { item }
-                        if item.kind() == ToolSearchKind::Output && item.is_client_executed() =>
-                    {
+                    ConversationItem::Discovery { item } if item.is_client_output() => {
                         item.call_id().map(str::to_string)
                     }
                     _ => None,
                 })
                 .collect();
-            let pending_discovery_calls: Vec<(String, String, u64)> = response
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    ConversationItem::Discovery { item }
-                        if item.kind() == ToolSearchKind::Call && item.is_client_executed() =>
-                    {
-                        let call_id = item.call_id()?.to_string();
-                        if answered_in_response.contains(&call_id) {
-                            return None;
+            let pending_discovery_calls: Vec<(ToolSearchKind, String, Option<String>, String, u64)> =
+                response
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        ConversationItem::Discovery { item } if item.is_client_call() => {
+                            let call_id = item.call_id()?.to_string();
+                            if answered_in_response.contains(&call_id) {
+                                return None;
+                            }
+                            let query = item.query().unwrap_or("").to_string();
+                            let limit = item.limit().unwrap_or(DISCOVERY_ANSWER_TOOL_CEILING);
+                            Some((
+                                item.kind(),
+                                call_id,
+                                item.interactions_tool_name().map(str::to_string),
+                                query,
+                                limit,
+                            ))
                         }
-                        let query = item.query().unwrap_or("").to_string();
-                        let limit = item.limit().unwrap_or(DISCOVERY_ANSWER_TOOL_CEILING);
-                        Some((call_id, query, limit))
-                    }
-                    _ => None,
-                })
-                .collect();
+                        _ => None,
+                    })
+                    .collect();
             let record_response_span = xai_grok_telemetry::region::Region::from_span(
                 tracing::info_span!("turn.record_response", item_count = response_item_count),
             );
@@ -4341,7 +4344,7 @@ impl SessionActor {
             // Pair committed client calls before Length retry or ordinary-tool dispatch.
             let mut answered_any = false;
             let mut discovery_search_paused = false;
-            for (call_id, query, limit) in &pending_discovery_calls {
+            for (kind, call_id, tool_name, query, limit) in &pending_discovery_calls {
                 if answered_discovery_call_ids.contains(call_id) {
                     continue;
                 }
@@ -4374,10 +4377,23 @@ impl SessionActor {
                         })
                     })
                     .collect();
-                let answer = xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::client_answer(
-                    call_id,
-                    tools,
-                );
+                let answer = match *kind {
+                    ToolSearchKind::InteractionsCall => {
+                        xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::interactions_answer(
+                            call_id,
+                            tool_name.as_deref().unwrap_or(
+                                xai_grok_sampling_types::conversation::INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
+                            ),
+                            tools,
+                        )
+                    }
+                    _ => {
+                        xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::client_answer(
+                            call_id,
+                            tools,
+                        )
+                    }
+                };
                 let result_count = answer.tools().len();
                 let tools_dropped = results.len() - result_count;
                 let mut raw_output = tool_search_answer_display(&results[..result_count]);

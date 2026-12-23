@@ -8,9 +8,20 @@ ci=$(cd "$(dirname "$0")/.." && pwd); np="$ci/../native-playback"; kani="$ci/../
 emit() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" > "$out/r/$5.tsv"; }
 if [ "$kind" = tlc ]; then
   model=$1 cfg=$2 expect=$3 want=$4; name=$(basename "$cfg" .cfg); id="tlc.$name"
+  suite="$np"
+  suite_rel="native-playback"
+  if [ ! -f "$suite/spec/$model.tla" ]; then
+    for cand in "$ci"/../*; do
+      if [ -f "$cand/spec/$model.tla" ]; then
+        suite="$cand"
+        suite_rel=$(basename "$cand")
+        break
+      fi
+    done
+  fi
   md=$(mktemp -d); log="$out/logs/$name.log"
-  cmd="cd formal/native-playback/spec && java -cp \$TLA2TOOLS tlc2.TLC -workers 1 -deadlock -noGenerateSpecTE -config ../$cfg $model.tla"
-  ( cd "$np/spec" && timeout "${TLC_TIMEOUT:-1800}" "$JAVA" -Xmx"${TLC_HEAP:-1500m}" -XX:+UseParallelGC -XX:ParallelGCThreads=1 \
+  cmd="cd formal/$suite_rel/spec && java -cp \$TLA2TOOLS tlc2.TLC -workers 1 -deadlock -noGenerateSpecTE -config ../$cfg $model.tla"
+  ( cd "$suite/spec" && timeout "${TLC_TIMEOUT:-1800}" "$JAVA" -Xmx"${TLC_HEAP:-1500m}" -XX:+UseParallelGC -XX:ParallelGCThreads=1 \
       -cp "$TLA2TOOLS" tlc2.TLC -workers 1 -deadlock -noGenerateSpecTE -metadir "$md" -config "../$cfg" "$model.tla" ) > "$log" 2>&1
   rm -rf "$md"
   if grep -q 'No error has been found' "$log"; then got=P

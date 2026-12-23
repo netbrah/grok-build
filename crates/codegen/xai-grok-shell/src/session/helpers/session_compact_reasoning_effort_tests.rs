@@ -112,6 +112,16 @@ async fn compaction_request_body(
             "/v1/models/test-model:streamGenerateContent",
             generate_content_stream,
         ),
+        ApiBackend::Interactions => ("/v1/interactions", || {
+            vec![
+                Event::default()
+                    .event("step.start")
+                    .data(r#"{"event_type":"step.start","index":0,"step":{"type":"model_output","content":[{"type":"text","text":"summary"}]}}"#),
+                Event::default()
+                    .event("interaction.completed")
+                    .data(r#"{"event_type":"interaction.completed","interaction":{"id":"i_1","status":"completed"}}"#),
+            ]
+        }),
     };
     let captured = Arc::new(Mutex::new(None::<serde_json::Value>));
     let cap = captured.clone();

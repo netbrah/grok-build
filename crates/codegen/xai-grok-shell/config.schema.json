@@ -73,6 +73,11 @@
           "const": "generate_content",
           "description": "Use the Google Gemini `generateContent` API natively (`models/{model}:streamGenerateContent?alt=sse` under the configured `base_url`; the Gemini Developer API and Vertex AI share the shape). Opt-in only: no slug inference routes here, so existing Gemini rows served through OpenAI-compatible proxies keep their wire.",
           "type": "string"
+        },
+        {
+          "const": "interactions",
+          "description": "Use the Google Gemini Interactions API natively (`/v1beta/interactions`, stateless `Step[]` replay with `store: false` and no `previous_interaction_id`). Opt-in only: no slug inference routes here.",
+          "type": "string"
         }
       ]
     },
@@ -3031,6 +3036,13 @@
             "null"
           ]
         },
+        "web_fetch": {
+          "description": "Optional Google `url_context` model pin for `web_fetch` (set to `\"\"` or `\"local\"` to force local `reqwest`+`htmd`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "web_search": {
           "type": [
             "string",
@@ -4538,7 +4550,7 @@
         },
         {
           "const": "client",
-          "description": "Client-executed search. Valid on Responses. Rejected on Messages.",
+          "description": "Client-executed search. Valid on Responses and Gemini Interactions. Rejected on Messages.",
           "type": "string"
         }
       ]

@@ -3635,6 +3635,8 @@ fn a_hosted_discovery_pair_decodes_onto_discovery_items_in_emission_order() {
                 tool_search::ToolSearchKind::Output => "output",
                 tool_search::ToolSearchKind::ServerToolUse => "server_tool_use",
                 tool_search::ToolSearchKind::ToolSearchToolResult => "tool_search_tool_result",
+                tool_search::ToolSearchKind::InteractionsCall => "interactions_call",
+                tool_search::ToolSearchKind::InteractionsOutput => "interactions_output",
             },
             ConversationItem::Assistant(_) => "assistant",
             _ => "other",
