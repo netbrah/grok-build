@@ -376,6 +376,38 @@ pub(crate) fn seed_consent_state_from_gate(
         minimal: app.screen_mode.is_minimal(),
     });
 }
+#[cfg(test)]
+pub(super) mod park_request_counter {
+    //! Tests: how many park requests each `input_paused` flag has seen, counted where the request is made, so a fake
+    //! reader need not sample the flag and cannot miss a request.
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{LazyLock, Mutex};
+
+    static COUNTS: LazyLock<Mutex<Vec<(usize, usize)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+    fn key(input_paused: &AtomicBool) -> usize {
+        std::ptr::from_ref(input_paused) as usize
+    }
+
+    pub(in crate::app) fn record(input_paused: &AtomicBool) {
+        let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let key = key(input_paused);
+        match counts.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((key, 1)),
+        }
+    }
+
+    pub(in crate::app) fn count(input_paused: &AtomicBool) -> usize {
+        let counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let key = key(input_paused);
+        counts
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map_or(0, |(_, n)| *n)
+    }
+}
+
 /// Pause terminal input and wait up to `timeout` for the reader to acknowledge.
 /// Returns with the pause still asserted; the handoff owner resumes the reader.
 pub(super) fn park_input_reader(
@@ -384,6 +416,8 @@ pub(super) fn park_input_reader(
     timeout: Duration,
 ) -> bool {
     use std::sync::atomic::Ordering;
+    #[cfg(test)]
+    park_request_counter::record(input_paused);
     reader_parked.store(false, Ordering::Release);
     input_paused.store(true, Ordering::Release);
     let deadline = std::time::Instant::now() + timeout;

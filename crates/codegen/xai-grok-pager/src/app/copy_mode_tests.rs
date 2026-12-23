@@ -973,27 +973,19 @@ fn exit_whose_reader_never_parks_drops_ctrl_c_and_mouse_for_the_fence_window() {
     assert!(!input_paused.load(Ordering::Acquire), "input resumed");
 }
 
-/// A reader that ignores the first park request and parks on the second. Each park request clears reader_parked and
-/// then sets input_paused (park_input_reader), and a failed park clears input_paused, so requests are counted on the
-/// rise of input_paused; no clock decides which request parks. It spins rather than sleeps, so it cannot miss the
-/// moment between the failed first park and the retry, when input_paused is briefly false.
+/// A reader that ignores the first park request and parks on the second. Requests are counted where they are made, by
+/// the test-only counter in park_input_reader, keyed by this test's own input_paused flag, so none can be missed however
+/// briefly input_paused is false between the failed first park and the retry.
 fn parks_on_second_request(
     input_paused: &AtomicBool,
     reader_parked: &AtomicBool,
     stop: &AtomicBool,
 ) {
-    let mut requests = 0;
-    let mut was_paused = false;
     while !stop.load(Ordering::Acquire) {
-        let paused = input_paused.load(Ordering::Acquire);
-        if paused && !was_paused {
-            requests += 1;
-        }
-        std::hint::spin_loop();
-        was_paused = paused;
-        if paused && requests >= 2 {
+        if crate::app::event_loop::park_request_counter::count(input_paused) >= 2 {
             reader_parked.store(true, Ordering::Release);
         }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
