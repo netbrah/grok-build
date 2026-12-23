@@ -159,6 +159,15 @@ pub const SERVER_TOOL_USE_ITEM_TYPE: &str = "server_tool_use";
 /// `tool_search_output`.
 pub const TOOL_SEARCH_TOOL_RESULT_ITEM_TYPE: &str = "tool_search_tool_result";
 
+/// Storage `type` tag of the Gemini Interactions client-executed discovery CALL half
+/// (Shape B): isolates Interactions `tool_search` calls from Responses `tool_search_call`
+/// so cross-wire raw replay can never leak across wires.
+pub const INTERACTIONS_TOOL_SEARCH_CALL_ITEM_TYPE: &str = "interactions_tool_search_call";
+
+/// Storage `type` tag of the Gemini Interactions client-executed discovery OUTPUT half
+/// (Shape B): carries the client-authored `Function[]` array returned in `function_result.result`.
+pub const INTERACTIONS_TOOL_SEARCH_OUTPUT_ITEM_TYPE: &str = "interactions_tool_search_output";
+
 /// `execution` value of the CLIENT-executed quadrant: the harness runs the
 /// search and authors the `tool_search_output` in the FOLLOWING request.
 /// Observed on both halves of all three client-quadrant fixtures
@@ -280,6 +289,10 @@ pub enum ToolSearchKind {
     /// `content` is the `tool_search_tool_search_result` object. The Messages
     /// twin of `tool_search_output`.
     ToolSearchToolResult,
+    /// `interactions_tool_search_call` — Gemini Interactions client-executed CALL half (Shape B).
+    InteractionsCall,
+    /// `interactions_tool_search_output` — Gemini Interactions client-executed OUTPUT half (Shape B).
+    InteractionsOutput,
 }
 
 impl ToolSearchKind {
@@ -290,6 +303,8 @@ impl ToolSearchKind {
             Self::Output => TOOL_SEARCH_OUTPUT_ITEM_TYPE,
             Self::ServerToolUse => SERVER_TOOL_USE_ITEM_TYPE,
             Self::ToolSearchToolResult => TOOL_SEARCH_TOOL_RESULT_ITEM_TYPE,
+            Self::InteractionsCall => INTERACTIONS_TOOL_SEARCH_CALL_ITEM_TYPE,
+            Self::InteractionsOutput => INTERACTIONS_TOOL_SEARCH_OUTPUT_ITEM_TYPE,
         }
     }
 
@@ -300,6 +315,8 @@ impl ToolSearchKind {
             TOOL_SEARCH_OUTPUT_ITEM_TYPE => Some(Self::Output),
             SERVER_TOOL_USE_ITEM_TYPE => Some(Self::ServerToolUse),
             TOOL_SEARCH_TOOL_RESULT_ITEM_TYPE => Some(Self::ToolSearchToolResult),
+            INTERACTIONS_TOOL_SEARCH_CALL_ITEM_TYPE => Some(Self::InteractionsCall),
+            INTERACTIONS_TOOL_SEARCH_OUTPUT_ITEM_TYPE => Some(Self::InteractionsOutput),
             _ => None,
         }
     }
@@ -307,18 +324,25 @@ impl ToolSearchKind {
 
 /// Whether a kind is the CALL half of a discovery pair, on any wire family.
 /// The Responses family is [`ToolSearchKind::Call`]; the Messages family
-/// (apex-xk51) is [`ToolSearchKind::ServerToolUse`].
+/// (apex-xk51) is [`ToolSearchKind::ServerToolUse`]; the Interactions family
+/// is [`ToolSearchKind::InteractionsCall`].
 fn is_call_half(kind: ToolSearchKind) -> bool {
-    matches!(kind, ToolSearchKind::Call | ToolSearchKind::ServerToolUse)
+    matches!(
+        kind,
+        ToolSearchKind::Call | ToolSearchKind::ServerToolUse | ToolSearchKind::InteractionsCall
+    )
 }
 
 /// Whether a kind is the OUTPUT half of a discovery pair, on any wire family.
 /// The Responses family is [`ToolSearchKind::Output`]; the Messages family
-/// (apex-xk51) is [`ToolSearchKind::ToolSearchToolResult`].
+/// (apex-xk51) is [`ToolSearchKind::ToolSearchToolResult`]; the Interactions
+/// family is [`ToolSearchKind::InteractionsOutput`].
 fn is_output_half(kind: ToolSearchKind) -> bool {
     matches!(
         kind,
-        ToolSearchKind::Output | ToolSearchKind::ToolSearchToolResult
+        ToolSearchKind::Output
+            | ToolSearchKind::ToolSearchToolResult
+            | ToolSearchKind::InteractionsOutput
     )
 }
 
@@ -649,6 +673,111 @@ impl ToolSearchItem {
         Self::from_wire(raw).expect("client_answer builds a well-formed tool_search_output")
     }
 
+    /// Shape B constructor for a Gemini Interactions client-executed discovery CALL half.
+    pub fn interactions_call(
+        call_id: &str,
+        name: &str,
+        arguments: Value,
+        signature: Option<&str>,
+    ) -> Self {
+        let mut raw = serde_json::json!({
+            "type": INTERACTIONS_TOOL_SEARCH_CALL_ITEM_TYPE,
+            "call_id": call_id,
+            "name": name,
+            "status": STATUS_COMPLETED,
+            "execution": CLIENT_EXECUTION,
+            "arguments": if arguments.is_object() { arguments } else { serde_json::json!({}) },
+        });
+        if let Some(sig) = signature.filter(|s| !s.is_empty())
+            && let Some(obj) = raw.as_object_mut()
+        {
+            obj.insert("signature".to_owned(), Value::String(sig.to_owned()));
+        }
+        Self::from_wire(raw).expect("interactions_call builds a well-formed discovery call")
+    }
+
+    /// Shape B constructor for a Gemini Interactions client-authored discovery OUTPUT half.
+    ///
+    /// Enforces [`MAX_DISCOVERY_ANSWER_BYTES`] over whole entries in score order identically
+    /// to [`Self::client_answer`]. Stored `tools` is lowered verbatim as an unwrapped
+    /// `[{"type":"function",...}]` JSON array into `Step::FunctionResult.result`.
+    pub fn interactions_answer(call_id: &str, name: &str, tools: Vec<Value>) -> Self {
+        let mut keep = 0;
+        for k in (0..=tools.len()).rev() {
+            let candidate = serde_json::json!({
+                "type": INTERACTIONS_TOOL_SEARCH_OUTPUT_ITEM_TYPE,
+                "call_id": call_id,
+                "name": name,
+                "status": STATUS_COMPLETED,
+                "execution": CLIENT_EXECUTION,
+                "tools": &tools[..k],
+            });
+            if serde_json::to_string(&candidate)
+                .expect("a JSON object serializes")
+                .len()
+                <= MAX_DISCOVERY_ANSWER_BYTES
+            {
+                keep = k;
+                break;
+            }
+        }
+        let raw = serde_json::json!({
+            "type": INTERACTIONS_TOOL_SEARCH_OUTPUT_ITEM_TYPE,
+            "call_id": call_id,
+            "name": name,
+            "status": STATUS_COMPLETED,
+            "execution": CLIENT_EXECUTION,
+            "tools": &tools[..keep],
+        });
+        Self::from_wire(raw).expect("interactions_answer builds a well-formed discovery output")
+    }
+
+    /// Whether this item is a client-executed discovery CALL half (Responses or Interactions).
+    pub fn is_client_call(&self) -> bool {
+        matches!(
+            self.kind,
+            ToolSearchKind::Call | ToolSearchKind::InteractionsCall
+        ) && self.is_client_executed()
+    }
+
+    /// Whether this item is a client-executed discovery OUTPUT half (Responses or Interactions).
+    pub fn is_client_output(&self) -> bool {
+        matches!(
+            self.kind,
+            ToolSearchKind::Output | ToolSearchKind::InteractionsOutput
+        ) && self.is_client_executed()
+    }
+
+    /// Client `tool_search` function name stored on an Interactions discovery item, if present.
+    pub fn interactions_tool_name(&self) -> Option<&str> {
+        matches!(
+            self.kind,
+            ToolSearchKind::InteractionsCall | ToolSearchKind::InteractionsOutput
+        )
+        .then(|| self.raw.get("name").and_then(Value::as_str))
+        .flatten()
+        .filter(|s| !s.is_empty())
+    }
+
+    /// Optional wire signature stored on an Interactions discovery call, if present.
+    pub fn interactions_signature(&self) -> Option<&str> {
+        (self.kind == ToolSearchKind::InteractionsCall)
+            .then(|| self.raw.get("signature").and_then(Value::as_str))
+            .flatten()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Unwrapped `[{"type":"function",...}]` JSON array for Interactions `Step::FunctionResult.result`.
+    pub fn interactions_result_tools_value(&self) -> Value {
+        if self.kind != ToolSearchKind::InteractionsOutput {
+            return Value::Array(Vec::new());
+        }
+        match self.raw.get("tools") {
+            Some(Value::Array(arr)) => Value::Array(arr.clone()),
+            _ => Value::Array(Vec::new()),
+        }
+    }
+
     /// Which half of the pair this is, as read from `raw`'s `type` tag.
     pub fn kind(&self) -> ToolSearchKind {
         self.kind
@@ -738,7 +867,10 @@ impl ToolSearchItem {
         let join_field = match self.kind {
             ToolSearchKind::ServerToolUse => self.raw.get("id"),
             ToolSearchKind::ToolSearchToolResult => self.raw.get("tool_use_id"),
-            ToolSearchKind::Call | ToolSearchKind::Output => self.raw.get("call_id"),
+            ToolSearchKind::Call
+            | ToolSearchKind::Output
+            | ToolSearchKind::InteractionsCall
+            | ToolSearchKind::InteractionsOutput => self.raw.get("call_id"),
         };
         super::native_search_history::NativeIdentityFields {
             kind: self.kind,
@@ -840,13 +972,15 @@ impl ToolSearchItem {
     /// distinguishable from "not final".
     fn is_pairable(&self) -> bool {
         match self.kind {
-            ToolSearchKind::Output => {
+            ToolSearchKind::Output | ToolSearchKind::InteractionsOutput => {
                 matches!(
                     self.raw_status(),
                     Some(STATUS_COMPLETED) | Some(STATUS_ERROR)
                 )
             }
-            ToolSearchKind::Call => self.raw_status() != Some(STATUS_IN_PROGRESS),
+            ToolSearchKind::Call | ToolSearchKind::InteractionsCall => {
+                self.raw_status() != Some(STATUS_IN_PROGRESS)
+            }
             // The Messages-wire halves carry no `status` field and no stream
             // skeleton: a `server_tool_use` / `tool_search_tool_result` block is
             // complete the moment its `content_block_stop` closes it, so both are
@@ -879,10 +1013,12 @@ impl ToolSearchItem {
     /// Only the OUTPUT arm can reach a consequence: a call with an unmodelled string
     /// is pairable anyway.
     fn has_unmodelled_status(&self) -> bool {
-        self.kind == ToolSearchKind::Output
-            && self
-                .raw_status()
-                .is_some_and(|status| !STATUSES_IN_VOCABULARY.contains(&status))
+        matches!(
+            self.kind,
+            ToolSearchKind::Output | ToolSearchKind::InteractionsOutput
+        ) && self
+            .raw_status()
+            .is_some_and(|status| !STATUSES_IN_VOCABULARY.contains(&status))
     }
 
     /// The `execution` field, verbatim.
@@ -1051,7 +1187,7 @@ impl ToolSearchItem {
         // search parameters, so one accessor covers both (apex-xk51).
         if !matches!(
             self.kind,
-            ToolSearchKind::Call | ToolSearchKind::ServerToolUse
+            ToolSearchKind::Call | ToolSearchKind::ServerToolUse | ToolSearchKind::InteractionsCall
         ) {
             return None;
         }
@@ -1112,7 +1248,10 @@ impl ToolSearchItem {
     /// loaded-tool set, and the Messages arm (A-23) would then be obliged to
     /// DECLARE tools no search ever loaded.
     pub fn tools(&self) -> Vec<DiscoveredTool<'_>> {
-        if self.kind != ToolSearchKind::Output {
+        if !matches!(
+            self.kind,
+            ToolSearchKind::Output | ToolSearchKind::InteractionsOutput
+        ) {
             return Vec::new();
         }
         match self.raw.get("tools") {
@@ -1137,7 +1276,10 @@ impl ToolSearchItem {
         let allowed: &[&str] = match self.kind {
             ToolSearchKind::Call => CALL_REPLAYABLE_KEYS,
             ToolSearchKind::Output => OUTPUT_REPLAYABLE_KEYS,
-            ToolSearchKind::ServerToolUse | ToolSearchKind::ToolSearchToolResult => {
+            ToolSearchKind::ServerToolUse
+            | ToolSearchKind::ToolSearchToolResult
+            | ToolSearchKind::InteractionsCall
+            | ToolSearchKind::InteractionsOutput => {
                 return self.raw.clone();
             }
         };
@@ -1168,7 +1310,9 @@ impl ToolSearchItem {
     /// stays intact for replay regardless of what this returns.
     pub fn text_summary(&self) -> String {
         match self.kind {
-            ToolSearchKind::Call | ToolSearchKind::ServerToolUse => {
+            ToolSearchKind::Call
+            | ToolSearchKind::ServerToolUse
+            | ToolSearchKind::InteractionsCall => {
                 let (label, value) = match self.search_term() {
                     Some(ToolSearchTerm::Query(value)) => ("[tool_search]", value),
                     Some(ToolSearchTerm::Pattern(value)) => ("[tool_search regex]", value),
@@ -1180,7 +1324,7 @@ impl ToolSearchItem {
                     format!("{label} {value:?}")
                 }
             }
-            ToolSearchKind::Output => {
+            ToolSearchKind::Output | ToolSearchKind::InteractionsOutput => {
                 let mut namespaces = 0;
                 let mut callables = 0;
                 for tool in self.tools() {
@@ -1717,8 +1861,10 @@ pub enum ToolSearchPairing {
 /// and `an_errored_keyless_answer_vetoes_the_synthetic_mint`.
 pub fn keyless_client_answer_present(items: &[ToolSearchItem]) -> bool {
     items.iter().any(|item| {
-        item.kind() == ToolSearchKind::Output
-            && item.call_id().is_none()
+        matches!(
+            item.kind(),
+            ToolSearchKind::Output | ToolSearchKind::InteractionsOutput
+        ) && item.call_id().is_none()
             && matches!(
                 item.raw_status(),
                 Some(STATUS_COMPLETED) | Some(STATUS_ERROR)
@@ -2182,17 +2328,19 @@ pub fn pairing_of(items: &[ToolSearchItem]) -> Vec<ToolSearchPairing> {
                 // halves pair within their own family, never across.
                 ToolSearchKind::ServerToolUse => ToolSearchKind::ToolSearchToolResult,
                 ToolSearchKind::ToolSearchToolResult => ToolSearchKind::ServerToolUse,
+                ToolSearchKind::InteractionsCall => ToolSearchKind::InteractionsOutput,
+                ToolSearchKind::InteractionsOutput => ToolSearchKind::InteractionsCall,
             };
             if counterpart_present(items, required, key) {
                 return ToolSearchPairing::CounterpartPresent;
             }
             match item.kind {
-                ToolSearchKind::Call | ToolSearchKind::ServerToolUse => {
-                    ToolSearchPairing::UnansweredCall
-                }
-                ToolSearchKind::Output | ToolSearchKind::ToolSearchToolResult => {
-                    ToolSearchPairing::OrphanOutput
-                }
+                ToolSearchKind::Call
+                | ToolSearchKind::ServerToolUse
+                | ToolSearchKind::InteractionsCall => ToolSearchPairing::UnansweredCall,
+                ToolSearchKind::Output
+                | ToolSearchKind::ToolSearchToolResult
+                | ToolSearchKind::InteractionsOutput => ToolSearchPairing::OrphanOutput,
             }
         })
         .collect()
@@ -2340,7 +2488,11 @@ pub fn loaded_tool_set<'a>(
 ) -> Vec<LoadedDefinition<'a>> {
     let mut loaded: Vec<LoadedDefinition<'a>> = Vec::new();
     for item in items {
-        if item.kind != ToolSearchKind::Output || !item.is_completed() {
+        if !matches!(
+            item.kind,
+            ToolSearchKind::Output | ToolSearchKind::InteractionsOutput
+        ) || !item.is_completed()
+        {
             continue;
         }
         for tool in item.tools() {
@@ -2603,8 +2755,12 @@ fn discovery_groups(items: &[ConversationItem]) -> Vec<Vec<usize>> {
             continue;
         }
         match item.kind() {
-            ToolSearchKind::Call | ToolSearchKind::ServerToolUse => open_calls.push(*index),
-            ToolSearchKind::Output | ToolSearchKind::ToolSearchToolResult => {
+            ToolSearchKind::Call
+            | ToolSearchKind::ServerToolUse
+            | ToolSearchKind::InteractionsCall => open_calls.push(*index),
+            ToolSearchKind::Output
+            | ToolSearchKind::ToolSearchToolResult
+            | ToolSearchKind::InteractionsOutput => {
                 match open_calls.is_empty() {
                     true => groups.push(vec![*index]),
                     false => groups.push(vec![open_calls.remove(0), *index]),

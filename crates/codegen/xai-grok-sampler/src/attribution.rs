@@ -27,6 +27,8 @@ pub enum SamplingConsumer {
     Messages,
     /// `generate_content_stream`: Google Gemini `streamGenerateContent`.
     GenerateContentStream,
+    /// `interactions_stream`: Google Gemini `/v1beta/interactions` streaming.
+    InteractionsStream,
 }
 
 impl SamplingConsumer {
@@ -41,6 +43,7 @@ impl SamplingConsumer {
             Self::MessagesStream => "messages_stream",
             Self::Messages => "messages",
             Self::GenerateContentStream => "generate_content_stream",
+            Self::InteractionsStream => "interactions_stream",
         }
     }
 }

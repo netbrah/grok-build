@@ -115,6 +115,9 @@ pub struct ReasoningItemStore {
     pub item: rs::ReasoningItem,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mint_tag: Option<String>,
+    /// Wire backend that minted `item.encrypted_content` (`None` = unknown/legacy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_backend: Option<crate::ApiBackend>,
 }
 
 impl std::ops::Deref for ReasoningItemStore {
@@ -132,10 +135,7 @@ impl std::ops::DerefMut for ReasoningItemStore {
 
 impl From<rs::ReasoningItem> for ReasoningItemStore {
     fn from(item: rs::ReasoningItem) -> Self {
-        Self {
-            item,
-            mint_tag: None,
-        }
+        Self { item, mint_tag: None, source_backend: None }
     }
 }
 
@@ -594,6 +594,7 @@ impl BackendToolCallItem {
             BackendToolKind::XSearch(ct) => ct.id.as_str(),
             BackendToolKind::CodeInterpreter(ci) => ci.id.as_str(),
             BackendToolKind::GeminiCodeExecution(item) => item.id.as_str(),
+            BackendToolKind::GeminiInteractionsServerTool(item) => item.id.as_str(),
             BackendToolKind::CodexRawInput(item) => item.id.as_str(),
         }
     }
@@ -651,6 +652,18 @@ impl BackendToolCallItem {
                     .unwrap_or_default();
                 format!("[backend code_interpreter] {}", truncate_bytes(code, 100))
             }
+            BackendToolKind::GeminiInteractionsServerTool(item) => {
+                let preview = item
+                    .steps
+                    .iter()
+                    .map(crate::interactions::Step::text_preview)
+                    .find(|text| !text.is_empty())
+                    .unwrap_or_default();
+                format!(
+                    "[backend interactions_server_tool] {}",
+                    truncate_bytes(&preview, 100)
+                )
+            }
             BackendToolKind::CodexRawInput(item) => item.text_summary(),
         }
     }
@@ -675,6 +688,11 @@ impl BackendToolCallItem {
                 .fold(0usize, |len, part| {
                     len.saturating_add(serde_json::to_string(part).map_or(0, |json| json.len()))
                 }),
+            BackendToolKind::GeminiInteractionsServerTool(item) => {
+                item.steps.iter().fold(0usize, |len, step| {
+                    len.saturating_add(serde_json::to_string(step).map_or(0, |json| json.len()))
+                })
+            }
             _ => self.text_summary().len(),
         }
     }
@@ -866,7 +884,7 @@ pub fn codex_cross_provider_fallback(items: &[ConversationItem], max_chars: usiz
 
 /// Discriminated union of backend-executed tool call types.
 ///
-/// One Gemini turn with provider-hosted code execution.
+/// One Gemini turn with provider-hosted code execution (`generateContent`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeminiCodeExecutionItem {
     pub id: String,
@@ -875,6 +893,30 @@ pub struct GeminiCodeExecutionItem {
     /// Surrounding text stays with the code to preserve part order and signature placement.
     pub parts: Vec<crate::gemini::Part>,
 }
+
+/// One Gemini Interactions turn with provider-hosted server tools (`code_execution`,
+/// `google_search`, `url_context`), carrying ordered native `Step[]` for same-backend replay.
+/// Kept distinct from [`GeminiCodeExecutionItem`] so `generateContent` `Part[]` and
+/// Interactions `Step[]` carriers never cross wires.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeminiInteractionsServerToolItem {
+    pub id: String,
+    /// Requested routing identity that owns the native steps and signatures.
+    pub model_id: String,
+    /// Ordered Interactions server-tool steps (call/result with `id` and `signature`).
+    pub steps: Vec<crate::interactions::Step>,
+}
+
+pub mod interactions;
+pub use interactions::{
+    CrossModelSigPolicy, ForeignFcPolicy, GeminiServerToolKind,
+    INTERACTIONS_CLIENT_TOOL_SEARCH_NAME, InteractionsToolConfigDecision, InteractionsToolMask,
+    ServerToolDecision, ServerToolReplayRegime, ThoughtAction, ThoughtReplayPolicy, ToolId,
+    Turn3PromoteMode, build_interactions_request, build_interactions_stream_request,
+    canonical_interactions_model_slug, project_interactions_thought, project_server_tool_carrier,
+    resolve_interactions_thinking_level, resolve_interactions_tool_config,
+    select_turn3_top_level_tools,
+};
 
 /// Provider-native backend items, retained for same-provider replay.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -886,8 +928,10 @@ pub enum BackendToolKind {
     XSearch(rs::CustomToolCall),
     /// Server-side code interpreter execution.
     CodeInterpreter(rs::CodeInterpreterToolCall),
-    /// Gemini code execution with original native parts.
+    /// Gemini code execution with original native parts (`generateContent`).
     GeminiCodeExecution(GeminiCodeExecutionItem),
+    /// Gemini Interactions server tools (`code_execution`, `google_search`, `url_context`).
+    GeminiInteractionsServerTool(GeminiInteractionsServerToolItem),
     /// Opaque replacement-history item returned by OpenAI Codex compaction.
     /// This is not rendered as a tool call; the existing backend-item carrier
     /// is used because it already persists invisible provider-native Responses
@@ -2032,9 +2076,7 @@ impl ConversationResponse {
         // tool search), so the response is not empty: the lone in-flight client call admitted
         // by the decode seam (the D19 R1 carve-out) must reach the turn loop for the answer
         // arm to fire, not be resampled as empty.
-        if self.discovery_items().any(|item| {
-            item.kind() == tool_search::ToolSearchKind::Call && item.is_client_executed()
-        }) {
+        if self.discovery_items().any(|item| item.is_client_call()) {
             return None;
         }
         // Native execution is visible backend output even without assistant text.
@@ -2042,7 +2084,8 @@ impl ConversationResponse {
             matches!(
                 item,
                 ConversationItem::BackendToolCall(BackendToolCallItem {
-                    kind: BackendToolKind::GeminiCodeExecution(_),
+                    kind: BackendToolKind::GeminiCodeExecution(_)
+                        | BackendToolKind::GeminiInteractionsServerTool(_),
                 })
             )
         }) {
@@ -2991,7 +3034,9 @@ impl ConversationRequest {
                             }
                         }
                         tool_search::ToolSearchKind::ServerToolUse
-                        | tool_search::ToolSearchKind::ToolSearchToolResult => None,
+                        | tool_search::ToolSearchKind::ToolSearchToolResult
+                        | tool_search::ToolSearchKind::InteractionsCall
+                        | tool_search::ToolSearchKind::InteractionsOutput => None,
                     },
                     // No captured grok row models either item type; splicing an
                     // un-modelled input type is a hard 400 (the `compaction`
@@ -4305,6 +4350,7 @@ mod tests {
             crate::ApiBackend::Responses,
             crate::ApiBackend::Messages,
             crate::ApiBackend::GenerateContent,
+            crate::ApiBackend::Interactions,
         ] {
             let on_wire = match backend {
                 crate::ApiBackend::Responses => {
@@ -4331,6 +4377,13 @@ mod tests {
                     let mapped = build_generate_content_request(&request());
                     serde_json::to_value(&mapped)
                         .expect("generateContent request serializes")
+                        .get("prompt_cache_key")
+                        .is_some()
+                }
+                crate::ApiBackend::Interactions => {
+                    let mapped = build_interactions_request(&request());
+                    serde_json::to_value(&mapped)
+                        .expect("interactions request serializes")
                         .get("prompt_cache_key")
                         .is_some()
                 }
@@ -8077,6 +8130,7 @@ mod enc_affinity_mf6_tests {
                 status: None,
             },
             mint_tag: mint_tag.map(str::to_owned),
+            source_backend: None,
         })
     }
 
@@ -8092,6 +8146,7 @@ mod enc_affinity_mf6_tests {
                 status: None,
             },
             mint_tag: mint_tag.map(str::to_owned),
+            source_backend: None,
         })
     }
 

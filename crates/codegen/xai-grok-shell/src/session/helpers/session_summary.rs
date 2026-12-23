@@ -198,7 +198,7 @@ pub(crate) fn build_title_request(
     // answer; every other wire keeps the forced choice that its own API accepts.
     let tool_choice = match backend {
         ApiBackend::Messages => ConversationToolChoice::Auto,
-        ApiBackend::Responses => ConversationToolChoice::Required,
+        ApiBackend::Responses | ApiBackend::Interactions => ConversationToolChoice::Required,
         ApiBackend::ChatCompletions | ApiBackend::GenerateContent => {
             ConversationToolChoice::Function("session_title".to_owned())
         }
@@ -598,5 +598,18 @@ mod tests {
             Some("session_title")
         );
         assert_eq!(req.max_output_tokens, Some(100));
+    }
+
+    #[test]
+    fn title_request_interactions_wire_uses_required_tool_choice() {
+        let request = super::build_title_request(
+            "build a mario game",
+            "gemini-helium",
+            crate::sampling::ApiBackend::Interactions,
+        );
+        let wire = xai_grok_sampling_types::conversation::build_interactions_request(&request);
+        let body = serde_json::to_value(wire).unwrap();
+        assert_eq!(body["store"], serde_json::json!(false));
+        assert_eq!(body["generation_config"]["tool_choice"], serde_json::json!("any"));
     }
 }

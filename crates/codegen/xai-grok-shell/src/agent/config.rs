@@ -898,6 +898,9 @@ pub struct ModelsConfig {
     pub default_reasoning_effort: Option<ReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_search: Option<String>,
+    /// Optional Google `url_context` model pin for `web_fetch` (set to `""` or `"local"` to force local `reqwest`+`htmd`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_fetch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_summary: Option<String>,
     /// Vision model used to transcribe user-supplied images via a separate endpoint.
@@ -1440,6 +1443,9 @@ pub struct Config {
     pub requirements: Requirements,
     #[serde(skip)]
     pub web_search_model: String,
+    /// Optional Google `url_context` model pin for `web_fetch` (`None` = local `reqwest`+`htmd`).
+    #[serde(skip)]
+    pub web_fetch_model: Option<String>,
     /// Session title model.
     /// None when unset; build_summary_client falls back to the session model (G2 ruling 2026-09-18); explicit config.toml `models.session_summary` / CLI / env / remote pin still win.
     #[serde(skip)]
@@ -1673,6 +1679,7 @@ impl Default for Config {
             compat_resolved: CompatConfig::default(),
             requirements: Requirements::default(),
             web_search_model: crate::models::default_web_search_model().to_owned(),
+            web_fetch_model: crate::models::default_web_fetch_model().map(str::to_owned),
             session_summary_model: None,
             image_description_model: None,
             prompt_suggest_model_pin: crate::config::PromptSuggestModelPin::Unpinned,
@@ -2090,6 +2097,7 @@ impl Config {
         let model_overrides =
             crate::config::ModelOverrideConfig::resolve(None, None, raw_config, None);
         config.web_search_model = model_overrides.web_search;
+        config.web_fetch_model = model_overrides.web_fetch;
         config.session_summary_model = model_overrides.session_summary;
         config.image_description_model = model_overrides.image_description;
         config.prompt_suggest_model_pin = model_overrides.prompt_suggestion;
@@ -2221,6 +2229,7 @@ impl Config {
             ctx.remote_settings,
         );
         self.web_search_model = models.web_search;
+        self.web_fetch_model = models.web_fetch;
         self.session_summary_model = models.session_summary;
         self.image_description_model = models.image_description;
         self.prompt_suggest_model_pin = models.prompt_suggestion;
@@ -5646,7 +5655,7 @@ impl ConfigModelOverride {
         } else if !entry.info.supports_reasoning_effort
             && matches!(
                 entry.info.api_backend,
-                ApiBackend::Messages | ApiBackend::GenerateContent
+                ApiBackend::Messages | ApiBackend::GenerateContent | ApiBackend::Interactions
             )
         {
             entry.info.supports_reasoning_effort = true;
@@ -7005,6 +7014,10 @@ fn resolve_server_tool_slugs(model_name: &str, raw: &str, backend: &ApiBackend) 
         .filter_map(|token| {
             let canonical = match backend {
                 ApiBackend::GenerateContent => (token == "code_execution").then_some(token),
+                ApiBackend::Interactions => {
+                    matches!(token, "code_execution" | "google_search" | "url_context")
+                        .then_some(token)
+                }
                 ApiBackend::Messages | ApiBackend::Responses | ApiBackend::ChatCompletions => {
                     canonical_server_tool_slug(token)
                 }
@@ -7075,6 +7088,7 @@ fn tool_search_variants_error(
         ApiBackend::Responses => "responses",
         ApiBackend::ChatCompletions => "chat_completions",
         ApiBackend::GenerateContent => "generate_content",
+        ApiBackend::Interactions => "interactions",
     };
     Some(format!(
         "model.{model_id}.tool_search_variants requires api_backend = \"messages\" with \
@@ -7324,6 +7338,7 @@ pub(crate) fn sampling_config_for_model(
         mcp_servers: info.mcp_servers.clone(),
         mcp_toolset_server,
         auth_scheme: credentials.auth_scheme,
+        uses_session_token: credentials.auth_type == xai_chat_state::AuthType::SessionToken,
         request_compression,
         extra_headers,
         extra_response_includes,
@@ -7408,7 +7423,11 @@ fn resolve_hidden_default_web_search_sampling_config(
             max_completion_tokens: None,
             temperature: None,
             top_p: None,
-            api_backend: ApiBackend::Responses,
+            api_backend: if model_id.to_ascii_lowercase().starts_with("gemini") {
+                ApiBackend::Interactions
+            } else {
+                ApiBackend::Responses
+            },
             auth_scheme: Default::default(),
             extra_headers: IndexMap::new(),
             query_params: IndexMap::new(),
@@ -7470,6 +7489,22 @@ fn resolve_hidden_default_web_search_sampling_config(
         None,
     )
 }
+/// Fail-closed credential guard for utility tools (`web_search`, `web_fetch`, `B2`):
+/// returns `false` if the catalog row routes to a non-xAI endpoint without its own
+/// credentials (`custom_endpoint_credential_error`) OR uses a non-`Bearer` auth scheme
+/// (`XGoogApiKey`/`XApiKey`) without its own credentials, preventing ambient `XAI_API_KEY`
+/// or an xAI `session_key` from ever leaking onto unconfigured baked Google/BYOK rows.
+fn utility_entry_has_valid_credentials(entry: &ModelEntry) -> bool {
+    if custom_endpoint_credential_error(entry).is_some() {
+        return false;
+    }
+    if entry.info.auth_scheme != xai_grok_sampling_types::AuthScheme::Bearer
+        && !entry.has_own_credentials()
+    {
+        return false;
+    }
+    true
+}
 pub(crate) fn resolve_web_search_sampling_config(
     model_id: &str,
     models: &IndexMap<String, ModelEntry>,
@@ -7480,6 +7515,13 @@ pub(crate) fn resolve_web_search_sampling_config(
     endpoints: &EndpointsConfig,
 ) -> Option<SamplerConfig> {
     let resolved = if let Some(entry) = find_model_by_id(models, model_id).cloned() {
+        if !utility_entry_has_valid_credentials(&entry) {
+            tracing::warn!(
+                web_search_model = %model_id,
+                "web search model routes to a custom or non-Bearer endpoint with no own credentials; disabling web search"
+            );
+            return None;
+        }
         let credentials = resolve_credentials_enforced(&entry, session_key, disable_api_key_auth);
         if credentials.api_key.is_none() && entry.effective_auth_provider().is_some() {
             tracing::warn!(
@@ -7515,6 +7557,70 @@ pub(crate) fn resolve_web_search_sampling_config(
         );
     }
     resolved.map(crate::tools::config::web_search_sampling_config)
+}
+/// Convert a shell [`ApiBackend`] to the decoupled `xai-grok-tools` [`UtilityApiBackend`].
+pub(crate) fn to_utility_api_backend(
+    backend: &ApiBackend,
+) -> xai_grok_tools::implementations::web_search::UtilityApiBackend {
+    use xai_grok_tools::implementations::web_search::UtilityApiBackend;
+    match backend {
+        ApiBackend::ChatCompletions => UtilityApiBackend::ChatCompletions,
+        ApiBackend::Responses => UtilityApiBackend::Responses,
+        ApiBackend::Messages => UtilityApiBackend::Messages,
+        ApiBackend::GenerateContent => UtilityApiBackend::GenerateContent,
+        ApiBackend::Interactions => UtilityApiBackend::Interactions,
+    }
+}
+/// Convert a shell [`xai_grok_sampling_types::AuthScheme`] to the decoupled `xai-grok-tools`
+/// [`UtilityAuthScheme`].
+pub(crate) fn to_utility_auth_scheme(
+    scheme: xai_grok_sampling_types::AuthScheme,
+) -> xai_grok_tools::implementations::web_search::UtilityAuthScheme {
+    use xai_grok_tools::implementations::web_search::UtilityAuthScheme;
+    match scheme {
+        xai_grok_sampling_types::AuthScheme::Bearer => UtilityAuthScheme::Bearer,
+        xai_grok_sampling_types::AuthScheme::XApiKey => UtilityAuthScheme::XApiKey,
+        xai_grok_sampling_types::AuthScheme::XGoogApiKey => UtilityAuthScheme::XGoogApiKey,
+    }
+}
+/// Resolve an optional Google `url_context` [`SamplerConfig`] for `web_fetch`.
+///
+/// Unlike [`resolve_web_search_sampling_config`], this has NO hidden `ApiBackend::Responses`
+/// fallback: if the model pin is absent, not found in `models`, not a Gemini model, not on a
+/// native Gemini backend (`Interactions` or `GenerateContent`), or lacks credentials, it returns
+/// `None` so `web_fetch` cleanly selects the local `reqwest`+`htmd` path.
+pub(crate) fn resolve_web_fetch_sampling_config(
+    model_id: Option<&str>,
+    models: &IndexMap<String, ModelEntry>,
+    session_key: Option<&str>,
+    disable_api_key_auth: bool,
+    alpha_test_key: Option<String>,
+    client_version: Option<String>,
+) -> Option<SamplerConfig> {
+    let model_id = model_id?.trim();
+    if model_id.is_empty() || model_id.eq_ignore_ascii_case("local") {
+        return None;
+    }
+    let entry = find_model_by_id(models, model_id)?.clone();
+    if !entry.info.model.to_ascii_lowercase().starts_with("gemini") {
+        return None;
+    }
+    if !entry.info.api_backend.is_gemini_native() {
+        return None;
+    }
+    if !utility_entry_has_valid_credentials(&entry) {
+        return None;
+    }
+    let credentials = resolve_credentials_enforced(&entry, session_key, disable_api_key_auth);
+    credentials.api_key.as_ref()?;
+    Some(sampling_config_for_model(
+        &entry,
+        credentials,
+        alpha_test_key,
+        client_version,
+        None,
+        None,
+    ))
 }
 pub(crate) fn to_acp_model_info(
     models: &IndexMap<String, ModelEntry>,

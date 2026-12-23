@@ -2313,35 +2313,80 @@ impl MvpAgent {
         )?;
         Ok(Self::with_models(gateway, &cfg, auth_manager, models_manager))
     }
+    pub(super) fn prepare_web_fetch_sampling_config(&self) -> Option<SamplingConfig> {
+        let model_id = self.cfg.borrow().web_fetch_model.clone();
+        let models = self.models_manager.models();
+        let session = self.current_or_buffered_auth();
+        let alpha_test_key = self.cfg.borrow().endpoints.alpha_test_key.clone();
+        let client_version = self.cfg.borrow().client_version.clone();
+        let mut cfg = config::resolve_web_fetch_sampling_config(
+            model_id.as_deref(),
+            &models,
+            session.as_ref().map(|a| a.key.as_str()),
+            self.cfg.borrow().grok_com_config.api_key_auth_disabled(),
+            alpha_test_key.clone(),
+            client_version,
+        )?;
+        crate::agent::proxy_headers::inject_proxy_headers(
+            &mut cfg.extra_headers,
+            cfg.client_version.as_deref(),
+            alpha_test_key.as_deref(),
+            &cfg.base_url,
+        );
+        Some(cfg)
+    }
     /// Prepare the web fetch configuration based on feature flags.
     /// Enabled gate: `disable_web_search` kill-switch > `GROK_WEB_FETCH` env > remote settings `web_fetch_enabled` > default (false).
     /// Params resolution (TOML > env > remote settings > default): `proxy_endpoint`: `[toolset.web_fetch] proxy_endpoint` > `GROK_WEB_FETCH_PROXY` > remote settings > None `allowed_domains`: `[toolset.web_fetch] allowed_domains` > remote settings > built-in defaults `allow_local`: `[toolset.web_fetch] allow_local` > `GROK_WEB_FETCH_ALLOW_LOCAL` > false
     pub(super) fn prepare_web_fetch_config(
         &self,
     ) -> xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig {
-        use xai_grok_tools::implementations::grok_build::web_fetch::WebFetchConfig;
-        let cfg = self.cfg.borrow();
-        if cfg.disable_web_search {
-            return WebFetchConfig::Disabled;
+        use xai_grok_tools::implementations::grok_build::web_fetch::{
+            WebFetchConfig, WebFetchRemoteRoute,
+        };
+        let params = {
+            let cfg = self.cfg.borrow();
+            if cfg.disable_web_search {
+                return WebFetchConfig::Disabled;
+            }
+            let remote = cfg.remote_settings.as_ref();
+            if !cfg.is_feature_enabled(crate::agent::config::Feature::WebFetch) {
+                return WebFetchConfig::Disabled;
+            }
+            let context_window = Some(self.sampling_config.borrow().context_window);
+            let params = cfg
+                .toolset
+                .web_fetch
+                .resolve_params(
+                    remote.and_then(|s| s.web_fetch_proxy.as_deref()),
+                    remote.and_then(|s| s.web_fetch_allowed_domains.as_deref()),
+                    context_window,
+                );
+            if params.allowed_domains.as_ref().is_some_and(Vec::is_empty) {
+                tracing::info!("web_fetch disabled: allowed_domains is explicitly empty");
+                return WebFetchConfig::Disabled;
+            }
+            params
+        };
+        let remote_route = self.prepare_web_fetch_sampling_config().and_then(|rcfg| {
+            let api_key = rcfg.api_key?;
+            let use_session_provider = rcfg.uses_session_token
+                && rcfg.auth_scheme == xai_grok_sampling_types::AuthScheme::Bearer
+                && crate::util::is_xai_api_bearer_url(&rcfg.base_url);
+            Some(WebFetchRemoteRoute {
+                api_key,
+                base_url: rcfg.base_url,
+                model: rcfg.model,
+                api_backend: config::to_utility_api_backend(&rcfg.api_backend),
+                auth_scheme: config::to_utility_auth_scheme(rcfg.auth_scheme),
+                use_session_provider,
+                extra_headers: rcfg.extra_headers,
+            })
+        });
+        WebFetchConfig::Enabled {
+            params,
+            remote_route,
         }
-        let remote = cfg.remote_settings.as_ref();
-        if !cfg.is_feature_enabled(crate::agent::config::Feature::WebFetch) {
-            return WebFetchConfig::Disabled;
-        }
-        let context_window = Some(self.sampling_config.borrow().context_window);
-        let params = cfg
-            .toolset
-            .web_fetch
-            .resolve_params(
-                remote.and_then(|s| s.web_fetch_proxy.as_deref()),
-                remote.and_then(|s| s.web_fetch_allowed_domains.as_deref()),
-                context_window,
-            );
-        if params.allowed_domains.as_ref().is_some_and(Vec::is_empty) {
-            tracing::info!("web_fetch disabled: allowed_domains is explicitly empty");
-            return WebFetchConfig::Disabled;
-        }
-        WebFetchConfig::Enabled { params }
     }
     /// Construct from pre-built components.
     /// Use when the caller needs the `ModelsManager` handle externally (e.g. `run_leader` wires it to the config watcher).

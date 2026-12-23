@@ -25,6 +25,42 @@ pub use error::WebFetchError;
 // Config enum (feature flag gating)
 // ───────────────────────────────────────────────────────────────────────────
 
+use indexmap::IndexMap;
+
+use crate::implementations::web_search::{UtilityApiBackend, UtilityAuthScheme};
+
+/// Optional remote Google `url_context` route for `web_fetch` (`U6`).
+///
+/// Credentials (`api_key`, `auth_scheme`, `extra_headers`) live EXCLUSIVELY here inside
+/// `WebFetchConfig::Enabled` and NEVER inside persisted/serialized `WebFetchParams`.
+#[derive(Clone)]
+pub struct WebFetchRemoteRoute {
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_backend: UtilityApiBackend,
+    pub auth_scheme: UtilityAuthScheme,
+    /// True ONLY when this route uses the active xAI session token on a session-eligible
+    /// first-party/proxy `Bearer` endpoint (`B1` / `U4`). When `false`, runtime session
+    /// refresh is never consulted so `x-goog-api-key` and BYOK `Bearer` keys stay isolated.
+    pub use_session_provider: bool,
+    pub extra_headers: IndexMap<String, String>,
+}
+
+impl std::fmt::Debug for WebFetchRemoteRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebFetchRemoteRoute")
+            .field("api_key", &"***REDACTED***")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_backend", &self.api_backend)
+            .field("auth_scheme", &self.auth_scheme)
+            .field("use_session_provider", &self.use_session_provider)
+            .field("extra_headers_len", &self.extra_headers.len())
+            .finish()
+    }
+}
+
 /// Configuration for the `web_fetch` tool. When `Enabled`, the tool is registered and a
 /// `WebFetchClient` is injected into `Resources`. When `Disabled` (default), the tool is not
 /// registered.
@@ -33,8 +69,12 @@ pub enum WebFetchConfig {
     #[default]
     Disabled,
     Enabled {
-        /// Runtime parameters (allowed_domains, proxy_endpoint, timeouts, etc.)
+        /// Runtime parameters (allowed_domains, proxy_endpoint, timeouts, etc.).
+        /// NEVER carries credentials (`U6`).
         params: WebFetchParams,
+        /// Optional Google `url_context` route (credentials live here, never in `WebFetchParams`).
+        /// `None` uses the local `reqwest`+`htmd` path.
+        remote_route: Option<WebFetchRemoteRoute>,
     },
 }
 
@@ -180,14 +220,27 @@ impl xai_tool_runtime::Tool for WebFetchTool {
             (client, session_folder, read_tool_name, execute_tool_name)
         };
 
-        let output = client
+        let output = match client
             .fetch(
                 &input.url,
                 session_folder.as_deref(),
                 read_tool_name.as_deref(),
                 execute_tool_name.as_deref(),
             )
-            .await?;
+            .await
+        {
+            Ok(output) => output,
+            Err(WebFetchError::Unauthorized { body }) => {
+                return Err(xai_tool_runtime::ToolError::unauthorized(format!(
+                    "url_context returned 401 Unauthorized: {body}"
+                ))
+                .with_details(serde_json::json!({
+                    "tool_id": "web_fetch",
+                    "status": 401,
+                })));
+            }
+            Err(other) => return Err(other.into()),
+        };
         Ok(output)
     }
 }

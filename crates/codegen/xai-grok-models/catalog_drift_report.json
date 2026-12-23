@@ -1,6 +1,6 @@
 {
  "schema_version": 1,
- "generated_at": "2026-12-07T15:31:09Z",
+ "generated_at": "2026-12-20T06:06:07Z",
  "gate": "scripts/catalog_gate.py (apex-ayl.128 ZC-SUBSET-DRIFT-1)",
  "inputs": {
   "generated": {
@@ -8,18 +8,18 @@
    "generated_at": "2026-10-19T21:00:21.116268+00:00"
   },
   "overlay": "crates/codegen/xai-grok-models/catalog_overlay.json",
-  "schema": "~/Projects/upstream/wt/grok-ship-native/crates/codegen/xai-grok-shell/config.schema.json",
+  "schema": "crates/codegen/xai-grok-shell/config.schema.json",
   "digest": null
  },
  "counts": {
   "on_proxy": 85,
-  "overlay_rows": 10,
+  "overlay_rows": 11,
   "curated": 7,
   "skipped": 73,
   "new_unlisted": 5,
   "removed_but_curated": 0,
   "skip_stale": 0,
-  "bake_listed_off_proxy": 3
+  "bake_listed_off_proxy": 4
  },
  "classification": {
   "curated": [
@@ -337,6 +337,7 @@
   "bake_listed_off_proxy": [
    "gemini-4-argon",
    "gemini-4-carbon",
+   "gemini-helium",
    "gpt-6.1-terra"
   ]
  },
@@ -345,9 +346,9 @@
   "source": null,
   "skip_reason": "catalog-digest.json not found (searched the documented candidate paths) \u2014 effort advisory skipped; the bake proceeds without it",
   "searched": [
-   "~/Projects/upstream/wt/grok-ship-native/grok/plans/model/data/catalog-digest.json",
-   "~/Projects/upstream/wt/grok-hts-history/grok/plans/model/data/catalog-digest.json",
-   "~/Projects/upstream/wt/grok/plans/model/data/catalog-digest.json",
+   "~/Projects/wt/grok-build/engineering-lead--gemini-interactions-utility-catalog/grok/plans/model/data/catalog-digest.json",
+   "~/Projects/grok-build/grok/plans/model/data/catalog-digest.json",
+   "~/Projects/grok/plans/model/data/catalog-digest.json",
    "~/.grok/catalog-digest.json"
   ],
   "advisories": []

@@ -142,6 +142,7 @@ impl ToolAuth401AttributionCallback for ShellAttribution {
             ToolConsumer::VideoGenStart => (ConsumerKind::VideoGen, "start"),
             ToolConsumer::VideoGenPoll => (ConsumerKind::VideoGen, "poll"),
             ToolConsumer::WebSearch => (ConsumerKind::WebSearch, ""),
+            ToolConsumer::WebFetch => (ConsumerKind::WebFetch, ""),
         };
         record_consumer_401(
             self.auth_manager.as_ref(),
@@ -175,9 +176,12 @@ pub enum ConsumerKind {
     /// `xai_grok_tools::ToolConsumer::VideoGenStart` and `VideoGenPoll`, the Video Generation API.
     /// The op string is `"start"` (`POST /videos/generations`) or `"poll"` (`GET /videos/{request_id}`).
     VideoGen,
-    /// `xai_grok_tools::ToolConsumer::WebSearch`, web search via `POST /responses` with a `WebSearch` tool.
+    /// `xai_grok_tools::ToolConsumer::WebSearch`, web search via `POST /responses` or Gemini Interactions.
     /// No per-op discriminator; consumer string is just `"WebSearch"`.
     WebSearch,
+    /// `xai_grok_tools::ToolConsumer::WebFetch`, web fetch via Google `url_context` (`/v1beta/interactions` or `:generateContent`).
+    /// No per-op discriminator; consumer string is just `"WebFetch"`.
+    WebFetch,
 }
 
 impl ConsumerKind {
@@ -192,16 +196,17 @@ impl ConsumerKind {
             Self::ImageGen => "ImageGen",
             Self::VideoGen => "VideoGen",
             Self::WebSearch => "WebSearch",
+            Self::WebFetch => "WebFetch",
         }
     }
 
     /// `true` for variants that take a per-operation discriminator appended as `<prefix>.<op>`.
     /// `false` for variants whose `consumer` string is just the prefix.
-    /// `IdleResumeModelRefresh`, `ImageGen`, and `WebSearch` are each a single endpoint with no sub-operation.
+    /// `IdleResumeModelRefresh`, `ImageGen`, `WebSearch`, and `WebFetch` are each a single endpoint with no sub-operation.
     fn takes_op(self) -> bool {
         !matches!(
             self,
-            Self::IdleResumeModelRefresh | Self::ImageGen | Self::WebSearch
+            Self::IdleResumeModelRefresh | Self::ImageGen | Self::WebSearch | Self::WebFetch
         )
     }
 }
@@ -631,6 +636,7 @@ mod tests {
             (ToolConsumer::VideoGenStart, "VideoGen.start"),
             (ToolConsumer::VideoGenPoll, "VideoGen.poll"),
             (ToolConsumer::WebSearch, "WebSearch"),
+            (ToolConsumer::WebFetch, "WebFetch"),
         ];
 
         for (consumer, expected_consumer_str) in cases {

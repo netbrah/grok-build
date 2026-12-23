@@ -502,6 +502,8 @@ impl ManagedMcpsConfig {
 #[serde(default)]
 pub(crate) struct ModelOverrideConfig {
     pub web_search: String,
+    /// Optional Google `url_context` model pin for `web_fetch` (`None` = local `reqwest`+`htmd`).
+    pub web_fetch: Option<String>,
     /// `None` = current model.
     pub session_summary: Option<String>,
     /// Compiled default (`grok-4.6`) when unset locally, remotely, and via env.
@@ -515,6 +517,7 @@ impl Default for ModelOverrideConfig {
     fn default() -> Self {
         Self {
             web_search: crate::models::default_web_search_model().to_owned(),
+            web_fetch: crate::models::default_web_fetch_model().map(str::to_owned),
             session_summary: None,
             image_description: None,
             prompt_suggestion: PromptSuggestModelPin::Unpinned,
@@ -545,8 +548,19 @@ fn non_empty_model_override(value: Option<&str>) -> Option<String> {
         }
     })
 }
+/// Parse a `web_fetch` model override value: empty/whitespace or `"local"` (case-insensitive)
+/// explicitly forces local `reqwest`+`htmd` (`None`), overriding any lower-precedence pin.
+fn parse_web_fetch_model_override(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
 impl ModelOverrideConfig {
     /// CLI flag > env var > config.toml > remote settings > compiled default. `session_summary` resolves to None when unset (build_summary_client falls back to the session model); `image_description` unchanged (always Some, compiled default).
+    /// `web_fetch` resolves `GROK_WEB_FETCH_MODEL` > `[models] web_fetch` > `remote.web_fetch_model` > baked default; `""` or `"local"` explicitly forces `None` (local `reqwest`+`htmd`).
     /// `prompt_suggestion` resolves to a [`PromptSuggestModelPin`] instead of a model string. It has no CLI flag; the default and the catalog guard live at the consumer, `handle_suggest_prompt`.
     pub(crate) fn resolve(
         cli_web_search_model: Option<&str>,
@@ -558,10 +572,19 @@ impl ModelOverrideConfig {
         let parsed_models: crate::agent::config::ModelsConfig = models_table
             .and_then(|v| v.clone().try_into().ok())
             .unwrap_or_default();
+        let has_local_wf = models_table.and_then(|m| m.get("web_fetch")).is_some();
         let mut result = Self {
             web_search: parsed_models
                 .web_search
                 .unwrap_or_else(|| crate::models::default_web_search_model().to_owned()),
+            web_fetch: if has_local_wf {
+                parsed_models
+                    .web_fetch
+                    .as_deref()
+                    .and_then(parse_web_fetch_model_override)
+            } else {
+                crate::models::default_web_fetch_model().map(str::to_owned)
+            },
             session_summary: non_empty_model_override(parsed_models.session_summary.as_deref()),
             image_description: non_empty_model_override(parsed_models.image_description.as_deref()),
             prompt_suggestion: non_empty_model_override(parsed_models.prompt_suggestion.as_deref())
@@ -578,6 +601,9 @@ impl ModelOverrideConfig {
         if let Some(remote) = remote {
             if !has_local_ws && let Some(ref v) = remote.web_search_model {
                 result.web_search = v.clone();
+            }
+            if !has_local_wf && let Some(ref v) = remote.web_fetch_model {
+                result.web_fetch = parse_web_fetch_model_override(v);
             }
             if !has_local_ss {
                 result.session_summary =
@@ -598,6 +624,9 @@ impl ModelOverrideConfig {
             if !v.is_empty() {
                 result.web_search = v.to_owned();
             }
+        }
+        if let Ok(v) = std::env::var("GROK_WEB_FETCH_MODEL") {
+            result.web_fetch = parse_web_fetch_model_override(&v);
         }
         if let Ok(v) = std::env::var("GROK_SESSION_SUMMARY_MODEL") {
             result.session_summary = non_empty_model_override(Some(v.as_str()));

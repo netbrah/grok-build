@@ -436,6 +436,7 @@ mod tests {
                 prompt: "edit config.toml".into(),
                 description: "spawn".into(),
                 subagent_type: "general-purpose".into(),
+                subagent_type_specified: false,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -443,6 +444,7 @@ mod tests {
                 cwd: None,
                 model: None,
                 effort: None,
+                workspace: None,
                 task_id: None,
             })),
             AccessKind::Edit(p) if p == "task:general-purpose"

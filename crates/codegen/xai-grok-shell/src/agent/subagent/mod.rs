@@ -871,6 +871,7 @@ async fn read_parent_sampling_config(
                 top_p: cfg.top_p,
                 api_backend: cfg.api_backend,
                 auth_scheme,
+                uses_session_token: !strip_guard && ctx.sampling_config.uses_session_token,
                 request_compression: crate::util::config::request_compression_for_url(
                     &inherited_base_url,
                 ),

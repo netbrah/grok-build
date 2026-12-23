@@ -411,6 +411,13 @@ def test_c_role_pins():
         {"default": "m1", "web_search": "m1", "image_description": "m1"})
     check("pins keep the canonical order",
           list(pins) == ["default", "web_search", "image_description"])
+    pins_wf = gate.extract_role_pins(
+        {"default": "m1", "web_search": "m1", "web_fetch": "m1", "image_description": "m1"})
+    check("optional web_fetch pin keeps canonical order",
+          list(pins_wf) == ["default", "web_search", "web_fetch", "image_description"])
+    ok, bad = gate.check_role_pins({"default": "m1", "web_fetch": "ghost"}, {"m1"})
+    check("dangling web_fetch pin fails closed",
+          (not ok) and any("web_fetch" in b for b in bad), str(bad))
 
 
 def test_d_committed_artifacts():
@@ -926,8 +933,15 @@ def test_j_wire_cross_check():
         proc = run_case("claude-sonnet-5", "responses", "anthropic")
         check("claude-sonnet-5 responses exits 2 (claude* -> cc or messages)",
               proc.returncode == 2, f"rc={proc.returncode} err={proc.stderr}")
-        for mid, family in (("gemini-3.5-flash", "google"), ("glm-5.2", "glm"),
-                            ("qwen3.8-27b", "qwen")):
+        for wire in ("chat_completions", "generate_content", "interactions"):
+            proc = run_case("gemini-3.8-flash", wire, "google")
+            check(f"gemini-3.8-flash {wire} passes (google family)",
+                  proc.returncode == 0, proc.stderr)
+        for wire in ("responses", "messages"):
+            proc = run_case("gemini-3.8-flash", wire, "google")
+            check(f"gemini-3.8-flash {wire} exits 2 (google -> cc/generate_content/interactions)",
+                  proc.returncode == 2, f"rc={proc.returncode} err={proc.stderr}")
+        for mid, family in (("glm-5.2", "glm"), ("qwen3.8-27b", "qwen")):
             proc = run_case(mid, "responses", family)
             check(f"{mid} responses passes (Other-slug exemption)",
                   proc.returncode == 0, proc.stderr)
