@@ -70,6 +70,7 @@ pub enum ActionId {
     ExpandAllThinking,
     ToggleRaw,
     ToggleMouseCapture,
+    CopyMode,
 
     // Agent
     NextModel,
@@ -597,6 +598,32 @@ mod tests {
         assert!(!ActionRegistry::interjection_possible(false, true));
         assert!(!ActionRegistry::interjection_possible(true, false));
         assert!(ActionRegistry::interjection_possible(true, true));
+    }
+
+    #[test]
+    fn copy_mode_is_global_on_ctrl_slash_with_its_legacy_aliases() {
+        for mode in [
+            crate::app::ScreenMode::Fullscreen,
+            crate::app::ScreenMode::Inline,
+            crate::app::ScreenMode::Minimal,
+        ] {
+            let registry = ActionRegistry::defaults_for(mode);
+            for (code, mods) in [
+                (KeyCode::Char('/'), KeyModifiers::CONTROL),
+                (KeyCode::Char('_'), KeyModifiers::CONTROL),
+                (
+                    KeyCode::Char('_'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ),
+                (KeyCode::Char('7'), KeyModifiers::CONTROL),
+            ] {
+                assert_eq!(
+                    registry.lookup(&KeyEvent::new(code, mods), When::Always),
+                    Some(ActionId::CopyMode),
+                    "{mode:?} {code:?} {mods:?}"
+                );
+            }
+        }
     }
 
     #[test]

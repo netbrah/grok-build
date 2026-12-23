@@ -330,12 +330,12 @@ impl ClipboardFeedback {
             Self::CopiedOscContainer => "Copied via OSC 52 from the container.",
             Self::CopiedOscRemote => "Copied via OSC 52.",
             Self::UnverifiedOscRemote | Self::UnverifiedOscContainer => {
-                "Copy sent. If paste fails, use grok wrap or /minimal."
+                "May not be on your clipboard. Press Ctrl+/ for copy mode."
             }
             Self::VsCodeSshNonAscii => {
                 "Copied. VS Code over SSH may garble non-ASCII; use /minimal if needed."
             }
-            Self::FailedRemote | Self::Failed => "Copy failed. Try /doctor or /minimal.",
+            Self::FailedRemote | Self::Failed => "Copy failed. Press Ctrl+/ for copy mode.",
         }
     }
 
@@ -346,7 +346,9 @@ impl ClipboardFeedback {
             Self::CopiedTmux => "Copied to tmux buffer, paste with prefix + ]",
             Self::CopiedOscContainer => "Copied via OSC 52 from the container",
             Self::CopiedOscRemote => "Copied via OSC 52",
-            Self::UnverifiedOscRemote | Self::UnverifiedOscContainer => "Copy sent",
+            Self::UnverifiedOscRemote | Self::UnverifiedOscContainer => {
+                "May not be on your clipboard"
+            }
             Self::VsCodeSshNonAscii => "Copied",
             Self::FailedRemote | Self::Failed => "Copy failed",
         }
@@ -442,19 +444,32 @@ impl CopyDelivery {
         use std::borrow::Cow;
         match self {
             Self::Clipboard { result, file } => match (result.delivery, file) {
-                (ClipboardDelivery::Unverified, Some(path)) => Cow::Owned(format!(
-                    "{}, saved to {}",
-                    result.message_lead,
-                    display_copy_path(path)
-                )),
+                (ClipboardDelivery::Unverified, Some(path)) => {
+                    with_saved_suffix(result.message, path)
+                }
                 _ => Cow::Borrowed(result.message),
             },
-            Self::File { path } => Cow::Owned(format!(
-                "Clipboard unreachable: wrote {}",
-                display_copy_path(path)
-            )),
+            Self::File { path } => with_saved_suffix(CLIPBOARD_UNREACHABLE_MESSAGE, path),
             Self::Failed { clipboard, .. } => Cow::Borrowed(clipboard.message),
         }
+    }
+
+    /// [`Self::toast_message`] for the current screen: where copy mode cannot open (inline, minimal), a copy-mode
+    /// toast is its lead sentence alone, with no key hint and no saved-to suffix.
+    pub fn toast_message_where(&self, copy_mode_available: bool) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
+        let full = self.toast_message();
+        if copy_mode_available || !full.contains(COPY_MODE_HINT) {
+            return full;
+        }
+        let lead = match self {
+            Self::Clipboard { result, .. }
+            | Self::Failed {
+                clipboard: result, ..
+            } => result.message_lead,
+            Self::File { .. } => "Couldn't reach your clipboard",
+        };
+        Cow::Owned(format!("{lead}."))
     }
 
     /// Toast duration in ticks for [`Self::toast_message`].
@@ -464,6 +479,29 @@ impl CopyDelivery {
             Self::File { .. } => 120,
             Self::Failed { clipboard, .. } => clipboard.ticks,
         }
+    }
+}
+
+/// The key hint every copy-mode toast ends with (before any saved-to suffix).
+pub const COPY_MODE_HINT: &str = "Press Ctrl+/ for copy mode.";
+
+/// Toast for a copy that only reached the backup file.
+const CLIPBOARD_UNREACHABLE_MESSAGE: &str =
+    "Couldn't reach your clipboard. Press Ctrl+/ for copy mode.";
+
+/// Longest copy toast that still carries the saved-to suffix; the key hint itself is never cut.
+const COPY_TOAST_MAX_CHARS: usize = 72;
+
+/// `message` plus ` Saved to <path>` when the whole line stays within [`COPY_TOAST_MAX_CHARS`].
+fn with_saved_suffix(
+    message: &'static str,
+    path: &std::path::Path,
+) -> std::borrow::Cow<'static, str> {
+    let full = format!("{message} Saved to {}", display_copy_path(path));
+    if full.chars().count() <= COPY_TOAST_MAX_CHARS {
+        std::borrow::Cow::Owned(full)
+    } else {
+        std::borrow::Cow::Borrowed(message)
     }
 }
 
@@ -2266,14 +2304,14 @@ mod tests {
             (
                 ClipboardFeedback::UnverifiedOscRemote,
                 ClipboardDelivery::Unverified,
-                "Copy sent. If paste fails, use grok wrap or /minimal.",
+                "May not be on your clipboard. Press Ctrl+/ for copy mode.",
                 "unverified_osc_remote",
                 120,
             ),
             (
                 ClipboardFeedback::UnverifiedOscContainer,
                 ClipboardDelivery::Unverified,
-                "Copy sent. If paste fails, use grok wrap or /minimal.",
+                "May not be on your clipboard. Press Ctrl+/ for copy mode.",
                 "unverified_osc_container",
                 120,
             ),
@@ -2287,14 +2325,14 @@ mod tests {
             (
                 ClipboardFeedback::FailedRemote,
                 ClipboardDelivery::Failed,
-                "Copy failed. Try /doctor or /minimal.",
+                "Copy failed. Press Ctrl+/ for copy mode.",
                 "failed_remote",
                 120,
             ),
             (
                 ClipboardFeedback::Failed,
                 ClipboardDelivery::Failed,
-                "Copy failed. Try /doctor or /minimal.",
+                "Copy failed. Press Ctrl+/ for copy mode.",
                 "failed",
                 120,
             ),
@@ -2514,9 +2552,10 @@ mod tests {
             result: ClipboardFeedback::UnverifiedOscRemote.to_result(),
             file: Some(path.clone()),
         };
+        // The saved-to suffix would push the line past 72 characters, so only the key hint shows
         assert_eq!(
             unverified.toast_message(),
-            "Copy sent, saved to /tmp/grok-1/last-copy.txt"
+            "May not be on your clipboard. Press Ctrl+/ for copy mode."
         );
         assert_eq!(unverified.toast_ticks(), 120);
 
@@ -2532,7 +2571,7 @@ mod tests {
         let file_only = CopyDelivery::File { path };
         assert_eq!(
             file_only.toast_message(),
-            "Clipboard unreachable: wrote /tmp/grok-1/last-copy.txt"
+            "Couldn't reach your clipboard. Press Ctrl+/ for copy mode."
         );
         assert_eq!(file_only.toast_ticks(), 120);
 
@@ -2542,6 +2581,96 @@ mod tests {
         };
         assert_eq!(failed.toast_message(), ClipboardFeedback::Failed.message());
         assert_eq!(failed.toast_ticks(), 120);
+    }
+
+    /// Copy-mode toasts stay within 72 characters with the abbreviated default path, and never cut the key hint.
+    #[test]
+    fn copy_mode_toasts_fit_72_chars_with_the_abbreviated_default_path() {
+        let default_path =
+            std::path::PathBuf::from(shellexpand::tilde("~/.grok/last-copy.txt").as_ref());
+        let toasts = [
+            CopyDelivery::Clipboard {
+                result: ClipboardFeedback::UnverifiedOscRemote.to_result(),
+                file: Some(default_path.clone()),
+            },
+            CopyDelivery::Clipboard {
+                result: ClipboardFeedback::UnverifiedOscContainer.to_result(),
+                file: Some(default_path.clone()),
+            },
+            CopyDelivery::File {
+                path: default_path.clone(),
+            },
+            CopyDelivery::Failed {
+                clipboard: ClipboardFeedback::FailedRemote.to_result(),
+                file_error: std::io::Error::other("nope"),
+            },
+            CopyDelivery::Failed {
+                clipboard: ClipboardFeedback::Failed.to_result(),
+                file_error: std::io::Error::other("nope"),
+            },
+        ];
+        for toast in &toasts {
+            let message = toast.toast_message();
+            assert!(
+                message.chars().count() <= 72,
+                "{message:?} is {} chars",
+                message.chars().count()
+            );
+            assert!(
+                message.contains("Press Ctrl+/ for copy mode."),
+                "key hint kept whole: {message:?}"
+            );
+            assert!(!message.contains("/minimal"), "{message:?}");
+            assert!(!message.contains("Ctrl+R"), "{message:?}");
+        }
+
+        // A path short enough to fit is appended after the hint.
+        let short = CopyDelivery::File {
+            path: std::path::PathBuf::from("/c"),
+        };
+        assert_eq!(
+            short.toast_message(),
+            "Couldn't reach your clipboard. Press Ctrl+/ for copy mode. Saved to /c"
+        );
+    }
+
+    /// Outside the full-screen view Ctrl+/ does nothing, so the copy toasts show the lead sentence alone.
+    #[test]
+    fn copy_mode_hint_shows_only_where_copy_mode_can_open() {
+        let path = std::path::PathBuf::from("/c");
+        let unverified = CopyDelivery::Clipboard {
+            result: ClipboardFeedback::UnverifiedOscRemote.to_result(),
+            file: Some(path.clone()),
+        };
+        let file_only = CopyDelivery::File { path: path.clone() };
+        let failed = CopyDelivery::Failed {
+            clipboard: ClipboardFeedback::FailedRemote.to_result(),
+            file_error: std::io::Error::other("nope"),
+        };
+        assert_eq!(
+            unverified.toast_message_where(true),
+            unverified.toast_message()
+        );
+        assert_eq!(
+            unverified.toast_message_where(false),
+            "May not be on your clipboard."
+        );
+        assert_eq!(
+            file_only.toast_message_where(false),
+            "Couldn't reach your clipboard."
+        );
+        assert_eq!(failed.toast_message_where(false), "Copy failed.");
+        for toast in [&unverified, &file_only, &failed] {
+            assert!(
+                !toast.toast_message_where(false).contains("Ctrl+/"),
+                "no hint where copy mode cannot open"
+            );
+        }
+        let confirmed = CopyDelivery::Clipboard {
+            result: ClipboardFeedback::Copied.to_result(),
+            file: Some(path),
+        };
+        assert_eq!(confirmed.toast_message_where(false), "Copied!");
     }
 
     /// Unverified OSC still composes as clipboard delivery (not file fallback).

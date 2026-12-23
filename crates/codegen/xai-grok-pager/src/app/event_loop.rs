@@ -376,6 +376,77 @@ pub(crate) fn seed_consent_state_from_gate(
         minimal: app.screen_mode.is_minimal(),
     });
 }
+#[cfg(test)]
+pub(super) mod park_request_counter {
+    //! Tests: how many park requests a registered `input_paused` flag has seen, counted where the request is made, so a
+    //! fake reader need not sample the flag and cannot miss a request.
+    //!
+    //! A flag is counted only while a test holds its [`Registration`]. The entry is keyed by the flag's address and by
+    //! an id from a counter that never repeats, and it is removed when the registration drops. A later flag at the same
+    //! address is therefore not registered, or registered under a new id, and never inherits an old count.
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{LazyLock, Mutex};
+
+    /// (address, id, count) of each registered flag.
+    static COUNTS: LazyLock<Mutex<Vec<(usize, usize, usize)>>> =
+        LazyLock::new(|| Mutex::new(Vec::new()));
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+    fn address(input_paused: &AtomicBool) -> usize {
+        std::ptr::from_ref(input_paused) as usize
+    }
+
+    /// Counts park requests on one flag until dropped. Declare it after the flag, so it drops first.
+    pub(in crate::app) struct Registration<'a> {
+        input_paused: &'a AtomicBool,
+        id: usize,
+    }
+
+    pub(in crate::app) fn register(input_paused: &AtomicBool) -> Registration<'_> {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let address = address(input_paused);
+        counts.retain(|(a, _, _)| *a != address);
+        counts.push((address, id, 0));
+        Registration { input_paused, id }
+    }
+
+    impl Registration<'_> {
+        pub(in crate::app) fn count(&self) -> usize {
+            let counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            counts
+                .iter()
+                .find(|(_, id, _)| *id == self.id)
+                .map_or(0, |(_, _, n)| *n)
+        }
+    }
+
+    impl Drop for Registration<'_> {
+        fn drop(&mut self) {
+            let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            counts.retain(|(_, id, _)| *id != self.id);
+        }
+    }
+
+    /// The count of the registration on this flag, or 0 if it has none.
+    pub(in crate::app) fn count(input_paused: &AtomicBool) -> usize {
+        let counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let address = address(input_paused);
+        counts
+            .iter()
+            .find(|(a, _, _)| *a == address)
+            .map_or(0, |(_, _, n)| *n)
+    }
+
+    /// Counts a request only for a flag that is registered now.
+    pub(in crate::app) fn record(input_paused: &AtomicBool) {
+        let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let address = address(input_paused);
+        if let Some((_, _, n)) = counts.iter_mut().find(|(a, _, _)| *a == address) {
+            *n += 1;
+        }
+    }
+}
 /// Pause terminal input and wait up to `timeout` for the reader to acknowledge.
 /// Returns with the pause still asserted; the handoff owner resumes the reader.
 pub(super) fn park_input_reader(
@@ -384,6 +455,8 @@ pub(super) fn park_input_reader(
     timeout: Duration,
 ) -> bool {
     use std::sync::atomic::Ordering;
+    #[cfg(test)]
+    park_request_counter::record(input_paused);
     reader_parked.store(false, Ordering::Release);
     input_paused.store(true, Ordering::Release);
     let deadline = std::time::Instant::now() + timeout;
@@ -426,9 +499,10 @@ fn suspend_for_child(
             return Err(error);
         }
     }
+    // The tty-fd probe, never a crossterm cursor query: a reply copy mode left queued would be read as the cursor.
     let pre_cursor = screen_mode
         .is_minimal()
-        .then(|| crossterm::cursor::position().ok())
+        .then(|| crate::app::copy_mode::read_cursor_position_on_tty(terminal))
         .flatten();
     let kitty_pushed = crate::app::kitty_flags_pushed();
     let mouse_captured = crate::app::MOUSE_CAPTURE_ENABLED.load(Ordering::Acquire);
@@ -475,7 +549,7 @@ fn suspend_for_child(
         let _ = crossterm::event::read();
     }
     let moved_cursor = pre_cursor.and_then(|pre| {
-        let post = crossterm::cursor::position().ok()?;
+        let post = crate::app::copy_mode::read_cursor_position_on_tty(terminal)?;
         (post != pre).then_some(post)
     });
     while input_rx.try_recv().is_ok() {}
@@ -618,6 +692,10 @@ impl Presenter {
         self.draw_scheduled_at = None;
     }
     fn present_if_dirty(&mut self, app: &mut AppView, terminal: &mut PagerTerminal) {
+        // Copy mode owns the main screen: stay dirty and draw on return.
+        if app.copy_mode.is_some() {
+            return;
+        }
         let sync = terminal.backend_mut().writer_mut().writer_sync().clone();
         let queued_before = sync.queued();
         let drew = self.try_present(
@@ -769,6 +847,10 @@ fn run_pending_suspends(
     suspend_retry_after: &mut Option<Instant>,
     suspend_wait_reports: &mut SuspendWaitReports,
 ) -> anyhow::Result<()> {
+    // A suspend never starts from copy mode; it waits for the key that brings the full-screen view back.
+    if app.copy_mode.is_some() {
+        return Ok(());
+    }
     let editor_pending = app.pending_editor.is_some();
     let pager_pending = app.pending_pager_path.is_some();
     suspend_wait_reports.reset_missing(editor_pending, pager_pending);
@@ -906,6 +988,32 @@ fn run_pending_suspends(
     }
     Ok(())
 }
+/// Consume a pending copy-mode entry from the full-screen view.
+fn run_pending_copy_mode(
+    app: &mut AppView,
+    terminal: &mut PagerTerminal,
+    input_paused: &std::sync::atomic::AtomicBool,
+    reader_parked: &std::sync::atomic::AtomicBool,
+    input_replay: &tokio::sync::mpsc::WeakUnboundedSender<TimedInputEvent>,
+) {
+    if !std::mem::take(&mut app.pending_copy_mode) {
+        return;
+    }
+    if let Err(reason) = super::copy_mode::enter(
+        app,
+        terminal,
+        input_paused,
+        reader_parked,
+        Some(input_replay),
+    ) {
+        tracing::warn!(%reason, "copy mode: entry aborted");
+        if let ActiveView::Agent(id) = app.active_view
+            && let Some(agent) = app.agents.get_mut(&id)
+        {
+            agent.show_toast("Couldn't open copy mode. Nothing changed.");
+        }
+    }
+}
 /// Consume a pending in-process switch between `/minimal` and `/fullscreen`.
 /// Returns `true` when the caller must quit (exec fallback armed on `app.relaunch`).
 #[allow(clippy::too_many_arguments)]
@@ -916,12 +1024,16 @@ fn run_pending_mode_switch(
     input_paused: &std::sync::atomic::AtomicBool,
     reader_parked: &std::sync::atomic::AtomicBool,
     input_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TimedInputEvent>,
+    input_replay: &tokio::sync::mpsc::WeakUnboundedSender<TimedInputEvent>,
     presenter: &mut Presenter,
     tasks: &mut JoinSet<TaskResult>,
     progress_tx: &tokio::sync::mpsc::UnboundedSender<effects::RestoreProgressMsg>,
     status_line_refresh_interval: &mut Option<Duration>,
     status_line_refresh_at: &mut Option<Instant>,
 ) -> bool {
+    if app.copy_mode.is_some() {
+        return false;
+    }
     let Some(target) = app.pending_screen_mode_switch.take() else {
         return false;
     };
@@ -937,6 +1049,7 @@ fn run_pending_mode_switch(
         input_paused,
         reader_parked,
         input_rx,
+        Some(input_replay),
     ) {
         crate::app::mode_switch::ModeSwitchOutcome::Switched => {
             crate::app::mode_switch::reseed_screen_mode(app, target);
@@ -1637,6 +1750,8 @@ pub(crate) async fn run(
     let live_input_started_at = std::time::Instant::now();
     let input_paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader_parked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Copy mode hands back keys it read while the reader was parked; a weak handle leaves the channel's close to the reader.
+    let input_replay = input_tx.downgrade();
     *reader_thread = ReaderThread::spawn(input_tx, input_paused.clone(), reader_parked.clone());
     let mut acp_rx = connection.rx;
     let connection_cancel = connection.cancel;
@@ -1928,6 +2043,7 @@ pub(crate) async fn run(
             &input_paused,
             &reader_parked,
             &mut input_rx,
+            &input_replay,
             &mut presenter,
             &mut tasks,
             &progress_tx,
@@ -1936,6 +2052,13 @@ pub(crate) async fn run(
         ) {
             break;
         }
+        run_pending_copy_mode(
+            &mut app,
+            terminal,
+            &input_paused,
+            &reader_parked,
+            &input_replay,
+        );
         if let VoiceState::ColdStart { hold, target } = app.voice_state {
             if app.voice_cmd_tx.is_none() && app.voice_can_start_pipeline() {
                 let stt_routes = crate::voice::build_stt_routes(voice_auth_factory.clone());
@@ -2411,11 +2534,38 @@ pub(crate) async fn run(
                 let waited =
                     super::event_loop_stall::input_wait(ev.arrived_at, handled_at, loop_entry);
                 let stall_activity = super::event_loop_stall::StallActivity::read();
-                let result = drain_and_process(
-                    ev, &mut input_rx, &mut app, &mut tasks, &progress_tx,
-                    &mut csi_filter, &mut x10_filter, &mut xt_filter,
-                    live_input_started_at,
-                ).await;
+                let mut raw_events = vec![ev];
+                drain_immediate(&mut raw_events, &mut input_rx);
+                raw_events = super::copy_mode::apply_exit_fence(&mut app, raw_events);
+                if app.copy_mode.is_some() {
+                    raw_events = match app.copy_mode.as_mut().and_then(|s| s.on_batch(raw_events)) {
+                        None => Vec::new(),
+                        Some(replay) => {
+                            let replay = super::copy_mode::exit(
+                                &mut app, terminal, &input_paused, &reader_parked,
+                                &mut input_rx, replay,
+                            );
+                            // Back on the alt screen: clear, reset the image trackers, repaint everything.
+                            presenter.request(true);
+                            replay
+                        }
+                    };
+                }
+                let result = if raw_events.is_empty() {
+                    DrainResult {
+                        needs_draw: false,
+                        should_quit: false,
+                        resize_only: false,
+                        force_repaint: false,
+                        handled: 0,
+                    }
+                } else {
+                    process_input_batch(
+                        raw_events, &mut input_rx, &mut app, &mut tasks, &progress_tx,
+                        &mut csi_filter, &mut x10_filter, &mut xt_filter,
+                        live_input_started_at,
+                    ).await
+                };
                 if let Some(window) =
                     stall_rollup.observe(waited, stall_activity, result.handled, handled_at)
                 {
@@ -3197,8 +3347,38 @@ fn normalize_input_event(
 /// Process a terminal event, then drain any buffered events before returning.
 /// Without draining, each event triggers a separate `draw()` call.
 /// Before processing, [`coalesce_rapid_keys`] fixes paste on terminals without bracketed paste (e.g. Windows PowerShell).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn drain_and_process(
     first: TimedInputEvent,
+    input_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TimedInputEvent>,
+    app: &mut AppView,
+    tasks: &mut JoinSet<TaskResult>,
+    progress_tx: &tokio::sync::mpsc::UnboundedSender<effects::RestoreProgressMsg>,
+    csi_filter: &mut super::csi_filter::CsiFragmentFilter,
+    x10_filter: &mut super::x10_filter::X10ReassemblyFilter,
+    xt_filter: &mut super::xt_filter::XtversionFilter,
+    live_input_started_at: std::time::Instant,
+) -> DrainResult {
+    let mut raw_events = vec![first];
+    drain_immediate(&mut raw_events, input_rx);
+    process_input_batch(
+        raw_events,
+        input_rx,
+        app,
+        tasks,
+        progress_tx,
+        csi_filter,
+        x10_filter,
+        xt_filter,
+        live_input_started_at,
+    )
+    .await
+}
+/// Process one batch of already-read terminal events (the first event plus everything immediately buffered behind it).
+#[allow(clippy::too_many_arguments)]
+async fn process_input_batch(
+    mut raw_events: Vec<TimedInputEvent>,
     input_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TimedInputEvent>,
     app: &mut AppView,
     tasks: &mut JoinSet<TaskResult>,
@@ -3212,8 +3392,6 @@ async fn drain_and_process(
     let mut had_resize = false;
     let mut had_non_resize_change = false;
     let mut force_repaint = false;
-    let mut raw_events = vec![first];
-    drain_immediate(&mut raw_events, input_rx);
     let live_start = raw_events.partition_point(|event| event.arrived_at < live_input_started_at);
     let mut live_events = raw_events.split_off(live_start);
     let startup_events = raw_events;
@@ -5335,6 +5513,103 @@ mod tests {
             }
         );
         assert!(presenter.blocked_report_deadline().is_some());
+    }
+    #[test]
+    fn entry_failure_toast_says_nothing_changed() {
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        app.screen_mode = crate::app::ScreenMode::Fullscreen;
+        app.active_view = crate::app::app_view::ActiveView::Agent(crate::app::agent::AgentId(0));
+        app.pending_copy_mode = true;
+        let (mut terminal, _frames) = crate::test_util::test_terminal();
+        // No reader acknowledges the park, so entry fails.
+        let paused = std::sync::atomic::AtomicBool::new(false);
+        let parked = std::sync::atomic::AtomicBool::new(false);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        run_pending_copy_mode(&mut app, &mut terminal, &paused, &parked, &tx.downgrade());
+        assert!(app.copy_mode.is_none());
+        let toast = app
+            .agents
+            .get(&crate::app::agent::AgentId(0))
+            .and_then(|a| a.toast.as_ref().map(|(m, _)| m.clone()));
+        assert_eq!(
+            toast.as_deref(),
+            Some("Couldn't open copy mode. Nothing changed.")
+        );
+    }
+    #[test]
+    fn suspend_and_mode_switch_requests_wait_while_copy_mode_is_out() {
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        app.screen_mode = crate::app::ScreenMode::Fullscreen;
+        app.copy_mode = Some(crate::app::copy_mode::CopyModeSession::new(true, false));
+        app.pending_pager_path = Some(std::path::PathBuf::from("transcript.md"));
+        app.pending_screen_mode_switch = Some(crate::app::ScreenMode::Minimal);
+        let (mut terminal, _frames) = crate::test_util::test_terminal();
+        let paused = std::sync::atomic::AtomicBool::new(false);
+        let parked = std::sync::atomic::AtomicBool::new(false);
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut presenter = Presenter::new();
+        let mut retry_after = None;
+        let mut reports = SuspendWaitReports::default();
+        run_pending_suspends(
+            &mut app,
+            &mut terminal,
+            &paused,
+            &parked,
+            &mut rx,
+            &mut presenter,
+            &mut retry_after,
+            &mut reports,
+        )
+        .expect("suspend check");
+        assert!(
+            app.pending_pager_path.is_some(),
+            "the suspend waits for the key that leaves copy mode"
+        );
+        assert!(app.copy_mode.is_some(), "still in copy mode");
+
+        let mut tasks = JoinSet::new();
+        let (progress_tx, _progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut refresh_interval = None;
+        let mut refresh_at = None;
+        let quit = run_pending_mode_switch(
+            &mut app,
+            &mut terminal,
+            8,
+            &paused,
+            &parked,
+            &mut rx,
+            &tokio::sync::mpsc::unbounded_channel::<TimedInputEvent>().0.downgrade(),
+            &mut presenter,
+            &mut tasks,
+            &progress_tx,
+            &mut refresh_interval,
+            &mut refresh_at,
+        );
+        assert!(!quit);
+        assert_eq!(
+            app.pending_screen_mode_switch,
+            Some(crate::app::ScreenMode::Minimal),
+            "the mode switch waits for the key that leaves copy mode"
+        );
+        assert!(app.copy_mode.is_some(), "still in copy mode");
+        assert_eq!(app.screen_mode, crate::app::ScreenMode::Fullscreen);
+    }
+    #[test]
+    fn presenter_draws_nothing_while_copy_mode_is_out() {
+        let mut app = crate::app::app_view::tests::test_app_with_agent();
+        app.copy_mode = Some(crate::app::copy_mode::CopyModeSession::new(true, false));
+        let (mut terminal, frames) = crate::test_util::test_terminal();
+        let mut presenter = Presenter::new();
+        presenter.request_presentation(&mut app, &mut terminal, true);
+        assert!(
+            presenter.dirty,
+            "the frame stays pending until copy mode ends"
+        );
+        assert!(presenter.force_full_repaint, "the forced repaint survives");
+        assert!(
+            frames.try_recv().is_err(),
+            "nothing reaches the main screen"
+        );
     }
     /// A caught-up writer must not arm the blocked-writer report.
     #[test]

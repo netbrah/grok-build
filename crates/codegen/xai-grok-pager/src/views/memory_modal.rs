@@ -550,7 +550,9 @@ impl MemoryModalState {
     /// painted under the modal).
     pub fn report_copy(&mut self, delivery: &crate::clipboard::CopyDelivery) {
         self.status = Some(MemoryStatusLine {
-            text: delivery.toast_message().into_owned(),
+            text: delivery
+                .toast_message_where(crate::app::current_screen_mode().is_fullscreen())
+                .into_owned(),
             is_error: !delivery.success(),
             ticks_remaining: Some(delivery.toast_ticks()),
         });
@@ -2267,11 +2269,11 @@ mod tests {
         });
         let status = state.status.clone().expect("status line set");
         assert!(
-            status.text.starts_with("Clipboard unreachable"),
+            status.text.starts_with("Couldn't reach your clipboard"),
             "{status:?}"
         );
         assert!(!status.is_error);
-        assert!(render_full(&mut state).contains("Clipboard unreachable"));
+        assert!(render_full(&mut state).contains("Couldn't reach your clipboard"));
         // Copy messages expire like a toast; other status text does not tick.
         let ticks = status.ticks_remaining.expect("copy message is transient");
         for _ in 0..ticks {

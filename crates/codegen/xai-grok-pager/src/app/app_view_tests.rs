@@ -281,6 +281,9 @@ pub(crate) fn test_app() -> AppView {
         welcome_doc_viewer: None,
         screen_mode: ScreenMode::Inline,
         pending_screen_mode_switch: None,
+        pending_copy_mode: false,
+        copy_mode: None,
+        copy_exit_fence: None,
         pending_effects: Vec::new(),
         pending_editor: None,
         pending_pager_path: None,
@@ -8196,4 +8199,46 @@ fn popup_dashboard_button_dismisses_the_popup_not_the_dashboard() {
         matches!(app.active_view, ActiveView::AgentDashboard),
         "the dashboard itself stays open"
     );
+}
+
+#[test]
+fn ctrl_slash_on_the_prompt_enters_copy_mode() {
+    for (code, mods) in [
+        (KeyCode::Char('/'), KeyModifiers::CONTROL),
+        (KeyCode::Char('7'), KeyModifiers::CONTROL),
+    ] {
+        let mut app = test_app_with_agent();
+        app.screen_mode = ScreenMode::Fullscreen;
+        app.registry = ActionRegistry::defaults_for(ScreenMode::Fullscreen);
+        let id = super::super::agent::AgentId(0);
+        if let Some(agent) = app.agents.get_mut(&id) {
+            agent.active_pane = crate::views::agent::ActivePane::Prompt;
+        }
+        let out = app.handle_input(&key_event(code, mods));
+        assert!(
+            matches!(out, InputOutcome::Action(Action::EnterCopyMode)),
+            "{code:?} must enter copy mode, got {out:?}"
+        );
+    }
+}
+#[test]
+fn copy_mode_action_arms_the_event_loop_only_from_fullscreen() {
+    let mut full = test_app_with_agent();
+    full.screen_mode = ScreenMode::Fullscreen;
+    let _ = crate::app::dispatch::dispatch(Action::EnterCopyMode, &mut full);
+    assert!(full.pending_copy_mode, "fullscreen arms copy mode");
+
+    let mut minimal = test_app_with_agent();
+    minimal.screen_mode = ScreenMode::Minimal;
+    let _ = crate::app::dispatch::dispatch(Action::EnterCopyMode, &mut minimal);
+    assert!(
+        !minimal.pending_copy_mode,
+        "minimal already prints to scrollback"
+    );
+
+    let mut already = test_app_with_agent();
+    already.screen_mode = ScreenMode::Fullscreen;
+    already.copy_mode = Some(crate::app::copy_mode::CopyModeSession::new(true, false));
+    let _ = crate::app::dispatch::dispatch(Action::EnterCopyMode, &mut already);
+    assert!(!already.pending_copy_mode, "no re-entry while out");
 }

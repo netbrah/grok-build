@@ -57,7 +57,11 @@ impl DashboardState {
     /// The feedback slot is the dashboard's only toast surface.
     fn copy_usage_modal_text(&mut self, text: &str) {
         let delivery = crate::clipboard::copy_text_or_file(text);
-        self.error_toast = Some(delivery.toast_message().into_owned());
+        self.error_toast = Some(
+            delivery
+                .toast_message_where(crate::app::current_screen_mode().is_fullscreen())
+                .into_owned(),
+        );
     }
 }
 

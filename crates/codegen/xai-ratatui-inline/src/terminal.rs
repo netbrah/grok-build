@@ -169,6 +169,9 @@ where
     last_known_cursor_pos: Position,
     /// Decides where an inline resize finds the previous viewport top relative to the cursor.
     width_shrink: WidthShrink,
+    /// Set once a cursor query's reply may still arrive late: a later query could take that reply for the cursor, so
+    /// inline viewports anchor on the bottom row instead of asking (see [`compute_inline_size`]).
+    cursor_queries_forbidden: bool,
     /// Number of frames rendered up until current time.
     frame_count: usize,
     /// Per-cell hyperlink id layer (`0` = no link), one per entry in `buffers`
@@ -281,7 +284,7 @@ where
         let (viewport_area, cursor_pos) = match options.viewport {
             Viewport::Fullscreen => (area, Position::ORIGIN),
             Viewport::Inline(height) => {
-                compute_inline_size(&mut backend, height, area.as_size(), 0)?
+                compute_inline_size(&mut backend, height, area.as_size(), 0, false)?
             }
             Viewport::Fixed(area) => (area, area.as_position()),
         };
@@ -296,6 +299,7 @@ where
             last_known_area: area,
             last_known_cursor_pos: cursor_pos,
             width_shrink: WidthShrink::default(),
+            cursor_queries_forbidden: false,
             frame_count: 0,
             link_ids: [vec![0; link_len], vec![0; link_len]],
             link_tables: [Vec::new(), Vec::new()],
@@ -454,6 +458,7 @@ where
                     self.viewport_area.height,
                     area.as_size(),
                     offset_in_previous_viewport,
+                    self.cursor_queries_forbidden,
                 )?
                 .0
             }
@@ -571,6 +576,11 @@ where
     ///
     /// This is the position of the cursor after the last draw call.
     pub fn get_cursor_position(&mut self) -> io::Result<Position> {
+        if self.cursor_queries_forbidden {
+            return Err(io::Error::other(
+                "cursor queries are forbidden: an earlier reply may still arrive",
+            ));
+        }
         self.backend.get_cursor_position()
     }
 
@@ -1198,8 +1208,26 @@ fn compute_inline_size<B: Backend>(
     height: u16,
     size: Size,
     offset_in_previous_viewport: u16,
+    cursor_queries_forbidden: bool,
 ) -> io::Result<(Rect, Position)> {
-    let pos = backend.get_cursor_position()?;
+    // The bottom row: after appending the viewport's height in newlines from the real cursor, the viewport sits on the
+    // last rows, so its top is never above the real cursor row.
+    let pos = if cursor_queries_forbidden {
+        Position::new(0, size.height.saturating_sub(1))
+    } else {
+        backend.get_cursor_position()?
+    };
+    inline_area_at(backend, height, size, offset_in_previous_viewport, pos)
+}
+
+/// [`compute_inline_size`] for a cursor position the caller already knows.
+fn inline_area_at<B: Backend>(
+    backend: &mut B,
+    height: u16,
+    size: Size,
+    offset_in_previous_viewport: u16,
+    pos: Position,
+) -> io::Result<(Rect, Position)> {
     let mut row = pos.y;
 
     let max_height = size.height.min(height);
@@ -1276,6 +1304,26 @@ impl<B: Backend> Terminal<B> {
     /// Switch the viewport kind in place, keeping the backend alive. `Viewport::Inline` issues a cursor-position query
     /// (caller must be the only stdin reader), and both buffers reset — follow with a full redraw.
     pub fn set_viewport(&mut self, viewport: Viewport) -> io::Result<()> {
+        self.switch_viewport(viewport, None)
+    }
+
+    /// [`Self::set_viewport`] to `Viewport::Inline(height)` anchored on a cursor position the caller already read, so no
+    /// cursor query is written (and none can read an older query's late reply).
+    pub fn set_inline_viewport_at(&mut self, height: u16, cursor: Position) -> io::Result<()> {
+        self.switch_viewport(Viewport::Inline(height), Some(cursor))
+    }
+
+    /// From now on, never ask the backend for the cursor: inline viewports (switches and resizes) anchor on the bottom row.
+    pub fn forbid_cursor_queries(&mut self) {
+        self.cursor_queries_forbidden = true;
+    }
+
+    /// Whether [`Self::forbid_cursor_queries`] was called.
+    pub fn cursor_queries_forbidden(&self) -> bool {
+        self.cursor_queries_forbidden
+    }
+
+    fn switch_viewport(&mut self, viewport: Viewport, cursor: Option<Position>) -> io::Result<()> {
         let area = match viewport {
             Viewport::Fullscreen | Viewport::Inline(_) => {
                 Rect::from((Position::ORIGIN, self.backend.size()?))
@@ -1284,9 +1332,16 @@ impl<B: Backend> Terminal<B> {
         };
         let (viewport_area, cursor_pos) = match viewport {
             Viewport::Fullscreen => (area, Position::ORIGIN),
-            Viewport::Inline(height) => {
-                compute_inline_size(&mut self.backend, height, area.as_size(), 0)?
-            }
+            Viewport::Inline(height) => match cursor {
+                Some(pos) => inline_area_at(&mut self.backend, height, area.as_size(), 0, pos)?,
+                None => compute_inline_size(
+                    &mut self.backend,
+                    height,
+                    area.as_size(),
+                    0,
+                    self.cursor_queries_forbidden,
+                )?,
+            },
             Viewport::Fixed(area) => (area, area.as_position()),
         };
         let link_len = (viewport_area.width as usize) * (viewport_area.height as usize);

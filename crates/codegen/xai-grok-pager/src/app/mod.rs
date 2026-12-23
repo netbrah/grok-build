@@ -56,6 +56,8 @@ pub(crate) mod effects;
 pub(crate) mod error_display;
 mod x10_filter;
 pub(crate) use effects::{CancelMeta, cancel_notification_meta, sanitize_user_error};
+pub(crate) mod copy_mode;
+pub(crate) mod copy_mode_input;
 mod event_loop;
 mod event_loop_stall;
 mod exit_timeout;

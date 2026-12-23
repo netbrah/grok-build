@@ -247,7 +247,12 @@ impl AgentView {
     /// (`~/.grok/last-copy.txt`, or `GROK_COPY_FILE`) instead. The returned
     pub fn copy_to_clipboard(&mut self, text: &str) -> crate::clipboard::CopyDelivery {
         let delivery = crate::clipboard::copy_text_or_file(text);
-        self.show_toast_ticks(delivery.toast_message().as_ref(), delivery.toast_ticks());
+        self.show_toast_ticks(
+            delivery
+                .toast_message_where(crate::app::current_screen_mode().is_fullscreen())
+                .as_ref(),
+            delivery.toast_ticks(),
+        );
         delivery
     }
 

@@ -226,9 +226,27 @@ pub(crate) fn insert_committed(
     max_rows: u16,
     footer_style: Style,
 ) -> std::io::Result<()> {
+    let rows = committed_rows(&renderer, width, max_rows, footer_style);
+    if rows.is_empty() {
+        return Ok(());
+    }
+    // Propagated (not swallowed): the caller must NOT mark the entry committed when the terminal write failed
+    // Print-once means a marked-but-unprinted block can never be emitted again
+    terminal.insert_before_rows(&rows)?;
+    insert_gap(terminal);
+    Ok(())
+}
+
+/// The semantic rows [`insert_committed`] prints for one block (no trailing gap), capped at `max_rows` when it is non-zero.
+pub(crate) fn committed_rows(
+    renderer: &EntryRenderer<'_>,
+    width: u16,
+    max_rows: u16,
+    footer_style: Style,
+) -> Vec<super::full_view::SemanticRow> {
     let full_h = renderer.desired_height(width);
     if full_h == 0 {
-        return Ok(());
+        return Vec::new();
     }
     let commit_h = if max_rows > 0 && full_h > max_rows {
         max_rows
@@ -243,14 +261,9 @@ pub(crate) fn insert_committed(
         height: commit_h,
     };
     let mut buf = ratatui::buffer::Buffer::empty(area);
-    paint_committed(&mut buf, &renderer, width, full_h, footer_style);
-    let wraps = commit_wrap_flags(&renderer, buf.area.height, full_h);
-    let rows = super::full_view::buffer_to_semantic_rows(&buf, &wraps);
-    // Propagated (not swallowed): the caller must NOT mark the entry committed when the terminal write failed
-    // Print-once means a marked-but-unprinted block can never be emitted again
-    terminal.insert_before_rows(&rows)?;
-    insert_gap(terminal);
-    Ok(())
+    paint_committed(&mut buf, renderer, width, full_h, footer_style);
+    let wraps = commit_wrap_flags(renderer, buf.area.height, full_h);
+    super::full_view::buffer_to_semantic_rows(&buf, &wraps)
 }
 
 /// Emit [`MINIMAL_BLOCK_GAP`] blank rows into native scrollback as the trailing gap after a committed block.
