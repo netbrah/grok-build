@@ -4927,3 +4927,236 @@ async fn native_wedge_strip_rewrite_refuses_when_the_backup_cannot_be_made_durab
         }
     }).await;
 }
+
+// ============================================================================
+// Stage 1A repro tests: PR #46 sync-once parity for plain generation writer,
+// rewrite writer, and plain-authority reopen cache warming.
+// ============================================================================
+
+/// Plain-authority `persist_native_generation_and_ack` must batch its blob directory barrier
+/// (1 `dependency_directory_sync` per commit, not 1 per blob), remember content-addressed blobs
+/// in `native_durable`, and reuse already-durable retained blobs without re-syncing them.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_plain_generation_writer_reuses_durable_blobs_and_batches_dir_sync() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xai_chat_state::persistence::native::NativeWrite;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (fixture, _history, _head, gen1) = native_wedge_legacy().await;
+            assert!(!gen1.compound_lineage);
+            assert!(
+                gen1.blobs.len() >= 2,
+                "setup: need multiple retained blobs, got {}",
+                gen1.blobs.len()
+            );
+            let binding = gen1.source.producing_bindings[0].origin_ref.clone();
+            let gen2_cp = gen1
+                .with_snapshot(br#"{"model":"fleet-plain-2","tools":[]}"#, binding.clone())
+                .unwrap();
+            let gen3_cp = gen2_cp
+                .with_snapshot(br#"{"model":"fleet-plain-3","tools":[]}"#, binding)
+                .unwrap();
+
+            // Cold write (gen 2): forget durability, then commit gen 2.
+            super::native_durable::forget_under(fixture.directory.path());
+            let cold_file_syncs = Arc::new(AtomicUsize::new(0));
+            let cold_dir_syncs = Arc::new(AtomicUsize::new(0));
+            let cold_reuses = Arc::new(AtomicUsize::new(0));
+            let cold_adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                fixture.directory.path().to_path_buf(),
+            )
+            .with_native_projection_probe({
+                let f = cold_file_syncs.clone();
+                let d = cold_dir_syncs.clone();
+                let r = cold_reuses.clone();
+                move |phase| {
+                    match phase {
+                        "dependency_file_sync" => {
+                            f.fetch_add(1, Ordering::SeqCst);
+                        }
+                        "dependency_directory_sync" => {
+                            d.fetch_add(1, Ordering::SeqCst);
+                        }
+                        "dependency_durable_reuse" => {
+                            r.fetch_add(1, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                }
+            });
+            cold_adapter
+                .persist_native_generation_and_ack(
+                    &fixture.info,
+                    NativeWrite {
+                        previous_generation: gen1.record.generation,
+                        transaction: "fleet-plain-gen2".into(),
+                        checkpoint: Arc::new(gen2_cp.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                cold_dir_syncs.load(Ordering::SeqCst),
+                1,
+                "plain generation commit must batch blob directory syncs to 1 for blobs/"
+            );
+            let blobs_dir = fixture.directory.path().join("native_history/blobs");
+            for hash in gen2_cp.blobs.keys() {
+                assert!(
+                    super::native_durable::remembered(&blobs_dir.join(format!("{hash}.json"))),
+                    "plain generation commit must remember durable blob {hash}"
+                );
+            }
+
+            // Warm write (gen 3): all retained blobs from gen 2 must hit durable reuse.
+            let warm_file_syncs = Arc::new(AtomicUsize::new(0));
+            let warm_dir_syncs = Arc::new(AtomicUsize::new(0));
+            let warm_reuses = Arc::new(AtomicUsize::new(0));
+            let warm_adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                fixture.directory.path().to_path_buf(),
+            )
+            .with_native_projection_probe({
+                let f = warm_file_syncs.clone();
+                let d = warm_dir_syncs.clone();
+                let r = warm_reuses.clone();
+                move |phase| {
+                    match phase {
+                        "dependency_file_sync" => {
+                            f.fetch_add(1, Ordering::SeqCst);
+                        }
+                        "dependency_directory_sync" => {
+                            d.fetch_add(1, Ordering::SeqCst);
+                        }
+                        "dependency_durable_reuse" => {
+                            r.fetch_add(1, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                }
+            });
+            warm_adapter
+                .persist_native_generation_and_ack(
+                    &fixture.info,
+                    NativeWrite {
+                        previous_generation: gen2_cp.record.generation,
+                        transaction: "fleet-plain-gen3".into(),
+                        checkpoint: Arc::new(gen3_cp.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                warm_reuses.load(Ordering::SeqCst) >= gen2_cp.blobs.len(),
+                "warm plain generation commit must reuse all {} retained blobs, reused={}",
+                gen2_cp.blobs.len(),
+                warm_reuses.load(Ordering::SeqCst)
+            );
+            assert!(
+                warm_file_syncs.load(Ordering::SeqCst) < gen3_cp.blobs.len(),
+                "warm plain generation commit must not re-sync retained blobs: file_syncs={} total_blobs={}",
+                warm_file_syncs.load(Ordering::SeqCst),
+                gen3_cp.blobs.len()
+            );
+            assert_eq!(
+                warm_dir_syncs.load(Ordering::SeqCst),
+                1,
+                "warm plain generation commit must pay at most 1 directory sync for new blobs"
+            );
+        })
+        .await;
+}
+
+/// Compound rewrite writer (`persist_native_rewrite_and_ack`) must batch dependency parent
+/// directory syncs (once for `blobs/`, once for `history/`) rather than syncing `blobs/` per blob.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_rewrite_writer_batches_dependency_dir_syncs() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xai_chat_state::persistence::native::NativeHistoryRewrite;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (fixture, history, _head, checkpoint) = native_wedge_legacy().await;
+            assert!(
+                checkpoint.blobs.len() >= 2,
+                "setup: need multiple blobs, got {}",
+                checkpoint.blobs.len()
+            );
+            super::native_durable::forget_under(fixture.directory.path());
+
+            let write = checkpoint
+                .prepare_rewrite(&history, &native_wedge_compacted())
+                .unwrap();
+            let rewrite =
+                NativeHistoryRewrite::new(&history, &native_wedge_compacted(), Some(write))
+                    .unwrap();
+
+            let dep_dir_syncs = Arc::new(AtomicUsize::new(0));
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                fixture.directory.path().to_path_buf(),
+            )
+            .with_native_projection_probe({
+                let d = dep_dir_syncs.clone();
+                move |phase| {
+                    if phase == "dependency_directory_sync" {
+                        d.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
+            });
+            adapter
+                .persist_native_rewrite_and_ack(&fixture.info, rewrite)
+                .await
+                .unwrap();
+
+            // Expect at most 4 directory syncs total: backup.json (native/), batched blobs/ + history/ (2),
+            // and staging.json (native/) — NOT 1 per blob in blobs/.
+            assert!(
+                dep_dir_syncs.load(Ordering::SeqCst) <= 4,
+                "rewrite writer must batch blobs/ directory syncs instead of syncing per blob; got {} dir syncs for {} blobs",
+                dep_dir_syncs.load(Ordering::SeqCst),
+                checkpoint.blobs.len()
+            );
+        })
+        .await;
+}
+
+/// `reopen_native_durable` must warm the durability cache for plain-authority sessions (not just
+/// compound-authority sessions), so resumed plain sessions do not re-sync every retained blob on
+/// their first write or compaction.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_reopen_native_durable_warms_plain_authority_session() {
+    use xai_chat_state::persistence::native::digest;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (fixture, _history, _head, checkpoint) = native_wedge_legacy().await;
+            assert!(!checkpoint.compound_lineage);
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                fixture.directory.path().to_path_buf(),
+            );
+            super::native_durable::forget_under(fixture.directory.path());
+            let blobs_dir = fixture.directory.path().join("native_history/blobs");
+            let cp_path = blobs_dir.join(format!("{}.json", digest(&checkpoint.bytes)));
+            assert!(!super::native_durable::remembered(&cp_path));
+
+            adapter.reopen_native_durable(&fixture.info).await;
+
+            assert!(
+                super::native_durable::remembered(&cp_path),
+                "reopen_native_durable must warm the plain authority checkpoint blob"
+            );
+            for hash in checkpoint.blobs.keys() {
+                assert!(
+                    super::native_durable::remembered(&blobs_dir.join(format!("{hash}.json"))),
+                    "reopen_native_durable must warm plain retained blob {hash}"
+                );
+            }
+        })
+        .await;
+}
+
