@@ -16778,6 +16778,7 @@ async fn n15_split_plain_rewrite_installs_only_on_the_ack() {
     use std::sync::atomic::Ordering::SeqCst;
     let (base, items, _) = kpb_completed();
     let disk = KpbDisk::with(&base);
+    *disk.authority.lock().unwrap() = Some(kpb_legacy_head_digest(&base, "boot-tx"));
     *disk.history.lock().unwrap() = items.clone();
     let mut actor = kpb_session(&items, &disk).await;
     assert!(!actor.native_rewrites_are_compound(), "setup: the plain path");
@@ -21865,14 +21866,18 @@ async fn fleet_r2_c2_optimistic_cancel_ack_failure_reloads_and_recovers() {
             recovered.unwrap().checkpoint.map(|c| c.record.generation),
             Some(expected_gen)
         );
-        let snap = crate::CompactionSnapshot::of(&handle.get_conversation().await);
+        let conv = handle.get_conversation().await;
+        let snap = crate::CompactionSnapshot::of(&conv);
+        // When `landed == false`, the cancel write aborted so `s1` is still `LivePending` on disk;
+        // production compaction retains live-pending Discovery items (`retain_live_pending_discovery_items`).
+        let mut compacted = if !landed {
+            handle.live_pending_discovery_items(conv.len()).await
+        } else {
+            Vec::new()
+        };
+        compacted.push(ConversationItem::user("[compacted after cancel recovery]"));
         assert_eq!(
-            handle
-                .install_compaction(
-                    vec![ConversationItem::user("[compacted after cancel recovery]")],
-                    snap
-                )
-                .await,
+            handle.install_compaction(compacted, snap).await,
             crate::CompactionInstall::Installed,
             "Finding 5a (landed={landed}): compaction must succeed after cancel-ack recovery"
         );
@@ -21887,17 +21892,32 @@ async fn fleet_r2_c2_optimistic_cancel_ack_failure_reloads_and_recovers() {
 /// `StaleHistory`).
 #[tokio::test]
 async fn fleet_r2_c2_bootstrap_timeout_recovers_and_compacts() {
-    let (base, items, _) = kpb_completed();
-    let disk = KpbDisk::with(&base);
-    *disk.history.lock().unwrap() = items.clone();
+    use crate::persistence::native::NativePrimaryDecision;
+
+    // Populate a real on-disk session (gen 2, non-compound plain authority, matching history).
+    let disk = KpbDisk::default();
+    {
+        let (_control0, handle0, token0, worker0) =
+            fleet_fifo_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+        handle0.push_user_message(ConversationItem::user("boot timeout turn 1"));
+        let lease = fleet_commit_capture_turn(&handle0, "fleet-r2-boot-1", 1, "bt1").await;
+        handle0
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await
+            .unwrap();
+        assert_eq!(kpih_stored_generation(&disk), Some(2));
+        token0.cancel();
+        worker0.abort();
+    }
+    let persisted_history = disk.history.lock().unwrap().clone();
 
     let (control, persistence, worker) = FleetFifoControl::new(disk.clone());
-    // Arm bootstrap read BEFORE spawning the actor so `bootstrap_native_history` times out!
+    // Arm bootstrap read BEFORE spawning the second actor so `bootstrap_native_history` times out!
     let (entered, release) = control.arm_read();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     let token = tokio_util::sync::CancellationToken::new();
     let handle = ChatStateActor::spawn_with_native_timeouts(
-        items.clone(),
+        persisted_history,
         test_config(),
         Default::default(),
         Box::new(persistence),
@@ -21922,7 +21942,7 @@ async fn fleet_r2_c2_bootstrap_timeout_recovers_and_compacts() {
     );
     assert_eq!(
         read.unwrap().checkpoint.map(|c| c.record.generation),
-        Some(base.record.generation)
+        Some(2)
     );
 
     let snap = crate::CompactionSnapshot::of(&handle.get_conversation().await);
@@ -21933,13 +21953,19 @@ async fn fleet_r2_c2_bootstrap_timeout_recovers_and_compacts() {
         crate::CompactionInstall::Installed,
         "Finding 5b: compaction must commit cleanly after bootstrap timeout recovery"
     );
+    assert_eq!(kpih_stored_generation(&disk), Some(3));
     token.cancel();
     worker.abort();
 }
 
-/// Finding 5c (Consult C2): compound post-publish `s3_recover_selected` error mapping to
-/// `NativeUnavailable::Persistence` on capture or primary write must still reload disk, clear
-/// `unavailable`, reject any orphan primary, and allow compaction to commit.
+/// Finding 5c (Consult C2): compound post-publish errors:
+/// - In `jsonl/mod.rs` (`fleet_r2_compound_post_publish_s3_recover_maps_to_indeterminate`),
+///   post-publish `s3_recover_selected` `Persistence` errors are mapped to `Indeterminate`
+///   (unknown outcome), so the actor reloads, clears `unavailable`, rejects any orphan primary,
+///   and compacts (tested in Leg 1 below).
+/// - Even if a storage backend returns `Err(Persistence)` directly after advancing disk, the actor
+///   STILL reloads disk so compaction commits cleanly while keeping known-bad `Persistence` closed
+///   (owner policy: clear only unknown outcomes; tested in Leg 2 below).
 #[tokio::test]
 async fn fleet_r2_c2_compound_post_publish_persistence_error_reloads_and_recovers() {
     use crate::persistence::native::NativePrimaryDecision;
@@ -21966,7 +21992,8 @@ async fn fleet_r2_c2_compound_post_publish_persistence_error_reloads_and_recover
     );
     assert_eq!(kpih_stored_generation(&disk), Some(3));
 
-    // Leg 1: compound capture write publishes on disk (gen 4) then returns Err(Persistence).
+    // Leg 1: compound capture post-publish error mapped to Indeterminate (matching `jsonl/mod.rs`
+    // `post_publish_unknown_outcome`) reloads, clears unavailable, and rejects orphan (gen 4 -> 5).
     handle.push_user_message(ConversationItem::user("compound post-pub turn 2"));
     let lease2 = handle
         .begin_native_primary_capture("mock".into(), "fleet-r2-pp-2".into(), 2, None)
@@ -21988,23 +22015,24 @@ async fn fleet_r2_c2_compound_post_publish_persistence_error_reloads_and_recover
     });
     entered_cap.await.unwrap();
     release_cap
-        .send(FleetGateAction::LandThenErrPersistence)
+        .send(FleetGateAction::LandThenErrIndeterminate)
         .unwrap();
     assert_eq!(
         cap_task.await.unwrap().err(),
-        Some(NativeUnavailable::Persistence)
+        Some(NativeUnavailable::Indeterminate)
     );
     assert_eq!(kpih_stored_generation(&disk), Some(4));
 
-    // Reload must recover, reject orphan Pending primary (gen 5), clear unavailable, and compact!
     let read = handle.read_native_history().await;
     assert!(
         read.is_ok(),
-        "Finding 5c (capture): post-publish Persistence must reload and clear unavailable: {read:?}"
+        "Finding 5c (capture): post-publish Indeterminate must reload and clear unavailable: {read:?}"
     );
     assert_eq!(kpih_stored_generation(&disk), Some(5));
 
-    // Leg 2: compound primary resolve publishes on disk then returns Err(Persistence).
+    // Leg 2: even if a storage backend returns `Err(Persistence)` after advancing disk on a
+    // compound primary resolve, the actor MUST still reload disk so compaction commits cleanly
+    // while keeping known-bad `Persistence` closed (owner policy: clear only unknown outcomes).
     let lease3 = fleet_commit_capture_turn(&handle, "fleet-r2-pp-3", 3, "pp3").await;
     let gen_before_res = kpih_stored_generation(&disk).unwrap();
     let (entered_res, release_res) = control.arm_native_write();
@@ -22035,9 +22063,13 @@ async fn fleet_r2_c2_compound_post_publish_persistence_error_reloads_and_recover
             )
             .await,
         crate::CompactionInstall::Installed,
-        "Finding 5c (primary): post-publish Persistence must reload and compact in same actor"
+        "Finding 5c (primary): post-publish Persistence must reload disk so compaction commits"
     );
-    assert!(handle.read_native_history().await.is_ok());
+    assert_eq!(
+        handle.read_native_history().await.err(),
+        Some(NativeUnavailable::Persistence),
+        "owner policy: known-bad Persistence stays closed after reload and compaction"
+    );
     token.cancel();
     worker.abort();
 }

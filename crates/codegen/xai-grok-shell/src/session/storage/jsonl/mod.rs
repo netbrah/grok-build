@@ -2369,7 +2369,9 @@ impl StorageAdapter for JsonlStorageAdapter {
                 .map_err(native_storage_io("projection_head_parent_sync"))?;
             super::sync_dir_durable(&native)
                 .map_err(native_storage_io("projection_native_dir_sync"))?;
-            adapter.s3_recover_selected(&native, &chat)?;
+            adapter
+                .s3_recover_selected(&native, &chat)
+                .map_err(post_publish_unknown_outcome)?;
             adapter
                 .native_phase("acknowledgement")
                 .map_err(native_storage_io("projection_acknowledgement_phase"))?;
@@ -2534,7 +2536,7 @@ impl StorageAdapter for JsonlStorageAdapter {
                         ..Default::default()
                     },
                 )
-                .map_err(native_io_error)?;
+                .map_err(native_storage_io("plain_rewrite_summary_patch"))?;
                 return Ok(());
             };
             let _locks = NativeDiskLocks::acquire(&native, &chat, "rewrite", Some(deadline))
@@ -2692,7 +2694,9 @@ impl StorageAdapter for JsonlStorageAdapter {
                 .native_phase("head_parent_sync")
                 .map_err(|_| NativeUnavailable::Indeterminate)?;
             super::sync_dir_durable(&native).map_err(|_| NativeUnavailable::Indeterminate)?;
-            adapter.s3_recover_selected(&native, &chat)?;
+            adapter
+                .s3_recover_selected(&native, &chat)
+                .map_err(post_publish_unknown_outcome)?;
             adapter
                 .native_phase("acknowledgement")
                 .map_err(|_| NativeUnavailable::Indeterminate)?;
@@ -2947,7 +2951,9 @@ impl StorageAdapter for JsonlStorageAdapter {
                 .map_err(native_storage_io("checkpoint_authority_rename"))?;
             super::sync_dir_durable(&native)
                 .map_err(native_storage_io("checkpoint_native_dir_sync"))?;
-            adapter.s3_recover_selected(&native, &chat)?;
+            adapter
+                .s3_recover_selected(&native, &chat)
+                .map_err(post_publish_unknown_outcome)?;
             Ok(NativeAppendAck::Applied {
                 generation: commit.high_water,
                 digest: candidate_digest,
@@ -4225,6 +4231,19 @@ fn pre_strip_backup_error(
         "pre-strip copy not durable; the strip is refused before any write"
     );
     xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::BackupNotDurable
+}
+
+/// After `s3_authority_rename` has published on disk, a `Persistence` I/O failure inside
+/// `s3_recover_selected` leaves an unknown outcome on disk and must map to `Indeterminate`
+/// (consistent with `authority_rename`, `head_parent_sync`, and `native_dir_sync`).
+fn post_publish_unknown_outcome(
+    reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    match reason {
+        NativeUnavailable::Persistence => NativeUnavailable::Indeterminate,
+        other => other,
+    }
 }
 
 fn native_io_error(

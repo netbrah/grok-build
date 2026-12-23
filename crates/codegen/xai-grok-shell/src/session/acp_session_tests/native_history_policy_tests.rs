@@ -938,13 +938,42 @@ async fn native_history_evidence_ack_failure_preserves_sampling_terminal() {
             assert!(!observed.iter().any(|event| matches!(event, xai_grok_sampler::SamplingEvent::Completed { .. })));
             drop(observed);
             let acknowledged = session.actor.chat_state_handle.read_native_history().await;
-            assert!(acknowledged.is_err(), "R6: failed or absent disk acknowledgement must never publish a ready generation");
-            if matches!(policy, NativeAckPolicy::WriteFailure) {
-                assert!(!session.directory.path().join("native_history/current.json").exists());
-            } else {
-                let bytes = std::fs::read(session.directory.path().join("native_history/current.json")).unwrap();
-                let record: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(record["generation"], 1, "lost ACK is indeterminate, not proof that disk did not commit");
+            match policy {
+                NativeAckPolicy::WriteFailure => {
+                    assert!(
+                        acknowledged.is_err(),
+                        "R6: known-bad WriteFailure (Persistence) must stay failed closed and never publish a ready generation"
+                    );
+                    assert!(!session.directory.path().join("native_history/current.json").exists());
+                }
+                NativeAckPolicy::HoldReply => {
+                    // The FIFO proxy parks forever (`std::future::pending()`), so the C1
+                    // FIFO-barriered reload cannot drain behind the stalled write and stays failed
+                    // closed (`Indeterminate`).
+                    assert!(
+                        acknowledged.is_err(),
+                        "R6 / C1: while the FIFO persistence channel is still blocked by HoldReply, reload must stay failed closed"
+                    );
+                    let bytes = std::fs::read(session.directory.path().join("native_history/current.json")).unwrap();
+                    let record: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(record["generation"], 1, "lost ACK is indeterminate, not proof that disk did not commit");
+                }
+                NativeAckPolicy::LoseReply => {
+                    let bytes = std::fs::read(session.directory.path().join("native_history/current.json")).unwrap();
+                    let record: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(record["generation"], 1, "lost ACK is indeterminate, not proof that disk did not commit");
+                    // Owner policy (3:03 PM ET): once the FIFO channel drains and the re-read
+                    // confirms disk committed generation 1 matching memory, the unknown-outcome
+                    // `Indeterminate` state clears and reloads generation 1 from disk.
+                    let recovered = acknowledged.expect(
+                        "owner policy: FIFO-barriered re-read recovers after unknown-outcome LoseReply when disk matches"
+                    );
+                    assert_eq!(
+                        recovered.checkpoint.as_ref().map(|cp| cp.record.generation),
+                        Some(1)
+                    );
+                }
+                NativeAckPolicy::Pass => unreachable!(),
             }
         }
     }).await;
@@ -8607,15 +8636,37 @@ async fn u5a_resolution_failure_controls() {
             "native resolution failure does not replace the ordinary refusal"
         );
         if let Some(file) = lock {
+            // While the lock still blocks disk reads, FIFO reload cannot finish so the actor stays
+            // failed closed (`Indeterminate`).
+            assert!(
+                matches!(
+                    session.actor.chat_state_handle.read_native_history().await,
+                    Err(NativeUnavailable::Indeterminate)
+                ),
+                "lost or failed native acknowledgement stays unavailable while disk is unreachable"
+            );
             fs2::FileExt::unlock(&file).unwrap();
             assert_eq!(u5a_disk_parts(&session).0, before.0);
         }
+        // Owner policy (3:03 PM ET): once disk is reachable behind the FIFO barrier, unknown-outcome
+        // `Indeterminate` reloads disk, C4 rejects any orphaned Pending primary, and clears
+        // `unavailable` with no fabricated active links.
+        let recovered = session
+            .actor
+            .chat_state_handle
+            .read_native_history()
+            .await
+            .expect("owner policy: FIFO-barriered re-read recovers after unknown-outcome primary ack failure");
+        let checkpoint = recovered.checkpoint.expect("recovered checkpoint");
         assert!(
-            matches!(
-                session.actor.chat_state_handle.read_native_history().await,
-                Err(NativeUnavailable::Indeterminate)
-            ),
-            "lost or failed native acknowledgement is unavailable, never fabricated success"
+            !checkpoint.ledger.transitions.iter().any(|t| {
+                t.get("primary_resolution").and_then(|v| v.as_str()) == Some("Pending")
+            }),
+            "C4 must leave no orphaned Pending primary after recovery"
+        );
+        assert!(
+            checkpoint.active.view_links.is_empty(),
+            "rejected primary must never fabricate active view links"
         );
         assert_eq!(
             session.executions.load(std::sync::atomic::Ordering::SeqCst),

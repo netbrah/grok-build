@@ -5273,14 +5273,24 @@ async fn fleet_r2_compound_post_publish_s3_recover_maps_to_indeterminate() {
                     transaction: "r2-pp-cp".into(),
                     checkpoint: next_cp,
                 };
+                let before_head =
+                    std::fs::read(directory.path().join("native_history/authority.json")).unwrap();
+                let post_publish = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let adapter = JsonlStorageAdapter::with_explicit_session_dir(
                     directory.path().to_path_buf(),
                 )
-                .with_native_projection_probe(|phase| {
-                    if phase == "current_checkpoint_mirror" {
-                        return Err(io::Error::other("post-publish mirror IO error"));
+                .with_native_projection_probe({
+                    let post_publish = post_publish.clone();
+                    move |phase| {
+                        if phase == "before_history_directory_sync" {
+                            post_publish.store(true, std::sync::atomic::Ordering::SeqCst);
+                        } else if phase == "current_checkpoint_mirror"
+                            && post_publish.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            return Err(io::Error::other("post-publish mirror IO error"));
+                        }
+                        Ok(())
                     }
-                    Ok(())
                 });
                 let result = adapter
                     .persist_native_checkpoint_and_ack(
@@ -5289,6 +5299,12 @@ async fn fleet_r2_compound_post_publish_s3_recover_maps_to_indeterminate() {
                         Some(NativePendingProtection::default()),
                     )
                     .await;
+                let after_head =
+                    std::fs::read(directory.path().join("native_history/authority.json")).unwrap();
+                assert_ne!(
+                    before_head, after_head,
+                    "precondition: authority.json must have already published before post-publish mirror failure"
+                );
                 assert_eq!(
                     result.err(),
                     Some(NativeUnavailable::Indeterminate),

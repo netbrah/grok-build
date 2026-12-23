@@ -240,6 +240,16 @@ pub mod native {
         pub lineage: Option<String>,
         pub checkpoint: Option<Arc<NativeCheckpoint>>,
         pub unavailable: Option<NativeUnavailable>,
+        /// True only when `unavailable` was set from `None` by a clearable unknown-outcome /
+        /// storage-I/O failure (`Indeterminate` or `Persistence`), never by a known-bad reason or
+        /// post-ack install failure. Decouples disk reload (which always runs when
+        /// `reload_after_reject` is set) from clearing `unavailable` (formal C6).
+        pub unavailable_clearable: bool,
+        /// Highest checkpoint generation confirmed on disk by this actor. Optimistic cancel writes
+        /// (`write_native_cancel`) do not advance this until acknowledged in
+        /// `settle_native_cancel_ack`, so monotonicity allows reloading gen N if an optimistic
+        /// gen N+1 cancel write never landed.
+        pub confirmed_generation: u64,
         pub leases: BTreeMap<u64, NativeActorLease>,
         pub next_lease: u64,
         pub issuer: NativeHistoryAuthorityIssuer,
@@ -268,15 +278,14 @@ pub mod native {
         pub loaded_pin: Option<LoadedHistoryPin>,
     }
 
-    /// Snapshot of an unacknowledged rewrite retained for C3 late-landing adoption.
+    /// Snapshot of an unacknowledged rewrite retained for C3 late-landing adoption (compound or plain).
     #[derive(Debug, Clone)]
     pub(crate) struct NativeTimedOutRewrite {
         pub intent: NativeRewriteIntent,
-        pub expected_authority_digest: Option<String>,
-        pub expected_checkpoint_bytes: Option<Arc<[u8]>>,
-        pub issued_before_len: usize,
-        pub issued_before_boundary: Option<NativeHistoryBoundary>,
-        pub issued_after: Vec<ConversationItem>,
+        pub before_len: usize,
+        pub before_boundary: Option<NativeHistoryBoundary>,
+        pub after: Vec<ConversationItem>,
+        pub rewrite: NativeHistoryRewrite,
     }
 
     /// A rewrite of memory's first `base_len` items into `image`, waiting for its compound.
