@@ -1010,9 +1010,6 @@ impl ChatStateActor {
             return Err(reason);
         }
         if self.state.native.reload_after_reject {
-            return Err(NativeUnavailable::Indeterminate);
-        }
-        if self.state.native.reload_after_reject {
             // q2: memory may lag the disk; do not CAS a capture on it.
             return Err(NativeUnavailable::Indeterminate);
         }
@@ -1707,7 +1704,7 @@ impl ChatStateActor {
                 Ok(None) => continue,
                 Err(reason) => {
                     tracing::warn!(site = "orphan_primary_reject", request = %key.0, ?reason, "native orphan primary reject refused; leaving it Pending");
-                    return;
+                    continue;
                 }
             };
             let transaction = format!("primary-reject:{}:{}:{}", key.0, key.1, key.2);
@@ -1738,7 +1735,15 @@ impl ChatStateActor {
                     self.install_native_checkpoint(Some(installed));
                 }
                 outcome => {
-                    let unknown_outcome = !matches!(outcome, Ok(Ok(Err(_))));
+                    // Treat timeout, dropped reply, mismatched ack, AND `Err(Indeterminate)`
+                    // (lock-busy / post-publish unknown outcome) as unknown outcomes so `key` is
+                    // re-queued for the reload pass; give up on explicit non-clearable storage
+                    // errors like `Persistence` per n17 failure policy 4 so a read-only disk does
+                    // not retry infinitely.
+                    let unknown_outcome = !matches!(
+                        outcome,
+                        Ok(Ok(Err(reason))) if !Self::is_clearable_io_reason(reason)
+                    );
                     let outcome = match outcome {
                         Ok(Ok(Ok(_))) => "mismatched ack".to_string(),
                         Ok(Ok(Err(reason))) => format!("{reason:?}"),
@@ -1746,10 +1751,6 @@ impl ChatStateActor {
                         Err(_) => "timeout".to_string(),
                     };
                     tracing::warn!(site = "orphan_primary_reject", request = %key.0, outcome = %outcome, "native orphan primary reject write failed; leaving it Pending");
-                    // Preserve any unattempted remaining keys (and re-queue `key` itself only on
-                    // an unknown outcome like timeout/dropped/mismatched ack; on an explicit
-                    // storage error like `Persistence`, give up on `key` per n17 failure policy 4
-                    // so a read-only disk does not retry infinitely).
                     let mut remaining = Vec::new();
                     if unknown_outcome {
                         remaining.push(key);

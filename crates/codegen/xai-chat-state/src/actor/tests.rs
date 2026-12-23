@@ -16778,7 +16778,6 @@ async fn n15_split_plain_rewrite_installs_only_on_the_ack() {
     use std::sync::atomic::Ordering::SeqCst;
     let (base, items, _) = kpb_completed();
     let disk = KpbDisk::with(&base);
-    *disk.authority.lock().unwrap() = Some(kpb_legacy_head_digest(&base, "boot-tx"));
     *disk.history.lock().unwrap() = items.clone();
     let mut actor = kpb_session(&items, &disk).await;
     assert!(!actor.native_rewrites_are_compound(), "setup: the plain path");
@@ -22283,6 +22282,782 @@ async fn fleet_r2_orphan_reject_error_does_not_drop_remaining_orphans() {
     );
     token.cancel();
     worker.abort();
+}
+
+/// Round 2 follow-up (Bug 1): stale non-compound legacy head on disk must NOT permanently wedge
+/// compaction on `ReloadPending` when Branch B receives `Err(StaleHistory)` (e.g., after a
+/// bootstrap timeout, OR after a non-landing plain rewrite whose first Branch B `read_native_history`
+/// timed out transiently). Meanwhile, a foreign-lineage stale legacy head MUST stay failed closed.
+#[tokio::test]
+async fn fleet_r2_stale_legacy_head_bootstrap_timeout_and_retry_do_not_wedge_compaction() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Leg A: bootstrap timeout over a same-lineage stale non-compound legacy head.
+    {
+        let (base, _cp_items, _) = kpb_completed();
+        assert!(!base.compound_lineage);
+        let disk = KpbDisk::with(&base);
+        let stale_chat = vec![
+            ConversationItem::user("boot stale msg 1"),
+            ConversationItem::user("boot stale msg 2"),
+        ];
+        *disk.history.lock().unwrap() = stale_chat.clone();
+
+        let (control, persistence, worker) = FleetFifoControl::new(disk.clone());
+        let (entered, release) = control.arm_read();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let token = tokio_util::sync::CancellationToken::new();
+        let handle = ChatStateActor::spawn_with_native_timeouts(
+            stale_chat.clone(),
+            test_config(),
+            Default::default(),
+            Box::new(persistence),
+            event_tx,
+            token.clone(),
+            crate::actor::NativeTimeouts {
+                bootstrap_read: KPIH_SHORT_LIMIT,
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        entered.await.unwrap();
+        tokio::time::sleep(KPIH_SHORT_LIMIT * 3).await;
+        release.send(FleetGateAction::Land).unwrap();
+
+        assert_eq!(
+            handle.read_native_history().await.err(),
+            Some(NativeUnavailable::StaleHistory),
+            "Leg A: stale legacy head after bootstrap timeout must latch known-bad StaleHistory"
+        );
+        let snap = crate::CompactionSnapshot::of(&handle.get_conversation().await);
+        assert_eq!(
+            handle
+                .install_compaction(
+                    vec![ConversationItem::user("[compacted after boot timeout]")],
+                    snap
+                )
+                .await,
+            crate::CompactionInstall::Installed,
+            "Leg A: compaction must NOT wedge on ReloadPending after bootstrap timeout over same-lineage stale legacy head"
+        );
+        assert_eq!(
+            handle.read_native_history().await.err(),
+            Some(NativeUnavailable::StaleHistory),
+            "Leg A: native must remain closed as StaleHistory"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Leg B: non-landing plain rewrite over stale legacy head where the first reload's
+    // `read_native_history()` times out transiently (after Branch A cleared `timed_out_rewrite`).
+    {
+        let (base, _cp_items, _) = kpb_completed();
+        let disk = KpbDisk::with(&base);
+        let stale_chat = vec![
+            ConversationItem::user("retry stale msg 1"),
+            ConversationItem::user("retry stale msg 2"),
+        ];
+        *disk.history.lock().unwrap() = stale_chat.clone();
+
+        let (control, handle, token, worker) = fleet_fifo_spawn_with_history(
+            stale_chat.clone(),
+            &disk,
+            crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        assert_eq!(
+            handle.read_native_history().await.err(),
+            Some(NativeUnavailable::StaleHistory),
+        );
+
+        let (entered_rw, release_rw) = control.arm_rewrite();
+        let snap = crate::CompactionSnapshot::of(&handle.get_conversation().await);
+        let rw_task = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .install_compaction(vec![ConversationItem::user("[aborted stale rw]")], snap)
+                    .await
+            }
+        });
+        entered_rw.await.unwrap();
+        assert_ne!(rw_task.await.unwrap(), crate::CompactionInstall::Installed);
+
+        // Arm the FIRST Branch B `read_native_history()` so it times out transiently while Branch A
+        // succeeds and clears `timed_out_rewrite`!
+        let (entered_rd, release_rd) = control.arm_read();
+        release_rw.send(FleetGateAction::Abort).unwrap();
+
+        let first_reload = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.read_native_history().await }
+        });
+        entered_rd.await.unwrap();
+        tokio::time::sleep(KPIH_SHORT_LIMIT * 3).await;
+        release_rd.send(FleetGateAction::Land).unwrap();
+        assert_eq!(
+            first_reload.await.unwrap().err(),
+            Some(NativeUnavailable::StaleHistory),
+        );
+
+        // Second reload (disk healthy) MUST recover reload_after_reject so compaction succeeds!
+        let snap2 = crate::CompactionSnapshot::of(&handle.get_conversation().await);
+        assert_eq!(
+            handle
+                .install_compaction(
+                    vec![ConversationItem::user("[recovered after transient read]")],
+                    snap2
+                )
+                .await,
+            crate::CompactionInstall::Installed,
+            "Leg B: transient read_native_history timeout after Branch A must NOT wedge compaction on ReloadPending"
+        );
+        token.cancel();
+        worker.abort();
+    }
+
+    // Leg C (safety control): foreign-lineage stale legacy head MUST stay failed closed!
+    {
+        let (base, _cp_items, _) = kpb_completed();
+        let disk = KpbDisk::with(&base);
+        let stale_chat = vec![
+            ConversationItem::user("foreign stale msg 1"),
+            ConversationItem::user("foreign stale msg 2"),
+        ];
+        *disk.history.lock().unwrap() = stale_chat.clone();
+
+        let (control, persistence, worker) = FleetFifoControl::new(disk.clone());
+        *control.authority_bytes.lock().unwrap() = Some(std::sync::Arc::<[u8]>::from(
+            serde_json::to_vec(&serde_json::json!({
+                "lineage": "foreign-session",
+                "high_water": base.record.generation,
+                "transaction": "foreign-tx",
+            }))
+            .unwrap(),
+        ));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut actor = ChatStateActor {
+            state: super::state::ChatState::new(stale_chat, test_config()),
+            pruning_config: Default::default(),
+            persistence: Box::new(persistence),
+            cmd_rx: rx,
+            event_tx,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            native_build_sequence: 0,
+            actor_nonce: 1,
+            native_timeouts: crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+        };
+        actor.state.native.lineage = Some("mock".into());
+        actor.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+        actor.state.native.unavailable_clearable = true;
+        actor.state.native.reload_after_reject = true;
+        actor.reload_after_reject_timeout().await;
+        assert!(
+            actor.state.native.reload_after_reject,
+            "Leg C: foreign-lineage stale legacy head must keep reload_after_reject=true"
+        );
+        assert_eq!(
+            actor.state.native.unavailable,
+            Some(NativeUnavailable::Indeterminate)
+        );
+        worker.abort();
+    }
+}
+
+/// Round 2 follow-up (Bug 2 + untested !intact edge cases):
+/// - Plain rewrite where `before` is a strict prefix of `image_bytes` (`img_len > before_byte_len`,
+///   e.g. IntegrityRepair) that lands on disk while memory's prefix changed (`!intact`) MUST trip
+///   the defect latch (`DEFECT_LOG_COUNT`, `unavailable_clearable == false`, `reload_after_reject == true`)
+///   and NEVER clear `unavailable` or silently revert memory.
+/// - Compound rewrite that lands on disk while `!intact` MUST likewise fail closed with defect latch.
+#[tokio::test]
+async fn fleet_r2_not_intact_plain_strict_prefix_before_and_compound_fail_closed() {
+    use crate::persistence::native::{
+        DEFECT_LOG_COUNT, NativeHistoryRewrite, NativePrimaryDecision, NativeRewriteIntent,
+        NativeTimedOutRewrite, canonical_before, history_boundary, history_jsonl,
+    };
+    use std::sync::atomic::Ordering::SeqCst;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Leg A: plain rewrite with `before` as a strict prefix of `image_bytes` (`img_len > before_len`).
+    {
+        let before = vec![ConversationItem::user("prefix item 1")];
+        let after = vec![
+            ConversationItem::user("prefix item 1"),
+            ConversationItem::user("appended repair item 2"),
+        ];
+        let disk = KpbDisk::default();
+        *disk.history.lock().unwrap() = after.clone();
+        let (_control, persistence, worker) = FleetFifoControl::new(disk.clone());
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mutated_mem = vec![ConversationItem::user("unguarded mutated history")];
+        let mut actor = ChatStateActor {
+            state: super::state::ChatState::new(mutated_mem.clone(), test_config()),
+            pruning_config: Default::default(),
+            persistence: Box::new(persistence),
+            cmd_rx: rx,
+            event_tx,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            native_build_sequence: 0,
+            actor_nonce: 1,
+            native_timeouts: crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+        };
+        actor.state.native.lineage = Some("mock".into());
+        actor.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+        actor.state.native.unavailable_clearable = true;
+        actor.state.native.reload_after_reject = true;
+        actor.state.native.timed_out_rewrite = Some(NativeTimedOutRewrite {
+            intent: NativeRewriteIntent {
+                kind: "integrity_repair",
+                base_len: before.len(),
+                base_boundary: history_boundary(&before).unwrap(),
+                image: after.clone(),
+                compaction: false,
+                reseed: false,
+                strip_backup: false,
+            },
+            before_len: before.len(),
+            before_boundary: Some(history_boundary(&before).unwrap()),
+            after: after.clone(),
+            rewrite: NativeHistoryRewrite {
+                before: canonical_before(&before).unwrap(),
+                image_bytes: history_jsonl(&after).unwrap().into(),
+                pre_strip_backup: false,
+                write: None,
+            },
+        });
+        let defects_before = DEFECT_LOG_COUNT.load(SeqCst);
+        actor.reload_after_reject_timeout().await;
+        assert!(
+            DEFECT_LOG_COUNT.load(SeqCst) > defects_before,
+            "Leg A: landed plain rewrite with before strict-prefix of image under !intact must increment DEFECT_LOG_COUNT"
+        );
+        assert!(
+            actor.state.native.reload_after_reject,
+            "Leg A: must stay failed closed with reload_after_reject=true"
+        );
+        assert_eq!(
+            actor.state.native.unavailable,
+            Some(NativeUnavailable::Indeterminate),
+            "Leg A: must NOT clear unavailable on !intact defect"
+        );
+        assert!(
+            !actor.state.native.unavailable_clearable,
+            "Leg A: defect must latch unavailable_clearable=false"
+        );
+        assert_eq!(
+            actor.state.conversation.len(),
+            mutated_mem.len(),
+            "Leg A: NoSilentRevert — must not overwrite memory"
+        );
+        worker.abort();
+    }
+
+    // Leg B: compound rewrite landed on disk under !intact.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("compound intact 1"));
+        let lease = fleet_commit_capture_turn(&handle, "fleet-r2-intact-1", 1, "ci1").await;
+        handle
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await
+            .unwrap();
+        let before = handle.get_conversation().await;
+
+        let (entered, release) = control.arm_rewrite();
+        let snap = crate::CompactionSnapshot::of(&before);
+        let rw_task = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .install_compaction(vec![ConversationItem::user("[compound compacted]")], snap)
+                    .await
+            }
+        });
+        entered.await.unwrap();
+        assert_ne!(rw_task.await.unwrap(), crate::CompactionInstall::Installed);
+        release.send(FleetGateAction::Land).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while kpih_stored_generation(&disk) != Some(3) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let landed_auth = control.authority_bytes.lock().unwrap().clone().unwrap();
+        let landed_cp = disk.checkpoint.lock().unwrap().clone().unwrap();
+        token.cancel();
+        worker.abort();
+
+        let (control2, persistence2, worker2) = FleetFifoControl::new(disk.clone());
+        *control2.authority_bytes.lock().unwrap() = Some(landed_auth.clone());
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mutated = vec![ConversationItem::user("mutated prefix after compound")];
+        let mut actor = ChatStateActor {
+            state: super::state::ChatState::new(mutated.clone(), test_config()),
+            pruning_config: Default::default(),
+            persistence: Box::new(persistence2),
+            cmd_rx: rx,
+            event_tx,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            native_build_sequence: 0,
+            actor_nonce: 1,
+            native_timeouts: crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+        };
+        actor.state.native.lineage = Some("mock".into());
+        actor.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+        actor.state.native.unavailable_clearable = true;
+        actor.state.native.reload_after_reject = true;
+        let commit: NativeCompoundCommit = serde_json::from_slice(&landed_auth).unwrap();
+        let after = vec![ConversationItem::user("[compound compacted]")];
+        actor.state.native.timed_out_rewrite = Some(NativeTimedOutRewrite {
+            intent: NativeRewriteIntent {
+                kind: "compaction",
+                base_len: before.len(),
+                base_boundary: history_boundary(&before).unwrap(),
+                image: after.clone(),
+                compaction: true,
+                reseed: true,
+                strip_backup: false,
+            },
+            before_len: before.len(),
+            before_boundary: Some(history_boundary(&before).unwrap()),
+            after: after.clone(),
+            rewrite: NativeHistoryRewrite {
+                before: canonical_before(&before).unwrap(),
+                image_bytes: history_jsonl(&after).unwrap().into(),
+                pre_strip_backup: false,
+                write: Some(crate::persistence::native::NativeRewriteWrite {
+                    commit,
+                    authority_bytes: landed_auth,
+                    checkpoint: landed_cp,
+                    image_bytes: history_jsonl(&after).unwrap().into(),
+                    pending: crate::persistence::native::NativePendingProtection::default(),
+                }),
+            },
+        });
+        let defects_before = DEFECT_LOG_COUNT.load(SeqCst);
+        actor.reload_after_reject_timeout().await;
+        assert!(
+            DEFECT_LOG_COUNT.load(SeqCst) > defects_before,
+            "Leg B: landed compound rewrite under !intact must increment DEFECT_LOG_COUNT"
+        );
+        assert!(actor.state.native.reload_after_reject);
+        assert!(!actor.state.native.unavailable_clearable);
+        assert_eq!(
+            actor.state.native.unavailable,
+            Some(NativeUnavailable::Indeterminate)
+        );
+        assert_eq!(
+            history_jsonl(&actor.state.conversation).unwrap(),
+            history_jsonl(&mutated).unwrap(),
+            "Leg B: NoSilentRevert — memory must not revert"
+        );
+        worker2.abort();
+    }
+}
+
+/// Round 2 follow-up (Bug 3): Plain rewrite Sub-branch A2 must enforce C5 lineage matching and
+/// C5 generation monotonicity (refusing adoption if disk's non-compound authority has a foreign
+/// lineage, OR if disk wiped authority while `confirmed_generation > 0`).
+#[tokio::test]
+async fn fleet_r2_plain_rewrite_c5_foreign_lineage_and_wiped_authority_fail_closed() {
+    use crate::persistence::native::{
+        NativeHistoryRewrite, NativeRewriteIntent, NativeTimedOutRewrite, canonical_before,
+        history_boundary, history_jsonl,
+    };
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    let before = vec![
+        ConversationItem::user("c5 plain 1"),
+        ConversationItem::user("c5 plain 2"),
+    ];
+    let after = vec![ConversationItem::user("[c5 plain compacted]")];
+
+    // Leg A: foreign-lineage non-compound authority on disk during plain rewrite adoption.
+    {
+        let disk = KpbDisk::default();
+        *disk.history.lock().unwrap() = after.clone();
+        let (control, persistence, worker) = FleetFifoControl::new(disk.clone());
+        *control.authority_bytes.lock().unwrap() = Some(std::sync::Arc::<[u8]>::from(
+            serde_json::to_vec(&serde_json::json!({
+                "lineage": "foreign-session",
+                "high_water": 2,
+                "transaction": "foreign-tx",
+            }))
+            .unwrap(),
+        ));
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut actor = ChatStateActor {
+            state: super::state::ChatState::new(before.clone(), test_config()),
+            pruning_config: Default::default(),
+            persistence: Box::new(persistence),
+            cmd_rx: rx,
+            event_tx,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            native_build_sequence: 0,
+            actor_nonce: 1,
+            native_timeouts: crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+        };
+        actor.state.native.lineage = Some("mock".into());
+        actor.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+        actor.state.native.unavailable_clearable = true;
+        actor.state.native.reload_after_reject = true;
+        actor.state.native.timed_out_rewrite = Some(NativeTimedOutRewrite {
+            intent: NativeRewriteIntent {
+                kind: "compaction",
+                base_len: before.len(),
+                base_boundary: history_boundary(&before).unwrap(),
+                image: after.clone(),
+                compaction: true,
+                reseed: true,
+                strip_backup: false,
+            },
+            before_len: before.len(),
+            before_boundary: Some(history_boundary(&before).unwrap()),
+            after: after.clone(),
+            rewrite: NativeHistoryRewrite {
+                before: canonical_before(&before).unwrap(),
+                image_bytes: history_jsonl(&after).unwrap().into(),
+                pre_strip_backup: false,
+                write: None,
+            },
+        });
+        actor.reload_after_reject_timeout().await;
+        assert!(
+            actor.state.native.reload_after_reject,
+            "Leg A: foreign-lineage authority must refuse plain adoption and keep reload_after_reject=true"
+        );
+        assert_eq!(
+            actor.state.conversation.len(),
+            before.len(),
+            "Leg A: must not adopt under foreign lineage"
+        );
+        worker.abort();
+    }
+
+    // Leg B: authority wiped from disk (`read.authority == None`) while `confirmed_generation > 0`.
+    {
+        let disk = KpbDisk::default();
+        *disk.history.lock().unwrap() = after.clone();
+        let (_control, persistence, worker) = FleetFifoControl::new(disk.clone());
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut actor = ChatStateActor {
+            state: super::state::ChatState::new(before.clone(), test_config()),
+            pruning_config: Default::default(),
+            persistence: Box::new(persistence),
+            cmd_rx: rx,
+            event_tx,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            native_build_sequence: 0,
+            actor_nonce: 1,
+            native_timeouts: crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+        };
+        actor.state.native.lineage = Some("mock".into());
+        actor.state.native.confirmed_generation = 2;
+        actor.state.native.unavailable = Some(NativeUnavailable::StaleHistory);
+        actor.state.native.unavailable_clearable = false;
+        actor.state.native.reload_after_reject = true;
+        actor.state.native.timed_out_rewrite = Some(NativeTimedOutRewrite {
+            intent: NativeRewriteIntent {
+                kind: "compaction",
+                base_len: before.len(),
+                base_boundary: history_boundary(&before).unwrap(),
+                image: after.clone(),
+                compaction: true,
+                reseed: true,
+                strip_backup: false,
+            },
+            before_len: before.len(),
+            before_boundary: Some(history_boundary(&before).unwrap()),
+            after: after.clone(),
+            rewrite: NativeHistoryRewrite {
+                before: canonical_before(&before).unwrap(),
+                image_bytes: history_jsonl(&after).unwrap().into(),
+                pre_strip_backup: false,
+                write: None,
+            },
+        });
+        actor.reload_after_reject_timeout().await;
+        assert!(
+            actor.state.native.reload_after_reject,
+            "Leg B: wiped authority with confirmed_generation > 0 must refuse plain adoption (C5 monotonicity)"
+        );
+        assert_eq!(
+            actor.state.conversation.len(),
+            before.len(),
+            "Leg B: must not adopt after authority wipe"
+        );
+        worker.abort();
+    }
+}
+
+/// Round 2 follow-up (Bug 4): `apply_native_orphan_primary_rejects` receiving an explicit
+/// `Err(NativeUnavailable::Indeterminate)` (e.g. lock-busy timeout or post-publish unknown outcome)
+/// MUST treat it as an unknown outcome and re-queue the key so the next reload rejects it,
+/// rather than permanently dropping the key.
+#[tokio::test]
+async fn fleet_r2_orphan_reject_indeterminate_requeues_and_rejects_on_reload() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    let disk = KpbDisk::default();
+    n17p_leave_orphan_pending(&disk, "fleet-r2-orph-indet").await;
+    assert_eq!(n17p_resolutions(&disk), vec!["Pending".to_string()]);
+
+    let (control, persistence, worker) = FleetFifoControl::new(disk.clone());
+    let (entered, release) = control.arm_native_write();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let history = disk.history.lock().unwrap().clone();
+    let handle = ChatStateActor::spawn_with_native_timeouts(
+        history,
+        test_config(),
+        Default::default(),
+        Box::new(persistence),
+        event_tx,
+        token.clone(),
+        crate::actor::NativeTimeouts::PRODUCTION,
+    );
+    entered.await.unwrap();
+    release
+        .send(FleetGateAction::FailWith(NativeUnavailable::Indeterminate))
+        .unwrap();
+
+    let read = handle.read_native_history().await;
+    assert!(read.is_ok(), "reload must succeed: {read:?}");
+    assert_eq!(
+        n17p_resolutions(&disk),
+        vec!["Rejected".to_string()],
+        "Bug 4: Err(Indeterminate) on orphan reject must re-queue the key for the reload pass"
+    );
+    token.cancel();
+    worker.abort();
+}
+
+/// Round 2 follow-up (prior untested edge cases):
+/// - Leg A: Branch A item-level tail replay when a post-timeout `PersistenceMsg::Chat` append was
+///   dropped before `read_native_reconcile()` (verifies `later[kept..]` re-appends missing items).
+/// - Leg B: External chat divergence on `read.chat` during Branch A adoption fails closed.
+#[tokio::test]
+async fn fleet_r2_branch_a_reappends_dropped_tail_and_refuses_external_chat_divergence() {
+    use crate::persistence::native::{NativePrimaryDecision, history_jsonl};
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Leg A: dropped post-timeout tail item is re-appended on compound Branch A adoption.
+    {
+        let disk = KpbDisk::default();
+        let (control, handle, token, worker) = fleet_fifo_spawn(
+            &disk,
+            crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+        );
+        handle.push_user_message(ConversationItem::user("tail replay 1"));
+        let lease = fleet_commit_capture_turn(&handle, "fleet-r2-tail-1", 1, "tr1").await;
+        handle
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await
+            .unwrap();
+        let before_items = handle.get_conversation().await;
+        let snap = crate::CompactionSnapshot::of(&before_items);
+
+        let (entered, release) = control.arm_rewrite();
+        let rw_task = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .install_compaction(vec![ConversationItem::user("[compacted tail base]")], snap)
+                    .await
+            }
+        });
+        entered.await.unwrap();
+        assert_ne!(rw_task.await.unwrap(), crate::CompactionInstall::Installed);
+
+        release.send(FleetGateAction::Land).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while kpih_stored_generation(&disk) != Some(3) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let landed_auth = control.authority_bytes.lock().unwrap().clone().unwrap();
+        let landed_cp = disk.checkpoint.lock().unwrap().clone().unwrap();
+        token.cancel();
+        worker.abort();
+
+        let (control2, persistence2, worker2) = FleetFifoControl::new(disk.clone());
+        *control2.authority_bytes.lock().unwrap() = Some(landed_auth.clone());
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let tail_item = ConversationItem::user("dropped post-timeout tail");
+        let mut mem_with_tail = before_items.clone();
+        mem_with_tail.push(tail_item.clone());
+        let mut actor = ChatStateActor {
+            state: super::state::ChatState::new(mem_with_tail, test_config()),
+            pruning_config: Default::default(),
+            persistence: Box::new(persistence2),
+            cmd_rx: rx,
+            event_tx,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            native_build_sequence: 0,
+            actor_nonce: 1,
+            native_timeouts: crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+        };
+        actor.state.native.lineage = Some("mock".into());
+        actor.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+        actor.state.native.unavailable_clearable = true;
+        actor.state.native.reload_after_reject = true;
+        let commit: NativeCompoundCommit = serde_json::from_slice(&landed_auth).unwrap();
+        let after = vec![ConversationItem::user("[compacted tail base]")];
+        actor.state.native.timed_out_rewrite = Some(crate::persistence::native::NativeTimedOutRewrite {
+            intent: crate::persistence::native::NativeRewriteIntent {
+                kind: "compaction",
+                base_len: before_items.len(),
+                base_boundary: crate::persistence::native::history_boundary(&before_items).unwrap(),
+                image: after.clone(),
+                compaction: true,
+                reseed: true,
+                strip_backup: false,
+            },
+            before_len: before_items.len(),
+            before_boundary: Some(crate::persistence::native::history_boundary(&before_items).unwrap()),
+            after: after.clone(),
+            rewrite: crate::persistence::native::NativeHistoryRewrite {
+                before: crate::persistence::native::canonical_before(&before_items).unwrap(),
+                image_bytes: history_jsonl(&after).unwrap().into(),
+                pre_strip_backup: false,
+                write: Some(crate::persistence::native::NativeRewriteWrite {
+                    commit,
+                    authority_bytes: landed_auth,
+                    checkpoint: landed_cp,
+                    image_bytes: history_jsonl(&after).unwrap().into(),
+                    pending: crate::persistence::native::NativePendingProtection::default(),
+                }),
+            },
+        });
+        assert_eq!(disk.history.lock().unwrap().len(), 1, "precondition: tail missing on disk");
+        actor.reload_after_reject_timeout().await;
+        assert!(!actor.state.native.reload_after_reject);
+        assert_eq!(actor.state.native.unavailable, None);
+        assert_eq!(actor.state.conversation.len(), 2);
+        let _ = actor.persistence.read_native_reconcile().await;
+        assert_eq!(
+            history_jsonl(&disk.history.lock().unwrap()).unwrap(),
+            history_jsonl(&actor.state.conversation).unwrap(),
+            "Leg A: Branch A must re-append dropped tail items so disk matches memory"
+        );
+        worker2.abort();
+    }
+
+    // Leg B: external writer appended an unrelated item to disk -> Branch A fails closed.
+    {
+        let before = vec![
+            ConversationItem::user("ext div 1"),
+            ConversationItem::user("ext div 2"),
+        ];
+        let after = vec![ConversationItem::user("[ext div compacted]")];
+        let disk = KpbDisk::default();
+        *disk.history.lock().unwrap() = vec![
+            ConversationItem::user("[ext div compacted]"),
+            ConversationItem::user("FOREIGN EXTERNAL WRITER ITEM"),
+        ];
+        let (_control, persistence, worker) = FleetFifoControl::new(disk.clone());
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut actor = ChatStateActor {
+            state: super::state::ChatState::new(before.clone(), test_config()),
+            pruning_config: Default::default(),
+            persistence: Box::new(persistence),
+            cmd_rx: rx,
+            event_tx,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            native_build_sequence: 0,
+            actor_nonce: 1,
+            native_timeouts: crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+        };
+        actor.state.native.lineage = Some("mock".into());
+        actor.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+        actor.state.native.unavailable_clearable = true;
+        actor.state.native.reload_after_reject = true;
+        actor.state.native.timed_out_rewrite = Some(crate::persistence::native::NativeTimedOutRewrite {
+            intent: crate::persistence::native::NativeRewriteIntent {
+                kind: "compaction",
+                base_len: before.len(),
+                base_boundary: crate::persistence::native::history_boundary(&before).unwrap(),
+                image: after.clone(),
+                compaction: true,
+                reseed: true,
+                strip_backup: false,
+            },
+            before_len: before.len(),
+            before_boundary: Some(crate::persistence::native::history_boundary(&before).unwrap()),
+            after: after.clone(),
+            rewrite: crate::persistence::native::NativeHistoryRewrite {
+                before: crate::persistence::native::canonical_before(&before).unwrap(),
+                image_bytes: history_jsonl(&after).unwrap().into(),
+                pre_strip_backup: false,
+                write: None,
+            },
+        });
+        actor.reload_after_reject_timeout().await;
+        assert!(
+            actor.state.native.reload_after_reject,
+            "Leg B: external chat divergence must keep reload_after_reject=true"
+        );
+        assert_eq!(
+            actor.state.native.unavailable,
+            Some(NativeUnavailable::Indeterminate)
+        );
+        assert_eq!(actor.state.conversation.len(), before.len());
+        worker.abort();
+    }
 }
 
 

@@ -520,6 +520,9 @@ impl ChatStateActor {
                         if self.state.native.reload_after_reject {
                             self.reload_after_reject_timeout().await;
                         }
+                        if !self.state.native.cancel_ack.is_empty() {
+                            self.settle_native_cancel_ack().await;
+                        }
                         if self.state.native.pending_rewrite.is_some() {
                             self.settle_native_rewrite().await;
                         }
@@ -589,9 +592,46 @@ impl ChatStateActor {
             (offset == on_disk.len()).then_some(kept)
         }
 
-        // Tracks if Sub-branch A2 verified a non-landing plain rewrite over a non-compound
-        // (potentially stale) legacy head on disk.
-        let mut verified_plain_not_landed_legacy_lineage: Option<Option<String>> = None;
+        /// Parse a non-compound legacy authority header from raw `authority.json` bytes and
+        /// verify C5 lineage + generation monotonicity (`high_water >= confirmed_generation`).
+        /// Returns `None` on invalid JSON, compound commits, empty/mismatched lineage, or
+        /// generation regression.
+        fn parse_non_compound_legacy_head(
+            bytes: &[u8],
+            expected_lineage: Option<&str>,
+            confirmed_generation: u64,
+        ) -> Option<String> {
+            let header = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+            if header
+                .get("record_kind")
+                .and_then(serde_json::Value::as_str)
+                == Some("native_compound_commit")
+            {
+                return None;
+            }
+            let auth_lineage = header
+                .get("lineage")
+                .and_then(|v| v.get("id").or(Some(v)))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())?
+                .to_owned();
+            if let Some(expected) = expected_lineage
+                && auth_lineage != expected
+            {
+                return None;
+            }
+            let high_water = header
+                .get("high_water")
+                .and_then(serde_json::Value::as_u64)?;
+            if high_water < confirmed_generation {
+                return None;
+            }
+            Some(auth_lineage)
+        }
+
+        // Tracks if Sub-branch A2 verified a non-landing plain rewrite over a C5-validated
+        // non-compound (potentially stale) legacy head on disk.
+        let mut verified_plain_not_landed_legacy_lineage: Option<String> = None;
 
         // Branch A (C3): whenever an unknown rewrite outcome is pending, NEVER skip straight to
         // Branch B's `direct_match` (Gap B); decide via `read_native_reconcile()` behind
@@ -687,27 +727,24 @@ impl ChatStateActor {
                 }
                 // Sub-branch A2: Plain rewrite (no checkpoint or stale non-compound legacy head)
                 None => {
-                    let non_compound_authority_lineage: Option<Option<String>> =
+                    let non_compound_authority_lineage: Option<String> =
                         match read.authority.as_deref() {
-                            None => None,
-                            Some(bytes) => {
-                                let Ok(header) =
-                                    serde_json::from_slice::<serde_json::Value>(bytes)
-                                else {
-                                    return;
-                                };
-                                if header
-                                    .get("record_kind")
-                                    .and_then(serde_json::Value::as_str)
-                                    == Some("native_compound_commit")
-                                {
+                            None => {
+                                // C5 monotonicity: if this actor previously confirmed a generation,
+                                // a missing authority file is a wipe/regression — fail closed.
+                                if self.state.native.confirmed_generation > 0 {
                                     return;
                                 }
-                                let auth_lineage = header
-                                    .get("lineage")
-                                    .and_then(|v| v.get("id").or(Some(v)))
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(str::to_owned);
+                                None
+                            }
+                            Some(bytes) => {
+                                let Some(auth_lineage) = parse_non_compound_legacy_head(
+                                    bytes,
+                                    self.state.native.lineage.as_deref(),
+                                    self.state.native.confirmed_generation,
+                                ) else {
+                                    return;
+                                };
                                 Some(auth_lineage)
                             }
                         };
@@ -726,7 +763,13 @@ impl ChatStateActor {
                         let starts_with_before = read.chat.len() >= before_byte_len
                             && digest(&read.chat[..before_byte_len])
                                 == pending.rewrite.before.raw_digest;
-                        if starts_with_image && (same_image || !starts_with_before) {
+                        // `starts_with_before` only shadows `starts_with_image` when `image` is a
+                        // prefix of `before` (`before_byte_len >= img_len`). When `before` is a
+                        // strict prefix of `image` (`img_len > before_byte_len`, e.g.,
+                        // IntegrityRepair), `starts_with_image` proves the rewrite landed.
+                        if starts_with_image
+                            && (same_image || img_len > before_byte_len || !starts_with_before)
+                        {
                             crate::persistence::native::DEFECT_LOG_COUNT
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             tracing::error!(
@@ -736,6 +779,31 @@ impl ChatStateActor {
                             );
                             self.fail_native_known_bad(NativeUnavailable::Indeterminate, true);
                             return;
+                        }
+                        // If no authority exists on disk, ensure disk chat isn't externally
+                        // diverged before dropping `timed_out_rewrite` into Branch B.
+                        if non_compound_authority_lineage.is_none() && !starts_with_before {
+                            let expected_now = self
+                                .state
+                                .native
+                                .loaded_pin
+                                .as_ref()
+                                .and_then(|pin| pin.before(&self.state.conversation))
+                                .map_or_else(
+                                    || {
+                                        crate::persistence::native::canonical_before(
+                                            &self.state.conversation,
+                                        )
+                                    },
+                                    Ok,
+                                );
+                            let matches_now = expected_now.is_ok_and(|b| {
+                                read.chat.len() as u64 == b.byte_len
+                                    && digest(&read.chat) == b.raw_digest
+                            });
+                            if !matches_now {
+                                return;
+                            }
                         }
                         self.state.native.timed_out_rewrite = None;
                     } else {
@@ -760,10 +828,11 @@ impl ChatStateActor {
                             self.state.native.timed_out_rewrite = None;
                             self.state.native.reload_after_reject = false;
                             let mut cleared_unavailable = false;
-                            if non_compound_authority_lineage.is_some() {
-                                // Disk holds a stale legacy head that no longer describes chat:
-                                // keep native closed as known-bad (preserving any earlier known-bad
-                                // reason) while allowing plain rewrites to proceed.
+                            if let Some(auth_lineage) = non_compound_authority_lineage {
+                                // Disk holds a C5-validated stale legacy head that no longer
+                                // describes chat: keep native closed as known-bad (preserving any
+                                // earlier known-bad reason) while allowing plain rewrites.
+                                self.state.native.lineage.get_or_insert(auth_lineage);
                                 self.fail_native_known_bad(NativeUnavailable::StaleHistory, false);
                             } else if self.state.native.unavailable_clearable {
                                 self.state.native.unavailable = None;
@@ -804,22 +873,50 @@ impl ChatStateActor {
         let read = match tokio::time::timeout(limit, self.persistence.read_native_history()).await {
             Ok(Ok(Ok(read))) => read,
             Ok(Ok(Err(reason))) => {
-                // If Sub-branch A2 already verified that a non-landing plain rewrite left disk's
-                // chat_history.jsonl matching memory under a same-lineage stale non-compound
-                // legacy head, `read_native_history()` returns `StaleHistory` because the legacy
-                // head doesn't match chat. Keep native closed as known-bad and clear reload so
-                // future plain compactions aren't wedged on ReloadPending.
-                if let Some(auth_lineage) = verified_plain_not_landed_legacy_lineage
-                    && reason == NativeUnavailable::StaleHistory
-                    && self
-                        .state
-                        .native
-                        .lineage
-                        .as_deref()
-                        .is_none_or(|expected| auth_lineage.as_deref() == Some(expected))
-                {
-                    self.fail_native_known_bad(NativeUnavailable::StaleHistory, false);
-                    self.state.native.reload_after_reject = false;
+                // When disk holds a same-lineage stale non-compound legacy head that no longer
+                // describes `chat_history.jsonl`, `read_native_history()` returns `StaleHistory`.
+                // Verify via Branch A's already-checked evidence or a FIFO `read_native_reconcile()`
+                // that the head is non-compound, matches our lineage & generation floor, and disk's
+                // chat matches memory's conversation; if so, latch known-bad `StaleHistory` and
+                // clear `reload_after_reject` so plain compactions never wedge on `ReloadPending`
+                // (while foreign-lineage, compound, regressed, or diverged disks stay failed closed).
+                if reason == NativeUnavailable::StaleHistory {
+                    if let Some(auth_lineage) = verified_plain_not_landed_legacy_lineage {
+                        self.state.native.lineage.get_or_insert(auth_lineage);
+                        self.fail_native_known_bad(NativeUnavailable::StaleHistory, false);
+                        self.state.native.reload_after_reject = false;
+                    } else if let Ok(Ok(Ok(reconcile))) = tokio::time::timeout(
+                        self.native_timeouts().reload_read,
+                        self.persistence.read_native_reconcile(),
+                    )
+                    .await
+                        && let Some(bytes) = reconcile.authority.as_deref()
+                        && let Some(auth_lineage) = parse_non_compound_legacy_head(
+                            bytes,
+                            self.state.native.lineage.as_deref(),
+                            self.state.native.confirmed_generation,
+                        )
+                        && let Ok(expected_before) = self
+                            .state
+                            .native
+                            .loaded_pin
+                            .as_ref()
+                            .and_then(|pin| pin.before(&self.state.conversation))
+                            .map_or_else(
+                                || {
+                                    crate::persistence::native::canonical_before(
+                                        &self.state.conversation,
+                                    )
+                                },
+                                Ok,
+                            )
+                        && reconcile.chat.len() as u64 == expected_before.byte_len
+                        && digest(&reconcile.chat) == expected_before.raw_digest
+                    {
+                        self.state.native.lineage.get_or_insert(auth_lineage);
+                        self.fail_native_known_bad(NativeUnavailable::StaleHistory, false);
+                        self.state.native.reload_after_reject = false;
+                    }
                 }
                 return;
             }
