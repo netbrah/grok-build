@@ -378,36 +378,75 @@ pub(crate) fn seed_consent_state_from_gate(
 }
 #[cfg(test)]
 pub(super) mod park_request_counter {
-    //! Tests: how many park requests each `input_paused` flag has seen, counted where the request is made, so a fake
-    //! reader need not sample the flag and cannot miss a request.
-    use std::sync::atomic::AtomicBool;
+    //! Tests: how many park requests a registered `input_paused` flag has seen, counted where the request is made, so a
+    //! fake reader need not sample the flag and cannot miss a request.
+    //!
+    //! A flag is counted only while a test holds its [`Registration`]. The entry is keyed by the flag's address and by
+    //! an id from a counter that never repeats, and it is removed when the registration drops. A later flag at the same
+    //! address is therefore not registered, or registered under a new id, and never inherits an old count.
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{LazyLock, Mutex};
 
-    static COUNTS: LazyLock<Mutex<Vec<(usize, usize)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+    /// (address, id, count) of each registered flag.
+    static COUNTS: LazyLock<Mutex<Vec<(usize, usize, usize)>>> =
+        LazyLock::new(|| Mutex::new(Vec::new()));
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
-    fn key(input_paused: &AtomicBool) -> usize {
+    fn address(input_paused: &AtomicBool) -> usize {
         std::ptr::from_ref(input_paused) as usize
     }
 
-    pub(in crate::app) fn record(input_paused: &AtomicBool) {
+    /// Counts park requests on one flag until dropped. Declare it after the flag, so it drops first.
+    pub(in crate::app) struct Registration<'a> {
+        input_paused: &'a AtomicBool,
+        id: usize,
+    }
+
+    pub(in crate::app) fn register(input_paused: &AtomicBool) -> Registration<'_> {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-        let key = key(input_paused);
-        match counts.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, n)) => *n += 1,
-            None => counts.push((key, 1)),
+        let address = address(input_paused);
+        counts.retain(|(a, _, _)| *a != address);
+        counts.push((address, id, 0));
+        Registration { input_paused, id }
+    }
+
+    impl Registration<'_> {
+        pub(in crate::app) fn count(&self) -> usize {
+            let counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            counts
+                .iter()
+                .find(|(_, id, _)| *id == self.id)
+                .map_or(0, |(_, _, n)| *n)
         }
     }
 
+    impl Drop for Registration<'_> {
+        fn drop(&mut self) {
+            let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            counts.retain(|(_, id, _)| *id != self.id);
+        }
+    }
+
+    /// The count of the registration on this flag, or 0 if it has none.
     pub(in crate::app) fn count(input_paused: &AtomicBool) -> usize {
         let counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-        let key = key(input_paused);
+        let address = address(input_paused);
         counts
             .iter()
-            .find(|(k, _)| *k == key)
-            .map_or(0, |(_, n)| *n)
+            .find(|(a, _, _)| *a == address)
+            .map_or(0, |(_, _, n)| *n)
+    }
+
+    /// Counts a request only for a flag that is registered now.
+    pub(in crate::app) fn record(input_paused: &AtomicBool) {
+        let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let address = address(input_paused);
+        if let Some((_, _, n)) = counts.iter_mut().find(|(a, _, _)| *a == address) {
+            *n += 1;
+        }
     }
 }
-
 /// Pause terminal input and wait up to `timeout` for the reader to acknowledge.
 /// Returns with the pause still asserted; the handoff owner resumes the reader.
 pub(super) fn park_input_reader(

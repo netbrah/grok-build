@@ -998,6 +998,7 @@ fn exit_retries_a_failed_park_before_falling_back_to_the_drop_window() {
         .unwrap_or_else(|e| e.into_inner());
     let prev = terminal_globals();
     let input_paused = AtomicBool::new(false);
+    let park_requests = crate::app::event_loop::park_request_counter::register(&input_paused);
     let reader_parked = AtomicBool::new(false);
     let stop = AtomicBool::new(false);
     let app = std::thread::scope(|scope| {
@@ -1007,6 +1008,11 @@ fn exit_retries_a_failed_park_before_falling_back_to_the_drop_window() {
         app
     });
     restore_terminal_globals(prev);
+    assert_eq!(
+        park_requests.count(),
+        2,
+        "the first park failed and the retry ran: exactly two park requests"
+    );
     // The retried park succeeded, but the test has no tty to probe, so the exit opens the drop window (round 7).
     assert!(
         app.copy_exit_fence.is_some(),
@@ -1723,6 +1729,7 @@ fn a_park_that_succeeds_on_the_retry_runs_the_probe_and_opens_no_drop_window() {
     ));
     EXIT_PROBE_TTY.replace(Some(Box::new(SharedScripted(scripted.clone()))));
     let input_paused = AtomicBool::new(false);
+    let park_requests = crate::app::event_loop::park_request_counter::register(&input_paused);
     let reader_parked = AtomicBool::new(false);
     let stop = AtomicBool::new(false);
     let app = std::thread::scope(|scope| {
@@ -1732,6 +1739,7 @@ fn a_park_that_succeeds_on_the_retry_runs_the_probe_and_opens_no_drop_window() {
         app
     });
     EXIT_PROBE_TTY.replace(None);
+    let recorded = park_requests.count();
     restore_terminal_globals(prev);
     let scripted = scripted.borrow();
     assert_eq!(
@@ -1748,6 +1756,10 @@ fn a_park_that_succeeds_on_the_retry_runs_the_probe_and_opens_no_drop_window() {
         "a fence that ended on its own reply needs no drop window"
     );
     assert!(!input_paused.load(Ordering::Acquire), "input resumed");
+    assert_eq!(
+        recorded, 2,
+        "the first park failed and the retry ran: exactly two park requests"
+    );
 }
 
 // harness-lead's delta review of 748353594: an entry that aborts leaves the user in fullscreen, so the last exit's drop
@@ -1820,4 +1832,52 @@ fn an_entry_whose_reader_does_not_park_keeps_the_last_exit_drop_window() {
     );
     assert!(app.copy_mode.is_none(), "still in fullscreen");
     assert_late_ctrl_c_still_dropped(&mut app, "reader did not park");
+}
+
+// harness-lead's review of b9f71f6d: a later flag at a reused address must not inherit an earlier flag's park count.
+
+#[test]
+fn a_park_count_is_not_inherited_by_a_later_flag_at_the_same_address() {
+    use crate::app::event_loop::park_request_counter;
+    // One stack slot holds the earlier flag, then, after it is dropped, the later flag: a reused address for certain.
+    let mut slot = std::mem::MaybeUninit::<AtomicBool>::uninit();
+    let earlier = slot.write(AtomicBool::new(false));
+    let address = std::ptr::from_ref(&*earlier) as usize;
+    {
+        let registration = park_request_counter::register(earlier);
+        park_request_counter::record(earlier);
+        park_request_counter::record(earlier);
+        assert_eq!(registration.count(), 2);
+    }
+    // SAFETY: the earlier flag is no longer used; dropping it ends its lifetime before the slot is written again.
+    unsafe { std::ptr::drop_in_place(earlier) };
+
+    let input_paused = slot.write(AtomicBool::new(false));
+    assert_eq!(
+        std::ptr::from_ref(&*input_paused) as usize,
+        address,
+        "the later flag is at the earlier flag's address"
+    );
+    assert_eq!(
+        park_request_counter::count(input_paused),
+        0,
+        "an unregistered flag has no count"
+    );
+    park_request_counter::record(input_paused);
+    assert_eq!(
+        park_request_counter::count(input_paused),
+        0,
+        "requests on an unregistered flag are not counted"
+    );
+    let registration = park_request_counter::register(input_paused);
+    assert_eq!(
+        registration.count(),
+        0,
+        "a new registration starts from zero"
+    );
+    park_request_counter::record(input_paused);
+    assert_eq!(registration.count(), 1);
+    drop(registration);
+    // SAFETY: as above; the slot is not read after this.
+    unsafe { std::ptr::drop_in_place(input_paused) };
 }
