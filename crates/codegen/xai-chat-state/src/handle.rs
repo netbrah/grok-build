@@ -531,9 +531,11 @@ impl ChatStateHandle {
             })
             .is_err()
         {
-            return crate::CompactionInstall::NotAcked;
+            return crate::CompactionInstall::NotAcked(crate::NativeRewriteRefusal::actor_closed());
         }
-        response.await.unwrap_or(crate::CompactionInstall::NotAcked)
+        response.await.unwrap_or_else(|_| {
+            crate::CompactionInstall::NotAcked(crate::NativeRewriteRefusal::actor_closed())
+        })
     }
 
     /// Replace conversation history outside compaction through the guarded settle (formal's N1:

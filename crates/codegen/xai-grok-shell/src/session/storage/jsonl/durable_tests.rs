@@ -5113,10 +5113,12 @@ async fn fleet_rewrite_writer_batches_dependency_dir_syncs() {
                 .await
                 .unwrap();
 
-            // Expect at most 4 directory syncs total: backup.json (native/), batched blobs/ + history/ (2),
-            // and staging.json (native/) — NOT 1 per blob in blobs/.
-            assert!(
-                dep_dir_syncs.load(Ordering::SeqCst) <= 4,
+            // Expect O(1) directory syncs independent of blob count (7 fixed barriers:
+            // backup.json, batched blobs/, batched history/, staging.json, chat mirror,
+            // materialized.json, current.json) instead of 1 per blob in blobs/.
+            assert_eq!(
+                dep_dir_syncs.load(Ordering::SeqCst),
+                7,
                 "rewrite writer must batch blobs/ directory syncs instead of syncing per blob; got {} dir syncs for {} blobs",
                 dep_dir_syncs.load(Ordering::SeqCst),
                 checkpoint.blobs.len()

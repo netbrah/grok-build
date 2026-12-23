@@ -43,4 +43,11 @@ pub enum ChatStateEvent {
         tool_name: String,
         error: String,
     },
+
+    /// A native-history persistence wait timed out (observability only; no content, paths, or secrets).
+    NativeHistoryTimeout {
+        site: &'static str,
+        limit_ms: u64,
+        elapsed_ms: u64,
+    },
 }
