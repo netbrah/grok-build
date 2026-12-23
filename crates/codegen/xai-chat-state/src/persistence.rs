@@ -240,10 +240,11 @@ pub mod native {
         pub lineage: Option<String>,
         pub checkpoint: Option<Arc<NativeCheckpoint>>,
         pub unavailable: Option<NativeUnavailable>,
-        /// True only when `unavailable` was set from `None` by a clearable unknown-outcome /
-        /// storage-I/O failure (`Indeterminate` or `Persistence`), never by a known-bad reason or
-        /// post-ack install failure. Decouples disk reload (which always runs when
-        /// `reload_after_reject` is set) from clearing `unavailable` (formal C6).
+        /// True only when `unavailable` was set from `None` by a clearable unknown-outcome
+        /// failure (`Indeterminate`, see `is_clearable_io_reason`), never by a known-bad reason
+        /// (including pre-publish `Persistence`) or post-ack install failure. Decouples disk
+        /// reload (which always runs when `reload_after_reject` is set) from clearing
+        /// `unavailable` (formal C6).
         pub unavailable_clearable: bool,
         /// Highest checkpoint generation confirmed on disk by this actor. Optimistic cancel writes
         /// (`write_native_cancel`) do not advance this until acknowledged in

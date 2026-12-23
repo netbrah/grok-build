@@ -20184,14 +20184,13 @@ impl FleetFifoControl {
             // refuse under a compound authority OR a legacy head that still describes chat;
             // allow under no authority OR a stale legacy head that no longer describes chat;
             // always enforce the `before` byte_len + raw_digest check.
-            if let Some(cp) = self.disk.checkpoint.lock().unwrap().as_ref() {
-                if cp.compound_lineage
+            if let Some(cp) = self.disk.checkpoint.lock().unwrap().as_ref()
+                && (cp.compound_lineage
                     || cp
                         .matches_history(&self.disk.history.lock().unwrap())
-                        .is_ok()
-                {
-                    return Err(S3lUnavailable::StaleHistory);
-                }
+                        .is_ok())
+            {
+                return Err(S3lUnavailable::StaleHistory);
             }
             if chat_bytes.len() as u64 != rewrite.before.byte_len
                 || crate::persistence::native::digest(&chat_bytes) != rewrite.before.raw_digest
@@ -21180,32 +21179,6 @@ async fn fleet_r2_known_bad_not_overwritten_by_rewrite_timeout() {
 async fn fleet_r2_pre_issued_lease_cannot_bypass_known_bad_or_overwrite_on_timeout() {
     use xai_grok_sampling_types::conversation::native_search_history::*;
 
-    let disk = KpbDisk::default();
-    let (control, handle, token, worker) = fleet_fifo_spawn(
-        &disk,
-        crate::actor::NativeTimeouts {
-            capture_write: KPIH_SHORT_LIMIT,
-            reload_read: KPIH_SHORT_LIMIT,
-            ..crate::actor::NativeTimeouts::PRODUCTION
-        },
-    );
-    handle.push_user_message(ConversationItem::user("pre-issued turn 1"));
-    // Issue lease1 while actor is still healthy.
-    let lease1 = handle
-        .begin_native_primary_capture("mock".into(), "fleet-r2-pre-1".into(), 1, None)
-        .await
-        .unwrap();
-
-    // Trip a known-bad state (`Fidelity`) via a second lease or capture refusal.
-    // Use `lease1` itself? No, use a second capture after finishing/holding or inject Fidelity on a
-    // second lease while lease1 is still open.
-    // Release lease1's full-budget reservation? Instead, use direct actor or begin a smaller capture.
-    // Better: create a second lease? `begin_native_capture` reserves `available` for lease1, so
-    // trip `Fidelity` via a capture attempt that hits `FailWith(Fidelity)` on lease1? No, we need
-    // lease1 to still be usable after known-bad is set, so set known-bad via `bootstrap` or direct actor!
-    token.cancel();
-    worker.abort();
-
     // Build an actor directly with a pre-issued lease AND a known-bad `Fidelity` latch.
     let disk2 = KpbDisk::default();
     let (control2, persistence2, worker2) = FleetFifoControl::new(disk2.clone());
@@ -21272,7 +21245,6 @@ async fn fleet_r2_pre_issued_lease_cannot_bypass_known_bad_or_overwrite_on_timeo
     drop(entered);
     drop(release);
     worker2.abort();
-    drop(control);
 }
 
 /// Finding 2 (medium): the shell marks a lease unavailable after its 6 s ack timeout while the

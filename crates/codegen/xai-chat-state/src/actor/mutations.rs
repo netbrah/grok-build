@@ -160,9 +160,9 @@ impl ChatStateActor {
         self.state.native.reload_after_reject |= needs_reload;
     }
 
-    /// Latch a storage-I/O / unknown-outcome failure (`Indeterminate` or `Persistence`).
-    /// Never overwrites or downgrades an earlier known-bad latch; delegates non-clearable reasons
-    /// to `fail_native_known_bad`.
+    /// Latch a storage-I/O / unknown-outcome failure (`Indeterminate` is clearable; non-clearable
+    /// reasons such as pre-publish `Persistence` delegate to `fail_native_known_bad`).
+    /// Never overwrites or downgrades an earlier known-bad latch.
     pub(super) fn fail_native_io(
         &mut self,
         reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,

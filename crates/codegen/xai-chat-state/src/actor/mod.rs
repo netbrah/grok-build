@@ -558,12 +558,11 @@ impl ChatStateActor {
             return;
         }
         // Projection gate: reconcile pending_projection before checking rewrite/checkpoint state.
-        if self.state.native.pending_projection.is_some() {
-            if self.reconcile_native_projection().await.is_err()
-                || self.state.native.pending_projection.is_some()
-            {
-                return;
-            }
+        if self.state.native.pending_projection.is_some()
+            && (self.reconcile_native_projection().await.is_err()
+                || self.state.native.pending_projection.is_some())
+        {
+            return;
         }
 
         fn matches_base_plus_tail(
@@ -572,10 +571,10 @@ impl ChatStateActor {
             base_digest: &str,
             later: &[xai_grok_sampling_types::ConversationItem],
         ) -> Option<usize> {
-            if chat.len() < base_len || digest(&chat[..base_len]) != base_digest {
+            let (base, on_disk) = chat.split_at_checked(base_len)?;
+            if digest(base) != base_digest {
                 return None;
             }
-            let on_disk = &chat[base_len..];
             let mut offset = 0usize;
             let mut kept = 0usize;
             for item in later {
@@ -583,7 +582,7 @@ impl ChatStateActor {
                     break;
                 }
                 let line = history_jsonl(std::slice::from_ref(item)).ok()?;
-                if on_disk.get(offset..offset + line.len()) != Some(&line[..]) {
+                if on_disk.get(offset..offset + line.len()) != Some(line.as_slice()) {
                     break;
                 }
                 offset += line.len();
@@ -661,11 +660,12 @@ impl ChatStateActor {
             };
 
             let intact = pending.before_boundary.as_ref().is_some_and(|expected| {
-                self.state.conversation.len() >= pending.before_len
-                    && history_boundary(&self.state.conversation[..pending.before_len])
-                        .ok()
-                        .as_ref()
-                        == Some(expected)
+                self.state
+                    .conversation
+                    .get(..pending.before_len)
+                    .and_then(|prefix| history_boundary(prefix).ok())
+                    .as_ref()
+                    == Some(expected)
             });
 
             match &pending.rewrite.write {
@@ -691,7 +691,10 @@ impl ChatStateActor {
                         {
                             return;
                         }
-                        let later = self.state.conversation[pending.before_len..].to_vec();
+                        let Some(later) = self.state.conversation.get(pending.before_len..) else {
+                            return;
+                        };
+                        let later = later.to_vec();
                         let img_digest = digest(&pending.rewrite.image_bytes);
                         let Some(kept) = matches_base_plus_tail(
                             &read.chat,
@@ -703,7 +706,7 @@ impl ChatStateActor {
                         };
                         self.install_native_checkpoint(Some(write.checkpoint.clone()));
                         self.raise_native_generation_floors();
-                        for item in &later[kept..] {
+                        for item in later.get(kept..).unwrap_or(&[]) {
                             self.persistence.persist_message(item);
                         }
                         let mut adopted = pending.after;
@@ -758,11 +761,13 @@ impl ChatStateActor {
                         == pending.rewrite.before.byte_len
                         && img_digest == pending.rewrite.before.raw_digest;
                     if !intact {
-                        let starts_with_image = read.chat.len() >= img_len
-                            && digest(&read.chat[..img_len]) == img_digest;
-                        let starts_with_before = read.chat.len() >= before_byte_len
-                            && digest(&read.chat[..before_byte_len])
-                                == pending.rewrite.before.raw_digest;
+                        let starts_with_image = read
+                            .chat
+                            .get(..img_len)
+                            .is_some_and(|prefix| digest(prefix) == img_digest);
+                        let starts_with_before = read.chat.get(..before_byte_len).is_some_and(
+                            |prefix| digest(prefix) == pending.rewrite.before.raw_digest,
+                        );
                         // `starts_with_before` only shadows `starts_with_image` when `image` is a
                         // prefix of `before` (`before_byte_len >= img_len`). When `before` is a
                         // strict prefix of `image` (`img_len > before_byte_len`, e.g.,
@@ -807,7 +812,10 @@ impl ChatStateActor {
                         }
                         self.state.native.timed_out_rewrite = None;
                     } else {
-                        let later = self.state.conversation[pending.before_len..].to_vec();
+                        let Some(later) = self.state.conversation.get(pending.before_len..) else {
+                            return;
+                        };
+                        let later = later.to_vec();
                         let after_kept =
                             matches_base_plus_tail(&read.chat, img_len, &img_digest, &later);
                         let before_kept = matches_base_plus_tail(
@@ -820,7 +828,7 @@ impl ChatStateActor {
                             && (before_kept.is_none() || same_image)
                         {
                             // Landed plain rewrite: adopt + replay missing tail items.
-                            for item in &later[kept..] {
+                            for item in later.get(kept..).unwrap_or(&[]) {
                                 self.persistence.persist_message(item);
                             }
                             let mut adopted = pending.after;
@@ -852,7 +860,7 @@ impl ChatStateActor {
                         {
                             // Plain rewrite did not land: re-append any dropped tail items and
                             // fall through to Branch B.
-                            for item in &later[kept..] {
+                            for item in later.get(kept..).unwrap_or(&[]) {
                                 self.persistence.persist_message(item);
                             }
                             self.state.native.timed_out_rewrite = None;
