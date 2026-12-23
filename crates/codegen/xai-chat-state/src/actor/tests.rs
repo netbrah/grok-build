@@ -23032,5 +23032,230 @@ async fn fleet_r2_branch_a_reappends_dropped_tail_and_refuses_external_chat_dive
     }
 }
 
+/// Review regression: when `resolve_native_primary` refuses a live `primary_pending` because
+/// `unavailable` or `reload_after_reject` is set, the caller (`sampler_turn.rs`) marks the lease
+/// unavailable and never retries resolution. `resolve_native_primary` must clear
+/// `owner.primary_pending` and enqueue the orphan key so the subsequent FIFO reload rejects it
+/// (both when `unavailable` clears AND when `reload_after_reject` clears with `unavailable == None`).
+#[tokio::test]
+async fn fleet_r2_resolve_primary_refusal_under_unavailable_or_reload_pending_rejects_orphan_on_reload()
+{
+    use crate::persistence::native::{NativePrimaryDecision, NativePrimaryPublication};
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    // Leg A: `unavailable == Some(Indeterminate)` + `reload_after_reject == true`.
+    {
+        let disk = KpbDisk::default();
+        let (_control, persistence, worker) = FleetFifoControl::new(disk.clone());
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut actor = ChatStateActor {
+            state: super::state::ChatState::new(Vec::new(), kpb_messages_config()),
+            pruning_config: Default::default(),
+            persistence: Box::new(persistence),
+            cmd_rx: rx,
+            event_tx,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            native_build_sequence: 0,
+            actor_nonce: 1,
+            native_timeouts: crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+        };
+        actor.bootstrap_native_history().await;
+        actor.push_user_message(ConversationItem::user("resolve refusal leg A"));
+        let lease = actor
+            .begin_native_capture(
+                "mock".into(),
+                "fleet-r2-res-ref-a".into(),
+                1,
+                None,
+                NativePrimaryPublication::Deferred,
+            )
+            .unwrap();
+        let (attempt, items) = fleet_attempt_and_items("rra");
+        actor
+            .append_native_evidence(
+                "fleet-r2-res-ref-a".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+            )
+            .await
+            .unwrap();
+        for item in items {
+            actor.push_model_output(item);
+        }
+        assert_eq!(n17p_resolutions(&disk), vec!["Pending".to_string()]);
+
+        // Simulate a transient clearable `Indeterminate` + `reload_after_reject` still active when
+        // `resolve_native_primary` runs (e.g., prelude reload timed out transiently).
+        actor.fail_native_io(NativeUnavailable::Indeterminate, true);
+        let res = actor
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await;
+        assert_eq!(res, Err(NativeUnavailable::Indeterminate));
+
+        // Now disk is healthy and reload succeeds, clearing `unavailable`.
+        actor.reload_after_reject_timeout().await;
+        assert!(!actor.state.native.reload_after_reject);
+        assert_eq!(actor.state.native.unavailable, None);
+        assert_eq!(
+            n17p_resolutions(&disk),
+            vec!["Rejected".to_string()],
+            "Leg A: Pending primary refused under unavailable must be rejected as orphan on reload"
+        );
+        worker.abort();
+    }
+
+    // Leg B: `unavailable == None` + `reload_after_reject == true` (e.g., after an orphan-reject
+    // timeout; reload runs with `cleared_unavailable == false`).
+    {
+        let disk = KpbDisk::default();
+        let (_control, persistence, worker) = FleetFifoControl::new(disk.clone());
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut actor = ChatStateActor {
+            state: super::state::ChatState::new(Vec::new(), kpb_messages_config()),
+            pruning_config: Default::default(),
+            persistence: Box::new(persistence),
+            cmd_rx: rx,
+            event_tx,
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            native_build_sequence: 0,
+            actor_nonce: 1,
+            native_timeouts: crate::actor::NativeTimeouts {
+                reload_read: KPIH_SHORT_LIMIT,
+                ..crate::actor::NativeTimeouts::PRODUCTION
+            },
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+        };
+        actor.bootstrap_native_history().await;
+        actor.push_user_message(ConversationItem::user("resolve refusal leg B"));
+        let lease = actor
+            .begin_native_capture(
+                "mock".into(),
+                "fleet-r2-res-ref-b".into(),
+                1,
+                None,
+                NativePrimaryPublication::Deferred,
+            )
+            .unwrap();
+        let (attempt, items) = fleet_attempt_and_items("rrb");
+        actor
+            .append_native_evidence(
+                "fleet-r2-res-ref-b".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+            )
+            .await
+            .unwrap();
+        for item in items {
+            actor.push_model_output(item);
+        }
+        assert_eq!(n17p_resolutions(&disk), vec!["Pending".to_string()]);
+
+        // `reload_after_reject = true` with `unavailable = None`.
+        actor.state.native.reload_after_reject = true;
+        let res = actor
+            .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+            .await;
+        assert_eq!(res, Err(NativeUnavailable::Indeterminate));
+
+        // Reload succeeds with `cleared_unavailable == false` -> must still reject the orphaned key.
+        actor.reload_after_reject_timeout().await;
+        assert!(!actor.state.native.reload_after_reject);
+        assert_eq!(actor.state.native.unavailable, None);
+        assert_eq!(
+            n17p_resolutions(&disk),
+            vec!["Rejected".to_string()],
+            "Leg B: Pending primary refused under reload_after_reject (unavailable=None) must be rejected on reload"
+        );
+        worker.abort();
+    }
+}
+
+/// Review regression: in Sub-branch A2 (`!intact`, no authority on disk), if memory changed (e.g.,
+/// via `restore_snapshot` or a dropped `replace_history`) while disk STILL holds old `before`
+/// (`starts_with_before == true`, `matches_now == false`), reload must NOT drop `timed_out_rewrite`
+/// and clear `reload_after_reject` / `unavailable` while memory and disk are silently diverged.
+#[tokio::test]
+async fn fleet_r2_not_intact_plain_no_authority_stale_before_stays_failed_closed() {
+    use crate::persistence::native::history_jsonl;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+
+    let before = vec![
+        ConversationItem::user("stale before 1"),
+        ConversationItem::user("stale before 2"),
+    ];
+    let after = vec![ConversationItem::user("[compacted stale before]")];
+    let memory_rewound = vec![ConversationItem::user("stale before 1")];
+
+    let disk = KpbDisk::default();
+    // Disk still holds old `before` (2 items), no authority file.
+    *disk.history.lock().unwrap() = before.clone();
+
+    let (_control, persistence, worker) = FleetFifoControl::new(disk.clone());
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let mut actor = ChatStateActor {
+        state: super::state::ChatState::new(memory_rewound.clone(), test_config()),
+        pruning_config: Default::default(),
+        persistence: Box::new(persistence),
+        cmd_rx: rx,
+        event_tx,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts {
+            reload_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+        hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
+    };
+    actor.state.native.lineage = Some("mock".into());
+    actor.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+    actor.state.native.unavailable_clearable = true;
+    actor.state.native.reload_after_reject = true;
+    actor.state.native.timed_out_rewrite =
+        Some(crate::persistence::native::NativeTimedOutRewrite {
+            intent: crate::persistence::native::NativeRewriteIntent {
+                kind: "compaction",
+                base_len: before.len(),
+                base_boundary: crate::persistence::native::history_boundary(&before).unwrap(),
+                image: after.clone(),
+                compaction: true,
+                reseed: true,
+                strip_backup: false,
+            },
+            before_len: before.len(),
+            before_boundary: Some(crate::persistence::native::history_boundary(&before).unwrap()),
+            after: after.clone(),
+            rewrite: crate::persistence::native::NativeHistoryRewrite {
+                before: crate::persistence::native::canonical_before(&before).unwrap(),
+                image_bytes: history_jsonl(&after).unwrap().into(),
+                pre_strip_backup: false,
+                write: None,
+            },
+        });
+
+    actor.reload_after_reject_timeout().await;
+    assert!(
+        actor.state.native.reload_after_reject,
+        "!intact with disk still holding stale before != memory must keep reload_after_reject=true"
+    );
+    assert_eq!(
+        actor.state.native.unavailable,
+        Some(NativeUnavailable::Indeterminate),
+        "!intact with disk still holding stale before != memory must not clear unavailable"
+    );
+    assert!(
+        actor.state.native.timed_out_rewrite.is_some(),
+        "!intact with disk still holding stale before != memory must keep timed_out_rewrite"
+    );
+    worker.abort();
+}
+
 
 

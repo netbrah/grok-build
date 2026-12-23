@@ -785,9 +785,11 @@ impl ChatStateActor {
                             self.fail_native_known_bad(NativeUnavailable::Indeterminate, true);
                             return;
                         }
-                        // If no authority exists on disk, ensure disk chat isn't externally
-                        // diverged before dropping `timed_out_rewrite` into Branch B.
-                        if non_compound_authority_lineage.is_none() && !starts_with_before {
+                        // If no authority exists on disk, ensure disk chat actually matches
+                        // memory's current conversation before dropping `timed_out_rewrite` into
+                        // Branch B (since `!intact`, disk still holding stale `before` is also
+                        // diverged from memory and must stay failed closed).
+                        if non_compound_authority_lineage.is_none() {
                             let expected_now = self
                                 .state
                                 .native

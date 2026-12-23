@@ -1425,16 +1425,31 @@ impl ChatStateActor {
                 Err(NativeUnavailable::ConflictingObservation)
             };
         }
-        if let Some(reason) = self.state.native.unavailable {
+        let pending = owner.primary_pending.clone();
+        let refusal = self.state.native.unavailable.or_else(|| {
+            self.state
+                .native
+                .reload_after_reject
+                .then_some(NativeUnavailable::Indeterminate)
+        });
+        if let Some(reason) = refusal {
+            if let Some(owner) = self.state.native.leases.get_mut(&lease.ordinal()) {
+                if let Some(pending) = owner.primary_pending.take() {
+                    let key = (
+                        owner.capability.request().to_owned(),
+                        lease.ordinal(),
+                        pending.attempt(),
+                    );
+                    if !self.state.native.orphan_primaries.contains(&key) {
+                        self.state.native.orphan_primaries.push(key);
+                    }
+                }
+                owner.inputs = None;
+            }
+            lease.unavailable(reason);
             return Err(reason);
         }
-        if self.state.native.reload_after_reject {
-            return Err(NativeUnavailable::Indeterminate);
-        }
-        let pending = owner
-            .primary_pending
-            .clone()
-            .ok_or(NativeUnavailable::StaleHistory)?;
+        let pending = pending.ok_or(NativeUnavailable::StaleHistory)?;
         if decision == NativePrimaryDecision::Committed && !pending.authorized() {
             return Err(NativeUnavailable::Cancelled);
         }
