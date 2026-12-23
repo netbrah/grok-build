@@ -5162,3 +5162,171 @@ async fn fleet_reopen_native_durable_warms_plain_authority_session() {
         .await;
 }
 
+/// Finding 5c: after `s3_authority_rename` publishes on disk in compound writers
+/// (`persist_native_checkpoint_and_ack`, `persist_native_projection_and_ack`,
+/// `persist_native_rewrite_and_ack`), an I/O failure inside `s3_recover_selected` must map to
+/// `NativeUnavailable::Indeterminate` (unknown outcome after publish), NOT `Persistence`.
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_r2_compound_post_publish_s3_recover_maps_to_indeterminate() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, NativePendingProtection, NativeWrite};
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+
+            // 1. `persist_native_projection_and_ack`: fail inside `s3_recover_selected` at "materialization"
+            //    (AFTER `s3_authority_rename` has published).
+            {
+                let directory = tempfile::tempdir().unwrap();
+                native_crash_copy_tree(fixture.directory.path(), directory.path());
+                let adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                    directory.path().to_path_buf(),
+                )
+                .with_native_projection_probe(|phase| {
+                    if phase == "materialization" {
+                        return Err(io::Error::other("post-publish materialization IO error"));
+                    }
+                    Ok(())
+                });
+                let result = adapter
+                    .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                    .await;
+                assert_eq!(
+                    result.err(),
+                    Some(NativeUnavailable::Indeterminate),
+                    "Finding 5c: post-publish s3_recover_selected error in persist_native_projection_and_ack must map to Indeterminate"
+                );
+            }
+
+            // First commit the projection cleanly so we have a compound authority on disk for (2) & (3).
+            let compound_dir = tempfile::tempdir().unwrap();
+            native_crash_copy_tree(fixture.directory.path(), compound_dir.path());
+            let clean_adapter =
+                JsonlStorageAdapter::with_explicit_session_dir(compound_dir.path().to_path_buf());
+            clean_adapter
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            let compound_cp = clean_adapter
+                .read_native_history(&fixture.info)
+                .await
+                .unwrap()
+                .checkpoint
+                .unwrap();
+            let loaded_history = clean_adapter
+                .load_session(&fixture.info)
+                .await
+                .unwrap()
+                .chat_history;
+
+            // 2. `persist_native_checkpoint_and_ack`: fail inside `s3_recover_selected` at
+            //    "current_checkpoint_mirror" (AFTER `s3_authority_rename` has published).
+            {
+                let directory = tempfile::tempdir().unwrap();
+                native_crash_copy_tree(compound_dir.path(), directory.path());
+                let lease = xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease::issue(
+                    compound_cp.record.lineage.id.clone(),
+                    "fleet-r2-compound-cp".into(),
+                    10,
+                    10,
+                    xai_grok_sampling_types::conversation::native_search_history::NATIVE_SOURCE_BYTES,
+                );
+                let attempt = std::sync::Arc::new(
+                    xai_grok_sampling_types::conversation::native_search_history::NativeAttemptEvidence {
+                        attempt: 1,
+                        admitted: true,
+                        response_started: true,
+                        provider_response_id: Some(serde_json::json!("msg_r2_pp")),
+                        source_stop_reason: Some("end_turn".into()),
+                        stream_complete: true,
+                        status: xai_grok_sampling_types::conversation::native_search_history::NativeResponseStatus::Accepted,
+                        blocks: vec![xai_grok_sampling_types::conversation::native_search_history::NativeCapturedBlock {
+                            wire_index: 0,
+                            arrival_ordinal: 0,
+                            raw: serde_json::json!({"type":"text","text":"r2 pp"}).to_string(),
+                            partial_json: None,
+                            state: xai_grok_sampling_types::conversation::native_search_history::NativeBlockState::ClosedFaithful,
+                        }],
+                        usage: std::collections::BTreeMap::new(),
+                        messages_metadata: xai_grok_sampling_types::conversation::native_search_history::NativeMessagesCapture::CompatibilityUnrecorded,
+                        latency_ms: Some(1),
+                        http_dispatches: 1,
+                        observed_bytes: 32,
+                        failed_block: None,
+                        view_roles: vec![None],
+                        view_digests: Vec::new(),
+                    },
+                );
+                let next_cp = std::sync::Arc::new(
+                    xai_chat_state::persistence::native::NativeCheckpoint::append_with_identity(
+                        Some(&compound_cp),
+                        &lease,
+                        &[attempt],
+                        &loaded_history,
+                        None,
+                    )
+                    .unwrap(),
+                );
+                let write = NativeWrite {
+                    previous_generation: compound_cp.record.generation,
+                    transaction: "r2-pp-cp".into(),
+                    checkpoint: next_cp,
+                };
+                let adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                    directory.path().to_path_buf(),
+                )
+                .with_native_projection_probe(|phase| {
+                    if phase == "current_checkpoint_mirror" {
+                        return Err(io::Error::other("post-publish mirror IO error"));
+                    }
+                    Ok(())
+                });
+                let result = adapter
+                    .persist_native_checkpoint_and_ack(
+                        &fixture.info,
+                        write,
+                        Some(NativePendingProtection::default()),
+                    )
+                    .await;
+                assert_eq!(
+                    result.err(),
+                    Some(NativeUnavailable::Indeterminate),
+                    "Finding 5c: post-publish s3_recover_selected error in persist_native_checkpoint_and_ack must map to Indeterminate"
+                );
+            }
+
+            // 3. `persist_native_rewrite_and_ack`: fail inside `s3_recover_selected` at "materialization"
+            //    (AFTER `s3_authority_rename` has published).
+            {
+                let directory = tempfile::tempdir().unwrap();
+                native_crash_copy_tree(compound_dir.path(), directory.path());
+                let after = vec![xai_grok_sampling_types::ConversationItem::user(
+                    "[r2 compound rewrite pp]",
+                )];
+                let rw_write = compound_cp.prepare_rewrite(&loaded_history, &after).unwrap();
+                let rewrite =
+                    NativeHistoryRewrite::new(&loaded_history, &after, Some(rw_write)).unwrap();
+                let adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                    directory.path().to_path_buf(),
+                )
+                .with_native_projection_probe(|phase| {
+                    if phase == "materialization" {
+                        return Err(io::Error::other("post-publish rewrite materialization IO error"));
+                    }
+                    Ok(())
+                });
+                let result = adapter
+                    .persist_native_rewrite_and_ack(&fixture.info, rewrite)
+                    .await;
+                assert_eq!(
+                    result.err(),
+                    Some(NativeUnavailable::Indeterminate),
+                    "Finding 5c: post-publish s3_recover_selected error in persist_native_rewrite_and_ack must map to Indeterminate"
+                );
+            }
+        })
+        .await;
+}
+
+
