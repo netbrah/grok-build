@@ -146,18 +146,19 @@ pub fn local_tool_search_guard_with_live_pending(
 fn next_user_turn_is_only_tool_results(items: &[ConversationItem], position: usize) -> bool {
     let assistant_side =
         |item: &ConversationItem| matches!(item, ConversationItem::Assistant(_) | ConversationItem::Discovery { .. });
-    let mut index = position + 1;
-    while index < items.len() && assistant_side(&items[index]) {
-        index += 1;
-    }
-    let start = index;
-    while index < items.len() && !assistant_side(&items[index]) {
-        if !matches!(items[index], ConversationItem::ToolResult(_)) {
+    let mut saw_any = false;
+    for item in items
+        .iter()
+        .skip(position + 1)
+        .skip_while(|item| assistant_side(item))
+        .take_while(|item| !assistant_side(item))
+    {
+        if !matches!(item, ConversationItem::ToolResult(_)) {
             return false;
         }
-        index += 1;
+        saw_any = true;
     }
-    index > start
+    saw_any
 }
 
 #[cfg(test)]

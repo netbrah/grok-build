@@ -96,11 +96,16 @@ pub fn response_to_conversation_items(
                     "type": "compaction",
                     "encrypted_content": encrypted_content,
                 });
-                if !id.is_empty() {
-                    raw["id"] = serde_json::Value::String(id);
-                }
-                if let Some(created_by) = created_by {
-                    raw["created_by"] = serde_json::Value::String(created_by);
+                if let Some(obj) = raw.as_object_mut() {
+                    if !id.is_empty() {
+                        obj.insert("id".to_owned(), serde_json::Value::String(id));
+                    }
+                    if let Some(created_by) = created_by {
+                        obj.insert(
+                            "created_by".to_owned(),
+                            serde_json::Value::String(created_by),
+                        );
+                    }
                 }
                 backend_tool_count += 1;
                 items.push(ConversationItem::BackendToolCall(BackendToolCallItem {

@@ -652,7 +652,7 @@ impl ToolSearchItem {
                 "call_id": call_id,
                 "status": STATUS_COMPLETED,
                 "execution": CLIENT_EXECUTION,
-                "tools": &tools[..k],
+                "tools": tools.get(..k).unwrap_or_default(),
             });
             if serde_json::to_string(&candidate)
                 .expect("a JSON object serializes")
@@ -668,7 +668,7 @@ impl ToolSearchItem {
             "call_id": call_id,
             "status": STATUS_COMPLETED,
             "execution": CLIENT_EXECUTION,
-            "tools": &tools[..keep],
+            "tools": tools.get(..keep).unwrap_or_default(),
         });
         Self::from_wire(raw).expect("client_answer builds a well-formed tool_search_output")
     }
@@ -710,7 +710,7 @@ impl ToolSearchItem {
                 "name": name,
                 "status": STATUS_COMPLETED,
                 "execution": CLIENT_EXECUTION,
-                "tools": &tools[..k],
+                "tools": tools.get(..k).unwrap_or_default(),
             });
             if serde_json::to_string(&candidate)
                 .expect("a JSON object serializes")
@@ -727,7 +727,7 @@ impl ToolSearchItem {
             "name": name,
             "status": STATUS_COMPLETED,
             "execution": CLIENT_EXECUTION,
-            "tools": &tools[..keep],
+            "tools": tools.get(..keep).unwrap_or_default(),
         });
         Self::from_wire(raw).expect("interactions_answer builds a well-formed discovery output")
     }
@@ -1994,14 +1994,18 @@ pub fn partner_indices(items: &[ToolSearchItem]) -> Vec<Option<usize>> {
         }
         for (j, output) in items.iter().enumerate().skip(i + 1) {
             if !is_output_half(output.kind)
-                || partners[j].is_some()
+                || partners.get(j).is_some_and(Option::is_some)
                 || output.call_id() != Some(call_id)
                 || !output.is_pairable()
             {
                 continue;
             }
-            partners[i] = Some(j);
-            partners[j] = Some(i);
+            if let Some(slot) = partners.get_mut(i) {
+                *slot = Some(j);
+            }
+            if let Some(slot) = partners.get_mut(j) {
+                *slot = Some(i);
+            }
             break;
         }
     }
@@ -2315,7 +2319,7 @@ pub fn pairing_of(items: &[ToolSearchItem]) -> Vec<ToolSearchPairing> {
             if !item.is_pairable() && !item.has_unmodelled_status() {
                 return ToolSearchPairing::Incomplete;
             }
-            if partners[i].is_some() {
+            if partners.get(i).is_some_and(Option::is_some) {
                 return ToolSearchPairing::Paired;
             }
             let Some(key) = item.call_id() else {
@@ -2595,10 +2599,9 @@ pub(super) fn native_loaded_authority(
                             && entry.schema_digest() == snapshot.schema.digest
                     })
                     .collect();
-                if entries.len() != 1 {
+                let &[entry] = entries.as_slice() else {
                     return Err(NativeUnavailable::UnknownIdentity);
-                }
-                let entry = entries[0];
+                };
                 let current = serde_json::to_value(entry.declaration())
                     .map_err(|_| NativeUnavailable::Fidelity)?;
                 let definition = declaration.map_or_else(

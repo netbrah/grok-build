@@ -504,7 +504,7 @@ pub fn native_pending_context(
             )
         })
         .map_or(0, |index| index + 1);
-    let tail = &items[start..];
+    let tail = items.get(start..).unwrap_or(&[]);
     let next = if tail
         .iter()
         .any(|item| matches!(item, ConversationItem::ToolResult(_)))
@@ -585,7 +585,7 @@ pub fn native_results_continuation(
         .map_or(0, |index| index + 1);
     let mut delivered = std::collections::BTreeSet::new();
     !waiting.is_empty()
-        && items[start..].iter().all(|item| matches!(item, ConversationItem::ToolResult(result)
+        && items.iter().skip(start).all(|item| matches!(item, ConversationItem::ToolResult(result)
             if waiting.contains(result.tool_call_id.as_str()) && delivered.insert(result.tool_call_id.as_str())))
         && delivered == waiting
 }
@@ -639,7 +639,7 @@ pub(super) fn native_validate_groups(
         if record
             .members
             .windows(2)
-            .any(|pair| pair[0].occurrence >= pair[1].occurrence)
+            .any(|pair| matches!(pair, [a, b] if a.occurrence >= b.occurrence))
         {
             return Err(NativeUnavailable::InvalidReference);
         }
@@ -677,9 +677,11 @@ pub(super) fn native_validate_groups(
                 .iter()
                 .filter(|binding| binding.request == coordinate.producing_binding)
                 .collect();
-            if binding.len() != 1
-                || !same_domain(&record.origin_ref, &binding[0].origin_ref)
-                    && !native_continuation_member(source, ledger, record, coordinate, raw)
+            let &[binding] = binding.as_slice() else {
+                return Err(NativeUnavailable::InvalidReference);
+            };
+            if !same_domain(&record.origin_ref, &binding.origin_ref)
+                && !native_continuation_member(source, ledger, record, coordinate, raw)
             {
                 return Err(NativeUnavailable::InvalidReference);
             }
@@ -721,10 +723,13 @@ pub(super) fn native_validate_groups(
         } else {
             1
         };
-        if primary.len() != expected || !primary[0].2.is_call {
+        let Some(first_primary) = primary.first() else {
+            return Err(NativeUnavailable::InvalidReference);
+        };
+        if primary.len() != expected || !first_primary.2.is_call {
             return Err(NativeUnavailable::InvalidReference);
         }
-        let call = &primary[0].2;
+        let call = &first_primary.2;
         if record.validated_join != call.join || record.keyless_server_fifo != call.keyless_server {
             return Err(NativeUnavailable::InvalidReference);
         }
@@ -762,13 +767,15 @@ pub(super) fn native_validate_groups(
     ordered.sort_by_key(|(_, member)| member.0.occurrence);
     let mut pending: Vec<(usize, &NativeSourceCoordinate, &NativeItemShape)> = Vec::new();
     for (group, member) in ordered {
+        let Some(group_record) = groups.get(group) else {
+            return Err(NativeUnavailable::InvalidReference);
+        };
         let matches = |old: &(usize, &NativeSourceCoordinate, &NativeItemShape)| {
             old.2.family == member.2.family
                 && old.2.join == member.2.join
-                && same_domain(
-                    &groups[old.0].record.origin_ref,
-                    &groups[group].record.origin_ref,
-                )
+                && groups.get(old.0).is_some_and(|old_group| {
+                    same_domain(&old_group.record.origin_ref, &group_record.record.origin_ref)
+                })
         };
         if member.2.is_call {
             if member.2.join.is_some() && pending.iter().any(matches) {
@@ -785,7 +792,9 @@ pub(super) fn native_validate_groups(
             let first = *candidates
                 .first()
                 .ok_or(NativeUnavailable::InvalidReference)?;
-            if (!member.2.keyless_server && candidates.len() != 1) || pending[first].0 != group {
+            if (!member.2.keyless_server && candidates.len() != 1)
+                || pending.get(first).is_none_or(|entry| entry.0 != group)
+            {
                 return Err(NativeUnavailable::InvalidReference);
             }
             pending.remove(first);
@@ -885,7 +894,11 @@ pub fn native_cancelled_results_tail(
     if !client_outputs.is_empty() || messages.len() != 1 {
         return false;
     }
-    let Some(parts) = messages[0].get("content").and_then(Value::as_array) else {
+    let Some(parts) = messages
+        .first()
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+    else {
         return false;
     };
     let mut results = 0usize;
@@ -933,7 +946,11 @@ pub fn native_later_results_tail(
     if !client_outputs.is_empty() || messages.len() != 1 {
         return false;
     }
-    let Some(parts) = messages[0].get("content").and_then(Value::as_array) else {
+    let Some(parts) = messages
+        .first()
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+    else {
         return false;
     };
     let mut results = 0usize;
@@ -966,7 +983,10 @@ pub(super) fn native_pending_action(
     context: &NativePendingContext,
 ) -> Result<(super::projection::NativeHistoryAction, Vec<String>), NativeUnavailable> {
     use super::projection::NativeHistoryAction;
-    let call = &group.primary[0];
+    let call = group
+        .primary
+        .first()
+        .ok_or(NativeUnavailable::InvalidReference)?;
     let response = source
         .responses
         .iter()
@@ -1018,15 +1038,17 @@ pub(super) fn native_pending_action(
         else {
             return Ok((NativeHistoryAction::AwaitResults, waiting));
         };
-        if messages.len() != 1
-            || !client_outputs.is_empty()
-            || messages[0].get("role").and_then(Value::as_str) != Some("user")
+        let [message] = messages.as_slice() else {
+            return Err(NativeUnavailable::Incomplete);
+        };
+        if !client_outputs.is_empty()
+            || message.get("role").and_then(Value::as_str) != Some("user")
         {
             return Err(NativeUnavailable::Incomplete);
         }
         NativeResource::ResponseBytes
-            .admit(native_encoded_len(&messages[0], NATIVE_RESPONSE_BYTES)?, 0)?;
-        let results = messages[0]
+            .admit(native_encoded_len(message, NATIVE_RESPONSE_BYTES)?, 0)?;
+        let results = message
             .get("content")
             .and_then(Value::as_array)
             .ok_or(NativeUnavailable::Incomplete)?;
@@ -1063,10 +1085,13 @@ pub(super) fn native_pending_action(
         else {
             return Ok((NativeHistoryAction::AwaitClient, vec![id.clone()]));
         };
-        if !messages.is_empty() || client_outputs.len() != 1 {
+        let [client_output] = client_outputs.as_slice() else {
+            return Err(NativeUnavailable::Incomplete);
+        };
+        if !messages.is_empty() {
             return Err(NativeUnavailable::Incomplete);
         }
-        let output = native_item_shape(&client_outputs[0], NativeIdAuthorship::ClientOutput)?;
+        let output = native_item_shape(client_output, NativeIdAuthorship::ClientOutput)?;
         if output.family != NativeReplayFamily::ResponsesClient
             || output.is_call
             || output.join.as_ref() != Some(id)
@@ -2713,7 +2738,10 @@ impl NativeEligibleInputs {
     }
 
     pub fn with_appended(&self, specs: &[super::ToolSpec]) -> Result<Self, NativeUnavailable> {
-        if specs.len() < self.candidates || !self.matches_specs(&specs[..self.candidates]) {
+        let Some(prefix) = specs.get(..self.candidates) else {
+            return Err(NativeUnavailable::UnknownIdentity);
+        };
+        if !self.matches_specs(prefix) {
             return Err(NativeUnavailable::UnknownIdentity);
         }
         Self::checked(self.entries.clone(), specs.len())
@@ -3619,13 +3647,13 @@ fn native_returned_accounting(
                         .iter()
                         .filter(|witness| witness.source == source)
                         .collect();
-                    if links.len() != 1
-                        || witnesses.len() != 1
-                        || witnesses[0].source_digest != parent.source_digest
-                    {
+                    let (&[link], &[witness]) = (links.as_slice(), witnesses.as_slice()) else {
+                        return Err(NativeUnavailable::InvalidReference);
+                    };
+                    if witness.source_digest != parent.source_digest {
                         return Err(NativeUnavailable::InvalidReference);
                     }
-                    links[0].identity.clone()
+                    link.identity.clone()
                 }
             };
             accounting.references.push(NativeReferenceAccounting {
@@ -3797,8 +3825,11 @@ impl NativeFinalCarrier {
         self.tools.as_ref()
     }
     pub fn declarations(&self) -> Option<&[u8]> {
-        self.tools.as_ref().map(|range| {
-            &self.bytes[range.offset as usize..(range.offset + range.byte_len) as usize]
+        self.tools.as_ref().and_then(|range| {
+            let start = usize::try_from(range.offset).ok()?;
+            let len = usize::try_from(range.byte_len).ok()?;
+            let end = start.checked_add(len)?;
+            self.bytes.get(start..end)
         })
     }
 }
@@ -3813,7 +3844,8 @@ fn native_final_tools_range(bytes: &[u8]) -> Result<Option<NativeToolsRange>, Na
         bytes: &'a [u8],
         at: &mut usize,
     ) -> Result<T, NativeUnavailable> {
-        let mut stream = serde_json::Deserializer::from_slice(&bytes[*at..]).into_iter::<T>();
+        let rest = bytes.get(*at..).ok_or(NativeUnavailable::Fidelity)?;
+        let mut stream = serde_json::Deserializer::from_slice(rest).into_iter::<T>();
         let value = stream
             .next()
             .ok_or(NativeUnavailable::Fidelity)?
@@ -3851,10 +3883,11 @@ fn native_final_tools_range(bytes: &[u8]) -> Result<Option<NativeToolsRange>, Na
                 if bytes.get(start) != Some(&b'[') {
                     return Err(NativeUnavailable::Fidelity);
                 }
+                let slice = bytes.get(start..at).ok_or(NativeUnavailable::Fidelity)?;
                 tools = Some(NativeToolsRange {
                     offset: start as u64,
                     byte_len: (at - start) as u64,
-                    digest: super::projection::native_content_digest(&bytes[start..at]),
+                    digest: super::projection::native_content_digest(slice),
                 });
             }
             whitespace(bytes, &mut at);
@@ -4228,13 +4261,15 @@ impl NativeFinalizationEvidence {
                 .and_then(Value::as_array_mut)
                 .ok_or(NativePlanRefusal::InvalidHistory)?;
             for part in content {
-                if let Some(index) = replacements.iter().position(|(marker, _)| {
-                    part.get("text").and_then(Value::as_str) == Some(marker.as_str())
-                }) {
+                if let Some((index, (_, replacement))) =
+                    replacements.iter().enumerate().find(|(_, (marker, _))| {
+                        part.get("text").and_then(Value::as_str) == Some(marker.as_str())
+                    })
+                {
                     if !seen.insert(index) {
                         return Err(NativePlanRefusal::InvalidHistory);
                     }
-                    *part = replacements[index].1.clone();
+                    *part = replacement.clone();
                 }
             }
         }
@@ -4693,7 +4728,10 @@ impl NativeHistoryPlan {
                 .iter()
                 .filter(|source| source.key == group.key)
                 .collect();
-            if source_groups.len() != 1 || source_groups[0].members != group.members {
+            let &[source_group] = source_groups.as_slice() else {
+                return Err(NativePlanRefusal::InvalidAccounting);
+            };
+            if source_group.members != group.members {
                 return Err(NativePlanRefusal::InvalidAccounting);
             }
         }
@@ -4704,10 +4742,9 @@ impl NativeHistoryPlan {
                 .iter()
                 .filter(|link| link.source == member.source)
                 .collect();
-            if links.len() != 1 {
+            let &[link] = links.as_slice() else {
                 return Err(NativePlanRefusal::InvalidHistory);
-            }
-            let link = links[0];
+            };
             let duplicate = ledger
                 .groups
                 .iter()
@@ -4989,10 +5026,9 @@ impl NativeHistoryPlan {
                 .iter()
                 .filter(|q| q.group == group.key)
                 .collect();
-            if qualification.len() != 1 {
+            let &[qualification] = qualification.as_slice() else {
                 return Err(NativePlanRefusal::InvalidQualification);
-            }
-            let qualification = qualification[0];
+            };
             if qualification.target != self.context.capture.target
                 || qualification.shape.referenced_members
                     != accounting
@@ -5026,11 +5062,12 @@ impl NativeHistoryPlan {
                     .iter()
                     .filter(|member| &member.source == source)
                     .collect();
-                if decision.len() != 1
-                    || witnesses.len() != 1
-                    || decision[0].action != group.action
-                    || witnesses[0].action != group.action
-                    || witnesses[0].group.as_ref() != Some(&group.key)
+                let (&[decision], &[witness]) = (decision.as_slice(), witnesses.as_slice()) else {
+                    return Err(NativePlanRefusal::InvalidAccounting);
+                };
+                if decision.action != group.action
+                    || witness.action != group.action
+                    || witness.group.as_ref() != Some(&group.key)
                 {
                     return Err(NativePlanRefusal::InvalidAccounting);
                 }
