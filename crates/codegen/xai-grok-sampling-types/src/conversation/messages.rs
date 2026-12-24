@@ -1971,8 +1971,8 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         // member (which carries no cc by config).
         // R-6 (apex-waj.36 cut 1): the marker is PINNED to the last
         // STATIC client tool — this block runs BEFORE the placeholder
-        // and materialised appends below, so `last` (and the bytes of
-        // tools[0..=last]) are promotion-invariant. Marking the
+        // and materialised appends below, so the final static entry (and
+        // its preceding tool bytes) are promotion-invariant. Marking the
         // pre-cut `mapped[len-1]` after the appends would move the
         // marker onto a materialised entry on every promotion (the R-6
         // money mutant: a silent, billed per-promotion cache write of

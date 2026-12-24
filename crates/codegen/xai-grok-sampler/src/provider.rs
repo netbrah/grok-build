@@ -274,11 +274,10 @@ pub enum DAnchorState {
     Anchor(Option<MultiAgentModeAnchor>),
 }
 
-/// sha256 over the compact serde_json serialization of `input[0..position]`
+/// sha256 over the compact serde_json serialization of `prefix`
 /// (see `MultiAgentModeAnchor::prefix_sha`).
-fn prefix_fingerprint(input: &[Value], position: usize) -> [u8; 32] {
+fn prefix_fingerprint(prefix: &[Value]) -> [u8; 32] {
     let mut hasher = sha2::Sha256::new();
-    let prefix = input.get(..position).unwrap_or(input);
     hasher.update(serde_json::to_vec(prefix).expect("input prefix serializes to JSON"));
     hasher.finalize().into()
 }
@@ -324,8 +323,9 @@ fn inject_multi_agent_mode_item(
             .map_or(input.len(), |_| input.len() - 1),
         DAnchorState::Anchor(anchor) => {
             let pinned = anchor.as_ref().is_some_and(|a| {
-                a.position <= input.len()
-                    && prefix_fingerprint(input, a.position) == a.prefix_sha
+                input
+                    .get(..a.position)
+                    .is_some_and(|prefix| prefix_fingerprint(prefix) == a.prefix_sha)
             });
             if pinned {
                 // M-append pin: D stays put while the shared prefix is
@@ -345,7 +345,11 @@ fn inject_multi_agent_mode_item(
         // request must reproduce byte-identically.
         *anchor = Some(MultiAgentModeAnchor {
             position: insert_at,
-            prefix_sha: prefix_fingerprint(input, insert_at),
+            prefix_sha: prefix_fingerprint(
+                input
+                    .get(..insert_at)
+                    .expect("insert_at is within input bounds"),
+            ),
         });
     }
 }
