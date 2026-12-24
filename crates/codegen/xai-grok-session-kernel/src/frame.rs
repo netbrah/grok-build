@@ -283,22 +283,13 @@ impl Frame {
         if body.r#gen == 0 || body.seq == 0 {
             return Err(FrameError::CorruptFrame);
         }
-        if body.class == FrameClass::OutOfBand {
-            use JournalEntryKind::*;
-            match &body.entry {
-                StepIntended { .. }
-                | StepAttemptStarted
-                | StepProgressCheckpointed
-                | StepOutputRecorded
-                | StepParked { .. }
-                | SignalDelivered
-                | StepResumed
-                | StepCancelRequested
-                | StepDraining
-                | StepSettled { .. }
-                | StateDocUpdated => {}
-                _ => return Err(FrameError::CorruptFrame),
-            }
+        if body.class == FrameClass::OutOfBand
+            && !matches!(
+                body.entry,
+                JournalEntryKind::SignalDelivered | JournalEntryKind::StepCancelRequested
+            )
+        {
+            return Err(FrameError::CorruptFrame);
         }
         match &body.entry {
             JournalEntryKind::TxBatch(batch)
@@ -526,6 +517,42 @@ mod tests {
                 value["HumanInteraction"]["prompt_payload_blob"] = invalid;
                 assert!(serde_json::from_value::<ParkReason>(value.clone()).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn only_signals_and_cancel_requests_may_bypass_in_band_ordering() {
+        for event in [SignalDelivered, StepCancelRequested] {
+            let frame = Frame::with_class(1, 2, FrameClass::OutOfBand, event).unwrap();
+            assert_eq!(Frame::decode(frame.encode()).unwrap(), frame);
+        }
+        for driver in [
+            StepAttemptStarted,
+            StepProgressCheckpointed,
+            StepOutputRecorded,
+            StepResumed,
+            StepDraining,
+            StepSettled {
+                outcome: StepOutcome::Succeeded,
+            },
+            StateDocUpdated,
+        ] {
+            let mut body = Frame::new(1, 2, driver.clone()).unwrap().body;
+            body.class = FrameClass::OutOfBand;
+            assert_eq!(
+                Frame::with_class(1, 2, body.class, driver),
+                Err(FrameError::CorruptFrame)
+            );
+            let json = serde_json::to_string(&body).unwrap();
+            let line = format!(
+                "v2 {:08x} {:08x} {json}\n",
+                json.len(),
+                CRC32C.checksum(json.as_bytes())
+            );
+            assert_eq!(
+                Frame::decode(line.as_bytes()),
+                Err(FrameError::CorruptFrame)
+            );
         }
     }
 

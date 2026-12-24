@@ -6,11 +6,14 @@ use serde_json::{Value, json};
 use support::{native, route};
 use xai_grok_session_kernel::{
     Wire,
-    affinity::{self, NativeKind, ReplayOverlay, begin_retry},
+    affinity::{self, NativeKind, ReplayOverlay, RetryContext, RetryTerminal, begin_retry},
     chain::fold,
     compaction::{self, CompactionCommitted, Target, carry_cut},
     frame::{CasBlobRef, Frame, JournalEntryKind as Entry, LeaseAcquired, TxBatch},
-    pairing::{CompletedPair, DeferredToolsLoaded, FileEditToolProfile, PatchMode, project_pairs},
+    pairing::{
+        CompletedPair, DeferredToolsLoaded, FileEditToolProfile, PatchMode, ToolCallIdFormat,
+        project_pairs,
+    },
 };
 
 fn check_trace(model: &str, events: &[Value], violation: Option<&str>) {
@@ -149,12 +152,21 @@ fn binding_replay() {
     let history = hashes.map(|hash| native(&target, hash, kind));
     let mut overlay = ReplayOverlay::default();
     let mut events = Vec::new();
-    for (hash, status) in [("a1", 200), ("a2", 503)] {
-        let retry = begin_retry(&history, &target, &[], &overlay, hash, 400).unwrap();
+    for (attempt_id, hash, status, terminal) in [
+        (1, "a1", 200, RetryTerminal::Completed),
+        (2, "a2", 503, RetryTerminal::Failed),
+    ] {
+        let context = RetryContext {
+            attempt_id,
+            head: 2,
+            binding: &target,
+        };
+        let retry = begin_retry(&history, context, &[], &overlay, hash, 400).unwrap();
         events.push(
             json!({"op":"reject", "block_hash":hash, "target_affinity":target.wire_model_id}),
         );
-        overlay = retry.finish(status).overlay;
+        let outcome = retry.finish(context, status, terminal, &mut overlay);
+        assert_eq!(outcome.accepted, terminal == RetryTerminal::Completed);
         let committed: Vec<_> = overlay
             .committed()
             .iter()
@@ -195,6 +207,8 @@ fn tool_schema_pairing() {
             CreateEdit,
             Wire::Messages,
             Some(CompletedPair::new(
+                1,
+                ToolCallIdFormat::ResponsesComposite,
                 ApplyPatch,
                 "apply_patch",
                 "a.b|i",
@@ -204,7 +218,14 @@ fn tool_schema_pairing() {
         (
             ApplyPatch,
             Wire::Responses,
-            Some(CompletedPair::new(CreateEdit, "Edit", "call2", "call2")),
+            Some(CompletedPair::new(
+                2,
+                ToolCallIdFormat::Opaque,
+                CreateEdit,
+                "Edit",
+                "call2",
+                "call2",
+            )),
         ),
         (CreateEdit, Wire::Messages, None),
         (ApplyPatch, Wire::Interactions, None),

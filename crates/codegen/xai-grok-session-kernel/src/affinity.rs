@@ -69,6 +69,19 @@ impl ReplayOverlay {
         &self.committed
     }
 
+    fn insert(&mut self, rejection: RejectedSignature) {
+        if !self.committed.contains(&rejection) {
+            self.committed.push(rejection);
+        }
+    }
+
+    /// Fold durable overlays in journal order, including repeated deliveries.
+    pub fn merge(&mut self, accepted: &Self) {
+        for rejection in &accepted.committed {
+            self.insert(rejection.clone());
+        }
+    }
+
     fn suppressed_hashes(&self, target: &ReplayAffinity) -> BTreeSet<&str> {
         self.committed
             .iter()
@@ -170,17 +183,32 @@ fn project_with_retry(
     (projected, stripped)
 }
 
-/// In-memory projection of a single retry. Dropping it leaves the overlay intact.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetryContext<'a> {
+    pub attempt_id: u64,
+    pub head: u64,
+    pub binding: &'a ReplayAffinity,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetryTerminal {
+    Completed,
+    Failed,
+    UnexpectedEof,
+    Cancelled,
+}
+
+/// Dropping a pending retry, including after successful HTTP headers, commits nothing.
 #[derive(Debug)]
 pub struct PendingRetry<'a> {
     pub projected: Vec<ProjectedBlock>,
-    previous: &'a ReplayOverlay,
-    rejected: RejectedSignature,
+    context: RetryContext<'a>,
+    block_hash: String,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct RetryOutcome {
-    pub overlay: ReplayOverlay,
+    pub accepted: bool,
     pub login: bool,
 }
 
@@ -188,9 +216,9 @@ pub struct RetryOutcome {
 /// qualifies for a strip-before-login retry only on encrypted reasoning.
 pub fn begin_retry<'a>(
     blocks: &[CanonicalBlock],
-    target: &ReplayAffinity,
+    context: RetryContext<'a>,
     rewrites: &[u64],
-    overlay: &'a ReplayOverlay,
+    overlay: &ReplayOverlay,
     block_hash: &str,
     http: u16,
 ) -> Option<PendingRetry<'a>> {
@@ -198,31 +226,39 @@ pub fn begin_retry<'a>(
         return None;
     }
     let (projected, stripped) =
-        project_with_retry(blocks, target, rewrites, overlay, Some(block_hash));
+        project_with_retry(blocks, context.binding, rewrites, overlay, Some(block_hash));
     let kind = stripped?;
     if http == 401 && kind != NativeKind::EncryptedContent {
         return None;
     }
     Some(PendingRetry {
         projected,
-        previous: overlay,
-        rejected: RejectedSignature {
-            block_hash: block_hash.to_owned(),
-            target_affinity: target.clone(),
-        },
+        context,
+        block_hash: block_hash.to_owned(),
     })
 }
 
 impl PendingRetry<'_> {
+    /// Apply to the latest overlay so other completed retries survive this one.
     #[must_use]
-    pub fn finish(self, http: u16) -> RetryOutcome {
-        let mut overlay = self.previous.clone();
-        if http == 200 {
-            overlay.committed.push(self.rejected);
+    pub fn finish(
+        self,
+        current: RetryContext<'_>,
+        http: u16,
+        terminal: RetryTerminal,
+        overlay: &mut ReplayOverlay,
+    ) -> RetryOutcome {
+        let matches = self.context == current;
+        let accepted = matches && http == 200 && terminal == RetryTerminal::Completed;
+        if accepted {
+            overlay.insert(RejectedSignature {
+                block_hash: self.block_hash,
+                target_affinity: self.context.binding.clone(),
+            });
         }
         RetryOutcome {
-            overlay,
-            login: http == 401,
+            accepted,
+            login: matches && http == 401 && terminal == RetryTerminal::Failed,
         }
     }
 }
@@ -254,6 +290,14 @@ mod tests {
             block_hash: hash.into(),
             binding: Box::new(source.clone()),
             kind,
+        }
+    }
+
+    fn context(binding: &ReplayAffinity) -> RetryContext<'_> {
+        RetryContext {
+            attempt_id: 10,
+            head: 3,
+            binding,
         }
     }
 
@@ -352,7 +396,7 @@ mod tests {
         ];
         let overlay = ReplayOverlay::default();
         let prefix = project(&history[..3], &source, &[], &overlay);
-        let retry = begin_retry(&history, &source, &[], &overlay, "g", 400).unwrap();
+        let retry = begin_retry(&history, context(&source), &[], &overlay, "g", 400).unwrap();
         assert!(retry.projected.starts_with(&prefix));
         assert_eq!(
             retry
@@ -376,10 +420,20 @@ mod tests {
         ];
         let original = history.clone();
         let empty = ReplayOverlay::default();
-        let retry = begin_retry(&history, &target, &[], &empty, "a1", 400).unwrap();
+        let retry = begin_retry(&history, context(&target), &[], &empty, "a1", 400).unwrap();
         assert_eq!(hashes(&retry.projected), ["a2"]);
         assert!(empty.committed().is_empty());
-        let accepted = retry.finish(200).overlay;
+        let mut accepted = empty.clone();
+        assert!(
+            retry
+                .finish(
+                    context(&target),
+                    200,
+                    RetryTerminal::Completed,
+                    &mut accepted
+                )
+                .accepted
+        );
         assert_eq!(
             accepted.committed(),
             &[RejectedSignature {
@@ -387,21 +441,97 @@ mod tests {
                 target_affinity: target.clone(),
             }]
         );
-        assert!(begin_retry(&history, &target, &[], &accepted, "a1", 400).is_none());
-        assert!(begin_retry(&history, &target, &[], &accepted, "a2", 401).is_none());
-        let retry = begin_retry(&history, &target, &[], &accepted, "a2", 400).unwrap();
+        assert!(begin_retry(&history, context(&target), &[], &accepted, "a1", 400).is_none());
+        assert!(begin_retry(&history, context(&target), &[], &accepted, "a2", 401).is_none());
+        let retry = begin_retry(&history, context(&target), &[], &accepted, "a2", 400).unwrap();
         assert!(hashes(&retry.projected).is_empty());
-        let failed = retry.finish(503);
-        assert_eq!(failed.overlay, accepted);
-        assert_eq!(
-            hashes(&project(&history, &target, &[], &failed.overlay)),
-            ["a2"]
+        let mut failed = accepted.clone();
+        assert!(
+            !retry
+                .finish(context(&target), 503, RetryTerminal::Failed, &mut failed)
+                .accepted
         );
+        assert_eq!(failed, accepted);
+        assert_eq!(hashes(&project(&history, &target, &[], &failed)), ["a2"]);
         assert_eq!(
-            hashes(&project(&history, &sibling, &[], &failed.overlay)),
+            hashes(&project(&history, &sibling, &[], &failed)),
             ["a1", "a2"]
         );
         assert_eq!(history, original);
+    }
+
+    #[test]
+    fn headers_and_stale_terminals_cannot_accept_a_retry() {
+        use RetryTerminal::*;
+        let target = route("Anthropic", Wire::Messages, "Sonnet");
+        let other = route("Anthropic", Wire::Messages, "Opus");
+        let history = [native(&target, THINKING, "a1")];
+        let mut overlay = ReplayOverlay::default();
+        let started = context(&target);
+        drop(begin_retry(&history, started, &[], &overlay, "a1", 400).unwrap());
+        for (current, terminal) in [
+            (started, Failed),
+            (started, UnexpectedEof),
+            (started, Cancelled),
+            (
+                RetryContext {
+                    attempt_id: 11,
+                    ..started
+                },
+                Completed,
+            ),
+            (RetryContext { head: 4, ..started }, Completed),
+            (context(&other), Completed),
+        ] {
+            let retry = begin_retry(&history, started, &[], &overlay, "a1", 400).unwrap();
+            assert!(!retry.finish(current, 200, terminal, &mut overlay).accepted);
+            assert!(overlay.committed().is_empty());
+        }
+    }
+
+    #[test]
+    fn pending_retries_and_journal_replay_union_suppressions_by_hash_and_binding() {
+        let target = route("Anthropic", Wire::Messages, "Sonnet");
+        let other = route("Anthropic", Wire::Messages, "Opus");
+        let history = [
+            native(&target, THINKING, "a1"),
+            native(&target, THINKING, "a2"),
+        ];
+        let empty = ReplayOverlay::default();
+        let mut overlay = empty.clone();
+        let mut separate = empty.clone();
+        for (attempt_id, binding, hash, destination) in [
+            (1, &target, "a1", &mut overlay),
+            (2, &other, "a1", &mut separate),
+        ] {
+            let ctx = RetryContext {
+                attempt_id,
+                ..context(binding)
+            };
+            let retry = begin_retry(&history, ctx, &[], &empty, hash, 400).unwrap();
+            assert!(
+                retry
+                    .finish(ctx, 200, RetryTerminal::Completed, destination)
+                    .accepted
+            );
+        }
+        for (attempt_id, hash) in [(3, "a2"), (4, "a1")] {
+            let ctx = RetryContext {
+                attempt_id,
+                ..context(&target)
+            };
+            let retry = begin_retry(&history, ctx, &[], &empty, hash, 400).unwrap();
+            assert!(
+                retry
+                    .finish(ctx, 200, RetryTerminal::Completed, &mut overlay)
+                    .accepted
+            );
+        }
+        overlay.merge(&separate);
+        overlay.merge(&separate);
+        assert_eq!(overlay.committed().len(), 3);
+        assert!(hashes(&project(&history, &target, &[], &overlay)).is_empty());
+        assert_eq!(hashes(&project(&history, &other, &[], &overlay)), ["a2"]);
     }
 
     #[test]
@@ -410,12 +540,18 @@ mod tests {
         let history = [native(&target, NativeKind::EncryptedContent, "enc")];
         let overlay = ReplayOverlay::default();
         for http in [200, 201, 400, 401, 503] {
-            let retry = begin_retry(&history, &target, &[], &overlay, "enc", 401).unwrap();
+            let retry = begin_retry(&history, context(&target), &[], &overlay, "enc", 401).unwrap();
             assert_eq!(retry.projected[0].text, "reason enc");
             assert!(retry.projected[0].native.is_none());
-            let result = retry.finish(http);
+            let mut current = overlay.clone();
+            let terminal = if http == 200 {
+                RetryTerminal::Completed
+            } else {
+                RetryTerminal::Failed
+            };
+            let result = retry.finish(context(&target), http, terminal, &mut current);
             assert_eq!(result.login, http == 401);
-            assert_eq!(result.overlay.committed().len(), usize::from(http == 200));
+            assert_eq!(current.committed().len(), usize::from(http == 200));
         }
     }
 }

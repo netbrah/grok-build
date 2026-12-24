@@ -7,11 +7,14 @@ use support::{native, route};
 use xai_grok_session_kernel::{
     Wire,
     affinity::{
-        CanonicalBlock, NativeKind, ReplayOverlay, SKIP_THOUGHT_SIGNATURE_VALIDATOR, begin_retry,
-        project,
+        CanonicalBlock, NativeKind, ReplayOverlay, RetryContext, RetryTerminal,
+        SKIP_THOUGHT_SIGNATURE_VALIDATOR, begin_retry, project,
     },
     frame::{Frame, FrameError, INLINE_LIMIT, JournalEntryKind, Payload, TxBatch},
-    pairing::{CompletedPair, DeferredToolsLoaded, FileEditToolProfile, PatchMode, project_pairs},
+    pairing::{
+        CompletedPair, DeferredToolsLoaded, FileEditToolProfile, PatchMode, ToolCallIdFormat,
+        project_pairs,
+    },
 };
 
 proptest! {
@@ -71,17 +74,26 @@ proptest! {
         let baseline = project(&history, &target, &[], &overlay);
         let mut stripped = baseline.clone();
         stripped[2 * index + 1].native = None;
-        for http in [failure, 200] {
-            let retry = begin_retry(&history, &target, &[], &overlay, rejected, 400).unwrap();
+        let context = RetryContext {attempt_id: selected as u64, head: history.len() as u64, binding: &target};
+        for (http, terminal) in [
+            (failure, RetryTerminal::Failed),
+            (200, RetryTerminal::Failed),
+            (200, RetryTerminal::UnexpectedEof),
+            (200, RetryTerminal::Cancelled),
+            (200, RetryTerminal::Completed),
+        ] {
+            let retry = begin_retry(&history, context, &[], &overlay, rejected, 400).unwrap();
             prop_assert_eq!(&retry.projected, &stripped);
             for skip in retry.projected.iter().step_by(2) {
                 prop_assert_eq!(skip.text.as_str(), SKIP_THOUGHT_SIGNATURE_VALIDATOR);
             }
-            let outcome = retry.finish(http);
+            let mut current = overlay.clone();
+            let outcome = retry.finish(context, http, terminal, &mut current);
             prop_assert_eq!(outcome.login, http == 401);
-            let accepted = http == 200;
-            prop_assert_eq!(outcome.overlay.committed().len(), usize::from(accepted));
-            let replay = project(&history, &target, &[], &outcome.overlay);
+            let accepted = terminal == RetryTerminal::Completed;
+            prop_assert_eq!(outcome.accepted, accepted);
+            prop_assert_eq!(current.committed().len(), usize::from(accepted));
+            let replay = project(&history, &target, &[], &current);
             prop_assert_eq!(&replay, if accepted { &stripped } else { &baseline });
             for skip in replay.iter().step_by(2) {
                 prop_assert_eq!(skip.text.as_str(), SKIP_THOUGHT_SIGNATURE_VALIDATOR);
@@ -106,16 +118,17 @@ proptest! {
                 (FileEditToolProfile::CreateEdit, "Edit")
             };
             let id = format!("{i}-{stem}");
-            let mut pair = CompletedPair::new(source, name, format!("{id}|item"), format!("{id}|other"));
+            let mut pair = CompletedPair::new(i as u64, ToolCallIdFormat::ResponsesComposite, source, name, format!("{id}|item"), format!("{id}|other"));
             pair.is_error = *error;
             pair.images.push("photo".into());
             pair
         }).collect();
         let loaded = DeferredToolsLoaded::default();
-        let edit = |id: &str| CompletedPair::new(
-            FileEditToolProfile::CreateEdit, "Edit", format!("{id}|i"), format!("{id}|j")
+        let edit = |instance, id: &str| CompletedPair::new(
+            instance, ToolCallIdFormat::ResponsesComposite, FileEditToolProfile::CreateEdit,
+            "Edit", format!("{id}|i"), format!("{id}|j")
         );
-        history.extend([edit("a.b"), edit("a_b")]);
+        history.extend([edit(10, "a.b"), edit(11, "a_b")]);
         for (wire, cap) in [
             (Wire::Chat, 40),
             (Wire::Messages, 64),
@@ -126,7 +139,12 @@ proptest! {
             let mut extended = history.clone();
             // The new legal ID is exactly the alias allocated to a.b.
             let alias = &pairs.pairs[inputs.len()].call_id;
-            extended.extend([edit(alias), edit(&"x".repeat(cap)), edit(&"x".repeat(cap + 1))]);
+            extended.extend([
+                edit(12, alias), edit(13, &"x".repeat(cap)), edit(14, &"x".repeat(cap + 1)),
+                edit(15, "a.b"), edit(16, "a_b"),
+                CompletedPair::new(17, ToolCallIdFormat::Opaque, FileEditToolProfile::CreateEdit,
+                    "Edit", "a_b|i", "a_b|i"),
+            ]);
             let full = project_pairs(&extended, wire, &loaded, PatchMode::Freeform).unwrap();
             prop_assert_eq!(&full.pairs[..history.len()], &pairs.pairs[..]);
             prop_assert_eq!(full.pairs.len(), extended.len());
@@ -136,6 +154,7 @@ proptest! {
             let mut restored = Vec::new();
             for (pair, item) in full.pairs.iter().zip(&extended) {
                 prop_assert_eq!(&pair.name, &item.name);
+                prop_assert_eq!(pair.call_instance, item.call_instance);
                 prop_assert_eq!(&pair.call_id, &pair.result_id);
                 prop_assert!(used.insert(&pair.call_id));
                 prop_assert!((1..=cap).contains(&pair.call_id.len()));

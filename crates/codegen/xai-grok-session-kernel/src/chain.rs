@@ -323,16 +323,9 @@ mod tests {
 
     #[test]
     fn physical_cut_keeps_out_of_band_tail_and_discards_both_delayed_classes() {
-        let progress = |seq| {
-            Frame::with_class(
-                1,
-                seq,
-                FrameClass::OutOfBand,
-                Entry::StepProgressCheckpointed,
-            )
-            .unwrap()
-        };
-        let mut disk = vec![lease(1, 1, None), batch(2, 1, 0), progress(3)];
+        let signal =
+            |seq| Frame::with_class(1, seq, FrameClass::OutOfBand, Entry::SignalDelivered).unwrap();
+        let mut disk = vec![lease(1, 1, None), batch(2, 1, 0), signal(3)];
         let cut = fold(&disk).unwrap().tail.unwrap();
         assert_eq!(
             cut,
@@ -344,7 +337,7 @@ mod tests {
                 accepted_tail_crc32c: disk[2].crc32c(),
             }
         );
-        disk.extend([progress(4), lease(3, 4, Some(cut)), batch(5, 2, 1)]);
+        disk.extend([signal(4), lease(3, 4, Some(cut)), batch(5, 2, 1)]);
         let journal = fold(&disk).unwrap();
         assert_eq!(journal.head, 1);
         assert_eq!(journal.frames, [&disk[0], &disk[1], &disk[2], &disk[4]]);

@@ -125,9 +125,27 @@ pub fn project_deferred(
     }
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ToolCallIdFormat {
+    Opaque,
+    ResponsesComposite,
+}
+
+impl ToolCallIdFormat {
+    fn call_id(self, id: &str) -> &str {
+        match self {
+            Self::Opaque => id,
+            Self::ResponsesComposite => id.split_once('|').map_or(id, |(call, _)| call),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompletedPair {
+    /// Stable canonical call instance. Providers may reuse IDs across turns.
+    pub call_instance: u64,
+    pub id_format: ToolCallIdFormat,
     pub source: FileEditToolProfile,
     pub name: String,
     pub call_id: String,
@@ -144,12 +162,16 @@ pub struct CompletedPair {
 
 impl CompletedPair {
     pub fn new(
+        call_instance: u64,
+        id_format: ToolCallIdFormat,
         source: FileEditToolProfile,
         name: impl Into<String>,
         call_id: impl Into<String>,
         result_id: impl Into<String>,
     ) -> Self {
         Self {
+            call_instance,
+            id_format,
             source,
             name: name.into(),
             call_id: call_id.into(),
@@ -205,6 +227,7 @@ pub enum Discovery {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ProjectedPair {
+    pub call_instance: u64,
     pub name: String,
     pub call_id: String,
     pub result_id: String,
@@ -222,14 +245,10 @@ pub struct ProjectedPair {
 pub enum PairingError {
     #[error("empty or mismatched tool call and result IDs")]
     InvalidPair,
-    #[error("duplicate canonical tool call ID")]
+    #[error("duplicate canonical tool call instance")]
     DuplicateCall,
     #[error("invalid tool name for the source profile")]
     InvalidTool,
-}
-
-fn stem(id: &str) -> &str {
-    id.split_once('|').map_or(id, |(call, _)| call)
 }
 
 /// A bounded wire ID is reversible within this projection. Both halves of
@@ -248,25 +267,30 @@ impl<'a> ToolProjection<'a> {
 
 fn allocate_tool_call_id(
     target: Wire,
+    instance: u64,
     stem: &str,
     used: &BTreeMap<String, &CompletedPair>,
 ) -> String {
-    let limit = match target {
-        Wire::Responses => return stem.to_owned(),
-        Wire::Chat => 40,
-        Wire::Messages | Wire::GenerateContent | Wire::Interactions => 64,
+    let valid = match target {
+        Wire::Responses => true,
+        Wire::Chat | Wire::Messages | Wire::GenerateContent | Wire::Interactions => {
+            let limit = if target == Wire::Chat { 40 } else { 64 };
+            stem.len() <= limit
+                && stem
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }
     };
-    if stem.len() <= limit
-        && stem
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        && !used.contains_key(stem)
-    {
+    if valid && !used.contains_key(stem) {
         return stem.to_owned();
     }
     // A legal stem may spell an alias. Resolve in encounter order so an
     // appended call never renames an earlier one. Even a u64 suffix fits Chat.
-    let hash = blake3::hash(stem.as_bytes()).to_hex();
+    let hash = blake3::Hasher::new()
+        .update(&instance.to_le_bytes())
+        .update(stem.as_bytes())
+        .finalize()
+        .to_hex();
     let mut id = format!("c-{:.32}", hash.as_str());
     let mut suffix = 0u64;
     while used.contains_key(&id) {
@@ -276,23 +300,23 @@ fn allocate_tool_call_id(
     id
 }
 
-/// Match composite IDs by call stem before assigning a wire ID to the pair.
+/// Resolve source IDs before allocating one wire ID per canonical instance.
 pub fn project_pairs<'a>(
     history: &'a [CompletedPair],
     target: Wire,
     loaded: &DeferredToolsLoaded,
     patch: PatchMode,
 ) -> Result<ToolProjection<'a>, PairingError> {
-    let mut stems = BTreeSet::new();
+    let mut instances = BTreeSet::new();
     let mut originals = BTreeMap::new();
     let loaded = loaded.names.iter().collect();
     let mut pairs = Vec::with_capacity(history.len());
     for item in history {
-        let call = stem(&item.call_id);
-        if call.is_empty() || call != stem(&item.result_id) {
+        let call = item.id_format.call_id(&item.call_id);
+        if call.is_empty() || call != item.id_format.call_id(&item.result_id) {
             return Err(PairingError::InvalidPair);
         }
-        if !stems.insert(call) {
+        if !instances.insert(item.call_instance) {
             return Err(PairingError::DuplicateCall);
         }
         let name = item.name.as_str();
@@ -302,7 +326,7 @@ pub fn project_pairs<'a>(
         {
             return Err(PairingError::InvalidTool);
         }
-        let id = allocate_tool_call_id(target, call, &originals);
+        let id = allocate_tool_call_id(target, item.call_instance, call, &originals);
         originals.insert(id.clone(), item);
         let kind = patch.kind(target, name);
         let mut result = item.result.clone();
@@ -320,6 +344,7 @@ pub fn project_pairs<'a>(
             _ => (item.images.clone(), Vec::new()),
         };
         pairs.push(ProjectedPair {
+            call_instance: item.call_instance,
             name: item.name.clone(),
             call_id: id.clone(),
             result_id: id,
@@ -393,9 +418,12 @@ mod tests {
     use DeferredContext::{Compacted, Continuing, FirstTurn};
     use DeferredProjection::{ClientSearch, Eager, Messages};
     use FileEditToolProfile::{ApplyPatch, CreateEdit};
+    use ToolCallIdFormat::{Opaque, ResponsesComposite};
 
-    fn edit(id: &str) -> CompletedPair {
+    fn edit(instance: u64, id: &str) -> CompletedPair {
         CompletedPair::new(
+            instance,
+            ResponsesComposite,
             CreateEdit,
             "Edit",
             format!("{id}|call"),
@@ -418,13 +446,13 @@ mod tests {
     fn matches_stems_before_normalizing_and_never_reassigns_an_earlier_id() {
         let boundary = "a_7-".repeat(16);
         assert_eq!(
-            project(&[edit(&boundary)], Wire::Messages)[0].call_id,
+            project(&[edit(1, &boundary)], Wire::Messages)[0].call_id,
             boundary
         );
-        for bad in [edit("a.b"), edit(&"x".repeat(450))] {
+        for bad in [edit(1, "a.b"), edit(1, &"x".repeat(450))] {
             let first = project(std::slice::from_ref(&bad), Wire::Messages);
             assert!((1..=64).contains(&first[0].call_id.len()));
-            let legal = edit(&first[0].call_id);
+            let legal = edit(2, &first[0].call_id);
             for history in [[bad.clone(), legal.clone()], [legal, bad]] {
                 let short = project(&history[..1], Wire::Messages);
                 let full = project(&history, Wire::Messages);
@@ -443,20 +471,79 @@ mod tests {
             )
             .map(|projection| projection.pairs)
         };
-        let mismatched = CompletedPair::new(CreateEdit, "Edit", "a.b|same", "a-b|same");
+        let mismatched = CompletedPair::new(
+            1,
+            ResponsesComposite,
+            CreateEdit,
+            "Edit",
+            "a.b|same",
+            "a-b|same",
+        );
         assert_eq!(invalid(&[mismatched]), Err(PairingError::InvalidPair));
-        assert_eq!(invalid(&[edit("")]), Err(PairingError::InvalidPair));
+        assert_eq!(invalid(&[edit(1, "")]), Err(PairingError::InvalidPair));
         assert_eq!(
-            invalid(&[edit("a.b"), edit("a.b")]),
+            invalid(&[edit(1, "a.b"), edit(1, "a.b")]),
             Err(PairingError::DuplicateCall)
         );
     }
 
     #[test]
+    fn opaque_pipes_are_literal_and_provider_id_reuse_is_per_instance() {
+        let loaded = DeferredToolsLoaded::default();
+        let mismatch = CompletedPair::new(1, Opaque, CreateEdit, "Edit", "x|a", "x|b");
+        assert_eq!(
+            project_pairs(&[mismatch], Wire::Messages, &loaded, PatchMode::Freeform),
+            Err(PairingError::InvalidPair)
+        );
+        let history = [
+            CompletedPair::new(1, Opaque, CreateEdit, "Edit", "x|a", "x|a"),
+            CompletedPair::new(2, Opaque, CreateEdit, "Edit", "x|b", "x|b"),
+            edit(3, "x"),
+            edit(4, "x"),
+            CompletedPair::new(5, Opaque, CreateEdit, "Edit", "x|a", "x|a"),
+        ];
+        for target in [
+            Wire::Responses,
+            Wire::Messages,
+            Wire::Chat,
+            Wire::GenerateContent,
+            Wire::Interactions,
+        ] {
+            let full = project_pairs(&history, target, &loaded, PatchMode::Freeform).unwrap();
+            assert_eq!(full.pairs[2].call_id, "x");
+            if target == Wire::Responses {
+                assert_eq!(full.pairs[0].call_id, "x|a");
+                assert_eq!(full.pairs[1].call_id, "x|b");
+            }
+            for (i, pair) in full.pairs.iter().enumerate() {
+                assert_eq!(pair.call_id, pair.result_id);
+                assert_eq!(pair.call_instance, history[i].call_instance);
+                assert_eq!(full.original(&pair.call_id), Some(&history[i]));
+                assert_eq!(project(&history[..=i], target), full.pairs[..=i]);
+            }
+            let alias = &full.pairs[3].call_id;
+            let mut extended = history.to_vec();
+            extended.push(CompletedPair::new(
+                6, Opaque, CreateEdit, "Edit", alias, alias,
+            ));
+            let next = project(&extended, target);
+            assert_eq!(next[..history.len()], full.pairs);
+            assert_ne!(next.last().unwrap().call_id, *alias);
+        }
+    }
+
+    #[test]
     fn foreign_history_keeps_patch_payload_across_switch_and_sticky_422() {
-        let mut patch = CompletedPair::new(ApplyPatch, "apply_patch", "a.b|i", "a.b|j");
+        let mut patch = CompletedPair::new(
+            1,
+            ResponsesComposite,
+            ApplyPatch,
+            "apply_patch",
+            "a.b|i",
+            "a.b|j",
+        );
         patch.arguments = "*** Begin Patch\n*** Delete File: old\n*** End Patch".into();
-        let history = [patch, edit("call2")];
+        let history = [patch, edit(2, "call2")];
         let original = history.clone();
         assert_eq!(CreateEdit.live_tools(), ["Create", "Edit"]);
         assert_eq!(ApplyPatch.live_tools(), ["apply_patch"]);
@@ -554,9 +641,9 @@ mod tests {
             names: vec!["A".into()],
         };
         let mut history = [
-            CompletedPair::new(CreateEdit, "ToolSearch", "1", "1"),
-            edit("2"),
-            edit("3"),
+            CompletedPair::new(1, Opaque, CreateEdit, "ToolSearch", "1", "1"),
+            edit(2, "2"),
+            edit(3, "3"),
         ];
         history[0].arguments = r#"{"query":42}"#.into();
         history[0].tool_deps = loaded.names.clone();
@@ -591,7 +678,7 @@ mod tests {
 
     #[test]
     fn error_images_move_to_a_following_user_block_or_become_text() {
-        let mut history = [edit("1"), edit("2")];
+        let mut history = [edit(1, "1"), edit(2, "2")];
         for item in &mut history {
             item.images = vec!["one".into(), "two".into()];
             item.result = "details".into();
