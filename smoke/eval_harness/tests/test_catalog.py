@@ -648,7 +648,8 @@ class ContractHelperTest(unittest.TestCase):
             )
 
     def test_sensitive_matches_raw_key_and_canary(self):
-        payload = "prefix sk-abcdef0123456789ABCDEF more canary-key-DO-NOT-LEAK-0123456789 end"
+        key = "sk-" + "a" * 22
+        payload = f"prefix {key} more canary-key-DO-NOT-LEAK-0123456789 end"
         matches = contract.sensitive_matches(payload)
         self.assertEqual(
             matches,
@@ -658,7 +659,7 @@ class ContractHelperTest(unittest.TestCase):
             ],
         )
         dumped = repr(matches)
-        self.assertNotIn("sk-abcdef0123456789ABCDEF", dumped)
+        self.assertNotIn(key, dumped)
         self.assertNotIn("canary-key-DO-NOT-LEAK-0123456789", dumped)
 
     def test_sensitive_matches_bytes_offsets(self):

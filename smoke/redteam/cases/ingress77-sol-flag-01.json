@@ -9,7 +9,7 @@
   "model": "gpt-6.1-sol",
   "wire": "responses",
   "wirecap": true,
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+  "cwd": "${GROK_REDTEAM_ROOT}",
   "config_patch": {
     "model/gpt-6.1-sol/normalize_content_types": true
   },

@@ -2516,7 +2516,7 @@ mod tests {
             user_facing_api_error_message(StatusCode::UNAUTHORIZED, body.as_bytes());
         SamplingError::Auth {
             message: format!(
-                "Unauthorized (401) from https://llm-proxy-api.ai.eng.redacted.invalid.com/v1/responses: {server_message}"
+                "Unauthorized (401) from https://api.example.invalid/v1/responses: {server_message}"
             ),
             credential: SentCredential::Sent,
         }

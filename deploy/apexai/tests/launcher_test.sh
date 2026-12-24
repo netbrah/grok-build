@@ -96,7 +96,7 @@ cat > "$fake_home/.bashrc" <<EOF
 export APEX_LLM_PROXY_KEY='fake-proxy-key'
 export JIRA_TOKEN='fake-jira-token'
 export CONFLUENCE_TOKEN='fake-confluence-token'
-export CONFLUENCE_USERNAME='engineer@redacted.invalid.com'
+export CONFLUENCE_USERNAME='engineer@example.invalid'
 export GHE_TOKEN='fake-ghe-token'
 export JENKINS_STREAMLINE_USER='engineer'
 export JENKINS_STREAMLINE_TOKEN='fake-jenkins-token'
@@ -107,6 +107,7 @@ EOF
 ln -s "$deployment/apexai.sh" "$tmp_root/apexai"
 run_output="$tmp_root/run-output"
 HOME="$fake_home" \
+APEXAI_API_BASE_URL= \
 APEX_LLM_PROXY_KEY= \
 JIRA_TOKEN= \
 CONFLUENCE_TOKEN= \
@@ -125,18 +126,18 @@ APEXAI_SKIP_KEY_VALIDATE=1 \
 
 assert_file_contains "$capture/env" "GROK_HOME=$fake_home/.apexai"
 assert_file_contains "$capture/env" "GROK_MANAGED_CONFIG_PATH=$deployment/managed_config.toml"
-assert_file_contains "$capture/env" 'GROK_XAI_API_BASE_URL=https://llm-proxy-api.ai.eng.redacted.invalid.com/v1'
+assert_file_contains "$capture/env" 'GROK_XAI_API_BASE_URL=https://api.example.invalid/v1'
 assert_file_contains "$capture/env" 'GROK_CLIENT_NAME=Apex'
 assert_file_contains "$capture/env" 'GROK_CLIENT_VERSION=apexai'
 assert_file_contains "$capture/env" 'XAI_API_KEY=fake-proxy-key'
 assert_file_contains "$capture/env" 'APEX_MCP_PREDECODED=1'
 assert_file_contains "$capture/env" 'CIT_MCP_BIN=/fleet/bin/cit-mcp'
 assert_file_contains "$capture/env" 'JIRA_TOKEN=fake-jira-token'
-assert_file_contains "$capture/env" 'CONFLUENCE_USERNAME=engineer@redacted.invalid.com'
+assert_file_contains "$capture/env" 'CONFLUENCE_USERNAME=engineer@example.invalid'
 assert_file_contains "$capture/env" 'MASTRA_SSO=fake-proxy-key'
 assert_file_contains "$capture/env" 'MASTRA_CREDENTIAL=Bearer fake-proxy-key'
 assert_file_contains "$capture/env" 'AIQ_ACCESS_TOKEN=fake-aiq-access-token'
-assert_file_contains "$capture/env" 'GH_HOST=github.eng.redacted.invalid.com'
+assert_file_contains "$capture/env" 'GH_HOST=git.example.invalid'
 assert_file_contains "$capture/env" 'GH_ENTERPRISE_TOKEN=fake-ghe-token'
 assert_file_contains "$capture/env" "SSL_CERT_FILE=$apex_root/ca-bundle.pem"
 
@@ -151,6 +152,7 @@ export APEX_LLM_PROXY_KEY='fresh-proxy-key'
 EOF
 cat > "$fake_bin/curl" <<'FAKE_CURL'
 #!/usr/bin/env bash
+[[ " $* " == *' https://test.example.invalid/v1/chat/completions '* ]] || exit 1
 case " $* " in
     *'Authorization: Bearer stale-proxy-key'*) printf '403' ;;
     *'Authorization: Bearer fresh-proxy-key'*) printf '200' ;;
@@ -160,6 +162,7 @@ FAKE_CURL
 chmod +x "$fake_bin/curl"
 rm -f "$capture/invoked" "$capture/env"
 if ! HOME="$validation_home" \
+    APEXAI_API_BASE_URL=https://test.example.invalid/v1/ \
     PATH="$fake_bin:$PATH" \
     APEX_LLM_PROXY_KEY=stale-proxy-key \
     APEXAI_SHARED_APEX_ROOT="$apex_root" \
@@ -168,6 +171,7 @@ if ! HOME="$validation_home" \
     fail 'launcher did not recover a stale proxy key from ~/.bashrc'
 fi
 [[ -f "$capture/invoked" ]] || fail 'fleet binary was not invoked after proxy-key refresh'
+assert_file_contains "$capture/env" 'GROK_XAI_API_BASE_URL=https://test.example.invalid/v1/'
 assert_file_contains "$capture/env" 'XAI_API_KEY=fresh-proxy-key'
 grep -Fq 'refreshed stale APEX_LLM_PROXY_KEY from ~/.bashrc' "$tmp_root/key-refresh-output" \
     || fail 'launcher did not report the proxy-key refresh'

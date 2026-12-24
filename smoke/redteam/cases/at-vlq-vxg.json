@@ -8,7 +8,7 @@
     "driver": "acp",
     "model": "qwen3.8-flash-next",
     "wirecap": true,
-    "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+    "cwd": "${GROK_REDTEAM_ROOT}",
     "steps": [
         {
             "op": "switch_model",

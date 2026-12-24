@@ -8,7 +8,7 @@
  "driver": "headless",
  "model": "claude-sonnet-5.5",
  "wire": "messages",
- "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+ "cwd": "${GROK_REDTEAM_ROOT}",
  "watchdog_s": 300,
  "est_calls": 2,
  "wirecap": true,

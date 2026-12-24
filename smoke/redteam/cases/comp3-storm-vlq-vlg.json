@@ -12,7 +12,7 @@
   "model": "qwen3.8-27b",
   "wire": "responses",
   "wirecap": true,
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+  "cwd": "${GROK_REDTEAM_ROOT}",
   "env": {
     "store": false
   },

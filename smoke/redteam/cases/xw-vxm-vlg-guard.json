@@ -14,7 +14,7 @@
   "expected_red": {
     "id": "apex-ayl.71"
   },
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+  "cwd": "${GROK_REDTEAM_ROOT}",
   "steps": [
     {
       "op": "switch_model",
@@ -113,7 +113,7 @@
         "file": "resp-*.jsonl",
         "any": true,
         "grep": "openai/glm-5.2",
-        "label": "ACCEPTANCE-CLASS EVIDENCE (recon, always-ok; RULING 3 (d) explicit): the litellm upstream header for the glm row \u2014 run-6 first-hand: X-Litellm-Model-Name openai/glm-5.2, X-Litellm-Model-Api-Base https://inference.gitops-inf-onprem-cls-01.cls.eng.redacted.invalid.com/v1 (native OpenAI-compatible on-prem upstream; the glm=native-accepts-post-drift row of the RULING 3 all-acceptance map). 0 lines = the route moved (record the new class from the resp headers; pairs with the 200 pin).",
+        "label": "ACCEPTANCE-CLASS EVIDENCE (recon, always-ok; RULING 3 (d) explicit): the litellm upstream header for the glm row \u2014 run-6 first-hand: X-Litellm-Model-Name openai/glm-5.2, X-Litellm-Model-Api-Base https://api.example.invalid/v1 (native OpenAI-compatible on-prem upstream; the glm=native-accepts-post-drift row of the RULING 3 all-acceptance map). 0 lines = the route moved (record the new class from the resp headers; pairs with the 200 pin).",
         "base": "wire"
       },
       {

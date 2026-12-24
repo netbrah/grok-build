@@ -10,7 +10,7 @@
   "tier": "full",
   "driver": "acp",
   "model": "claude-sonnet-4-5",
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+  "cwd": "${GROK_REDTEAM_ROOT}",
   "wire": "messages",
   "tolerant": true,
   "watchdog_s": 300,

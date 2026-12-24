@@ -11,7 +11,7 @@
   "config_patch": {
     "models/default_reasoning_effort": "max"
   },
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+  "cwd": "${GROK_REDTEAM_ROOT}",
   "steps": [
     {
       "op": "turn",

@@ -95,7 +95,7 @@ fn group_fixture_is_the_observed_shape() {
         "apikey",
         "sk-",
         "bearer",
-        "redacted.invalid",
+        "example.invalid",
         "llm-proxy",
         ".eng.",
     ] {
@@ -228,9 +228,9 @@ fn group_info_url_observed_shapes() {
     // host base (list = base/v1/models, group = base/model_group/info).
     assert_eq!(
         crate::remote::model_source::oai::group_info_url(
-            "https://llm-proxy-api.ai.eng.redacted.invalid.com/v1/models"
+            "https://api.example.invalid/v1/models"
         ),
-        Some("https://llm-proxy-api.ai.eng.redacted.invalid.com/model_group/info".to_string())
+        Some("https://api.example.invalid/model_group/info".to_string())
     );
     // A custom endpoint whose base carries no /v1 segment.
     assert_eq!(

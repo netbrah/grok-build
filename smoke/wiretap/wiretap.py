@@ -1757,7 +1757,7 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="wiretap2 (see module docstring)")
     p.add_argument("--port", type=int, default=9098)
     p.add_argument("--upstream",
-                   default="https://llm-proxy-api.ai.eng.redacted.invalid.com")
+                   default=os.environ.get("GROK_UPSTREAM_URL", "https://api.example.invalid").rstrip("/"))
     p.add_argument("--capture", default=None,
                    help="capture dir (per-request req/resp evidence)")
     p.add_argument("--raw-sse", action="store_true",

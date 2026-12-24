@@ -14,7 +14,7 @@
   "config_patch": {
     "model/claude-sonnet-5.5/context_window": 32768
   },
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+  "cwd": "${GROK_REDTEAM_ROOT}",
   "wirecap": true,
   "env": {
     "store": false

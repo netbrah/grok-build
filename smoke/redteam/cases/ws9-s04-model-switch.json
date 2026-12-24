@@ -7,7 +7,7 @@
   "tier": "full",
   "driver": "acp",
   "model": "qwen3.8-flash-next",
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+  "cwd": "${GROK_REDTEAM_ROOT}",
   "config_patch": {
     "model/qwen3.8-flash-next/strict_responses_input": false,
     "model/qwen3.8-flash-next/reasoning_effort": "medium"

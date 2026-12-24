@@ -72,7 +72,7 @@ SCHEMA_PATH = os.path.join(HERE, "case.schema.json")
 DEFAULT_BIN = os.environ.get("GROK_BIN") or os.path.join(
     REPO_ROOT, "target", "release", "grok-responses")
 DEFAULT_LIVE_HOME = os.path.expanduser("~/.grok")
-DEFAULT_UPSTREAM = "https://llm-proxy-api.ai.eng.redacted.invalid.com"
+DEFAULT_UPSTREAM = os.environ.get("GROK_UPSTREAM_URL", "https://api.example.invalid").rstrip("/")
 
 # MA-2 G18 negative evidence pinned as a REGRESSION PIN (flips at MA-3).
 V2_TOOL_NAMES = [
@@ -7917,12 +7917,10 @@ def main(argv=None):
             % ("PASS" if result.wasSuccessful() else "FAIL",
                result.testsRun, len(result.failures),
                len(result.errors)))
-        # cut 0.5 (D-4): fold the sweepctl ST-SURV survival suite into the
-        # offline gate (3/3 hermetic; pass count 73 -> 76).
         import test_sweepctl
         sweep_ok = test_sweepctl.main() == 0
         log("selftest: sweepctl ST-SURV suite %s"
-            % ("PASS (3/3)" if sweep_ok else "FAIL (see lines above)"))
+            % ("PASS" if sweep_ok else "FAIL (see lines above)"))
         return 0 if (result.wasSuccessful() and sweep_ok) else 1
     if a.aggregate:
         # apex-ayl.22 D-14: the offline campaign lane — no proxy key,

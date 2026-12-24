@@ -191,15 +191,15 @@ class ResolveRootedTest(unittest.TestCase):
 
 class NormalizePathTokenTest(unittest.TestCase):
     def test_relative_symlink_strings_remain_verbatim(self):
-        roots = {"plans": "/home/op/grok/plans"}
+        roots = {"plans": "/tmp/test-home/grok/plans"}
         for token in ("parity-formalism/FORMALISM.md", "../escape/target.md",
                       "a/./b", "relative/link"):
             self.assertEqual(paths.normalize_path_token(token, roots), token)
 
     def test_absolute_token_under_root(self):
-        roots = {"plans": "/home/op/grok/plans"}
+        roots = {"plans": "/tmp/test-home/grok/plans"}
         self.assertEqual(
-            paths.normalize_path_token("/home/op/grok/plans/parity-formalism/Q-A.md",
+            paths.normalize_path_token("/tmp/test-home/grok/plans/parity-formalism/Q-A.md",
                                        roots),
             "@plans/parity-formalism/Q-A.md",
         )
@@ -220,7 +220,7 @@ class NormalizePathTokenTest(unittest.TestCase):
     def test_external_paths_hash_original_token(self):
         import hashlib
 
-        roots = {"plans": "/home/op/grok/plans"}
+        roots = {"plans": "/tmp/test-home/grok/plans"}
         token = "/opt/elsewhere/tool.md"
         out = paths.normalize_path_token(token, roots)
         self.assertEqual(out,

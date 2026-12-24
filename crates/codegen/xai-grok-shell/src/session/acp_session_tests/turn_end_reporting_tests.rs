@@ -1354,7 +1354,7 @@ async fn fork_snapshot_and_children_exclude_registered_mcp() {
             assert!(outcome.is_ok(), "forked turn must complete: {:?}", outcome.err());
             assert_eq!(server.messages_request_count(), 1);
             let sent = server.requests().into_iter().find(|sent| sent.path == "/v1/messages").unwrap();
-            assert_eq!(sent.authorization.as_deref(), Some("Bearer snapshot-child-fixture-key"));
+            assert_eq!(sent.authorization.as_deref(), Some(concat!("Bearer ", "snapshot-child-fixture-key")));
             let body = sent.body.unwrap();
             let expected_body = serde_json::to_value(
                 xai_grok_sampling_types::conversation::build_messages_request(&request),

@@ -8,7 +8,7 @@
   "driver": "headless",
   "model": "claude-sonnet-5.5",
   "wire": "messages",
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+  "cwd": "${GROK_REDTEAM_ROOT}",
   "output_format": "streaming-json",
   "watchdog_s": 300,
   "est_calls": 5,
@@ -23,7 +23,7 @@
       "args": {
         "query": "strip_model_bound_state classify_error",
         "maxFiles": 2,
-        "projectPath": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses"
+        "projectPath": "${GROK_REDTEAM_ROOT}"
       },
       "premise": "model",
       "output_contains": "strip_model_bound_state"
@@ -47,7 +47,7 @@
     },
     {
       "op": "turn",
-      "prompt": "Perform exactly these two tool calls, in this order, and no other tools: (1) use the use_tool tool to call the codegraph explore tool (qualified name codegraph__codegraph_explore) with arguments query 'strip_model_bound_state classify_error', maxFiles 2, projectPath /Users/redacted.invalid/Projects/upstream/wt/grok-build-responses; (2) use the run_terminal_command tool to run the command: echo T21-MSG-S5-ECHO. After both tool results are in hand, reply with exactly three lines: line 1: T21-MSG-S5-DONE; line 2: the exact text the echo command printed; line 3: the repo-relative file path of the file that defines classify_error, exactly as reported in the explore result."
+      "prompt": "Perform exactly these two tool calls, in this order, and no other tools: (1) use the use_tool tool to call the codegraph explore tool (qualified name codegraph__codegraph_explore) with arguments query 'strip_model_bound_state classify_error', maxFiles 2, projectPath ${GROK_REDTEAM_ROOT}; (2) use the run_terminal_command tool to run the command: echo T21-MSG-S5-ECHO. After both tool results are in hand, reply with exactly three lines: line 1: T21-MSG-S5-DONE; line 2: the exact text the echo command printed; line 3: the repo-relative file path of the file that defines classify_error, exactly as reported in the explore result."
     }
   ],
   "assert": {

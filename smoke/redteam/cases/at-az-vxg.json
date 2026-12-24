@@ -14,7 +14,7 @@
   "expected_red": {
     "id": "apex-ayl.71"
   },
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+  "cwd": "${GROK_REDTEAM_ROOT}",
   "steps": [
     {
       "op": "switch_model",
