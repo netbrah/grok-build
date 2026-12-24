@@ -2043,14 +2043,7 @@ mod tests {
     fn embedded_cursor_row_takes_selection_accent() {
         use ratatui::style::Color;
 
-        struct EmbedReset;
-        impl Drop for EmbedReset {
-            fn drop(&mut self) {
-                crate::views::modal_window::set_embedded(false);
-            }
-        }
-        let _reset = EmbedReset;
-        crate::views::modal_window::set_embedded(true);
+        let _embedded = crate::views::modal_window::pin_embedded(true);
 
         let theme = Theme::terminal_default();
         let q = make_question("Pick one?", &["Alpha", "Beta"], false);
@@ -2115,7 +2108,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn full_tui_cursor_row_keeps_bg_visual_band() {
-        crate::views::modal_window::set_embedded(false);
+        let _embedded = crate::views::modal_window::pin_embedded(false);
         let theme = Theme::default();
         let q = make_question("Pick one?", &["Alpha", "Beta"], false);
         let lines = build_flat_option_lines(
@@ -2153,7 +2146,7 @@ mod tests {
     fn full_tui_terminal_theme_cursor_row_uses_reverse_video() {
         use ratatui::style::Modifier;
 
-        crate::views::modal_window::set_embedded(false);
+        let _embedded = crate::views::modal_window::pin_embedded(false);
         let theme = Theme::terminal();
         let q = make_question("Pick one?", &["Alpha", "Beta"], false);
         let lines = build_flat_option_lines(

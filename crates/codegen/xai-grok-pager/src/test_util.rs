@@ -335,6 +335,44 @@ fn copy_dir_all(src: &Path, dst: &Path) {
     }
 }
 
+struct KeepCallsitesLive;
+
+impl tracing::Subscriber for KeepCallsitesLive {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+static GLOBAL_TRACING_KEEPALIVE: std::sync::Once = std::sync::Once::new();
+
+#[must_use]
+pub fn install_tracing_default<S>(subscriber: S) -> tracing::subscriber::DefaultGuard
+where
+    S: tracing::Subscriber + Send + Sync + 'static,
+{
+    GLOBAL_TRACING_KEEPALIVE.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(KeepCallsitesLive);
+    });
+    tracing::subscriber::set_default(subscriber)
+}
+
 /// Every event at every level, as (message, fields).
 #[derive(Clone, Default)]
 pub struct CaptureEvents(pub std::sync::Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>);

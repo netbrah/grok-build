@@ -1169,7 +1169,7 @@ fn mcp_auth_an_old_attempts_failure_logs_one_redacted_line() {
     ] {
         let mut app = mcp_auth_app(false);
         let capture = CaptureEvents::default();
-        let _guard = tracing::subscriber::set_default(capture.clone());
+        let _guard = crate::test_util::install_tracing_default(capture.clone());
         dispatch(
             Action::TaskComplete(TaskResult::McpAuthTriggerDone {
                 agent_id: AgentId(0),
@@ -1248,7 +1248,7 @@ fn mcp_auth_a_stopped_attempts_expiry_is_logged_once_then_the_new_attempts_word_
     let b = press_sign_in(&mut app);
     open_box(&mut app, "b");
     let capture = CaptureEvents::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = crate::test_util::install_tracing_default(capture.clone());
     deliver(&mut app, a, Ok(O::Expired));
     let lines = superseded_lines(&capture);
     assert_eq!(lines.len(), 1, "{lines:?}");
@@ -1280,7 +1280,7 @@ fn mcp_auth_a_hidden_attempts_failure_after_a_reopen_is_logged_once_then_the_new
     let b = press_sign_in(&mut app);
     open_box(&mut app, "b");
     let capture = CaptureEvents::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = crate::test_util::install_tracing_default(capture.clone());
     deliver(&mut app, a, Err("exchange failed".into()));
     let lines = superseded_lines(&capture);
     assert_eq!(lines.len(), 1, "{lines:?}");
@@ -1318,7 +1318,7 @@ fn mcp_auth_a_superseded_failure_with_mcps_closed_is_logged_once_and_never_toast
         open_box(&mut app, "b");
         app.agents.get_mut(&AgentId(0)).unwrap().extensions_modal = None;
         let capture = CaptureEvents::default();
-        let _guard = tracing::subscriber::set_default(capture.clone());
+        let _guard = crate::test_util::install_tracing_default(capture.clone());
         deliver(&mut app, a, result);
         let lines = superseded_lines(&capture);
         assert_eq!(lines.len(), 1, "{closing}: exactly one line: {lines:?}");
@@ -1431,7 +1431,7 @@ fn mcp_auth_a_dropped_paste_reply_logs_one_redacted_line() {
     let a = press_sign_in(&mut app);
     let _b = press_sign_in(&mut app);
     let capture = CaptureEvents::default();
-    let _guard = tracing::subscriber::set_default(capture.clone());
+    let _guard = crate::test_util::install_tracing_default(capture.clone());
     dispatch(
         Action::TaskComplete(TaskResult::McpAuthSubmitDone {
             agent_id: AgentId(0),
