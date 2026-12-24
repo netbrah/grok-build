@@ -96,11 +96,11 @@ is diffed against the curated reasoning_efforts values; divergence lands
 in the drift report as an advisory entry. Divergence is expected for
 evidence-based curation (the google-exempt precedent) and is
 runtime-safe (apply_supported_effort clamps an offered effort). Rows
-without a live hint get no advisory. The digest is READ-ONLY and
-discovered (order: --digest > $GROK_CATALOG_DIGEST > worktree
-grok/plans/model/data/ > main checkout grok/plans/model/data/ >
-parent-of-main-checkout (the upstream plans root, machine-local) >
-~/.grok/). An explicit --digest that does not exist is an input error
+without a live hint get no advisory. The read-only digest lookup checks
+--digest and $GROK_CATALOG_DIGEST first. It then searches
+grok/plans/archive/model/data/ in the worktree, main checkout and its
+parent, followed by the sibling grok-plans/archive/model/data/ and
+~/.grok/. An explicit --digest that does not exist is an input error
 (exit 3); an undiscoverable digest degrades gracefully — a loud stderr
 note and status=skipped in the drift report; the bake proceeds.
 
@@ -846,27 +846,21 @@ def _main_checkout_root(root=None):
 
 
 def _digest_candidates():
-    """The documented discovery order for the read-only live-hint source
-    (catalog-digest.json .models[id].group.
-    supported_reasoning_efforts): $GROK_CATALOG_DIGEST, the worktree
-    grok/plans/model/data/, the main checkout grok/plans/model/data/, the
-    parent-of-main-checkout (the upstream plans root — machine-local
-    recon data), and ~/.grok/."""
+    """Find read-only catalog hints in the documented precedence order."""
     cands = []
     env = os.environ.get("GROK_CATALOG_DIGEST")
     if env:
         cands.append(env)
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    cands.append(os.path.join(root, "grok", "plans", "model", "data",
-                              "catalog-digest.json"))
+    archived = os.path.join("archive", "model", "data", "catalog-digest.json")
+    cands.append(os.path.join(root, "grok", "plans", archived))
     main_root = _main_checkout_root()
     if main_root:
-        cands.append(os.path.join(main_root, "grok", "plans", "model",
-                                  "data", "catalog-digest.json"))
+        cands.append(os.path.join(main_root, "grok", "plans", archived))
         parent = os.path.dirname(main_root.rstrip(os.sep))
         if parent and parent != main_root:
-            cands.append(os.path.join(parent, "grok", "plans", "model",
-                                      "data", "catalog-digest.json"))
+            cands.append(os.path.join(parent, "grok", "plans", archived))
+            cands.append(os.path.join(parent, "grok-plans", archived))
     cands.append(os.path.expanduser(os.path.join("~", ".grok",
                                                  "catalog-digest.json")))
     seen, out = set(), []
