@@ -130,6 +130,66 @@ fn canonical_for_dedup(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Resolve `path` physically and verify it is a regular file contained within `boundary`.
+/// Rejects dangling symlinks, non-files, and symlinks whose canonical target escapes the
+/// permitted workspace/home/configured root boundary.
+fn resolve_contained_markdown_file(path: &Path, boundary: &Path) -> Option<PathBuf> {
+    let canonical = match dunce::canonicalize(path) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "ignoring unreadable or dangling markdown instruction file"
+            );
+            return None;
+        }
+    };
+    if !canonical.is_file() {
+        tracing::warn!(
+            path = %path.display(),
+            canonical = %canonical.display(),
+            "ignoring non-regular markdown instruction target"
+        );
+        return None;
+    }
+    let canonical_boundary =
+        dunce::canonicalize(boundary).unwrap_or_else(|_| boundary.to_path_buf());
+    if !canonical.starts_with(&canonical_boundary) {
+        tracing::warn!(
+            path = %path.display(),
+            canonical = %canonical.display(),
+            boundary = %canonical_boundary.display(),
+            "rejecting markdown symlink escaping permitted boundary"
+        );
+        return None;
+    }
+    Some(canonical)
+}
+
+/// Read a canonical regular file without following a final symlink (`O_NOFOLLOW` on Unix) so
+/// a symlink swap between `resolve_contained_markdown_file` and open cannot escape containment.
+fn read_contained_file_nofollow(canonical_path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(canonical_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "instruction target is not a regular file",
+        ));
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(content)
+}
+
 struct DiscoveryRoot {
     /// Dedup key: roots on the same canonical dir (with the same rules dirs, for `add_discovery_root`) merge.
     canonical_path: PathBuf,
@@ -166,6 +226,7 @@ fn add_discovery_root(
 
 struct DiscoveredCandidate {
     path: PathBuf,
+    canonical_path: PathBuf,
     is_rule: bool,
     source: InstructionSource,
 }
@@ -176,10 +237,13 @@ fn add_discovered_candidate(
     candidates: &mut Vec<DiscoveredCandidate>,
     seen_canonical: &mut std::collections::HashMap<PathBuf, usize>,
     path: PathBuf,
+    boundary: &Path,
     is_rule: bool,
     source: InstructionSource,
 ) {
-    let canonical_path = canonical_for_dedup(&path);
+    let Some(canonical_path) = resolve_contained_markdown_file(&path, boundary) else {
+        return;
+    };
     if let Some(index) = seen_canonical.get(&canonical_path).copied() {
         let Some(existing) = candidates.get_mut(index) else {
             return;
@@ -193,6 +257,7 @@ fn add_discovered_candidate(
         } else if source == InstructionSource::Project {
             let mut candidate = candidates.remove(index);
             candidate.path = path;
+            candidate.canonical_path = canonical_path.clone();
             candidate.source = InstructionSource::Project;
             for candidate_index in seen_canonical.values_mut() {
                 if *candidate_index > index {
@@ -205,9 +270,10 @@ fn add_discovered_candidate(
         return;
     }
 
-    seen_canonical.insert(canonical_path, candidates.len());
+    seen_canonical.insert(canonical_path.clone(), candidates.len());
     candidates.push(DiscoveredCandidate {
         path,
+        canonical_path,
         is_rule,
         source,
     });
@@ -347,10 +413,14 @@ async fn read_agents_config_with_roots(
         );
     }
 
+    let project_boundary = canonical_for_dedup(git_root.as_deref().unwrap_or(&cwd));
+    let workspace_user_boundary = workspace_user_dir.map(canonical_for_dedup);
+
     let mut candidates = Vec::new();
     let mut seen_candidates = std::collections::HashMap::new();
 
     let scan_root = |root: &DiscoveryRoot,
+                     boundary: &Path,
                      source: InstructionSource,
                      candidates: &mut Vec<DiscoveredCandidate>,
                      seen_candidates: &mut std::collections::HashMap<PathBuf, usize>| {
@@ -361,13 +431,27 @@ async fn read_agents_config_with_roots(
         if let Some(dir) = &root.named_files_dir {
             for path in find_agent_files(dir, &agent_filenames) {
                 if !is_ignored(&path, gitignore.as_ref(), git_root.as_deref()) {
-                    add_discovered_candidate(candidates, seen_candidates, path, false, source);
+                    add_discovered_candidate(
+                        candidates,
+                        seen_candidates,
+                        path,
+                        boundary,
+                        false,
+                        source,
+                    );
                 }
             }
         }
         for path in find_rules_files(&root.rules_dirs) {
             if !honors_gitignore || !is_ignored(&path, gitignore.as_ref(), git_root.as_deref()) {
-                add_discovered_candidate(candidates, seen_candidates, path, true, source);
+                add_discovered_candidate(
+                    candidates,
+                    seen_candidates,
+                    path,
+                    boundary,
+                    true,
+                    source,
+                );
             }
         }
     };
@@ -375,6 +459,7 @@ async fn read_agents_config_with_roots(
     for root in &home_roots {
         scan_root(
             root,
+            &root.canonical_path,
             InstructionSource::Home,
             &mut candidates,
             &mut seen_candidates,
@@ -383,12 +468,14 @@ async fn read_agents_config_with_roots(
     // Fleet/vendor dirs sit after home rules and before project rules.
     for raw in extra_rule_dirs {
         let dir = expand_tilde_with_home(raw, home_dir.as_deref());
+        let dir_boundary = canonical_for_dedup(&dir);
         for path in find_markdown_files(&dir) {
             if !is_ignored(&path, gitignore.as_ref(), git_root.as_deref()) {
                 add_discovered_candidate(
                     &mut candidates,
                     &mut seen_candidates,
                     path,
+                    &dir_boundary,
                     true,
                     InstructionSource::Configured,
                 );
@@ -396,21 +483,25 @@ async fn read_agents_config_with_roots(
         }
     }
     for root in configured_roots.iter().chain(project_roots.iter()) {
-        let source = if project_roots
+        let is_project = project_roots
             .iter()
-            .any(|project| std::ptr::eq(project, root))
-        {
-            InstructionSource::Project
+            .any(|project| std::ptr::eq(project, root));
+        let (source, boundary) = if is_project {
+            let boundary = match workspace_user_boundary.as_deref() {
+                Some(user_dir) if root.canonical_path.starts_with(user_dir) => user_dir,
+                _ => project_boundary.as_path(),
+            };
+            (InstructionSource::Project, boundary)
         } else {
-            InstructionSource::Configured
+            (InstructionSource::Configured, root.canonical_path.as_path())
         };
-        scan_root(root, source, &mut candidates, &mut seen_candidates);
+        scan_root(root, boundary, source, &mut candidates, &mut seen_candidates);
     }
 
     candidates
         .into_iter()
         .filter_map(|candidate| {
-            let content = std::fs::read_to_string(&candidate.path).ok()?;
+            let content = read_contained_file_nofollow(&candidate.canonical_path).ok()?;
             let content = if candidate.is_rule {
                 xai_grok_tools::implementations::skills::skill::extract_skill_body(&content)
             } else {
@@ -1102,6 +1193,7 @@ mod tests {
             grok_home,
             Some(home),
             /*project_trusted*/ true,
+            &[],
         )
         .await;
         // Configured dirs come after every built-in home root and before project files. Frontmatter is stripped like
@@ -1147,6 +1239,7 @@ mod tests {
             grok_home,
             None,
             /*project_trusted*/ false,
+            &[],
         )
         .await;
         assert_eq!(
@@ -1178,6 +1271,7 @@ mod tests {
             grok_home.clone(),
             None,
             /*project_trusted*/ true,
+            &[],
         )
         .await;
         assert_eq!(
@@ -1211,6 +1305,7 @@ mod tests {
             grok_home.clone(),
             Some(home.clone()),
             /*project_trusted*/ true,
+            &[],
         )
         .await;
         assert_eq!(
@@ -1229,6 +1324,7 @@ mod tests {
             grok_home,
             Some(home),
             /*project_trusted*/ true,
+            &[],
         )
         .await;
         assert_eq!(
@@ -1486,6 +1582,8 @@ mod tests {
         assert!(has_subdir, ".claude/CLAUDE.md should be found");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
     async fn configured_rule_dirs_load_between_home_and_project_and_deduplicate_aliases() {
         let tmp = tempfile::tempdir().unwrap();
         let grok_home = tmp.path().join("grok-home");
@@ -1514,6 +1612,7 @@ mod tests {
             repo.to_str().unwrap(),
             None,
             CompatConfig::default(),
+            &PathsConfig::default(),
             grok_home,
             Some(home),
             true,
@@ -1535,6 +1634,119 @@ mod tests {
                 .count(),
             2,
             "canonical aliases must not load the same rule twice"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn escaping_markdown_symlinks_are_rejected_across_project_home_and_configured_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        let grok_home = tmp.path().join("grok-home");
+        let home = tmp.path().join("home");
+        let fleet_rules = home.join("fleet-rules");
+        let repo = tmp.path().join("repo");
+        let sub = repo.join("sub");
+
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(grok_home.join("rules")).unwrap();
+        fs::create_dir_all(&fleet_rules).unwrap();
+        fs::create_dir_all(repo.join(".grok/rules")).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        init_git_repo(&repo);
+
+        let outside_secret = outside.join("secret.md");
+        fs::write(&outside_secret, "EXFILTRATED_OUTSIDE_SECRET").unwrap();
+
+        fs::write(grok_home.join("AGENTS.md"), "home-ok").unwrap();
+        fs::write(fleet_rules.join("fleet.md"), "fleet-ok").unwrap();
+        fs::write(repo.join("AGENTS.md"), "repo-ok").unwrap();
+        fs::write(sub.join("local.md"), "sub-local-ok").unwrap();
+        std::os::unix::fs::symlink(sub.join("local.md"), repo.join(".grok/rules/in_repo.md"))
+            .unwrap();
+
+        // Escaping symlinks in project, home, and configured roots + a dangling symlink.
+        std::os::unix::fs::symlink(&outside_secret, repo.join("CLAUDE.md")).unwrap();
+        std::os::unix::fs::symlink(&outside_secret, repo.join(".grok/rules/escape.md")).unwrap();
+        std::os::unix::fs::symlink(&outside_secret, grok_home.join("rules/escape_home.md"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside_secret, fleet_rules.join("escape_fleet.md")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("does_not_exist.md"),
+            repo.join(".grok/rules/dangling.md"),
+        )
+        .unwrap();
+
+        let configured = vec![fleet_rules.display().to_string()];
+        let configs = read_agents_config_with_roots(
+            sub.to_str().unwrap(),
+            None,
+            CompatConfig::default(),
+            &PathsConfig::default(),
+            grok_home,
+            Some(home),
+            true,
+            &configured,
+        )
+        .await;
+
+        let contents: Vec<&str> = configs.iter().map(|c| c.content.as_str()).collect();
+        assert!(
+            !contents
+                .iter()
+                .any(|c| c.contains("EXFILTRATED_OUTSIDE_SECRET")),
+            "escaping symlink content must never load: {contents:?}"
+        );
+        assert!(contents.contains(&"home-ok"), "got: {contents:?}");
+        assert!(contents.contains(&"fleet-ok"), "got: {contents:?}");
+        assert!(contents.contains(&"repo-ok"), "got: {contents:?}");
+        assert!(contents.contains(&"sub-local-ok"), "got: {contents:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chained_symlinks_and_symlinked_rules_dir_escaping_boundary_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        let outside_rules = outside.join("rules_dir");
+        let grok_home = tmp.path().join("grok-home");
+        let repo = tmp.path().join("repo");
+
+        fs::create_dir_all(&outside_rules).unwrap();
+        fs::create_dir_all(&grok_home).unwrap();
+        fs::create_dir_all(repo.join(".grok/rules")).unwrap();
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        init_git_repo(&repo);
+
+        let outside_secret = outside.join("chain_secret.md");
+        fs::write(&outside_secret, "CHAINED_ESCAPE_SECRET").unwrap();
+        fs::write(outside_rules.join("dir_escape.md"), "DIR_SYMLINK_ESCAPE_SECRET").unwrap();
+
+        // Multi-hop symlink chain: repo/.grok/rules/hop1.md -> repo/hop2.md -> outside/chain_secret.md
+        std::os::unix::fs::symlink(&outside_secret, repo.join("hop2.md")).unwrap();
+        std::os::unix::fs::symlink(repo.join("hop2.md"), repo.join(".grok/rules/hop1.md"))
+            .unwrap();
+        // Symlinked rules directory: repo/.claude/rules -> outside/rules_dir
+        std::os::unix::fs::symlink(&outside_rules, repo.join(".claude/rules")).unwrap();
+
+        let configs = read_agents_config_with_roots(
+            repo.to_str().unwrap(),
+            None,
+            CompatConfig::default(),
+            &PathsConfig::default(),
+            grok_home,
+            None,
+            true,
+            &[],
+        )
+        .await;
+
+        let contents: Vec<&str> = configs.iter().map(|c| c.content.as_str()).collect();
+        assert!(
+            !contents
+                .iter()
+                .any(|c| c.contains("CHAINED_ESCAPE_SECRET") || c.contains("DIR_SYMLINK_ESCAPE_SECRET")),
+            "chained symlink and symlinked rules dir must never escape boundary: {contents:?}"
         );
     }
 }

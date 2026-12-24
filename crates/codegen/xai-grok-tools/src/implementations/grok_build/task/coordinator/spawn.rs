@@ -63,16 +63,15 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             ));
             return;
         }
-        // Native (v2) named agents: validate the name, enforce the per-team
-        // cap, and reserve the name before admission (re-expressed from
-        // open-grok@240c99c9 coordinator/spawn.rs:50).
-        if let Err(error) = self.register_native_spawn(&mut request) {
-            let _ = result_tx.send(rejected_spawn_result(&id, &error, false));
-            return;
+        // Root spawns default to depth 1 (preserving explicit overrides such as loop depth 0).
+        if spawner.is_none() {
+            request.runtime_overrides.spawn_depth.get_or_insert(1);
         }
-        // Capture before `insert_nested` moves `spawner`.
+        // Capture spawner identity before `insert_nested` moves `spawner`.
         let spawner_session_id = spawner.as_ref().map(|nested| nested.session_id.clone());
-        // The node must exist before any record that can be looked up by `id`.
+        let spawner_child_id = spawner.as_ref().map(|nested| nested.child_id.clone());
+        // The node must exist before any record that can be looked up by `id`, and before
+        // reserving a native name (so a missing spawner never squats a task name).
         match spawner {
             Some(spawner) => {
                 // Unreachable while reparent only names spawners in `active`.
@@ -92,6 +91,14 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             None => self
                 .graph
                 .insert_root_child(&id, &request.parent_session_id),
+        }
+        // Native (v2) named agents: validate the name, enforce the per-team
+        // cap, and reserve the name before admission. Roll back the graph node
+        // on failure so rejected spawns leave no orphan lineage entry.
+        if let Err(error) = self.register_native_spawn(&mut request, spawner_child_id.as_deref()) {
+            self.graph.remove(&id);
+            let _ = result_tx.send(rejected_spawn_result(&id, &error, false));
+            return;
         }
         self.inherit_resume_subagent_type(request.as_mut());
         let running = self.session_running_count(&request.parent_session_id);
@@ -202,6 +209,12 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         if request.runtime_overrides.loop_task_id.is_none() {
             request.runtime_overrides.loop_task_id =
                 spawner.request.runtime_overrides.loop_task_id.clone();
+        }
+        // Propagate real nesting depth from the spawner on fresh spawns; reuse via `resume_from`
+        // preserves the resumed agent's recorded depth without accumulating on follow-up turns.
+        if request.resume_from.is_none() {
+            let spawner_depth = spawner.request.runtime_overrides.spawn_depth.unwrap_or(1);
+            request.runtime_overrides.spawn_depth = Some(spawner_depth.saturating_add(1));
         }
         Ok(Some(NestedSpawner {
             child_id: spawner.request.id.clone(),

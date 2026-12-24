@@ -30,6 +30,13 @@ pub fn valid_task_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
+pub fn valid_task_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/root/") else {
+        return false;
+    };
+    !rest.is_empty() && rest.split('/').all(valid_task_name)
+}
+
 impl<R: ChildRunner> SubagentCoordinator<R> {
     /// Load the team's registry from the host exactly once, capping the
     /// number of restored entries and repairing each mailbox to the surviving
@@ -40,10 +47,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         }
         let records = self.runner.load_native_agents(team)?;
         for record in records.into_iter().take(MAX_COMPLETED_ENTRIES / 2) {
-            if !record
-                .task_name
-                .strip_prefix("/root/")
-                .is_some_and(valid_task_name)
+            if !valid_task_path(&record.task_name)
                 || uuid::Uuid::parse_str(&record.agent_id).is_err()
             {
                 continue;
@@ -110,25 +114,42 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     pub(super) fn register_native_spawn(
         &mut self,
         request: &mut SubagentRequest,
+        spawner_child_id: Option<&str>,
     ) -> Result<(), String> {
         if request.runtime_overrides.native_agent.is_none() {
             return Ok(());
         }
         self.ensure_native_registry(&request.parent_session_id)?;
+        let parent_path = match spawner_child_id {
+            Some(spawner_id) if spawner_id != request.parent_session_id => self
+                .native_names
+                .iter()
+                .find(|(key, current)| {
+                    key.team_scope_id == request.parent_session_id
+                        && current.as_str() == spawner_id
+                })
+                .map(|(key, _)| key.agent_id.clone())
+                .unwrap_or_else(|| "/root".to_owned()),
+            _ => "/root".to_owned(),
+        };
         let Some(options) = request.runtime_overrides.native_agent.as_mut() else {
             return Ok(());
         };
-        let name = options
-            .task_name
-            .strip_prefix("/root/")
-            .unwrap_or(&options.task_name);
-        if !valid_task_name(name) {
-            return Err(
-                "task_name must contain lowercase letters, digits, or underscores; root is reserved"
-                    .to_owned(),
-            );
-        }
-        let path = format!("/root/{name}");
+        let path = if request.resume_from.is_some() && valid_task_path(&options.task_name) {
+            options.task_name.clone()
+        } else {
+            let name = options
+                .task_name
+                .strip_prefix("/root/")
+                .unwrap_or(&options.task_name);
+            if !valid_task_name(name) {
+                return Err(
+                    "task_name must contain lowercase letters, digits, or underscores; root is reserved"
+                        .to_owned(),
+                );
+            }
+            format!("{parent_path}/{name}")
+        };
         let key = MailboxKey {
             team_scope_id: request.parent_session_id.clone(),
             agent_id: path.clone(),
@@ -151,7 +172,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         if let Some(message) = options.message.as_mut() {
             message.to_agent_id = request.id.clone();
             if let Some(native) = message.native.as_mut() {
-                native.author = "/root".to_owned();
+                native.author = parent_path;
                 native.recipient = path.clone();
             }
         }
@@ -236,7 +257,11 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             || self
                 .active
                 .get(&identity.agent_id)
-                .is_some_and(|child| child.request.parent_session_id == identity.team_scope_id);
+                .or_else(|| self.active_child_for_session(&identity.agent_id))
+                .is_some_and(|child| {
+                    child.request.parent_session_id == identity.team_scope_id
+                        && child.request.runtime_overrides.native_agent.is_some()
+                });
         if !known {
             let _ = respond_to.send(Err("Calling agent is not active in this team".to_owned()));
             return;
@@ -248,11 +273,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         let result = match operation {
             NativeAgentOperation::List { path_prefix } => {
                 let prefix = path_prefix.as_deref().unwrap_or("/root");
-                if prefix != "/root"
-                    && !prefix
-                        .strip_prefix("/root/")
-                        .is_some_and(valid_task_name)
-                {
+                if prefix != "/root" && !valid_task_path(prefix) {
                     Err("path_prefix must be a canonical task path without a trailing slash"
                         .to_owned())
                 } else {
@@ -342,8 +363,13 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                             );
                         }
                         "running".to_owned()
-                    } else if self.pending.contains_key(&target) {
+                    } else if let Some(child) = self.pending.get_mut(&target) {
+                        child.disposition = PendingDisposition::Cancelled;
+                        child.cancellation.cancel();
+                        self.reject_spawn_ready_ids(std::slice::from_ref(&target));
                         "pending".to_owned()
+                    } else if self.remove_queued(|request| request.id == target) > 0 {
+                        "queued".to_owned()
                     } else {
                         self.completed
                             .get(&target)
@@ -439,6 +465,11 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                         cwd: record.cwd.clone(),
                         runtime_overrides: SubagentRuntimeOverrides {
                             model: record.model.clone(),
+                            spawn_depth: u32::try_from(
+                                record.task_name.matches('/').count().saturating_sub(1),
+                            )
+                            .ok()
+                            .filter(|depth| *depth > 0),
                             native_agent: Some(NativeAgentSpawn {
                                 task_name: record.task_name.clone(),
                                 ..Default::default()
@@ -456,70 +487,75 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                         tool_call_id: None,
                     })
             });
-        if let Some(reusable) = reusable {
-            if message.kind.triggers_turn() {
-                if reusable.runtime_overrides.native_agent.is_none() {
-                    return Err(
-                        "Only named native agents can be reused with followup_task".to_owned(),
-                    );
-                }
-                if self
-                    .spawn_blocked_sessions
-                    .contains(&identity.team_scope_id)
-                {
-                    return Err("The parent session is stopped".to_owned());
-                }
-                let mut resumed = reusable;
-                // Reuse keeps the name, mints a fresh id, and resumes from the
-                // recorded agent (Q6: no depth increment on the resumption).
-                resumed.id = uuid::Uuid::now_v7().to_string();
-                resumed.resume_from = Some(target.clone());
-                resumed.prompt =
-                    "Continue with the new follow-up task in your agent inbox.".to_owned();
-                if identity.agent_id == identity.team_scope_id {
-                    resumed.parent_prompt_id = message
-                        .native
-                        .as_ref()
-                        .and_then(|native| native.trigger_prompt_id.clone());
-                }
-                resumed.cancel_token = tokio_util::sync::CancellationToken::new();
-                resumed.run_in_background = true;
-                if let Some(native) = resumed.runtime_overrides.native_agent.as_mut() {
-                    native.message = None;
-                }
-                let new_target = resumed.id.clone();
-                let (result_tx, response_rx) = oneshot::channel();
-                started = Some(response_rx);
-                self.handle_spawn(SubagentSpawnRequest {
-                    request: Box::new(resumed),
-                    result_tx,
-                    registered_tx: None,
-                });
-                if !self.pending.contains_key(&new_target)
-                    && !self.active.contains_key(&new_target)
-                    && !self.queued.contains_id(&new_target)
-                {
-                    return Err("Agent could not be resumed".to_owned());
-                }
-                let old_key = MailboxKey {
-                    team_scope_id: identity.team_scope_id.clone(),
-                    agent_id: target,
-                };
-                let new_key = MailboxKey {
-                    team_scope_id: identity.team_scope_id.clone(),
-                    agent_id: new_target.clone(),
-                };
-                if let Some(mailbox) = self.mailboxes.remove(&old_key) {
-                    self.mailboxes
-                        .entry(new_key)
-                        .or_default()
-                        .extend(mailbox.into_iter().map(|mut message| {
-                            message.to_agent_id = new_target.clone();
-                            message
-                        }));
-                }
-                target = new_target;
+        if let Some(reusable) = reusable
+            && message.kind.triggers_turn()
+        {
+            if reusable.runtime_overrides.native_agent.is_none() {
+                return Err(
+                    "Only named native agents can be reused with followup_task".to_owned(),
+                );
             }
+            if self
+                .spawn_blocked_sessions
+                .contains(&identity.team_scope_id)
+            {
+                return Err("The parent session is stopped".to_owned());
+            }
+            let mut resumed = reusable;
+            // Reuse keeps the name, mints a fresh id, and resumes from the
+            // recorded agent (Q6: no depth increment on the resumption).
+            resumed.id = uuid::Uuid::now_v7().to_string();
+            resumed.resume_from = Some(target.clone());
+            resumed.prompt =
+                "Continue with the new follow-up task in your agent inbox.".to_owned();
+            if identity.agent_id == identity.team_scope_id {
+                resumed.parent_prompt_id = message
+                    .native
+                    .as_ref()
+                    .and_then(|native| native.trigger_prompt_id.clone());
+            } else {
+                // Preserve the calling child as spawner so `reparent_nested_spawn` records
+                // `spawner_session_id = Some(identity.agent_id)` and routes depth-2+
+                // completion activity back to the caller instead of `/root`.
+                resumed.parent_session_id = identity.agent_id.clone();
+            }
+            resumed.cancel_token = tokio_util::sync::CancellationToken::new();
+            resumed.run_in_background = true;
+            if let Some(native) = resumed.runtime_overrides.native_agent.as_mut() {
+                native.message = None;
+            }
+            let new_target = resumed.id.clone();
+            let (result_tx, response_rx) = oneshot::channel();
+            started = Some(response_rx);
+            self.handle_spawn(SubagentSpawnRequest {
+                request: Box::new(resumed),
+                result_tx,
+                registered_tx: None,
+            });
+            if !self.pending.contains_key(&new_target)
+                && !self.active.contains_key(&new_target)
+                && !self.queued.contains_id(&new_target)
+            {
+                return Err("Agent could not be resumed".to_owned());
+            }
+            let old_key = MailboxKey {
+                team_scope_id: identity.team_scope_id.clone(),
+                agent_id: target,
+            };
+            let new_key = MailboxKey {
+                team_scope_id: identity.team_scope_id.clone(),
+                agent_id: new_target.clone(),
+            };
+            if let Some(mailbox) = self.mailboxes.remove(&old_key) {
+                self.mailboxes
+                    .entry(new_key)
+                    .or_default()
+                    .extend(mailbox.into_iter().map(|mut message| {
+                        message.to_agent_id = new_target.clone();
+                        message
+                    }));
+            }
+            target = new_target;
         }
         message.to_agent_id = target.clone();
         let key = MailboxKey {
@@ -553,12 +589,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         } else {
             AgentMessageDeliveryStatus::Queued
         };
-        if delivered && let Some(waiter) = self.mailbox_waiters.remove(&key) {
-            let _ = waiter.respond_to.send(WaitAgentMessagesOutput {
-                messages: Vec::new(),
-                timed_out: false,
-            });
-        }
         self.runner.on_agent_message(&message, status);
         self.record_native_activity(key, author);
         self.persist_native_registry(&identity.team_scope_id);
@@ -586,12 +616,19 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     /// Completion hook: surface the finished name to waiters, fold a queued
     /// follow-up into a resumption, or retire a failed spawn's name so the
     /// mailbox mail is rejected rather than rotting.
-    pub(super) fn notify_native_completion(&mut self, request: &SubagentRequest) {
+    pub(super) fn notify_native_completion(
+        &mut self,
+        request: &SubagentRequest,
+        spawner_session_id: Option<&str>,
+    ) {
         if let Some(native) = &request.runtime_overrides.native_agent {
+            let notify_agent_id = spawner_session_id
+                .unwrap_or(&request.parent_session_id)
+                .to_owned();
             self.record_native_activity(
                 MailboxKey {
                     team_scope_id: request.parent_session_id.clone(),
-                    agent_id: request.parent_session_id.clone(),
+                    agent_id: notify_agent_id,
                 },
                 native.task_name.clone(),
             );
@@ -678,6 +715,24 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             let _ = waiter
                 .respond_to
                 .send(Ok(json!({"updates": [], "timed_out": true})));
+        }
+    }
+
+    /// Interrupt and clear every parked `wait_agent` waiter for `team_scope_id`
+    /// so root Stop (`cancel_parent_session`) and `TeardownSession` wake waiters
+    /// cleanly instead of silently dropping their channels or leaving them parked.
+    pub(super) fn interrupt_native_waiters_for_session(&mut self, team_scope_id: &str) {
+        let closed_waiters: Vec<_> = self
+            .native_waiters
+            .extract_if(|key, _| key.team_scope_id == team_scope_id)
+            .map(|(_, waiter)| waiter)
+            .collect();
+        for waiter in closed_waiters {
+            let _ = waiter.respond_to.send(Ok(json!({
+                "updates": [],
+                "interrupted": true,
+                "timed_out": false,
+            })));
         }
     }
 }

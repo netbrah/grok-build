@@ -34,6 +34,9 @@ thiserror = { workspace = true }
 zeroize = "1"
 xai-tool-types.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [features]
 default = []
 default-bazel = []

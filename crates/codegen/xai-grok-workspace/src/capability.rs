@@ -81,6 +81,7 @@ pub(crate) const ALL_TOOL_KINDS: &[ToolKind] = &[
     ToolKind::MemoryGet,
     ToolKind::Task,
     ToolKind::ActiveAgentMessage,
+    ToolKind::TeamCoordination,
     ToolKind::EnterPlan,
     ToolKind::ExitPlan,
     ToolKind::AskUser,
@@ -143,6 +144,9 @@ pub(crate) fn kind_allowed(mode: CapabilityMode, kind: ToolKind) -> bool {
 
         // Integration dispatch.
         UseTool => matches!(mode, M::ReadWrite | M::Execute),
+
+        // Native multi-agent v2 team coordination tools: quarantined to `All` mode only.
+        TeamCoordination => false,
 
         // Catch-all: only `All` mode keeps it (early-return above)
         Other => false,

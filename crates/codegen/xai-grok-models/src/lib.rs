@@ -448,4 +448,31 @@ mod tests {
             "the answer arm builds the client-executed half (the provider mints the server half)"
         );
     }
+
+    #[test]
+    fn claude_sonnet_5_5_multi_agent_v2_is_quarantined_off() {
+        let m: DefaultModels = serde_json::from_str(DEFAULT_MODELS_JSON).unwrap();
+        let sonnet = m
+            .models
+            .iter()
+            .find(|e| e.id.as_deref() == Some("claude-sonnet-5.5"))
+            .expect("claude-sonnet-5.5 row must exist");
+        assert_eq!(
+            sonnet.multi_agent_v2,
+            Some(false),
+            "claude-sonnet-5.5 must keep multi_agent_v2 quarantined off"
+        );
+        for row in &m.models {
+            if row.api_backend == Some(ApiBackend::Messages)
+                || row.model_family.as_deref() == Some("anthropic")
+            {
+                assert_ne!(
+                    row.multi_agent_v2,
+                    Some(true),
+                    "anthropic/messages row {:?} must not enable multi_agent_v2",
+                    row.id.as_deref().unwrap_or(row.model.as_str())
+                );
+            }
+        }
+    }
 }

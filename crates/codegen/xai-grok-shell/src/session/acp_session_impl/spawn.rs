@@ -1388,6 +1388,7 @@ pub(crate) async fn spawn_session_actor(
         user_question_tx: user_question_tx.clone(),
         subagent_depth: tool_context.subagent_depth,
         subagents_max_depth,
+        native_agent_child: startup_hints.is_native_agent_child,
         session_id_str: session_info.id.0.to_string(),
         team_scope_id: startup_hints
             .parent_session_id

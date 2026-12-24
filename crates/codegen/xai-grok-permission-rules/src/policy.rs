@@ -545,7 +545,11 @@ pub(crate) fn shell_dash_c_script(words: &[ShellWord<'_>]) -> InlineShellScript 
 /// deny/ask, never allow. A path glob (`Edit(src/**)`, `Edit(scheduler_create)`) is a path,
 /// not a tool id — comparing it to `scheduler_create` would match or miss the wrong thing.
 fn rule_reaches(access: &AccessKind, rule: &PermissionRule) -> bool {
-    if matches!(access, AccessKind::Tool(_)) && rule.tool == ToolFilter::Edit {
+    if matches!(
+        access,
+        AccessKind::Tool(_) | AccessKind::TeamCoordination { .. }
+    ) && rule.tool == ToolFilter::Edit
+    {
         return matches!(rule.action, RuleAction::Deny | RuleAction::Ask)
             && is_tool_wide_pattern(rule.pattern.as_deref());
     }
@@ -564,7 +568,10 @@ fn tool_filter_matches(access: &AccessKind, filter: &ToolFilter) -> bool {
         // An Edit rule also *classifies* as reaching Tool (see [`rule_reaches`]): only a
         // tool-wide deny/ask is a lockdown. Path globs stay on `Edit` paths.
         // Session/folder edit grants stay on `Edit` alone.
-        ToolFilter::Edit => matches!(access, AccessKind::Edit(_) | AccessKind::Tool(_)),
+        ToolFilter::Edit => matches!(
+            access,
+            AccessKind::Edit(_) | AccessKind::Tool(_) | AccessKind::TeamCoordination { .. }
+        ),
         // A Read rule also governs the Grep tool: grep reads file contents, so a managed `Read` deny/ask on a path must block grepping it
         // Otherwise grep is a read-bypass
         // Grep-specific rules still use `Grep`
@@ -745,6 +752,21 @@ fn pattern_matches(
         AccessKind::AgentMessage { subagent_id } => {
             glob_matches(subagent_id, MatchContext::Freeform, cr.matcher)
                 || subagent_id.starts_with(pattern)
+        }
+        AccessKind::TeamCoordination { tool_name, target } => {
+            if cr.rule.tool == ToolFilter::Edit {
+                return false;
+            }
+            if glob_matches(tool_name, MatchContext::Freeform, cr.matcher)
+                || tool_name.starts_with(pattern)
+            {
+                return true;
+            }
+            target.as_deref().is_some_and(|t| {
+                let qualified = format!("{tool_name}:{t}");
+                glob_matches(&qualified, MatchContext::Freeform, cr.matcher)
+                    || qualified.starts_with(pattern)
+            })
         }
         AccessKind::Tool(name) => {
             // Path-scoped Edit rules can reach here only if `rule_reaches` is restored
@@ -1117,30 +1139,10 @@ mod tests {
 
     #[test]
     fn write_scoped_access_respects_edit_deny_and_not_read_allow() {
-        use crate::permission::rules::parse_permission_rule;
-        use xai_grok_tools::implementations::opencode::edit::EditInput;
-        use xai_grok_tools::types::ToolInput;
-        use xai_tool_types::TaskToolInput;
+        use crate::rules::parse_permission_rule;
 
-        let edit = AccessKind::from(&ToolInput::from(EditInput {
-            file_path: "/tmp/denied.txt".into(),
-            old_string: "ORIGINAL".into(),
-            new_string: "BYPASS".into(),
-            replace_all: false,
-        }));
-        let task = AccessKind::from(&ToolInput::Task(TaskToolInput {
-            prompt: "edit config.toml".into(),
-            description: "spawn".into(),
-            subagent_type: "general-purpose".into(),
-            run_in_background: false,
-            capability_mode: None,
-            isolation: None,
-            resume_from: None,
-            cwd: None,
-            model: None,
-            effort: None,
-            task_id: None,
-        }));
+        let edit = AccessKind::Edit("/tmp/denied.txt".into());
+        let task = AccessKind::Tool("task".into());
 
         let deny_edits = CompiledPolicy::new(PermissionConfig::new(vec![
             parse_permission_rule("Edit(*)", RuleAction::Deny).unwrap(),
@@ -1331,6 +1333,48 @@ mod tests {
         assert!(matches!(
             evaluate_policy(&AccessKind::Edit("src/main.rs".into()), &edit_allow,),
             Some(Decision::Allow)
+        ));
+    }
+
+    #[test]
+    fn team_coordination_never_auto_allows_via_read_edit_or_agent_message() {
+        let access = AccessKind::TeamCoordination {
+            tool_name: "spawn_agent".into(),
+            target: Some("worker".into()),
+        };
+        for allow_tool in [ToolFilter::Read, ToolFilter::Edit, ToolFilter::AgentMessage] {
+            let allow_cfg = PermissionConfig::new(vec![PermissionRule {
+                action: RuleAction::Allow,
+                tool: allow_tool.clone(),
+                pattern: None,
+                pattern_mode: PatternMode::Glob,
+            }]);
+            assert!(
+                evaluate_policy(&access, &allow_cfg).is_none(),
+                "{allow_tool:?} allow must never auto-allow TeamCoordination"
+            );
+        }
+
+        let edit_deny = PermissionConfig::new(vec![PermissionRule {
+            action: RuleAction::Deny,
+            tool: ToolFilter::Edit,
+            pattern: None,
+            pattern_mode: PatternMode::Glob,
+        }]);
+        assert!(matches!(
+            evaluate_policy(&access, &edit_deny),
+            Some(Decision::Reject(_))
+        ));
+
+        let any_ask = PermissionConfig::new(vec![PermissionRule {
+            action: RuleAction::Ask,
+            tool: ToolFilter::Any,
+            pattern: Some("spawn_agent".into()),
+            pattern_mode: PatternMode::Glob,
+        }]);
+        assert!(matches!(
+            evaluate_policy(&access, &any_ask),
+            Some(Decision::Ask)
         ));
     }
 

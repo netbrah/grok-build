@@ -13,7 +13,7 @@ use super::types::{
     ActiveAgentMessageDelivery, ActiveSubagentSummary, AgentAddress, AgentMailboxMessage,
     AgentMessageDeliveryStatus, SubagentCompletionSummary, SubagentDescribeOutcome,
     SubagentInspection, SubagentRequest, SubagentResult, SubagentResumeLookup, SubagentSnapshot,
-    SubagentSnapshotStatus, SubagentValidateTypeOutcome, WaitAgentMessagesOutput,
+    SubagentSnapshotStatus, SubagentValidateTypeOutcome,
 };
 
 /// Cap on retained completed-subagent entries before the oldest are evicted.
@@ -616,11 +616,6 @@ pub(super) struct CompletedChild {
 pub(super) struct BlockingWaiter {
     pub(super) deadline: tokio::time::Instant,
     pub(super) respond_to: oneshot::Sender<Option<SubagentSnapshot>>,
-}
-
-pub(super) struct AgentMailboxWaiter {
-    pub(super) deadline: tokio::time::Instant,
-    pub(super) respond_to: oneshot::Sender<WaitAgentMessagesOutput>,
 }
 
 pub(super) struct BufferedCompletion {

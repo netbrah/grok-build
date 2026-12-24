@@ -221,9 +221,12 @@ impl AgentsMdTracker {
                     let file_exists = stat_result.ok().and_then(|r| r.ok()).is_some();
 
                     if file_exists {
-                        // Canonicalize the discovered path for consistent lookups
+                        // Canonicalize the discovered path for consistent lookups and enforce
+                        // symlink containment within `git_root`.
                         let canonical_agents = normalize(&agents_path).await;
-                        if !self.is_ignored(&canonical_agents)
+                        if canonical_agents.starts_with(&git_root)
+                            && canonical_agents.is_file()
+                            && !self.is_ignored(&canonical_agents)
                             && !self.initial_discovery.contains(&canonical_agents)
                             && !self.reminded.contains(&canonical_agents)
                         {
@@ -292,7 +295,9 @@ impl AgentsMdTracker {
 
                     for rule_path in rule_paths {
                         let canonical = normalize(&rule_path).await;
-                        if !self.is_ignored(&canonical)
+                        if canonical.starts_with(&git_root)
+                            && canonical.is_file()
+                            && !self.is_ignored(&canonical)
                             && !self.initial_discovery.contains(&canonical)
                             && !self.reminded.contains(&canonical)
                         {
@@ -882,6 +887,38 @@ mod tests {
                 .any(|p| p.to_str().unwrap().contains(".claude/CLAUDE.md")
                     || p.to_str().unwrap().contains(".claude\\CLAUDE.md")),
             "claude .claude/CLAUDE.md must be gated off: {results:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn check_path_rejects_escaping_markdown_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        let root = tmp.path().join("repo");
+        let sub = root.join("sub");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(sub.join(".grok/rules")).unwrap();
+        let secret = outside.join("secret.md");
+        fs::write(&secret, "SECRET").unwrap();
+
+        std::os::unix::fs::symlink(&secret, sub.join("AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink(&secret, sub.join(".grok/rules/escape.md")).unwrap();
+        fs::write(sub.join(".grok/rules/local.md"), "LOCAL").unwrap();
+
+        let mut tracker = AgentsMdTracker::new();
+        tracker
+            .seed(vec![], Some(root.clone()), vec![], None)
+            .await;
+
+        let results = tracker.check_path(&sub.join("foo.rs")).await;
+        assert!(
+            results.iter().all(|p| !p.ends_with("secret.md")),
+            "escaping symlinks must never be returned by check_path: {results:?}"
+        );
+        assert!(
+            results.iter().any(|p| p.ends_with("local.md")),
+            "contained local rule must still be discovered: {results:?}"
         );
     }
 }

@@ -588,7 +588,12 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                 }
             }
 
-            let mut resolved: Vec<(Option<(u64, String)>, serde_json::Value)> =
+            enum LiveLaneResolution {
+                Completed(serde_json::Value),
+                ResumableTerminal,
+                NonResumable(serde_json::Value),
+            }
+            let mut resolved: Vec<(Option<(u64, String)>, LiveLaneResolution)> =
                 Vec::with_capacity(pending.len());
             let mut terminal_kind: Option<String> = None;
             let mut terminal_error = None;
@@ -614,49 +619,89 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                             terminal_error.get_or_insert(error);
                             continue;
                         }
-                        resolved.push((None, value));
+                        resolved.push((None, LiveLaneResolution::Completed(value)));
                     }
                     PendingAgent::Live {
                         seq,
                         hash,
                         reply_rx,
                     } => {
-                        let value = match reply_rx.blocking_recv() {
-                            Ok(Ok(result)) => {
-                                serde_json::to_value(result).unwrap_or(serde_json::Value::Null)
-                            }
+                        let resolution = match reply_rx.blocking_recv() {
+                            Ok(Ok(result)) => LiveLaneResolution::Completed(
+                                serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
+                            ),
                             Ok(Err(HostError::BudgetExceeded)) => {
                                 terminal_kind.get_or_insert_with(|| TERMINAL_BUDGET.to_string());
                                 resumable_terminal = true;
-                                host_terminal_sentinel(TERMINAL_BUDGET)
+                                LiveLaneResolution::ResumableTerminal
                             }
                             Ok(Err(HostError::Cancelled)) => {
                                 terminal_kind.get_or_insert_with(|| TERMINAL_CANCELLED.to_string());
                                 resumable_terminal = true;
-                                host_terminal_sentinel(TERMINAL_CANCELLED)
+                                LiveLaneResolution::ResumableTerminal
                             }
                             Err(_) => {
                                 terminal_kind
                                     .get_or_insert_with(|| TERMINAL_DROPPED_REPLY.to_string());
-                                host_terminal_sentinel(TERMINAL_DROPPED_REPLY)
+                                LiveLaneResolution::NonResumable(host_terminal_sentinel(
+                                    TERMINAL_DROPPED_REPLY,
+                                ))
                             }
                             Ok(Err(
                                 HostError::AgentCallQuotaExceeded { .. }
                                 | HostError::Unsupported(_)
                                 | HostError::Failed(_),
-                            )) => serde_json::Value::Null,
+                            )) => LiveLaneResolution::NonResumable(serde_json::Value::Null),
                         };
-                        resolved.push((Some((seq, hash)), value));
+                        resolved.push((Some((seq, hash)), resolution));
                     }
                 }
             }
 
             if resumable_terminal {
-                release_agent_calls(&c, live_count);
-            } else {
-                for (live, value) in &resolved {
+                // WF-1: Commit the longest contiguous dense prefix of completed
+                // sibling lanes before the first resumable-terminal lane so
+                // completed work survives resume without leaving sequence holes
+                // in the dense 0-based journal.
+                let mut committed = 0usize;
+                for (live, resolution) in &resolved {
                     let Some((seq, hash)) = live else {
                         continue;
+                    };
+                    match resolution {
+                        LiveLaneResolution::Completed(value) => {
+                            if let Err(error) = c.borrow_mut().record(
+                                *seq,
+                                "spawn_agent",
+                                hash.clone(),
+                                value.clone(),
+                            ) {
+                                terminal_error.get_or_insert(error);
+                                break;
+                            }
+                            committed += 1;
+                        }
+                        LiveLaneResolution::ResumableTerminal
+                        | LiveLaneResolution::NonResumable(_) => {
+                            // Stop at the first uncommitted lane so dense replay
+                            // never sees a sequence hole.
+                            break;
+                        }
+                    }
+                }
+                let uncommitted = live_count.saturating_sub(committed);
+                if uncommitted > 0 {
+                    release_agent_calls(&c, uncommitted);
+                }
+            } else {
+                for (live, resolution) in &resolved {
+                    let Some((seq, hash)) = live else {
+                        continue;
+                    };
+                    let value = match resolution {
+                        LiveLaneResolution::Completed(v)
+                        | LiveLaneResolution::NonResumable(v) => v,
+                        LiveLaneResolution::ResumableTerminal => continue,
                     };
                     if let Err(error) =
                         c.borrow_mut()
@@ -668,15 +713,19 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                 }
             }
 
-            if let Some(kind) = terminal_kind {
-                return Err(host_terminal_error(&kind));
-            }
             if let Some(error) = terminal_error {
                 return Err(error);
             }
+            if let Some(kind) = terminal_kind {
+                return Err(host_terminal_error(&kind));
+            }
 
             let mut results = rhai::Array::with_capacity(resolved.len());
-            for (_, value) in resolved {
+            for (_, resolution) in resolved {
+                let value = match resolution {
+                    LiveLaneResolution::Completed(v) | LiveLaneResolution::NonResumable(v) => v,
+                    LiveLaneResolution::ResumableTerminal => continue,
+                };
                 match value_to_dynamic(&value) {
                     Ok(value) => results.push(value),
                     Err(error) => return Err(error),
@@ -1949,5 +1998,308 @@ mod tests {
             }
             other => panic!("expected Completed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wf1_parallel_cancel_after_completed_sibling_commits_dense_prefix_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("journal.jsonl");
+        let script = r#"
+            let meta = #{ name: "t", description: "d" };
+            let out = parallel([#{ prompt: "first" }, #{ prompt: "second" }]);
+            complete(out[0].output + "+" + out[1].output);
+        "#;
+
+        let first_run_prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_prompts_in_host = first_run_prompts.clone();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                first_prompts_in_host
+                    .lock()
+                    .unwrap()
+                    .push(opts.prompt.clone());
+                if opts.prompt == "first" {
+                    let _ = reply.send(Ok(agent_result("done-1")));
+                } else {
+                    let _ = reply.send(Err(HostError::Cancelled));
+                }
+            }
+        });
+        let outcome = run_workflow(params(
+            script,
+            Journal::new(Some(journal_path.clone())),
+            tx,
+        ));
+        drop(host);
+        assert!(matches!(outcome, WorkflowOutcome::Cancelled));
+
+        let loaded = Journal::load(journal_path.clone()).expect("dense journal loads cleanly");
+        assert_eq!(loaded.len(), 1, "completed leading sibling must be committed");
+
+        // Resume: lane 0 replays from journal, only lane 1 hits the host.
+        let resume_prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resume_prompts_in_host = resume_prompts.clone();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                resume_prompts_in_host.lock().unwrap().push(opts.prompt);
+                let _ = reply.send(Ok(agent_result("done-2")));
+            }
+        });
+        let resumed = run_workflow(params(script, loaded, tx));
+        drop(host);
+        match resumed {
+            WorkflowOutcome::Completed { result } => {
+                assert_eq!(result, serde_json::json!("done-1+done-2"));
+            }
+            other => panic!("expected Completed on resume, got {other:?}"),
+        }
+        assert_eq!(resume_prompts.lock().unwrap().as_slice(), &["second"]);
+        let final_journal = Journal::load(journal_path).expect("final journal dense");
+        assert_eq!(final_journal.len(), 2);
+    }
+
+    #[test]
+    fn wf1_parallel_budget_exceeded_after_completed_sibling_commits_dense_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("journal.jsonl");
+        let script = r#"
+            let meta = #{ name: "t", description: "d" };
+            let out = parallel([#{ prompt: "first" }, #{ prompt: "second" }]);
+            complete(out[0].output + "+" + out[1].output);
+        "#;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                if opts.prompt == "first" {
+                    let _ = reply.send(Ok(agent_result("cached-1")));
+                } else {
+                    let _ = reply.send(Err(HostError::BudgetExceeded));
+                }
+            }
+        });
+        let outcome = run_workflow(params(
+            script,
+            Journal::new(Some(journal_path.clone())),
+            tx,
+        ));
+        drop(host);
+        assert!(matches!(outcome, WorkflowOutcome::BudgetExceeded { .. }));
+
+        let loaded = Journal::load(journal_path).expect("dense journal loads cleanly");
+        assert_eq!(loaded.len(), 1);
+
+        let resume_prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resume_prompts_in_host = resume_prompts.clone();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                resume_prompts_in_host.lock().unwrap().push(opts.prompt);
+                let _ = reply.send(Ok(agent_result("live-2")));
+            }
+        });
+        let resumed = run_workflow(params(script, loaded, tx));
+        drop(host);
+        match resumed {
+            WorkflowOutcome::Completed { result } => {
+                assert_eq!(result, serde_json::json!("cached-1+live-2"));
+            }
+            other => panic!("expected Completed on resume, got {other:?}"),
+        }
+        assert_eq!(resume_prompts.lock().unwrap().as_slice(), &["second"]);
+    }
+
+    #[test]
+    fn wf1_parallel_cancel_before_completed_sibling_leaves_no_sequence_hole() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("journal.jsonl");
+        let script = r#"
+            let meta = #{ name: "t", description: "d" };
+            let out = parallel([#{ prompt: "cancelled-first" }, #{ prompt: "succeeded-second" }]);
+            complete(out[0].output + "+" + out[1].output);
+        "#;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                if opts.prompt == "cancelled-first" {
+                    let _ = reply.send(Err(HostError::Cancelled));
+                } else {
+                    let _ = reply.send(Ok(agent_result("done-later")));
+                }
+            }
+        });
+        let outcome = run_workflow(params(
+            script,
+            Journal::new(Some(journal_path.clone())),
+            tx,
+        ));
+        drop(host);
+        assert!(matches!(outcome, WorkflowOutcome::Cancelled));
+
+        // Must NOT leave a hole at seq=0 (would fail Journal::load with JournalError::Sequence).
+        let loaded = Journal::load(journal_path.clone()).expect("no sequence hole in journal");
+        assert_eq!(loaded.len(), 0);
+
+        let resume_prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resume_prompts_in_host = resume_prompts.clone();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                resume_prompts_in_host
+                    .lock()
+                    .unwrap()
+                    .push(opts.prompt.clone());
+                let _ = reply.send(Ok(agent_result(&format!("ok:{}", opts.prompt))));
+            }
+        });
+        let resumed = run_workflow(params(script, loaded, tx));
+        drop(host);
+        match resumed {
+            WorkflowOutcome::Completed { result } => {
+                assert_eq!(
+                    result,
+                    serde_json::json!("ok:cancelled-first+ok:succeeded-second")
+                );
+            }
+            other => panic!("expected Completed on resume, got {other:?}"),
+        }
+        assert_eq!(resume_prompts.lock().unwrap().len(), 2);
+        let final_journal = Journal::load(journal_path).expect("final journal dense");
+        assert_eq!(final_journal.len(), 2);
+    }
+
+    #[test]
+    fn wf1_parallel_commits_longest_contiguous_prefix_before_mid_panel_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("journal.jsonl");
+        let script = r#"
+            let meta = #{ name: "t", description: "d" };
+            let out = parallel([
+                #{ prompt: "a" },
+                #{ prompt: "b" },
+                #{ prompt: "c" },
+                #{ prompt: "d" },
+            ]);
+            complete(out[0].output + out[1].output + out[2].output + out[3].output);
+        "#;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                match opts.prompt.as_str() {
+                    "c" => {
+                        let _ = reply.send(Err(HostError::Cancelled));
+                    }
+                    other => {
+                        let _ = reply.send(Ok(agent_result(other)));
+                    }
+                }
+            }
+        });
+        let outcome = run_workflow(params(
+            script,
+            Journal::new(Some(journal_path.clone())),
+            tx,
+        ));
+        drop(host);
+        assert!(matches!(outcome, WorkflowOutcome::Cancelled));
+
+        // Lanes 0 and 1 form a contiguous dense prefix [0, 1]; lane 3 is dropped to keep sequence dense.
+        let loaded = Journal::load(journal_path).expect("dense prefix journal loads cleanly");
+        assert_eq!(loaded.len(), 2);
+
+        let resume_prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resume_prompts_in_host = resume_prompts.clone();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                resume_prompts_in_host
+                    .lock()
+                    .unwrap()
+                    .push(opts.prompt.clone());
+                let _ = reply.send(Ok(agent_result(&opts.prompt.to_ascii_uppercase())));
+            }
+        });
+        let resumed = run_workflow(params(script, loaded, tx));
+        drop(host);
+        match resumed {
+            WorkflowOutcome::Completed { result } => {
+                assert_eq!(result, serde_json::json!("abCD"));
+            }
+            other => panic!("expected Completed on resume, got {other:?}"),
+        }
+        assert_eq!(resume_prompts.lock().unwrap().as_slice(), &["c", "d"]);
+    }
+
+    #[test]
+    fn wf1_parallel_multi_resume_advances_contiguous_prefix_across_repeated_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("journal.jsonl");
+        let script = r#"
+            let meta = #{ name: "t", description: "d" };
+            let out = parallel([#{ prompt: "p1" }, #{ prompt: "p2" }, #{ prompt: "p3" }]);
+            complete(out[0].output + "-" + out[1].output + "-" + out[2].output);
+        "#;
+
+        // Run 1: p1 completes, p2 cancels, p3 completes -> commits [p1] (len 1).
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                if opts.prompt == "p2" {
+                    let _ = reply.send(Err(HostError::Cancelled));
+                } else {
+                    let _ = reply.send(Ok(agent_result(&opts.prompt)));
+                }
+            }
+        });
+        assert!(matches!(
+            run_workflow(params(script, Journal::new(Some(journal_path.clone())), tx)),
+            WorkflowOutcome::Cancelled
+        ));
+        drop(host);
+        let j1 = Journal::load(journal_path.clone()).expect("dense after run 1");
+        assert_eq!(j1.len(), 1);
+
+        // Run 2: p1 replays, p2 completes, p3 hits budget -> commits [p2] (len 2).
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                if opts.prompt == "p3" {
+                    let _ = reply.send(Err(HostError::BudgetExceeded));
+                } else {
+                    let _ = reply.send(Ok(agent_result(&format!("r2:{}", opts.prompt))));
+                }
+            }
+        });
+        assert!(matches!(
+            run_workflow(params(script, j1, tx)),
+            WorkflowOutcome::BudgetExceeded { .. }
+        ));
+        drop(host);
+        let j2 = Journal::load(journal_path.clone()).expect("dense after run 2");
+        assert_eq!(j2.len(), 2);
+
+        // Run 3: p1 & p2 replay, only p3 executes live.
+        let run3_prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let run3_in_host = run3_prompts.clone();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let host = spawn_mock_host(rx, move |req| {
+            if let WorkflowHostRequest::SpawnAgent { opts, reply, .. } = req {
+                run3_in_host.lock().unwrap().push(opts.prompt.clone());
+                let _ = reply.send(Ok(agent_result("r3:p3")));
+            }
+        });
+        match run_workflow(params(script, j2, tx)) {
+            WorkflowOutcome::Completed { result } => {
+                assert_eq!(result, serde_json::json!("p1-r2:p2-r3:p3"));
+            }
+            other => panic!("expected Completed on run 3, got {other:?}"),
+        }
+        drop(host);
+        assert_eq!(run3_prompts.lock().unwrap().as_slice(), &["p3"]);
+        assert_eq!(Journal::load(journal_path).unwrap().len(), 3);
     }
 }

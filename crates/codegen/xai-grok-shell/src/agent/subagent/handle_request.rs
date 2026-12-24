@@ -959,6 +959,13 @@ pub(crate) async fn run_shell_child(
         .runtime_overrides
         .spawn_depth
         .unwrap_or(ctx.parent_depth + 1);
+    if !request.owner.is_workflow() && child_depth > ctx.subagents_max_depth {
+        let error = format!(
+            "Subagent nesting depth {child_depth} exceeds maximum depth {}",
+            ctx.subagents_max_depth
+        );
+        return child_run_output(failure_result(&request, &error), completion_data, None);
+    }
     let tools_before_policy = definition.tool_config.tools.len();
     let allow_nested_subagents = child_depth < ctx.subagents_max_depth;
     xai_grok_subagent_resolution::apply_child_tool_policy(
@@ -1567,11 +1574,18 @@ pub(crate) async fn run_shell_child(
     let agent_name_for_memory = definition.name.clone();
     let is_plugin_agent = definition.plugin_name.is_some();
     let yolo_policy_block = xai_grok_workspace::permission::resolution::yolo_disabled_by_policy();
-    let agent_permission_mode = resolve_subagent_permission_mode(
+    let mut agent_permission_mode = resolve_subagent_permission_mode(
         definition.permission_mode.clone(),
         is_plugin_agent,
         yolo_policy_block,
     );
+    // Read-only subagents (`explore`, `plan`, or `capability_mode = ReadOnly`) are clamped to
+    // Low (read-only / Plan) autonomy regardless of parent yolo or frontmatter overrides.
+    let read_only_autonomy_clamp =
+        effective_runtime.capability_mode == Some(xai_tool_types::SubagentCapabilityMode::ReadOnly);
+    if read_only_autonomy_clamp {
+        agent_permission_mode = xai_grok_agent::config::PermissionMode::Plan;
+    }
     if agent_permission_mode != definition.permission_mode {
         if is_plugin_agent {
             tracing::warn!(
@@ -1794,6 +1808,7 @@ pub(crate) async fn run_shell_child(
         crate::session::StartupHints {
             inherited_prefix_len: Some(inherited_prefix_len),
             is_subagent: true,
+            is_native_agent_child: request.runtime_overrides.native_agent.is_some(),
             non_interactive: ctx.parent_non_interactive,
             parent_session_id: Some(ctx.parent_session_id.clone()),
             subagent_type: Some(request.subagent_type.clone()),
@@ -1872,11 +1887,12 @@ pub(crate) async fn run_shell_child(
         ctx.managed_mcp_state.clone(),
         ctx.managed_mcp_proxy_base_url.clone(),
         effective_model_id,
-        ctx.yolo_mode
-            || matches!(
-                agent_permission_mode,
-                xai_grok_agent::config::PermissionMode::BypassPermissions
-            ),
+        !read_only_autonomy_clamp
+            && (ctx.yolo_mode
+                || matches!(
+                    agent_permission_mode,
+                    xai_grok_agent::config::PermissionMode::BypassPermissions
+                )),
         false,
         None,
         ctx.inference_idle_timeout_secs,
@@ -1892,7 +1908,7 @@ pub(crate) async fn run_shell_child(
         agent_message_sender,
         ctx.goal_enabled,
         ctx.background_workflows_enabled,
-        true,
+        allow_nested_subagents,
         ctx.subagents_max_depth,
         ctx.workflow_max_concurrent_agents,
         ctx.media_gen_batch_limits,

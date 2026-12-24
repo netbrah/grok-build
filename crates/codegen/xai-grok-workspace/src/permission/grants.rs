@@ -1004,6 +1004,7 @@ pub(crate) fn session_grant_pre_decision(
         | AccessKind::WebSearch(_)
         | AccessKind::Edit(_)
         | AccessKind::AgentMessage { .. }
+        | AccessKind::TeamCoordination { .. }
         | AccessKind::Tool(_) => None,
     }
 }

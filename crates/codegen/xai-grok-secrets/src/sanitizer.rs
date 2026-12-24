@@ -4,6 +4,14 @@ use std::sync::LazyLock;
 
 const REDACTED: &str = "[REDACTED_SECRET]";
 const REDACTED_URL_VALUE: &str = "redacted";
+/// Overlap window scanned past each head/tail truncation cut seam so secrets
+/// spanning a boundary are still matched and redacted before slicing.
+pub const SECRET_SCRUB_SEAM_OVERLAP_BYTES: usize = 4 * 1024;
+
+static PEM_BEGIN_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"));
+static PEM_END_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| compile(r"-----END [A-Z ]*PRIVATE KEY-----"));
 
 /// Vendor API keys with `sk-`/`sk_` prefixes and xAI (`xai-`) keys.
 /// The `\b` anchor keeps the `sk-` inside `task-`/`disk-`/`risk-` from matching.
@@ -105,6 +113,250 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
         .replace_all(&s, format!("$1$2$3{REDACTED}"))
         .into_owned();
     Cow::Owned(s)
+}
+
+fn floor_char_boundary(s: &str, index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    let mut i = index;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(s: &str, index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    let mut i = index;
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+#[derive(Clone, Copy)]
+enum SeamSide {
+    Head,
+    Tail,
+}
+
+/// Apply one regex redaction pass over `text` while tracking the kept slice
+/// `[keep_start..keep_end]`. Matches completely outside the kept slice are
+/// ignored; matches crossing either cut boundary redact the kept fragment so
+/// secrets straddling a truncation seam never leak.
+fn apply_regex_pass_for_keep(
+    text: &mut String,
+    keep_start: &mut usize,
+    keep_end: &mut usize,
+    re: &Regex,
+    mut build_replacement: impl FnMut(&regex::Captures<'_>, bool, bool) -> Option<String>,
+) {
+    let orig_start = *keep_start;
+    let orig_end = *keep_end;
+    if orig_start >= orig_end {
+        return;
+    }
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        let m_start = m.start();
+        let m_end = m.end();
+        if m_end <= orig_start || m_start >= orig_end {
+            continue;
+        }
+        let crosses_start = m_start < orig_start;
+        let crosses_end = m_end > orig_end;
+        let Some(replacement) = build_replacement(&caps, crosses_start, crosses_end) else {
+            continue;
+        };
+        let rep_start = m_start.max(orig_start);
+        let rep_end = m_end.min(orig_end);
+        edits.push((rep_start, rep_end, replacement));
+    }
+
+    if edits.is_empty() {
+        return;
+    }
+
+    let mut rebuilt = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut new_end = orig_end;
+    for (rep_start, rep_end, replacement) in edits {
+        if rep_start < cursor {
+            continue;
+        }
+        rebuilt.push_str(text.get(cursor..rep_start).unwrap_or(""));
+        rebuilt.push_str(&replacement);
+        let old_len = rep_end.saturating_sub(rep_start);
+        new_end = new_end.saturating_add(replacement.len()).saturating_sub(old_len);
+        cursor = rep_end;
+    }
+    rebuilt.push_str(text.get(cursor..).unwrap_or(""));
+    *text = rebuilt;
+    *keep_end = new_end;
+}
+
+fn redact_window_slice(window: &str, keep_start: usize, keep_end: usize, side: SeamSide) -> String {
+    let mut text = window.to_owned();
+    let mut start = keep_start.min(text.len());
+    let mut end = keep_end.min(text.len());
+
+    if MATCH_ANY.is_match(&text) {
+        let simple_redactors: [&Regex; 7] = [
+            &PEM_PRIVATE_KEY_REGEX,
+            &API_KEY_PREFIX_REGEX,
+            &AWS_ACCESS_KEY_REGEX,
+            &GITHUB_TOKEN_REGEX,
+            &VENDOR_TOKEN_REGEX,
+            &GOOGLE_API_KEY_REGEX,
+            &JWT_REGEX,
+        ];
+        for re in simple_redactors {
+            apply_regex_pass_for_keep(&mut text, &mut start, &mut end, re, |_, _, _| {
+                Some(REDACTED.to_owned())
+            });
+        }
+
+        apply_regex_pass_for_keep(
+            &mut text,
+            &mut start,
+            &mut end,
+            &BEARER_TOKEN_REGEX,
+            |_, crosses_start, _| {
+                if crosses_start {
+                    Some(REDACTED.to_owned())
+                } else {
+                    Some(format!("Bearer {REDACTED}"))
+                }
+            },
+        );
+
+        apply_regex_pass_for_keep(
+            &mut text,
+            &mut start,
+            &mut end,
+            &URL_REGEX,
+            |caps, crosses_start, crosses_end| {
+                let raw = caps.get(0)?.as_str();
+                let mut parsed = url::Url::parse(raw).ok()?;
+                redact_url(&mut parsed);
+                let redacted = parsed.to_string();
+                if redacted == raw {
+                    return None;
+                }
+                if crosses_start || crosses_end {
+                    Some(REDACTED.to_owned())
+                } else {
+                    Some(redacted)
+                }
+            },
+        );
+
+        let orig_end = end;
+        apply_regex_pass_for_keep(
+            &mut text,
+            &mut start,
+            &mut end,
+            &SECRET_ASSIGNMENT_REGEX,
+            |caps, crosses_start, crosses_end| {
+                if crosses_start {
+                    return Some(REDACTED.to_owned());
+                }
+                let g1 = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let g2 = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                let g3 = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                if crosses_end {
+                    // Only keep the prefix (`key=`) when it fits before the cut seam.
+                    let prefix_end = caps.get(3).map(|m| m.end()).unwrap_or(0);
+                    if prefix_end > orig_end {
+                        return Some(REDACTED.to_owned());
+                    }
+                }
+                Some(format!("{g1}{g2}{g3}{REDACTED}"))
+            },
+        );
+    }
+
+    let mut kept = text.get(start..end).unwrap_or("").to_owned();
+
+    // Cross-gap PEM private-key defense: when a multi-KiB PEM block opens in
+    // the head and closes past the omitted middle (or in the tail), redact the
+    // exposed partial block on each side.
+    match side {
+        SeamSide::Head => {
+            if let Some(begin) = PEM_BEGIN_REGEX.find(&kept) {
+                let prefix = kept.get(..begin.start()).unwrap_or("");
+                kept = format!("{prefix}{REDACTED}");
+            }
+        }
+        SeamSide::Tail => {
+            if let Some(end_match) = PEM_END_REGEX.find(&kept) {
+                let suffix = kept.get(end_match.end()..).unwrap_or("");
+                kept = format!("{REDACTED}{suffix}");
+            }
+        }
+    }
+
+    kept
+}
+
+/// Scrub secrets from `input` while keeping up to `head_bytes` from the start
+/// and `tail_bytes` from the end separated by `marker`.
+///
+/// Before slicing, scans an extra [`SECRET_SCRUB_SEAM_OVERLAP_BYTES`] (4 KiB)
+/// past each cut boundary so secrets straddling either truncation seam are
+/// matched and redacted rather than leaking truncated fragments.
+pub fn redact_secrets_head_tail(
+    input: &str,
+    head_bytes: usize,
+    tail_bytes: usize,
+    marker: &str,
+) -> String {
+    if input.len() <= head_bytes.saturating_add(tail_bytes) {
+        return redact_secrets(input).into_owned();
+    }
+
+    let head_end = floor_char_boundary(input, head_bytes);
+    let raw_tail_start = input.len().saturating_sub(tail_bytes);
+    let tail_start = ceil_char_boundary(input, raw_tail_start);
+
+    if tail_start <= head_end {
+        return redact_secrets(input).into_owned();
+    }
+
+    let head_win_end = ceil_char_boundary(
+        input,
+        head_end
+            .saturating_add(SECRET_SCRUB_SEAM_OVERLAP_BYTES)
+            .min(input.len()),
+    );
+    let head_window = input.get(..head_win_end).unwrap_or("");
+    let scrubbed_head = redact_window_slice(head_window, 0, head_end, SeamSide::Head);
+
+    let tail_win_start = floor_char_boundary(
+        input,
+        tail_start.saturating_sub(SECRET_SCRUB_SEAM_OVERLAP_BYTES),
+    );
+    let tail_window = input.get(tail_win_start..).unwrap_or("");
+    let rel_tail_start = tail_start.saturating_sub(tail_win_start);
+    let scrubbed_tail = redact_window_slice(
+        tail_window,
+        rel_tail_start,
+        tail_window.len(),
+        SeamSide::Tail,
+    );
+
+    let mut out = String::with_capacity(scrubbed_head.len() + marker.len() + scrubbed_tail.len());
+    out.push_str(&scrubbed_head);
+    out.push_str(marker);
+    out.push_str(&scrubbed_tail);
+    out
 }
 
 /// Use [`redact_json_string_values`] for the standard scrub; use this directly only when composing a custom one.
@@ -557,5 +809,97 @@ mod tests {
             !out.contains("%5B") && !out.contains("%5D"),
             "placeholder bracket-encoded: {out}"
         );
+    }
+
+    #[test]
+    fn redact_secrets_head_tail_scrubs_secrets_spanning_head_and_tail_seams() {
+        let head_secret = fixture(&["sk-HeadSeam", "0123456789abcdefghij"]);
+        let tail_secret_prefix = "Bearer ";
+        let tail_secret_val = fixture(&["TailSeamToken", "9876543210zyxwvutsrq"]);
+        let tail_secret = format!("{tail_secret_prefix}{tail_secret_val}");
+
+        // Place `head_secret` so it straddles `head_bytes = 64` (11 bytes inside head,
+        // remaining bytes in the omitted middle within the 4 KiB overlap).
+        let head_pad = format!("{} ", "a".repeat(64 - 12));
+        // Large omitted middle (> 8 KiB) so the overlap windows do not meet.
+        let mid_pad = format!(" {} ", "m".repeat(12 * 1024));
+        // Place `tail_secret` so `Bearer ` sits just before `tail_start` and the token
+        // body sits inside `tail_bytes = 64`.
+        let tail_pad = format!(" {}", "z".repeat(64 - tail_secret_val.len() - 1));
+
+        let input = format!("{head_pad}{head_secret}{mid_pad}{tail_secret}{tail_pad}");
+        let out = redact_secrets_head_tail(&input, 64, 64, "\n...[omitted]...\n");
+
+        assert!(
+            !out.contains("sk-HeadSeam"),
+            "head seam leaked secret prefix: {out}"
+        );
+        assert!(
+            !out.contains("TailSeamToken"),
+            "tail seam leaked bearer token body: {out}"
+        );
+        assert!(
+            out.contains("[REDACTED_SECRET]"),
+            "expected redaction marker in seam output: {out}"
+        );
+        assert!(
+            out.contains("...[omitted]..."),
+            "expected truncation marker: {out}"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_head_tail_scrubs_assignment_url_and_pem_across_seams() {
+        let assign_val = fixture(&["SuperSecret", "Assignment99"]);
+        let assign_full = format!("api_key={assign_val}");
+        let url_secret = fixture(&["OAuthSeam", "CodeXYZ789"]);
+        let url_full = format!("https://idp.example.com/cb?token={url_secret}&ok=1");
+        let mid_pad = "x".repeat(10 * 1024);
+
+        // Cut right inside `assign_val` at head boundary and right inside `url_secret` at tail boundary.
+        let head_budget = "api_key=Super".len();
+        let tail_budget = "CodeXYZ789&ok=1".len();
+        let input = format!("{assign_full}{mid_pad}{url_full}");
+        let out = redact_secrets_head_tail(&input, head_budget, tail_budget, "|CUT|");
+        assert!(!out.contains("Super"), "head assignment seam leaked: {out}");
+        assert!(
+            !out.contains("CodeXYZ789"),
+            "tail URL query seam leaked: {out}"
+        );
+        assert!(out.contains("api_key=[REDACTED_SECRET]"), "got: {out}");
+
+        // PEM block spanning an omitted 16 KiB gap.
+        let pem_begin = fixture(&["-----BEGIN ", "PRIVATE KEY-----\n"]);
+        let pem_end = fixture(&["\n-----END ", "PRIVATE KEY-----"]);
+        let pem_body = "K".repeat(16 * 1024);
+        let pem_input = format!("prefix\n{pem_begin}{pem_body}{pem_end}\nsuffix");
+        let pem_out = redact_secrets_head_tail(&pem_input, 128, 128, "|CUT|");
+        assert!(
+            !pem_out.contains("BEGIN PRIVATE KEY"),
+            "unclosed PEM head leaked: {pem_out}"
+        );
+        assert!(
+            !pem_out.contains("END PRIVATE KEY"),
+            "orphan PEM tail leaked: {pem_out}"
+        );
+        assert!(!pem_out.contains("KKKK"), "PEM body leaked: {pem_out}");
+        assert!(pem_out.contains("prefix\n[REDACTED_SECRET]"));
+        assert!(pem_out.contains("[REDACTED_SECRET]\nsuffix"));
+    }
+
+    #[test]
+    fn redact_secrets_head_tail_handles_utf8_boundaries_and_short_inputs() {
+        let token = fixture(&["xai-", "Utf8SeamSecret0123456789"]);
+        let short = format!("hi {token}");
+        let short_out = redact_secrets_head_tail(&short, 500, 500, "|CUT|");
+        assert_eq!(short_out, "hi [REDACTED_SECRET]");
+
+        // Multi-byte chars around head/tail cut boundaries must never panic.
+        let emojis = "🦀".repeat(50);
+        let middle = "b".repeat(10 * 1024);
+        let input = format!("{emojis}{token}{middle}{token}{emojis}");
+        let out = redact_secrets_head_tail(&input, 203, 203, "|CUT|");
+        assert!(!out.contains("Utf8SeamSecret"), "utf8 seam leaked: {out}");
+        assert!(out.contains("|CUT|"));
     }
 }

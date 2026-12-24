@@ -19,6 +19,13 @@ pub enum AccessKind {
     AgentMessage {
         subagent_id: String,
     },
+    /// Native multi-agent team coordination operations (`spawn_agent`, `send_message`,
+    /// `followup_task`, `list_agents`, `wait_agent`, `interrupt_agent`). Never auto-allowed as
+    /// `Read` and never widened by file/edit grants.
+    TeamCoordination {
+        tool_name: String,
+        target: Option<String>,
+    },
     /// A mutating tool that is neither a file edit, a command, nor an MCP call (subagent spawn,
     /// scheduler, workflow, generation, deploy, feedback, browser, anything unclassified), named by
     /// its tool id. No grant scope covers it: every call prompts.

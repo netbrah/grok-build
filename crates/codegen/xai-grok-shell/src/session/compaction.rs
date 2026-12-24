@@ -1949,14 +1949,36 @@ impl SessionActor {
         );
         let user_context = self.goal_compaction_user_context();
         let compact_source = trigger_str;
-        self.dispatch_hook(
-            xai_grok_hooks::event::HookEventName::PreCompact,
-            xai_grok_hooks::event::HookPayload::PreCompact {
-                source: compact_source.into(),
-            },
-            None,
-        )
-        .await;
+        match trigger {
+            xai_grok_telemetry::events::CompactionTrigger::Manual => {
+                let gate = self.dispatch_pre_compact_gate(compact_source).await;
+                if let xai_grok_hooks::result::PromptDecision::Block { hook_name, reason } =
+                    gate.decision
+                {
+                    tracing::info!(
+                        session_id = %self.session_info.id.0,
+                        hook_name = %hook_name,
+                        reason = %reason,
+                        "Manual compaction blocked by PreCompact hook"
+                    );
+                    return Err(acp::Error::invalid_request().data(format!(
+                        "{COMPACTION_FAILED_GUARD_PREFIX}blocked by PreCompact hook `{hook_name}`: {reason}"
+                    )));
+                }
+            }
+            xai_grok_telemetry::events::CompactionTrigger::Auto => {
+                // Auto-compaction is observe-only: a PreCompact hook block must never deadlock
+                // automatic context compaction.
+                self.dispatch_hook(
+                    xai_grok_hooks::event::HookEventName::PreCompact,
+                    xai_grok_hooks::event::HookPayload::PreCompact {
+                        source: compact_source.into(),
+                    },
+                    None,
+                )
+                .await;
+            }
+        }
         let max_retries = 3u32;
         let retry_delay_secs = 3u64;
         let (conv_len, system_message, full_conversation) = tokio::join!(
@@ -5434,6 +5456,95 @@ mod binding_tests {
                         .await
                         .len()
                         >= 2
+                );
+            })
+            .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn pre_compact_hook_blocks_manual_compact_but_never_blocks_auto_compact() {
+        const NAME: &str = "session::acp_session::compaction::binding_tests::pre_compact_hook_blocks_manual_compact_but_never_blocks_auto_compact";
+        if isolated(NAME) {
+            return;
+        }
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                use std::os::unix::fs::PermissionsExt;
+                use xai_grok_hooks::config::{HandlerType, HookProvenance, HookSpec};
+                use xai_grok_hooks::discovery::HookRegistry;
+                use xai_grok_hooks::event::HookEventName;
+
+                let hook_dir = tempfile::tempdir().unwrap();
+                let script = hook_dir.path().join("block_pre_compact.sh");
+                std::fs::write(&script, "#!/bin/sh\necho 'deny manual compact' >&2\nexit 2\n")
+                    .unwrap();
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+                let spec = HookSpec {
+                    name: "deny-compact".into(),
+                    event: HookEventName::PreCompact,
+                    handler_type: HandlerType::Command,
+                    configured_matcher: None,
+                    matcher: None,
+                    enabled: true,
+                    command: Some(script.clone()),
+                    command_raw: Some(script.to_string_lossy().into_owned()),
+                    url: None,
+                    url_raw: None,
+                    timeout_ms: 5_000,
+                    source_dir: hook_dir.path().to_path_buf(),
+                    extra_env: std::collections::HashMap::new(),
+                    layer: HookProvenance::default(),
+                };
+                let mut registry = HookRegistry::default();
+                registry.append_specs(vec![spec]);
+                let registry = Arc::new(registry);
+
+                let case = Case {
+                    backend: ApiBackend::Responses,
+                    admitted: true,
+                    session_token: false,
+                    remote: true,
+                    family: Some("codex"),
+                    expected_engine: ExpectedEngine::Local,
+                };
+                let mut fixture = fixture(&case).await;
+                fixture.b.config.max_completion_tokens = Some(24_000);
+                Arc::get_mut(&mut fixture.actor)
+                    .expect("fresh compaction fixture actor is uniquely owned")
+                    .hook_resolved_workspace_root =
+                    hook_dir.path().to_string_lossy().into_owned();
+                *fixture.actor.hook_registry.borrow_mut() = Some(registry);
+
+                // Manual /compact must abort cleanly when the PreCompact hook blocks.
+                let manual_err = fixture.actor.run_compact().await.unwrap_err();
+                let manual_err_str = format!("{manual_err:?}");
+                assert!(
+                    manual_err_str.contains("deny-compact")
+                        && manual_err_str.contains("deny manual compact"),
+                    "manual /compact must surface PreCompact hook block: {manual_err_str}"
+                );
+                assert!(
+                    fixture.server_a.requests().is_empty(),
+                    "blocked manual /compact must not send a compaction request"
+                );
+
+                // Automatic compaction must ignore the PreCompact hook block and proceed.
+                let _guard = TraceGuard::new(Some(fixture.b.clone()), fixture.refresh_count.clone());
+                fixture
+                    .actor
+                    .run_compact_inner(
+                        None,
+                        xai_grok_telemetry::events::CompactionTrigger::Auto,
+                        false,
+                    )
+                    .await
+                    .expect("auto compaction must never be deadlocked by a PreCompact hook block");
+                assert_eq!(
+                    fixture.server_a.requests().len(),
+                    1,
+                    "auto compaction must proceed to compact despite PreCompact exit 2"
                 );
             })
             .await;

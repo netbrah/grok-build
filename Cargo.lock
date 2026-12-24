@@ -13635,6 +13635,7 @@ dependencies = [
  "fs2",
  "git2",
  "ignore",
+ "libc",
  "minijinja",
  "regex",
  "schemars 1.0.4",

@@ -666,6 +666,10 @@ pub struct StartupHints {
     /// When true, this session is a subagent child and its prompts should not be appended to the per-CWD prompt_history.jsonl file.
     #[serde(default)]
     pub is_subagent: bool,
+    /// True only when this subagent was spawned as a native v2 named agent (`runtime_overrides.native_agent.is_some()`).
+    /// Prevents v1 `spawn_subagent` children from inheriting native v2 team coordination tools.
+    #[serde(skip)]
+    pub is_native_agent_child: bool,
     /// Parent session id when this session is a subagent child.
     /// Emitted as `parent_agent_id` on the turn span for trace attribution.
     #[serde(default)]

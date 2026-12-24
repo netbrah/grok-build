@@ -564,9 +564,9 @@ impl AcpPrompter {
     ) -> IndexMap<acp::PermissionOptionId, acp::PermissionOption> {
         match access {
             AccessKind::Edit(_) => self.edit_options.clone(),
-            AccessKind::AgentMessage { .. } | AccessKind::Tool(_) => {
-                self.agent_message_options.clone()
-            }
+            AccessKind::AgentMessage { .. }
+            | AccessKind::TeamCoordination { .. }
+            | AccessKind::Tool(_) => self.agent_message_options.clone(),
             AccessKind::Bash(bash_command) => {
                 // For GrokTUI clients, use the fancy interactive options with term selection
                 // For generic clients (web, etc.), use simpler options that work without special UI handling
@@ -874,6 +874,7 @@ pub fn tool_name_for_access(access: &AccessKind) -> String {
         AccessKind::AgentMessage { .. } => {
             xai_grok_tools::implementations::grok_build::SEND_SUBAGENT_MESSAGE_TOOL_NAME.to_owned()
         }
+        AccessKind::TeamCoordination { tool_name, .. } => tool_name.clone(),
         AccessKind::Tool(name) => name.clone(),
     }
 }

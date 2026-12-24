@@ -426,23 +426,6 @@ pub enum AgentMessageDeliveryStatus {
     Rejected,
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-pub struct AgentMessageSendOutput {
-    pub message_id: String,
-    pub target_agent_id: String,
-    pub status: AgentMessageDeliveryStatus,
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-pub struct WaitAgentMessagesOutput {
-    pub messages: Vec<AgentMailboxMessage>,
-    pub timed_out: bool,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct SubagentRuntimeOverrides {
     /// Native (named) v2 spawn parameters; `None` for every v1 spawn.
@@ -697,6 +680,9 @@ pub struct SubagentResult {
     /// Q2 credential-guard fall-through notice on an explicit `spawn_agent(model=…)`).
     /// Never includes credential material.
     pub warnings: Vec<String>,
+    /// Canonical hierarchical task path assigned by the coordinator for native (v2)
+    /// named spawns (e.g. `/root/lead` or `/root/lead/sub`). `None` for non-native spawns.
+    pub native_task_name: Option<String>,
 }
 
 impl Default for SubagentResult {
@@ -719,6 +705,7 @@ impl Default for SubagentResult {
             subagent_type: String::new(),
             backgrounded: false,
             warnings: Vec::new(),
+            native_task_name: None,
         }
     }
 }
@@ -802,25 +789,6 @@ pub struct AgentListRequest {
     pub identity: AgentMailboxIdentity,
     #[educe(Debug(ignore))]
     pub respond_to: oneshot::Sender<ListAgentsOutput>,
-}
-
-#[derive(Educe)]
-#[educe(Debug)]
-pub struct AgentMessageRequest {
-    pub identity: AgentMailboxIdentity,
-    pub target: String,
-    pub message: AgentMailboxMessage,
-    #[educe(Debug(ignore))]
-    pub respond_to: oneshot::Sender<Result<AgentMessageSendOutput, String>>,
-}
-
-#[derive(Educe)]
-#[educe(Debug)]
-pub struct AgentMailboxWaitRequest {
-    pub identity: AgentMailboxIdentity,
-    pub timeout_ms: u64,
-    #[educe(Debug(ignore))]
-    pub respond_to: oneshot::Sender<WaitAgentMessagesOutput>,
 }
 
 #[derive(Educe)]
@@ -1237,11 +1205,6 @@ pub enum SubagentEvent {
     Query(SubagentQueryRequest),
     /// Roster query for the team's named agents (model-facing `list_agents`).
     ListAgents(AgentListRequest),
-    /// Steer/queue one peer message (model-facing `send_message`).
-    SendAgentMessage(AgentMessageRequest),
-    /// Poll the caller's own mailbox, optionally blocking (model-facing
-    /// `wait_agent` passive drain).
-    WaitAgentMessages(AgentMailboxWaitRequest),
     Cancel(SubagentCancelRequest),
     ListActive(SubagentListActiveRequest),
     ListRunning(SubagentListRunningRequest),

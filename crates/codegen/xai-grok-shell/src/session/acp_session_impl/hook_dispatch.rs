@@ -475,6 +475,42 @@ impl SessionActor {
         gate
     }
 
+    /// Run `PreCompact` as a blocking gate for manual `/compact` runs only.
+    /// Automatic compaction must continue calling observe-only `dispatch_hook` so a hook can never
+    /// deadlock automatic context compaction.
+    pub(super) async fn dispatch_pre_compact_gate(
+        &self,
+        source: &str,
+    ) -> xai_grok_hooks::dispatcher::PromptGateResult {
+        let event = xai_grok_hooks::event::HookEventName::PreCompact;
+        if !self.may_have_hooks_for(event) {
+            return xai_grok_hooks::dispatcher::PromptGateResult {
+                decision: xai_grok_hooks::result::PromptDecision::Allow,
+                additional_context: Vec::new(),
+                results: Vec::new(),
+            };
+        }
+        let payload = xai_grok_hooks::event::HookPayload::PreCompact {
+            source: source.to_owned(),
+        };
+        let envelope = self.fire_hook(event, None, payload);
+        let Some(registry) = self.hook_registry.borrow().clone() else {
+            return xai_grok_hooks::dispatcher::PromptGateResult {
+                decision: xai_grok_hooks::result::PromptDecision::Allow,
+                additional_context: Vec::new(),
+                results: Vec::new(),
+            };
+        };
+        let ctx = self.hook_run_ctx();
+        let batch = self.announce_hook_run(&registry, &envelope, &ctx);
+        let gate =
+            xai_grok_hooks::dispatcher::dispatch_pre_compact_gate(&registry, &envelope, &ctx).await;
+        self.send_hook_execution(&batch, &gate.results).await;
+        self.emit_hook_executed_telemetry(&batch.event_name, None, &gate.results)
+            .await;
+        gate
+    }
+
     pub(super) async fn emit_hook_executed_telemetry(
         &self,
         event_name: &str,

@@ -464,6 +464,7 @@ impl HeuristicPermissionClassifier {
             AccessKind::Edit(_)
             | AccessKind::MCPTool { .. }
             | AccessKind::AgentMessage { .. }
+            | AccessKind::TeamCoordination { .. }
             | AccessKind::Tool(_) => ClassifierVerdict::Block,
             AccessKind::Read(_) | AccessKind::Grep { .. } | AccessKind::WebSearch(_) => {
                 ClassifierVerdict::Allow
@@ -1090,6 +1091,10 @@ pub fn auto_mode_fast_path(
     if requires_user_interaction {
         return AutoFastPath::PromptUser;
     }
+    // TeamCoordination never rides the read-only or metadata-name allowlist, even if a tool name is spoofed.
+    if matches!(access, AccessKind::TeamCoordination { .. }) {
+        return AutoFastPath::Classify;
+    }
     if is_auto_mode_allowlisted_access(access) || is_auto_mode_allowlisted_tool_name(tool_name) {
         return AutoFastPath::Allow;
     }
@@ -1237,6 +1242,7 @@ pub fn build_classifier_messages(
         AccessKind::WebFetch(_) => "web_fetch",
         AccessKind::WebSearch(_) => "web_search",
         AccessKind::AgentMessage { .. } => "agent_message",
+        AccessKind::TeamCoordination { .. } => "team_coordination",
         AccessKind::Tool(_) => "tool",
     };
     let proposed_action =
@@ -1476,7 +1482,10 @@ impl PermissionClassifier for LlmPermissionClassifier {
                 }
             } else if let Some(ref classify_text) = self.classify_text {
                 classify_text(messages).await
-            } else if matches!(access, AccessKind::AgentMessage { .. }) {
+            } else if matches!(
+                access,
+                AccessKind::AgentMessage { .. } | AccessKind::TeamCoordination { .. }
+            ) {
                 return ClassifierOutcome::heuristic(heuristic);
             } else {
                 return ClassifierVerdict::Unavailable.into();

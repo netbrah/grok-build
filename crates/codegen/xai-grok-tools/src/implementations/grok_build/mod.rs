@@ -58,8 +58,10 @@ pub use kill_task::{KillTaskTool, KillTerminalCommandTool};
 pub use list_dir::ListDirTool;
 pub use lsp::LspTool;
 pub use native_agents::{
-    FollowupTaskTool, InterruptAgentTool, ListAgentsTool, SendMessageTool, SpawnAgentTool,
-    WaitAgentTool, parse_fork_turns, V2_COLLABORATION_TOOL_NAMES,
+    FollowupTaskInput, FollowupTaskTool, InterruptAgentTool, InterruptInput, ListAgentsTool,
+    ListInput, MessageInput, SendMessageTool, SpawnAgentInput, SpawnAgentTool,
+    V2_COLLABORATION_TOOL_NAMES, V2_TEAM_COORDINATION_TOOL_NAMES, WaitAgentTool, WaitInput,
+    parse_fork_turns,
 };
 pub use monitor::tool::MonitorTool;
 pub use read_file::ReadFileTool;

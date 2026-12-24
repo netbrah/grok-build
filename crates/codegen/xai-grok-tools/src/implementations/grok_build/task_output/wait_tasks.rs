@@ -170,6 +170,12 @@ impl xai_tool_runtime::Tool for WaitTasksTool {
         }
 
         // wait_any: keep legacy event-driven path (not exposed on get_task_output).
+        if input.timeout_ms == Some(0) {
+            return Err(xai_tool_runtime::ToolError::invalid_arguments(
+                "timeout_ms must be greater than 0 for wait_any; 0 ms polling busy loops are not allowed."
+                    .to_string(),
+            ));
+        }
         let requested = input
             .timeout_ms
             .map(std::time::Duration::from_millis)
@@ -311,5 +317,29 @@ mod tests {
         .unwrap_err();
         let s = format!("{err:?}");
         assert!(s.contains("maximum") || s.contains("exceeds"));
+    }
+
+    #[tokio::test]
+    async fn rejects_zero_ms_wait_any_busy_loop() {
+        use crate::types::resources::Resources;
+        use std::sync::Arc;
+        let tool = WaitTasksTool;
+        let resources = Arc::new(tokio::sync::Mutex::new(Resources::new()));
+        let err = Tool::run(
+            &tool,
+            test_ctx(resources),
+            WaitTasksToolInput {
+                task_ids: vec!["t1".to_string()],
+                mode: WaitMode::WaitAny,
+                timeout_ms: Some(0),
+            },
+        )
+        .await
+        .unwrap_err();
+        let s = format!("{err:?}");
+        assert!(
+            s.contains("greater than 0") || s.contains("busy"),
+            "expected 0 ms busy-loop rejection, got: {s}"
+        );
     }
 }

@@ -141,6 +141,30 @@ const EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT_EXPANDED: &str =
 /// the sampler actor's per-session state (in-memory only, never persisted);
 /// this fn only reads/writes it for `Anchor` requests — caller-side state
 /// the cut adds, not part of the pure patch (SDD §4(b), R2B-4).
+/// Whether a Responses request body advertises any subagent/team delegation tool
+/// (`task`, `Task`, `spawn_subagent`, `spawn_agent`). When delegation is dark,
+/// `<multi_agent_mode>` must be suppressed so the model is never instructed to
+/// delegate without a delegation tool on the wire.
+pub fn responses_body_has_delegation_tool(request_body: &Value) -> bool {
+    let Some(tools) = request_body.get("tools").and_then(Value::as_array) else {
+        return false;
+    };
+    tools.iter().any(|tool| {
+        let name = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                tool.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+            });
+        matches!(
+            name,
+            Some("task" | "Task" | "spawn_subagent" | "spawn_agent")
+        )
+    })
+}
+
 pub fn patch_responses_request(
     request_body: &mut Value,
     model_family: Option<&str>,
@@ -149,6 +173,30 @@ pub fn patch_responses_request(
     ultra_wire_effort: Option<ReasoningEffort>,
     d_anchor: &mut DAnchorState,
 ) {
+    let _ = patch_responses_request_with_policy(
+        request_body,
+        model_family,
+        reasoning_effort,
+        normalize_content_types,
+        ultra_wire_effort,
+        d_anchor,
+        true,
+    );
+}
+
+/// Same as [`patch_responses_request`], with explicit control over whether the
+/// `<multi_agent_mode>` policy developer item is injected (`true`) or stripped
+/// (`false`, used when delegation tools are absent or on compaction bodies).
+/// Returns `true` iff a `<multi_agent_mode>` item was injected into `input`.
+pub fn patch_responses_request_with_policy(
+    request_body: &mut Value,
+    model_family: Option<&str>,
+    reasoning_effort: Option<ReasoningEffort>,
+    normalize_content_types: bool,
+    ultra_wire_effort: Option<ReasoningEffort>,
+    d_anchor: &mut DAnchorState,
+    inject_multi_agent_mode: bool,
+) -> bool {
     let family = model_family.unwrap_or_default();
 
     let is_codex = family.eq_ignore_ascii_case("codex");
@@ -166,21 +214,26 @@ pub fn patch_responses_request(
             .insert("effort".to_owned(), Value::String(wire.as_str().to_owned()));
     }
 
-    // AXIS 2 (R-UNIFIED-ITEM): one item, every family, every effort —
-    // codex renders the frozen bare keyword, every other family the
-    // expanded self-explanatory sentence (T9 pins both byte-exact).
-    let mode_text = if is_ultra {
-        if is_codex {
-            PROACTIVE_MULTI_AGENT_MODE_TEXT
+    let policy_item_injected = if inject_multi_agent_mode {
+        // AXIS 2 (R-UNIFIED-ITEM): one item, every family, every effort —
+        // codex renders the frozen bare keyword, every other family the
+        // expanded self-explanatory sentence (T9 pins both byte-exact).
+        let mode_text = if is_ultra {
+            if is_codex {
+                PROACTIVE_MULTI_AGENT_MODE_TEXT
+            } else {
+                PROACTIVE_MULTI_AGENT_MODE_TEXT_EXPANDED
+            }
+        } else if is_codex {
+            EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT
         } else {
-            PROACTIVE_MULTI_AGENT_MODE_TEXT_EXPANDED
-        }
-    } else if is_codex {
-        EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT
+            EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT_EXPANDED
+        };
+        inject_multi_agent_mode_item(request_body, mode_text, d_anchor)
     } else {
-        EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT_EXPANDED
+        strip_multi_agent_mode_items(request_body);
+        false
     };
-    inject_multi_agent_mode_item(request_body, mode_text, d_anchor);
 
     // Content-type rewrite for a Responses shim that expects "text" instead
     // of "input_text"/"output_text". Row-level named opt-in only (apex-ayl.77
@@ -189,6 +242,13 @@ pub fn patch_responses_request(
     // scope.
     if normalize_content_types {
         crate::provider::normalize_content_types(request_body);
+    }
+    policy_item_injected
+}
+
+fn strip_multi_agent_mode_items(request_body: &mut Value) {
+    if let Some(input) = request_body.get_mut("input").and_then(Value::as_array_mut) {
+        input.retain(|item| !is_multi_agent_mode_item(item));
     }
 }
 
@@ -301,11 +361,11 @@ fn inject_multi_agent_mode_item(
     request_body: &mut Value,
     mode_text: &str,
     d_anchor: &mut DAnchorState,
-) {
+) -> bool {
     let rendered = format!("{MULTI_AGENT_MODE_OPEN_TAG}{mode_text}{MULTI_AGENT_MODE_CLOSE_TAG}");
 
     let Some(input) = request_body.get_mut("input").and_then(Value::as_array_mut) else {
-        return;
+        return false;
     };
 
     input.retain(|item| !is_multi_agent_mode_item(item));
@@ -351,6 +411,7 @@ fn inject_multi_agent_mode_item(
             ),
         });
     }
+    true
 }
 
 // XW-ENC-AFFINITY-1 (apex-mf6): the unconditional D-ENC body-level strip
@@ -1817,6 +1878,66 @@ mod tests {
             false,
             Some(ReasoningEffort::Xhigh),
             &mut DAnchorState::default(),
+        );
+    }
+
+    #[test]
+    fn responses_body_has_delegation_tool_detects_supported_names() {
+        let dark = serde_json::json!({
+            "tools": [{ "type": "function", "name": "read_file" }]
+        });
+        assert!(!responses_body_has_delegation_tool(&dark));
+        assert!(!responses_body_has_delegation_tool(&serde_json::json!({})));
+
+        for name in ["task", "Task", "spawn_subagent", "spawn_agent"] {
+            let direct = serde_json::json!({
+                "tools": [{ "type": "function", "name": name }]
+            });
+            assert!(
+                responses_body_has_delegation_tool(&direct),
+                "{name} must be detected"
+            );
+            let nested = serde_json::json!({
+                "tools": [{ "type": "function", "function": { "name": name } }]
+            });
+            assert!(
+                responses_body_has_delegation_tool(&nested),
+                "nested {name} must be detected"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_responses_request_with_policy_suppresses_and_strips_when_dark() {
+        let mut body = serde_json::json!({
+            "input": [
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{ "type": "input_text", "text": "<multi_agent_mode>proactive</multi_agent_mode>" }]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": "hello" }]
+                }
+            ]
+        });
+        let injected = patch_responses_request_with_policy(
+            &mut body,
+            Some("codex"),
+            Some(ReasoningEffort::Ultra),
+            false,
+            None,
+            &mut DAnchorState::default(),
+            false,
+        );
+        assert!(!injected);
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1);
+        assert!(
+            input.iter().all(|item| !is_multi_agent_mode_item(item)),
+            "stale <multi_agent_mode> must be stripped when policy injection is suppressed"
         );
     }
 }

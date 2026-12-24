@@ -515,6 +515,7 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
             .map(|p| p.to_string_lossy().into_owned()),
         backgrounded: false,
         warnings,
+        native_task_name: None,
     };
 
     // §5.4 step 9

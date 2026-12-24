@@ -129,6 +129,7 @@ fn scope_for_access(access: &AccessKind) -> &'static str {
         | AccessKind::Edit(_)
         | AccessKind::MCPTool { .. }
         | AccessKind::AgentMessage { .. }
+        | AccessKind::TeamCoordination { .. }
         | AccessKind::Tool(_) => "write",
         AccessKind::Read(_)
         | AccessKind::Grep { .. }
@@ -149,6 +150,14 @@ fn describe_access(access: &AccessKind) -> String {
         AccessKind::AgentMessage { subagent_id } => {
             format!("Send a message to subagent {subagent_id}")
         }
+        AccessKind::TeamCoordination {
+            tool_name,
+            target: Some(target),
+        } => format!("Run team coordination {tool_name} ({target})"),
+        AccessKind::TeamCoordination {
+            tool_name,
+            target: None,
+        } => format!("Run team coordination {tool_name}"),
         AccessKind::Tool(name) => format!("Run {name}"),
     }
 }
@@ -179,6 +188,18 @@ pub(crate) fn build_permission_payload(
             }
             AccessKind::AgentMessage { subagent_id } => {
                 map.insert("subagent_id".to_owned(), Value::from(subagent_id.clone()));
+            }
+            AccessKind::TeamCoordination { tool_name, target } => {
+                map.insert(
+                    "team_coordination_tool".to_owned(),
+                    Value::from(tool_name.clone()),
+                );
+                if let Some(target) = target {
+                    map.insert(
+                        "team_coordination_target".to_owned(),
+                        Value::from(target.clone()),
+                    );
+                }
             }
             AccessKind::Edit(path) => {
                 map.insert(
@@ -278,7 +299,9 @@ pub async fn request_permission_via_hub(
             PromptOutcome::AllowAlways
                 if matches!(
                     access,
-                    AccessKind::AgentMessage { .. } | AccessKind::Tool(_)
+                    AccessKind::AgentMessage { .. }
+                        | AccessKind::TeamCoordination { .. }
+                        | AccessKind::Tool(_)
                 ) =>
             {
                 PromptOutcome::AllowOnce

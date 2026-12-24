@@ -69,6 +69,11 @@ fn is_interruptible_wait_tool(tool_name: &str, args: &serde_json::Value) -> bool
         | "get_task_or_subagent_output"
         | "get_terminal_command_output" => xai_tool_types::task_output_waits_from_json(args),
         "wait_tasks" | "wait_commands_or_subagents" | "wait_tasks_or_subagents" => true,
+        // `wait_agent` defaults to a 30s blocking wait; only explicit `timeout_ms: 0` is a poll.
+        "wait_agent" => args
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .is_none_or(|ms| ms > 0),
         "Await" | "AwaitShell" => true,
         _ => false,
     }
@@ -173,6 +178,21 @@ fn access_kind_for_resolved_tool(tool_name: &str, tool_input: &ToolInput) -> Acc
             other => AccessKind::from(other),
         };
     }
+    if xai_grok_tools::implementations::grok_build::native_agents::V2_TEAM_COORDINATION_TOOL_NAMES
+        .contains(&tool_name)
+        && let ToolInput::Dynamic(value) = tool_input
+    {
+        let target = value.as_object().and_then(|obj| {
+            ["task_name", "target", "path_prefix"]
+                .iter()
+                .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_str))
+                .map(str::to_owned)
+        });
+        return AccessKind::TeamCoordination {
+            tool_name: tool_name.to_owned(),
+            target,
+        };
+    }
     AccessKind::from(tool_input)
 }
 pub(super) fn plan_mode_edit_gate(
@@ -193,6 +213,7 @@ pub(super) fn plan_mode_edit_gate(
         AccessKind::Edit(path) if !tracker.should_auto_approve_edit(Path::new(path)) => {
             PlanEditGate::RejectNonPlanFile
         }
+        AccessKind::TeamCoordination { .. } => PlanEditGate::RejectNonPlanFile,
         _ => PlanEditGate::Allow,
     }
 }
@@ -1962,6 +1983,16 @@ impl SessionActor {
                     xai_grok_telemetry::events::AccessKind::AgentMessage,
                     subagent_id.clone(),
                 ),
+                xai_grok_workspace::permission::AccessKind::TeamCoordination {
+                    tool_name,
+                    target,
+                } => (
+                    xai_grok_telemetry::events::AccessKind::Other,
+                    match target {
+                        Some(t) => format!("{tool_name}:{t}"),
+                        None => tool_name.clone(),
+                    },
+                ),
                 _ => (xai_grok_telemetry::events::AccessKind::Other, String::new()),
             };
             let canonical_permission_tool_name =
@@ -2493,6 +2524,12 @@ impl SessionActor {
         #[allow(unused_mut)]
         let mut raw_input = match &tool_call_input {
             ToolInput::SendSubagentMessage(message) => serde_json::to_value(message)?,
+            ToolInput::SpawnAgent(input) => serde_json::to_value(input)?,
+            ToolInput::SendMessage(input) => serde_json::to_value(input)?,
+            ToolInput::FollowupTask(input) => serde_json::to_value(input)?,
+            ToolInput::ListAgents(input) => serde_json::to_value(input)?,
+            ToolInput::WaitAgent(input) => serde_json::to_value(input)?,
+            ToolInput::InterruptAgent(input) => serde_json::to_value(input)?,
             _ => serde_json::to_value(&tool_call_input)?,
         };
         let mut canonical_meta = self.stamp_tool_meta(None, wire_name, Some(&tool_call_input));
@@ -2742,6 +2779,42 @@ impl SessionActor {
                 let (title, kind) = active_agent_message_tool_call_display(&message);
                 (title, kind, vec![], vec![])
             }
+            ToolInput::SpawnAgent(input) => (
+                format!("Spawn agent: {}", input.task_name),
+                acp::ToolKind::Other,
+                vec![],
+                vec![],
+            ),
+            ToolInput::SendMessage(input) => (
+                format!("Message agent: {}", input.target),
+                acp::ToolKind::Other,
+                vec![],
+                vec![],
+            ),
+            ToolInput::FollowupTask(input) => (
+                format!("Follow up agent: {}", input.target),
+                acp::ToolKind::Other,
+                vec![],
+                vec![],
+            ),
+            ToolInput::ListAgents(_) => (
+                "List agents".to_string(),
+                acp::ToolKind::Other,
+                vec![],
+                vec![],
+            ),
+            ToolInput::WaitAgent(_) => (
+                "Wait for agent activity".to_string(),
+                acp::ToolKind::Other,
+                vec![],
+                vec![],
+            ),
+            ToolInput::InterruptAgent(input) => (
+                format!("Interrupt agent: {}", input.target),
+                acp::ToolKind::Other,
+                vec![],
+                vec![],
+            ),
             ToolInput::WebFetch(wf) => (
                 format!("Fetch: {}", wf.url),
                 acp::ToolKind::Fetch,
@@ -3868,6 +3941,20 @@ mod plan_mode_edit_gate_tests {
             "Pending means the model has no plan-mode instructions yet — don't gate"
         );
     }
+
+    #[test]
+    fn active_plan_mode_rejects_team_coordination_tools() {
+        use xai_grok_tools::implementations::grok_build::SpawnAgentInput;
+        let t = active_tracker();
+        let spawn = ToolInput::SpawnAgent(SpawnAgentInput {
+            task_name: "worker".into(),
+            message: "work".into(),
+            agent_type: None,
+            model: None,
+            fork_turns: None,
+        });
+        assert_eq!(gate(&t, &spawn), PlanEditGate::RejectNonPlanFile);
+    }
 }
 #[cfg(test)]
 mod plan_approval_helper_tests {
@@ -3985,6 +4072,40 @@ mod wait_interrupt_tests {
             "read_file",
             &serde_json::json!({"target_file": "/tmp/x"})
         ));
+        assert!(is_interruptible_wait_tool(
+            "wait_agent",
+            &serde_json::json!({})
+        ));
+        assert!(is_interruptible_wait_tool(
+            "wait_agent",
+            &serde_json::json!({"timeout_ms": 30_000})
+        ));
+        assert!(!is_interruptible_wait_tool(
+            "wait_agent",
+            &serde_json::json!({"timeout_ms": 0})
+        ));
+    }
+
+    #[test]
+    fn dynamic_team_coordination_tools_never_fall_through_to_read() {
+        use xai_grok_tools::implementations::grok_build::native_agents::V2_TEAM_COORDINATION_TOOL_NAMES;
+        use xai_grok_tools::types::tool_io::ToolInput;
+        use xai_grok_workspace::permission::types::AccessKind;
+
+        for name in V2_TEAM_COORDINATION_TOOL_NAMES {
+            let dynamic = ToolInput::Dynamic(serde_json::json!({
+                "target": "/root/worker",
+                "message": "ping",
+            }));
+            let access = super::access_kind_for_resolved_tool(name, &dynamic);
+            assert!(
+                matches!(
+                    access,
+                    AccessKind::TeamCoordination { ref tool_name, .. } if tool_name == name
+                ),
+                "dynamic {name} must classify as AccessKind::TeamCoordination, got {access:?}"
+            );
+        }
     }
     /// `BlockingWaitGuard` counts nested waits; drop always decrements.
     #[test]

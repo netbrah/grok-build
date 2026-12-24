@@ -609,6 +609,13 @@ pub fn spawn_permission_manager_with_pin(
                         AccessKind::AgentMessage { subagent_id } => {
                             ("agent_message".to_owned(), Some(subagent_id.clone()))
                         }
+                        AccessKind::TeamCoordination { tool_name, target } => {
+                            let detail = match target {
+                                Some(t) => format!("{tool_name}:{t}"),
+                                None => tool_name.clone(),
+                            };
+                            ("team_coordination".to_owned(), Some(detail))
+                        }
                         AccessKind::Tool(name) => ("tool".to_owned(), Some(name.clone())),
                     };
 
@@ -903,7 +910,11 @@ pub fn spawn_permission_manager_with_pin(
                                         verdict = classify => RouteResult::Completed(verdict),
                                         _ = respond_to.closed() => RouteResult::Abandoned,
                                     }
-                                } else if matches!(&access, AccessKind::AgentMessage { .. }) {
+                                } else if matches!(
+                                    &access,
+                                    AccessKind::AgentMessage { .. }
+                                        | AccessKind::TeamCoordination { .. }
+                                ) {
                                     RouteResult::Completed(
                                         crate::permission::auto_mode::ClassifierVerdict::Block
                                             .into(),
@@ -1225,7 +1236,9 @@ pub fn spawn_permission_manager_with_pin(
                                 )
                             }
                         }
-                        AccessKind::AgentMessage { .. } | AccessKind::Tool(_) => None,
+                        AccessKind::AgentMessage { .. }
+                        | AccessKind::TeamCoordination { .. }
+                        | AccessKind::Tool(_) => None,
                         AccessKind::WebFetch(url) => match url::Url::parse(url) {
                             Ok(parsed_url) => {
                                 if let Some(reject) =
@@ -1369,15 +1382,18 @@ pub fn spawn_permission_manager_with_pin(
                         outcome = prompter.request(&access, &tool_call_update, protected_edit, hook_ask.as_ref()) => outcome,
                         _ = respond_to.closed() => PromptOutcome::Cancelled,
                     };
-                    // A subagent message or a plain tool has no grant store: every "always" answer holds for this call only.
+                    // A subagent message, team-coordination op, or plain tool has no grant store: every "always" answer holds for this call only.
                     let prompt_outcome = match (&access, prompt_outcome) {
-                        (AccessKind::AgentMessage { .. } | AccessKind::Tool(_), outcome)
-                            if prompt_outcome_allows(&outcome) =>
-                        {
-                            PromptOutcome::AllowOnce
-                        }
                         (
-                            AccessKind::AgentMessage { .. } | AccessKind::Tool(_),
+                            AccessKind::AgentMessage { .. }
+                            | AccessKind::TeamCoordination { .. }
+                            | AccessKind::Tool(_),
+                            outcome,
+                        ) if prompt_outcome_allows(&outcome) => PromptOutcome::AllowOnce,
+                        (
+                            AccessKind::AgentMessage { .. }
+                            | AccessKind::TeamCoordination { .. }
+                            | AccessKind::Tool(_),
                             PromptOutcome::RejectOnce
                             | PromptOutcome::RejectAlwaysBashCommand(_)
                             | PromptOutcome::RejectAlwaysMcpTool(_)
@@ -2886,6 +2902,52 @@ mod tests {
                 transport.seen.lock().unwrap().len(),
                 3,
                 "agent-message approval must not create message or edit grants"
+            );
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn team_coordination_prompts_every_call_and_never_auto_allows_as_read() {
+        let local = tokio::task::LocalSet::new();
+        agent_message_completes(local.run_until(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+            let transport = fake_hub(serde_json::json!({ "outcome": "always_approve" }));
+            let (mgr, mut events) = test_manager_with_hub(&cwd, transport.clone());
+
+            for (tool_name, target) in [
+                ("spawn_agent", Some("worker")),
+                ("send_message", Some("/root/worker")),
+                ("followup_task", Some("/root/worker")),
+                ("list_agents", None),
+                ("wait_agent", None),
+                ("interrupt_agent", Some("/root/worker")),
+            ] {
+                let decision = agent_message_completes(decide(
+                    &mgr,
+                    AccessKind::TeamCoordination {
+                        tool_name: tool_name.into(),
+                        target: target.map(str::to_owned),
+                    },
+                    tool_call(),
+                ))
+                .await;
+                assert_eq!(decision, Decision::Allow);
+                let event = agent_message_completes(events.recv())
+                    .await
+                    .expect("team-coordination event");
+                assert_eq!(event.tool_name, tool_name);
+                assert_eq!(event.access_kind, "team_coordination");
+                assert!(
+                    event.user_prompted,
+                    "{tool_name} must prompt rather than fail-open auto-approving"
+                );
+            }
+            assert_eq!(
+                transport.seen.lock().unwrap().len(),
+                6,
+                "every team-coordination tool call must prompt without creating persistent grants"
             );
         }))
         .await;
