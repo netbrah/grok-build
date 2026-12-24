@@ -1,0 +1,7 @@
+--- a/crates/codegen/xai-grok-session-kernel/src/compaction.rs
++++ b/crates/codegen/xai-grok-session-kernel/src/compaction.rs
+@@ -42,3 +42,3 @@
+             }
+-            if call <= cut && cut < result {
++            if call < cut && cut < result {
+                 cut = result;

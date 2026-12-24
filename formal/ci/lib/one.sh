@@ -42,17 +42,32 @@ if [ "$kind" = tlc ]; then
   emit "tlc $model $name ($lab)" "$v" "$det" "$cmd" "$id"
 else
   id=$1 harness=$2 mutant=$3 expect=$4
-  w=$(mktemp -d); mkdir -p "$w/formal"; (cd "$kani/.." && tar --exclude=./kani/target -cf - kani) | tar -xf - -C "$w/formal"
+  kernel=crates/codegen/xai-grok-session-kernel
+  root=$(cd "$ci/../.." && pwd)
   cmd="cd formal/kani && cargo kani --harness $harness"
+  w=$(mktemp -d) || exit 1
+  trap 'rm -rf "$w"' EXIT
+  set -o pipefail
+  if ! (cd "$root" && tar -cf - Cargo.toml Cargo.lock formal/kani/{Cargo.toml,src,kernel} "$kernel"/{Cargo.toml,src}) | tar -xf - -C "$w" ||
+     ! cp "$w/Cargo.lock" "$w/formal/kani/Cargo.lock"; then
+    emit "kani $id" "FAIL sandbox staging" "-" "$cmd" "kani.$id"
+    exit 1
+  fi
   if [ "$mutant" != - ]; then
-    (cd "$w" && git apply "$kani/mutants/$mutant.patch") || { emit "kani $id" "FAIL mutant patch does not apply" "-" "$cmd" "kani.$id"; rm -rf "$w"; exit 0; }
-    cmd="cd formal/kani && git apply mutants/$mutant.patch && cargo kani --harness $harness"
+    cmd="git apply formal/kani/mutants/$mutant.patch && $cmd"
+    # A TMPDIR under the checkout must not make git apply skip paths outside its prefix.
+    (cd "$w" && GIT_CEILING_DIRECTORIES="$(dirname "$w")" git apply "$kani/mutants/$mutant.patch") || {
+      emit "kani $id" "FAIL mutant patch does not apply" "-" "$cmd" "kani.$id"
+      exit 1
+    }
   fi
   log="$out/logs/kani-$id.log"
   ( cd "$w/formal/kani" && CARGO_TARGET_DIR="$w/target" timeout "${KANI_TIMEOUT:-900}" cargo kani --harness "$harness" ) > "$log" 2>&1
-  rm -rf "$w"
-  if grep -q 'VERIFICATION:- SUCCESSFUL' "$log"; then got=VERIFIED
-  elif grep -q 'VERIFICATION:- FAILED' "$log" && ! grep -qi "out of memory" "$log"; then got=CEX
+  rc=$?
+  if [ "$rc" = 0 ] && grep -q '^VERIFICATION:- SUCCESSFUL' "$log" &&
+     awk '/cover properties satisfied/ && $2 != $4 {exit 1}' "$log"; then got=VERIFIED
+  elif grep -q '^VERIFICATION:- FAILED' "$log" && grep -q '^Failed Checks: assertion failed:' "$log" &&
+       ! grep -qi "out of memory" "$log"; then got=CEX
   else got=ERROR; fi
   t=$(grep -oE 'Verification Time: [0-9.]+' "$log" | head -1 | grep -oE '[0-9.]+$')
   det="$got kani ${t:+$(printf '%.1f' "$t")s}"

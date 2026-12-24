@@ -15,7 +15,10 @@ list=${@:-K1 K2 K3 K4 K5 K6 K7}
 H="h1_n6 h1_n10 h2_recount_equals_records_for_any_prior_and_interleaving h2b_recount_after_a_consistent_prior h3_unreadable_log_keeps_prior h4_total_on_any_utf8"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-git -C "$repo" archive "$base" formal/kani | tar -x -C "$scratch"
+kernel=crates/codegen/xai-grok-session-kernel
+if git -C "$repo" cat-file -e "$base:$kernel" 2>/dev/null; then
+  git -C "$repo" archive "$base" Cargo.toml Cargo.lock "$kernel" | tar -x -C "$scratch" || exit 1
+fi
 
 run() { # label harness
   local out rc v t
@@ -33,6 +36,7 @@ printf 'mutant\tharness\tverdict\tkani_time_s\n'
 for m in $list; do
   rm -rf "$scratch/formal/kani"
   git -C "$repo" archive "$base" formal/kani | tar -x -C "$scratch"
-  (cd "$scratch" && git apply "$here/mutants/$m.patch") || { echo "$m	-	APPLY_ERROR	"; continue; }
+  if [ -f "$scratch/Cargo.lock" ]; then cp "$scratch/Cargo.lock" "$scratch/formal/kani/"; fi
+  (cd "$scratch" && GIT_CEILING_DIRECTORIES="$(dirname "$scratch")" git apply "$here/mutants/$m.patch") || { echo "$m	-	APPLY_ERROR	"; continue; }
   for h in $H; do run "$m" "$h"; done
 done
