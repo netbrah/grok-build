@@ -1,0 +1,7 @@
+{
+  "model": "BindingReplay",
+  "events": [
+    {"op": "reject", "block_hash": "a1", "target_affinity": "sonnet"},
+    {"op": "retry", "http": 400, "overlays": [["a1", "sonnet"]]}
+  ]
+}

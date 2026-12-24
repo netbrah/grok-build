@@ -1,0 +1,11 @@
+{
+  "model": "BindingReplay",
+  "events": [
+    {"op": "reject", "block_hash": "a1", "target_affinity": "sonnet"},
+    {"op": "retry", "http": 200, "overlays": [["a1", "sonnet"]]},
+    {"op": "reject", "block_hash": "a2", "target_affinity": "sonnet"},
+    {"op": "retry", "http": 503, "overlays": [["a1", "sonnet"]]},
+    {"op": "project", "target_affinity": "sonnet", "original": ["a1", "a2"], "sent": ["a2"]},
+    {"op": "project", "target_affinity": "opus", "original": ["a1", "a2"], "sent": ["a1", "a2"]}
+  ]
+}

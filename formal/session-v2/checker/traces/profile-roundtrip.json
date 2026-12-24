@@ -1,0 +1,10 @@
+{
+  "model": "ToolSchemaPairing",
+  "events": [
+    {"op": "complete", "profile": "codex", "name": "apply_patch", "call": "a.b|i", "result": "a.b|j"},
+    {"op": "switch", "profile": "grok-build", "target": "Messages", "live": ["Create", "Edit"], "pairs": [{"name": "apply_patch", "call": "c-1", "result": "c-1"}]},
+    {"op": "complete", "profile": "grok-build", "name": "Edit", "call": "call2", "result": "call2"},
+    {"op": "switch", "profile": "codex", "target": "Responses", "live": ["apply_patch"], "pairs": [{"name": "apply_patch", "call": "a.b", "result": "a.b"}, {"name": "Edit", "call": "call2", "result": "call2"}]},
+    {"op": "switch", "profile": "grok-build", "target": "Messages", "live": ["Create", "Edit"], "pairs": [{"name": "apply_patch", "call": "c-1", "result": "c-1"}, {"name": "Edit", "call": "call2", "result": "call2"}]}
+  ]
+}

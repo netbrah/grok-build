@@ -1,0 +1,10 @@
+{
+  "model": "CompactionV2",
+  "events": [
+    {"op": "compact", "base": 10, "canonical_summary_blob": "summary", "native_compaction_blob": null, "provider_replay_through_entry_id": null},
+    {"op": "compact", "base": 30, "canonical_summary_blob": null, "native_compaction_blob": "opaque", "provider_replay_through_entry_id": 40},
+    {"op": "project", "target": "Codex", "blob": "opaque", "through": 40},
+    {"op": "project", "target": "Claude", "blob": "summary", "through": 10},
+    {"op": "project", "target": "Gemini", "blob": "summary", "through": 10}
+  ]
+}

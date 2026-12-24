@@ -1,0 +1,10 @@
+{
+  "model": "JournalAtomicity",
+  "events": [
+    {"op": "lease", "gen": 1, "crc": 101, "prev_gen": 0, "prev_end_seq": 0, "prev_end_crc32c": 0},
+    {"op": "frame", "gen": 1, "seq": 2, "crc": 102},
+    {"op": "lease", "gen": 2, "crc": 203, "prev_gen": 1, "prev_end_seq": 2, "prev_end_crc32c": 102},
+    {"op": "frame", "gen": 1, "seq": 3, "crc": 103},
+    {"op": "read", "frames": [[1, 1, 101], [1, 2, 102], [1, 3, 103], [2, 3, 203]]}
+  ]
+}
