@@ -33,7 +33,7 @@ Extensions over the original (HT-1 spec §2):
      (the original 501s on GET).
   4. Threading: ThreadingHTTPServer (original is single-threaded).
   5. CLI: --port N --upstream URL --capture DIR [--raw-sse]
-     [--max-forwarded-posts N] [--ambient-key KEY]
+     [--max-forwarded-posts N] [--allow-post-path PATH] [--ambient-key KEY]
      (defaults: 9098, the llm-proxy, no capture). The ambient key is
      taken from --ambient-key when non-empty, else the WIRETAP_AMBIENT_KEY
      env (set by the red-team runner), else CODEX_LLM_PROXY_KEY. It is
@@ -542,6 +542,13 @@ class Capture:
         os.chmod(path_, 0o600)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """One admission covers one upstream request, even on a redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class ForwardedPostLimit:
     """Shared admission counter for POST forwarding attempts."""
 
@@ -568,6 +575,7 @@ class Handler(BaseHTTPRequestHandler):
     # Set by serve() before the server starts.
     capture: "Capture | None" = None
     post_limit: "ForwardedPostLimit | None" = None
+    allowed_post_paths: tuple[str, ...] = ()
     ambient_key: str = ""
     upstream: str = ""
     # REDTEAM-REFRESH T2 (r3 §4.2.1): wire model id -> {origin,
@@ -727,18 +735,23 @@ class Handler(BaseHTTPRequestHandler):
             self._answer_prewarm()
             return
 
-        if (method == "POST" and self.post_limit is not None
-                and not self.post_limit.reserve()):
-            self.send_response(429)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-
         origin = None
-        if self.route_map is not None and method == "POST":
+        if method == "POST":
+            # Match whole path segments, so /responses also covers /v1/responses.
+            bare_path = path.partition("?")[0]
+            if self.allowed_post_paths and not bare_path.endswith(self.allowed_post_paths):
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             origin = self._route(body)
             if origin is None:
                 self._refuse_unrouted(path, body)
+                return
+            if self.post_limit is not None and not self.post_limit.reserve():
+                self.send_response(429)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
                 return
 
         n = 0
@@ -764,14 +777,15 @@ class Handler(BaseHTTPRequestHandler):
         splitter = FrameSplitter() if self.capture is not None else None
         frame_index = 0
         try:
-            with urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT,
-                                        context=context) as r:
+            opener = urllib.request.build_opener(
+                NoRedirect(), urllib.request.HTTPSHandler(context=context))
+            with opener.open(req, timeout=UPSTREAM_TIMEOUT) as r:
                 if self.capture is not None:
                     resp_path = self.capture.begin_resp(n, r.status, r.headers)
                 self.send_response(r.status)
                 for k, v in r.headers.items():
-                    if k.lower() in ("transfer-encoding", "connection",
-                                     "content-encoding"):
+                    if k.lower() in ("transfer-encoding", "content-length",
+                                     "connection", "content-encoding"):
                         continue
                     self.send_header(k, v)
                 self.send_header("Transfer-Encoding", "chunked")
@@ -817,7 +831,10 @@ class Handler(BaseHTTPRequestHandler):
                 resp_path = self.capture.begin_resp(n, e.code, e.headers)
                 self.capture.append_frame(resp_path, data, frame_index)
             self.send_response(e.code)
-            self.send_header("Content-Type", "application/json")
+            if 300 <= e.code < 400 and e.headers.get("Location"):
+                self.send_header("Location", e.headers["Location"])
+            self.send_header("Content-Type", e.headers.get("Content-Type",
+                                                          "application/json"))
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -973,11 +990,14 @@ def _free_port() -> int:
 def serve(port: int, upstream: str, capture_dir: str | None,
           ambient_key: str, raw_sse: bool = False,
           max_forwarded_posts: int | None = None,
-          route_map: dict | None = None) -> None:
+          route_map: dict | None = None,
+          allowed_post_paths: tuple[str, ...] = ()) -> None:
     Handler.upstream = upstream.rstrip("/")
     Handler.ambient_key = ambient_key
     Handler.post_limit = (ForwardedPostLimit(max_forwarded_posts)
                           if max_forwarded_posts is not None else None)
+    Handler.allowed_post_paths = tuple(
+        "/" + path.partition("?")[0].lstrip("/") for path in allowed_post_paths)
     Handler.capture = (
         Capture(capture_dir, ambient_key, raw_sse=raw_sse,
                 secrets=lambda: credential_secret_values(route_map,
@@ -990,7 +1010,7 @@ def serve(port: int, upstream: str, capture_dir: str | None,
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     httpd.daemon_threads = True
     print("wiretap2 listening on 127.0.0.1:%d upstream=%s capture=%s "
-          "routes=%s" % (port, Handler.upstream, capture_dir or "(off)",
+          "routes=%s" % (httpd.server_port, Handler.upstream, capture_dir or "(off)",
                          "none" if Handler.route_map is None else
                          len(Handler.route_map)), flush=True)
     try:
@@ -1697,29 +1717,22 @@ def _selftest() -> int:
     # r9 (CF-T3-30 survived r8): every offline origin is a plain-HTTP stub,
     # so a swapped context pair is invisible at the handshake — both
     # contexts fail against a server that speaks no TLS. What IS decidable
-    # offline is which context object the forward path hands the real
-    # request, so this spy records the `context` kwarg (the client-side
-    # calls pass none) and delegates to the real urlopen unchanged.
-    tls_contexts = []
-    real_urlopen = urllib.request.urlopen
+    # offline is which context reaches the real HTTPS connection.
+    from unittest.mock import patch
 
-    def spy_urlopen(req, *args, **kwargs):
-        if "context" in kwargs:
-            tls_contexts.append(kwargs["context"])
-        return real_urlopen(req, *args, **kwargs)
-
-    urllib.request.urlopen = spy_urlopen
     origin2.seen = []
     tls_status = None
-    try:
-        with _t3_post("/v1/t3-tls", "t3-tls") as r:
-            tls_status = r.status
-            r.read()
-    except urllib.error.HTTPError as exc:
-        tls_status = exc.code
-    except Exception as exc:
-        tls_status = repr(exc)
-    urllib.request.urlopen = real_urlopen
+    with patch.object(http.client.HTTPSConnection, "__init__", autospec=True,
+                      side_effect=http.client.HTTPSConnection.__init__) as connect:
+        try:
+            with _t3_post("/v1/t3-tls", "t3-tls") as r:
+                tls_status = r.status
+                r.read()
+        except urllib.error.HTTPError as exc:
+            tls_status = exc.code
+        except Exception as exc:
+            tls_status = repr(exc)
+    tls_contexts = [call.kwargs["context"] for call in connect.call_args_list]
     check("credentialed-route-uses-the-verifying-context",
           tls_contexts == [SSL_CTX],
           "contexts=%r" % ([c.verify_mode for c in tls_contexts],))
@@ -1766,6 +1779,9 @@ def main(argv=None) -> int:
     p.add_argument("--max-forwarded-posts", type=int, default=None,
                    metavar="N", help="forward at most N POST attempts; "
                                      "default unlimited")
+    p.add_argument("--allow-post-path", action="append", default=[], metavar="PATH",
+                   help="allow POSTs only to paths ending in PATH (whole "
+                        "segments, ignoring query strings; repeatable)")
     p.add_argument("--ambient-key", default=None,
                    help="override ambient key for masking (tests); "
                         "empty/omitted reads WIRETAP_AMBIENT_KEY, then "
@@ -1802,7 +1818,8 @@ def main(argv=None) -> int:
             return 2
         route_map = parsed
     serve(a.port, a.upstream, a.capture, ambient, raw_sse=a.raw_sse,
-          max_forwarded_posts=a.max_forwarded_posts, route_map=route_map)
+          max_forwarded_posts=a.max_forwarded_posts, route_map=route_map,
+          allowed_post_paths=tuple(a.allow_post_path))
     return 0
 
 

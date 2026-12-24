@@ -8763,10 +8763,11 @@ class SweepExitStatusTest(unittest.TestCase):
     def test_planted_hit_sets_the_exit_code_and_the_persisted_verdict(self):
         tmp = tempfile.mkdtemp(prefix="rt-t3-exit-")
         self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
-        self.assertEqual(run.run_verdict_code(bad=0, sweep_hits=1), 1,
+        code = run.run_verdict_code(bad=0, sweep_hits=1)
+        self.assertEqual(code, 1,
                          "a run that leaks a credential may not exit 0")
         run.persist_run_verdict(tmp, self._rows("PASS"), sweep_hits=1,
-                               code=1)
+                                code=code)
         path = os.path.join(tmp, "run-verdict.json")
         doc = json.load(open(path))
         self.assertEqual(set(doc), self.VERDICT_KEYS,
@@ -8798,10 +8799,13 @@ class SweepExitStatusTest(unittest.TestCase):
                          "the leak is in the report file, which the run-dir "
                          "pass already sees only because both live here")
         self.assertGreaterEqual(rep_hits, 1)
-        run.persist_run_verdict(out, self._rows("PASS"),
-                                sweep_hits=run_dir_hits + rep_hits, code=1)
+        hits = run_dir_hits + rep_hits
+        code = run.run_verdict_code(bad=0, sweep_hits=hits)
+        self.assertNotEqual(code, 0)
+        run.persist_run_verdict(out, self._rows("PASS"), sweep_hits=hits, code=code)
         doc = json.load(open(os.path.join(out, "run-verdict.json")))
         self.assertEqual(set(doc), self.VERDICT_KEYS)
+        self.assertEqual(doc["exit_code"], code)
         self.assertGreater(doc["sweep_hits"], 0,
                            "a verdict written at write_report time would "
                            "record 0 for exactly the --daemon caller that "
@@ -11730,7 +11734,7 @@ class ToolSubprocessHomeE2ETest(unittest.TestCase):
     environment, so the test would be vacuous — the non-vacuity leg below is
     therefore asserted BEFORE the findings are collected."""
 
-    def _run_case_with_probe(self):
+    def _run_case_with_probe(self, allow_always_approve=False):
         """`run_case` with F-A′ active, the plants installed, and F-D′'s record.
 
         Returns (row, launches, record) where `record` is the json object the fake
@@ -11751,6 +11755,7 @@ class ToolSubprocessHomeE2ETest(unittest.TestCase):
                                       tool_probe_record=record)
         launches = _spy_binary_launches(self, fake_bin)
         args, _out = _t2_case_args(tmp, live, fake_bin)
+        args.allow_always_approve = allow_always_approve
         case = {"id": "RT-H2U2-H2", "title": "tool subprocess home",
                 "driver": "headless", "model": "row-h2u2",
                 "steps": [{"op": "turn", "prompt": "ping"}],
@@ -11834,6 +11839,12 @@ class ToolSubprocessHomeE2ETest(unittest.TestCase):
             "a tool subprocess reached the runner HOME or did not land on the "
             "scratch user home; failing cells: %s" % ";".join(violations))
 
+    def test_explicit_headless_approval_keeps_home_hermetic(self):
+        _, launches, _ = self._run_case_with_probe(allow_always_approve=True)
+        self.assertEqual(len(launches), 1)
+        self.assertEqual(launches[0]["argv"].count("--always-approve"), 1)
+        self.assertTrue(launches[0]["home_is_scratch"])
+
     def test_both_launch_sites_carry_the_home_pin(self):
         """T-8 (I-2 at both sites): the headless launch that T-7's case took, and
         the ACP launch, each hand the binary a `HOME` equal to the scratch user
@@ -11847,6 +11858,7 @@ class ToolSubprocessHomeE2ETest(unittest.TestCase):
         self.assertEqual(len(launches), 1,
                          "one headless launch of the binary is expected, got %d"
                          % len(launches))
+        self.assertEqual(launches[0]["argv"].count("--always-approve"), 0)
         acp = self._acp_launch()
         violations = []
         for label, launch in (("headless", launches[0]), ("acp", acp)):
