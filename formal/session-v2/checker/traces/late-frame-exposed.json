@@ -1,10 +1,16 @@
 {
   "model": "JournalAtomicity",
   "events": [
-    {"op": "lease", "gen": 1, "crc": 101, "prev_gen": 0, "prev_end_seq": 0, "prev_end_crc32c": 0},
-    {"op": "frame", "gen": 1, "seq": 2, "crc": 102},
-    {"op": "lease", "gen": 2, "crc": 203, "prev_gen": 1, "prev_end_seq": 2, "prev_end_crc32c": 102},
-    {"op": "frame", "gen": 1, "seq": 3, "crc": 103},
+    {"op": "reserve", "gen": 1, "writer_uuid": "u1"},
+    {"op": "lease", "gen": 1, "writer_uuid": "u1", "crc": 101, "computed_crc": 101, "cut": null},
+    {"op": "frame", "gen": 1, "writer_uuid": "u1", "seq": 2, "crc": 102, "computed_crc": 102, "out_of_band": false,
+     "body": {"kind": "TxBatch", "entry_id": 1, "parent_entry_id": 0, "model": "m1", "effort": "high", "ordinals": [], "loads": ["tool1"], "overlays": ["mask1"]}},
+    {"op": "crash", "gen": 1, "fenced": true},
+    {"op": "reserve", "gen": 2, "writer_uuid": "u2"},
+    {"op": "lease", "gen": 2, "writer_uuid": "u2", "crc": 203, "computed_crc": 203,
+     "cut": {"prev_gen": 1, "prev_writer_uuid": "u1", "accepted_through_seq": 2, "accepted_through_in_band_seq": 2, "accepted_tail_crc32c": 102}},
+    {"op": "frame", "gen": 1, "writer_uuid": "u1", "seq": 3, "crc": 103, "computed_crc": 103, "out_of_band": false,
+     "body": {"kind": "TxBatch", "entry_id": 2, "parent_entry_id": 1, "model": "m2", "effort": "low", "ordinals": [], "loads": ["tool2"], "overlays": ["mask2"]}},
     {"op": "read", "frames": [[1, 1, 101], [1, 2, 102], [1, 3, 103], [2, 3, 203]]}
   ]
 }

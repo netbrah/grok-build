@@ -1,0 +1,40 @@
+{
+  "model": "BindingReplay",
+  "events": [
+    {"op": "reject", "block_hash": "a1", "attempt": 1, "head": 7,
+     "target_affinity": {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}},
+    {"op": "retry", "http": 200, "overlays": []},
+    {"op": "terminal", "outcome": "response.completed", "attempt": 1, "head": 7,
+     "target_affinity": {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []},
+     "overlays": [
+       ["a1", {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}]
+     ]},
+    {"op": "reject", "block_hash": "a2", "attempt": 2, "head": 7,
+     "target_affinity": {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}},
+    {"op": "retry", "http": 200,
+     "overlays": [
+       ["a1", {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}]
+     ]},
+    {"op": "terminal", "outcome": "response.completed", "attempt": 2, "head": 7,
+     "target_affinity": {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []},
+     "overlays": [
+       ["a1", {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}],
+       ["a2", {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}]
+     ]},
+    {"op": "reject", "block_hash": "a3", "attempt": 3, "head": 7,
+     "target_affinity": {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}},
+    {"op": "retry", "http": 200,
+     "overlays": [
+       ["a1", {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}],
+       ["a2", {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}]
+     ]},
+    {"op": "terminal", "outcome": "eof", "attempt": 3, "head": 7,
+     "target_affinity": {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []},
+     "overlays": [
+       ["a1", {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}],
+       ["a2", {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}]
+     ]},
+    {"op": "project", "original": ["a1", "a2", "a3"], "sent": ["a3"],
+     "target_affinity": {"provider_id": "Anthropic", "wire": "Messages", "endpoint_origin": "direct", "wire_model_id": "Sonnet", "account_scope": "team", "enc_affinity_pin": "key1", "responses_framing": "standard", "thinking_enabled": true, "replay_affecting_betas": []}}
+  ]
+}

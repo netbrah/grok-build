@@ -9,12 +9,14 @@ FileEditToolProfile(p) == IF p = "codex" THEN {"apply_patch"} ELSE {"Create", "E
 Registry == <<"A", "B">>
 Members(s) == {s[i] : i \in DOMAIN s}
 
-VARIABLES profile, target, live, refused, history, loaded, fallback, compacted, async, late
+VARIABLES profile, target, live, refused, history, aliases, loaded, fallback, compacted, async, late
 route == <<profile, target, live, refused>>
+completed == <<history, aliases>>
 Init ==
     /\ profile \in Profiles /\ target \in Wires
     /\ live = FileEditToolProfile(profile) /\ refused = FALSE
     /\ history = <<>> /\ loaded = <<>> /\ fallback = FALSE /\ compacted = FALSE
+    /\ aliases = [wire \in Wires |-> <<>>]
     /\ async \in {"exec", "notify"} /\ late = FALSE
 
 \* On a switch, keep all completed calls. Turn 1 starts before the first
@@ -27,45 +29,87 @@ Switch ==
         /\ target' = IF refused' THEN target ELSE wire
     /\ live' = IF Mutant = "M_TSP_InheritOldProfile" /\ history # <<>>
                THEN FileEditToolProfile(history[1].source) ELSE FileEditToolProfile(profile')
-    /\ UNCHANGED <<history, loaded, fallback, compacted, async, late>>
+    /\ UNCHANGED <<completed, loaded, fallback, compacted, async, late>>
 Load ==
     /\ \E name \in Members(Registry) \ Members(loaded) : loaded' = Append(loaded, name)
-    /\ UNCHANGED <<route, history, fallback, compacted, async, late>>
+    /\ UNCHANGED <<route, completed, fallback, compacted, async, late>>
 Compact ==
     /\ history # <<>> /\ ~compacted /\ compacted' = TRUE
-    /\ UNCHANGED <<route, history, loaded, fallback, async, late>>
+    /\ UNCHANGED <<route, completed, loaded, fallback, async, late>>
 Reject422 ==
     /\ target = "Responses" /\ profile = "codex" /\ ~fallback
     /\ fallback' = TRUE
-    /\ UNCHANGED <<route, history, loaded, compacted, async, late>>
+    /\ UNCHANGED <<route, completed, loaded, compacted, async, late>>
 Intervene ==
     /\ ~late /\ late' = TRUE
-    /\ UNCHANGED <<route, history, loaded, fallback, compacted, async>>
+    /\ UNCHANGED <<route, completed, loaded, fallback, compacted, async>>
 
-\* Equivalence classes for wire IDs. Only the stem identifies the call.
-\* A length and an alphabet witness stand for the bytes of that stem.
-Stem(i) == [serial |-> i, length |-> <<450, 64, 7>>[i],
-            alphabet |-> IF i = 3 THEN {"a", "."} ELSE {"a", "_", "7"}]
-Composite(i, item) == [call_id |-> Stem(i), item_id |-> item]
+\* Symbols are the characters outside ASCII letters and digits. Identical
+\* spellings have identical values, even across generated and provider IDs.
+Id(text, n, symbols) == [text |-> text, length |-> n, symbols |-> symbols]
+Run(n) == Id("alnum", n, {})
+Alias(n) == Id(<<"c-1", "c-2", "c-3">>[n], 3, {"-"})
+Dotted == Id("a.b", 3, {"."})
+LiteralPipe == Id("a|b", 3, {"|"})
+Examples == {<<Run(41), Run(40), Run(450)>>,
+             <<Run(65), Run(64), Run(64)>>,
+             <<Dotted, Alias(1), LiteralPipe>>}
+
+\* Only a composite from Responses carries an item half. A raw ID can
+\* contain a literal pipe even though it too has a syntactic left half.
+Encoded(id, item) ==
+    IF id = Dotted
+    THEN [source |-> "Responses", composite |-> TRUE, left |-> id,
+          literal |-> Id(IF item THEN "a.b|i" ELSE "a.b|j", 5, {".", "|"})]
+    ELSE [source |-> "Chat", composite |-> FALSE, literal |-> id,
+          left |-> IF id = LiteralPipe THEN Run(1) ELSE id]
+ProviderId(value) ==
+    IF (value.source = "Responses" /\ value.composite) \/ Mutant = "M_TSP_SplitOpaqueId"
+    THEN value.left ELSE value.literal
+
+Legal(id, wire) ==
+    wire = "Responses" \/
+    (id.length \in 1..(IF wire = "Chat" THEN 40 ELSE 64) /\ id.symbols \subseteq {"-", "_"})
+Keep(id, wire) ==
+    \/ Legal(id, wire)
+    \/ wire = "Messages" /\ Mutant = "M_TSP_KeepIllegalId"
+    \/ wire = "Chat" /\ id.length = 41 /\ Mutant = "M_TSP_Chat41"
+    \/ wire = "GenerateContent" /\ id.length = 65 /\ Mutant = "M_TSP_GenerateContent65"
+    \/ wire = "Interactions" /\ id.length = 65 /\ Mutant = "M_TSP_Interactions65"
+    \/ id = Dotted /\ Mutant = "M_TSP_KeepPunctuation"
+
+\* Allocate in call-instance order. The faulty two-pass allocator reserves
+\* later raw IDs up front and so renames a previously emitted alias.
+Fresh(used) ==
+    Alias(CHOOSE k \in 1..3 : Alias(k) \notin used /\ \A j \in 1..(k-1) : Alias(j) \in used)
+RECURSIVE Allocate(_, _, _)
+Allocate(raw, n, wire) ==
+    IF n = 0 THEN <<>>
+    ELSE LET prior == Allocate(raw, n-1, wire)
+             used == Members(prior)
+             reserved == IF Mutant = "M_TSP_PrefixAliasDrift"
+                         THEN {raw[i] : i \in (n+1)..Len(raw)} ELSE {}
+             reuse == Mutant = "M_TSP_ReuseProviderId" /\ raw[n] \in Members(SubSeq(raw, 1, n-1))
+             next == IF Keep(raw[n], wire) /\ (raw[n] \notin used \/ reuse)
+                     THEN raw[n] ELSE Fresh(used \cup reserved)
+         IN Append(prior, next)
+Project(items, wire) ==
+    Allocate([i \in DOMAIN items |-> ProviderId(items[i].call)], Len(items), wire)
+
 Complete ==
     /\ Len(history) < 3
-    /\ \E name \in live :
-        LET i == Len(history) + 1
-            call == [source |-> profile, name |-> name, call |-> Composite(i, "item"),
-                     result |-> Composite(i, "other"), is_error |-> i # 2,
-                     tool_deps |-> IF i = 1 THEN {"A"} ELSE {"B"}, mixed |-> i = 2]
-        IN history' = Append(history, call)
+    /\ \E name \in live, ids \in Examples :
+        /\ IF history = <<>> THEN TRUE ELSE ids[1] = history[1].provider_id
+        /\ LET i == Len(history) + 1
+               key == << <<1, 0>>, <<1, 1>>, <<2, 0>> >>[i]
+               call == [source |-> profile, name |-> name, instance |-> key,
+                        provider_id |-> ids[i], call |-> Encoded(ids[i], TRUE),
+                        result |-> Encoded(ids[i], FALSE), is_error |-> i # 2,
+                        tool_deps |-> IF i = 1 THEN {"A"} ELSE {"B"}, mixed |-> i = 2]
+           IN history' = Append(history, call)
+    /\ aliases' = [wire \in Wires |-> Project(history', wire)]
     /\ UNCHANGED <<route, loaded, fallback, compacted, async, late>>
 Next == Switch \/ Load \/ Reject422 \/ Intervene \/ Complete \/ Compact
-
-Legal(id) ==
-    id.length \in 1..64 /\ id.alphabet \subseteq {"a", "_", "7", "-", "c"}
-Normalize(composite) ==
-    LET id == composite.call_id
-    IN IF composite.item_id = "other" /\ Mutant = "M_TSP_MatchItemHalf"
-       THEN [id EXCEPT !.serial = 0]
-       ELSE IF target # "Messages" \/ Legal(id) \/ Mutant = "M_TSP_KeepIllegalId" THEN id
-       ELSE [serial |-> id.serial, length |-> 3, alphabet |-> {"c", "-"}]
 
 Kind(name) ==
     IF name = "apply_patch" /\ target = "Responses" /\
@@ -103,14 +147,16 @@ Discovery(item) ==
     ELSE CASE Tier = 1 -> "tool_search_output"
            [] Tier = 2 /\ ~item.mixed -> "tool_reference"
            [] OTHER -> "text"
-Pair(item) ==
-    [name |-> item.name, args |-> Encode(item.name),
-     call_id |-> Normalize(item.call), result_id |-> Normalize(item.result),
-     image |-> ImageSlot(item.is_error), discovery |-> Discovery(item)]
+Pair(item, id) ==
+    LET result == IF Mutant = "M_TSP_MatchItemHalf" THEN item.result.literal
+                  ELSE ProviderId(item.result)
+    IN [name |-> item.name, args |-> Encode(item.name), instance |-> item.instance,
+        call_id |-> id, result_id |-> IF result = ProviderId(item.call) THEN id ELSE result,
+        image |-> ImageSlot(item.is_error), discovery |-> Discovery(item)]
 Accepted ==
     IF Mutant = "M_TSP_DropForeignPair"
     THEN SelectSeq(history, LAMBDA item : item.source = profile) ELSE history
-Pairs == [i \in DOMAIN Accepted |-> Pair(Accepted[i])]
+Pairs == [i \in DOMAIN Accepted |-> Pair(Accepted[i], aliases[target][i])]
 
 \* A strict wire gets one close before the intervening user. Each later
 \* output carries its original call identity without opening a new pair.
@@ -130,12 +176,18 @@ HistoricalForeignToolProfileReplaysCleanly ==
     /\ ~refused /\ Len(Pairs) = Len(history)
     /\ \A i \in DOMAIN history :
         /\ Pairs[i].name = history[i].name
-        /\ Pairs[i].call_id.serial = history[i].call.call_id.serial
+        /\ Pairs[i].instance = history[i].instance
 LiveToolProfileIndependentOfHistory ==
     live = IF profile = "codex" THEN {"apply_patch"} ELSE {"Create", "Edit"}
 ToolCallIdConformsToTargetRegex ==
-    target = "Messages" =>
-        \A i \in DOMAIN Pairs : Legal(Pairs[i].call_id) /\ Legal(Pairs[i].result_id)
+    \A i \in DOMAIN Pairs : Legal(Pairs[i].call_id, target) /\ Legal(Pairs[i].result_id, target)
+ToolCallIdSourceProvenance ==
+    \A i \in DOMAIN history :
+        /\ ProviderId(history[i].call) = history[i].provider_id
+        /\ ProviderId(history[i].result) = history[i].provider_id
+ToolCallAliasPrefixStable ==
+    \A k \in 1..(Len(history)-1) :
+        SubSeq(aliases[target], 1, k) = Project(SubSeq(history, 1, k), target)
 ToolCallResultBijection ==
     \A i \in DOMAIN Pairs :
         /\ Pairs[i].call_id = Pairs[i].result_id

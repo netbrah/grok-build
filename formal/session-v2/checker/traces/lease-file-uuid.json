@@ -1,0 +1,7 @@
+{
+  "model": "JournalAtomicity",
+  "events": [
+    {"op": "reserve", "gen": 1, "writer_uuid": "u1"},
+    {"op": "lease", "gen": 1, "writer_uuid": "other", "crc": 101, "computed_crc": 101, "cut": null}
+  ]
+}
