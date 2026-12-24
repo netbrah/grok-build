@@ -162,8 +162,9 @@ pub fn patch_responses_request(
         // None (no menu / legacy row — T4). Sub-ultra efforts are
         // untouched on every family (T5).
         let wire = ultra_wire_effort.unwrap_or(ReasoningEffort::Max);
-        ensure_reasoning_object(request_body);
-        request_body["reasoning"]["effort"] = Value::String(wire.as_str().to_owned());
+        if let Some(reasoning) = ensure_reasoning_object(request_body) {
+            reasoning.insert("effort".to_owned(), Value::String(wire.as_str().to_owned()));
+        }
     }
 
     // AXIS 2 (R-UNIFIED-ITEM): one item, every family, every effort —
@@ -221,9 +222,9 @@ fn patch_codex_responses_request(
     if matches!(
         local_effort,
         Some(ReasoningEffort::Max | ReasoningEffort::Ultra)
-    ) {
-        ensure_reasoning_object(request_body);
-        request_body["reasoning"]["effort"] = Value::String("max".to_owned());
+    ) && let Some(reasoning) = ensure_reasoning_object(request_body)
+    {
+        reasoning.insert("effort".to_owned(), Value::String("max".to_owned()));
     }
 }
 
@@ -277,9 +278,8 @@ pub enum DAnchorState {
 /// (see `MultiAgentModeAnchor::prefix_sha`).
 fn prefix_fingerprint(input: &[Value], position: usize) -> [u8; 32] {
     let mut hasher = sha2::Sha256::new();
-    hasher.update(
-        serde_json::to_vec(&input[..position]).expect("input prefix serializes to JSON"),
-    );
+    let prefix = input.get(..position).unwrap_or(input);
+    hasher.update(serde_json::to_vec(prefix).expect("input prefix serializes to JSON"));
     hasher.finalize().into()
 }
 
@@ -430,10 +430,20 @@ pub fn project_strict_responses_input(body: &mut Value, strict_dialect: bool) {
 }
 
 /// Ensure a `reasoning` object exists on the request body.
-fn ensure_reasoning_object(request_body: &mut Value) {
-    if request_body.get("reasoning").is_none() {
-        request_body["reasoning"] = serde_json::json!({});
+fn ensure_reasoning_object(
+    request_body: &mut Value,
+) -> Option<&mut serde_json::Map<String, Value>> {
+    if request_body.is_null() {
+        *request_body = Value::Object(serde_json::Map::new());
     }
+    let reasoning = request_body
+        .as_object_mut()?
+        .entry("reasoning")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if reasoning.is_null() {
+        *reasoning = Value::Object(serde_json::Map::new());
+    }
+    reasoning.as_object_mut()
 }
 
 /// Whether a developer input item carries the multi_agent_mode marker.
@@ -1391,9 +1401,9 @@ mod tests {
         if matches!(
             effort,
             Some(ReasoningEffort::Max | ReasoningEffort::Ultra)
-        ) {
-            ensure_reasoning_object(body);
-            body["reasoning"]["effort"] = Value::String("max".to_owned());
+        ) && let Some(reasoning) = ensure_reasoning_object(body)
+        {
+            reasoning.insert("effort".to_owned(), Value::String("max".to_owned()));
         }
         let mode_text = if effort == Some(ReasoningEffort::Ultra) {
             PROACTIVE_MULTI_AGENT_MODE_TEXT

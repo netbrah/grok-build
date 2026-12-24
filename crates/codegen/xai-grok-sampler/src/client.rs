@@ -166,7 +166,7 @@ fn diagnostic_key_may_match(raw: &[u8], keys: &[&str]) -> bool {
                 remaining = rest;
                 match escape {
                     b'u' => {
-                        let Some(digits) = remaining.get(..4) else {
+                        let Some((digits, rest)) = remaining.split_at_checked(4) else {
                             return true;
                         };
                         let mut code = 0_u16;
@@ -176,7 +176,7 @@ fn diagnostic_key_may_match(raw: &[u8], keys: &[&str]) -> bool {
                             };
                             code = (code << 4) | value as u16;
                         }
-                        remaining = &remaining[4..];
+                        remaining = rest;
                         if code > 0x7f {
                             return false;
                         }
@@ -247,7 +247,7 @@ impl DiagnosticSpanScanner<'_> {
                         }
                         b'}' | b']' => {
                             let next = depth.checked_sub(1).ok_or("unbalanced_container")?;
-                            if closes[next] != *byte {
+                            if closes.get(next) != Some(byte) {
                                 return Err("unbalanced_container");
                             }
                             depth = next;
@@ -1726,7 +1726,12 @@ impl<'a> RawInputReplacementRebase<'a> {
             })
             .collect::<Result<Vec<_>>>()?;
         for (replacement, index) in replacements.iter().zip(mapped_indices) {
-            input[index] = replacement.value.clone();
+            let slot = input
+                .get_mut(index)
+                .ok_or(SamplingError::InvalidConfiguration(
+                    "raw input replacement mapped index is invalid",
+                ))?;
+            *slot = replacement.value.clone();
         }
         Ok(())
     }
@@ -3807,11 +3812,15 @@ impl SamplingClient {
             &mut request_body,
             self.defaults.strict_responses_input,
         );
-        if request_body
-            .get("tool_choice")
-            .is_none_or(serde_json::Value::is_null)
+        if let Some(obj) = request_body.as_object_mut()
+            && obj
+                .get("tool_choice")
+                .is_none_or(serde_json::Value::is_null)
         {
-            request_body["tool_choice"] = serde_json::Value::String("auto".to_owned());
+            obj.insert(
+                "tool_choice".to_owned(),
+                serde_json::Value::String("auto".to_owned()),
+            );
         }
         retain_codex_remote_compaction_v2_request_fields(&mut request_body)?;
         let input = request_body

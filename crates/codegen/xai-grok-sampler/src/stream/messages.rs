@@ -490,8 +490,10 @@ pub(crate) fn stream_messages_tracked<'a>(
                             "name": name,
                             "input": input,
                         });
-                        if let Some(caller) = caller {
-                            raw["caller"] = serde_json::json!(caller);
+                        if let Some(caller) = caller
+                            && let Some(obj) = raw.as_object_mut()
+                        {
+                            obj.insert("caller".to_owned(), serde_json::json!(caller));
                         }
                         blocks.insert(
                             index,
@@ -831,14 +833,14 @@ pub(crate) fn stream_messages_tracked<'a>(
                                     {
                                         let input_str =
                                             authoritative_args.unwrap_or(args_acc);
-                                        if !input_str.is_empty() {
-                                            if let Ok(v) =
+                                        if !input_str.is_empty()
+                                            && let Ok(v) =
                                                 serde_json::from_str::<serde_json::Value>(
                                                     &input_str,
                                                 )
-                                            {
-                                                raw["input"] = v;
-                                            }
+                                            && let Some(obj) = raw.as_object_mut()
+                                        {
+                                            obj.insert("input".to_owned(), v);
                                         }
                                     }
                                     if let Ok(item) = ToolSearchItem::from_wire(raw) {
