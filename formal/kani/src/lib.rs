@@ -178,12 +178,13 @@ mod session_kernel {
     #![forbid(unsafe_code)]
 
     use xai_grok_session_kernel::{
-        chain::{handover_valid, retract_cursor, sealed_prefix_len},
+        chain::{advance_in_band, handover_valid, retract_cursor, sealed_prefix_len},
         compaction::carry_cut,
-        frame::{BranchHeadMoved, Seal},
+        frame::{BranchHeadMoved, FrameClass, SegmentCutRef},
     };
 
     #[kani::proof]
+    #[kani::unwind(18)] // Includes the 16-byte writer UUID comparison.
     fn sealed_chain_fold_kani() {
         let first = u64::from(kani::any::<u8>());
         let end = u64::from(kani::any::<u8>());
@@ -198,27 +199,57 @@ mod session_kernel {
         assert!(count > 0 && count <= physical);
         assert_eq!(first + count as u64, end + 1);
 
-        let actual = Seal {
+        let classes: [bool; 6] = kani::any();
+        let mut in_band = 0;
+        let mut out_of_band = 0;
+        for i in 0..count {
+            let class = if i > 0 && classes[i] {
+                out_of_band += 1;
+                FrameClass::OutOfBand
+            } else {
+                FrameClass::InBand
+            };
+            in_band = advance_in_band(in_band, class).unwrap();
+        }
+        assert_eq!(in_band + out_of_band, count as u64);
+
+        let actual = SegmentCutRef {
             prev_gen: 1,
-            prev_end_seq: end,
-            prev_end_crc32c: kani::any(),
+            prev_writer_uuid: kani::any(),
+            accepted_through_seq: end,
+            accepted_through_in_band_seq: in_band,
+            accepted_tail_crc32c: kani::any(),
         };
-        let seal = Seal {
+        let seal = SegmentCutRef {
             prev_gen: kani::any(),
-            prev_end_seq: kani::any(),
-            prev_end_crc32c: kani::any(),
+            prev_writer_uuid: kani::any(),
+            accepted_through_seq: kani::any(),
+            accepted_through_in_band_seq: kani::any(),
+            accepted_tail_crc32c: kani::any(),
         };
         let valid = handover_valid(2, end + 1, seal, actual);
         assert_eq!(
             valid,
             seal.prev_gen == 1
-                && seal.prev_end_seq == end
-                && seal.prev_end_crc32c == actual.prev_end_crc32c
+                && seal.prev_writer_uuid == actual.prev_writer_uuid
+                && seal.accepted_through_seq == end
+                && seal.accepted_through_in_band_seq == in_band
+                && seal.accepted_tail_crc32c == actual.accepted_tail_crc32c
         );
-        assert!(!handover_valid(3, end + 1, seal, actual));
+        assert!(!handover_valid(1, end + 1, seal, actual));
         assert!(!handover_valid(2, end, seal, actual));
+
+        // EmptyIntermediateLeaseGen: g3 can seal g1 only if g2 has no header.
+        let sparse = handover_valid(3, end + 1, seal, actual);
+        assert_eq!(sparse, valid);
+        let populated = SegmentCutRef {
+            prev_gen: 2,
+            ..actual
+        };
+        assert!(!handover_valid(3, end + 1, actual, populated));
         kani::cover!(valid && count < physical);
-        kani::cover!(!valid && seal.prev_end_crc32c != actual.prev_end_crc32c);
+        kani::cover!(sparse && first == 1 && out_of_band > 0 && count + 2 <= physical);
+        kani::cover!(!valid && seal.accepted_tail_crc32c != actual.accepted_tail_crc32c);
     }
 
     #[kani::proof]

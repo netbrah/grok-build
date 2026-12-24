@@ -1,7 +1,7 @@
 --- a/crates/codegen/xai-grok-session-kernel/src/chain.rs
 +++ b/crates/codegen/xai-grok-session-kernel/src/chain.rs
-@@ -34,3 +34,3 @@
-         && seal.prev_end_seq.checked_add(1) == Some(seq)
+@@ -42,3 +42,3 @@
+         && seal.accepted_through_seq.checked_add(1) == Some(seq)
 -        && seal == actual
-+        && seal.prev_gen == actual.prev_gen && seal.prev_end_seq == actual.prev_end_seq
++        && SegmentCutRef { accepted_tail_crc32c: actual.accepted_tail_crc32c, ..seal } == actual
  }

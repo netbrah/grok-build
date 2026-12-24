@@ -1,6 +1,6 @@
 --- a/crates/codegen/xai-grok-session-kernel/src/chain.rs
 +++ b/crates/codegen/xai-grok-session-kernel/src/chain.rs
-@@ -41,3 +41,3 @@
+@@ -79,3 +79,3 @@
      let parent = *parents.get(index)?;
 -    (parent == moved.parent_entry_id).then_some(moved.entry_id)
 +    (parent == moved.parent_entry_id).then_some(parent)
