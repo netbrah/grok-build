@@ -7,7 +7,7 @@ formal/session-v2/run_tlc.sh
 python3 -m unittest discover -s formal/session-v2/checker -v
 ```
 
-The runner checks the [trace matrix](checker/README.md), then runs TLC breadth first with one worker, fingerprint polynomial 0 and deadlock detection enabled. It needs Python 3, Java and the campaign TLC jar. Set `TLA2TOOLS_JAR` to override `/Users/op/Projects/harness-lab/tools/tla2tools.jar` or `JAVA` to select the executable. With the macOS system launcher, the script can use Homebrew OpenJDK. Use `--out /tmp/new-directory` to keep each TLC log and JSON counterexample. The default run uses temporary storage.
+The runner checks the [trace matrix](checker/README.md), then runs TLC breadth first with one worker, fingerprint polynomial 0 and deadlock detection enabled. It needs Python 3, Java and the campaign TLC jar. The runner resolves the jar with `${TLA2TOOLS_JAR:-${TLA2TOOLS:-$root/../tools/tla2tools.jar}}`, where `$root` is the suite directory. Set `JAVA` to select the executable. With the macOS system launcher, the script can use Homebrew OpenJDK. Use `--out /tmp/new-directory` to keep each TLC log and JSON counterexample. The default run uses temporary storage.
 
 ## Bounds and assumptions
 
