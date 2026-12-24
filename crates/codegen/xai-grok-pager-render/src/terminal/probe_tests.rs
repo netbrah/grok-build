@@ -145,7 +145,11 @@ fn terminator_must_fit_the_tail() {
     );
 }
 
+// Darwin poll/write can set bit 0x10000 (O_EVTONLY / non-settable via F_SETFL) on socketpairs.
+#[cfg(target_os = "macos")]
 const SETTABLE_STATUS_FLAGS: libc::c_int = libc::O_NONBLOCK | libc::O_APPEND | libc::O_ASYNC;
+#[cfg(not(target_os = "macos"))]
+const SETTABLE_STATUS_FLAGS: libc::c_int = !0;
 
 #[test]
 fn write_all_until_delivers_and_restores_flags() {
