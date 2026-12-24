@@ -61,12 +61,29 @@ impl Payload {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Seal {
+pub struct SegmentCutRef {
     pub prev_gen: u64,
-    pub prev_end_seq: u64,
-    pub prev_end_crc32c: u32,
+    pub prev_writer_uuid: [u8; 16],
+    /// Physical sequence, including out-of-band writes.
+    pub accepted_through_seq: u64,
+    /// Cumulative count of accepted in-band frames across generations.
+    pub accepted_through_in_band_seq: u64,
+    pub accepted_tail_crc32c: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseAcquired {
+    pub writer_uuid: [u8; 16],
+    pub prev_cut: Option<SegmentCutRef>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FrameClass {
+    InBand,
+    OutOfBand,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -180,7 +197,7 @@ pub enum ParkReason {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", deny_unknown_fields)]
 pub enum JournalEntryKind {
-    LeaseAcquired(Seal),
+    LeaseAcquired(LeaseAcquired),
     LeaseReleased,
     BindingRegistered(ReplayAffinity),
     TurnOpened,
@@ -213,6 +230,7 @@ pub enum JournalEntryKind {
 struct Envelope {
     r#gen: u64,
     seq: u64,
+    class: FrameClass,
     #[serde(skip_serializing_if = "Option::is_none")]
     prev_seg_end_crc32c: Option<u32>,
     entry: JournalEntryKind,
@@ -243,9 +261,19 @@ pub struct Frame {
 
 impl Frame {
     pub fn new(generation: u64, seq: u64, entry: JournalEntryKind) -> Result<Self, FrameError> {
+        Self::with_class(generation, seq, FrameClass::InBand, entry)
+    }
+
+    pub fn with_class(
+        generation: u64,
+        seq: u64,
+        class: FrameClass,
+        entry: JournalEntryKind,
+    ) -> Result<Self, FrameError> {
         Self::build(Envelope {
             r#gen: generation,
             seq,
+            class,
             prev_seg_end_crc32c: None,
             entry,
         })
@@ -254,6 +282,23 @@ impl Frame {
     fn build(mut body: Envelope) -> Result<Self, FrameError> {
         if body.r#gen == 0 || body.seq == 0 {
             return Err(FrameError::CorruptFrame);
+        }
+        if body.class == FrameClass::OutOfBand {
+            use JournalEntryKind::*;
+            match &body.entry {
+                StepIntended { .. }
+                | StepAttemptStarted
+                | StepProgressCheckpointed
+                | StepOutputRecorded
+                | StepParked { .. }
+                | SignalDelivered
+                | StepResumed
+                | StepCancelRequested
+                | StepDraining
+                | StepSettled { .. }
+                | StateDocUpdated => {}
+                _ => return Err(FrameError::CorruptFrame),
+            }
         }
         match &body.entry {
             JournalEntryKind::TxBatch(batch)
@@ -300,27 +345,48 @@ impl Frame {
         if line.len() > SEGMENT_LIMIT {
             return Err(TooLarge);
         }
-        if !line.ends_with(b"\n") {
-            return Err(if line.contains(&b'\n') {
+        let complete = line.strip_suffix(b"\n");
+        let bytes = complete.unwrap_or(line);
+        if bytes.contains(&b'\n') {
+            return Err(CorruptFrame);
+        }
+        for (i, &byte) in bytes.iter().take(HEADER).enumerate() {
+            let valid = match i {
+                0..=2 => byte == b"v2 "[i],
+                11 | 20 => byte == b' ',
+                _ => byte.is_ascii_hexdigit(),
+            };
+            if !valid {
+                return Err(CorruptFrame);
+            }
+        }
+        if bytes.len() < HEADER {
+            return Err(if complete.is_some() {
                 CorruptFrame
             } else {
                 TornTail
             });
         }
-        if line.len() <= HEADER || !line.starts_with(b"v2 ") || line[11] != b' ' || line[20] != b' '
-        {
-            return Err(CorruptFrame);
-        }
         let hex = |field: &[u8]| {
             let digits = std::str::from_utf8(field).map_err(|_| CorruptFrame)?;
             u32::from_str_radix(digits, 16).map_err(|_| CorruptFrame)
         };
-        let json = &line[HEADER..line.len() - 1];
-        if hex(&line[3..11])? as usize != json.len() || json.contains(&b'\n') {
+        let json = &bytes[HEADER..];
+        let len = hex(&bytes[3..11])? as usize;
+        if complete.is_none() && json.len() < len {
+            if len >= SEGMENT_LIMIT - HEADER {
+                return Err(TooLarge);
+            }
+            return Err(TornTail);
+        }
+        if len != json.len() {
             return Err(CorruptFrame);
         }
-        if hex(&line[12..20])? != CRC32C.checksum(json) {
+        if hex(&bytes[12..20])? != CRC32C.checksum(json) {
             return Err(ChecksumMismatch);
+        }
+        if complete.is_none() {
+            return Err(TornTail);
         }
         let frame = Self::build(serde_json::from_slice(json).map_err(|_| CorruptFrame)?)?;
         if frame.encode() != line {
@@ -349,13 +415,27 @@ impl Frame {
         &self.body.entry
     }
 
-    pub fn seal(&self) -> Seal {
-        Seal {
-            prev_gen: self.generation(),
-            prev_end_seq: self.seq(),
-            prev_end_crc32c: self.crc32c,
+    pub fn class(&self) -> FrameClass {
+        self.body.class
+    }
+}
+
+/// An empty segment or interrupted first write contributes no generation.
+/// A complete bad line must never make an orphan look like an empty lease.
+pub fn decode_segment(generation: u64, bytes: &[u8]) -> Result<Vec<Frame>, FrameError> {
+    if bytes.len() > SEGMENT_LIMIT {
+        return Err(FrameError::TooLarge);
+    }
+    let mut frames = Vec::new();
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        match Frame::decode(line) {
+            Ok(frame) if frame.generation() == generation => frames.push(frame),
+            Ok(_) => return Err(FrameError::CorruptFrame),
+            Err(FrameError::TornTail) => break,
+            Err(error) => return Err(error),
         }
     }
+    Ok(frames)
 }
 
 /// A fresh cursor starts each generation. Only the first frame after a roll links segments.
@@ -370,13 +450,7 @@ impl SegmentCursor {
         (self.used + frame.unlinked_len > SEGMENT_LIMIT).then_some(self.last_crc32c)
     }
 
-    pub fn append(
-        &mut self,
-        generation: u64,
-        seq: u64,
-        entry: JournalEntryKind,
-    ) -> Result<Frame, FrameError> {
-        let mut frame = Frame::new(generation, seq, entry)?;
+    pub fn append(&mut self, mut frame: Frame) -> Result<Frame, FrameError> {
         if let Some(link) = self.link(&frame) {
             frame.body.prev_seg_end_crc32c = Some(link);
             frame = Frame::build(frame.body)?;
@@ -459,7 +533,7 @@ mod tests {
     fn header_covers_exact_json_bytes_with_castagnoli_crc() {
         assert_eq!(CRC32C.checksum(b"123456789"), 0xe306_9283);
         let frame = Frame::new(9, 11, TurnOpened).unwrap();
-        let json = r#"{"gen":9,"seq":11,"entry":{"kind":"TurnOpened"}}"#;
+        let json = r#"{"gen":9,"seq":11,"class":"InBand","entry":{"kind":"TurnOpened"}}"#;
         let expected = format!(
             "v2 {:08x} {:08x} {json}\n",
             json.len(),
@@ -531,10 +605,14 @@ mod tests {
             used: SEGMENT_LIMIT - size,
             last_crc32c: 17,
         };
-        let last = cursor.append(1, 2, TurnOpened).unwrap();
+        let last = cursor
+            .append(Frame::new(1, 2, TurnOpened).unwrap())
+            .unwrap();
         assert_eq!(last.prev_seg_end_crc32c(), None);
         let full = cursor;
-        let next = cursor.append(1, 3, LeaseReleased).unwrap();
+        let next = cursor
+            .append(Frame::new(1, 3, LeaseReleased).unwrap())
+            .unwrap();
         assert_eq!(next.prev_seg_end_crc32c(), Some(last.crc32c()));
         assert_eq!(cursor.used, next.encode().len());
         let mut reader = full;

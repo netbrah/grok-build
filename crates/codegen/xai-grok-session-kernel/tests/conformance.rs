@@ -9,7 +9,7 @@ use xai_grok_session_kernel::{
     affinity::{self, NativeKind, ReplayOverlay, begin_retry},
     chain::fold,
     compaction::{self, CompactionCommitted, Target, carry_cut},
-    frame::{CasBlobRef, Frame, JournalEntryKind as Entry, Seal, TxBatch},
+    frame::{CasBlobRef, Frame, JournalEntryKind as Entry, LeaseAcquired, TxBatch},
     pairing::{CompletedPair, DeferredToolsLoaded, FileEditToolProfile, PatchMode, project_pairs},
 };
 
@@ -43,18 +43,27 @@ fn triple(frame: &Frame) -> Value {
 
 #[test]
 fn journal_atomicity() {
-    let first = Frame::new(1, 1, Entry::LeaseAcquired(Seal::default())).unwrap();
-    let turn = Frame::new(1, 2, Entry::TxBatch(TxBatch::new(1, 0, vec![]))).unwrap();
-    let second = Frame::new(2, 3, Entry::LeaseAcquired(turn.seal())).unwrap();
-    let released = Frame::new(2, 4, Entry::LeaseReleased).unwrap();
-    let third = Frame::new(3, 5, Entry::LeaseAcquired(released.seal())).unwrap();
-    let late = Frame::new(1, 3, Entry::TurnCommitted).unwrap();
-    let late_again = Frame::new(2, 5, Entry::TurnCommitted).unwrap();
-    let bytes: Vec<u8> = [first, turn, second, released, third, late, late_again]
-        .iter()
-        .flat_map(Frame::encode)
-        .copied()
-        .collect();
+    let acquire = |generation: u8, disk: &[Frame]| {
+        let journal = fold(disk).unwrap();
+        let header = LeaseAcquired {
+            writer_uuid: [generation; 16],
+            prev_cut: journal.tail,
+        };
+        Frame::new(
+            generation.into(),
+            journal.frames.len() as u64 + 1,
+            Entry::LeaseAcquired(header),
+        )
+        .unwrap()
+    };
+    let mut disk = vec![acquire(1, &[])];
+    disk.push(Frame::new(1, 2, Entry::TxBatch(TxBatch::new(1, 0, vec![]))).unwrap());
+    disk.push(acquire(2, &disk));
+    disk.push(Frame::new(2, 4, Entry::LeaseReleased).unwrap());
+    disk.push(acquire(3, &disk));
+    disk.push(Frame::new(1, 3, Entry::TurnCommitted).unwrap());
+    disk.push(Frame::new(2, 5, Entry::TurnCommitted).unwrap());
+    let bytes: Vec<u8> = disk.iter().flat_map(Frame::encode).copied().collect();
     let frames: Vec<_> = bytes
         .split_inclusive(|&b| b == b'\n')
         .map(|line| Frame::decode(line).unwrap())
@@ -62,10 +71,11 @@ fn journal_atomicity() {
     let mut events = Vec::new();
     for frame in &frames {
         let event = match frame.entry() {
-            Entry::LeaseAcquired(seal) => json!({
+            Entry::LeaseAcquired(header) => json!({
                 "op": "lease", "gen": frame.generation(), "crc": frame.crc32c(),
-                "prev_gen": seal.prev_gen, "prev_end_seq": seal.prev_end_seq,
-                "prev_end_crc32c": seal.prev_end_crc32c,
+                "prev_gen": header.prev_cut.map_or(0, |cut| cut.prev_gen),
+                "prev_end_seq": header.prev_cut.map_or(0, |cut| cut.accepted_through_seq),
+                "prev_end_crc32c": header.prev_cut.map_or(0, |cut| cut.accepted_tail_crc32c),
             }),
             _ => {
                 json!({"op": "frame", "gen": frame.generation(), "seq": frame.seq(), "crc": frame.crc32c()})

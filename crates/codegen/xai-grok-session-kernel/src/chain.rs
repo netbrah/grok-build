@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use crate::frame::{BranchHeadMoved, Frame, JournalEntryKind, Seal, SegmentCursor};
+use crate::frame::{
+    BranchHeadMoved, Frame, FrameClass, JournalEntryKind, LeaseAcquired, SegmentCursor,
+    SegmentCutRef,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ChainError {
@@ -29,10 +32,45 @@ pub fn sealed_prefix_len(first_seq: u64, physical: usize, end_seq: u64) -> Optio
     Some(index + 1)
 }
 
-pub fn handover_valid(generation: u64, seq: u64, seal: Seal, actual: Seal) -> bool {
-    seal.prev_gen.checked_add(1) == Some(generation)
-        && seal.prev_end_seq.checked_add(1) == Some(seq)
+pub fn handover_valid(
+    generation: u64,
+    seq: u64,
+    seal: SegmentCutRef,
+    actual: SegmentCutRef,
+) -> bool {
+    seal.prev_gen < generation
+        && seal.accepted_through_seq.checked_add(1) == Some(seq)
         && seal == actual
+}
+
+pub fn advance_in_band(watermark: u64, class: FrameClass) -> Option<u64> {
+    watermark.checked_add(u64::from(class == FrameClass::InBand))
+}
+
+fn lease_header(frame: &Frame) -> Result<LeaseAcquired, ChainError> {
+    match frame.entry() {
+        JournalEntryKind::LeaseAcquired(header) => Ok(*header),
+        _ => Err(ChainError::InvalidSeal),
+    }
+}
+
+fn generation_cut(frames: &[&Frame]) -> Result<SegmentCutRef, ChainError> {
+    let last = frames.last().ok_or(ChainError::InvalidSeal)?;
+    let header = lease_header(frames[0])?;
+    let base = header
+        .prev_cut
+        .map_or(0, |cut| cut.accepted_through_in_band_seq);
+    let in_band = frames
+        .iter()
+        .try_fold(base, |mark, frame| advance_in_band(mark, frame.class()))
+        .ok_or(ChainError::InvalidSeal)?;
+    Ok(SegmentCutRef {
+        prev_gen: last.generation(),
+        prev_writer_uuid: header.writer_uuid,
+        accepted_through_seq: last.seq(),
+        accepted_through_in_band_seq: in_band,
+        accepted_tail_crc32c: last.crc32c(),
+    })
 }
 
 /// Entry zero is the root. Moving the cursor never deletes the abandoned path.
@@ -45,6 +83,7 @@ pub fn retract_cursor(parents: &[u64], moved: BranchHeadMoved) -> Option<u64> {
 #[derive(Debug, Eq, PartialEq)]
 pub struct Journal<'a> {
     pub frames: Vec<&'a Frame>,
+    pub tail: Option<SegmentCutRef>,
     pub head: u64,
     /// Indexed by entry ID, including root. A rewind changes only `head`.
     pub parents: Vec<u64>,
@@ -58,26 +97,34 @@ pub fn fold(frames: &[Frame]) -> Result<Journal<'_>, ChainError> {
         disk.entry(frame.generation()).or_default().push(frame);
     }
     let mut generations: Vec<_> = disk.into_values().collect();
+    let tail = generations
+        .last()
+        .map(|frames| generation_cut(frames))
+        .transpose()?;
     for i in (0..generations.len()).rev() {
         let first = generations[i][0];
-        let JournalEntryKind::LeaseAcquired(seal) = first.entry() else {
-            return Err(ChainError::InvalidSeal);
-        };
-        let actual = if i == 0 {
-            Seal::default()
-        } else {
-            let prev = &mut generations[i - 1];
-            let count = sealed_prefix_len(prev[0].seq(), prev.len(), seal.prev_end_seq)
-                .ok_or(ChainError::InvalidSeal)?;
-            prev.truncate(count);
-            prev[count - 1].seal()
-        };
-        if !handover_valid(first.generation(), first.seq(), *seal, actual) {
+        let header = lease_header(first)?;
+        if i == 0 {
+            if header.prev_cut.is_some() || first.seq() != 1 {
+                return Err(ChainError::InvalidSeal);
+            }
+            break;
+        }
+        // Empty leases have no frames. The previous populated generation is
+        // mandatory, even if the cut names an older, otherwise valid prefix.
+        let seal = header.prev_cut.ok_or(ChainError::InvalidSeal)?;
+        let prev = &mut generations[i - 1];
+        let count = sealed_prefix_len(prev[0].seq(), prev.len(), seal.accepted_through_seq)
+            .ok_or(ChainError::InvalidSeal)?;
+        prev.truncate(count);
+        let actual = generation_cut(prev)?;
+        if !handover_valid(first.generation(), first.seq(), seal, actual) {
             return Err(ChainError::InvalidSeal);
         }
     }
 
     let mut journal = Journal {
+        tail,
         frames: Vec::new(),
         head: 0,
         parents: vec![0],
@@ -127,8 +174,12 @@ mod tests {
     use crate::frame::{INLINE_LIMIT, Payload, SEGMENT_LIMIT, TxBatch};
     use JournalEntryKind as Entry;
 
-    fn lease(generation: u64, seq: u64, seal: Seal) -> Frame {
-        Frame::new(generation, seq, Entry::LeaseAcquired(seal)).unwrap()
+    fn lease(generation: u64, seq: u64, prev_cut: Option<SegmentCutRef>) -> Frame {
+        let header = LeaseAcquired {
+            writer_uuid: [generation as u8; 16],
+            prev_cut,
+        };
+        Frame::new(generation, seq, Entry::LeaseAcquired(header)).unwrap()
     }
 
     fn batch(seq: u64, id: u64, parent: u64) -> Frame {
@@ -150,7 +201,7 @@ mod tests {
     #[test]
     fn rewinds_retain_siblings_and_new_turns_must_extend_the_active_head() {
         let mut disk = vec![
-            lease(1, 1, Seal::default()),
+            lease(1, 1, None),
             batch(2, 1, 0),
             batch(3, 2, 1),
             rewind(4, 1, 0),
@@ -174,62 +225,149 @@ mod tests {
 
     #[test]
     fn each_seal_component_and_the_original_genesis_are_required() {
-        let first = lease(1, 1, Seal::default());
+        let first = lease(1, 1, None);
         let last = batch(2, 1, 0);
-        let seal = last.seal();
-        for next in [
-            lease(
-                2,
-                3,
-                Seal {
-                    prev_gen: 0,
-                    ..seal
-                },
-            ),
-            lease(
-                2,
-                3,
-                Seal {
-                    prev_end_seq: 1,
-                    ..seal
-                },
-            ),
-            lease(
-                2,
-                3,
-                Seal {
-                    prev_end_crc32c: seal.prev_end_crc32c ^ 1,
-                    ..seal
-                },
-            ),
-            lease(2, 4, seal),
-            lease(3, 3, seal),
+        let seal = fold(&[first.clone(), last.clone()]).unwrap().tail.unwrap();
+        for damaged in [
+            SegmentCutRef {
+                prev_gen: 0,
+                ..seal
+            },
+            SegmentCutRef {
+                prev_writer_uuid: [9; 16],
+                ..seal
+            },
+            SegmentCutRef {
+                accepted_through_seq: 1,
+                ..seal
+            },
+            SegmentCutRef {
+                accepted_through_in_band_seq: 1,
+                ..seal
+            },
+            SegmentCutRef {
+                accepted_tail_crc32c: seal.accepted_tail_crc32c ^ 1,
+                ..seal
+            },
         ] {
+            assert_eq!(
+                fold(&[first.clone(), last.clone(), lease(3, 3, Some(damaged))]),
+                Err(ChainError::InvalidSeal)
+            );
+        }
+        for next in [lease(2, 4, Some(seal)), lease(2, 3, None)] {
             assert_eq!(
                 fold(&[first.clone(), last.clone(), next]),
                 Err(ChainError::InvalidSeal)
             );
         }
-        assert_eq!(fold(&[lease(2, 3, seal)]), Err(ChainError::InvalidSeal));
         assert_eq!(
-            fold(&[first, lease(2, 3, seal)]),
+            fold(&[lease(2, 3, Some(seal))]),
+            Err(ChainError::InvalidSeal)
+        );
+        assert_eq!(
+            fold(&[first, lease(2, 3, Some(seal))]),
             Err(ChainError::InvalidSeal)
         );
         assert_eq!(sealed_prefix_len(0, usize::MAX, u64::MAX), None);
-        assert!(!handover_valid(
-            1,
-            1,
-            Seal {
-                prev_end_seq: u64::MAX,
-                ..seal
-            },
-            seal
-        ));
+        let full = SegmentCutRef {
+            accepted_through_seq: u64::MAX,
+            ..seal
+        };
+        assert!(!handover_valid(2, 0, full, full));
+    }
+
+    #[test]
+    fn empty_intermediate_lease_gen_skips_only_empty_or_torn_headers() {
+        use crate::frame::{FrameError, decode_segment};
+
+        let first = lease(1, 1, None);
+        let cut = fold(std::slice::from_ref(&first)).unwrap().tail;
+        let second = lease(2, 2, cut);
+        let third = lease(3, 2, cut);
+        let line = second.encode();
+        for end in 0..line.len() {
+            let mut disk = vec![first.clone()];
+            disk.extend(decode_segment(2, &line[..end]).unwrap());
+            disk.extend(decode_segment(3, third.encode()).unwrap());
+            let journal = fold(&disk).unwrap();
+            assert_eq!(journal.frames, [&first, &third]);
+            assert_eq!(journal.tail.unwrap().prev_gen, 3);
+        }
+
+        let mut broken = line.to_vec();
+        broken[line.len() - 2] ^= 1;
+        assert_eq!(
+            decode_segment(2, &broken),
+            Err(FrameError::ChecksumMismatch)
+        );
+        assert_eq!(
+            decode_segment(2, third.encode()),
+            Err(FrameError::CorruptFrame)
+        );
+        assert_eq!(
+            decode_segment(2, &broken[..line.len() - 1]),
+            Err(FrameError::ChecksumMismatch)
+        );
+        assert_eq!(
+            decode_segment(2, b"bad header"),
+            Err(FrameError::CorruptFrame)
+        );
+        for orphan in [second, Frame::new(2, 2, Entry::TurnOpened).unwrap()] {
+            assert_eq!(
+                fold(&[first.clone(), orphan, third.clone()]),
+                Err(ChainError::InvalidSeal)
+            );
+        }
+    }
+
+    #[test]
+    fn physical_cut_keeps_out_of_band_tail_and_discards_both_delayed_classes() {
+        let progress = |seq| {
+            Frame::with_class(
+                1,
+                seq,
+                FrameClass::OutOfBand,
+                Entry::StepProgressCheckpointed,
+            )
+            .unwrap()
+        };
+        let mut disk = vec![lease(1, 1, None), batch(2, 1, 0), progress(3)];
+        let cut = fold(&disk).unwrap().tail.unwrap();
+        assert_eq!(
+            cut,
+            SegmentCutRef {
+                prev_gen: 1,
+                prev_writer_uuid: [1; 16],
+                accepted_through_seq: 3,
+                accepted_through_in_band_seq: 2,
+                accepted_tail_crc32c: disk[2].crc32c(),
+            }
+        );
+        disk.extend([progress(4), lease(3, 4, Some(cut)), batch(5, 2, 1)]);
+        let journal = fold(&disk).unwrap();
+        assert_eq!(journal.head, 1);
+        assert_eq!(journal.frames, [&disk[0], &disk[1], &disk[2], &disk[4]]);
+        let next = journal.tail.unwrap();
+        assert_eq!(next.accepted_through_seq, 4);
+        assert_eq!(next.accepted_through_in_band_seq, 3);
+        disk.push(lease(4, 5, Some(next)));
+        assert_eq!(fold(&disk).unwrap().frames.len(), 5);
+        disk[4] = lease(
+            3,
+            4,
+            Some(SegmentCutRef {
+                accepted_through_in_band_seq: 3,
+                ..cut
+            }),
+        );
+        assert_eq!(fold(&disk), Err(ChainError::InvalidSeal));
+        assert!(Frame::with_class(1, 2, FrameClass::OutOfBand, Entry::LeaseReleased).is_err());
     }
 
     #[test]
     fn reject_partial_turns_gaps_duplicate_headers_and_writes_after_release() {
-        let first = lease(1, 1, Seal::default());
+        let first = lease(1, 1, None);
         for record in [Entry::TurnCommitted, Entry::TurnClosed] {
             assert_eq!(
                 fold(&[first.clone(), Frame::new(1, 2, record).unwrap()]),
@@ -246,7 +384,7 @@ mod tests {
             Err(ChainError::InvalidSequence)
         );
         assert_eq!(
-            fold(&[first, lease(1, 2, Seal::default())]),
+            fold(&[first, lease(1, 2, None)]),
             Err(ChainError::InvalidSequence)
         );
     }
@@ -254,16 +392,14 @@ mod tests {
     #[test]
     fn roll_at_sixteen_mib_then_seal_and_ignore_delayed_turns() {
         let mut cursor = SegmentCursor::default();
-        let mut disk = vec![
-            cursor
-                .append(1, 1, Entry::LeaseAcquired(Seal::default()))
-                .unwrap(),
-        ];
+        let mut disk = vec![cursor.append(lease(1, 1, None)).unwrap()];
         let payload = Payload::new(&[0xff; INLINE_LIMIT]);
         let mut bytes = disk[0].encode().len();
         for id in 1..=256 {
             let batch = TxBatch::new(id, id - 1, vec![payload.clone()]);
-            let frame = cursor.append(1, id + 1, Entry::TxBatch(batch)).unwrap();
+            let frame = cursor
+                .append(Frame::new(1, id + 1, Entry::TxBatch(batch)).unwrap())
+                .unwrap();
             let linked = frame.prev_seg_end_crc32c();
             if bytes + frame.encode().len() > SEGMENT_LIMIT {
                 assert_eq!(linked, Some(disk.last().unwrap().crc32c()));
@@ -277,12 +413,16 @@ mod tests {
             }
         }
         assert!(bytes > SEGMENT_LIMIT);
-        let end = disk.last().unwrap().seal();
-        let next = lease(2, end.prev_end_seq + 1, end);
-        disk.push(batch(next.seq(), end.prev_end_seq, end.prev_end_seq - 1));
+        let end = fold(&disk).unwrap().tail.unwrap();
+        let next = lease(2, end.accepted_through_seq + 1, Some(end));
+        disk.push(batch(
+            next.seq(),
+            end.accepted_through_seq,
+            end.accepted_through_seq - 1,
+        ));
         disk.push(next);
         let journal = fold(&disk).unwrap();
-        assert_eq!(journal.head, end.prev_end_seq - 1);
+        assert_eq!(journal.head, end.accepted_through_seq - 1);
         assert_eq!(journal.frames.len() + 1, disk.len());
         assert_eq!(journal.frames.last().unwrap().generation(), 2);
         let rolled = disk
@@ -290,7 +430,7 @@ mod tests {
             .find(|f| f.prev_seg_end_crc32c().is_some())
             .unwrap();
         *rolled = Frame::new(1, rolled.seq(), rolled.entry().clone()).unwrap();
-        disk.truncate(end.prev_end_seq as usize);
+        disk.truncate(end.accepted_through_seq as usize);
         assert_eq!(fold(&disk), Err(ChainError::InvalidSegment));
     }
 }
