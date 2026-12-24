@@ -2,6 +2,7 @@
 
 [workspace]
 resolver = "2"
+exclude = ["crates/codegen/xai-grok-session-kernel/fuzz"]
 members = [
     "crates/build/xai-proto-build",
     "crates/codegen/ptyctl",
@@ -63,6 +64,7 @@ members = [
     "crates/codegen/xai-grok-sandbox",
     "crates/codegen/xai-grok-secrets",
     "crates/codegen/xai-grok-session-events",
+    "crates/codegen/xai-grok-session-kernel",
     "crates/codegen/xai-grok-session-search",
     "crates/codegen/xai-grok-shared",
     "crates/codegen/xai-grok-shell",
@@ -149,6 +151,7 @@ clap = { version = "4", features = ["derive", "env"] }
 clap_complete = { version = "4" }
 colored_json = "5"
 core-foundation = "0.10"
+crc = "3.3"
 crc32fast = "1.4"
 criterion = "0.6"
 crossbeam = "0.8"
@@ -230,6 +233,7 @@ portable-pty = "0.9"
 pprof = "0.15"
 pretty_assertions = "1"
 prometheus = { version = "0.14", features = ["process"] }
+proptest = { version = "=1.10.0", default-features = false, features = ["std"] }
 prost = "0.14"
 prost-build = "0.14"
 prost-reflect = "0.16"
