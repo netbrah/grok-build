@@ -7,7 +7,7 @@
   "tier": "full",
   "driver": "acp",
   "model": "gpt-5.6-sol",
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+  "cwd": "${GROK_REDTEAM_ROOT}",
   "wire": "responses",
   "disabled": true,
   "reason": "UNPROVEN — PROP-3 gate (B1): send_user_message_async absent from this binary (0 hits, parity-audit-10 §2.3; re-derive @dec6b27 at unblock). Row exits UNPROVEN (gate state), not guessed.",

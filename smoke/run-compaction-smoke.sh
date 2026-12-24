@@ -18,7 +18,8 @@ set -u
 cd "${0:A:h}/.."
 BIN=${BIN:-./target/release/grok-responses}
 TIMEOUT=${TIMEOUT:-180}
-PROXY=${GROK_L2_PROXY_BASE_URL:-https://llm-proxy-api.ai.eng.redacted.invalid.com/v1}
+UPSTREAM=${GROK_UPSTREAM_URL:-https://api.example.invalid}
+PROXY=${GROK_L2_PROXY_BASE_URL:-${UPSTREAM%/}/v1}
 OUT=${OUT:-/tmp/grok-p21-acceptance}
 [ -x "$BIN" ] || { echo "binary missing: $BIN (cargo build -p xai-grok-pager-bin)" >&2; exit 2; }
 [ -n "${CODEX_LLM_PROXY_KEY:-}" ] || { echo "CODEX_LLM_PROXY_KEY not set (required)" >&2; exit 2; }

@@ -2,7 +2,7 @@ test_absolute_passthrough (__main__.BinResolutionTest.test_absolute_passthrough)
 test_relative_resolves_against_repo_root (__main__.BinResolutionTest.test_relative_resolves_against_repo_root) ... ok
 test_seal_stable_sha_and_runbook_copy (__main__.CampaignTest.test_seal_stable_sha_and_runbook_copy) ... ok
 test_summary_outcome_stability (__main__.CampaignTest.test_summary_outcome_stability) ... ok
-test_validate_rejections (__main__.CampaignTest.test_validate_rejections) ... /Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run.py:2652: ResourceWarning: unclosed file <_io.TextIOWrapper name='/var/folders/42/_lc4qb6d2wnd1x82w43h05nm0000gp/T/rt-a1r-cl3fxwdl/c1/ca/verdict.json' mode='r' encoding='UTF-8'>
+test_validate_rejections (__main__.CampaignTest.test_validate_rejections) ... /tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run.py:2652: ResourceWarning: unclosed file <_io.TextIOWrapper name='/var/folders/42/_lc4qb6d2wnd1x82w43h05nm0000gp/T/rt-a1r-cl3fxwdl/c1/ca/verdict.json' mode='r' encoding='UTF-8'>
   v = json.load(open(p))
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
 ok
@@ -14,16 +14,16 @@ test_validator_rejects_broken_case (__main__.CaseContractTest.test_validator_rej
 The validator must actually fail on contract violations ... ok
 test_popen_cwd_is_case_cwd (__main__.CaseCwdTest.test_popen_cwd_is_case_cwd) ... [21:51:40]   RT-C1: wiretap on :55160 capture=rt-c1/wire
 [21:51:40]   RT-C1: PASS in 0.5s calls=0
-/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py:2180: ResourceWarning: unclosed file <_io.BufferedReader name=7>
+/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py:2180: ResourceWarning: unclosed file <_io.BufferedReader name=7>
   row = _run_case_once(case, args, budget, run_dir, attempt)
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
-/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py:2180: ResourceWarning: unclosed file <_io.BufferedReader name=4>
+/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py:2180: ResourceWarning: unclosed file <_io.BufferedReader name=4>
   row = _run_case_once(case, args, budget, run_dir, attempt)
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
-/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run.py:2340: ResourceWarning: unclosed file <_io.TextIOWrapper name='/var/folders/42/_lc4qb6d2wnd1x82w43h05nm0000gp/T/rt-c1-ydy_mfzh/recorded-cwd.txt' mode='r' encoding='UTF-8'>
+/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run.py:2340: ResourceWarning: unclosed file <_io.TextIOWrapper name='/var/folders/42/_lc4qb6d2wnd1x82w43h05nm0000gp/T/rt-c1-ydy_mfzh/recorded-cwd.txt' mode='r' encoding='UTF-8'>
   recorded = open(rec).read().strip()
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
-/Users/redacted.invalid/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/unittest/case.py:704: ResourceWarning: unclosed <socket.socket fd=3, family=2, type=1, proto=0, laddr=('127.0.0.1', 55159)>
+/tmp/test-home/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/unittest/case.py:704: ResourceWarning: unclosed <socket.socket fd=3, family=2, type=1, proto=0, laddr=('127.0.0.1', 55159)>
   function, args, kwargs = self._cleanups.pop()
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
 ok
@@ -31,7 +31,7 @@ test_relative_cwd_blocked (__main__.CaseCwdTest.test_relative_cwd_blocked)
 A legacy case with a NON-absolute cwd fail-closes to ... [21:51:40]   RT-C1R -> BLOCKED (case cwd 'relative/path' must be an absolute path (G4))
 [21:51:40]   RT-C1R: BLOCKED in 0.0s calls=0
 [21:51:40]   RT-C1R: no env retry (no retry.on_status declared)
-/Users/redacted.invalid/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/unittest/case.py:704: ResourceWarning: unclosed <socket.socket fd=3, family=2, type=1, proto=0, laddr=('127.0.0.1', 55171)>
+/tmp/test-home/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/unittest/case.py:704: ResourceWarning: unclosed <socket.socket fd=3, family=2, type=1, proto=0, laddr=('127.0.0.1', 55171)>
   function, args, kwargs = self._cleanups.pop()
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
 ok
@@ -68,11 +68,11 @@ test_new_rule_violations_named (__main__.NewCaseGateTest.test_new_rule_violation
 test_slim_pass_new_gate (__main__.NewCaseGateTest.test_slim_pass_new_gate) ... ok
 test_citable_pass_not_downgraded (__main__.NoEvidenceTest.test_citable_pass_not_downgraded) ... ok
 test_uncitable_pass_downgraded (__main__.NoEvidenceTest.test_uncitable_pass_downgraded) ... ok
-test_no_watch_present (__main__.NoWatchTest.test_no_watch_present) ... /Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run.py:2413: ResourceWarning: unclosed file <_io.TextIOWrapper name='/var/folders/42/_lc4qb6d2wnd1x82w43h05nm0000gp/T/rt-c2-wvvzeg02/root/home/config.toml' mode='r' encoding='UTF-8'>
+test_no_watch_present (__main__.NoWatchTest.test_no_watch_present) ... /tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run.py:2413: ResourceWarning: unclosed file <_io.TextIOWrapper name='/var/folders/42/_lc4qb6d2wnd1x82w43h05nm0000gp/T/rt-c2-wvvzeg02/root/home/config.toml' mode='r' encoding='UTF-8'>
   cfg = open(os.path.join(home.home, "config.toml")).read()
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
 ok
-test_not_removable_by_case_patch (__main__.NoWatchTest.test_not_removable_by_case_patch) ... /Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run.py:2428: ResourceWarning: unclosed file <_io.TextIOWrapper name='/var/folders/42/_lc4qb6d2wnd1x82w43h05nm0000gp/T/rt-c2p-ascj_2jk/root/home/config.toml' mode='r' encoding='UTF-8'>
+test_not_removable_by_case_patch (__main__.NoWatchTest.test_not_removable_by_case_patch) ... /tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run.py:2428: ResourceWarning: unclosed file <_io.TextIOWrapper name='/var/folders/42/_lc4qb6d2wnd1x82w43h05nm0000gp/T/rt-c2p-ascj_2jk/root/home/config.toml' mode='r' encoding='UTF-8'>
   cfg = open(os.path.join(home.home, "config.toml")).read()
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
 ok
@@ -95,7 +95,7 @@ Catalog change (model gone on recheck) = FAIL, no retry — ... [21:51:41]   RT-
 [21:51:41]   RT-R1-GONE -> FAIL (turn exit=1)
 [21:51:41]   RT-R1-GONE: FAIL in 0.5s calls=1
 [21:51:41]   RT-R1-GONE: no env retry (model 'm-x' gone on recheck (catalog change, not an env flap))
-/Users/redacted.invalid/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/unittest/case.py:704: ResourceWarning: unclosed <socket.socket fd=3, family=2, type=1, proto=0, laddr=('127.0.0.1', 55179)>
+/tmp/test-home/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/unittest/case.py:704: ResourceWarning: unclosed <socket.socket fd=3, family=2, type=1, proto=0, laddr=('127.0.0.1', 55179)>
   function, args, kwargs = self._cleanups.pop()
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
 ok
@@ -105,13 +105,13 @@ test_flap_retries_to_pass_flaky (__main__.RetryLoopTest.test_flap_retries_to_pas
 [21:51:42]   RT-R1-LOOP: env retry 2/1 after 7.777s backoff (env flap: last status 404 in on_status [404, 502, 503]; model 'm-x' still in catalog)
 [21:51:42]   RT-R1-LOOP: wiretap on :59498 capture=rt-r1-loop/wire
 [21:51:42]   RT-R1-LOOP: PASS in 0.3s calls=1
-/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py:2201: ResourceWarning: unclosed file <_io.BufferedReader name=7>
+/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py:2201: ResourceWarning: unclosed file <_io.BufferedReader name=7>
   row = _run_case_once(case, args, budget, run_dir, attempt)
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
-/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py:2201: ResourceWarning: unclosed file <_io.BufferedReader name=4>
+/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py:2201: ResourceWarning: unclosed file <_io.BufferedReader name=4>
   row = _run_case_once(case, args, budget, run_dir, attempt)
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
-/Users/redacted.invalid/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/unittest/case.py:704: ResourceWarning: unclosed <socket.socket fd=3, family=2, type=1, proto=0, laddr=('127.0.0.1', 55192)>
+/tmp/test-home/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/unittest/case.py:704: ResourceWarning: unclosed <socket.socket fd=3, family=2, type=1, proto=0, laddr=('127.0.0.1', 55192)>
   function, args, kwargs = self._cleanups.pop()
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
 ok
@@ -147,7 +147,7 @@ FAIL: test_all_case_files_validate (__main__.CaseContractTest.test_all_case_file
 0 regressions over the full existing case set (the campaign's
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run.py", line 725, in test_all_case_files_validate
+  File "/tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run.py", line 725, in test_all_case_files_validate
     self.assertEqual(
     ~~~~~~~~~~~~~~~~^
         failures, {},

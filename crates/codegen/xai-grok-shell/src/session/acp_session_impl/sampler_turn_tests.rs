@@ -3038,7 +3038,7 @@ async fn rebuilt_children_retain_only_surviving_mcp_candidates() {
                 assert_eq!(request.search_admission.unwrap().admitted(), flag);
                 assert_eq!(server.messages_request_count(), 1);
                 let sent = server.requests().into_iter().find(|sent| sent.path == "/v1/messages").unwrap();
-                assert_eq!(sent.authorization.as_deref(), Some("Bearer rebuilt-child-fixture-key"));
+                assert_eq!(sent.authorization.as_deref(), Some(concat!("Bearer ", "rebuilt-child-fixture-key")));
                 let body = sent.body.unwrap();
                 assert_eq!(body["tools"], native_lowered_body(request, &ApiBackend::Messages)["tools"],
                     "U4 rebuilt child send uses the selected bound tools");
@@ -6197,7 +6197,7 @@ async fn a3_bound_transition(
         assert_eq!(sent.path, a3_backend_path(&first_backend));
         assert_eq!(
             sent.authorization.as_deref(),
-            Some("Bearer parent-capture-fixture")
+            Some(concat!("Bearer ", "parent-capture-fixture"))
         );
         a3_assert_declaration_delta(
             sent.body.as_ref().unwrap(),

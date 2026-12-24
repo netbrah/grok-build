@@ -18,10 +18,23 @@ VERSIONS = {'schema_version': 'hp8r-manifest/1', 'corpus_version': 'hp8r-corpus/
 READERS = {'local': 1, 'ordered': 1, 'origin': 1, 'projection': 1, 'ledger': 1, 'migration': 1}
 SOURCE_CLASSES = ('screened-provider-capture', 'harness-authored-output', 'synthetic-mutation')
 VERDICTS = ('PASS', 'FAIL', 'BLOCKED', 'UNVERIFIED')
-APPROVED_ROOTS = (Path('/Users/redacted.invalid/hts-native-declaration-evidence'),
-    Path('/Users/redacted.invalid/Projects/upstream/grok/plans/harness/hosted-tool-search/captures'),
-    Path('/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/report'),
-    Path('/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/wstream/report'))
+SMOKE = Path(__file__).resolve().parents[2]
+SOURCE_ROOTS = {
+    '${HP8R_EVIDENCE_ROOT}': Path(os.environ.get('HP8R_EVIDENCE_ROOT') or
+                                  Path.home() / 'hts-native-declaration-evidence'),
+    '${HP8R_CAPTURE_ROOT}': Path(os.environ.get('HP8R_CAPTURE_ROOT') or
+                                 Path.home() / 'grok-plans/harness/hosted-tool-search/captures'),
+    '${REDTEAM_REPORT}': SMOKE / 'redteam/report',
+    '${WSTREAM_REPORT}': SMOKE / 'wstream/report',
+}
+APPROVED_ROOTS = tuple(SOURCE_ROOTS.values())
+
+
+def source_path(value):
+    prefix, _, relative = value.partition('/')
+    if prefix in SOURCE_ROOTS:
+        return SOURCE_ROOTS[prefix] / relative
+    return Path(value)
 
 
 class ReceiptError(ValueError):
@@ -86,7 +99,7 @@ def validate_capture_binding(manifest):
           and bool(binding['field_classifications']), 'capture-corpus-binding')
     for position, item in enumerate([binding, *binding['field_classifications']]):
         check(isinstance(item, dict) and isinstance(item.get('path'), str) and isinstance(item.get('sha256'), str), 'capture-corpus-binding')
-        path = Path(item['path'])
+        path = source_path(item['path'])
         check(path.is_absolute() and any(path.resolve().is_relative_to(root) for root in APPROVED_ROOTS)
               and not any(part in ('.grok', 'home', 'auth', 'config') for part in path.parts), 'capture-corpus-path')
         check(path.is_file() and not path.is_symlink() and path.stat().st_size <= 32 * 1024 * 1024, 'capture-corpus-file')
@@ -140,7 +153,7 @@ def validate_corpus(manifest, root):
                 facts['call_id_presence'] = ['null' if block.get('call_id', True) is None else 'other' for block in blocks]
         check(sha(raw) == source['sha256'], 'source-hash')
         check(facts == source['facts'], 'source-facts')
-        original = Path(source['source_path'])
+        original = source_path(source['source_path'])
         check(original.is_absolute() and any(original.resolve().is_relative_to(base) for base in APPROVED_ROOTS), 'source-root')
         check(not any(part in ('.grok', 'home', 'auth', 'config') for part in original.parts), 'source-root')
         check(original.is_file() and original.stat().st_size <= MAX_BODY, 'source-original')
@@ -162,7 +175,7 @@ def validate_corpus(manifest, root):
     check(isinstance(bank, list) and bool(bank), 'bank-inventory')
     for item in bank:
         check(item.get('used_as_product_coverage') is False and item.get('source_class') == 'screened-provider-capture', 'bank-credit')
-        path = Path(item['source_path'])
+        path = source_path(item['source_path'])
         check(path.is_absolute() and any(path.resolve().is_relative_to(base) for base in APPROVED_ROOTS)
               and not any(part in ('.grok', 'home', 'auth', 'config') for part in path.parts), 'bank-root')
         if item.get('status') != 'screened-historical-only':

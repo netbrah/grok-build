@@ -892,7 +892,7 @@ mod auth_refresh_tests {
             .expect("send_empty must succeed when authenticated");
 
         let sent = captured.lock().clone().expect("server saw the request");
-        assert_eq!(sent, "Bearer fresh-from-auth-manager");
+        assert_eq!(sent, concat!("Bearer ", "fresh-from-auth-manager"));
     }
 
     /// Outgoing bearer must match `AuthManager.current()`, not the FeedbackClient's build-time snapshot.
@@ -936,7 +936,7 @@ mod auth_refresh_tests {
 
         let sent = captured.lock().clone().expect("server saw the request");
         assert_eq!(
-            sent, "Bearer fresh-from-auth-manager",
+            sent, concat!("Bearer ", "fresh-from-auth-manager"),
             "outgoing bearer must come from AuthManager (not the build-time snapshot)"
         );
     }

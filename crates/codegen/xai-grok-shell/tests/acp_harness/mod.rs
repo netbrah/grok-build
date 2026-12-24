@@ -664,7 +664,7 @@ where
     }
 
     let proxy_base = std::env::var("GROK_L2_PROXY_BASE_URL")
-        .unwrap_or_else(|_| "https://llm-proxy-api.ai.eng.redacted.invalid.com/v1".to_owned());
+        .unwrap_or_else(|_| "https://api.example.invalid/v1".to_owned());
     let grok_home = shared_live_grok_home();
     let workdir = tempfile::TempDir::new().expect("workdir");
     // Written once per process (the home is process-shared; ENV_LOCK serializes

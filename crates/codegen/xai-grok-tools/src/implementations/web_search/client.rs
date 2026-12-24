@@ -1146,7 +1146,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/responses"))
-            .and(header("Authorization", "Bearer static-key-from-config"))
+            .and(header("Authorization", concat!("Bearer ", "static-key-from-config")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "resp_test",
                 "object": "response",
@@ -1201,7 +1201,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/responses"))
-            .and(header("Authorization", "Bearer fresh-key-from-provider"))
+            .and(header("Authorization", concat!("Bearer ", "fresh-key-from-provider")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": "resp_test",
                 "object": "response",

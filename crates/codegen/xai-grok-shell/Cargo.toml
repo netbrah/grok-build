@@ -9,7 +9,7 @@ default = []
 dhat-heap = ["dep:dhat"]
 # ZC-APEX-FEATURE-1 (apex-ayl.127): APEX zero-config deploy defaults.
 # OFF by default; stock/dogfood builds stay byte-identical in behavior.
-# Under this feature the built-in defaults ship the redacted.invalid LLM proxy
+# Under this feature the built-in defaults ship the deployment LLM proxy
 # (cli-chat-proxy base repoint), `remote_fetch = false`, and the
 # `[endpoints] default_env_key` built-in
 # `["CODEX_LLM_PROXY_KEY", "APEX_LLM_PROXY_KEY"]`, so a bare binary with

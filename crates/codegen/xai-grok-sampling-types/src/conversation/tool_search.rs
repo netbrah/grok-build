@@ -19,7 +19,7 @@
 //! form 4 resolves against neither of the first two.
 //!
 //! 1. Campaign artifacts, deliberately OUTSIDE this repository, under the corpus
-//!    root `/Users/redacted.invalid/Projects/upstream/grok/plans/harness/hosted-tool-search/`:
+//!    root `grok-plans/harness/hosted-tool-search/`:
 //!    `captures/…`, `ratchet-capture/…` and a root script such as
 //!    `probe_wire_grounding.py` resolve against that root; a bare `fixtures/…`
 //!    resolves against its `ratchet-capture/` subdirectory (that is where the
@@ -48,7 +48,7 @@
 //! 4. One file sits outside both of those roots: the campaign's operating-rules
 //!    file, cited as `grok-build-responses/Agents.md`, which lives in a SIBLING
 //!    worktree at
-//!    `/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/Agents.md` — not in
+//!    `Agents.md` — not in
 //!    this checkout and not under the corpus root. A cite to it names the section and
 //!    restates the part of that rule this code actually depends on — the cite is a
 //!    pointer for a reader, not a transcription — because this crate cannot depend on
@@ -5722,7 +5722,7 @@ mod tests {
         // The strip-list must still be able to see the field it is not told
         // about: losing `created_by` here would turn T15's strip pass into a
         // silent no-op and leave the 400 in place.
-        raw["created_by"] = json!("user:redacted.invalid");
+        raw["created_by"] = json!("user:test-user");
         let with_author = item(raw.clone());
         let reread: ToolSearchItem =
             serde_json::from_str(&serde_json::to_string(&with_author).unwrap()).unwrap();

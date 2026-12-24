@@ -9,7 +9,7 @@ test_empty_filtered_set_fails_closed (__main__.GoldenSelectionTest.test_empty_fi
 test_nth_zero_newest_last_zero_oldest (__main__.GoldenSelectionTest.test_nth_zero_newest_last_zero_oldest) ... ok
 test_session_scope_excludes_foreign_capture (__main__.GoldenSelectionTest.test_session_scope_excludes_foreign_capture) ... ok
 test_unscoped_where_catches_foreign_capture (__main__.GoldenSelectionTest.test_unscoped_where_catches_foreign_capture) ... ok
-test_capture_corruption_fails_too (__main__.GoldenTeethTest.test_capture_corruption_fails_too) ... /Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py:175: ResourceWarning: unclosed file <_io.TextIOWrapper name='/var/folders/42/_lc4qb6d2wnd1x82w43h05nm0000gp/T/golden-smoke-scratch-09jqoqe0/golden-diff-golden_body.json' mode='r' encoding='UTF-8'>
+test_capture_corruption_fails_too (__main__.GoldenTeethTest.test_capture_corruption_fails_too) ... /tmp/test-home/Projects/upstream/wt/grok-build-responses/smoke/redteam/test_run_golden.py:175: ResourceWarning: unclosed file <_io.TextIOWrapper name='/var/folders/42/_lc4qb6d2wnd1x82w43h05nm0000gp/T/golden-smoke-scratch-09jqoqe0/golden-diff-golden_body.json' mode='r' encoding='UTF-8'>
   diff = json.load(open(os.path.join(
 ResourceWarning: Enable tracemalloc to get the object allocation traceback
 ok

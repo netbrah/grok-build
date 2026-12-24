@@ -3576,7 +3576,7 @@ mod tests {
         let err = SamplingError::Auth {
             message: format!(
                 "Unauthorized (401) from {}/v1/responses: {server_message}",
-                "https://llm-proxy-api.ai.eng.redacted.invalid.com"
+                "https://api.example.invalid"
             ),
             credential: xai_grok_sampling_types::SentCredential::Sent,
         };
@@ -3735,7 +3735,8 @@ mod tests {
         let mut assistant = t::AssistantItem {
             content: "portable answer".into(),
             tool_calls: Vec::new(),
-            model_id: None,
+            // Unowned signed blocks are suppressed before the first send.
+            model_id: Some("test".into()),
             model_fingerprint: None,
             reasoning_effort: None,
         };
