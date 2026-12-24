@@ -162,9 +162,8 @@ pub fn patch_responses_request(
         // None (no menu / legacy row — T4). Sub-ultra efforts are
         // untouched on every family (T5).
         let wire = ultra_wire_effort.unwrap_or(ReasoningEffort::Max);
-        if let Some(reasoning) = ensure_reasoning_object(request_body) {
-            reasoning.insert("effort".to_owned(), Value::String(wire.as_str().to_owned()));
-        }
+        ensure_reasoning_object(request_body)
+            .insert("effort".to_owned(), Value::String(wire.as_str().to_owned()));
     }
 
     // AXIS 2 (R-UNIFIED-ITEM): one item, every family, every effort —
@@ -222,9 +221,9 @@ fn patch_codex_responses_request(
     if matches!(
         local_effort,
         Some(ReasoningEffort::Max | ReasoningEffort::Ultra)
-    ) && let Some(reasoning) = ensure_reasoning_object(request_body)
-    {
-        reasoning.insert("effort".to_owned(), Value::String("max".to_owned()));
+    ) {
+        ensure_reasoning_object(request_body)
+            .insert("effort".to_owned(), Value::String("max".to_owned()));
     }
 }
 
@@ -434,20 +433,21 @@ pub fn project_strict_responses_input(body: &mut Value, strict_dialect: bool) {
 }
 
 /// Ensure a `reasoning` object exists on the request body.
-fn ensure_reasoning_object(
-    request_body: &mut Value,
-) -> Option<&mut serde_json::Map<String, Value>> {
+fn ensure_reasoning_object(request_body: &mut Value) -> &mut serde_json::Map<String, Value> {
     if request_body.is_null() {
         *request_body = Value::Object(serde_json::Map::new());
     }
     let reasoning = request_body
-        .as_object_mut()?
+        .as_object_mut()
+        .expect("responses request body must be a JSON object")
         .entry("reasoning")
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
     if reasoning.is_null() {
         *reasoning = Value::Object(serde_json::Map::new());
     }
-    reasoning.as_object_mut()
+    reasoning
+        .as_object_mut()
+        .expect("responses request reasoning field must be a JSON object")
 }
 
 /// Whether a developer input item carries the multi_agent_mode marker.
@@ -1405,9 +1405,9 @@ mod tests {
         if matches!(
             effort,
             Some(ReasoningEffort::Max | ReasoningEffort::Ultra)
-        ) && let Some(reasoning) = ensure_reasoning_object(body)
-        {
-            reasoning.insert("effort".to_owned(), Value::String("max".to_owned()));
+        ) {
+            ensure_reasoning_object(body)
+                .insert("effort".to_owned(), Value::String("max".to_owned()));
         }
         let mode_text = if effort == Some(ReasoningEffort::Ultra) {
             PROACTIVE_MULTI_AGENT_MODE_TEXT
@@ -1722,6 +1722,101 @@ mod tests {
             format!(
                 "{MULTI_AGENT_MODE_OPEN_TAG}{PROACTIVE_MULTI_AGENT_MODE_TEXT_EXPANDED}{MULTI_AGENT_MODE_CLOSE_TAG}"
             )
+        );
+    }
+
+    #[test]
+    fn patch_responses_request_promotes_missing_null_and_preserves_valid_reasoning() {
+        for (family, ultra_wire, expected_effort) in [
+            (Some("codex"), None, "max"),
+            (Some("qwen"), Some(ReasoningEffort::Xhigh), "xhigh"),
+        ] {
+            let mut missing = serde_json::json!({ "input": [] });
+            patch_responses_request(
+                &mut missing,
+                family,
+                Some(ReasoningEffort::Ultra),
+                false,
+                ultra_wire,
+                &mut DAnchorState::default(),
+            );
+            assert_eq!(
+                missing
+                    .get("reasoning")
+                    .and_then(|r| r.get("effort"))
+                    .and_then(Value::as_str),
+                Some(expected_effort),
+            );
+
+            let mut null_reasoning = serde_json::json!({ "input": [], "reasoning": null });
+            patch_responses_request(
+                &mut null_reasoning,
+                family,
+                Some(ReasoningEffort::Ultra),
+                false,
+                ultra_wire,
+                &mut DAnchorState::default(),
+            );
+            assert_eq!(
+                null_reasoning
+                    .get("reasoning")
+                    .and_then(|r| r.get("effort"))
+                    .and_then(Value::as_str),
+                Some(expected_effort),
+            );
+
+            let mut existing = serde_json::json!({
+                "input": [],
+                "reasoning": { "summary": "auto", "effort": "low" }
+            });
+            patch_responses_request(
+                &mut existing,
+                family,
+                Some(ReasoningEffort::Ultra),
+                false,
+                ultra_wire,
+                &mut DAnchorState::default(),
+            );
+            let reasoning = existing
+                .get("reasoning")
+                .and_then(Value::as_object)
+                .expect("reasoning remains an object");
+            assert_eq!(
+                reasoning.get("effort").and_then(Value::as_str),
+                Some(expected_effort),
+            );
+            assert_eq!(
+                reasoning.get("summary").and_then(Value::as_str),
+                Some("auto"),
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "responses request reasoning field must be a JSON object")]
+    fn patch_responses_request_codex_rejects_wrong_type_reasoning() {
+        let mut body = serde_json::json!({ "input": [], "reasoning": "high" });
+        patch_responses_request(
+            &mut body,
+            Some("codex"),
+            Some(ReasoningEffort::Ultra),
+            false,
+            None,
+            &mut DAnchorState::default(),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "responses request reasoning field must be a JSON object")]
+    fn patch_responses_request_non_codex_rejects_wrong_type_reasoning() {
+        let mut body = serde_json::json!({ "input": [], "reasoning": "high" });
+        patch_responses_request(
+            &mut body,
+            Some("qwen"),
+            Some(ReasoningEffort::Ultra),
+            false,
+            Some(ReasoningEffort::Xhigh),
+            &mut DAnchorState::default(),
         );
     }
 }
