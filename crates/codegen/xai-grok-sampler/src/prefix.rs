@@ -92,10 +92,12 @@ impl WireRequest {
     }
 }
 
+type ComparePrefix = fn(PrefixComparison<'_>) -> bool;
+
 #[derive(Clone, Default)]
 pub(super) struct Delivery {
     check: Option<Freshness>,
-    warm: Option<(u64, fn(PrefixComparison<'_>) -> bool)>,
+    warm: Option<(u64, ComparePrefix)>,
     attempt: Attempt,
 }
 
