@@ -123,7 +123,7 @@ fn rewrite_codex_tool_outputs_to_fit_context_window(
         if xai_chat_state::estimate_conversation_tokens(items) <= input_budget {
             break;
         }
-        let did_rewrite = match &mut items[index] {
+        let did_rewrite = match items.get_mut(index).expect("index from same slice") {
             ConversationItem::ToolResult(output) => {
                 output.content = Arc::<str>::from(CODEX_CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE);
                 output.images.clear();
@@ -1175,7 +1175,8 @@ impl SessionActor {
             .iter()
             .take_while(|item| matches!(item, ConversationItem::System(_)))
             .count();
-        let system_items = provider_conversation[..base_instruction_count].to_vec();
+        let (systems, rest) = provider_conversation.split_at(base_instruction_count);
+        let system_items = systems.to_vec();
         let mut instructions = system_items
             .iter()
             .map(ConversationItem::text_content)
@@ -1185,7 +1186,7 @@ impl SessionActor {
         // Only the leading system prefix represents base instructions.
         // Preserve any later system/reminder item in its original history
         // position instead of moving it ahead of prior conversation.
-        let mut compact_input = provider_conversation[base_instruction_count..].to_vec();
+        let mut compact_input = rest.to_vec();
         if let Some(context) = user_context.filter(|value| !value.trim().is_empty()) {
             if !instructions.is_empty() {
                 instructions.push_str("\n\n");
@@ -1701,8 +1702,7 @@ impl SessionActor {
                 history.push(item);
                 continue;
             };
-            if let Some(pos) = history[cursor..]
-                .iter()
+            if let Some(pos) = history.iter().skip(cursor)
                 .position(|existing| item_digest(existing).as_deref() == Some(want.as_str()))
             {
                 cursor += pos + 1;

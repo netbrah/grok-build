@@ -4405,9 +4405,10 @@ impl SessionActor {
                 };
                 let result_count = answer.tools().len();
                 let tools_dropped = results.len() - result_count;
-                let mut raw_output = tool_search_answer_display(&results[..result_count]);
-                if tools_dropped > 0 {
-                    raw_output["tools_dropped"] = serde_json::json!(tools_dropped);
+                let (kept, _) = results.split_at(result_count);
+                let mut raw_output = tool_search_answer_display(kept);
+                if tools_dropped > 0 && let Some(fields) = raw_output.as_object_mut() {
+                    fields.insert("tools_dropped".into(), serde_json::json!(tools_dropped));
                 }
                 // Harness-authored definitions are not included in provider token usage.
                 self.chat_state_handle

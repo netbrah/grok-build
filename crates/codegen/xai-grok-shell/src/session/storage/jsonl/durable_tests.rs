@@ -189,7 +189,7 @@ async fn strip_rewrite_absent_chat_read_error_still_restores_absence() {
     let error = adapter
         .replace_chat_history_for_strip_sync_with(&info, &bytes, 1, |path, bytes| {
             crate::session::storage::write_bytes_atomic(path, bytes)?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0))?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000))?;
             let read_error = std::fs::read(path).unwrap_err();
             eprintln!("new chat rollback read: kind={:?}", read_error.kind());
             Err(io::Error::other(

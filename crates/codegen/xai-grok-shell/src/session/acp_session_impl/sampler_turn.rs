@@ -783,7 +783,7 @@ impl SessionActor {
         let mut position = 0;
         let mut positions = Vec::new();
         request.tools.retain(|_| {
-            let bridge = is_bridge(selected[position]);
+            let bridge = is_bridge(*selected.get(position).expect("selected kind per tool"));
             position += 1;
             if !bridge {
                 positions.push(position - 1);

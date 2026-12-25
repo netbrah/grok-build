@@ -4889,7 +4889,9 @@ fn parent_bridge_companion_preserves_filtered_coordinates() {
     let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
     let (_chat, chat_rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = identity_snapshot_handle(&actor, commands);
-    let task = local.block_on(&runtime, async {
+    let task = {
+        let _runtime = runtime.enter();
+        let _local = local.enter();
         tokio_util::task::AbortOnDropHandle::new(tokio::task::spawn_local(
             super::super::run_session(
                 actor.clone(),
@@ -4904,7 +4906,7 @@ fn parent_bridge_companion_preserves_filtered_coordinates() {
                 crate::session::fs_watch::FsWatchCapabilities::none(),
             ),
         ))
-    });
+    };
     let legacy = local
         .block_on(
             &runtime,

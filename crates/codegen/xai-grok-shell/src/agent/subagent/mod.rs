@@ -1223,12 +1223,12 @@ fn clean_fork_prefix_len(
         }
         dangling.is_empty()
     }
-    let mut len = items.len();
-    while len > 0 {
-        if prefix_is_clean(&items[..len]) {
-            return len;
+    let mut prefix = items;
+    while let Some((_, shorter)) = prefix.split_last() {
+        if prefix_is_clean(prefix) {
+            return prefix.len();
         }
-        len -= 1;
+        prefix = shorter;
     }
     0
 }
@@ -1531,6 +1531,7 @@ enum BootstrapInitialContext {
 }
 /// Phase 3: resume (fail-closed on copy error) > fork (live then disk, fail-open) > New.
 /// Unresolved non-empty resume is aborted by the caller before this runs.
+#[expect(clippy::too_many_arguments, reason = "keep the resume and fork inputs explicit")]
 #[tracing::instrument(skip_all)]
 async fn bootstrap_initial_context(
     request: &SubagentRequest,

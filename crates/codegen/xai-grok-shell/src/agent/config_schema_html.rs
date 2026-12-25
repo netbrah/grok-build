@@ -537,22 +537,22 @@ fn decompose_nullable(spec: &Value) -> (Value, bool) {
     if let Some(ts) = spec.get("type").and_then(Value::as_array) {
         if ts.len() == 2 {
             let non_null: Vec<&Value> = ts.iter().filter(|t| t.as_str() != Some("null")).collect();
-            if non_null.len() == 1 {
+            if let [kind] = non_null.as_slice() {
                 let mut core = spec.clone();
                 if let Value::Object(m) = &mut core {
-                    m.insert("type".into(), non_null[0].clone());
+                    m.insert("type".into(), (*kind).clone());
                 }
                 return (core, true);
             }
         }
     }
     if let Some(branches) = spec.get("anyOf").and_then(Value::as_array) {
-        if branches.len() == 2 {
-            if is_null_branch(&branches[0]) {
-                return (branches[1].clone(), true);
+        if let [first, second] = branches.as_slice() {
+            if is_null_branch(first) {
+                return (second.clone(), true);
             }
-            if is_null_branch(&branches[1]) {
-                return (branches[0].clone(), true);
+            if is_null_branch(second) {
+                return (first.clone(), true);
             }
         }
     }
@@ -566,8 +566,8 @@ fn ref_of(spec: &Value) -> Option<String> {
         return r.strip_prefix("#/definitions/").map(str::to_string);
     }
     if let Some(all) = spec.get("allOf").and_then(Value::as_array) {
-        if all.len() == 1 {
-            return ref_of(&all[0]);
+        if let [one] = all.as_slice() {
+            return ref_of(one);
         }
     }
     None
