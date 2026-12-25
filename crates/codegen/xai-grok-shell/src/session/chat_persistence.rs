@@ -26,17 +26,12 @@ impl Sink {
 
 pub(crate) struct ChannelChatPersistence {
     tx: Sink,
-    loaded_pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,
 }
 
 impl ChannelChatPersistence {
-    pub(crate) fn local(
-        port: LocalIoPort,
-        loaded_pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,
-    ) -> Self {
+    pub(crate) fn local(port: LocalIoPort) -> Self {
         Self {
             tx: Sink::Local(port),
-            loaded_pin,
         }
     }
 
@@ -44,119 +39,37 @@ impl ChannelChatPersistence {
     pub(crate) fn new(tx: mpsc::UnboundedSender<PersistenceMsg>) -> Self {
         Self {
             tx: Sink::Standalone(tx),
-            loaded_pin: None,
         }
-    }
-
-    /// Carry the pin of a load (the caller loaded the history this actor starts from).
-    #[cfg(test)]
-    pub(crate) fn with_loaded_history_pin(
-        mut self,
-        pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,
-    ) -> Self {
-        self.loaded_pin = pin;
-        self
     }
 }
 
 impl ChatPersistence for ChannelChatPersistence {
-    fn take_loaded_history_pin(
-        &mut self,
-    ) -> Option<xai_chat_state::persistence::native::LoadedHistoryPin> {
-        self.loaded_pin.take()
+    fn acked_history_rewrites(&self) -> bool {
+        true
     }
-
-    fn persist_native_checkpoint_and_ack(
+    fn persist_history_rewrite_and_ack(
         &mut self,
-        write: xai_chat_state::persistence::native::NativeWrite,
-        pending: xai_chat_state::persistence::native::NativePendingProtection,
-    ) -> oneshot::Receiver<
-        Result<
-            xai_chat_state::persistence::native::NativeAppendAck,
-            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-        >,
-    > {
+        expected: xai_chat_state::CompactionSnapshot,
+        items: Vec<ConversationItem>,
+    ) -> oneshot::Receiver<io::Result<()>> {
         let (respond_to, receiver) = oneshot::channel();
-        let _ = self.tx.send(PersistenceMsg::PersistNativeCheckpointAndAck {
-            write,
-            pending,
+        let _ = self.tx.send(PersistenceMsg::PersistHistoryRewriteAndAck {
+            expected,
+            items,
             respond_to,
         });
         receiver
     }
 
-    fn persist_native_projection_and_ack(
+    fn persist_attempt_and_ack(
         &mut self,
-        write: xai_chat_state::persistence::native::NativeProjectionWrite,
-    ) -> oneshot::Receiver<
-        Result<
-            xai_grok_sampling_types::conversation::native_search_history::NativeCompoundAck,
-            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-        >,
-    > {
+        items: &[ConversationItem],
+    ) -> oneshot::Receiver<io::Result<()>> {
         let (respond_to, receiver) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(PersistenceMsg::PersistNativeProjectionAndAck { write, respond_to });
-        receiver
-    }
-
-    fn read_native_history(
-        &mut self,
-    ) -> oneshot::Receiver<
-        Result<
-            xai_chat_state::persistence::native::NativeRead,
-            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-        >,
-    > {
-        let (respond_to, receiver) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(PersistenceMsg::ReadNativeHistory { respond_to });
-        receiver
-    }
-    fn read_native_reconcile(
-        &mut self,
-    ) -> oneshot::Receiver<
-        Result<
-            xai_chat_state::persistence::native::NativeReconcileRead,
-            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-        >,
-    > {
-        let (respond_to, receiver) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(PersistenceMsg::ReadNativeReconcile { respond_to });
-        receiver
-    }
-    fn acked_history_rewrites(&self) -> bool {
-        true
-    }
-    fn persist_native_rewrite_and_ack(
-        &mut self,
-        rewrite: xai_chat_state::persistence::native::NativeHistoryRewrite,
-    ) -> oneshot::Receiver<
-        Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
-    > {
-        let (respond_to, receiver) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(PersistenceMsg::PersistNativeRewriteAndAck { rewrite, respond_to });
-        receiver
-    }
-    fn persist_native_generation_and_ack(
-        &mut self,
-        write: xai_chat_state::persistence::native::NativeWrite,
-    ) -> oneshot::Receiver<
-        Result<
-            xai_chat_state::persistence::native::NativeAppendAck,
-            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-        >,
-    > {
-        let (respond_to, receiver) = oneshot::channel();
-        let _ = self
-            .tx
-            .send(PersistenceMsg::PersistNativeGenerationAndAck { write, respond_to });
+        let _ = self.tx.send(PersistenceMsg::RecordToolIntent {
+            items: items.to_vec(),
+            respond_to,
+        });
         receiver
     }
     fn persist_message(&mut self, item: &ConversationItem) {
@@ -190,29 +103,6 @@ impl ChatPersistence for ChannelChatPersistence {
         let _ = self
             .tx
             .send(PersistenceMsg::ReplaceChatHistory(items.to_vec()));
-    }
-
-    fn replace_history_for_strip_and_ack(
-        &mut self,
-        items: &[ConversationItem],
-    ) -> oneshot::Receiver<io::Result<()>> {
-        let (respond_to, receiver) = oneshot::channel();
-        if self
-            .tx
-            .send(PersistenceMsg::ReplaceChatHistoryForStripAndAck {
-                messages: items.to_vec(),
-                respond_to,
-            })
-            .is_err()
-        {
-            let (reply, receiver) = oneshot::channel();
-            let _ = reply.send(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "session persistence actor unavailable for strip rewrite",
-            )));
-            return receiver;
-        }
-        receiver
     }
 
     fn flush(&mut self) {
@@ -269,30 +159,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn channel_persistence_sends_acked_strip_rewrite() {
+    async fn channel_persistence_acknowledges_the_whole_attempt() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut persistence = ChannelChatPersistence::new(tx);
-        let ack = persistence.replace_history_for_strip_and_ack(&[ConversationItem::system("s")]);
-        let msg = rx.recv().await.unwrap();
-        let PersistenceMsg::ReplaceChatHistoryForStripAndAck { respond_to, .. } = msg else {
-            panic!("expected acked strip rewrite, got {msg:?}");
+        let mut ack = persistence.persist_attempt_and_ack(&[ConversationItem::assistant("answer")]);
+        let PersistenceMsg::RecordToolIntent { items, respond_to } = rx.recv().await.unwrap()
+        else {
+            panic!("expected an attempt to be committed");
         };
-        respond_to.send(Ok(())).unwrap();
-        assert!(ack.await.unwrap().is_ok());
+        assert_eq!(items.len(), 1);
+        assert!(matches!(
+            ack.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        respond_to.send(Err(io::Error::other("disk full"))).unwrap();
+        assert!(ack.await.unwrap().is_err());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
-    async fn channel_persistence_acks_strip_error_when_actor_gone() {
+    async fn missing_owner_cannot_acknowledge_an_attempt() {
         let (tx, rx) = mpsc::unbounded_channel();
         drop(rx);
         let mut persistence = ChannelChatPersistence::new(tx);
-        let ack = persistence.replace_history_for_strip_and_ack(&[ConversationItem::system("s")]);
         assert!(
-            ack.await.unwrap().is_err(),
-            "dead persistence actor must ack an error, not hang or succeed"
+            persistence
+                .persist_attempt_and_ack(&[ConversationItem::assistant("answer")])
+                .await
+                .is_err()
         );
     }
-
     #[tokio::test]
     async fn channel_persistence_sends_flush() {
         let (tx, mut rx) = mpsc::unbounded_channel();

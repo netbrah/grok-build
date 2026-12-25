@@ -56,17 +56,32 @@ fn log_plan_submit(action: &str) {
 impl AgentView {
     /// Resolve the absolute path to the plan file for this session.
     fn plan_file_path(&self) -> Option<std::path::PathBuf> {
-        let session_id = self.session.session_id.as_ref()?;
-        let cwd_str = self.session.cwd.to_string_lossy().into_owned();
-        let encoded_cwd = urlencoding::encode(&cwd_str);
-        Some(
-            xai_grok_shell::util::grok_home::grok_home()
-                .join("sessions")
-                .join(encoded_cwd.as_ref())
-                .join(session_id.0.as_ref())
-                .join("plan.md"),
-        )
+        let dir = self.session.local_session_dir()?;
+        let path = dir.join("plan.md");
+        if xai_grok_config::session_io::open(&path).is_ok() {
+            return Some(path);
+        }
+        // Skip transcript decoding on the common renderer path when no
+        // legacy preview exists. Never resurrect a stale post-import plan.
+        let legacy = dir
+            .parent()?
+            .parent()?
+            .with_file_name("sessions")
+            .join(dir.parent()?.file_name()?)
+            .join(dir.file_name()?)
+            .join("plan.md");
+        xai_grok_config::session_io::open(&legacy).ok()?;
+        let reader = xai_grok_shell::session::SessionTranscriptReader::open(&dir).ok()?;
+        reader.accepted_cut().is_none().then_some(legacy)
     }
+
+    fn read_session_plan(&self) -> Option<String> {
+        let bytes =
+            xai_grok_config::session_io::read(&self.plan_file_path()?, MAX_KEPT_PLAN_FILE_BYTES)
+                .ok()?;
+        String::from_utf8(bytes).ok()
+    }
+
     /// Whether the current line viewer is showing a plan preview.
     pub(super) fn is_plan_viewer(&self) -> bool {
         self.line_viewer.as_ref().is_some_and(|v| {
@@ -94,7 +109,7 @@ impl AgentView {
         if self.kept_plan.preview_available() {
             return true;
         }
-        self.plan_file_path().is_some_and(|path| path.is_file())
+        self.plan_file_path().is_some()
     }
     /// Whether the "plan" status-bar chip should be rendered.
     /// Visible while plan mode is active, or always when the user has set `show_plan_chip = true` in `pager.toml`.
@@ -259,9 +274,7 @@ impl AgentView {
         if let Some(content) = self.kept_plan.review_content(read_kept_plan_file) {
             return Some(content);
         }
-        self.plan_file_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .filter(|s| !s.trim().is_empty())
+        self.read_session_plan().filter(|s| !s.trim().is_empty())
     }
     /// An in-turn review's ext method dies with the turn. A post-turn review stays until the user decides.
     pub(crate) fn dismiss_in_turn_plan_review(&mut self) -> bool {
@@ -360,8 +373,8 @@ impl AgentView {
                 crate::views::plan_approval_view::EMPTY_PLAN_PLACEHOLDER.to_owned(),
                 None,
             )
-        } else if let Some(plan_path) = self.plan_file_path() {
-            LineViewerState::open_markdown(&plan_path, None)
+        } else if let Some(body) = self.read_session_plan() {
+            LineViewerState::open_markdown_content("plan.md", body, None)
         } else {
             None
         }) else {
@@ -1123,10 +1136,10 @@ impl AgentView {
             self.show_toast("No comments to send.");
             return InputOutcome::Changed;
         }
-        let plan_content = self.inline_plan_content().map(str::to_owned).or_else(|| {
-            let path = self.plan_file_path()?;
-            std::fs::read_to_string(path).ok()
-        });
+        let plan_content = self
+            .inline_plan_content()
+            .map(str::to_owned)
+            .or_else(|| self.read_session_plan());
         let body = crate::views::plan_approval_view::format_plan_comments(
             &self.plan_comments,
             plan_content.as_deref(),

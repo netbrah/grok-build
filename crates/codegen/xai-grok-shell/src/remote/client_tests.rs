@@ -168,8 +168,9 @@ async fn fetch_subagent_bundle_success() {
     assert_eq!(bundle.agents.get("default"), Some(&"agent".to_string()));
     let headers = seen_headers.lock().unwrap();
     let headers = headers.last().unwrap();
-    assert_eq!(headers.authorization.as_deref(), Some("Bearer token"));
-    assert_eq!(headers.token_auth.as_deref(), Some("xai-grok-cli"));
+    // Local HTTP destinations must never receive a session credential.
+    assert_eq!(headers.authorization, None);
+    assert_eq!(headers.token_auth, None);
     assert_eq!(headers.user_id.as_deref(), Some("user-1"));
     assert_eq!(headers.email.as_deref(), Some("test@example.com"));
     assert_eq!(headers.alpha_test_key, None);
@@ -187,16 +188,26 @@ async fn fetch_subagent_bundle_uses_deployment_key_without_user_headers() {
     let (proxy_base_url, seen_headers, server) =
         start_bundle_server(axum::http::StatusCode::OK, body).await;
     let am = test_auth_manager();
-    let bundle = fetch_subagent_bundle(&proxy_base_url, Some(&am), Some("deploy-key"), None)
+    let deployment = "deploy-key";
+    let bundle = fetch_subagent_bundle(&proxy_base_url, Some(&am), Some(deployment), None)
         .await
         .unwrap();
     assert_eq!(bundle.version, "bundle-v1");
     let headers = seen_headers.lock().unwrap();
     let headers = headers.last().unwrap();
-    assert_eq!(headers.authorization.as_deref(), Some("Bearer deploy-key"));
+    assert_eq!(headers.authorization, None);
     assert_eq!(headers.token_auth, None);
     assert_eq!(headers.user_id, None);
     assert_eq!(headers.email, None);
+    // Check precedence independently of sending credentials to a mock.
+    use xai_grok_auth::AuthCredentialProvider;
+    let provider = xai_grok_login::credential_provider::ShellAuthCredentialProvider::new(
+        am,
+        Some(deployment.into()),
+        None,
+    );
+    assert_eq!(provider.snapshot().token.as_deref(), Some(deployment));
+    assert!(!provider.permits_destination(&proxy_base_url));
     server.abort();
 }
 #[tokio::test(flavor = "current_thread")]
@@ -343,10 +354,8 @@ fn parse_reads_model_family() {
         parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
             .unwrap();
     assert_eq!(
-        result
-            .model_family
-            .map(xai_grok_sampling_types::ModelFamily::as_str),
-        Some("acme")
+        result.model_family,
+        Some(xai_grok_sampling_types::ModelFamily::Other)
     );
     let value = serde_json::json!({"model": "x", "context_window": 256_000});
     let result =
@@ -1090,8 +1099,7 @@ async fn fetch_bundle_returns_archive_on_success() {
         }),
     })
     .await;
-    let am = test_auth_manager();
-    let result = fetch_bundle(&proxy_base_url, Some(&am), None, None)
+    let result = fetch_bundle(&proxy_base_url, None, None, None)
         .await
         .unwrap();
     match result {
@@ -1114,8 +1122,7 @@ async fn fetch_bundle_falls_back_on_archive_404() {
         }),
     })
     .await;
-    let am = test_auth_manager();
-    let result = fetch_bundle(&proxy_base_url, Some(&am), None, None)
+    let result = fetch_bundle(&proxy_base_url, None, None, None)
         .await
         .unwrap();
     match result {
@@ -1138,8 +1145,7 @@ async fn fetch_bundle_falls_back_on_archive_503() {
         }),
     })
     .await;
-    let am = test_auth_manager();
-    let result = fetch_bundle(&proxy_base_url, Some(&am), None, None)
+    let result = fetch_bundle(&proxy_base_url, None, None, None)
         .await
         .unwrap();
     match &result {
@@ -1148,19 +1154,16 @@ async fn fetch_bundle_falls_back_on_archive_503() {
     }
     server.abort();
 }
-/// `BackendClient::save_session_data` resolves auth from the attached `AuthManager` and sends the token as `Bearer <key>` on the wire.
-/// This is the writeback path used on every session flush.
+/// A live manager resolves the fixture identity. The destination guard stops
+/// the request before any credentials reach the local listener.
 #[tokio::test(flavor = "current_thread")]
 async fn backend_client_resolves_auth_from_auth_manager() {
-    let captured_auth = Arc::new(Mutex::new(None::<String>));
-    let captured = captured_auth.clone();
+    let received = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let captured = received.clone();
     let app = Router::new().route(
         "/sessions/{id}/data",
-        axum::routing::post(move |headers: HeaderMap| async move {
-            *captured.lock().unwrap() = headers
-                .get("authorization")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
+        axum::routing::post(move || async move {
+            captured.store(true, std::sync::atomic::Ordering::SeqCst);
             StatusCode::OK
         }),
     );
@@ -1169,16 +1172,12 @@ async fn backend_client_resolves_auth_from_auth_manager() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let am = test_auth_manager();
     let client = BackendClient::with_base_url(format!("http://{addr}")).with_auth_manager(am);
-    client
-        .save_session_data("test-session", &[], None)
-        .await
-        .unwrap();
-    let sent = captured_auth
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("server must receive Authorization header");
-    assert_eq!(sent, "Bearer token", "must use token from AuthManager");
+    assert_eq!(client.resolve_auth().await.unwrap().key, test_auth().key);
+    let result = client.save_session_data("test-session", &[], None).await;
+    assert!(
+        matches!(result, Err(BackendError::Auth(reason)) if reason.contains("refused this destination"))
+    );
+    assert!(!received.load(std::sync::atomic::Ordering::SeqCst));
     server.abort();
 }
 #[tokio::test(flavor = "current_thread")]
@@ -1190,8 +1189,7 @@ async fn fetch_bundle_propagates_legacy_error_after_fallback() {
         legacy_body: serde_json::json!({"error": "unauthorized"}),
     })
     .await;
-    let am = test_auth_manager();
-    let error = fetch_bundle(&proxy_base_url, Some(&am), None, None)
+    let error = fetch_bundle(&proxy_base_url, None, None, None)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -1348,16 +1346,14 @@ fn q36i_baked_search_observations_preserve_none_false_true() {
 #[test]
 fn row_swap_search_observation_matrix() {
     let replacements = [
-        ("claude-opus-5", "claude-opus-5.5"),
-        ("claude-opus-5-1m", "claude-opus-5.5-1m"),
-        ("claude-sonnet-5", "claude-sonnet-5.5"),
-        ("claude-sonnet-5-1m", "claude-sonnet-5.5-1m"),
-        ("gpt-5.6-luna", "gpt-6-luna"),
-        ("gpt-5.6-sol", "gpt-6.1-sol"),
-        ("gpt-5.6-sol-1m", "gpt-6.1-sol-1m"),
-        ("grok-4.6", "grok-4.7"),
+        ("claude-opus-5", "claude-opus-5.5", true),
+        ("claude-sonnet-5", "claude-sonnet-5.5", true),
+        ("gpt-5.6-luna", "gpt-6-luna", true),
+        ("gpt-5.6-sol", "gpt-6.1-sol", true),
+        ("gpt-5.6-terra", "gpt-6.1-terra", true),
+        ("grok-4.6", "grok-4.7", false),
     ];
-    let required = replacements.map(|(_, key)| key);
+    let required = replacements.map(|(_, key, _)| key);
     let rows: Vec<_> = crate::models::default_model_rows()
         .iter()
         .filter(|row| required.contains(&row.id.as_deref().unwrap_or(&row.model)))
@@ -1367,21 +1363,35 @@ fn row_swap_search_observation_matrix() {
             .map(|row| row.id.as_deref().unwrap_or(&row.model))
             .collect::<Vec<_>>(),
         required,
-        "every replacement base and twin must participate, including false Claude rows"
+        "every replacement base must participate"
     );
     let actual_baked = baked_cap_rows();
+    // Large contexts are choices on the base row.
+    for retired in [
+        "claude-opus-5.5-1m",
+        "claude-sonnet-5.5-1m",
+        "gpt-6.1-sol-1m",
+    ] {
+        assert!(!actual_baked.contains_key(retired));
+    }
     let mut cfg = crate::agent::config::Config::default();
     cfg.endpoints.models_base_url = None;
     cfg.endpoints.models_list_url = None;
     cfg.endpoints.default_api_backend = None;
     cfg.endpoints.default_model_family = None;
     cfg.config_models.clear();
-    for ((old, key), row) in replacements.into_iter().zip(rows) {
-        assert_eq!(row.supports_search_tool, Some(false), "{key}: actual bake");
+    for ((old, key, supported), row) in replacements.into_iter().zip(rows) {
+        assert_eq!(
+            row.supports_search_tool,
+            Some(supported),
+            "{key}: actual bake"
+        );
         assert_eq!(actual_baked[key], baked_cap_row_from_entry(row));
         assert!(!actual_baked.contains_key(old), "{old}: removed exact key");
         for observed in [None, Some(false), Some(true)] {
             let hypothetical = crate::models::DefaultModelEntry {
+                // Isolate legacy boolean fallback from an explicit search mode.
+                tool_search: None,
                 supports_search_tool: observed,
                 ..row.clone()
             };

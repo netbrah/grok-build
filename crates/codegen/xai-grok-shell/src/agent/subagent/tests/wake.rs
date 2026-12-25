@@ -182,10 +182,8 @@ async fn assert_wake_setup_failure_preserves_prior_durable_state(
     ctx.model_id = acp::ModelId::new("rejected-wake-model");
     ctx.sampling_config.model = "rejected-wake-model".to_owned();
     let child_session_dir = crate::session::persistence::session_dir(&child_info);
-    let prior_transcript =
-        std::fs::read(child_session_dir.join("chat_history.jsonl")).expect("prior transcript");
-    let prior_summary_bytes =
-        std::fs::read(child_session_dir.join("summary.json")).expect("prior summary");
+    let prior_transcript = session_data(&child_session_dir, "chat_history.jsonl");
+    let prior_summary_bytes = session_data(&child_session_dir, "summary.json");
     let prior_summary: crate::session::persistence::Summary =
         serde_json::from_slice(&prior_summary_bytes).expect("parse prior summary");
     let (parent_cmd_tx, mut parent_cmd_rx) = mpsc::unbounded_channel();
@@ -243,12 +241,10 @@ async fn assert_wake_setup_failure_preserves_prior_durable_state(
         Some("prior output")
     );
     assert_eq!(
-        std::fs::read(child_session_dir.join("chat_history.jsonl"))
-            .expect("transcript after rejected wake"),
+        session_data(&child_session_dir, "chat_history.jsonl"),
         prior_transcript,
     );
-    let restored_summary_bytes =
-        std::fs::read(child_session_dir.join("summary.json")).expect("restored summary");
+    let restored_summary_bytes = session_data(&child_session_dir, "summary.json");
     let restored_summary: crate::session::persistence::Summary =
         serde_json::from_slice(&restored_summary_bytes).expect("parse restored summary");
     assert_eq!(restored_summary_bytes, prior_summary_bytes);
@@ -753,12 +749,10 @@ async fn unacked_wake_start_and_abort_fail_closed_without_parking_runner() {
                 cwd: child_cwd,
             };
             let child_session_dir = crate::session::persistence::session_dir(&child_info);
-            let prior_transcript = std::fs::read(child_session_dir.join("chat_history.jsonl"))
-                .expect("prior transcript");
-            let prior_summary: crate::session::persistence::Summary = serde_json::from_slice(
-                &std::fs::read(child_session_dir.join("summary.json")).expect("prior summary"),
-            )
-            .expect("parse prior summary");
+            let prior_transcript = session_data(&child_session_dir, "chat_history.jsonl");
+            let prior_summary: crate::session::persistence::Summary =
+                serde_json::from_slice(&session_data(&child_session_dir, "summary.json"))
+                    .expect("parse prior summary");
             let prior_meta =
                 std::fs::read(meta_dir.path().join("meta.json")).expect("prior metadata");
             while gateway_rx.try_recv().is_ok() {}
@@ -779,19 +773,16 @@ async fn unacked_wake_start_and_abort_fail_closed_without_parking_runner() {
                     if output == "completed output"
             ));
             assert_eq!(
-                std::fs::read(child_session_dir.join("chat_history.jsonl"))
-                    .expect("transcript after timeout"),
+                session_data(&child_session_dir, "chat_history.jsonl"),
                 prior_transcript
             );
             assert_eq!(
                 std::fs::read(meta_dir.path().join("meta.json")).expect("metadata after timeout"),
                 prior_meta
             );
-            let restored_summary: crate::session::persistence::Summary = serde_json::from_slice(
-                &std::fs::read(child_session_dir.join("summary.json"))
-                    .expect("summary after timeout"),
-            )
-            .expect("parse summary after timeout");
+            let restored_summary: crate::session::persistence::Summary =
+                serde_json::from_slice(&session_data(&child_session_dir, "summary.json"))
+                    .expect("parse summary after timeout");
             assert_eq!(restored_summary.attempt_id, prior_summary.attempt_id);
             assert_eq!(
                 restored_summary.next_trace_turn,
@@ -882,8 +873,7 @@ async fn rejected_deferred_start_restores_prior_without_publication() {
                 cwd: child_cwd,
             };
             let child_session_dir = crate::session::persistence::session_dir(&child_info);
-            let prior_summary =
-                std::fs::read(child_session_dir.join("summary.json")).expect("prior summary");
+            let prior_summary = session_data(&child_session_dir, "summary.json");
             let prior_meta =
                 std::fs::read(meta_dir.path().join("meta.json")).expect("prior metadata");
             assert!(write_subagent_output(
@@ -915,17 +905,16 @@ async fn rejected_deferred_start_restores_prior_without_publication() {
             );
             // Ruling A: the abort recounts `num_messages` from updates.jsonl, so the restored
             // summary equals the prior bytes except for that field.
-            let restored_summary_json: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(child_session_dir.join("summary.json")).expect("restored summary"),
-            )
-            .expect("restored summary json");
+            let restored_summary_json: serde_json::Value =
+                serde_json::from_slice(&session_data(&child_session_dir, "summary.json"))
+                    .expect("restored summary json");
             let mut prior_summary_json: serde_json::Value =
                 serde_json::from_slice(&prior_summary).expect("prior summary json");
-            let updates_lines = std::fs::read_to_string(child_session_dir.join("updates.jsonl"))
-                .expect("updates file")
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .count();
+            let updates_lines = crate::session::SessionTranscriptReader::open(&child_session_dir)
+                .unwrap()
+                .updates()
+                .unwrap()
+                .len();
             assert_eq!(
                 restored_summary_json["num_messages"].as_u64(),
                 Some(updates_lines as u64),
@@ -1023,10 +1012,9 @@ async fn started_wake_with_failed_metadata_write_preserves_prior_durable_artifac
                 cwd: child_cwd,
             };
             let child_session_dir = crate::session::persistence::session_dir(&child_info);
-            let prior_summary: crate::session::persistence::Summary = serde_json::from_slice(
-                &std::fs::read(child_session_dir.join("summary.json")).expect("prior summary"),
-            )
-            .expect("parse prior summary");
+            let prior_summary: crate::session::persistence::Summary =
+                serde_json::from_slice(&session_data(&child_session_dir, "summary.json"))
+                    .expect("parse prior summary");
             let prior_meta =
                 std::fs::read(meta_dir.path().join("meta.json")).expect("prior metadata");
             assert!(write_subagent_output(
@@ -1060,10 +1048,9 @@ async fn started_wake_with_failed_metadata_write_preserves_prior_durable_artifac
                 read_subagent_output(meta_dir.path()).as_deref(),
                 Some("prior output sentinel"),
             );
-            let restored_summary: crate::session::persistence::Summary = serde_json::from_slice(
-                &std::fs::read(child_session_dir.join("summary.json")).expect("restored summary"),
-            )
-            .expect("parse restored summary");
+            let restored_summary: crate::session::persistence::Summary =
+                serde_json::from_slice(&session_data(&child_session_dir, "summary.json"))
+                    .expect("parse restored summary");
             assert_eq!(
                 restored_summary.next_trace_turn,
                 prior_summary.next_trace_turn.saturating_add(1)
@@ -1154,12 +1141,10 @@ async fn failed_deferred_history_install_aborts_the_wake_like_a_flush_miss() {
                 cwd: child_cwd,
             };
             let child_session_dir = crate::session::persistence::session_dir(&child_info);
-            let prior_transcript = std::fs::read(child_session_dir.join("chat_history.jsonl"))
-                .expect("prior transcript");
-            let prior_summary: crate::session::persistence::Summary = serde_json::from_slice(
-                &std::fs::read(child_session_dir.join("summary.json")).expect("prior summary"),
-            )
-            .expect("parse prior summary");
+            let prior_transcript = session_data(&child_session_dir, "chat_history.jsonl");
+            let prior_summary: crate::session::persistence::Summary =
+                serde_json::from_slice(&session_data(&child_session_dir, "summary.json"))
+                    .expect("parse prior summary");
             let prior_meta =
                 std::fs::read(meta_dir.path().join("meta.json")).expect("prior metadata");
             while gateway_rx.try_recv().is_ok() {}
@@ -1184,8 +1169,7 @@ async fn failed_deferred_history_install_aborts_the_wake_like_a_flush_miss() {
                 restored.status
             );
             assert_eq!(
-                std::fs::read(child_session_dir.join("chat_history.jsonl"))
-                    .expect("transcript after the failed install"),
+                session_data(&child_session_dir, "chat_history.jsonl"),
                 prior_transcript,
                 "the failed install changed the chat file"
             );
@@ -1194,11 +1178,9 @@ async fn failed_deferred_history_install_aborts_the_wake_like_a_flush_miss() {
                     .expect("metadata after the failed install"),
                 prior_meta
             );
-            let restored_summary: crate::session::persistence::Summary = serde_json::from_slice(
-                &std::fs::read(child_session_dir.join("summary.json"))
-                    .expect("summary after the failed install"),
-            )
-            .expect("parse summary after the failed install");
+            let restored_summary: crate::session::persistence::Summary =
+                serde_json::from_slice(&session_data(&child_session_dir, "summary.json"))
+                    .expect("parse summary after the failed install");
             assert_eq!(restored_summary.attempt_id, prior_summary.attempt_id);
             assert_eq!(
                 restored_summary.next_trace_turn,
@@ -1358,31 +1340,19 @@ async fn aborted_wake_summary_agrees_with_the_chat_file(
             // spawn persisted one). The wake's spawn history installs the prompt, so the
             // install rewrites the chat file and the summary's message count with it.
             let child_session_dir = crate::session::persistence::session_dir(&child_info);
-            let chat_path = child_session_dir.join("chat_history.jsonl");
-            let kept: Vec<String> = std::fs::read_to_string(&chat_path)
-                .expect("chat file")
-                .lines()
-                .skip(1)
-                .map(str::to_owned)
-                .collect();
-            std::fs::write(&chat_path, format!("{}\n", kept.join("\n"))).expect("drop the system line");
-            let summary_path = child_session_dir.join("summary.json");
-            let mut summary_json: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&summary_path).expect("summary"))
-                    .expect("summary json");
-            summary_json["num_chat_messages"] = kept.len().into();
-            std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).expect("encode"))
-                .expect("legacy summary");
+            drop_persisted_system(&child_info).await;
             let chat_lines = |dir: &std::path::Path| {
-                std::fs::read_to_string(dir.join("chat_history.jsonl"))
-                    .expect("chat file")
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .count()
+                crate::session::SessionTranscriptReader::open(dir)
+                    .unwrap()
+                    .chat_history()
+                    .unwrap()
+                    .len()
             };
-            let read_summary = |dir: &std::path::Path| -> crate::session::persistence::Summary {
-                serde_json::from_slice(&std::fs::read(dir.join("summary.json")).expect("summary"))
-                    .expect("parse summary")
+            let read_summary = |dir: &std::path::Path| {
+                crate::session::SessionTranscriptReader::open(dir)
+                    .unwrap()
+                    .summary()
+                    .unwrap()
             };
             let prior_summary = read_summary(&child_session_dir);
             let prior_lines = chat_lines(&child_session_dir);
@@ -1422,11 +1392,11 @@ async fn aborted_wake_summary_agrees_with_the_chat_file(
             assert_eq!(after.next_trace_turn, prior_summary.next_trace_turn);
             assert_eq!(after.current_model_id, prior_summary.current_model_id);
             // Ruling A (formal SummaryAgree): the summary's update counter follows updates.jsonl.
-            let updates_lines = std::fs::read_to_string(child_session_dir.join("updates.jsonl"))
-                .expect("updates file")
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .count();
+            let updates_lines = crate::session::SessionTranscriptReader::open(&child_session_dir)
+                .unwrap()
+                .updates()
+                .unwrap()
+                .len();
             assert_eq!(
                 after.num_messages, updates_lines,
                 "the aborted wake left summary num_messages out of step with updates.jsonl"
@@ -1526,20 +1496,11 @@ async fn unacked_wake_of_a_legacy_child_without_a_system_line_leaves_the_chat_fi
             let child_session_dir = crate::session::persistence::session_dir(&child_info);
             // Legacy child: drop the persisted system prompt line (same fixture as the
             // aborted-wake summary/chat agreement test below).
-            let chat_path = child_session_dir.join("chat_history.jsonl");
-            let kept: Vec<String> = std::fs::read_to_string(&chat_path)
-                .expect("chat file")
-                .lines()
-                .skip(1)
-                .map(str::to_owned)
-                .collect();
-            std::fs::write(&chat_path, format!("{}\n", kept.join("\n"))).expect("drop the system line");
-            let prior_transcript = std::fs::read(child_session_dir.join("chat_history.jsonl"))
-                .expect("prior transcript");
-            let prior_summary: crate::session::persistence::Summary = serde_json::from_slice(
-                &std::fs::read(child_session_dir.join("summary.json")).expect("prior summary"),
-            )
-            .expect("parse prior summary");
+            drop_persisted_system(&child_info).await;
+            let prior_transcript = session_data(&child_session_dir, "chat_history.jsonl");
+            let prior_summary: crate::session::persistence::Summary =
+                serde_json::from_slice(&session_data(&child_session_dir, "summary.json"))
+                    .expect("parse prior summary");
             let prior_meta =
                 std::fs::read(meta_dir.path().join("meta.json")).expect("prior metadata");
             while gateway_rx.try_recv().is_ok() {}
@@ -1560,19 +1521,16 @@ async fn unacked_wake_of_a_legacy_child_without_a_system_line_leaves_the_chat_fi
                     if output == "completed output"
             ));
             assert_eq!(
-                std::fs::read(child_session_dir.join("chat_history.jsonl"))
-                    .expect("transcript after timeout"),
+                session_data(&child_session_dir, "chat_history.jsonl"),
                 prior_transcript
             );
             assert_eq!(
                 std::fs::read(meta_dir.path().join("meta.json")).expect("metadata after timeout"),
                 prior_meta
             );
-            let restored_summary: crate::session::persistence::Summary = serde_json::from_slice(
-                &std::fs::read(child_session_dir.join("summary.json"))
-                    .expect("summary after timeout"),
-            )
-            .expect("parse summary after timeout");
+            let restored_summary: crate::session::persistence::Summary =
+                serde_json::from_slice(&session_data(&child_session_dir, "summary.json"))
+                    .expect("parse summary after timeout");
             assert_eq!(restored_summary.attempt_id, prior_summary.attempt_id);
             assert_eq!(
                 restored_summary.next_trace_turn,
@@ -1596,20 +1554,7 @@ async fn unacked_wake_of_a_legacy_child_without_a_system_line_leaves_the_chat_fi
         .await;
 }
 
-/// NoUnpublishedPrefix (harness-lead): an aborted legacy child whose chat file gained the
-/// subagent system prompt from the wake's install, loaded by id through `session/load` by an
-/// interactive client. The reloaded session must not keep the subagent's prompt.
-/// Why this passes (probe at ad4e151b2, not the memory-section mismatch formal suggested in lab
-/// eddf098): the stored subagent head and the fresh prompt both lack the `"\n<memory>\n"` section
-/// (logged below), and the spawn prefix build keeps the stored subagent head (spawn.rs:1540-1550,
-/// prompt_build.rs:315-331 and :337-364). The head is replaced later: `load_session` restores the
-/// persisted model (session_setup.rs:1377, `restore_persisted_model`), the child is persisted as
-/// `test-model` and the restore resolves `grok-4.7`, and that model switch rewrites every System
-/// item to the interactive prompt (model_switch.rs:179-197). So this test does not cover B (the
-/// interactive reload keeping the subagent prompt when nothing replaces it).
-/// The `_meta.noReplay: true` on the in-process `session/load` is moot for this check: it is read
-/// only by replay (session_setup.rs:1500-1512), which runs after the spawn prefix build that decides
-/// the system prompt.
+/// An interactive reopen replaces the delegated prompt in the checked boot rewrite.
 #[tokio::test(flavor = "current_thread")]
 async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_the_subagent_prompt() {
     use crate::session::storage::StorageAdapter;
@@ -1677,21 +1622,7 @@ async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_the_s
                 cwd: child_cwd.clone(),
             };
             let child_session_dir = crate::session::persistence::session_dir(&child_info);
-            let chat_path = child_session_dir.join("chat_history.jsonl");
-            let kept: Vec<String> = std::fs::read_to_string(&chat_path)
-                .expect("chat file")
-                .lines()
-                .skip(1)
-                .map(str::to_owned)
-                .collect();
-            std::fs::write(&chat_path, format!("{}\n", kept.join("\n"))).expect("drop the system line");
-            let summary_path = child_session_dir.join("summary.json");
-            let mut summary_json: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&summary_path).expect("summary"))
-                    .expect("summary json");
-            summary_json["num_chat_messages"] = kept.len().into();
-            std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).expect("encode"))
-                .expect("legacy summary");
+            drop_persisted_system(&child_info).await;
             while gateway_rx.try_recv().is_ok() {}
 
             assert_eq!(
@@ -1710,23 +1641,15 @@ async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_the_s
             coordinator.await.expect("coordinator");
             usage_ack.abort();
 
-            let aborted_chat = std::fs::read_to_string(&chat_path).expect("chat after the abort");
+            let aborted_chat = String::from_utf8(session_data(&child_session_dir, "chat_history.jsonl")).unwrap();
             let stored_head = chat_file_system_head(&aborted_chat);
             assert!(
                 stored_head.contains(SUBAGENT_PROMPT_MARK),
                 "precondition: the aborted legacy child's chat file starts with the subagent prompt"
             );
-            let stored_system_prompt_txt =
-                std::fs::read_to_string(child_session_dir.join("system_prompt.txt")).unwrap_or_default();
-            eprintln!(
-                "memory sections before load: stored chat head <memory>={} system_prompt.txt <memory>={}",
-                has_memory_section_marker(&stored_head),
-                has_memory_section_marker(&stored_system_prompt_txt)
-            );
 
             // Interactive `session/load` by id.
             use acp::Agent as _;
-            use crate::agent::config::Config as AgentConfig;
             use xai_grok_login::{AuthManager, GrokComConfig};
             let auth_dir = tempfile::tempdir().expect("auth dir");
             let auth_manager = std::sync::Arc::new(AuthManager::new(
@@ -1736,7 +1659,7 @@ async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_the_s
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             let agent = crate::agent::mvp_agent::MvpAgent::new(
                 GatewaySender::new(tx),
-                &AgentConfig::default(),
+                &interactive_config(&server),
                 auth_manager,
                 None,
                 None,
@@ -1767,13 +1690,10 @@ async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_the_s
             let conversation = handle.chat_state_handle.get_conversation().await;
             let head = match conversation.first() {
                 Some(ConversationItem::System(sys)) => sys.content.to_string(),
-                other => format!("{other:?}"),
+                other => panic!("expected an interactive system prompt, got {other:?}"),
             };
-            eprintln!(
-                "memory sections after load: loaded head <memory>={} subagent mark={}",
-                has_memory_section_marker(&head),
-                head.contains(SUBAGENT_PROMPT_MARK)
-            );
+            let stored = handle.sync_and_pin().await.unwrap().chat_history().unwrap();
+            assert!(matches!(stored.first(), Some(ConversationItem::System(sys)) if sys.content.as_ref() == head));
             assert!(
                 aborted_chat.contains(SUBAGENT_PROMPT_MARK),
                 "fixture: the aborted legacy child's chat file holds the wake-installed subagent prompt"
@@ -1786,24 +1706,7 @@ async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_the_s
         .await;
 }
 
-/// Drift reopen (harness-lead): the aborted legacy child's chat file carries a stale
-/// "Current Date" in the wake-installed subagent prompt (builder.rs:1342-1372 renders it
-/// from the clock); a reopen must not keep that stale date (spawn.rs:1552-1562 never refreshes
-/// the reminder). The stored date is rewritten to 2001-02-03 before the interactive session/load.
-/// NoUnpublishedPrefix (harness-lead): an aborted legacy child whose chat file gained the
-/// subagent system prompt from the wake's install, loaded by id through `session/load` by an
-/// interactive client. The reloaded session must not keep the subagent's prompt.
-/// Why this passes (probe at ad4e151b2, not the memory-section mismatch formal suggested in lab
-/// eddf098): the stored subagent head and the fresh prompt both lack the `"\n<memory>\n"` section
-/// (logged below), and the spawn prefix build keeps the stored subagent head (spawn.rs:1540-1550,
-/// prompt_build.rs:315-331 and :337-364). The head is replaced later: `load_session` restores the
-/// persisted model (session_setup.rs:1377, `restore_persisted_model`), the child is persisted as
-/// `test-model` and the restore resolves `grok-4.7`, and that model switch rewrites every System
-/// item to the interactive prompt (model_switch.rs:179-197). So this test does not cover B (the
-/// interactive reload keeping the subagent prompt when nothing replaces it).
-/// The `_meta.noReplay: true` on the in-process `session/load` is moot for this check: it is read
-/// only by replay (session_setup.rs:1500-1512), which runs after the spawn prefix build that decides
-/// the system prompt.
+/// Reopening an aborted child also refreshes the date from the delegated prompt.
 #[tokio::test(flavor = "current_thread")]
 async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_a_stale_current_date() {
     use crate::session::storage::StorageAdapter;
@@ -1871,21 +1774,7 @@ async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_a_sta
                 cwd: child_cwd.clone(),
             };
             let child_session_dir = crate::session::persistence::session_dir(&child_info);
-            let chat_path = child_session_dir.join("chat_history.jsonl");
-            let kept: Vec<String> = std::fs::read_to_string(&chat_path)
-                .expect("chat file")
-                .lines()
-                .skip(1)
-                .map(str::to_owned)
-                .collect();
-            std::fs::write(&chat_path, format!("{}\n", kept.join("\n"))).expect("drop the system line");
-            let summary_path = child_session_dir.join("summary.json");
-            let mut summary_json: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&summary_path).expect("summary"))
-                    .expect("summary json");
-            summary_json["num_chat_messages"] = kept.len().into();
-            std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).expect("encode"))
-                .expect("legacy summary");
+            drop_persisted_system(&child_info).await;
             while gateway_rx.try_recv().is_ok() {}
 
             assert_eq!(
@@ -1904,28 +1793,20 @@ async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_a_sta
             coordinator.await.expect("coordinator");
             usage_ack.abort();
 
-            let aborted_chat = std::fs::read_to_string(&chat_path).expect("chat after the abort");
+            let aborted_chat = String::from_utf8(session_data(&child_session_dir, "chat_history.jsonl")).unwrap();
             let stored_head = chat_file_system_head(&aborted_chat);
             assert!(
                 stored_head.contains(SUBAGENT_PROMPT_MARK),
                 "precondition: the aborted legacy child's chat file starts with the subagent prompt"
             );
-            let stored_system_prompt_txt =
-                std::fs::read_to_string(child_session_dir.join("system_prompt.txt")).unwrap_or_default();
-            eprintln!(
-                "memory sections before load: stored chat head <memory>={} system_prompt.txt <memory>={}",
-                has_memory_section_marker(&stored_head),
-                has_memory_section_marker(&stored_system_prompt_txt)
-            );
 
             // Make the stored Current Date stale.
             let stale_chat = regex_replace_current_date(&aborted_chat);
             assert_ne!(stale_chat, aborted_chat, "fixture: the stored prompt has a Current Date");
-            std::fs::write(&chat_path, &stale_chat).expect("stale date");
+            replace_chat(&child_info, &stale_chat).await;
 
             // Interactive `session/load` by id.
             use acp::Agent as _;
-            use crate::agent::config::Config as AgentConfig;
             use xai_grok_login::{AuthManager, GrokComConfig};
             let auth_dir = tempfile::tempdir().expect("auth dir");
             let auth_manager = std::sync::Arc::new(AuthManager::new(
@@ -1935,7 +1816,7 @@ async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_a_sta
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             let agent = crate::agent::mvp_agent::MvpAgent::new(
                 GatewaySender::new(tx),
-                &AgentConfig::default(),
+                &interactive_config(&server),
                 auth_manager,
                 None,
                 None,
@@ -1966,13 +1847,10 @@ async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_a_sta
             let conversation = handle.chat_state_handle.get_conversation().await;
             let head = match conversation.first() {
                 Some(ConversationItem::System(sys)) => sys.content.to_string(),
-                other => format!("{other:?}"),
+                other => panic!("expected an interactive system prompt, got {other:?}"),
             };
-            eprintln!(
-                "memory sections after load: loaded head <memory>={} subagent mark={}",
-                has_memory_section_marker(&head),
-                head.contains(SUBAGENT_PROMPT_MARK)
-            );
+            let stored = handle.sync_and_pin().await.unwrap().chat_history().unwrap();
+            assert!(matches!(stored.first(), Some(ConversationItem::System(sys)) if sys.content.as_ref() == head));
             assert!(
                 aborted_chat.contains(SUBAGENT_PROMPT_MARK),
                 "fixture: the aborted legacy child's chat file holds the wake-installed subagent prompt"
@@ -2015,14 +1893,7 @@ fn stale_in_conversation(
 }
 
 
-/// (a3) NoUnpublishedPrefix / B: as (a), but the child's summary is rewritten so the persisted model
-/// is the one the interactive load restores (grok-4.7). No model switch, so the model-switch prompt
-/// rewrite (model_switch.rs:179-197) does not run (probe: skip_prompt_rewrite=true). The memory
-/// sections of the stored subagent head and the fresh prompt match (both lack `"\n<memory>\n"`).
-/// RED at base d65fb1fd and at head: the interactive reload keeps the wake-installed subagent prompt.
-/// The `_meta.noReplay: true` on the in-process `session/load` is moot: it is read only by replay
-/// (session_setup.rs:1500-1512), after the spawn prefix build.
-#[ignore = "pre-existing at d65fb1fd: legacy-child interactive reload keeps the subagent prompt (formal SpawnPrefixZ V 3/3/3, lab eddf098)"]
+/// A matching model must not let the delegated prompt survive an interactive reopen.
 #[tokio::test(flavor = "current_thread")]
 async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model_does_not_keep_the_subagent_prompt() {
     use crate::session::storage::StorageAdapter;
@@ -2090,21 +1961,7 @@ async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model
                 cwd: child_cwd.clone(),
             };
             let child_session_dir = crate::session::persistence::session_dir(&child_info);
-            let chat_path = child_session_dir.join("chat_history.jsonl");
-            let kept: Vec<String> = std::fs::read_to_string(&chat_path)
-                .expect("chat file")
-                .lines()
-                .skip(1)
-                .map(str::to_owned)
-                .collect();
-            std::fs::write(&chat_path, format!("{}\n", kept.join("\n"))).expect("drop the system line");
-            let summary_path = child_session_dir.join("summary.json");
-            let mut summary_json: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&summary_path).expect("summary"))
-                    .expect("summary json");
-            summary_json["num_chat_messages"] = kept.len().into();
-            std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).expect("encode"))
-                .expect("legacy summary");
+            drop_persisted_system(&child_info).await;
             while gateway_rx.try_recv().is_ok() {}
 
             assert_eq!(
@@ -2123,31 +1980,18 @@ async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model
             coordinator.await.expect("coordinator");
             usage_ack.abort();
 
-            let aborted_chat = std::fs::read_to_string(&chat_path).expect("chat after the abort");
+            let aborted_chat = String::from_utf8(session_data(&child_session_dir, "chat_history.jsonl")).unwrap();
             let stored_head = chat_file_system_head(&aborted_chat);
             assert!(
                 stored_head.contains(SUBAGENT_PROMPT_MARK),
                 "precondition: the aborted legacy child's chat file starts with the subagent prompt"
             );
-            let stored_system_prompt_txt =
-                std::fs::read_to_string(child_session_dir.join("system_prompt.txt")).unwrap_or_default();
-            eprintln!(
-                "memory sections before load: stored chat head <memory>={} system_prompt.txt <memory>={}",
-                has_memory_section_marker(&stored_head),
-                has_memory_section_marker(&stored_system_prompt_txt)
-            );
 
             // (a3)/(b3): persist the model the interactive load restores (grok-4.7), so the load's
             // model restore has nothing to switch and its prompt rewrite does not run.
-            {
-                let mut summary_json: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(&summary_path).expect("summary")).expect("summary json");
-                summary_json["current_model_id"] = serde_json::Value::String("grok-4.7".into());
-                std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).expect("encode")).expect("set model");
-            }
+            set_restored_model(&child_info).await;
             // Interactive `session/load` by id.
             use acp::Agent as _;
-            use crate::agent::config::Config as AgentConfig;
             use xai_grok_login::{AuthManager, GrokComConfig};
             let auth_dir = tempfile::tempdir().expect("auth dir");
             let auth_manager = std::sync::Arc::new(AuthManager::new(
@@ -2157,7 +2001,7 @@ async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             let agent = crate::agent::mvp_agent::MvpAgent::new(
                 GatewaySender::new(tx),
-                &AgentConfig::default(),
+                &interactive_config(&server),
                 auth_manager,
                 None,
                 None,
@@ -2188,13 +2032,10 @@ async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model
             let conversation = handle.chat_state_handle.get_conversation().await;
             let head = match conversation.first() {
                 Some(ConversationItem::System(sys)) => sys.content.to_string(),
-                other => format!("{other:?}"),
+                other => panic!("expected an interactive system prompt, got {other:?}"),
             };
-            eprintln!(
-                "memory sections after load: loaded head <memory>={} subagent mark={}",
-                has_memory_section_marker(&head),
-                head.contains(SUBAGENT_PROMPT_MARK)
-            );
+            let stored = handle.sync_and_pin().await.unwrap().chat_history().unwrap();
+            assert!(matches!(stored.first(), Some(ConversationItem::System(sys)) if sys.content.as_ref() == head));
             assert!(
                 aborted_chat.contains(SUBAGENT_PROMPT_MARK),
                 "fixture: the aborted legacy child's chat file holds the wake-installed subagent prompt"
@@ -2207,34 +2048,7 @@ async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model
         .await;
 }
 
-/// Drift reopen (harness-lead): the aborted legacy child's chat file carries a stale
-/// "Current Date" in the wake-installed subagent prompt (builder.rs:1342-1372 renders it
-/// from the clock); a reopen must not keep that stale date (spawn.rs:1552-1562 never refreshes
-/// the reminder). The stored date is rewritten to 2001-02-03 before the interactive session/load.
-/// NoUnpublishedPrefix (harness-lead): an aborted legacy child whose chat file gained the
-/// subagent system prompt from the wake's install, loaded by id through `session/load` by an
-/// interactive client. The reloaded session must not keep the subagent's prompt.
-/// Why this passes (probe at ad4e151b2, not the memory-section mismatch formal suggested in lab
-/// eddf098): the stored subagent head and the fresh prompt both lack the `"\n<memory>\n"` section
-/// (logged below), and the spawn prefix build keeps the stored subagent head (spawn.rs:1540-1550,
-/// prompt_build.rs:315-331 and :337-364). The head is replaced later: `load_session` restores the
-/// persisted model (session_setup.rs:1377, `restore_persisted_model`), the child is persisted as
-/// `test-model` and the restore resolves `grok-4.7`, and that model switch rewrites every System
-/// item to the interactive prompt (model_switch.rs:179-197). So this test does not cover B (the
-/// interactive reload keeping the subagent prompt when nothing replaces it).
-/// The `_meta.noReplay: true` on the in-process `session/load` is moot for this check: it is read
-/// only by replay (session_setup.rs:1500-1512), which runs after the spawn prefix build that decides
-/// the system prompt.
-
-/// (b3) Drift reopen / B: as (b), but the child's summary is rewritten so the persisted model is the
-/// one the interactive load restores (grok-4.7). No model switch, so the model-switch prompt rewrite
-/// (model_switch.rs:179-197) does not run (probe: skip_prompt_rewrite=true). The stored "Current Date"
-/// is rewritten to 2001-02-03 before the interactive session/load. RED at base d65fb1fd and at head:
-/// it fails on the subagent-prompt assert, which comes before the stale-date assert, so the reload
-/// keeps the wake-installed subagent prompt (and with it the stored reminder).
-/// The `_meta.noReplay: true` on the in-process `session/load` is moot: it is read only by replay
-/// (session_setup.rs:1500-1512), after the spawn prefix build.
-#[ignore = "pre-existing at d65fb1fd: legacy-child interactive reload keeps the subagent prompt and its stale reminder (formal RemObsEquiv V 7/7/4, lab eddf098)"]
+/// The checked boot rewrite refreshes the reminder even without a model switch.
 #[tokio::test(flavor = "current_thread")]
 async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model_refreshes_the_stale_reminder() {
     use crate::session::storage::StorageAdapter;
@@ -2302,21 +2116,7 @@ async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model
                 cwd: child_cwd.clone(),
             };
             let child_session_dir = crate::session::persistence::session_dir(&child_info);
-            let chat_path = child_session_dir.join("chat_history.jsonl");
-            let kept: Vec<String> = std::fs::read_to_string(&chat_path)
-                .expect("chat file")
-                .lines()
-                .skip(1)
-                .map(str::to_owned)
-                .collect();
-            std::fs::write(&chat_path, format!("{}\n", kept.join("\n"))).expect("drop the system line");
-            let summary_path = child_session_dir.join("summary.json");
-            let mut summary_json: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&summary_path).expect("summary"))
-                    .expect("summary json");
-            summary_json["num_chat_messages"] = kept.len().into();
-            std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).expect("encode"))
-                .expect("legacy summary");
+            drop_persisted_system(&child_info).await;
             while gateway_rx.try_recv().is_ok() {}
 
             assert_eq!(
@@ -2335,36 +2135,23 @@ async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model
             coordinator.await.expect("coordinator");
             usage_ack.abort();
 
-            let aborted_chat = std::fs::read_to_string(&chat_path).expect("chat after the abort");
+            let aborted_chat = String::from_utf8(session_data(&child_session_dir, "chat_history.jsonl")).unwrap();
             let stored_head = chat_file_system_head(&aborted_chat);
             assert!(
                 stored_head.contains(SUBAGENT_PROMPT_MARK),
                 "precondition: the aborted legacy child's chat file starts with the subagent prompt"
             );
-            let stored_system_prompt_txt =
-                std::fs::read_to_string(child_session_dir.join("system_prompt.txt")).unwrap_or_default();
-            eprintln!(
-                "memory sections before load: stored chat head <memory>={} system_prompt.txt <memory>={}",
-                has_memory_section_marker(&stored_head),
-                has_memory_section_marker(&stored_system_prompt_txt)
-            );
 
             // Make the stored Current Date stale.
             let stale_chat = regex_replace_current_date(&aborted_chat);
             assert_ne!(stale_chat, aborted_chat, "fixture: the stored prompt has a Current Date");
-            std::fs::write(&chat_path, &stale_chat).expect("stale date");
+            replace_chat(&child_info, &stale_chat).await;
 
             // (a3)/(b3): persist the model the interactive load restores (grok-4.7), so the load's
             // model restore has nothing to switch and its prompt rewrite does not run.
-            {
-                let mut summary_json: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(&summary_path).expect("summary")).expect("summary json");
-                summary_json["current_model_id"] = serde_json::Value::String("grok-4.7".into());
-                std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).expect("encode")).expect("set model");
-            }
+            set_restored_model(&child_info).await;
             // Interactive `session/load` by id.
             use acp::Agent as _;
-            use crate::agent::config::Config as AgentConfig;
             use xai_grok_login::{AuthManager, GrokComConfig};
             let auth_dir = tempfile::tempdir().expect("auth dir");
             let auth_manager = std::sync::Arc::new(AuthManager::new(
@@ -2374,7 +2161,7 @@ async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             let agent = crate::agent::mvp_agent::MvpAgent::new(
                 GatewaySender::new(tx),
-                &AgentConfig::default(),
+                &interactive_config(&server),
                 auth_manager,
                 None,
                 None,
@@ -2405,13 +2192,10 @@ async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model
             let conversation = handle.chat_state_handle.get_conversation().await;
             let head = match conversation.first() {
                 Some(ConversationItem::System(sys)) => sys.content.to_string(),
-                other => format!("{other:?}"),
+                other => panic!("expected an interactive system prompt, got {other:?}"),
             };
-            eprintln!(
-                "memory sections after load: loaded head <memory>={} subagent mark={}",
-                has_memory_section_marker(&head),
-                head.contains(SUBAGENT_PROMPT_MARK)
-            );
+            let stored = handle.sync_and_pin().await.unwrap().chat_history().unwrap();
+            assert!(matches!(stored.first(), Some(ConversationItem::System(sys)) if sys.content.as_ref() == head));
             assert!(
                 aborted_chat.contains(SUBAGENT_PROMPT_MARK),
                 "fixture: the aborted legacy child's chat file holds the wake-installed subagent prompt"
@@ -2442,7 +2226,69 @@ fn chat_file_system_head(chat: &str) -> String {
     value["content"].as_str().unwrap_or("").to_string()
 }
 
-/// Same marker as `has_memory_section` (prompt_build.rs:366-368).
-fn has_memory_section_marker(prompt: &str) -> bool {
-    prompt.contains("\n<memory>\n")
+fn interactive_config(
+    server: &xai_grok_test_support::MockInferenceServer,
+) -> crate::agent::config::Config {
+    use crate::agent::config::{Config, ConfigModelOverride};
+
+    let mut config = Config::default();
+    config.endpoints.models_base_url = Some(server.url());
+    config.models.default = Some("grok-4.7".into());
+    for model in ["grok-4.7", "test-model"] {
+        config.config_models.insert(
+            model.to_owned(),
+            ConfigModelOverride {
+                model: Some(model.to_owned()),
+                base_url: Some(server.url()),
+                api_key: Some(model.to_owned()),
+                api_backend: Some(crate::sampling::ApiBackend::Responses),
+                context_window: Some(256_000),
+                ..Default::default()
+            },
+        );
+    }
+    config
+}
+
+fn session_data(dir: &std::path::Path, name: &str) -> Vec<u8> {
+    crate::session::SessionTranscriptReader::open(dir)
+        .unwrap()
+        .bytes(name)
+        .expect("journal fixture")
+        .to_vec()
+}
+
+async fn drop_persisted_system(info: &SessionInfo) {
+    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+    let dir = crate::session::persistence::session_dir(info);
+    let items = crate::session::SessionTranscriptReader::open(&dir)
+        .unwrap()
+        .chat_history()
+        .unwrap();
+    assert!(matches!(items.first(), Some(ConversationItem::System(_))));
+    JsonlStorageAdapter::new()
+        .replace_chat_history(info, &items[1..])
+        .await
+        .unwrap();
+}
+
+async fn replace_chat(info: &SessionInfo, serialized: &str) {
+    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+    let items: Vec<ConversationItem> = serialized
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    JsonlStorageAdapter::new()
+        .replace_chat_history(info, &items)
+        .await
+        .unwrap();
+}
+
+async fn set_restored_model(info: &SessionInfo) {
+    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+    JsonlStorageAdapter::new()
+        .update_current_model(info, &acp::ModelId::new("grok-4.7"))
+        .await
+        .unwrap();
 }

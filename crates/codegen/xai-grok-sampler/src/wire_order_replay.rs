@@ -11,16 +11,9 @@ use std::time::Duration;
 use futures_util::stream;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use xai_grok_sampling_types::conversation::native_search_history::{
-    NativeHistoryBoundary, NativeHistoryCapture, NativeHistoryExecution,
-    NativeHistoryRequestContext, NativeHistoryRequirement, NativeHistoryVersions,
-    NativeHistoryWriteAuthority, NativeLineage,
-};
-use xai_grok_sampling_types::conversation::projection::{NativeReplayDialect, NativeReplayDomain};
 use xai_grok_sampling_types::messages::MessageStreamEvent;
 use xai_grok_sampling_types::{
-    ApiBackend, ConversationItem, ConversationRequest, SamplingError, SearchAdmission,
-    ToolExposure, ToolSpec,
+    ConversationItem, ConversationRequest, SamplingError, SearchAdmission, ToolExposure, ToolSpec,
 };
 
 use crate::events::SamplingEvent;
@@ -152,7 +145,7 @@ async fn decode(content: &[Value]) -> Vec<ConversationItem> {
         .expect("wire-order stream completed")
 }
 
-fn replay_request(items: Vec<ConversationItem>, selected: bool) -> ConversationRequest {
+fn replay_request(items: Vec<ConversationItem>) -> ConversationRequest {
     let admission = SearchAdmission {
         supports_search_tool: true,
         has_searchable_tools: true,
@@ -174,59 +167,11 @@ fn replay_request(items: Vec<ConversationItem>, selected: bool) -> ConversationR
         }),
         exposure: ToolExposure::Immediate,
     }];
-    if selected {
-        let context = NativeHistoryRequestContext::captured(
-            NativeHistoryRequirement::Selected,
-            NativeHistoryCapture {
-                history: NativeHistoryBoundary {
-                    items: request.items.len() as u64,
-                    digest: "0".repeat(64),
-                },
-                history_revision: 1,
-                lineage: NativeLineage {
-                    id: "wire-order".into(),
-                    source_revision: 1,
-                    source_digest: "0".repeat(64),
-                },
-                native_generation: 1,
-                high_water: 1,
-                projection_revision: 0,
-                strict_append_sequence: 1,
-                binding_generation: 1,
-                install_generation: 1,
-                issued_request: "wire-order".into(),
-                target: NativeReplayDomain {
-                    backend: ApiBackend::Messages,
-                    dialect: NativeReplayDialect::Messages,
-                    model: MODEL.into(),
-                    row: MODEL.into(),
-                    provider: "anthropic".into(),
-                    deployment: "test".into(),
-                    deployment_revision: "test".into(),
-                    endpoint: "https://example.invalid/v1/messages".into(),
-                    principal: "test".into(),
-                },
-                execution: NativeHistoryExecution::Server,
-                original_admission: admission,
-                versions: NativeHistoryVersions {
-                    schema: 3,
-                    policy: 1,
-                    projection: 1,
-                    reader: 3,
-                    limits: 2,
-                },
-            },
-            NativeHistoryWriteAuthority::SendOnly,
-        );
-        request.native_history = Some(
-            xai_grok_sampling_types::request_validation::NativeHistoryRequest::new(context, None),
-        );
-    }
     request
 }
 
-fn encode(items: Vec<ConversationItem>, selected: bool) -> (Value, Vec<u8>) {
-    let request = replay_request(items, selected);
+fn encode(items: Vec<ConversationItem>) -> (Value, Vec<u8>) {
+    let request = replay_request(items);
     let messages = xai_grok_sampling_types::build_messages_request(&request);
     let encoded =
         xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
@@ -308,33 +253,9 @@ fn byte_pos(bytes: &[u8], needle: &str) -> usize {
 }
 
 #[tokio::test]
-async fn wire_order_w2_selected_p0_next_request_is_provider_order() {
-    let content = p0_content();
-    let items = history_for(&content, "Probe vsim").await;
-    let (body, bytes) = encode(items, true);
-    let actual = assistant_content_with(&body, SIG_T1);
-    let expected = Value::Array(content);
-    assert_eq!(
-        serde_json::to_vec(actual).expect("actual content bytes"),
-        serde_json::to_vec(&expected).expect("provider content bytes"),
-        "w2 selected p0 assistant content is not byte-equal to provider order [{}]",
-        fingerprints(&body).join(" | ")
-    );
-    // `toolu_p0` is a suffix of `srvtoolu_p0`, so the id key is the byte anchor.
-    let t1 = byte_pos(&bytes, SIG_T1);
-    let search = byte_pos(&bytes, &format!("\"id\":\"{SRV_ID}\""));
-    let t2 = byte_pos(&bytes, SIG_T2);
-    let tool = byte_pos(&bytes, &format!("\"id\":\"{TOOL_ID}\""));
-    assert!(
-        t1 < search && search < t2 && t2 < tool,
-        "w2 byte order t1={t1} search={search} t2={t2} tool={tool}"
-    );
-}
-
-#[tokio::test]
 async fn wire_order_w3_inactive_d2_keeps_t2_out_of_t1() {
     let items = history_for(&p0_content(), "Probe vsim").await;
-    let (body, _) = encode(items, false);
+    let (body, _) = encode(items);
     let flat = fingerprints(&body);
     assert_eq!(
         flat,
@@ -357,7 +278,7 @@ async fn wire_order_w4_closed_turn_keeps_turn1_order() {
     items.push(ConversationItem::user("turn two"));
     items.push(ConversationItem::assistant("plain answer"));
     items.push(ConversationItem::user("turn three"));
-    let (body, _) = encode(items, false);
+    let (body, _) = encode(items);
     let flat = fingerprints(&body);
     assert_eq!(
         flat,
@@ -376,47 +297,6 @@ async fn wire_order_w4_closed_turn_keeps_turn1_order() {
         "w4 closed turn 1 lost provider order in the turn-3 request"
     );
 }
-
-/// The Selected arm of w4 (ant lab#48, closed earlier turn). Under the
-/// bucketed decoder the turn-1 content becomes ant's `bk2_a` shape
-/// `[thinking, thinking, server_tool_use, tool_search_tool_result, tool_use]`,
-/// which Messages rejects with 400 "... cannot be modified"; the provider-order
-/// twin is accepted.
-#[tokio::test]
-async fn wire_order_w4_selected_closed_turn_keeps_turn1_bytes() {
-    let content = p0_content();
-    let mut items = history_for(&content, "turn one").await;
-    items.push(ConversationItem::user("turn two"));
-    items.push(ConversationItem::assistant("plain answer"));
-    items.push(ConversationItem::user("turn three"));
-    let (body, _) = encode(items, true);
-    let actual = assistant_content_with(&body, SIG_T1);
-    let kinds: Vec<&str> = actual
-        .as_array()
-        .expect("turn-1 content array")
-        .iter()
-        .map(|block| block.get("type").and_then(Value::as_str).unwrap_or("?"))
-        .collect();
-    assert_ne!(
-        kinds,
-        vec![
-            "thinking",
-            "thinking",
-            "server_tool_use",
-            "tool_search_tool_result",
-            "tool_use"
-        ],
-        "w4 selected turn 1 is ant's bk2_a bucketed 400 shape [{}]",
-        fingerprints(&body).join(" | ")
-    );
-    assert_eq!(
-        serde_json::to_vec(actual).expect("actual content bytes"),
-        serde_json::to_vec(&Value::Array(content)).expect("provider content bytes"),
-        "w4 selected closed turn 1 is not byte-equal to provider order in the turn-3 request [{}]",
-        fingerprints(&body).join(" | ")
-    );
-}
-
 #[tokio::test]
 async fn wire_order_w5_control_shapes_stay_in_provider_order() {
     for (label, content) in [
@@ -424,14 +304,33 @@ async fn wire_order_w5_control_shapes_stay_in_provider_order() {
         ("plain", plain_control_content()),
     ] {
         let items = history_for(&content, "Probe vsim").await;
-        let (body, bytes) = encode(items, true);
+        let (body, bytes) = encode(items);
         let actual = assistant_content_with(&body, SIG_T1);
-        assert_eq!(
-            actual,
-            &Value::Array(content.clone()),
-            "w5 {label} control bytes changed [{}]",
-            fingerprints(&body).join(" | ")
-        );
+        if label == "opus" {
+            // Projection splits the search into an assistant call and a user result.
+            // Keep the original thinking together with the projected call.
+            assert_eq!(
+                actual,
+                &json!([
+                    thinking("first thought", SIG_T1),
+                    {"type":"tool_use","id":SRV_ID,"name":"tool_search_tool_bm25","input":{"query":"refprobe"}}
+                ])
+            );
+            assert_eq!(
+                fingerprints(&body),
+                vec![
+                    "user:text:Probe vsim".to_string(),
+                    format!("assistant:thinking:{SIG_T1}"),
+                    format!("assistant:tool_use:{SRV_ID}"),
+                    format!("user:tool_result:{SRV_ID}"),
+                    "assistant:text:opus answer".to_string(),
+                    format!("assistant:tool_use:{TOOL_ID}"),
+                    format!("user:tool_result:{TOOL_ID}"),
+                ]
+            );
+        } else {
+            assert_eq!(actual, &Value::Array(content));
+        }
         let t1 = byte_pos(&bytes, SIG_T1);
         let tool = byte_pos(&bytes, TOOL_ID);
         assert!(t1 < tool, "w5 {label} thinking follows the client tool");

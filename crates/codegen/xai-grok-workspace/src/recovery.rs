@@ -353,24 +353,21 @@ pub fn purge_spilled_items(workspace_home: &Path) -> u32 {
 /// Default maximum age for a per-session state directory before the [`cleanup_stale_sessions`] janitor reclaims it.
 pub const DEFAULT_SESSION_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// Remove `<workspace_home>/sessions/` dirs whose mtime is older than `max_age`, bounding growth of a long-lived workspace.
+/// Remove `<workspace_home>/session-data/` dirs whose mtime is older than `max_age`, bounding growth of a long-lived workspace.
 /// Mtime advances on atomic-rename persistence, a close-enough last-activity signal. Errors are swallowed so the janitor never fails boot; stray files and future mtimes stay.
 pub async fn cleanup_stale_sessions(workspace_home: &Path, max_age: Duration) {
-    let sessions_dir = workspace_home.join("sessions");
-    let Ok(mut entries) = tokio::fs::read_dir(&sessions_dir).await else {
-        return; // No sessions dir yet (first boot).
+    let Ok(sessions_dir) = crate::session::workspace_sidecar_root(workspace_home) else {
+        return;
     };
-
+    let Ok(Ok(entries)) =
+        tokio::task::spawn_blocking(move || xai_grok_config::session_io::list(&sessions_dir)).await
+    else {
+        return;
+    };
     let mut removed = 0u32;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let Ok(ft) = entry.file_type().await else {
-            continue;
-        };
-        if !ft.is_dir() {
-            continue;
-        }
-        let path = entry.path();
-        if let Ok(metadata) = tokio::fs::metadata(&path).await
+    for path in entries {
+        if let Ok(metadata) = tokio::fs::symlink_metadata(&path).await
+            && metadata.is_dir()
             && let Ok(modified) = metadata.modified()
             && let Ok(age) = modified.elapsed()
             && age > max_age
@@ -760,14 +757,21 @@ mod tests {
     #[tokio::test]
     async fn cleanup_removes_stale_session_dir() {
         let home = tempfile::TempDir::new().unwrap();
-        let stale = home.path().join("sessions").join("sess-old");
+        let stale = home.path().join("session-data").join("sess-old");
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("tool_state.json"), b"{}").unwrap();
+        let legacy = home.path().join("sessions/sess-old");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("tool_state.json"), b"{}").unwrap();
         // Guarantee `age > Duration::ZERO` regardless of mtime resolution.
         tokio::time::sleep(Duration::from_millis(15)).await;
 
         cleanup_stale_sessions(home.path(), Duration::ZERO).await;
 
+        assert_eq!(
+            std::fs::read(legacy.join("tool_state.json")).unwrap(),
+            b"{}"
+        );
         assert!(
             !stale.exists(),
             "a session dir older than max_age must be removed"
@@ -777,7 +781,7 @@ mod tests {
     #[tokio::test]
     async fn cleanup_keeps_fresh_session_dir() {
         let home = tempfile::TempDir::new().unwrap();
-        let fresh = home.path().join("sessions").join("sess-new");
+        let fresh = home.path().join("session-data").join("sess-new");
         std::fs::create_dir_all(&fresh).unwrap();
         std::fs::write(fresh.join("tool_state.json"), b"{}").unwrap();
 
@@ -793,7 +797,7 @@ mod tests {
         );
     }
 
-    /// No `sessions/` directory (first boot) is a silent no-op, not a panic.
+    /// No `session-data/` directory (first boot) is a silent no-op, not a panic.
     #[tokio::test]
     async fn cleanup_missing_sessions_dir_is_noop() {
         let home = tempfile::TempDir::new().unwrap();
@@ -801,11 +805,11 @@ mod tests {
         assert!(home.path().exists(), "home is left untouched");
     }
 
-    /// Stray files under `sessions/` are never removed, only directories.
+    /// Stray files under `session-data/` are never removed, only directories.
     #[tokio::test]
     async fn cleanup_ignores_non_dir_entries() {
         let home = tempfile::TempDir::new().unwrap();
-        let sessions = home.path().join("sessions");
+        let sessions = home.path().join("session-data");
         std::fs::create_dir_all(&sessions).unwrap();
         let stray = sessions.join("stray.txt");
         std::fs::write(&stray, b"not a session dir").unwrap();
@@ -815,7 +819,7 @@ mod tests {
 
         assert!(
             stray.exists(),
-            "stray files under sessions/ must never be removed"
+            "stray files under session-data/ must never be removed"
         );
     }
 
@@ -823,7 +827,7 @@ mod tests {
     #[tokio::test]
     async fn cleanup_removes_only_expired_dirs() {
         let home = tempfile::TempDir::new().unwrap();
-        let sessions = home.path().join("sessions");
+        let sessions = home.path().join("session-data");
         let old = sessions.join("sess-old");
         let fresh = sessions.join("sess-fresh");
         std::fs::create_dir_all(&old).unwrap();

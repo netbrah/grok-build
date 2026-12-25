@@ -142,7 +142,6 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
     // Route via that FIFO channel so a racing auto-title SetTitle cannot overtake
     let resident = agent.resident_handle(&session_id);
     // True only when the actor took the message: a resident session whose channel is closed has no RemoteSync to post, so it falls back to the dormant remote write below (S2)
-    // R5-N3: "took" means the send succeeded. If the actor later exits without draining the queued message, nothing posts: the remote title stays stale, the latch is not harmed, and there is no fallback (pre-existing, outside S2)
     let mut actor_took_it = false;
     if let Some(handle) = resident {
         actor_took_it = handle
@@ -172,8 +171,7 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
     // Send a SessionSummaryGenerated notification so the TUI updates its title
     notify_session_title(agent, session_id, &title).await;
 
-    // Dormant sessions (or a resident one whose actor channel is closed) only: a live actor already posts the title with its live metadata (SetTitle),
-    // and a second post built from the disk summary would replace the live nativeFormLatch on the backend
+    // Dormant sessions and closed actors have no remote task to mirror a rename.
     let mut remote_error = None;
     if !actor_took_it
         && agent.is_writeback_storage()
@@ -188,28 +186,14 @@ async fn handle_session_rename(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
         metadata.title_is_manual = Some(true);
         metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
         let client = BackendClient::new().with_auth_manager(agent.auth_manager.clone());
-        // Dormant writer: carry the remote latch through (Ruling R-8.1a, remote/latch_carry.rs)
-        match crate::remote::latch_carry::metadata_with_remote_latch(
-            &client,
-            &req.session_id,
-            &metadata,
-        )
-        .await
+        if let Err(e) = client
+            .save_session_data(&req.session_id, &[], Some(&metadata))
+            .await
         {
-            Ok(metadata) => {
-                if let Err(e) = client
-                    .save_session_data_value(&req.session_id, &[], Some(metadata))
-                    .await
-                {
-                    tracing::warn!(?e, session_id = %req.session_id, "failed to sync renamed title to backend");
-                }
-            }
-            Err(e) => {
-                tracing::warn!(?e, session_id = %req.session_id, "rename: remote metadata unreadable; backend not updated");
-                remote_error = Some(format!(
-                    "renamed locally, but the backend was not updated (remote metadata unreadable: {e})"
-                ));
-            }
+            tracing::warn!(?e, session_id = %req.session_id, "failed to sync renamed title to backend");
+            remote_error = Some(format!(
+                "Renamed locally, but the backend update failed ({e})"
+            ));
         }
     }
 
@@ -295,30 +279,14 @@ async fn reset_session_title_to_auto(
             metadata.title_is_manual = Some(false);
             metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
             let client = BackendClient::new().with_auth_manager(agent.auth_manager.clone());
-            // Dormant writer: carry the remote latch through (Ruling R-8.1a, remote/latch_carry.rs)
-            match crate::remote::latch_carry::metadata_with_remote_latch(
-                &client, session_id, &metadata,
-            )
-            .await
+            if let Err(e) = client
+                .save_session_data(session_id, &[], Some(&metadata))
+                .await
             {
-                Ok(metadata) => {
-                    if let Err(e) = client
-                        .save_session_data_value(session_id, &[], Some(metadata))
-                        .await
-                    {
-                        tracing::warn!(
-                            ?e,
-                            session_id = %session_id,
-                            "failed to clear remote title on unpin"
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(?e, session_id = %session_id, "unpin: remote metadata unreadable; backend not updated");
-                    remote_error = Some(format!(
-                        "unpinned locally, but the backend was not updated (remote metadata unreadable: {e})"
-                    ));
-                }
+                tracing::warn!(?e, %session_id, "failed to clear remote title on unpin");
+                remote_error = Some(format!(
+                    "Unpinned locally, but the backend update failed ({e})"
+                ));
             }
         }
         // `titleIsManual: false` is distinct from absent meta (absent means a racing auto title)
@@ -952,7 +920,7 @@ async fn handle_commands_list(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
 // session/fork
 
 async fn handle_session_fork(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
-    use crate::session::fork::{ForkSessionRequest, fork_session};
+    use crate::session::fork::{ForkSessionRequest, fork_session_from_snapshot};
 
     let request: ForkSessionRequest = parse_params(args)?;
     if let Some(id) = request.new_session_id.as_deref() {
@@ -960,9 +928,25 @@ async fn handle_session_fork(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRes
     }
 
     let agent_id = agent_id();
-    let response = fork_session(request, &agent_id, Some(agent.auth_manager.clone()))
-        .await
-        .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
+    let source = acp::SessionId::new(request.source_session_id.clone());
+    let snapshot = match agent.session_handle_waiting_for_load(&source).await {
+        Some(handle)
+            if handle.info.cwd == request.source_cwd && !handle.persistence_tx.is_closed() =>
+        {
+            Some(handle.sync_and_pin().await.map_err(|error| {
+                acp::Error::internal_error().data(format!("Failed to capture fork source: {error}"))
+            })?)
+        }
+        _ => None,
+    };
+    let response = fork_session_from_snapshot(
+        request,
+        &agent_id,
+        Some(agent.auth_manager.clone()),
+        snapshot,
+    )
+    .await
+    .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
 
     to_raw_response(&response)
 }

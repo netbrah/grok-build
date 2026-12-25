@@ -116,31 +116,19 @@ pub fn fork_session_params(
 /// Whether a persisted session (or its cwd) is worktree-backed.
 /// Mirrors in-session `/fork` reading `agent.session.is_worktree`.
 pub fn parent_session_is_worktree(session_id: &str, cwd: &Path) -> bool {
-    let cwd_str = cwd.to_string_lossy();
-    let sessions_root = xai_grok_shell::util::grok_home::grok_home().join("sessions");
-    let encoded = xai_grok_shell::util::grok_home::encode_cwd_dirname(&cwd_str);
-    let summary_path = sessions_root
-        .join(encoded)
-        .join(session_id)
-        .join("summary.json");
-    if let Ok(bytes) = std::fs::read(&summary_path)
-        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
-    {
-        if v.get("session_kind").and_then(|k| k.as_str()) == Some("worktree") {
-            return true;
-        }
-        if v.get("source_workspace_dir")
-            .and_then(|k| k.as_str())
-            .is_some_and(|s| !s.is_empty())
-        {
-            return true;
-        }
-        if v.get("worktree_label")
-            .and_then(|k| k.as_str())
-            .is_some_and(|s| !s.is_empty())
-        {
-            return true;
-        }
+    let home = xai_grok_shell::util::grok_home::grok_home();
+    if xai_grok_shell::session::SessionTranscriptReader::open_in(
+        &home,
+        &cwd.to_string_lossy(),
+        session_id,
+    )
+    .and_then(|snapshot| snapshot.summary())
+    .is_ok_and(|summary| {
+        summary.session_kind.as_deref() == Some("worktree")
+            || summary.source_workspace_dir.is_some_and(|s| !s.is_empty())
+            || summary.worktree_label.is_some_and(|s| !s.is_empty())
+    }) {
+        return true;
     }
     if let Some(info) = crate::git_info::compute_cwd_git_info(cwd) {
         return info.is_worktree;
@@ -833,16 +821,31 @@ pub(crate) const WORKTREE_NO_RESTORE_CODE_NOTICE: &str =
 /// Preflight: preferred id must be a UUID and not a persisted session under `cwd`.
 /// Agent `session/new` rejects non-UUID `_meta.sessionId`; fail fast here so CLI users get a clear error before ACP.
 pub fn ensure_session_id_available(session_id: &str, cwd: &str) -> anyhow::Result<()> {
-    if uuid::Uuid::try_parse(session_id).is_err() {
-        anyhow::bail!("Error: --session-id must be a valid UUID (got '{session_id}').");
+    if uuid::Uuid::try_parse(session_id).is_err()
+        || !session_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+    {
+        anyhow::bail!(
+            "Error: --session-id must be a valid UUID in lowercase (got '{session_id}')."
+        );
     }
-    if xai_grok_shell::session::tombstone::is_deleted(session_id) {
+    ensure_session_id_available_in(
+        &xai_grok_shell::util::grok_home::grok_home(),
+        session_id,
+        cwd,
+    )
+}
+
+fn ensure_session_id_available_in(home: &Path, session_id: &str, cwd: &str) -> anyhow::Result<()> {
+    if xai_grok_shell::session::tombstone::is_deleted_in(home, session_id) {
         anyhow::bail!("Error: Session ID {session_id} was deleted and cannot be reused.");
     }
-    if xai_grok_shell::session::persistence::session_exists_for_cwd(session_id, cwd) {
-        anyhow::bail!("Error: Session ID {session_id} is already in use.");
+    match xai_grok_shell::session::SessionTranscriptReader::open_in(home, cwd, session_id) {
+        Ok(_) => anyhow::bail!("Error: Session ID {session_id} is already in use."),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    Ok(())
 }
 /// Materialize CLI intent into a concrete startup plan (I/O + remote restore).
 pub async fn materialize_startup(
@@ -1899,10 +1902,7 @@ mod tests {
     }
     #[test]
     fn remote_restore_follows_compiled_restore_stack() {
-        assert_eq!(
-            MaterializeCtx::from_pager_args(&parse(&["grok"])).allow_remote_restore,
-            false
-        );
+        assert!(!MaterializeCtx::from_pager_args(&parse(&["grok"])).allow_remote_restore);
     }
     #[test]
     fn from_pager_args_does_not_probe_tty_for_progress() {
@@ -2307,7 +2307,7 @@ mod tests {
         let _cleanup = RmDirOnDrop(sessions_cwd_dir.clone());
         let session_dir = sessions_cwd_dir.join(&id);
         std::fs::create_dir_all(&session_dir).unwrap();
-        std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
+        crate::test_util::write_replay_summary(&session_dir);
         let out = materialize_startup_for_cwd(
             chat_ctx(),
             SessionStartupIntent::Resume {

@@ -48,8 +48,12 @@ pub fn conversations_lane_active() -> bool {
 /// Client-sent `kind` of `chat`/`build` is honored only behind `feature = "local-workspace"` (pager welcome Local history).
 /// Chat-only Desktop/ACP agents keep the force-rewrite so `kind: ["build"]` cannot surface Build rows.
 pub fn parse_list_req(raw: &str) -> Result<ListReq, serde_json::Error> {
+    parse_list_req_for_mode(raw, crate::agent::chat_modes::process_chat_mode_enabled())
+}
+
+fn parse_list_req_for_mode(raw: &str, chat_mode: bool) -> Result<ListReq, serde_json::Error> {
     let mut req: ListReq = serde_json::from_str(raw)?;
-    if crate::agent::chat_modes::process_chat_mode_enabled() {
+    if chat_mode {
         let honor_client_kind = cfg!(feature = "local-workspace") && client_sent_kind_filter(&req);
         if !honor_client_kind {
             force_kind_chat(&mut req);
@@ -976,7 +980,7 @@ mod tests {
         }
         {
             let _on = xai_grok_test_support::EnvGuard::set("GROK_SESSION_LIST_CONVERSATIONS", "1");
-            assert_eq!(conversations_lane_enabled(), false);
+            assert!(!conversations_lane_enabled());
         }
         {
             let _off = xai_grok_test_support::EnvGuard::set("GROK_SESSION_LIST_CONVERSATIONS", "0");
@@ -998,14 +1002,13 @@ mod tests {
         {
             let _desktop =
                 xai_grok_test_support::EnvGuard::set("GROK_SESSION_LIST_CONVERSATIONS", "1");
-            assert_eq!(conversations_lane_active(), false);
+            assert!(!conversations_lane_active());
         }
         {
             let _chat = xai_grok_test_support::EnvGuard::set(GROK_CHAT_MODE_ENV, "1");
-            assert_eq!(
-                conversations_lane_active(),
-                false,
-                "process chat mode must enable the lane (chat feature only)"
+            assert!(
+                !conversations_lane_active(),
+                "the hard-off build ignores the process chat environment"
             );
         }
     }
@@ -1014,60 +1017,43 @@ mod tests {
     #[serial_test::serial]
     fn parse_list_req_forces_kind_under_process_chat_mode_only() {
         use crate::agent::chat_modes::GROK_CHAT_MODE_ENV;
-        let raw = serde_json::json!({
-            "_meta": { "x.ai/facetFilters": { "kind": ["build"], "starred": [true] } },
-        })
-        .to_string();
-        {
-            let _off = xai_grok_test_support::EnvGuard::unset(GROK_CHAT_MODE_ENV);
-            let req = parse_list_req(&raw).expect("parse");
-            let parsed = ParsedMeta::parse(req.meta.as_ref());
-            assert_eq!(
-                parsed.facet_filters.get(KIND_FACET_KEY),
-                Some(&vec![serde_json::json!("build")]),
-                "non-chat: client kind filter untouched"
-            );
-        }
-        {
-            let _on = xai_grok_test_support::EnvGuard::set(GROK_CHAT_MODE_ENV, "1");
-            let req = parse_list_req(&raw).expect("parse");
-            let parsed = ParsedMeta::parse(req.meta.as_ref());
-            let expected_build = if cfg!(feature = "local-workspace") {
-                Some(&vec![serde_json::json!("build")])
-            } else {
-                Some(&vec![serde_json::json!("build")])
-            };
-            assert_eq!(
-                parsed.facet_filters.get(KIND_FACET_KEY),
-                expected_build,
-                "client kind=build under process chat mode"
-            );
-            assert_eq!(
-                parsed.facet_filters.get("starred"),
-                Some(&vec![serde_json::json!(true)]),
-                "other facets pass through"
-            );
-            let req = parse_list_req("{}").expect("parse");
-            let parsed = ParsedMeta::parse(req.meta.as_ref());
-            let expected = None;
-            assert_eq!(
-                parsed.facet_filters.get(KIND_FACET_KEY),
-                expected,
-                "absent client kind still forces chat under process chat mode"
-            );
-            for bad in [
-                serde_json::json!({ "_meta": { "x.ai/facetFilters": { "kind": [] } } }),
-                serde_json::json!({ "_meta": { "x.ai/facetFilters": { "kind": null } } }),
-                serde_json::json!({ "_meta": { "x.ai/facetFilters": { "kind": ["other"] } } }),
-            ] {
-                let req = parse_list_req(&bad.to_string()).expect("parse");
-                let parsed = ParsedMeta::parse(req.meta.as_ref());
-                assert_eq!(
-                    parsed.facet_filters.get(KIND_FACET_KEY),
-                    expected,
-                    "empty/null/unknown kind must still force chat: {bad}"
-                );
+        use serde_json::json;
+
+        let _off = xai_grok_test_support::EnvGuard::unset(GROK_CHAT_MODE_ENV);
+        for (kind, recognized) in [
+            (Some(json!(["build"])), true),
+            (Some(json!("chat")), true),
+            (None, false),
+            (Some(json!([])), false),
+            (Some(json!(null)), false),
+            (Some(json!(["other"])), false),
+        ] {
+            let mut filters = json!({ "starred": [true] });
+            if let Some(value) = &kind {
+                filters["kind"] = value.clone();
             }
+            let raw = json!({ "_meta": { "x.ai/facetFilters": filters } }).to_string();
+            let parsed = |req: ListReq| ParsedMeta::parse(req.meta.as_ref()).facet_filters;
+            let untouched = parsed(parse_list_req_for_mode(&raw, false).unwrap());
+            assert_eq!(
+                untouched.get(KIND_FACET_KEY).cloned(),
+                kind.as_ref().map(value_list)
+            );
+            assert_eq!(untouched["starred"], vec![json!(true)]);
+            assert_eq!(parsed(parse_list_req(&raw).unwrap()), untouched);
+
+            let chat = parsed(parse_list_req_for_mode(&raw, true).unwrap());
+            let expected_kind = if cfg!(feature = "local-workspace") && recognized {
+                untouched[KIND_FACET_KEY].clone()
+            } else {
+                vec![json!("chat")]
+            };
+            assert_eq!(chat[KIND_FACET_KEY], expected_kind, "request {raw}");
+            assert_eq!(chat["starred"], vec![json!(true)]);
+
+            // A hard-off build ignores the environment even for an invalid kind.
+            let _on = xai_grok_test_support::EnvGuard::set(GROK_CHAT_MODE_ENV, "1");
+            assert_eq!(parsed(parse_list_req(&raw).unwrap()), untouched);
         }
     }
     /// Wire pin for the cross-crate `x.ai/partial` envelope the pager parses: the serialized reason strings must not drift.

@@ -69,10 +69,10 @@ struct RemoteDelete {
 
 impl RemoteDelete {
     async fn start(session: &str, remote_row: bool) -> Self {
-        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
         let mock = crate::remote::pull::tests::MockBackendServer::start().await;
         let auth_dir = tempfile::tempdir().unwrap();
-        let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+        let auth_manager = crate::remote::writeback_test_auth_manager(auth_dir.path());
+        let _backend = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
         let client = crate::remote::client::BackendClient::with_base_url(mock.url())
             .with_auth_manager(auth_manager.clone());
         if remote_row {

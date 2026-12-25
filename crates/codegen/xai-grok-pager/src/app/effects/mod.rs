@@ -1228,15 +1228,8 @@ pub(crate) fn execute(
                                 id: acp::SessionId::new(session_id),
                                 cwd,
                             };
-                            let history_path = xai_grok_shell::session::persistence::session_dir(
-                                    &info,
-                                )
-                                .join("chat_history.jsonl");
-                            let first_prompt_preview = extract_first_user_prompt(&info)
-                                .unwrap_or_default();
-                            let (turn_count, tool_call_count) = count_chat_history_stats(
-                                &history_path,
-                            );
+                            let (first_prompt, turn_count, tool_call_count) = session_preview(&info);
+                            let first_prompt_preview = first_prompt.unwrap_or_default();
                             CardDetail {
                                 turn_count,
                                 tool_call_count,
@@ -4877,17 +4870,14 @@ pub(crate) fn execute(
                         id: session_id,
                         cwd: cwd.to_string_lossy().to_string(),
                     };
-                    let path = xai_grok_shell::session::persistence::session_dir(&info)
-                        .join("summary.json");
+                    let home = xai_grok_shell::util::grok_home::grok_home();
                     type DiskTitle = (Option<(String, bool)>, Option<String>);
                     let (title, last_turn_summary) = tokio::task::spawn_blocking(move || -> Option<
                             DiskTitle,
                         > {
-                            let raw = std::fs::read_to_string(path).ok()?;
-                            let summary: xai_grok_shell::session::persistence::Summary = serde_json::from_str(
-                                    &raw,
-                                )
-                                .ok()?;
+                            let summary = xai_grok_shell::session::SessionTranscriptReader::open_in(
+                                &home, &info.cwd, info.id.0.as_ref(),
+                            ).ok()?.summary().ok()?;
                             let manual = summary.manual_title_opt();
                             let is_manual = manual.is_some();
                             let title = manual
@@ -5277,16 +5267,12 @@ async fn lookup_session_title_in(
     session_id: &acp::SessionId,
     cwd: &str,
 ) -> Option<String> {
-    use xai_grok_shell::session::storage::{JsonlStorageAdapter, StorageAdapter};
-    let info = xai_grok_shell::session::info::Info {
-        id: session_id.clone(),
-        cwd: cwd.to_string(),
-    };
-    JsonlStorageAdapter::with_root(root)
-        .load_summary(&info)
-        .await
-        .ok()
-        .and_then(|s| s.display_title_opt())
+    let id = session_id.0.clone();
+    let cwd = cwd.to_owned();
+    tokio::task::spawn_blocking(move || {
+        xai_grok_shell::session::SessionTranscriptReader::open_in(&root, &cwd, id.as_ref())
+            .ok()?.summary().ok()?.display_title_opt()
+    }).await.ok().flatten()
 }
 /// Format session info into a human-readable string.
 /// Mirrors the TUI's `render_session_info` for pager display.

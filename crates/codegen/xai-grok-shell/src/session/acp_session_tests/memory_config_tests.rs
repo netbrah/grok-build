@@ -154,7 +154,6 @@ pub(super) async fn create_test_actor_with_memory(
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
         switches: Default::default(),
-        native_form_latch: Default::default(),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
         session_info: SessionInfo {
@@ -1438,14 +1437,6 @@ async fn memory_flush_outgoing_request_is_text_only() {
                     .count(),
                 4,
                 "the stored discovery kinds stay intact"
-            );
-            assert_eq!(
-                crate::session::acp_session::switch_projection::select_native_history(
-                    xai_grok_sampling_types::ApiBackend::Messages,
-                    false,
-                    false,
-                ),
-                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive
             );
             eprintln!("W16_WIRE messages=1 text_only=true native_search=off");
         })

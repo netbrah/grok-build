@@ -33,7 +33,7 @@ impl FakeSource {
                     cwd: "/ws".to_string(),
                     updated_at_unix: 1_700_000_000,
                     title: format!("session {id}"),
-                    updates_path: None,
+                    session_dir: None,
                 })
                 .collect(),
             peer_done: None,
@@ -73,8 +73,8 @@ impl SessionSource for FakeSource {
     }
 }
 
-fn no_content(_path: &Path) -> io::Result<(String, u64)> {
-    Ok((String::new(), 0))
+fn no_content(_path: &Path, _limit: u64) -> io::Result<crate::SessionContent> {
+    unreachable!("the fixture has no transcript")
 }
 
 fn write_last_bootstrap_at(db_path: &Path) -> io::Result<()> {

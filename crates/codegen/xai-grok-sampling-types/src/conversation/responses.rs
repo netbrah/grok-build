@@ -1189,13 +1189,11 @@ pub(super) fn hosted_tool_search_declaration() -> serde_json::Value {
 /// Serialized Responses body: typed `CreateResponse` plus the hosted-tool
 /// channel, with a `tool_search` declaration hoisted to `tools[0]`.
 ///
-/// The hoist matches `splice_extra_tool_entries` (`xai-grok-sampler` client)
-/// and the Selected-plan rebuild in `native_search_history::checked_responses`.
-/// First-party hosted 200s have put this entry last; `tools[0]` is what this
-/// tree emits and is unproven on a live hosted POST until hs-live.
+/// Keep declaration order identical to the sampler’s final wire body.
+#[cfg(test)]
 pub(super) fn responses_route_body(req: &ConversationRequest) -> serde_json::Value {
-    let mut body = serde_json::to_value(rs::CreateResponse::from(req))
-        .expect("CreateResponse serializes");
+    let mut body =
+        serde_json::to_value(rs::CreateResponse::from(req)).expect("CreateResponse serializes");
     let extras = req.responses_tool_entries();
     splice_responses_extra_tools(&mut body, extras);
     body

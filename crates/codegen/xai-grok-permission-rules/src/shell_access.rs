@@ -561,17 +561,22 @@ fn protected_grok_config_file_with_home(
     user_grok_home: Option<&Path>,
 ) -> Option<ProtectedEditReason> {
     let file = components.last().copied()?;
-    // Session grant store: `{home}/sessions/<scope>/permission.toml` (or permission_*.toml).
+    // Per-client and shared grants are protected in either session root.
     if (file == "permission.toml" || (file.starts_with("permission_") && file.ends_with(".toml")))
         && components.len() >= 3
-        && components.get(components.len() - 3) == Some(&"sessions")
+        && matches!(
+            components.get(components.len() - 3),
+            Some(&"sessions" | &"sessions-v2")
+        )
     {
         let n = components.len();
         let in_dot_grok = n >= 4 && components.get(n - 4) == Some(&".grok");
         let in_grok_home = grok_home_matches(user_grok_home, |home| {
             path.parent()
                 .and_then(Path::parent)
-                .is_some_and(|sessions| sessions == home.join("sessions"))
+                .is_some_and(|sessions| {
+                    sessions == home.join("sessions") || sessions == home.join("sessions-v2")
+                })
         });
         return (in_dot_grok || in_grok_home).then_some(ProtectedEditReason::GrokConfig);
     }
@@ -1818,6 +1823,14 @@ mod tests {
             ),
             Some(ProtectedEditReason::GrokConfig),
             "per-client grant store under $GROK_HOME/sessions must be protected"
+        );
+        assert_eq!(
+            protected_grok_config_file_with_home(
+                &home_path.join("sessions-v2/ws/permission_grok-pager.toml"),
+                &["sessions-v2", "ws", "permission_grok-pager.toml"],
+                Some(home_path)
+            ),
+            Some(ProtectedEditReason::GrokConfig)
         );
         // Same file names elsewhere (or with no resolvable home) stay ordinary.
         let elsewhere = home_path

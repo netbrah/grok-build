@@ -21,7 +21,6 @@ pub enum SamplingChannel {
 }
 
 /// Why the in-flight request was stripped.
-/// What to do about it (e.g. persist the strip to stored history) is the consumer's decision, not the sampler's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::AsRefStr, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum StripReason {
@@ -31,6 +30,16 @@ pub enum StripReason {
     /// Non-deterministic covers a proxy-wrapped 500, a legacy phrase match, or an uncoded mid-stream error.
     /// The failure may be transient and blames no particular image.
     PayloadHeuristic,
+}
+
+impl StripReason {
+    /// Only a coded rejection with one unique URL can identify a rejected image.
+    /// Heuristics and ambiguous rejections affect just the in-flight request.
+    pub fn rejected_image(self, urls: &[std::sync::Arc<str>]) -> Option<&str> {
+        let first = urls.first()?.as_ref();
+        (self == Self::ServerRejected && urls.iter().all(|url| url.as_ref() == first))
+            .then_some(first)
+    }
 }
 
 /// Terminal state of the client's answer to a hosted `tool_search_call`, and the source of the word
@@ -115,7 +124,7 @@ pub enum SamplingEvent {
     },
 
     /// Images were stripped from the in-flight request before a retry.
-    /// Persist the strip on `ServerRejected`.
+    /// This notification carries no authority to change stored history.
     ImagesStripped {
         request_id: RequestId,
         /// URLs actually stripped from this request.
@@ -146,11 +155,6 @@ pub enum SamplingEvent {
         doom_loop_aborted_at_chunk: Option<u64>,
     },
 
-    NativeAttemptEvidence {
-        request_id: RequestId,
-        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        evidence: xai_grok_sampling_types::conversation::native_search_history::NativeEvidenceEvent,
-    },
     /// Request failed (after exhausting retries or non-retryable error).
     Failed {
         request_id: RequestId,
@@ -234,7 +238,6 @@ impl SamplingEvent {
             | Self::ModelBoundStateStripped { request_id, .. }
             | Self::Retrying { request_id, .. }
             | Self::Failed { request_id, .. }
-            | Self::NativeAttemptEvidence { request_id, .. }
             | Self::ModelMetadata { request_id, .. }
             | Self::BackendToolCallStarted { request_id, .. }
             | Self::BackendToolCallCompleted { request_id, .. }

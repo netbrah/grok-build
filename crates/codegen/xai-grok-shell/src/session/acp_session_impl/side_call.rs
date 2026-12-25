@@ -67,7 +67,6 @@ pub(crate) struct AuxCall {
     pub(crate) tools: ToolSpecBundle,
     pub(crate) hosted_tools: Vec<xai_grok_sampling_types::HostedTool>,
     pub(crate) config: xai_grok_sampling_types::SamplingConfig,
-    pub(crate) latch: crate::session::persistence::NativeFormLatch,
     pub(crate) conv_id: String,
     pub(crate) req_id: String,
 }
@@ -92,26 +91,9 @@ pub(crate) struct SideCallSetup {
     /// apex-ayl.86 (SDD §3.6 fill directive, review-fix m-1): carried to the AuxCall sites below so side-call egress keeps the parent's resolved wire tier.
     #[cfg(test)]
     pub(crate) ultra_wire_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
-    /// The history requirement this setup captured for itself, in one place
-    /// (design r4 §4 step 8). `prepare_side_call` is the only writer. It stores
-    /// the selector as send-only. A Selected entry is a neutral body at the
-    /// request builder, and production stays Inactive until the K5 cutover.
-    /// Every send site passes the entry to
-    /// [`SessionActor::parent_cached_request_with_history_entry`] rather than
-    /// deciding for itself. The field is private so no other module can build
-    /// a setup with an entry `prepare_side_call` never approved.
-    history_entry: xai_chat_state::NativeHistoryEntry,
     pub(crate) history: Vec<ConversationItem>,
     tools: ToolSpecBundle,
     hosted_tools: Vec<xai_grok_sampling_types::HostedTool>,
-    latch: crate::session::persistence::NativeFormLatch,
-}
-
-impl SideCallSetup {
-    /// The entry this setup captured; see [`SideCallSetup::history_entry`].
-    pub(crate) fn history_entry(&self) -> &xai_chat_state::NativeHistoryEntry {
-        &self.history_entry
-    }
 }
 
 pub(super) fn should_strip_side_call_reasoning(
@@ -125,36 +107,6 @@ pub(super) fn should_strip_side_call_reasoning(
 }
 
 impl SessionActor {
-    /// Explicit-context wrapper for an auxiliary call (design r4 §4 step 8).
-    ///
-    /// Takes the call and the captured history entry as separate values. An
-    /// Inactive entry delegates to [`Self::compile_parent_request`].
-    /// A Selected entry rewrites discovery items to the send-only neutral
-    /// sentence and does not write durable native history.
-    pub(crate) fn parent_cached_request_with_history_entry(
-        &self,
-        call: AuxCall,
-        captured_entry: &xai_chat_state::NativeHistoryEntry,
-    ) -> Result<ConversationRequest, acp::Error> {
-        match captured_entry.requirement() {
-            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive => {
-                self.compile_parent_request(call)
-            }
-            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected => {
-                let mut request = self.compile_parent_request(call)?;
-                for item in &mut request.items {
-                    if let ConversationItem::Discovery { item: discovery } = item {
-                        let text = xai_grok_sampling_types::conversation::projection::send_only_neutral_text(
-                            discovery.raw(),
-                        );
-                        *item = ConversationItem::assistant(text);
-                    }
-                }
-                Ok(request)
-            }
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn parent_cached_request(&self, call: AuxCall) -> ConversationRequest {
         self.compile_parent_request(call)
@@ -172,37 +124,16 @@ impl SessionActor {
         };
         let bundle = call.tools.into_for_backend(&config.api_backend);
         // Admission uses the captured installed flag and the pre-selection tool surface
-        // (unlike the primary turn, which strips before `for_row`). On a bridge-only
-        // Messages+sst surface `search_admission.admitted()` stays true here while
-        // `stored` resolves Inactive; mode parity (`kpn9_mode_parity`) is parity of
-        // the settled `NativeHistoryRequirement`, not of `search_admission`.
         let search_admission = Some(xai_grok_sampling_types::SearchAdmission::for_row(
             config.supports_search_tool,
             &bundle.specs,
         ));
         let membership = bundle.mcp_membership.clone();
-        let (tools, native_eligible_inputs, _) =
-            xai_chat_state::NativeToolCandidates::with_mcp_membership(
-                bundle.specs.clone(),
-                membership.clone(),
-            )
-            .with_native_inputs(bundle.native_inputs.clone())
-            .select_with_drops(config);
-        // Same post-strip vote, form-latch gate (ruling 8), and history demote
-        // as the primary turn (n9), over the parent history this call replays.
-        // Side calls read the latch for mode parity and never mutate it.
-        let latch_snapshot = call.latch;
-        let vote = super::switch_projection::vote_native_history(
-            &config.api_backend,
-            config.supports_search_tool,
-            &tools,
-            |spec| spec.name.as_str(),
-        );
-        let stored = if vote.needs_history() && latch_snapshot.d2_sent_since_cut {
-            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive
-        } else {
-            vote.settle(&call.items)
-        };
+        let tools = xai_chat_state::NativeToolCandidates::with_mcp_membership(
+            bundle.specs.clone(),
+            membership.clone(),
+        )
+        .select_for_row(config);
         let projection = BridgeDeclarationProjection::prepared(bundle, membership);
         let mut request = xai_grok_sampling_types::HistoryProjector::compile_prefix(
             config,
@@ -212,12 +143,10 @@ impl SessionActor {
                 tools,
                 hosted_tools: call.hosted_tools,
                 search_admission,
-                native_eligible_inputs,
                 x_grok_conv_id: Some(conv_id),
                 x_grok_req_id: Some(call.req_id),
                 x_grok_session_id: Some(session_id),
                 x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
-                thinking_cut_after_item: latch_snapshot.thinking_cut_after_item,
                 ..Default::default()
             },
             xai_grok_sampling_types::PrefixPurpose::SideCall,
@@ -228,8 +157,6 @@ impl SessionActor {
         // bridge (Responses, Codex dialect, `server` search, namespaced members)
         // AND on admitted Responses/Interactions calls (`responses_btw_bridge_cutover`,
         // `SideCallPrefixParity` P7).
-        // All other auxiliary calls run only site-3 observation/projection so
-        // Messages side calls keep `search_tool`/`use_tool` (#37 / F2).
         let bridge_projection_result = if bridge_withhold_eligible(&request, &config.api_backend)
             || (matches!(
                 config.api_backend,
@@ -243,10 +170,9 @@ impl SessionActor {
                 &config.api_backend,
                 config.supports_search_tool,
                 &projection,
-                stored,
             )
         } else {
-            self.project_auxiliary_site3_only(&mut request, &config.api_backend, stored)
+            Ok(())
         };
         if let Err(error) = bridge_projection_result {
             #[cfg(test)]
@@ -272,7 +198,6 @@ impl SessionActor {
             history,
         )
         .await;
-        let latch = *self.native_form_latch.lock();
         let hosted_tools = self.captured_hosted_tools();
         let tools = self.prepare_side_call_tool_specs(&binding).await;
         #[cfg(test)]
@@ -287,18 +212,6 @@ impl SessionActor {
         let strip_reasoning =
             should_strip_side_call_reasoning(client.api_backend(), reasoning_effort);
         let model = binding.config.model.clone();
-        // Side calls are pinned Inactive by passing `has_searchable_tools = false`
-        // (apex-harness ruling 6: side calls never write native history, even after
-        // the K5 cutover). A `HISTORY_S3_TEST_REQUIREMENT` force can still select
-        // `Selected`, which takes the defensive send-only neutral-text arm in
-        // `parent_cached_request_with_history_entry`. Move onto `vote_native_history`
-        // at cutover (`CUTOVER.md`).
-        let requirement = super::switch_projection::select_native_history(
-            binding.config.api_backend.clone(),
-            binding.config.supports_search_tool,
-            false,
-        );
-        let history_entry = xai_chat_state::NativeHistoryEntry::send_only(requirement);
         Ok(SideCallSetup {
             binding,
             client,
@@ -309,11 +222,9 @@ impl SessionActor {
             reasoning_effort,
             #[cfg(test)]
             ultra_wire_effort,
-            history_entry,
             history,
             tools,
             hosted_tools,
-            latch,
         })
     }
 
@@ -376,18 +287,14 @@ impl SessionActor {
         conv_id: String,
         req_id: String,
     ) -> Result<ConversationRequest, acp::Error> {
-        self.parent_cached_request_with_history_entry(
-            AuxCall {
-                items,
-                tools: setup.tools.clone(),
-                hosted_tools: setup.hosted_tools.clone(),
-                config: setup.binding.config.clone(),
-                latch: setup.latch,
-                conv_id,
-                req_id,
-            },
-            setup.history_entry(),
-        )
+        self.compile_parent_request(AuxCall {
+            items,
+            tools: setup.tools.clone(),
+            hosted_tools: setup.hosted_tools.clone(),
+            config: setup.binding.config.clone(),
+            conv_id,
+            req_id,
+        })
     }
 
     /// Invalidate in-flight recap-style side-calls when a real user prompt is accepted (at queue time or turn start).
@@ -402,34 +309,10 @@ impl SessionActor {
     }
 }
 
-/// Send one auxiliary collect. A Selected entry must already carry a plan
-/// that matches this request. A missing or stale plan returns before HTTP.
-/// Inactive production sends keep the existing collect path.
 pub(crate) async fn dispatch_auxiliary_collect(
     client: &xai_grok_sampler::SamplingClient,
-    entry: &xai_chat_state::NativeHistoryEntry,
     request: xai_grok_sampling_types::ConversationRequest,
 ) -> Result<xai_grok_sampling_types::ConversationResponse, xai_grok_sampling_types::SamplingError> {
-    use xai_grok_sampling_types::conversation::native_search_history::{
-        NativeHistoryRequirement, NativePlanRefusal,
-    };
-    use xai_grok_sampling_types::request_validation::{
-        RequestValidationError, check_native_history_request,
-    };
-    if entry.requirement() == NativeHistoryRequirement::Selected {
-        let native = request.native_history.as_ref().ok_or_else(|| {
-            xai_grok_sampling_types::SamplingError::from(RequestValidationError::NativeHistory {
-                reason: NativePlanRefusal::MissingPlan,
-            })
-        })?;
-        check_native_history_request(&request, native.context(), native.plan()).map_err(
-            |reason| {
-                xai_grok_sampling_types::SamplingError::from(
-                    RequestValidationError::NativeHistory { reason },
-                )
-            },
-        )?;
-    }
     client
         .conversation_collect(request)
         .await
@@ -553,7 +436,6 @@ pub(super) mod tests {
                 responses_dialect: None,
                 ..Default::default()
             },
-            latch: Default::default(),
             conv_id: "aux-conv".to_owned(),
             req_id: "aux-req".to_owned(),
         }
@@ -957,70 +839,6 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn auxiliary_history_entry_delegates_inactive_and_neutralizes_selected() {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let fixture =
-                    auxiliary_fixture(xai_grok_sampling_types::ApiBackend::Messages, true).await;
-                let actor = &fixture.actor;
-                let call = || super::AuxCall {
-                    items: vec![xai_grok_sampling_types::ConversationItem::user(
-                        "auxiliary question",
-                    )],
-                    tools: actor.prepare_parent_tool_bundle(),
-                    hosted_tools: Vec::new(),
-                    config: xai_grok_sampling_types::SamplingConfig {
-                        api_backend: crate::sampling::ApiBackend::Messages,
-                        ..fixture.a.config.clone()
-                    },
-                    latch: Default::default(),
-                    conv_id: "aux-conv".into(),
-                    req_id: "aux-req".into(),
-                };
-                let legacy = actor.parent_cached_request(call());
-                let inactive = actor
-                    .parent_cached_request_with_history_entry(
-                        call(),
-                        &xai_chat_state::NativeHistoryEntry::send_only(
-                            NativeHistoryRequirement::Inactive,
-                        ),
-                    )
-                    .expect("Inactive delegates to the existing request helper");
-                assert_eq!(format!("{inactive:?}"), format!("{legacy:?}"));
-                let mut selected_call = call();
-                selected_call.items.push(
-                    xai_grok_sampling_types::ConversationItem::Discovery {
-                        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(
-                            serde_json::json!({
-                                "type":"server_tool_use",
-                                "id":"srvtoolu_aux",
-                                "name":"tool_search_tool_regex",
-                                "input":{"query":"secret query"}
-                            }),
-                        )
-                        .unwrap(),
-                    },
-                );
-                let selected = actor
-                    .parent_cached_request_with_history_entry(
-                        selected_call,
-                        &xai_chat_state::NativeHistoryEntry::send_only(
-                            NativeHistoryRequirement::Selected,
-                        ),
-                    )
-                    .expect("a Selected auxiliary entry builds the neutral body");
-                let rendered = serde_json::to_string(&selected.items).unwrap();
-                assert!(rendered.contains("Historical search recorded"));
-                assert!(!rendered.contains("secret query"));
-                assert!(!rendered.contains("server_tool_use"));
-                assert!(fixture.server_a.requests().is_empty());
-                assert!(fixture.server_b.requests().is_empty());
-            })
-            .await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn auxiliary_setup_and_request_share_one_binding() {
         use xai_grok_sampling_types::{ApiBackend, ConversationItem, ToolExposure};
         tokio::task::LocalSet::new()
@@ -1324,7 +1142,7 @@ pub(super) mod tests {
             .unwrap();
         let (request, actual_binding) = handle
             .build_request_with_binding(
-                u8_with_entry(candidates),
+                candidates,
                 None,
                 false,
                 None,
@@ -1393,7 +1211,7 @@ pub(super) mod tests {
                     let candidates = xai_chat_state::NativeToolCandidates::with_mcp_membership(
                         bundle.specs.clone(),
                         prepared.mcp_specs.iter().map(|spec| spec.name.clone()).collect(),
-                    ).with_native_inputs(bundle.native_inputs.clone());
+                    );
                     let eligible = backend == ApiBackend::Messages && flag;
                     let expected: Vec<_> = baseline.tools.iter().cloned()
                         .chain(if eligible { mcp.clone() } else { Vec::new() }).collect();
@@ -1418,32 +1236,14 @@ pub(super) mod tests {
                         "U6 auxiliary captured MCP specs must retain exact qualified schemas and Deferred suffix only on captured Messages-on");
                     assert_eq!(actual.search_admission, Some(SearchAdmission::for_row(flag, &expected)),
                         "U6 auxiliary admission must use the captured flag and actual selected tools");
-                    let (_, expected_native_inputs) = candidates.clone().select_with_identity(&setup.binding.config);
                     let actor_request = auxiliary_actor_request(&setup.binding, candidates).await;
-                    let native_identity = |request: &super::ConversationRequest| {
-                        request.native_eligible_inputs.as_ref().map(|inputs| {
-                            assert!(inputs.matches_specs(&request.tools));
-                            inputs.entries().iter().map(|entry| serde_json::json!({
-                                "position": entry.position(),
-                                "namespace_kind": entry.namespace_kind(),
-                                "qualified_namespace": entry.qualified_namespace(),
-                                "child_name": entry.child_name(),
-                                "declaration": entry.declaration(),
-                                "schema_bytes": entry.schema_bytes(),
-                                "schema_digest": entry.schema_digest(),
-                            })).collect::<Vec<_>>()
-                        })
-                    };
-                    assert_eq!((serde_json::to_value(&actual.tools).unwrap(), actual.search_admission, native_identity(&actual)),
-                        (serde_json::to_value(&actor_request.tools).unwrap(), actor_request.search_admission, native_identity(&actor_request)),
-                        "auxiliary and actor paths must agree on tools, admission, and native eligible inputs");
+                    assert_eq!((serde_json::to_value(&actual.tools).unwrap(), actual.search_admission),
+                               (serde_json::to_value(&actor_request.tools).unwrap(), actor_request.search_admission),
+                               "auxiliary and actor paths must agree on tools and admission");
                     let mut expected_request = baseline.clone();
                     expected_request.tools = expected;
-                    expected_request.native_eligible_inputs = expected_native_inputs;
-                    assert!(expected_request.native_eligible_inputs.is_some());
-                    assert_eq!(native_identity(&actual), native_identity(&expected_request));
                     assert_eq!(format!("{actual:?}"), format!("{expected_request:?}"),
-                        "selected tools and their captured native inputs are the only changes from the isolated builtin request");
+                        "selected tools are the only changes from the isolated builtin request");
                     assert_eq!(auxiliary_lowered_body(&actual, &backend), auxiliary_lowered_body(&expected_request, &backend));
                     let body = fixture.server_a.requests()[0].body.clone().unwrap();
                     let control_body = control.server_a.requests()[0].body.clone().unwrap();
@@ -2105,8 +1905,6 @@ pub(super) mod tests {
         assert!(request.tools.is_empty());
         assert!(request.hosted_tools.is_empty());
         assert!(request.search_admission.is_none());
-        assert!(request.native_bound_preparation.is_none());
-        assert!(request.native_history.is_none());
         assert!(matches!(
             request.length_policy,
             xai_grok_sampling_types::LengthPolicy::Fail
@@ -2267,7 +2065,6 @@ pub(super) mod tests {
                     tools: bundle.clone(),
                     hosted_tools: actor.hosted_tools_for_turn(),
                     config: fixture.binding.config.clone(),
-                    latch: Default::default(),
                     conv_id: "parent-golden-expected".into(),
                     req_id: "parent-golden-expected".into(),
                 });
@@ -2752,7 +2549,8 @@ pub(super) mod tests {
             let stored_before = storage.load_session(&info).await.unwrap();
             assert_eq!(serde_json::to_value(&stored_before.chat_history).unwrap(), serde_json::to_value(&fixture.history).unwrap());
             assert_eq!(stored_before.summary.display_title(), "Initial automatic title");
-            let history_bytes = std::fs::read(directory.join("chat_history.jsonl")).unwrap();
+            let history_view = crate::session::SessionTranscriptReader::open(&directory).unwrap();
+            let history_bytes = history_view.bytes("chat_history.jsonl").unwrap();
             let guard = AuxiliaryGuard::new(fixture.binding.clone());
 
             fixture.actor.maybe_refresh_title();
@@ -2773,7 +2571,7 @@ pub(super) mod tests {
             let task = fixture.actor.title_refresh_task.borrow_mut().take().unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(60), task).await.unwrap().unwrap();
             uk0d_title_flush(&persistence).await;
-            let after_refresh: Summary = serde_json::from_slice(&std::fs::read(directory.join("summary.json")).unwrap()).unwrap();
+            let after_refresh: Summary = storage.load_summary(&info).await.unwrap();
             let cleaned = session_summary::clean_title_text("Parent capture complete");
             assert!(!cleaned.is_empty());
             assert_eq!(after_refresh.display_title(), cleaned);
@@ -2790,16 +2588,15 @@ pub(super) mod tests {
             fixture.actor.on_title_renamed(true);
             persistence.tx.send(super::PersistenceMsg::RegenerateTitle("Late automatic title".into())).unwrap();
             uk0d_title_flush(&persistence).await;
-            let manual: Summary = serde_json::from_slice(&std::fs::read(directory.join("summary.json")).unwrap()).unwrap();
+            let manual: Summary = storage.load_summary(&info).await.unwrap();
             assert!(manual.title_is_manual);
             assert_eq!(manual.display_title(), "Manual retained title");
             assert_eq!(session_summary::load_title_refresh_watermark(&directory), Some(session_summary::TITLE_REFRESH_TURNS.len()));
             fixture.actor.maybe_refresh_title();
             assert!(fixture.actor.title_refresh_task.borrow().is_none());
-            assert_eq!(std::fs::read(directory.join("chat_history.jsonl")).unwrap(), history_bytes);
+            assert_eq!(crate::session::SessionTranscriptReader::open(&directory).unwrap().bytes("chat_history.jsonl").unwrap(), history_bytes);
             assert_eq!(serde_json::to_value(fixture.actor.chat_state_handle.get_conversation().await).unwrap(), serde_json::to_value(&fixture.history).unwrap());
             assert_eq!(serde_json::to_value(storage.load_session(&info).await.unwrap().chat_history).unwrap(), serde_json::to_value(&fixture.history).unwrap());
-
 
             let sends = guard.sends();
             assert_eq!(sends.len(), 1);
@@ -2852,23 +2649,6 @@ pub(super) mod tests {
         }).await;
     }
 
-    /// waj2-U8 transport precondition: a bound build now needs an explicitly
-    /// captured entry. These fixtures drive the legacy-equivalent route, so they
-    /// attach Inactive/SendOnly; every assertion stays as written.
-    fn u8_inactive_entry() -> xai_chat_state::NativeHistoryEntry {
-        xai_chat_state::NativeHistoryEntry::send_only(
-        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
-    )
-    }
-
-    fn u8_with_entry(
-        candidates: xai_chat_state::NativeToolCandidates,
-    ) -> xai_chat_state::NativeToolCandidates {
-        candidates
-            .with_history_entry(u8_inactive_entry())
-            .expect("freshly built candidates carry no entry")
-    }
-
     /// Parsed history block types of the Messages body built from `request`.
     fn kp_port_b_history_block_types(
         request: &xai_grok_sampling_types::ConversationRequest,
@@ -2889,7 +2669,7 @@ pub(super) mod tests {
             .collect()
     }
 
-    fn kp_port_b_assert_no_native_history_blocks(
+    fn assert_no_server_search_blocks(
         request: &xai_grok_sampling_types::ConversationRequest,
         label: &str,
     ) {
@@ -2946,15 +2726,8 @@ pub(super) mod tests {
         ]
     }
 
-    /// kp-port-b s1 (apex ruling 6): an admitted Messages row (sst on, searchable bridge)
-    /// whose main history holds server-kind and client-kind discovery. `prepare_side_call`
-    /// does not refuse and captures Inactive; `side_call_request` and btw send no native
-    /// discovery block in the history; the main conversation is byte-equal afterwards.
     #[tokio::test(flavor = "current_thread")]
-    async fn kp_port_b_s1_side_calls_stay_inactive_over_discovery_history() {
-        // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
-        crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    async fn side_calls_project_discovery_without_changing_the_parent_history() {
         use xai_grok_sampling_types::ConversationItem;
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -2972,153 +2745,44 @@ pub(super) mod tests {
                 actor.chat_state_handle.replace_conversation(history);
                 let before =
                     serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap();
-                // Client-kind discovery demotes the stored mode (apex-harness ruling 4,
-                // swarm/native-playback/HANDOFF-apex-harness.md:81-90@6bdc87b `:87`).
-                // current_row reads that same input, so the row is Inactive and the side
-                // call stays Inactive with it.
-                assert_eq!(
-                    actor.current_row_native_history().await,
-                    NativeHistoryRequirement::Inactive,
-                    "S1_ROW_DEMOTES_CLIENT_DISCOVERY"
-                );
-                let setup = actor.prepare_side_call().await.expect("S1_PREPARE_NO_REFUSAL");
-                assert_eq!(
-                    setup.history_entry().requirement(),
-                    NativeHistoryRequirement::Inactive,
-                    "S1_ENTRY_INACTIVE"
-                );
+                let setup = actor
+                    .prepare_side_call()
+                    .await
+                    .expect("S1_PREPARE_NO_REFUSAL");
                 let items = actor.chat_state_handle.get_conversation().await;
                 let request = actor
                     .side_call_request(&setup, items, "kp-b-s1-conv".into(), "kp-b-s1-req".into())
                     .await;
-                kp_port_b_assert_no_native_history_blocks(&request, "S1_SIDE_CALL_REQUEST");
+                assert_no_server_search_blocks(&request, "S1_SIDE_CALL_REQUEST");
                 let guard = AuxiliaryGuard::new(fixture.a.clone());
                 let answer = actor
                     .handle_side_question("kp-port-b s1 side question", Vec::new())
                     .await;
-                assert!(answer.is_ok(), "S1_BTW_OK {:?}", answer.err().map(|e| e.to_string()));
+                assert!(
+                    answer.is_ok(),
+                    "S1_BTW_OK {:?}",
+                    answer.err().map(|e| e.to_string())
+                );
                 let sends = guard.sends();
                 let btw = sends
                     .iter()
                     .find(|(surface, _)| *surface == "btw")
                     .expect("S1_BTW_SENT");
-                kp_port_b_assert_no_native_history_blocks(&btw.1, "S1_BTW");
+                assert_no_server_search_blocks(&btw.1, "S1_BTW");
                 drop(guard);
                 let after =
                     serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap();
                 assert_eq!(before, after, "S1_CONVERSATION_BYTE_EQUAL");
             })
             .await;
-        }).await
     }
 
-    /// kp-port-b s2: `parent_cached_request_with_history_entry` with a Selected send-only
-    /// entry, once per `ToolSearchKind`. No Discovery item reaches `request.items`, and
-    /// `tools` and `search_admission` equal the Inactive arm's.
     #[tokio::test(flavor = "current_thread")]
-    async fn kp_port_b_s2_selected_entry_neutralizes_every_discovery_kind() {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
-        use xai_grok_sampling_types::conversation::tool_search::ToolSearchKind;
-        use xai_grok_sampling_types::ConversationItem;
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let fixture =
-                    auxiliary_fixture(xai_grok_sampling_types::ApiBackend::Messages, true).await;
-                let actor = &fixture.actor;
-                let mut seen = Vec::new();
-                for raw in kp_port_b_every_discovery_kind() {
-                    let kind = xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(raw.clone())
-                        .unwrap()
-                        .kind();
-                    seen.push(kind);
-                    let call = || super::AuxCall {
-                        items: vec![
-                            ConversationItem::user("auxiliary question"),
-                            kp_port_b_discovery(raw.clone()),
-                            ConversationItem::user("after discovery"),
-                        ],
-                        tools: actor.prepare_parent_tool_bundle(),
-                        hosted_tools: Vec::new(),
-                        config: xai_grok_sampling_types::SamplingConfig {
-                            api_backend: crate::sampling::ApiBackend::Messages,
-                            ..fixture.a.config.clone()
-                        },
-                        latch: Default::default(),
-                        conv_id: "aux-conv".into(),
-                        req_id: "aux-req".into(),
-                    };
-                    let inactive = actor
-                        .parent_cached_request_with_history_entry(
-                            call(),
-                            &xai_chat_state::NativeHistoryEntry::send_only(
-                                NativeHistoryRequirement::Inactive,
-                            ),
-                        )
-                        .expect("S2_INACTIVE_BUILDS");
-                    let selected = actor
-                        .parent_cached_request_with_history_entry(
-                            call(),
-                            &xai_chat_state::NativeHistoryEntry::send_only(
-                                NativeHistoryRequirement::Selected,
-                            ),
-                        )
-                        .expect("S2_SELECTED_BUILDS");
-                    let discovery = |items: &[ConversationItem]| {
-                        items
-                            .iter()
-                            .filter(|item| matches!(item, ConversationItem::Discovery { .. }))
-                            .count()
-                    };
-                    assert_eq!(discovery(&inactive.items), 1, "S2_CONTROL_INACTIVE_KEEPS {kind:?}");
-                    assert_eq!(discovery(&selected.items), 0, "S2_NO_DISCOVERY_ITEMS {kind:?}");
-                    assert_eq!(
-                        serde_json::to_value(&selected.tools).unwrap(),
-                        serde_json::to_value(&inactive.tools).unwrap(),
-                        "S2_TOOLS_EQUAL_INACTIVE {kind:?}"
-                    );
-                    assert_eq!(
-                        selected.search_admission, inactive.search_admission,
-                        "S2_ADMISSION_EQUAL_INACTIVE {kind:?}"
-                    );
-                }
-                for kind in [
-                    ToolSearchKind::Call,
-                    ToolSearchKind::Output,
-                    ToolSearchKind::ServerToolUse,
-                    ToolSearchKind::ToolSearchToolResult,
-                ] {
-                    assert!(seen.contains(&kind), "S2_EVERY_KIND {kind:?}");
-                }
-                assert!(fixture.server_a.requests().is_empty());
-                assert!(fixture.server_b.requests().is_empty());
-            })
-            .await;
-    }
-
-    /// Wave 3 PR-B (`P1`, `P3`, `P4`, `P6`, `P7`):
-    /// - `ApiBackend::Interactions` always resolves `NativeHistoryRequirement::Inactive` (`P1`).
-    /// - Admitted `Interactions` primary & auxiliary side calls withhold `search_tool`/`use_tool`
-    ///   (`P6 NoDualSearchAd`, `P7 SideCallPrefixParity`) while preserving `SiteAgreement`/`SiteAgreementU3` (`P3`).
-    /// - `demote_selected_for_client_discovery` demotes `Selected` Messages on `InteractionsCall`
-    ///   and `InteractionsOutput` (`P4`).
-    #[tokio::test(flavor = "current_thread")]
-    async fn pr_b_interactions_bridge_withhold_primary_sidecall_and_messages_demote() {
+    async fn interactions_bridge_withhold_primary_and_side_call() {
         use xai_grok_sampling_types::ApiBackend;
-        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
         use xai_grok_sampling_types::conversation::tool_search::{ToolSearchItem, ToolSearchKind};
         use xai_grok_sampling_types::ConversationItem;
 
-        // P1: Interactions always Inactive
-        assert_eq!(
-            super::super::switch_projection::row_native_history_eligible(
-                ApiBackend::Interactions,
-                true,
-                true,
-            ),
-            NativeHistoryRequirement::Inactive
-        );
-
-        // P4: InteractionsCall / InteractionsOutput demote Selected Messages
         let i_call = ToolSearchItem::interactions_call(
             "call_i_p4",
             xai_grok_sampling_types::conversation::INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
@@ -3139,23 +2803,6 @@ pub(super) mod tests {
         assert_eq!(i_out.kind(), ToolSearchKind::InteractionsOutput);
         assert!(i_call.is_client_call());
         assert!(i_out.is_client_output());
-        assert_eq!(
-            super::super::switch_projection::demote_selected_for_client_discovery(
-                NativeHistoryRequirement::Selected,
-                &[ConversationItem::Discovery { item: i_call.clone() }],
-            ),
-            NativeHistoryRequirement::Inactive
-        );
-        assert_eq!(
-            super::super::switch_projection::demote_selected_for_client_discovery(
-                NativeHistoryRequirement::Selected,
-                &[ConversationItem::Discovery { item: i_out.clone() }],
-            ),
-            NativeHistoryRequirement::Inactive
-        );
-
-        // P6 + P7 + P3: Admitted Interactions auxiliary side call withholds search_tool/use_tool
-        // while staying Inactive and preserving SiteAgreement.
         tokio::task::LocalSet::new()
             .run_until(async {
                 let fixture = auxiliary_fixture(ApiBackend::Interactions, true).await;
@@ -3169,16 +2816,12 @@ pub(super) mod tests {
                     tools: actor.prepare_parent_tool_bundle(),
                     hosted_tools: Vec::new(),
                     config: xai_grok_sampling_types::SamplingConfig { api_backend: ApiBackend::Interactions, supports_search_tool: true, ..fixture.a.config.clone() },
-                    latch: Default::default(),
                     conv_id: "pr-b-conv".into(),
                     req_id: "pr-b-req".into(),
                 };
                 let req = actor
-                    .parent_cached_request_with_history_entry(
+                    .compile_parent_request(
                         call,
-                        &xai_chat_state::NativeHistoryEntry::send_only(
-                            NativeHistoryRequirement::Inactive,
-                        ),
                     )
                     .expect("admitted Interactions side call builds cleanly");
                 assert!(

@@ -149,7 +149,9 @@ pub(crate) struct ChatState {
     pub conversation: Vec<ConversationItem>,
     /// A failed guarded privacy rewrite must not put the old memory back on the wire.
     pub(super) memory_withheld: bool,
-    pub(super) native: crate::persistence::native::NativeActorState,
+    pub(super) history_revision: u64,
+    pub(super) install_generation: u64,
+    pub(super) pending_rewrite: Option<super::mutations::PendingRewrite>,
     /// Current sampling configuration (model, context window, etc.).
     pub sampling_config: SamplingConfig,
     /// Current prompt index (incremented per user turn).
@@ -229,15 +231,10 @@ impl ChatState {
                 "Removed duplicate tool results in initial conversation"
             );
         }
-        let mut load_repaired = Vec::new();
-        // add31 stamp scope (i), øp Q2: at load no build is bound yet; the
-        // switch is on, so every load-repaired result is stamped (R2d).
-        let stamp = crate::persistence::native::NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE
-            .then_some(xai_grok_sampling_types::ToolResultRepair::UserCancelled);
+        let stamp = Some(xai_grok_sampling_types::ToolResultRepair::UserCancelled);
         let repaired = xai_grok_sampling_types::repair_dangling_tool_calls_stamped(
             &mut conversation,
-            |id, name| {
-                load_repaired.push(id.to_string());
+            |_, name| {
                 (
                     xai_grok_sampling_types::synthetic_dangling_result_text(
                         name,
@@ -247,15 +244,6 @@ impl ChatState {
                 )
             },
         );
-        // add31: results an earlier repair stamped are durable `rep` ids too.
-        for item in &conversation {
-            if let ConversationItem::ToolResult(result) = item
-                && result.repair.is_some()
-                && !load_repaired.contains(&result.tool_call_id)
-            {
-                load_repaired.push(result.tool_call_id.clone());
-            }
-        }
         if repaired > 0 {
             tracing::info!(
                 repaired_count = repaired,
@@ -268,10 +256,9 @@ impl ChatState {
         Self {
             conversation,
             memory_withheld: false,
-            native: crate::persistence::native::NativeActorState {
-                load_repaired,
-                ..Default::default()
-            },
+            history_revision: 0,
+            install_generation: 0,
+            pending_rewrite: None,
             sampling_config,
             prompt_index: 0,
             prompt_texts: Vec::new(),

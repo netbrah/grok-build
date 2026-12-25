@@ -212,7 +212,7 @@ async fn orphan_finish_without_token_record_persists_once_and_stops_reheal() {
                 .expect("flush dispatch");
             response_rx.await.expect("flush reply").expect("flush");
 
-            let updates = std::fs::read_to_string(session_dir.path().join("updates.jsonl"))
+            let updates = String::from_utf8(read_updates(session_dir.path()).unwrap())
                 .expect("updates jsonl");
             assert_eq!(updates.matches("subagent_finished").count(), 1);
             assert!(
@@ -221,8 +221,7 @@ async fn orphan_finish_without_token_record_persists_once_and_stops_reheal() {
                     .is_empty()
             );
 
-            let before = std::fs::read(session_dir.path().join("updates.jsonl"))
-                .expect("updates before second load");
+            let before = read_updates(session_dir.path()).expect("updates before second load");
             let prepared =
                 prepare_replay_lines(std::str::from_utf8(&before).expect("updates utf8"), None);
             crate::agent::subagent::reconcile_orphaned_subagents_with_backend(
@@ -237,8 +236,7 @@ async fn orphan_finish_without_token_record_persists_once_and_stops_reheal() {
             )
             .await;
             assert_eq!(
-                std::fs::read(session_dir.path().join("updates.jsonl"))
-                    .expect("updates after second load"),
+                read_updates(session_dir.path()).expect("updates after second load"),
                 before
             );
         })
@@ -300,8 +298,7 @@ async fn duplicate_spawn_after_finish_is_not_persisted_or_rehealed() {
                 .send(PersistenceMsg::FlushAndAck { respond_to })
                 .expect("flush dispatch");
             response_rx.await.expect("flush reply").expect("flush");
-            let before = std::fs::read(session_dir.path().join("updates.jsonl"))
-                .expect("updates before load");
+            let before = read_updates(session_dir.path()).expect("updates before load");
             let prepared = prepare_replay_lines(std::str::from_utf8(&before).unwrap(), None);
             assert!(prepared.unfinished_subagents.is_empty());
             crate::agent::subagent::reconcile_orphaned_subagents_with_backend(
@@ -315,10 +312,7 @@ async fn duplicate_spawn_after_finish_is_not_persisted_or_rehealed() {
                 Arc::new(tokio::sync::Mutex::new(())),
             )
             .await;
-            assert_eq!(
-                std::fs::read(session_dir.path().join("updates.jsonl")).unwrap(),
-                before
-            );
+            assert_eq!(read_updates(session_dir.path()).unwrap(), before);
             let outcome = actor
                 .subagent_token_records
                 .lock()
@@ -603,4 +597,11 @@ async fn first_resumed_activation_preserves_cumulative_live_value() {
             );
         })
         .await;
+}
+
+fn read_updates(dir: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let view = crate::session::SessionTranscriptReader::open(dir)?;
+    view.bytes("updates.jsonl")
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| std::io::Error::other("missing updates"))
 }

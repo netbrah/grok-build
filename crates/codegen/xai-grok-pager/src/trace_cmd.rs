@@ -102,7 +102,19 @@ pub fn build_session_tar(
         let encoder = GzEncoder::new(&mut archive_data, Compression::default());
         let mut archive = tar::Builder::new(encoder);
 
-        file_count += add_directory_to_tar(&mut archive, session_dir, session_id)?;
+        let snapshot = xai_grok_shell::session::SessionTranscriptReader::open(session_dir)?;
+        anyhow::ensure!(
+            snapshot.summary()?.info.id.to_string() == session_id,
+            "trace session identity mismatch"
+        );
+        for (name, data) in snapshot.trace_files() {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o600);
+            set_mtime(&mut header);
+            archive.append_data(&mut header, format!("{session_id}/{name}"), data)?;
+            file_count += 1;
+        }
 
         let memtrace = crate::memory_trace::collect_for_export(
             &crate::memory_trace::default_dir(),
@@ -229,45 +241,6 @@ fn set_mtime(header: &mut tar::Header) {
     );
 }
 
-/// Returns the number of files added.
-fn add_directory_to_tar<W: std::io::Write>(
-    archive: &mut tar::Builder<W>,
-    dir: &Path,
-    prefix: &str,
-) -> Result<u32> {
-    let entries =
-        std::fs::read_dir(dir).with_context(|| format!("Failed to read {}", dir.display()))?;
-
-    let mut count: u32 = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let archive_path = format!("{prefix}/{name_str}");
-
-        if path.is_dir() {
-            count += add_directory_to_tar(archive, &path, &archive_path)?;
-        } else if path.is_file() {
-            match std::fs::read(&path) {
-                Ok(data) => {
-                    append_bytes(archive, &archive_path, &data);
-                    count += 1;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %e,
-                        "trace_cmd: failed to read file for archive"
-                    );
-                    eprintln!("  Warning: failed to read {}: {}", path.display(), e);
-                }
-            }
-        }
-    }
-
-    Ok(count)
-}
-
 /// Show first and last `n` chars with `***` in between. Char-safe (no byte-boundary panics).
 /// Returns the full string if it's short enough that redacting would be pointless.
 fn redact_middle(s: &str, n: usize) -> String {
@@ -350,7 +323,7 @@ pub(crate) fn find_session_dir(session_id: &str) -> Result<PathBuf> {
     xai_grok_shell::session::persistence::find_session_dir_by_id(session_id).with_context(|| {
         format!(
             "Session '{session_id}' not found under {}",
-            crate::util::display_user_grok_path("sessions")
+            crate::util::display_user_grok_path("sessions-v2")
         )
     })
 }

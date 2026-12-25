@@ -97,7 +97,7 @@ fn a_running_child_whose_view_holds_only_the_echoed_prompt_is_not_replayed() {
         .join(urlencoding::encode("/tmp").as_ref())
         .join(child_sid);
     std::fs::create_dir_all(&session_dir).unwrap();
-    std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
+    crate::test_util::write_replay_summary(&session_dir);
     let echo = format!(
         r#"{{"method":"session/update","params":{{"sessionId":"{child_sid}","update":{{"sessionUpdate":"user_message_chunk","content":{{"type":"text","text":"scan src/"}}}}}}}}"#
     );
@@ -251,7 +251,7 @@ fn an_empty_read_of_a_running_resumed_child_stays_needs_replay_and_retries() {
         .join(urlencoding::encode("/tmp").as_ref())
         .join(child_sid);
     std::fs::create_dir_all(&session_dir).unwrap();
-    std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
+    crate::test_util::write_replay_summary(&session_dir);
     let tool_line = format!(
         r#"{{"method":"session/update","params":{{"sessionId":"{child_sid}","update":{{"sessionUpdate":"tool_call","toolCallId":"tc1","title":"Read foo","kind":"read","locations":[{{"path":"/tmp/foo"}}]}}}}}}"#
     );
@@ -295,7 +295,7 @@ fn a_child_replay_releases_retained_memory_only_once() {
         .join(urlencoding::encode("/tmp").as_ref())
         .join(child_sid);
     std::fs::create_dir_all(&session_dir).unwrap();
-    std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
+    crate::test_util::write_replay_summary(&session_dir);
     let tool_line = format!(
         r#"{{"method":"session/update","params":{{"sessionId":"{child_sid}","update":{{"sessionUpdate":"tool_call","toolCallId":"tc1","title":"Read foo","kind":"read","locations":[{{"path":"/tmp/foo"}}]}}}}}}"#
     );
@@ -352,7 +352,7 @@ fn a_child_replay_releases_retained_memory_only_once() {
         .join(urlencoding::encode("/tmp").as_ref())
         .join(empty_sid);
     std::fs::create_dir_all(&empty_dir).unwrap();
-    std::fs::write(empty_dir.join("summary.json"), "{}").unwrap();
+    crate::test_util::write_replay_summary(&empty_dir);
     std::fs::write(empty_dir.join("updates.jsonl"), "").unwrap();
     parent.insert_test_child(empty_sid.to_string(), Box::new(make_min_child_view()));
     let mut empty = make_info();
@@ -382,7 +382,7 @@ fn rebuilt_child_transcript_keeps_persisted_timestamps_not_the_rebuild_time() {
         .join(urlencoding::encode("/tmp").as_ref())
         .join(child_sid);
     std::fs::create_dir_all(&session_dir).unwrap();
-    std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
+    crate::test_util::write_replay_summary(&session_dir);
     let echo = format!(
         r#"{{"method":"session/update","params":{{"sessionId":"{child_sid}","update":{{"sessionUpdate":"user_message_chunk","content":{{"type":"text","text":"scan src/"}}}},"_meta":{{"agentTimestampMs":{prompt_ms},"turnStartMs":{prompt_ms}}}}}}}"#
     );
@@ -452,7 +452,7 @@ fn a_replayed_transcript_collapses_a_tool_call_and_its_updates() {
         .join(urlencoding::encode("/tmp").as_ref())
         .join(child_sid);
     std::fs::create_dir_all(&session_dir).unwrap();
-    std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
+    crate::test_util::write_replay_summary(&session_dir);
     let user = format!(
         r#"{{"method":"session/update","params":{{"sessionId":"{child_sid}","update":{{"sessionUpdate":"user_message_chunk","content":{{"type":"text","text":"go"}}}}}}}}"#
     );
@@ -514,7 +514,7 @@ fn a_read_error_reports_read_failed_and_closes_the_scrollback_batch() {
         .join(urlencoding::encode("/tmp").as_ref())
         .join(child_sid);
     std::fs::create_dir_all(&session_dir).unwrap();
-    std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
+    crate::test_util::write_replay_summary(&session_dir);
     std::fs::create_dir(session_dir.join("updates.jsonl")).unwrap();
     set_replay_grok_home_for_tests(Some(home.path().to_path_buf()));
     let mut view = make_min_child_view();
@@ -555,7 +555,7 @@ fn a_replay_locates_the_transcript_via_the_child_cwd_hint() {
         .join(xai_grok_config::encode_cwd_dirname(child_cwd))
         .join(child_sid);
     std::fs::create_dir_all(&session_dir).unwrap();
-    std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
+    crate::test_util::write_replay_summary(&session_dir);
     let user = format!(
         r#"{{"method":"session/update","params":{{"sessionId":"{child_sid}","update":{{"sessionUpdate":"user_message_chunk","content":{{"type":"text","text":"from-wt"}}}}}}}}"#
     );
@@ -589,7 +589,7 @@ fn child_view_for_live_update_hydrates_a_resumed_child_before_returning_it() {
         .join(urlencoding::encode("/tmp").as_ref())
         .join(child_sid);
     std::fs::create_dir_all(&session_dir).unwrap();
-    std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
+    crate::test_util::write_replay_summary(&session_dir);
     let tool_line = format!(
         r#"{{"method":"session/update","params":{{"sessionId":"{child_sid}","update":{{"sessionUpdate":"tool_call","toolCallId":"tc1","title":"Read foo","kind":"read","locations":[{{"path":"/tmp/foo"}}]}}}}}}"#
     );

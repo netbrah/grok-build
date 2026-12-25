@@ -860,28 +860,6 @@ pub(super) struct GeneratedMessagesDeclarations {
     fallbacks: Vec<crate::messages::ToolParam>,
 }
 
-impl GeneratedMessagesDeclarations {
-    pub(super) fn replay_names(&self) -> std::collections::BTreeSet<String> {
-        use crate::messages::{ToolParam, ToolServer};
-        let mut names: std::collections::BTreeSet<_> = self
-            .configured
-            .iter()
-            .chain(self.fallbacks.iter())
-            .filter_map(|tool| match tool {
-                ToolParam::Server(
-                    ToolServer::ToolSearchToolBm2520251119 { name, .. }
-                    | ToolServer::ToolSearchToolRegex20251119 { name, .. },
-                ) => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
-        if let Some(ToolParam::Custom(placeholder)) = &self.placeholder {
-            names.insert(placeholder.name.clone());
-        }
-        names
-    }
-}
-
 pub(super) fn generated_messages_declarations(
     req: &ConversationRequest,
 ) -> GeneratedMessagesDeclarations {
@@ -1009,93 +987,6 @@ pub(super) fn generated_messages_declarations(
     }
 }
 
-/// Returns `true` when `item` is a server-kind Messages discovery block whose
-/// raw JSON round-trips cleanly through `ContentBlock`.
-pub fn messages_server_discovery_raw_round_trips(item: &tool_search::ToolSearchItem) -> bool {
-    if !matches!(
-        item.kind(),
-        tool_search::ToolSearchKind::ServerToolUse
-            | tool_search::ToolSearchKind::ToolSearchToolResult
-    ) {
-        return false;
-    }
-    let Ok(block) = serde_json::from_value::<crate::messages::ContentBlock>(item.raw().clone())
-    else {
-        return false;
-    };
-    serde_json::to_value(&block).ok().as_ref() == Some(item.raw())
-}
-
-/// Returns `true` when `items` contains any `ConversationItem::Discovery` that
-/// the Selected Messages encoder cannot emit raw:
-/// - any client-kind `Call` / `Output` (ruling 4),
-/// - any server-kind `ServerToolUse` / `ToolSearchToolResult` whose raw JSON
-///   fails to round-trip through `ContentBlock` (ruling 2), or
-/// - an invalid server-kind join (missing/duplicate `ServerToolUse.id`, or
-///   unpaired/duplicate `ToolSearchToolResult.call_id`).
-pub fn has_non_raw_messages_discovery(items: &[ConversationItem]) -> bool {
-    let mut native_calls = std::collections::BTreeSet::new();
-    let mut native_answers = std::collections::BTreeSet::new();
-    let mut pending_references = std::collections::BTreeSet::new();
-    for retained in items {
-        let ConversationItem::Discovery { item } = retained else {
-            continue;
-        };
-        // A reloaded legacy server pair has neutral records. Its original
-        // blocks are still verified against the legacy ledger before use.
-        if item.record_source == Some(super::deferred::SearchSource::Reference) {
-            let Some(id) = item.call_id() else {
-                return true;
-            };
-            if !item.is_completed() || item.search_instance() != 0 {
-                return true;
-            }
-            match item.kind() {
-                tool_search::ToolSearchKind::Call if native_calls.insert(id.to_owned()) => {
-                    pending_references.insert(id);
-                }
-                tool_search::ToolSearchKind::Output
-                    if pending_references.remove(id) && native_answers.insert(id.to_owned()) => {}
-                _ => return true,
-            }
-            continue;
-        }
-        match item.kind() {
-            tool_search::ToolSearchKind::Call
-            | tool_search::ToolSearchKind::Output
-            | tool_search::ToolSearchKind::InteractionsCall
-            | tool_search::ToolSearchKind::InteractionsOutput => {
-                return true;
-            }
-            tool_search::ToolSearchKind::ServerToolUse => {
-                if !messages_server_discovery_raw_round_trips(item) {
-                    return true;
-                }
-                if item
-                    .id()
-                    .filter(|id| !id.is_empty())
-                    .is_none_or(|id| !native_calls.insert(id.to_owned()))
-                {
-                    return true;
-                }
-            }
-            tool_search::ToolSearchKind::ToolSearchToolResult => {
-                if !messages_server_discovery_raw_round_trips(item) {
-                    return true;
-                }
-                if item
-                    .call_id()
-                    .filter(|id| native_calls.contains(*id))
-                    .is_none_or(|id| !native_answers.insert(id.to_owned()))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    !pending_references.is_empty()
-}
-
 pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::MessagesRequest {
     build_messages_request_for_session(req, &[])
 }
@@ -1105,92 +996,20 @@ pub fn build_messages_request_for_session(
     req: &ConversationRequest,
     demoted: &[crate::AnthropicBeta],
 ) -> crate::messages::MessagesRequest {
-    build_messages_request_inner(req, demoted, false)
-}
-
-pub(super) fn build_messages_request_inner(
-    req: &ConversationRequest,
-    demoted: &[crate::AnthropicBeta],
-    marked_continuation: bool,
-) -> crate::messages::MessagesRequest {
     use crate::messages::{
         ContentBlock, Message, MessageContent, MessageRole, MessagesRequest, MessagesRequestParts,
         OutputConfig, SystemParam, TextBlock, ToolChoiceParam, ToolParam, ToolResultContent,
     };
     use crate::presence::RequestPresence;
 
-    let native_context = req
-        .native_history
-        .as_ref()
-        .map(crate::request_validation::NativeHistoryRequest::context)
-        .or_else(|| {
-            req.native_bound_preparation
-                .as_ref()
-                .and_then(|prepared| prepared.context())
-        });
-    let native_messages_selected = native_context.is_some_and(|context| {
-        context.requirement() == super::native_search_history::NativeHistoryRequirement::Selected
-            && context.capture().target.backend == crate::ApiBackend::Messages
-            && context.capture().target.dialect == super::projection::NativeReplayDialect::Messages
-            && req.model.as_deref() == Some(context.capture().target.model.as_str())
-            && req.search_admission == Some(context.capture().original_admission)
-    });
-    // F3/W01: a lone `server_tool_use` followed by user text is a 400 on this
-    // Selected Messages path (ant-harness q4, harness-lab
-    // swarm/kp-port-b/HANDOFF-ant-harness-r2.md @49fa775a) — the only path that
-    // emits a raw `ServerToolUse` block. Drop it from the encoder's local copy
-    // only; stored history is untouched. `user_text_follows` is false because
-    // any user text is already in `items`; an empty trailing assistant turn
-    // still counts (this encoder would close it with a `[Continue]` sentinel).
-    // A pending block whose following user turn is tool_result-only is kept (q1).
-    let mut items = req.items.clone();
-    if native_messages_selected {
-        super::drop_lone_server_tool_uses(&mut items, false);
-    }
-    let mut native_calls = std::collections::BTreeSet::new();
-    let mut native_answers = std::collections::BTreeSet::new();
-    let mut native_invalid_join = false;
-    if native_messages_selected {
-        for retained in &items {
-            let ConversationItem::Discovery { item } = retained else {
-                continue;
-            };
-            match item.kind() {
-                tool_search::ToolSearchKind::ServerToolUse => {
-                    native_invalid_join |= item
-                        .id()
-                        .filter(|id| !id.is_empty())
-                        .is_none_or(|id| !native_calls.insert(id.to_owned()));
-                }
-                tool_search::ToolSearchKind::ToolSearchToolResult => {
-                    native_invalid_join |= item
-                        .call_id()
-                        .filter(|id| native_calls.contains(*id))
-                        .is_none_or(|id| !native_answers.insert(id.to_owned()));
-                }
-                tool_search::ToolSearchKind::Call
-                | tool_search::ToolSearchKind::Output
-                | tool_search::ToolSearchKind::InteractionsCall
-                | tool_search::ToolSearchKind::InteractionsOutput => {}
-            }
-        }
-    }
-
-    let native_live_pending = native_messages_selected
-        && (marked_continuation || native_calls.iter().any(|id| !native_answers.contains(id)));
-    // A live handoff must retain every original client obligation for the encoder.
-    // Use the local `items` (already F3-dropped when Selected) so a now-unpending
-    // history still gets adjacency cleanup.
-    let history = HistoryProjector::wire_history(&items, ReplayWire::Messages, !native_live_pending);
+    let history = HistoryProjector::wire_history(&req.items, ReplayWire::Messages, true);
     let items = history.items;
 
     // D2 Materialise (apex-waj.36 cut 1; SPEC-W2 R-0/R-1/R-5): the /messages
     // wire has no typed discovery item, so the loaded set is replayed as a
     // tool_use/tool_result pair with a tool_reference list AND declared in
     // tools[] (A-15/A-23: the Messages arm materialises, the Responses arm
-    // must not). The tier decision (`projection::discovery_tier`:
-    // Messages => Materialise) is EXECUTED here, not re-derived (R-0): this
-    // encoder carries no tier conditional.
+    // must not).
     //
     // `d2_materialised`: one (FLAT name, stored definition) per distinct
     // FLAT name the conversation has loaded — the append-only region of
@@ -1199,10 +1018,7 @@ pub(super) fn build_messages_request_inner(
     // names — the backing set the transcript reference list is gated on
     // (an undeclared reference is the proven G-16 400; H-11 fails closed on
     // it locally, so an unbacked half degrades to text with a loud warn).
-    //
-    // Preserve selected native history for its proof. If it still requires
-    // a rejected feature, final wire validation will refuse the carrier.
-    let disable_discovery = req.deferred_projection.is_none() && !native_messages_selected
+    let disable_discovery = req.deferred_projection.is_none()
         && demoted.contains(&crate::AnthropicBeta::MidConversationToolChanges);
     let generated = generated_messages_declarations(req);
     let emitted_server_tools = generated.configured;
@@ -1555,8 +1371,7 @@ pub(super) fn build_messages_request_inner(
             // declaration, never an invented id.
             ConversationItem::Discovery { item } => {
                 // Parallel search answers share the user message after their call batch.
-                let continues_d2_result_batch = !native_messages_selected
-                    && !no_current_tool_surface
+                let continues_d2_result_batch = !no_current_tool_surface
                     && matches!(
                         item.kind(),
                         tool_search::ToolSearchKind::Output
@@ -1590,31 +1405,6 @@ pub(super) fn build_messages_request_inner(
                 }
                 pending_user_cm = false;
                 pending_user_class = None;
-                if native_messages_selected
-                    && matches!(
-                        item.kind(),
-                        tool_search::ToolSearchKind::ServerToolUse
-                            | tool_search::ToolSearchKind::ToolSearchToolResult
-                    )
-                {
-                    let raw: Result<ContentBlock, _> = serde_json::from_value(item.raw().clone());
-                    match raw {
-                        Ok(block)
-                            if !native_invalid_join
-                                && serde_json::to_value(&block).ok().as_ref()
-                                    == Some(item.raw()) =>
-                        {
-                            pending_assistant.push(block);
-                        }
-                        _ => {
-                            // The infallible builder exposes malformed raw input to the encoder's refusal gate.
-                            pending_assistant.push(ContentBlock::Unknown {
-                                kind: "invalid native Messages history".into(),
-                            });
-                        }
-                    }
-                    continue;
-                }
                 if no_current_tool_surface {
                     pending_assistant.push(ContentBlock::Text {
                         text: item.text_summary(),
@@ -1778,17 +1568,7 @@ pub(super) fn build_messages_request_inner(
                         }
                         None => !signature.is_empty(),
                     };
-                // Ruling 8 & 14 (kp-u4): positional thinking cut recorded on a
-                // raw -> D2 flip at prompt start. Purely positional — never
-                // consults `owner_models[item_idx]`.
-                let cut_suppressed = req.thinking_cut_after_item.is_some_and(|cut| {
-                    item_idx > cut
-                        && req.thinking_cut_before_item.is_none_or(|end| item_idx < end)
-                });
-                if !r8_suppressed
-                    && !cut_suppressed
-                    && (!thinking.is_empty() || !signature.is_empty())
-                {
+                if !r8_suppressed && (!thinking.is_empty() || !signature.is_empty()) {
                     pending_assistant.push(ContentBlock::Thinking {
                         thinking,
                         signature,
@@ -1803,9 +1583,7 @@ pub(super) fn build_messages_request_inner(
 
     // MW-1 D5 stage 3: adjacency cleanup (emptied user and assistant
     // messages are removed).
-    if !native_live_pending {
-        clean_orphaned_blocks_by_adjacency(&mut messages);
-    }
+    clean_orphaned_blocks_by_adjacency(&mut messages);
 
     // MW-2 D2 (leading-assistant repair): post-merge, pre-strip,
     // pre-trailing-repair — run AFTER the adjacency cleanup so a leading

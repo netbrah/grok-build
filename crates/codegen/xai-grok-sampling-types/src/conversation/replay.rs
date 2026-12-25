@@ -40,6 +40,10 @@ pub struct ReplayMetadata {
     /// Watermark at the system head, carried by the first surviving assistant.
     pub prefix_rewrite_seq: u64,
     pub overlay: ReplayOverlay,
+    /// Content hash suppressed on this successful retry's original route.
+    /// The assistant record scopes it to earlier images on the same branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected_image: Option<String>,
     /// Ordinals explicitly imported in Responses' composite storage format.
     pub composite_calls: BTreeSet<usize>,
     /// Separate Responses item IDs. A literal pipe in a call ID is opaque.
@@ -480,6 +484,10 @@ impl HistoryProjector {
         }
     }
 
+    pub fn image_fingerprint(url: &str) -> String {
+        blake3::hash(url.as_bytes()).to_hex().to_string()
+    }
+
     pub fn stamp(
         items: &mut [Item],
         binding: &ReplayAffinity,
@@ -611,6 +619,7 @@ impl HistoryProjector {
         let view = replay_affinity::project(&plan.blocks, target, &plan.rewrites, &plan.overlay);
         let mut changed = false;
         let mut owner_matches = false;
+        let mut rejected_images = BTreeSet::new();
         let allow_skip = match target.wire {
             ReplayWire::GenerateContent => {
                 !super::gemini::is_vertex_resource(&target.wire_model_id)
@@ -636,8 +645,21 @@ impl HistoryProjector {
                     changed |= Self::suppress_compaction(item);
                 }
             }
+            // This walk runs newest to oldest. An accepted retry can suppress
+            // its input images, never a later upload of the same content.
+            if !rejected_images.is_empty() && matches!(item, Item::User(_) | Item::ToolResult(_)) {
+                changed |= !super::strip_images_where(std::slice::from_mut(item), |url| {
+                    rejected_images.contains(&Self::image_fingerprint(url))
+                })
+                .is_empty();
+            }
             match item {
                 Item::Assistant(a) => {
+                    if let Some(meta) = a.replay.as_ref()
+                        && meta.affinity.as_ref() == Some(target)
+                    {
+                        rejected_images.extend(meta.rejected_image.iter().cloned());
+                    }
                     owner_matches = a
                         .replay
                         .as_ref()

@@ -546,8 +546,9 @@ fn read_denies_for(
             .map(|dir| DenyEntry::Path(dir.join(protected::GRANTS_LOCK_FILENAME))),
     );
     // Other workspaces' transcripts and indexes are not this command's to read
+    deny.push(DenyEntry::Path(grok_home.join("sessions")));
     deny.push(DenyEntry::TreeExcept {
-        tree: grok_home.join("sessions"),
+        tree: grok_home.join("sessions-v2"),
         except: own_session_dir,
     });
     for entry in &inputs.profile.deny {

@@ -471,7 +471,8 @@ impl SessionActor {
             return (full_message, None);
         }
 
-        let file_path = get_prompt_file_path(&self.session_info, prompt_index);
+        let destination = get_prompt_file_path(&self.session_info, prompt_index);
+        let file_path = destination.as_ref().cloned().unwrap_or_default();
         let info = self.resolve_read_tool_info().await;
 
         // Build the bounded preview once (pure, always within budget) so every outcome (write ok, write fail, lost task) sends a bounded message
@@ -499,12 +500,9 @@ impl SessionActor {
         // 0600 via the secure-file helper; on a blocking thread so the large write doesn't stall the executor
         let offload_span = region!("turn.prompt_offload_write", Parent::Inherit);
         let offload = tokio::task::spawn_blocking(move || {
-            write_offload_and_build(
-                &full_message,
-                bounded,
-                file_path,
-                crate::util::secure_file::write_secure_file,
-            )
+            write_offload_and_build(&full_message, bounded, file_path, |_, bytes| {
+                xai_grok_config::session_io::publish(&destination?, bytes, true)
+            })
         })
         .await;
         offload_span.close();

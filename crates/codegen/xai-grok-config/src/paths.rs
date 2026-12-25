@@ -90,9 +90,7 @@ pub fn decode_cwd_from_dirname(dir: &std::path::Path) -> Option<String> {
             return Some(s);
         }
     }
-    std::fs::read_to_string(dir.join(".cwd"))
-        .ok()
-        .map(|s| s.trim().to_string())
+    String::from_utf8(crate::session_io::read(&dir.join(".cwd"), 1024 * 1024).ok()?).ok()
 }
 
 /// Best-effort chmod 0700 on Unix, no-op elsewhere: session dirs hold chat history, and creators re-run on every touch so the mode self-heals.
@@ -129,15 +127,20 @@ pub fn create_dir_all_owner_only(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Build the CWD-level session directory path: `grok_home()/sessions/{encode_cwd_dirname(cwd)}`.
+/// Read-only fallback for data predating the journal cutover.
+pub fn legacy_sessions_cwd_dir_in(home: &std::path::Path, cwd: &str) -> PathBuf {
+    home.join("sessions").join(encode_cwd_dirname(cwd))
+}
+
+/// Build the CWD-level session directory path: `grok_home()/sessions-v2/{encode_cwd_dirname(cwd)}`.
 /// Does **not** create the directory on disk; use [`ensure_sessions_cwd_dir`] when the directory must exist.
 pub fn sessions_cwd_dir(cwd: &str) -> PathBuf {
     sessions_cwd_dir_in(&grok_home(), cwd)
 }
 
-/// [`sessions_cwd_dir`] with an injectable grok home, the single source of truth for the `sessions/<encoded-cwd>` path shape.
+/// [`sessions_cwd_dir`] with an injectable grok home, the single source of truth for the `sessions-v2/<encoded-cwd>` path shape.
 pub fn sessions_cwd_dir_in(grok_home: &std::path::Path, cwd: &str) -> PathBuf {
-    grok_home.join("sessions").join(encode_cwd_dirname(cwd))
+    grok_home.join("sessions-v2").join(encode_cwd_dirname(cwd))
 }
 
 /// Create the CWD-level session directory and write a `.cwd` metadata file when hash-based encoding is used (long paths).
@@ -153,24 +156,21 @@ pub fn ensure_sessions_cwd_dir_in(
 ) -> std::io::Result<PathBuf> {
     let encoded_name = encode_cwd_dirname(cwd);
     let dir = sessions_cwd_dir_in(grok_home, cwd);
-    // The 0700 dir and root shield everything beneath (children with looser modes, cwd-path dirnames, the session search index)
-    create_dir_all_owner_only(&dir)?;
-    set_dir_owner_only(&grok_home.join("sessions"));
-    // Hash-based encoding is in use when the dirname differs from the plain URL-encoded form
-    // Write a `.cwd` file so decode can recover the original path
-    // O_CREAT|O_EXCL via create_new avoids TOCTOU races with parallel session starts
+    use crate::session_io;
+    if matches!(encoded_name.as_str(), "" | "." | "..") {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    session_io::ensure_dir(&grok_home.join("sessions-v2"))?;
+    session_io::ensure_dir(&dir)?;
     if encoded_name != urlencoding::encode(cwd).as_ref() {
-        let cwd_file = dir.join(".cwd");
-        match std::fs::File::create_new(&cwd_file) {
-            Ok(mut f) => {
-                std::io::Write::write_all(&mut f, cwd.as_bytes())?;
-                // Fsync the write-capable create_new handle before drop.
-                // A later parent-dir sync would otherwise freeze a present but empty/torn marker that path recovery cannot fall back from
-                // AlreadyExists skips rewrite (O_EXCL)
-                f.sync_all()?;
+        let marker = dir.join(".cwd");
+        if let Err(e) = session_io::publish(&marker, cwd.as_bytes(), false) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+            if session_io::read(&marker, cwd.len() as u64)? != cwd.as_bytes() {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
         }
     }
     Ok(dir)
@@ -218,6 +218,27 @@ mod tests {
         let a = format!("/Users/test/{}", "中".repeat(30));
         let b = format!("/Users/test/{}", "日".repeat(30));
         assert_ne!(encode_cwd_dirname(&a), encode_cwd_dirname(&b));
+    }
+
+    #[test]
+    fn a_conflicting_cwd_marker_is_never_overwritten() {
+        let tmp = TempDir::new().unwrap();
+        let cwd = format!("/project/{}", "nested".repeat(60));
+        let dir = ensure_sessions_cwd_dir_in(tmp.path(), &cwd).unwrap();
+        let marker = dir.join(".cwd");
+        std::fs::write(&marker, b"/other").unwrap();
+        assert!(ensure_sessions_cwd_dir_in(tmp.path(), &cwd).is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"/other");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cwd_lookup_refuses_symlinked_markers() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("source");
+        std::fs::write(&path, "/project").unwrap();
+        std::os::unix::fs::symlink(path, tmp.path().join(".cwd")).unwrap();
+        assert!(decode_cwd_from_dirname(tmp.path()).is_none());
     }
 
     #[test]
@@ -324,7 +345,7 @@ mod tests {
         assert!(dir.is_dir());
         assert_eq!(unix_mode(&dir), 0o700);
         assert_eq!(
-            unix_mode(&home.path().join("sessions")),
+            unix_mode(&home.path().join("sessions-v2")),
             0o700,
             "sessions root must be 0700 (shields stale children and the search index)"
         );
@@ -335,7 +356,7 @@ mod tests {
     fn ensure_sessions_cwd_dir_retightens_existing_loose_dirs() {
         use std::os::unix::fs::PermissionsExt;
         let home = TempDir::new().unwrap();
-        let root = home.path().join("sessions");
+        let root = home.path().join("sessions-v2");
         let dir = ensure_sessions_cwd_dir_in(home.path(), "/some/project").unwrap();
         // Simulate dirs created by an older grok with umask-default perms.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();

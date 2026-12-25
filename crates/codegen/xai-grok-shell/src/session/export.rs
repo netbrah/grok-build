@@ -1,10 +1,10 @@
 //! Session export for sharing via the remote session-sharing backend.
 //!
-//! Uses `updates.jsonl` (ACP SessionNotifications) as the source of truth, not `chat_history.jsonl` which is only for LLM API calls.
+//! Messages and metadata are projected from the same accepted session cut.
 
 use crate::session::info::Info;
 use crate::session::persistence::Summary;
-use crate::session::storage::{JsonlStorageAdapter, PersistedData, SessionUpdate, StorageAdapter};
+use crate::session::storage::SessionUpdate;
 use agent_client_protocol as acp;
 use serde::{Deserialize, Serialize};
 
@@ -108,23 +108,6 @@ pub struct ExportedMetadata {
     /// `ClearTitle` writes `Some(false)` so a merge-style backend drops a prior pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_is_manual: Option<bool>,
-    /// Persisted session form latch (`kp-u4`, Ruling 8.1); omitted when `None`.
-    #[serde(
-        rename = "nativeFormLatch",
-        alias = "native_form_latch",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
-    /// Latch replace-safety P1 passthrough: the raw remote `nativeFormLatch` that did not parse, emitted under the
-    /// same key. Only ever Some while `native_form_latch` is None (from_summary; apply_native_form_latch clears it),
-    /// so the two never both serialize. Never read back: parsing a body fills `native_form_latch` only.
-    #[serde(
-        rename = "nativeFormLatch",
-        skip_deserializing,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub native_form_latch_raw: Option<serde_json::Value>,
 }
 
 impl ExportedMetadata {
@@ -145,12 +128,6 @@ impl ExportedMetadata {
             fork_context_source: None,
             subagent_depth: None,
             title_is_manual: summary.manual_title_opt().is_some().then_some(true),
-            native_form_latch: summary.native_form_latch,
-            native_form_latch_raw: summary
-                .native_form_latch
-                .is_none()
-                .then(|| summary.native_form_latch_raw.clone())
-                .flatten(),
         }
     }
 }
@@ -163,21 +140,38 @@ pub struct ExportedSession {
 }
 
 impl ExportedSession {
-    pub(crate) fn from_persisted_data(info: &Info, data: &PersistedData) -> Self {
-        let messages = Self::convert_updates(&data.updates);
-        let metadata = ExportedMetadata::from_summary(&data.summary);
-
-        Self {
-            session_id: info.id.to_string(),
-            messages,
-            metadata,
-        }
-    }
-
-    pub(crate) async fn from_local_session(info: &Info) -> std::io::Result<Self> {
-        let storage = JsonlStorageAdapter::new();
-        let data = storage.load_session(info).await?;
-        Ok(Self::from_persisted_data(info, &data))
+    pub(crate) async fn from_local_session(
+        info: &Info,
+        snapshot: Option<crate::session::SessionTranscriptReader>,
+    ) -> std::io::Result<(Self, u64)> {
+        crate::session::storage::journal_v2::validate_lookup_id(info.id.0.as_ref())?;
+        let dir = crate::session::persistence::session_dir(info);
+        let session_id = info.id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let view = match snapshot {
+                Some(view) => view,
+                None => crate::session::SessionTranscriptReader::open(&dir)?,
+            };
+            let summary = view.summary()?;
+            if summary.info.id.0.as_ref() != session_id {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "export identity mismatch",
+                ));
+            }
+            let metadata = ExportedMetadata::from_summary(&summary);
+            let messages = Self::convert_updates(&view.updates()?);
+            Ok((
+                Self {
+                    session_id,
+                    metadata,
+                    messages,
+                },
+                summary.next_trace_turn.saturating_sub(1),
+            ))
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 
     fn convert_updates(updates: &[SessionUpdate]) -> Vec<ExportedMessage> {
@@ -200,46 +194,6 @@ mod from_summary_tests {
     use super::*;
     use crate::session::info::Info;
     use crate::session::persistence::Summary;
-
-    /// N2: `native_form_latch` and `native_form_latch_raw` both serialize as `nativeFormLatch`; `from_summary` must never set both
-    /// (a duplicate key in the body is undefined on the backend), whichever way the summary holds them.
-    #[test]
-    fn from_summary_never_sets_both_latch_fields_and_serializes_one_key() {
-        use crate::session::persistence::NativeFormLatch;
-        let info = Info {
-            id: acp::SessionId::new("export-latch-single"),
-            cwd: "/tmp".into(),
-        };
-        let parsed = NativeFormLatch {
-            d2_sent_since_cut: true,
-            thinking_cut_after_item: Some(3),
-        };
-        let raw = serde_json::json!({ "unexpected": "shape" });
-        for (latch, raw_latch, expect_parsed, expect_raw) in [
-            (None, None, false, false),
-            (Some(parsed), None, true, false),
-            (None, Some(raw.clone()), false, true),
-            // Both held on the summary: the parsed latch wins and the raw one is dropped.
-            (Some(parsed), Some(raw.clone()), true, false),
-        ] {
-            let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
-            summary.native_form_latch = latch;
-            summary.native_form_latch_raw = raw_latch;
-            let meta = ExportedMetadata::from_summary(&summary);
-            assert_eq!(meta.native_form_latch.is_some(), expect_parsed);
-            assert_eq!(meta.native_form_latch_raw.is_some(), expect_raw);
-            assert!(
-                meta.native_form_latch.is_none() || meta.native_form_latch_raw.is_none(),
-                "never both set"
-            );
-            let text = serde_json::to_string(&meta).unwrap();
-            assert_eq!(
-                text.matches("\"nativeFormLatch\"").count(),
-                usize::from(expect_parsed || expect_raw),
-                "exactly one nativeFormLatch key when a latch is present: {text}"
-            );
-        }
-    }
 
     #[test]
     fn from_summary_title_uses_display_title_not_stale_session_summary() {
@@ -393,67 +347,11 @@ mod from_summary_tests {
             fork_context_source: None,
             subagent_depth: None,
             title_is_manual: Some(true),
-            native_form_latch_raw: None,
-            native_form_latch: None,
         };
         let json = serde_json::to_value(&meta).unwrap();
         assert_eq!(json.get("title_is_manual"), Some(&serde_json::json!(true)));
         let back: ExportedMetadata = serde_json::from_value(json).unwrap();
         assert_eq!(back.title_is_manual, Some(true));
         assert_eq!(back.title.as_deref(), Some("Pinned"));
-    }
-
-    #[test]
-    fn native_form_latch_omitted_when_none_and_serialized_camel_case_when_some() {
-        use crate::session::persistence::NativeFormLatch;
-
-        let info = Info {
-            id: acp::SessionId::new("export-latch"),
-            cwd: "/tmp".into(),
-        };
-        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
-        summary.native_form_latch = None;
-
-        let meta_none = ExportedMetadata::from_summary(&summary);
-        assert_eq!(meta_none.native_form_latch, None);
-        let json_none = serde_json::to_value(&meta_none).unwrap();
-        assert!(
-            json_none.get("nativeFormLatch").is_none(),
-            "None native_form_latch must be omitted: {json_none}"
-        );
-        assert!(json_none.get("native_form_latch").is_none());
-
-        let latch = NativeFormLatch {
-            d2_sent_since_cut: true,
-            thinking_cut_after_item: Some(4),
-        };
-        summary.native_form_latch = Some(latch);
-        let meta_some = ExportedMetadata::from_summary(&summary);
-        assert_eq!(meta_some.native_form_latch, Some(latch));
-        let json_some = serde_json::to_value(&meta_some).unwrap();
-        assert_eq!(
-            json_some.get("nativeFormLatch"),
-            Some(&serde_json::json!({
-                "d2_sent_since_cut": true,
-                "thinking_cut_after_item": 4
-            }))
-        );
-        assert!(json_some.get("native_form_latch").is_none());
-
-        let round_tripped: ExportedMetadata = serde_json::from_value(json_some).unwrap();
-        assert_eq!(round_tripped.native_form_latch, Some(latch));
-
-        let alias_json = serde_json::json!({
-            "cwd": "/tmp",
-            "native_form_latch": { "d2_sent_since_cut": false }
-        });
-        let from_alias: ExportedMetadata = serde_json::from_value(alias_json).unwrap();
-        assert_eq!(
-            from_alias.native_form_latch,
-            Some(NativeFormLatch {
-                d2_sent_since_cut: false,
-                thinking_cut_after_item: None,
-            })
-        );
     }
 }

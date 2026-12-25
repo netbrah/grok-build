@@ -34,13 +34,28 @@ impl SessionActor {
             }))
             .is_ok()
     }
-    /// Pointer appended to the summary: where pre-compaction history lives (`updates.jsonl` for `Transcript`, the `compaction/` store otherwise).
+    /// A rotating segment may contain only a suffix or a discarded branch. Full history is available via the accepted updates RPC.
     /// No writes; pair with [`SessionActor::persist_compaction_segment`].
-    pub(crate) fn transcript_hint(&self) -> Option<String> {
+    pub(crate) async fn transcript_hint(&self) -> Option<String> {
         let mode = self.compaction.compaction_mode;
         let location = match mode {
             CompactionMode::Summary => None,
-            CompactionMode::Transcript => self.get_transcript_path(),
+            CompactionMode::Transcript => {
+                let dir = crate::session::persistence::session_dir(&self.session_info);
+                tokio::task::spawn_blocking(move || {
+                    let view = crate::session::SessionTranscriptReader::open(&dir).ok()?;
+                    view.bytes(crate::session::storage::UPDATES_FILE)
+                        .filter(|bytes| !bytes.is_empty())
+                        .map(|_| ())
+                })
+                .await
+                .ok()??;
+                let request = serde_json::json!({
+                    "sessionId": self.session_info.id,
+                    "cwd": self.session_info.cwd,
+                });
+                Some(format!("x.ai/session/updates {request}"))
+            }
             CompactionMode::Segments(_) => Some(
                 crate::session::persistence::session_dir(&self.session_info)
                     .join(COMPACTION_DIR)

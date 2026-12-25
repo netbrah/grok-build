@@ -34,29 +34,27 @@ fn create_test_notification() -> acp::SessionNotification {
 fn create_test_plan_state() -> TodoState {
     TodoState::default()
 }
-#[test]
-fn bounded_chat_history_read_rejects_byte_and_item_overflow() {
+fn legacy_dir(home: &Path, info: &Info) -> PathBuf {
+    let dir = home.join("sessions").join(xai_grok_config::encode_cwd_dirname(&info.cwd)).join(info.id.0.as_ref());
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::session::storage::search_content::write_test_summary(&dir, info.id.0.as_ref(), &info.cwd);
+    dir
+}
+
+#[tokio::test]
+async fn bounded_chat_history_read_rejects_byte_and_item_overflow() {
     let temp_dir = TempDir::new().unwrap();
-    let path = temp_dir.path().join(crate::session::storage::CHAT_HISTORY_FILE);
-    let line = serde_json::to_string(&ConversationItem::user("bounded")).unwrap();
-    std::fs::write(&path, format!("{line}\n{line}\n")).unwrap();
-    let adapter = JsonlStorageAdapter::with_explicit_session_dir(
-        temp_dir.path().to_path_buf(),
-    );
-    assert!(
-            adapter
-                .load_chat_history_bounded_from_dir(temp_dir.path(), line.len(), 10)
-                .unwrap_err()
-                .to_string()
-                .contains("byte")
-        );
-    assert!(
-            adapter
-                .load_chat_history_bounded_from_dir(temp_dir.path(), 1_024, 1)
-                .unwrap_err()
-                .to_string()
-                .contains("item")
-        );
+    let info = create_test_info();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_owned());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let spilled = ConversationItem::user("large".repeat(4096));
+    adapter.append_chat_message(&info, &spilled).await.unwrap();
+    adapter.append_chat_message(&info, &ConversationItem::user("small")).await.unwrap();
+    let snapshot = adapter.sync_and_pin(&info).await.unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert!(snapshot.bounded_chat_history(16_384, 10, &cancel).unwrap_err().to_string().contains("byte"));
+    assert!(snapshot.bounded_chat_history(100_000, 1, &cancel).unwrap_err().to_string().contains("item"));
+    assert_eq!(snapshot.bounded_chat_history(100_000, 2, &cancel).unwrap().len(), 2);
 }
 #[tokio::test]
 async fn write_compaction_segment_numbers_and_indexes_resume_safely() {
@@ -114,11 +112,11 @@ async fn update_current_model_persists_leaves_and_clears_effort_and_window() {
         )
         .await
         .unwrap();
-    let summary = adapter.read_summary_sync(&info).unwrap();
+    let summary = adapter.load_summary(&info).await.unwrap();
     assert_eq!(summary.reasoning_effort, Some(ReasoningEffort::High));
     assert_eq!(summary.context_window, window);
     adapter.update_current_model(&info, &model).await.unwrap();
-    let summary = adapter.read_summary_sync(&info).unwrap();
+    let summary = adapter.load_summary(&info).await.unwrap();
     assert_eq!(
             summary.reasoning_effort,
             Some(ReasoningEffort::High),
@@ -132,7 +130,7 @@ async fn update_current_model_persists_leaves_and_clears_effort_and_window() {
         .update_current_model_and_agent(&info, &model, None, Some(None), Some(None))
         .await
         .unwrap();
-    let summary = adapter.read_summary_sync(&info).unwrap();
+    let summary = adapter.load_summary(&info).await.unwrap();
     assert_eq!(summary.reasoning_effort, None);
     assert_eq!(summary.context_window, None);
 }
@@ -156,8 +154,8 @@ async fn function_call_namespace_survives_real_jsonl_resume_and_replay() {
     for item in &items {
         adapter.append_chat_message(&info, item).await.unwrap();
     }
-    let path = adapter.session_dir(&info).join(crate::session::storage::CHAT_HISTORY_FILE);
-    let before = std::fs::read(&path).unwrap();
+    let snapshot = adapter.sync_and_pin(&info).await.unwrap();
+    let before = snapshot.bytes("chat_history.jsonl").unwrap();
     let assistant: serde_json::Value = serde_json::from_slice(before.split(|byte| *byte == b'\n').next().unwrap()).unwrap();
     assert_eq!(assistant["tool_calls"][0]["namespace"], "ops");
     let loaded = adapter.load_session_without_updates(&info).await.unwrap();
@@ -167,7 +165,8 @@ async fn function_call_namespace_survives_real_jsonl_resume_and_replay() {
     let replay = body["input"].as_array().unwrap().iter()
         .find(|item| item["type"] == "function_call").unwrap();
     assert_eq!(replay, &function);
-    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(adapter.view(&info).await.unwrap().bytes("chat_history.jsonl"), Some(before));
+    assert!(snapshot.is_current().unwrap());
 }
 
 #[tokio::test]
@@ -198,8 +197,7 @@ async fn test_jsonl_round_trip() {
     assert_eq!(loaded.updates.len(), 1);
     assert!(loaded.plan_state.is_some());
 }
-/// Resume from updates.jsonl alone: when chat_history.jsonl is missing, load rebuilds it from the ACP update stream.
-/// The update stream is the durable source of truth.
+/// A legacy session with only updates rebuilds chat in memory without writing to v1.
 #[tokio::test]
 async fn load_rebuilds_chat_history_from_updates() {
     use agent_client_protocol::{
@@ -208,32 +206,32 @@ async fn load_rebuilds_chat_history_from_updates() {
     let temp_dir = TempDir::new().unwrap();
     let info = create_test_info();
     let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
-    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let source = legacy_dir(temp_dir.path(), &info);
     let text = |s: &str| ContentChunk::new(
         ContentBlock::Text(TextContent::new(s.to_string())),
     );
     let notify = |u| SessionUpdate::Acp(
         Box::new(acp::SessionNotification::new(info.id.clone(), u)),
     );
-    adapter
-        .append_update(&info, &notify(Acp::UserMessageChunk(text("ping"))))
-        .await
-        .unwrap();
-    adapter
-        .append_update(&info, &notify(Acp::AgentMessageChunk(text("pong"))))
-        .await
-        .unwrap();
-    let chat_path = adapter.session_dir(&info).join("chat_history.jsonl");
-    assert_eq!(std::fs::metadata(&chat_path).map(|m| m.len()).unwrap_or(0), 0);
+    let mut updates = Vec::new();
+    for update in [notify(Acp::UserMessageChunk(text("ping"))), notify(Acp::AgentMessageChunk(text("pong")))] {
+        serde_json::to_writer(&mut updates, &SessionUpdateEnvelope::from_update(&update).unwrap()).unwrap();
+        updates.push(b'\n');
+    }
+    std::fs::write(source.join("updates.jsonl"), &updates).unwrap();
     let loaded = adapter.load_session(&info).await.unwrap();
     assert_eq!(loaded.chat_history.len(), 2, "one user + one agent conversation item");
     assert!(matches!(loaded.chat_history.first(), Some(ConversationItem::User(_))));
     assert!(matches!(loaded.chat_history.get(1), Some(ConversationItem::Assistant(_))));
-    let persisted = std::fs::read_to_string(&chat_path).unwrap();
-    assert!(
-            persisted.contains("ping") && persisted.contains("pong"),
-            "rebuilt cache carries the transcript text"
-        );
+    assert!(!source.join("chat_history.jsonl").exists());
+    assert!(!adapter.session_dir(&info).exists());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let migrated = adapter.view(&info).await.unwrap();
+    assert!(migrated.accepted_cut().is_some());
+    assert_eq!(migrated.chat_history().unwrap().len(), 2);
+    assert_eq!(migrated.bytes("updates.jsonl"), Some(updates.as_slice()));
+    assert_eq!(std::fs::read(source.join("updates.jsonl")).unwrap(), updates);
+    assert!(!source.join("chat_history.jsonl").exists());
 }
 #[tokio::test]
 async fn workflow_run_manifest_round_trips_and_clear_tombstone_wins() {
@@ -305,7 +303,7 @@ async fn workflow_run_manifest_round_trips_and_clear_tombstone_wins() {
         std::fs::write(&effort_target, "high").unwrap();
         std::fs::remove_file(&effort_path).unwrap();
         symlink(&effort_target, &effort_path).unwrap();
-        assert!(adapter.load_session_without_updates(&info).await.unwrap().workflow_runs.is_empty());
+        assert!(adapter.load_session_without_updates(&info).await.is_err(), "reject an unsafe workflow sidecar");
         std::fs::remove_file(&effort_path).unwrap();
         std::fs::remove_file(&effort_target).unwrap();
     }
@@ -378,6 +376,8 @@ async fn workflow_restore_rejects_symlinks_and_caps_run_count() {
     let symlinked = workflows.join("wf_symlink");
     std::fs::create_dir_all(symlinked.join("scripts")).unwrap();
     symlink(&attacker, symlinked.join("state.json")).unwrap();
+    assert!(adapter.load_session_without_updates(&info).await.is_err());
+    std::fs::remove_dir_all(&symlinked).unwrap();
     let loaded = adapter.load_session_without_updates(&info).await.unwrap();
     assert_eq!(loaded.workflow_runs.len(), MAX_RESTORED_WORKFLOW_RUNS);
     assert!(
@@ -401,8 +401,9 @@ async fn load_session_without_updates_defers_rewind_points() {
     let full = adapter.load_session(&info).await.unwrap();
     assert_eq!(full.rewind_points.len(), 2);
     assert_eq!(adapter.load_rewind_points(&info).await.unwrap().len(), 2);
-    let path = adapter.rewind_points_file_path(&info).unwrap();
-    assert!(path.ends_with("rewind_points.jsonl"));
+    let snapshot = adapter.sync_and_pin(&info).await.unwrap();
+    assert!(snapshot.bytes("rewind_points.jsonl").is_some());
+    assert!(!adapter.session_dir(&info).join("rewind_points.jsonl").exists());
 }
 /// The disk-authoritative ConversationOnly merge persists the correct merged/truncated set.
 #[tokio::test]
@@ -420,23 +421,20 @@ async fn merge_rewind_points_from_persists_merged_set() {
     assert_eq!(after.len(), 1);
     assert_eq!(after.first().map(|p| p.prompt_index), Some(0));
 }
-/// A malformed on-disk line makes the STRICT merge read abort BEFORE writing, leaving `rewind_points.jsonl` untouched (never drop the line).
+/// Corrupt accepted rewind metadata must prevent a merge from losing unrelated records.
 #[tokio::test]
 async fn merge_rewind_points_from_aborts_on_malformed_without_writing() {
     let temp_dir = TempDir::new().unwrap();
     let info = create_test_info();
     let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
     adapter.init_session(&info, default_model_id()).await.unwrap();
-    let path = adapter.rewind_points_file_path(&info).unwrap();
-    let original = "garbage{not json\n";
-    tokio::fs::write(&path, original).await.unwrap();
+    let original = b"garbage{not json\n";
+    adapter.transact(&info, move |w| w.write(Kind::Rewind, original.to_vec())).await.unwrap();
+    let before = adapter.sync_and_pin(&info).await.unwrap();
     let res = adapter.merge_rewind_points_from(&info, 1).await;
     assert!(res.is_err(), "malformed read must abort the merge");
-    assert_eq!(
-            tokio::fs::read_to_string(&path).await.unwrap(),
-            original,
-            "rewind_points.jsonl must be preserved when the merge aborts"
-        );
+    assert!(before.is_current().unwrap());
+    assert_eq!(before.bytes("rewind_points.jsonl"), Some(original.as_slice()));
 }
 /// File-content `file_snapshots` must round-trip through the on-disk read-modify-write merge (not just index/count).
 #[tokio::test]
@@ -477,9 +475,9 @@ async fn merge_rewind_points_from_round_trips_file_snapshots() {
             Some("b-v1".into())
         );
 }
-/// A `write_jsonl`-backed rewrite (here `truncate_rewind_points_from`) renames the target into place and leaves NO `*.jsonl.tmp` behind.
+/// A truncation replaces the logical rewind image while existing readers keep their original bytes.
 #[tokio::test]
-async fn write_jsonl_leaves_no_temp_and_renames_target() {
+async fn truncate_rewind_points_publishes_only_the_new_image() {
     use xai_grok_workspace::session::file_state::RewindPoint;
     let temp_dir = TempDir::new().unwrap();
     let info = create_test_info();
@@ -488,25 +486,19 @@ async fn write_jsonl_leaves_no_temp_and_renames_target() {
     for i in 0..3 {
         adapter.append_rewind_point(&info, &RewindPoint::new(i)).await.unwrap();
     }
+    let before = adapter.sync_and_pin(&info).await.unwrap();
     adapter.truncate_rewind_points_from(&info, 2).await.unwrap();
     let kept = adapter.load_rewind_points(&info).await.unwrap();
     assert_eq!(
             kept.iter().map(|p| p.prompt_index).collect::<Vec<_>>(),
             vec![0, 1]
         );
-    let path = adapter.rewind_points_file_path(&info).unwrap();
-    let leftover_tmps: Vec<String> = std::fs::read_dir(path.parent().unwrap())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".tmp"))
-        .collect();
-    assert!(
-            leftover_tmps.is_empty(),
-            "no *.tmp should remain after write_jsonl: {leftover_tmps:?}"
-        );
+    assert!(!before.is_current().unwrap());
+    let original: Vec<RewindPoint> = journal_v2::decode_lines(before.bytes("rewind_points.jsonl").unwrap()).unwrap();
+    assert_eq!(original.len(), 3);
+    assert!(!adapter.session_dir(&info).join("rewind_points.jsonl").exists());
 }
-/// The resume/read paths must not mutate the on-disk `updates.jsonl` or `rewind_points.jsonl`, and ACU lines stay on disk.
+/// Reading the pinned rewind image does not change the journal or remove command catalogs.
 #[tokio::test]
 async fn reads_never_modify_rewind_or_updates_files() {
     use xai_grok_workspace::session::file_state::{FileStateTracker, RewindPoint};
@@ -516,30 +508,16 @@ async fn reads_never_modify_rewind_or_updates_files() {
     adapter.init_session(&info, default_model_id()).await.unwrap();
     adapter.append_rewind_point(&info, &RewindPoint::new(0)).await.unwrap();
     adapter.append_rewind_point(&info, &RewindPoint::new(1)).await.unwrap();
-    let updates_path = adapter.updates_file_path(&info).unwrap();
+
     let acu = r#"{"timestamp":0,"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}"#;
-    tokio::fs::write(&updates_path, format!("{acu}\n")).await.unwrap();
-    let rewind_path = adapter.rewind_points_file_path(&info).unwrap();
-    let rewind_before = std::fs::read(&rewind_path).unwrap();
-    let updates_before = std::fs::read(&updates_path).unwrap();
+    adapter.append_update(&info, &SessionUpdateEnvelope::from_str(acu).unwrap()).await.unwrap();
+    let snapshot = adapter.sync_and_pin(&info).await.unwrap();
     adapter.load_session_without_updates(&info).await.unwrap();
-    let tracker = FileStateTracker::with_lazy_source(rewind_path.clone());
+    let tracker = FileStateTracker::from_rewind_snapshot(snapshot.bytes("rewind_points.jsonl").unwrap().to_vec());
     assert_eq!(tracker.get_rewind_points().await.len(), 2);
-    assert_eq!(
-            std::fs::read(&rewind_path).unwrap(),
-            rewind_before,
-            "rewind_points.jsonl must be unchanged by reads"
-        );
-    assert_eq!(
-            std::fs::read(&updates_path).unwrap(),
-            updates_before,
-            "updates.jsonl must be unchanged by reads"
-        );
-    let updates_str = String::from_utf8(updates_before).unwrap();
-    assert!(
-            updates_str.contains("available_commands_update"),
-            "ACU stays persisted on disk (only skipped on forward)"
-        );
+    assert!(snapshot.is_current().unwrap());
+    let persisted = std::str::from_utf8(snapshot.bytes("updates.jsonl").unwrap()).unwrap();
+    assert!(persisted.contains("available_commands_update"));
 }
 #[tokio::test]
 async fn delete_session_removes_dir_and_is_idempotent() {
@@ -728,11 +706,8 @@ async fn test_subagent_notifications_round_trip() {
         }
         other => panic!("Expected Xai update, got {other:?}"),
     }
-    let raw_jsonl = tokio::fs::read_to_string(
-            adapter.session_dir(&info).join("updates.jsonl"),
-        )
-        .await
-        .unwrap();
+    let snapshot = adapter.sync_and_pin(&info).await.unwrap();
+    let raw_jsonl = std::str::from_utf8(snapshot.bytes("updates.jsonl").unwrap()).unwrap();
     let lines: Vec<&str> = raw_jsonl.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(
             lines.len(),
@@ -1088,15 +1063,7 @@ async fn test_load_prompts_only_robust_to_malformed_lines() {
         .append_update(&info, &SessionUpdate::Acp(Box::new(agent_end)))
         .await
         .unwrap();
-    let updates_path = adapter.updates_file_path(&info).unwrap();
-    {
-        use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&updates_path)
-            .unwrap();
-        writeln!(f, "not valid json {{{{{{").unwrap();
-    }
+    adapter.transact(&info, |writer| writer.write(Kind::Update, b"not valid json {\n".to_vec())).await.unwrap();
     let user2 = acp::SessionNotification::new(
         info.id.clone(),
         acp::SessionUpdate::UserMessageChunk(
@@ -1244,8 +1211,8 @@ async fn summary_provenance_survives_write_read_roundtrip() {
     summary.fork_context_source = Some("forked".to_string());
     summary.fork_parent_prompt_id = Some("prompt-99".to_string());
     summary.session_kind = Some("subagent_fork".to_string());
-    let json = serde_json::to_vec_pretty(&summary).unwrap();
-    std::fs::write(adapter.session_dir(&info).join("summary.json"), json).unwrap();
+    adapter.write_summary_sync(&info, &summary).unwrap();
+    std::fs::remove_file(adapter.session_dir(&info).join("summary.json")).unwrap();
     let loaded = adapter.load_session(&info).await.unwrap();
     assert_eq!(
             loaded.summary.fork_context_source.as_deref(),
@@ -1285,7 +1252,7 @@ async fn init_session_stamps_configured_profile_on_new_session() {
     };
     let summary = adapter.init_session(&info, default_model_id()).await.unwrap();
     assert_eq!(summary.sandbox_profile, expected);
-    let on_disk = adapter.read_summary_sync(&info).unwrap();
+    let on_disk = adapter.load_summary(&info).await.unwrap();
     assert_eq!(on_disk.sandbox_profile, expected);
 }
 /// Create a minimal on-disk session directory with a summary.json.
@@ -1301,56 +1268,17 @@ fn write_test_summary(
 ) -> PathBuf {
     let session_dir = root.join("sessions").join(cwd_encoded).join(session_id);
     std::fs::create_dir_all(&session_dir).unwrap();
-    let summary = Summary {
-        info: Info {
-            id: acp::SessionId::new(session_id),
-            cwd: urlencoding::decode(cwd_encoded).unwrap().into_owned(),
-        },
-        agent_id: None,
-        attempt_id: None,
-        cwd_generation: 0,
-        previous_cwd: None,
-        pending_cwd_switch_reminder: None,
-        cwd_switch_bookkeeping_generation: 0,
-        session_summary: format!("summary for {session_id}"),
-        created_at: updated_at,
-        updated_at,
-        num_messages: 1,
-        num_chat_messages: 1,
-        current_model_id: default_model_id(),
-        parent_session_id: None,
-        forked_at: None,
-        collection_id: None,
-        next_trace_turn: 0,
-        chat_format_version: 0,
-        prompt_display_cwd: None,
-        session_kind: session_kind.map(|s| s.to_string()),
-        fork_context_source: None,
-        fork_parent_prompt_id: None,
-        inherited_prefix_len: None,
-        native_form_latch_raw: None,
-        native_form_latch: None,
-        hidden,
-        source_workspace_dir: None,
-        git_root_dir: None,
-        git_remotes: Vec::new(),
-        head_commit: None,
-        head_branch: None,
-        request_id: None,
-        grok_home: None,
-        last_active_at,
-        generated_title: None,
-        title_is_manual: false,
-        worktree_label: None,
-        agent: Default::default(),
-        search_route: None,
-        sandbox_profile: None,
-        reasoning_effort: None,
-        context_window: None,
-        last_turn_summary: None,
-        last_turn_summary_prompt_id: None,
-        last_recap: None,
-    };
+    let cwd = urlencoding::decode(cwd_encoded).unwrap().into_owned();
+    let mut summary = crate::session::storage::search_content::test_summary(
+        session_id, &cwd, &format!("summary for {session_id}")
+    );
+    summary.created_at = updated_at;
+    summary.updated_at = updated_at;
+    summary.last_active_at = last_active_at;
+    summary.num_messages = 1;
+    summary.num_chat_messages = 1;
+    summary.hidden = hidden;
+    summary.session_kind = session_kind.map(str::to_owned);
     let json = serde_json::to_vec_pretty(&summary).unwrap();
     std::fs::write(session_dir.join("summary.json"), json).unwrap();
     session_dir
@@ -1399,8 +1327,7 @@ fn scan_session_dirs_skips_non_directory_entries() {
     let cwd_dir = tmp.path().join("sessions").join(&cwd);
     std::fs::create_dir_all(&cwd_dir).unwrap();
     std::fs::write(cwd_dir.join("stray-file.txt"), b"oops").unwrap();
-    std::fs::create_dir(cwd_dir.join("real-session")).unwrap();
-    std::fs::write(cwd_dir.join("real-session/summary.json"), b"{}").unwrap();
+    write_test_summary(tmp.path(), &cwd, "real-session", chrono::Utc::now(), None, None, None);
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     let dirs = adapter.scan_session_dirs(None).unwrap();
     assert_eq!(dirs.len(), 1);
@@ -1894,17 +1821,10 @@ fn strip_invalid_images_below_pixel_floor_stripped() {
         ])];
     assert_eq!(strip_invalid_images(&mut items), 1);
 }
-/// Write a chat_history.jsonl with the given lines into a fresh session dir.
-/// Then call `read_chat_history_sync` and return the resulting `ConversationItem`s.
-/// Exercises the real on-read upgrade path end-to-end (loader, serde, and xai_grok_sampling_types::upgrade_legacy_reasoning).
+/// Read legacy chat through the same immutable normalization path as a resume.
 fn load_lines(lines: &[&str]) -> Vec<ConversationItem> {
     let temp_dir = TempDir::new().unwrap();
-    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
-    let info = create_test_info();
-    let chat_path = adapter.chat_file(&info);
-    std::fs::create_dir_all(chat_path.parent().unwrap()).unwrap();
-    std::fs::write(&chat_path, lines.join("\n") + "\n").unwrap();
-    adapter.read_chat_history_sync(chat_path, CHAT_FORMAT_VERSION).unwrap()
+    load_raw_chat(&temp_dir, (lines.join("\n") + "\n").as_bytes()).2
 }
 /// Real-shape legacy fixture from a web-search session.
 /// The assistant carries `reasoning: { text, encrypted, id }` inline, the legacy grok-build / Opus / chat-completions shape.
@@ -2110,12 +2030,11 @@ fn load_raw_chat(
 ) -> (JsonlStorageAdapter, PathBuf, Vec<ConversationItem>) {
     let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
     let info = create_test_info();
-    let chat_path = adapter.chat_file(&info);
-    std::fs::create_dir_all(chat_path.parent().unwrap()).unwrap();
+    let chat_path = legacy_dir(temp_dir.path(), &info).join("chat_history.jsonl");
     std::fs::write(&chat_path, raw).unwrap();
-    let items = adapter
-        .read_chat_history_sync(chat_path.clone(), CHAT_FORMAT_VERSION)
-        .unwrap();
+    let items = adapter.load_chat_history_from_dir(&adapter.session_dir(&info)).unwrap();
+    assert_eq!(std::fs::read(&chat_path).unwrap(), raw);
+    assert!(!adapter.session_dir(&info).exists());
     (adapter, chat_path, items)
 }
 fn user_text(items: &[ConversationItem]) -> Vec<String> {
@@ -2135,9 +2054,9 @@ fn user_text(items: &[ConversationItem]) -> Vec<String> {
         .collect()
 }
 /// A record torn mid-object (crash / ENOSPC mid-append) is skipped.
-/// Every other record loads, and the damaged original is quarantined as `chat_history.jsonl.corrupt`.
+/// Recovery preserves the damaged v1 bytes at their original location.
 #[test]
-fn read_chat_history_skips_torn_line_and_quarantines_original() {
+fn read_chat_history_skips_torn_line_and_preserves_original() {
     let good_1 = r#"{"type":"user","content":[{"type":"text","text":"first"}]}"#;
     let torn = r#"{"type":"assistant","content":"partial answer that got cut off mid-wr"#;
     let good_2 = r#"{"type":"user","content":[{"type":"text","text":"second"}]}"#;
@@ -2150,17 +2069,12 @@ fn read_chat_history_skips_torn_line_and_quarantines_original() {
             "records around the torn line must survive"
         );
     assert_eq!(items.len(), 2, "the torn record itself is dropped");
-    let quarantine = chat_path.with_extension("jsonl.corrupt");
-    assert_eq!(
-            std::fs::read_to_string(&quarantine).unwrap(),
-            raw,
-            "original file must be preserved byte-for-byte for recovery"
-        );
+    assert_eq!(std::fs::read_to_string(&chat_path).unwrap(), raw);
+    assert!(!chat_path.with_extension("jsonl.corrupt").exists());
 }
-/// An image strip is destructive (re-persisted on spawn) and its verdicts are client-side heuristics.
-/// The pre-strip original must therefore be quarantined exactly like a torn-line load, keeping a false drop recoverable.
+/// A false-positive image strip remains recoverable from the intact v1 source.
 #[test]
-fn read_chat_history_quarantines_original_on_image_strip() {
+fn read_chat_history_preserves_original_on_image_strip() {
     use base64::Engine as _;
     use image::{ImageBuffer, Rgba};
     let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(
@@ -2183,76 +2097,8 @@ fn read_chat_history_quarantines_original_on_image_strip() {
             Some(ConversationItem::User(u))
                 if matches!(u.content.first(), Some(ContentPart::Text { text }) if text.contains("invalid data"))
         ));
-    let quarantine = chat_path.with_extension("jsonl.corrupt");
-    assert_eq!(
-            std::fs::read_to_string(&quarantine).unwrap(),
-            raw,
-            "pre-strip original must be preserved for recovery"
-        );
-}
-/// The pre-strip backup copies the live file once; the first copy wins so a later strip cannot overwrite the earliest (fullest) backup.
-#[tokio::test]
-async fn backup_chat_history_before_strip_copies_once() {
-    let original = r#"{"type":"user","content":[{"type":"text","text":"with image"}]}"#;
-    let temp_dir = TempDir::new().unwrap();
-    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
-    let info = create_test_info();
-    let chat_path = adapter.chat_file(&info);
-    std::fs::create_dir_all(chat_path.parent().unwrap()).unwrap();
-    std::fs::write(&chat_path, original).unwrap();
-    adapter.backup_chat_history_before_strip(&info).await.unwrap();
-    let backup = chat_path.with_extension("jsonl.pre-strip");
-    assert_eq!(
-            std::fs::read_to_string(&backup).unwrap(),
-            original,
-            "backup must capture the pre-strip file"
-        );
-    std::fs::write(&chat_path, "stripped").unwrap();
-    adapter.backup_chat_history_before_strip(&info).await.unwrap();
-    assert_eq!(
-            std::fs::read_to_string(&backup).unwrap(),
-            original,
-            "first backup wins; a later strip must not overwrite it"
-        );
-}
-/// The gate itself: when the backup cannot be written, the destructive rewrite must not run.
-/// The live file keeps its images and the error surfaces to the caller.
-#[tokio::test]
-async fn strip_rewrite_gated_skips_rewrite_when_backup_fails() {
-    let original = r#"{"type":"user","content":[{"type":"text","text":"with image"}]}"#;
-    let temp_dir = TempDir::new().unwrap();
-    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
-    let info = create_test_info();
-    let chat_path = adapter.chat_file(&info);
-    std::fs::create_dir_all(chat_path.parent().unwrap()).unwrap();
-    std::fs::write(&chat_path, original).unwrap();
-    std::fs::create_dir(chat_path.with_extension("jsonl.pre-strip.tmp")).unwrap();
-    let result = crate::session::storage::strip_rewrite_gated(
-            &adapter,
-            &info,
-            &[ConversationItem::user("stripped")],
-        )
-        .await;
-    assert!(result.is_err(), "a failed backup must fail the strip");
-    assert_eq!(
-            std::fs::read_to_string(&chat_path).unwrap(),
-            original,
-            "the rewrite must not run when the backup failed"
-        );
-}
-/// A missing chat file (fresh session, strip before first write) must not error or create a backup.
-#[tokio::test]
-async fn backup_chat_history_before_strip_noops_without_file() {
-    let temp_dir = TempDir::new().unwrap();
-    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
-    let info = create_test_info();
-    adapter.backup_chat_history_before_strip(&info).await.unwrap();
-    assert!(
-            !adapter
-                .chat_file(&info)
-                .with_extension("jsonl.pre-strip")
-                .exists()
-        );
+    assert_eq!(std::fs::read_to_string(&chat_path).unwrap(), raw);
+    assert!(!chat_path.with_extension("jsonl.corrupt").exists());
 }
 /// The exact incident shape: a partial record with the next record appended straight onto it, no newline in between.
 /// That is what the log-and-continue append path wrote before self-healing appends existed.
@@ -2309,175 +2155,34 @@ fn read_chat_history_skips_torn_tail_without_trailing_newline() {
     assert_eq!(user_text(&items), vec!["kept"]);
     assert_eq!(items.len(), 1);
 }
-/// First detection wins: a later read of a (differently) corrupt file must not clobber the original quarantine evidence.
-#[test]
-fn read_chat_history_quarantine_preserves_first_evidence() {
-    let good = r#"{"type":"user","content":[{"type":"text","text":"kept"}]}"#;
-    let first_corruption = format!("{good}\n{{\"type\":\"assistant\",\"content\":\"v1-torn\n");
-    let temp_dir = TempDir::new().unwrap();
-    let (adapter, chat_path, _) = load_raw_chat(&temp_dir, first_corruption.as_bytes());
-    let quarantine = chat_path.with_extension("jsonl.corrupt");
-    assert_eq!(
-            std::fs::read_to_string(&quarantine).unwrap(),
-            first_corruption
-        );
-    let second_corruption = format!("{good}\n{{\"type\":\"assistant\",\"content\":\"v2-torn\n");
-    std::fs::write(&chat_path, &second_corruption).unwrap();
-    adapter.read_chat_history_sync(chat_path.clone(), CHAT_FORMAT_VERSION).unwrap();
-    assert_eq!(
-            std::fs::read_to_string(&quarantine).unwrap(),
-            first_corruption,
-            "earliest corruption evidence must be preserved"
-        );
-}
-/// Invalid UTF-8 in `updates.jsonl` poisons only its own line.
 #[tokio::test]
-async fn read_updates_jsonl_skips_invalid_utf8_line() {
-    let temp_dir = TempDir::new().unwrap();
-    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+async fn malformed_legacy_updates_are_not_repaired_or_published() {
+    let home = TempDir::new().unwrap();
     let info = create_test_info();
-    adapter.init_session(&info, default_model_id()).await.unwrap();
-    let notification = SessionUpdate::Acp(
-        Box::new(
-            acp::SessionNotification::new(
-                info.id.clone(),
-                acp::SessionUpdate::UserMessageChunk(
-                    acp::ContentChunk::new(
-                        acp::ContentBlock::Text(acp::TextContent::new("hi".to_string())),
-                    ),
-                ),
-            ),
-        ),
-    );
-    adapter.append_update(&info, &notification).await.unwrap();
-    let updates_path = adapter.updates_file(&info);
-    {
-        use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&updates_path)
-            .unwrap();
-        f.write_all(&[0xE2, 0x82, b'\n']).unwrap();
-    }
-    let updates = adapter.read_updates_jsonl(updates_path).unwrap();
-    assert_eq!(
-            updates.len(),
-            1,
-            "valid line kept, invalid-UTF8 line skipped"
-        );
+    let adapter = JsonlStorageAdapter::with_root(home.path().to_owned());
+    let source = legacy_dir(home.path(), &info).join("updates.jsonl");
+    let raw = b"{\xe2\x82\n";
+    std::fs::write(&source, raw).unwrap();
+    assert!(adapter.load_session(&info).await.is_err());
+    assert_eq!(std::fs::read(source).unwrap(), raw);
+    assert!(!adapter.session_dir(&info).exists());
 }
-/// A clean file must not leave a quarantine copy behind.
-#[test]
-fn read_chat_history_clean_file_writes_no_quarantine() {
-    let good = r#"{"type":"user","content":[{"type":"text","text":"clean"}]}"#;
-    let raw = format!("{good}\n");
-    let temp_dir = TempDir::new().unwrap();
-    let (_, chat_path, items) = load_raw_chat(&temp_dir, raw.as_bytes());
-    assert_eq!(items.len(), 1);
-    assert!(
-            !chat_path.with_extension("jsonl.corrupt").exists(),
-            "no corruption detected → no quarantine copy"
-        );
-}
-/// Self-healing append: before writing the new record, a torn trailing line (a previous append crashed mid-write, no newline) is terminated.
-/// The new record lands on its own line, and only the torn record is lost on the next load.
+
 #[tokio::test]
-async fn append_chat_message_terminates_torn_trailing_line() {
-    let temp_dir = TempDir::new().unwrap();
+async fn append_chat_message_preserves_a_pinned_snapshot() {
+    let home = TempDir::new().unwrap();
     let info = create_test_info();
-    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
-    adapter.init_session(&info, default_model_id()).await.unwrap();
-    let chat_path = adapter.chat_file(&info);
-    let good = r#"{"type":"user","content":[{"type":"text","text":"before crash"}]}"#;
-    let torn = r#"{"type":"assistant","content":"cut mid-wr"#;
-    std::fs::write(&chat_path, format!("{good}\n{torn}")).unwrap();
-    adapter
-        .append_chat_message(&info, &ConversationItem::user("after crash"))
-        .await
-        .unwrap();
-    let raw = std::fs::read_to_string(&chat_path).unwrap();
-    let lines: Vec<&str> = raw.lines().collect();
-    assert_eq!(
-            lines.len(),
-            3,
-            "good + torn(terminated) + appended: {raw:?}"
-        );
-    assert_eq!(lines.get(1).copied(), Some(torn), "torn record isolated on its own line");
-    assert!(
-            lines.get(2).is_some_and(|l| l.contains("after crash")),
-            "new record on a fresh line: {:?}",
-            lines.get(2)
-        );
-    let items = adapter.read_chat_history_sync(chat_path, CHAT_FORMAT_VERSION).unwrap();
-    assert_eq!(user_text(&items), vec!["before crash", "after crash"]);
-}
-/// Appending to a healthy file must not inject spurious blank lines.
-#[tokio::test]
-async fn append_chat_message_no_spurious_newlines_on_clean_tail() {
-    let temp_dir = TempDir::new().unwrap();
-    let info = create_test_info();
-    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let adapter = JsonlStorageAdapter::with_root(home.path().to_owned());
     adapter.init_session(&info, default_model_id()).await.unwrap();
     adapter.append_chat_message(&info, &ConversationItem::user("one")).await.unwrap();
+    let before = adapter.sync_and_pin(&info).await.unwrap();
     adapter.append_chat_message(&info, &ConversationItem::user("two")).await.unwrap();
-    let raw = std::fs::read_to_string(adapter.chat_file(&info)).unwrap();
-    assert_eq!(raw.lines().count(), 2);
-    assert!(!raw.contains("\n\n"), "no blank lines injected: {raw:?}");
-    let items = adapter
-        .read_chat_history_sync(adapter.chat_file(&info), CHAT_FORMAT_VERSION)
-        .unwrap();
-    assert_eq!(user_text(&items), vec!["one", "two"]);
+    let after = adapter.view(&info).await.unwrap();
+    assert_ne!(before.accepted_cut(), after.accepted_cut());
+    assert_eq!(user_text(&before.chat_history().unwrap()), ["one"]);
+    assert_eq!(user_text(&after.chat_history().unwrap()), ["one", "two"]);
+    assert!(!adapter.session_dir(&info).join("chat_history.jsonl").exists());
 }
-async fn recv_with_native_history_reads(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::session::persistence::PersistenceMsg>,
-    storage: &JsonlStorageAdapter,
-    info: &Info,
-) -> Option<crate::session::persistence::PersistenceMsg> {
-    loop {
-        match rx.recv().await {
-            Some(crate::session::persistence::PersistenceMsg::ReadNativeHistory { respond_to }) => {
-                let _ = respond_to.send(storage.read_native_history(info).await);
-            }
-            message => return message,
-        }
-    }
-}
-
-#[tokio::test]
-async fn legacy_persistence_receiver_native_read_matches_storage() {
-    let temp_dir = TempDir::new().unwrap();
-    let info = create_test_info();
-    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
-    adapter
-        .init_session(&info, default_model_id())
-        .await
-        .unwrap();
-    adapter
-        .append_chat_message(&info, &ConversationItem::user("legacy history"))
-        .await
-        .unwrap();
-    let before = std::fs::read(adapter.chat_file(&info)).unwrap();
-    let expected = adapter.read_native_history(&info).await.unwrap();
-    assert_eq!(expected.lineage, info.id.to_string());
-    assert!(expected.checkpoint.is_none());
-
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut persistence = crate::session::chat_persistence::ChannelChatPersistence::new(tx);
-    let pending = xai_chat_state::ChatPersistence::read_native_history(&mut persistence);
-    drop(persistence);
-    let (message, native) = tokio::join!(
-        recv_with_native_history_reads(&mut rx, &adapter, &info),
-        pending
-    );
-    assert!(message.is_none());
-    let native = native.unwrap().unwrap();
-    assert_eq!(
-        (native.lineage, native.checkpoint.is_none()),
-        (expected.lineage, expected.checkpoint.is_none())
-    );
-    assert_eq!(std::fs::read(adapter.chat_file(&info)).unwrap(), before);
-}
-
 #[tokio::test]
 async fn retry_after_lost_ack_converges_memory_and_disk_to_authoritative_item() {
     let temp_dir = TempDir::new().unwrap();
@@ -2494,7 +2199,7 @@ async fn retry_after_lost_ack_converges_memory_and_disk_to_authoritative_item() 
                 item,
                 respond_to,
             },
-        ) = recv_with_native_history_reads(&mut rx, &storage, &actor_info).await
+        ) = rx.recv().await
         {
             let result = storage
                 .append_cwd_switch_commit_aware(&actor_info, &item)
@@ -2552,9 +2257,7 @@ async fn retry_after_lost_ack_converges_memory_and_disk_to_authoritative_item() 
                 if item.text_content() == "authoritative A"
         ));
     let memory = chat.get_conversation().await;
-    let disk = adapter
-        .read_chat_history_sync(adapter.chat_file(&info), CHAT_FORMAT_VERSION)
-        .unwrap();
+    let disk = adapter.view(&info).await.unwrap().chat_history().unwrap();
     assert_eq!(memory.len(), 1);
     assert_eq!(disk.len(), 1);
     assert_eq!(memory.first().map(|m| m.text_content()).as_deref(), Some("authoritative A"));
@@ -2570,8 +2273,8 @@ async fn acknowledged_chat_append_preserves_existing_file_bytes_and_appends_once
     let second = ConversationItem::assistant("answer");
     adapter.append_chat_message(&info, &first).await.unwrap();
     adapter.append_chat_message(&info, &second).await.unwrap();
-    let path = adapter.chat_file(&info);
-    let prefix = std::fs::read(&path).unwrap();
+    let before = adapter.sync_and_pin(&info).await.unwrap();
+    let prefix = before.bytes("chat_history.jsonl").unwrap();
     let switch = ConversationItem::working_directory_switch("moved", 4);
     assert!(matches!(
             adapter
@@ -2580,86 +2283,34 @@ async fn acknowledged_chat_append_preserves_existing_file_bytes_and_appends_once
                 .unwrap(),
             xai_chat_state::StrictAppendAck::Appended
         ));
-    let after = std::fs::read(&path).unwrap();
-    assert!(after.starts_with(&prefix));
+    let snapshot = adapter.view(&info).await.unwrap();
+    let after = snapshot.bytes("chat_history.jsonl").unwrap();
+    assert!(after.starts_with(prefix));
     let mut expected_suffix = serde_json::to_vec(&switch).unwrap();
     expected_suffix.push(b'\n');
     assert_eq!(after.get(prefix.len()..).unwrap_or(&[]), expected_suffix.as_slice());
-    let loaded = adapter.read_chat_history_sync(path, CHAT_FORMAT_VERSION).unwrap();
+    let loaded = snapshot.chat_history().unwrap();
     assert_eq!(loaded.len(), 3);
     assert_eq!(loaded.get(2).and_then(|x| x.working_directory_switch_generation()), Some(4));
 }
-/// Same self-healing for `updates.jsonl` appends, and the lenient reader skips the isolated torn line.
 #[tokio::test]
-async fn append_update_terminates_torn_trailing_line() {
+async fn stale_unframed_files_cannot_change_a_published_session() {
     let temp_dir = TempDir::new().unwrap();
     let info = create_test_info();
-    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_owned());
     adapter.init_session(&info, default_model_id()).await.unwrap();
-    let notification = |text: &str| SessionUpdate::Acp(
-        Box::new(
-            acp::SessionNotification::new(
-                info.id.clone(),
-                acp::SessionUpdate::UserMessageChunk(
-                    acp::ContentChunk::new(
-                        acp::ContentBlock::Text(acp::TextContent::new(text.to_string())),
-                    ),
-                ),
-            ),
-        ),
-    );
-    adapter.append_update(&info, &notification("first")).await.unwrap();
-    let updates_path = adapter.updates_file(&info);
-    {
-        use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&updates_path)
-            .unwrap();
-        f.write_all(br#"{"timestamp":"2026-07-06T00:00:00Z","update":{"sessionId":"tor"#)
-            .unwrap();
+    let dir = adapter.session_dir(&info);
+    adapter.append_chat_message(&info, &ConversationItem::user("real turn")).await.unwrap();
+    let update = SessionUpdate::Acp(Box::new(create_test_notification()));
+    adapter.append_update(&info, &update).await.unwrap();
+    for name in ["chat_history.jsonl", "updates.jsonl", "summary.json"] {
+        std::fs::write(dir.join(name), b"{torn").unwrap();
     }
-    adapter.append_update(&info, &notification("second")).await.unwrap();
-    let raw = std::fs::read_to_string(&updates_path).unwrap();
-    assert_eq!(
-            raw.lines().count(),
-            3,
-            "first + torn(terminated) + second: {raw:?}"
-        );
-    let updates = adapter.read_updates_jsonl(updates_path).unwrap();
-    assert_eq!(updates.len(), 2, "torn line skipped, real updates kept");
-}
-/// End-to-end resume-path regression for the incident: a live session with a merged record in `chat_history.jsonl` must still load.
-/// (Merged record: crash mid-append, then log-and-continue appended the next record onto the partial line.).
-/// Previously `load_session_without_updates` returned.
-#[tokio::test]
-async fn load_session_without_updates_survives_merged_chat_line() {
-    let temp_dir = TempDir::new().unwrap();
-    let info = create_test_info();
-    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
-    adapter.init_session(&info, default_model_id()).await.unwrap();
-    adapter
-        .append_chat_message(&info, &ConversationItem::user("real turn"))
-        .await
-        .unwrap();
-    {
-        use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(adapter.chat_file(&info))
-            .unwrap();
-        f.write_all(
-                br#"{"type":"assistant","content":"cut mid{"type":"user","content":[{"type":"text","text":"merged"}]}"#,
-            )
-            .unwrap();
-        f.write_all(b"\n").unwrap();
-    }
-    let loaded = adapter.load_session_without_updates(&info).await.unwrap();
-    assert_eq!(
-            user_text(&loaded.chat_history),
-            vec!["real turn"],
-            "resume succeeds; only the merged record is dropped"
-        );
+    adapter.append_update(&info, &update).await.unwrap();
+    let loaded = adapter.load_session(&info).await.unwrap();
+    assert_eq!(user_text(&loaded.chat_history), ["real turn"]);
+    assert_eq!(loaded.updates.len(), 2);
+    assert_eq!(loaded.summary.info.id, info.id);
 }
 #[cfg(unix)]
 use crate::test_support::{set_unix_mode, unix_mode};
@@ -2672,7 +2323,7 @@ async fn init_session_creates_owner_only_session_and_parent_dirs() {
     adapter.init_session(&info, default_model_id()).await.unwrap();
     let session_dir = temp_dir
         .path()
-        .join("sessions")
+        .join("sessions-v2")
         .join(crate::util::grok_home::encode_cwd_dirname(&info.cwd))
         .join(info.id.to_string());
     assert_eq!(unix_mode(&session_dir), 0o700, "session dir must be 0700");
@@ -2682,7 +2333,7 @@ async fn init_session_creates_owner_only_session_and_parent_dirs() {
             "<encoded-cwd> parent must be 0700"
         );
     assert_eq!(
-            unix_mode(&temp_dir.path().join("sessions")),
+            unix_mode(&temp_dir.path().join("sessions-v2")),
             0o700,
             "sessions root must be 0700"
         );
@@ -2697,7 +2348,7 @@ async fn init_session_retightens_loosened_existing_dirs() {
     adapter.init_session(&info, default_model_id()).await.unwrap();
     let session_dir = temp_dir
         .path()
-        .join("sessions")
+        .join("sessions-v2")
         .join(crate::util::grok_home::encode_cwd_dirname(&info.cwd))
         .join(info.id.to_string());
     set_unix_mode(&session_dir, 0o755);
@@ -2723,7 +2374,7 @@ async fn copy_session_data_creates_owner_only_target_dir() {
         .unwrap();
     let target_dir = temp_dir
         .path()
-        .join("sessions")
+        .join("sessions-v2")
         .join(crate::util::grok_home::encode_cwd_dirname(&target.cwd))
         .join(target.id.to_string());
     assert_eq!(unix_mode(&target_dir), 0o700);
@@ -2781,8 +2432,10 @@ async fn usage_json_rewrites_session_and_appends_turns() {
     assert_eq!(persisted.turns.get(1).map(|t| t.usage.input_tokens), Some(40));
     assert_eq!(persisted.session.input_tokens, 140);
     assert_eq!(persisted.session.turn_count, 2);
-    let raw = std::fs::read_to_string(adapter.session_dir(&info).join("usage.json"))
-        .unwrap();
+    std::fs::remove_file(adapter.session_dir(&info).join("usage.json")).unwrap();
+    assert_eq!(adapter.read_usage(&info).await.unwrap().unwrap().session.input_tokens, 140);
+    let snapshot = adapter.view(&info).await.unwrap();
+    let raw = std::str::from_utf8(snapshot.bytes("usage.json").unwrap()).unwrap();
     assert!(raw.contains("\"turns\""));
     assert!(raw.contains("\"session\""));
 }
@@ -2792,11 +2445,11 @@ async fn corrupt_usage_json_does_not_read_as_missing() {
     let info = create_test_info();
     let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
     adapter.init_session(&info, default_model_id()).await.unwrap();
-    let path = adapter.session_dir(&info).join("usage.json");
-    std::fs::write(&path, "{not-json").unwrap();
+    adapter.transact(&info, |w| w.write(Kind::Usage, b"{not-json".to_vec())).await.unwrap();
+    let before = adapter.view(&info).await.unwrap();
     let err = adapter.read_usage(&info).await.unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not-json");
+    assert!(before.is_current().unwrap());
 }
 /// The provider's loaded-tool-set pair, in the shapes the capture recorded: a
 /// completed client `tool_search_call` (no `tools` key) and a namespaced
@@ -2859,18 +2512,12 @@ fn an_in_flight_client_call_row_counts_as_a_discovery_row_for_the_rebuild() {
     );
 }
 
-/// A stored discovery pair must come back through the real loader as two items, in
-/// authoring order, byte-identical, with the join key intact.
-///
-/// This is the A-26 load-side witness (RULING-apex-waj-18): the pair is the only
-/// record of the tool set the provider loaded, and the loader skips a line it cannot
-/// parse, so an envelope that does not survive `to_string` → `from_value` loses one
-/// half silently. The bytes are written exactly as the production writer writes them
-/// (`serde_json::to_string(&ConversationItem)` + `\n`, see `rebuild_chat_history`).
+/// Retain the search query, loaded names, pairing key and order when
+/// loading a search pair. Provider item ids have no meaning after resume.
 #[test]
-fn chat_history_discovery_pair_round_trips_both_halves_verbatim() {
-    let (call_raw, output_raw) = discovery_pair_raws();
-    let items = vec![
+fn chat_history_discovery_pair_round_trips_without_provider_item_ids() {
+    let (mut call_raw, mut output_raw) = discovery_pair_raws();
+    let items = [
         ConversationItem::user("find the crm tools"),
         discovery_line(call_raw.clone()),
         discovery_line(output_raw.clone()),
@@ -2913,51 +2560,35 @@ fn chat_history_discovery_pair_round_trips_both_halves_verbatim() {
         .filter_map(|item| item.discovery())
         .map(|item| item.raw().clone())
         .collect();
-    assert_eq!(round_tripped[0], call_raw, "call bytes are verbatim");
-    assert_eq!(round_tripped[1], output_raw, "output bytes are verbatim");
+    for item in [&mut call_raw, &mut output_raw] {
+        let id = item.as_object_mut().unwrap().remove("id").unwrap();
+        assert!(lines.iter().all(|line| !line.contains(id.as_str().unwrap())));
+    }
+    assert_eq!(round_tripped, vec![call_raw, output_raw]);
 }
 
-/// An unparseable `discovery` line still cannot take its healthy partner with it, and
-/// the file is quarantined so the loss is recoverable rather than silent.
-/// Refusing the whole load is deliberately NOT the behaviour (it would brick resume);
-/// the loader skips, attributes (see the A-26 `tracing::error!`) and preserves the
-/// original as `chat_history.jsonl.corrupt`.
+/// Reject a legacy projection containing a damaged discovery row. Publishing
+/// a partial set could advertise tools that the provider has never seen.
 #[test]
-fn chat_history_unparseable_discovery_line_only_loses_itself_and_quarantines() {
+fn chat_history_rejects_unparseable_discovery_without_touching_the_original() {
     let (call_raw, output_raw) = discovery_pair_raws();
     let call_line = serde_json::to_string(&discovery_line(call_raw)).unwrap();
     let output_line = serde_json::to_string(&discovery_line(output_raw)).unwrap();
     let temp_dir = TempDir::new().unwrap();
     let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
     let info = create_test_info();
-    let chat_path = adapter.chat_file(&info);
-    std::fs::create_dir_all(chat_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &chat_path,
-        // A JSON-valid discovery row whose payload does not deserialise: the tag
-        // resolves, the item does not, so only this line is skipped. A genuinely torn
-        // (non-JSON) discovery line is attributed by the other test below.
+    let chat_path = legacy_dir(temp_dir.path(), &info).join("chat_history.jsonl");
+    std::fs::write(&chat_path,
         format!("{call_line}\n{{\"type\":\"discovery\",\"item\":42}}\n{output_line}\n"),
     )
     .unwrap();
 
-    let loaded = adapter
-        .read_chat_history_sync(chat_path.clone(), CHAT_FORMAT_VERSION)
-        .unwrap();
-    let discovered: Vec<&str> = loaded
-        .iter()
-        .filter_map(|item| item.discovery())
-        .map(|item| item.kind().item_type())
-        .collect();
-    assert_eq!(
-        discovered,
-        vec!["tool_search_call", "tool_search_output"],
-        "the two good halves both load; only the malformed line is dropped"
-    );
-    assert!(
-        chat_path.with_extension("jsonl.corrupt").exists(),
-        "the dropped line is preserved on disk, not lost"
-    );
+    let bytes = std::fs::read(&chat_path).unwrap();
+    let error = adapter.load_chat_history_from_dir(&adapter.session_dir(&info)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read(&chat_path).unwrap(), bytes);
+    assert!(!chat_path.with_extension("jsonl.corrupt").exists());
+    assert!(!adapter.session_dir(&info).exists());
 }
 
 /// W21R1-01: the discovery drop is a counted, observable outcome — not only a log line.

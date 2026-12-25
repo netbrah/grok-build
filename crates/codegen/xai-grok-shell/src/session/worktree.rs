@@ -347,17 +347,15 @@ async fn resume_local_session_in_worktree(
                 id: agent_client_protocol::SessionId::new(resolved_session_id.to_owned()),
                 cwd: resolved_source_cwd.to_owned(),
             };
-            let summary_path = crate::session::persistence::session_dir(&info).join("summary.json");
-            let head_commit = std::fs::read_to_string(&summary_path)
-                .ok()
-                .and_then(|raw| {
-                    serde_json::from_str::<crate::session::persistence::Summary>(&raw).ok()
-                })
-                .and_then(|s| s.head_commit);
+            let session_dir = crate::session::persistence::session_dir(&info);
+            let head_commit = tokio::task::spawn_blocking(move || {
+                crate::session::SessionTranscriptReader::open(&session_dir)?.summary()
+            })
+            .await??
+            .head_commit;
             tracing::info!(
                 target: WORKTREE_LOG,
                 head_commit = ?head_commit,
-                summary_path = %summary_path.display(),
                 "RESTORE_CODE_DEBUG: loaded head_commit from summary"
             );
             let outcome = checkout_persisted_head_in_worktree(
@@ -439,10 +437,16 @@ pub(crate) async fn rehydrate_session_in_worktree(
             req.repo_root
         );
     }
-    let session_summary_exists = crate::util::grok_home::sessions_cwd_dir(&req.source_cwd)
-        .join(&req.session_id)
-        .join("summary.json")
-        .exists();
+    let session_dir =
+        crate::util::grok_home::sessions_cwd_dir(&req.source_cwd).join(&req.session_id);
+    let session_summary_exists = tokio::task::spawn_blocking(move || {
+        match crate::session::SessionTranscriptReader::open(&session_dir) {
+            Ok(reader) => reader.summary().map(|_| true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    })
+    .await??;
     if worktree_path.exists() && session_summary_exists {
         tracing::info!(
             session_id = %req.session_id,
@@ -901,7 +905,11 @@ mod tests {
         let encoded = crate::util::grok_home::encode_cwd_dirname(sibling_cwd);
         let session_dir = root.join(&encoded).join("sess-remote-123");
         std::fs::create_dir_all(&session_dir).unwrap();
-        std::fs::write(session_dir.join("summary.json"), b"{}").unwrap();
+        crate::session::storage::search_content::write_test_summary(
+            &session_dir,
+            "sess-remote-123",
+            sibling_cwd,
+        );
         let candidates: &[&str] = &[exact_cwd, sibling_cwd];
         let result = crate::session::persistence::resolve_local_session_for_repo_in_root(
             "sess-remote-123",

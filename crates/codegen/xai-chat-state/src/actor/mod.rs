@@ -22,108 +22,12 @@ use crate::handle::ChatStateHandle;
 use crate::persistence::ChatPersistence;
 use crate::types::{PruningConfig, TurnCapture};
 
-use request_builder::NativeBuildCapture;
 use state::ChatState;
-use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey;
 use xai_grok_sampling_types::{ConversationItem, SamplingConfig, TraceContext};
 
 /// Mints one distinct nonce per actor instance, so a seal from a dead actor
 /// instance can never be replayed against a live one.
 static ACTOR_NONCE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// The limits on the actor's native-history persistence waits. Each expiry fails native
-/// history closed as `Indeterminate` and logs a `warn!` naming the site (see
-/// `warn_native_timeout`). Production always uses [`Self::PRODUCTION`]: the actor only
-/// stores a different value in test builds (`ChatStateActor::native_timeouts`), so tests can
-/// reach an expiry without waiting.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct NativeTimeouts {
-    /// `bootstrap_native_history`: the native-history read at actor start.
-    pub bootstrap_read: std::time::Duration,
-    /// `append_native_evidence`: the capture write for an attempt.
-    pub capture_write: std::time::Duration,
-    /// `resolve_native_primary`: the primary-decision write.
-    pub primary_write: std::time::Duration,
-    /// `settle_native_cancel_ack`: one shared deadline for every queued cancel acknowledgement.
-    pub cancel_settle: std::time::Duration,
-    /// `reload_native_history_from_disk`: the native-history read.
-    pub reload_read: std::time::Duration,
-    /// `register_native_history_owner`: the native-history read.
-    pub register_read: std::time::Duration,
-    /// `reconcile_native_projection`: the acknowledgement of a pending projection write.
-    pub reconcile_ack: std::time::Duration,
-    /// `reconcile_moved_native_projection`: the chat-file and authority read.
-    pub reconcile_moved_read: std::time::Duration,
-    /// `reconcile_moved_native_projection`: the disk read when the chat file diverged.
-    pub reconcile_moved_disk_read: std::time::Duration,
-    /// `prepare_native_projection`: the divergence read of the persisted checkpoint.
-    pub prepare_read: std::time::Duration,
-    /// `commit_native_prepared_projection`: the projection write's acknowledgement.
-    pub projection_ack: std::time::Duration,
-    /// `commit_native_prepared_projection`: the acknowledgement of the one retry.
-    pub projection_retry_ack: std::time::Duration,
-}
-
-impl NativeTimeouts {
-    pub(crate) const PRODUCTION: Self = Self {
-        bootstrap_read: std::time::Duration::from_secs(5),
-        capture_write: std::time::Duration::from_secs(30),
-        primary_write: std::time::Duration::from_secs(5),
-        cancel_settle: std::time::Duration::from_secs(5),
-        reload_read: std::time::Duration::from_secs(5),
-        register_read: std::time::Duration::from_secs(5),
-        reconcile_ack: std::time::Duration::from_secs(5),
-        reconcile_moved_read: std::time::Duration::from_secs(5),
-        reconcile_moved_disk_read: std::time::Duration::from_secs(5),
-        prepare_read: std::time::Duration::from_secs(5),
-        projection_ack: std::time::Duration::from_secs(5),
-        projection_retry_ack: std::time::Duration::from_secs(5),
-    };
-}
-
-/// Log one expired native-history wait: the site, its configured limit and the time actually
-/// spent. The caller fails native history closed (`Indeterminate`) right after.
-pub(crate) fn warn_native_timeout(
-    site: &'static str,
-    limit: std::time::Duration,
-    started: tokio::time::Instant,
-) {
-    tracing::warn!(
-        site,
-        limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
-        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        "native history wait timed out; native history fails closed as Indeterminate"
-    );
-}
-
-/// Await one persistence reply under `limit`. A timeout and a dropped reply channel both map
-/// to `Indeterminate`, as before; each logs a distinct warning naming `site`.
-async fn await_native_reply<T>(
-    site: &'static str,
-    limit: std::time::Duration,
-    reply: tokio::sync::oneshot::Receiver<
-        Result<T, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
-    >,
-) -> Result<T, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable> {
-    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-    let started = tokio::time::Instant::now();
-    match tokio::time::timeout(limit, reply).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => {
-            tracing::warn!(
-                site,
-                source = "reply_dropped",
-                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "native history persistence dropped its reply; native history fails closed as Indeterminate"
-            );
-            Err(NativeUnavailable::Indeterminate)
-        }
-        Err(_) => {
-            warn_native_timeout(site, limit, started);
-            Err(NativeUnavailable::Indeterminate)
-        }
-    }
-}
 
 /// Processes chat commands sequentially, either standalone or embedded.
 pub struct ChatStateActor {
@@ -139,8 +43,6 @@ pub struct ChatStateActor {
     event_tx: mpsc::UnboundedSender<ChatStateEvent>,
     /// Cancellation token for graceful shutdown.
     cancellation_token: tokio_util::sync::CancellationToken,
-    /// Monotonic per-build sequence for bound builds; issuance evidence only.
-    native_build_sequence: u64,
     /// One notice per `(server, tool)` per MCP catalog generation.
     hosted_mcp_drop_ledger: crate::HostedMcpDropLedger,
     /// Per-actor-instance nonce, minted once at spawn.
@@ -151,19 +53,15 @@ pub struct ChatStateActor {
     /// An installed prompt precedes every existing thinking block. On the
     /// first accepted answer, persist its watermark beside the new response.
     prompt_rewrite: u64,
-    /// Limits on native-history persistence waits. Test builds only: production reads
-    /// `NativeTimeouts::PRODUCTION` through `Self::native_timeouts()`.
-    #[cfg(test)]
-    native_timeouts: NativeTimeouts,
 }
 
 impl ChatStateActor {
     fn turn_head(&self) -> crate::TurnHead {
         crate::TurnHead {
             branch: self.actor_nonce,
-            history_revision: self.state.native.history_revision,
+            history_revision: self.state.history_revision,
             item_count: self.state.conversation.len(),
-            install_generation: self.state.native.install_generation,
+            install_generation: self.state.install_generation,
             switch_gen: self.switch_gen,
         }
     }
@@ -221,21 +119,17 @@ impl ChatStateActor {
         self.prompt_rewrite.max(plan.watermark()).checked_add(1)
     }
 
-    async fn replace_active_system_head(&mut self, prompt: &str, guarded: bool) -> bool {
+    async fn replace_active_system_head(&mut self, prompt: &str) -> bool {
         let Some(sequence) = self.next_prompt_rewrite() else {
             return false;
         };
         let previous = self.active_system_prompt();
-        self.switch_prompt = None;
-        let changed = if guarded {
-            let changed = self.replace_system_head_guarded(prompt);
-            if self.state.native.pending_rewrite.is_some() {
-                self.settle_native_rewrite().await;
-            }
-            changed
-        } else {
-            self.replace_system_head(prompt)
-        };
+        let prior_override = self.switch_prompt.take();
+        let changed = self.replace_system_head(prompt);
+        if !self.settle_history_rewrite().await {
+            self.switch_prompt = prior_override;
+            return false;
+        }
         // Clearing a switch override can change the wire prompt even when the
         // canonical head was already equal. A guarded replacement can also fail.
         if self.active_system_prompt() != previous {
@@ -250,13 +144,8 @@ impl ChatStateActor {
         }
     }
 
-    /// One bound build: check the captured entry, then select and build exactly
-    /// once. `None` means the request was refused before any side effect.
-    ///
-    /// The Inactive route returns no preparation, matching the legacy build byte
-    /// for byte; only Selected carries the tentative preparation, whose counters
-    /// are actor-local issuance evidence rather than durable readiness (waj2-U9).
-    fn bound_build(
+    /// Select the tool registry and build the request against one pinned row.
+    async fn bound_build(
         &mut self,
         pinned: Option<crate::TurnSnapshot>,
         tool_candidates: crate::NativeToolCandidates,
@@ -269,191 +158,33 @@ impl ChatStateActor {
         xai_grok_sampling_types::ConversationRequest,
         crate::RequestTransportBinding,
     )> {
-        use xai_grok_sampling_types::conversation::native_search_history::{
-            NativeHistoryRequirement, NativePreparationGrant,
-        };
-        if tool_candidates.history_entry().is_err() {
+        self.ensure_conversation_integrity();
+        if !self.settle_history_rewrite().await {
             return None;
         }
-        let captured_entry = tool_candidates.history_entry().ok()?;
-        if let crate::NativeHistoryEntryIntent::OwningPrimary(token)
-        | crate::NativeHistoryEntryIntent::SwitchStore(token) = captured_entry.intent()
-        {
-            if !self.native_owner_is_current(token) {
-                return None;
-            }
-            let target = self.state.native.owner_target.as_ref()?;
-            if target.model != self.state.sampling_config.model
-                || target.backend != self.state.sampling_config.api_backend
-            {
-                return None;
-            }
-        }
-        self.state.native.last_bound_requirement = Some(captured_entry.requirement());
-        self.ensure_conversation_integrity();
-        let before_builder = if captured_entry.requirement() == NativeHistoryRequirement::Selected {
-            Some(crate::persistence::native::history_boundary(&self.state.conversation).ok()?)
-        } else {
-            None
-        };
         let snapshot = pinned.unwrap_or_else(|| self.turn_snapshot());
         let binding = snapshot.binding;
-        let (specs, native_eligible_inputs, entry, generation, drops) = tool_candidates
-            .select_for_bound_build(&binding.config)
-            .ok()?;
-        for notice in self
-            .hosted_mcp_drop_ledger
-            .observe(generation, &drops)
-        {
+        let generation = tool_candidates.catalog_generation();
+        let (specs, drops) = tool_candidates.select_with_drops(&binding.config);
+        for notice in self.hosted_mcp_drop_ledger.observe(generation, &drops) {
             self.send_event(ChatStateEvent::McpToolRegistrationFailed {
                 server_name: notice.server_name,
                 tool_name: notice.tool_name,
                 error: notice.reason,
             });
         }
-        self.native_build_sequence = self.native_build_sequence.checked_add(1)?;
-        let build_sequence = self.native_build_sequence;
-        // The Selected preparation is captured from the one build's own output:
-        // `D_pre` must include this build's durable repairs and memory-reminder
-        // effects, so nothing about the retained history is frozen before
-        // `build_conversation_request` has run.
-        let built = self.build_conversation_request(
-            &binding.config,
-            snapshot.system_prompt.as_deref(),
-            specs,
-            memory_reminder,
-            persist_memory_reminder,
-            trace,
-            conv_id,
-            req_id.clone(),
-            match entry.requirement() {
-                NativeHistoryRequirement::Inactive => NativeBuildCapture::Legacy,
-                NativeHistoryRequirement::Selected => NativeBuildCapture::Selected,
-            },
-        );
-        let mut request = built.request;
-        if built
-            .durable
-            .as_ref()
-            .is_some_and(|history| Some(history) != before_builder.as_ref())
-        {
-            self.state.native.history_revision =
-                self.state.native.history_revision.checked_add(1)?;
-        }
-        let preparation = match entry.requirement() {
-            // Inactive parity: the returned preparation stays `None`, so the
-            // bound request Debug-matches the legacy one exactly. The caller
-            // retains its own captured entry and never reads this absence as a
-            // mode decision.
-            NativeHistoryRequirement::Inactive => None,
-            NativeHistoryRequirement::Selected => {
-                let grant = match entry.intent() {
-                    crate::types::NativeHistoryEntryIntent::SendOnly => {
-                        NativePreparationGrant::SendOnly
-                    }
-                    crate::types::NativeHistoryEntryIntent::OwningPrimary(_) => {
-                        NativePreparationGrant::OwningPrimary
-                    }
-                    crate::types::NativeHistoryEntryIntent::SwitchStore(_) => {
-                        NativePreparationGrant::SwitchStore
-                    }
-                };
-                // A Selected preparation without its frozen durable boundary or
-                // a verified durable->send mapping is refused here rather than
-                // carried, because either one missing makes the later plan a
-                // guess about history the builder never related.
-                let history = built.durable?;
-                let mapping = built.mapping?;
-                let mut preparation = xai_grok_sampling_types::conversation::native_search_history::NativeBoundPreparation::issued(
-                    entry.requirement(), grant, req_id.clone(), history.clone(), mapping,
-                    Some(self.state.native.history_revision), Some(self.state.native.install_generation),
-                    build_sequence, self.actor_nonce,
-                );
-                if grant != NativePreparationGrant::SendOnly {
-                    use xai_grok_sampling_types::conversation::native_search_history::*;
-                    let token = self.state.native.owner.as_ref()?;
-                    let checkpoint = match self.state.native.checkpoint.clone() {
-                        Some(checkpoint) => checkpoint,
-                        None => std::sync::Arc::new(
-                            crate::persistence::native::NativeCheckpoint::empty_projection_input(
-                                token.lineage().into(),
-                                &self.state.conversation,
-                            )
-                            .ok()?,
-                        ),
-                    };
-                    let target = self.state.native.owner_target.clone()?;
-                    self.state.native.binding_generation =
-                        self.state.native.binding_generation.checked_add(1)?;
-                    let capture = NativeHistoryCapture {
-                        history,
-                        history_revision: self.state.native.history_revision,
-                        lineage: checkpoint.record.lineage.clone(),
-                        native_generation: checkpoint.record.generation,
-                        high_water: checkpoint.record.high_water,
-                        projection_revision: checkpoint.active.projection_revision,
-                        strict_append_sequence: 0,
-                        binding_generation: self.state.native.binding_generation,
-                        install_generation: self.state.native.install_generation,
-                        issued_request: req_id.clone(),
-                        target,
-                        execution: if binding.config.api_backend
-                            == xai_grok_sampling_types::ApiBackend::Messages
-                        {
-                            NativeHistoryExecution::Server
-                        } else {
-                            NativeHistoryExecution::Client
-                        },
-                        original_admission: request.search_admission?,
-                        versions: NativeHistoryVersions {
-                            schema: checkpoint.record.schema_version,
-                            policy: 1,
-                            projection: 1,
-                            reader: checkpoint.record.reader_floor,
-                            limits: checkpoint.record.limits_revision,
-                        },
-                    };
-                    let authority = match grant {
-                        NativePreparationGrant::OwningPrimary => {
-                            NativeHistoryWriteAuthority::OwningPrimary {
-                                lineage: capture.lineage.id.clone(),
-                                binding_generation: capture.binding_generation,
-                                request: req_id.clone(),
-                            }
-                        }
-                        NativePreparationGrant::SwitchStore => {
-                            NativeHistoryWriteAuthority::SwitchStore {
-                                lineage: capture.lineage.id.clone(),
-                                binding_generation: capture.binding_generation,
-                            }
-                        }
-                        NativePreparationGrant::SendOnly => unreachable!(),
-                    };
-                    let seal = self
-                        .state
-                        .native
-                        .issuer
-                        .issue_bound(token.seal(), capture.clone())
-                        .ok()?;
-                    let context = NativeHistoryRequestContext::captured(
-                        entry.requirement(),
-                        capture,
-                        authority,
-                    );
-                    preparation = preparation
-                        .with_issued_context(
-                            context,
-                            seal,
-                            serde_json::to_vec(&self.state.conversation).ok()?.into(),
-                        )
-                        .ok()?;
-                    self.state.native.issued = Some(preparation.clone());
-                }
-                Some(preparation)
-            }
-        };
-        request.native_eligible_inputs = native_eligible_inputs;
-        request.native_bound_preparation = preparation;
+        let request = self
+            .build_conversation_request(
+                &binding.config,
+                snapshot.system_prompt.as_deref(),
+                specs,
+                memory_reminder,
+                persist_memory_reminder,
+                trace,
+                conv_id,
+                req_id,
+            )
+            .await?;
         Some((request, binding))
     }
 
@@ -503,14 +234,13 @@ impl ChatStateActor {
     }
 
     /// Build a reducer for an enclosing actor without spawning a task.
-    /// Give the key to the original [`ChatStateHandle::from_dispatch`] handle.
     pub fn embedded(
         initial_conversation: Vec<ConversationItem>,
         sampling_config: SamplingConfig,
         pruning_config: PruningConfig,
         persistence: Box<dyn ChatPersistence>,
         event_tx: mpsc::UnboundedSender<ChatStateEvent>,
-    ) -> (Self, NativeHistoryRegistrationKey) {
+    ) -> Self {
         let (actor, _) = Self::assemble(
             initial_conversation,
             sampling_config,
@@ -519,47 +249,14 @@ impl ChatStateActor {
             event_tx,
             tokio_util::sync::CancellationToken::new(),
         );
-        let key = actor.state.native.issuer.registration_key();
-        (actor, key)
-    }
-
-    /// Call once before dispatch. Persistence must answer independently of the
-    /// enclosing actor, which waits here for native history.
-    pub async fn bootstrap_embedded(&mut self) {
-        self.bootstrap_native_history().await;
+        actor
     }
 
     /// Finish one command, including any rewrite that settles after its reply,
     /// before the enclosing actor takes the next command.
     pub async fn dispatch_embedded(&mut self, cmd: ChatStateCommand) {
         self.handle_command(cmd).await;
-        if self.state.native.pending_rewrite.is_some() {
-            self.settle_native_rewrite().await;
-        }
-    }
-
-    /// Spawn the actor with shortened native-history limits, so a test reaches an expiry
-    /// without waiting for the production limit. Test builds only.
-    #[cfg(test)]
-    fn spawn_with_native_timeouts(
-        initial_conversation: Vec<ConversationItem>,
-        sampling_config: SamplingConfig,
-        pruning_config: PruningConfig,
-        persistence: Box<dyn ChatPersistence>,
-        event_tx: mpsc::UnboundedSender<ChatStateEvent>,
-        cancellation_token: tokio_util::sync::CancellationToken,
-        native_timeouts: NativeTimeouts,
-    ) -> ChatStateHandle {
-        let (mut actor, cmd_tx) = Self::assemble(
-            initial_conversation,
-            sampling_config,
-            pruning_config,
-            persistence,
-            event_tx,
-            cancellation_token,
-        );
-        actor.native_timeouts = native_timeouts;
-        Self::launch(actor, cmd_tx)
+        self.settle_history_rewrite().await;
     }
 
     fn assemble(
@@ -573,54 +270,29 @@ impl ChatStateActor {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let actor_nonce = ACTOR_NONCE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let mut persistence = persistence;
-        let loaded_pin = persistence.take_loaded_history_pin();
-        let mut actor = ChatStateActor {
+        let actor = ChatStateActor {
             state: ChatState::new(initial_conversation, sampling_config),
             pruning_config,
             persistence,
             cmd_rx,
             event_tx,
             cancellation_token,
-            native_build_sequence: 0,
             switch_gen: 0,
             switch_prompt: None,
             prompt_rewrite: 0,
             hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
             actor_nonce,
-            #[cfg(test)]
-            native_timeouts: NativeTimeouts::PRODUCTION,
         };
-        // kp-wedge item 1 (c_raw): keep the pin only if memory is exactly what the load read
-        // (ChatState::new may repair items in place).
-        actor.state.native.loaded_pin = loaded_pin.filter(|pin| {
-            pin.items == actor.state.conversation.len()
-                && pin.before(&actor.state.conversation).is_some()
-        });
         (actor, cmd_tx)
     }
 
     fn launch(actor: Self, cmd_tx: mpsc::UnboundedSender<ChatStateCommand>) -> ChatStateHandle {
-        let registration_key = actor.state.native.issuer.registration_key();
         tokio::spawn(actor.run());
-        ChatStateHandle::new(cmd_tx).with_native_registration_key(registration_key)
-    }
-
-    /// The native-history wait limits: always the production values outside test builds.
-    fn native_timeouts(&self) -> NativeTimeouts {
-        #[cfg(test)]
-        {
-            self.native_timeouts
-        }
-        #[cfg(not(test))]
-        {
-            NativeTimeouts::PRODUCTION
-        }
+        ChatStateHandle::new(cmd_tx)
     }
 
     /// Main actor loop — processes commands until shutdown or cancellation.
     async fn run(mut self) {
-        self.bootstrap_embedded().await;
         loop {
             tokio::select! {
                 biased;
@@ -639,136 +311,11 @@ impl ChatStateActor {
         }
     }
 
-    /// Dispatch a command to the appropriate mutation or query handler.
-    /// q2 (v_reloadAfterTimeout): after a boot reject write timed out, re-read the disk before
-    /// this command does anything. The read is served after the queued reject write. Memory is
-    /// installed only if it matches history; then the flag is cleared and the held load cancel
-    /// runs. A failed or mismatched read keeps the flag for the next command.
-    async fn reload_after_reject_timeout(&mut self) {
-        if !self.state.native.reload_after_reject || self.state.native.unavailable.is_some() {
-            return;
-        }
-        let read = await_native_reply(
-            "reload_read",
-            self.native_timeouts().reload_read,
-            self.persistence.read_native_history(),
-        )
-        .await;
-        let Ok(read) = read else {
-            return;
-        };
-        if let Some(checkpoint) = &read.checkpoint
-            && checkpoint.matches_history(&self.state.conversation).is_err()
-        {
-            return;
-        }
-        self.state.native.lineage = Some(read.lineage);
-        self.state.native.checkpoint = read.checkpoint;
-        self.state.native.reload_after_reject = false;
-        self.apply_native_load_cancels(false);
-    }
-
     async fn handle_command(&mut self, cmd: ChatStateCommand) {
-        self.reload_after_reject_timeout().await;
-        if !self.state.native.cancel_ack.is_empty() {
-            self.settle_native_cancel_ack().await;
-        }
-        if self.state.native.pending_rewrite.is_some() {
-            self.settle_native_rewrite().await;
-        }
         match cmd {
-            ChatStateCommand::ProjectNativeSwitchHistory {
-                candidates,
-                target_model,
-                target_pin,
-                route,
-                reply,
-            } => {
-                let result = self
-                    .project_native_switch_history(candidates, target_model, target_pin, route)
-                    .await;
-                let _ = reply.send(result);
-            }
-            ChatStateCommand::ReadNativeLoadedAuthority { reply } => {
-                let _ = reply.send(self.state.native.loaded.clone());
-            }
-            ChatStateCommand::ReconcileNativeHistoryProjection { reply } => {
-                let result = self.reconcile_native_projection().await;
-                let _ = reply.send(result);
-            }
-            ChatStateCommand::NativeProjectionPending { reply } => {
-                let _ = reply.send(self.state.native.pending_projection.is_some());
-            }
             ChatStateCommand::LivePendingDiscoveryItems { before, reply } => {
-                let items = match self.state.native.checkpoint.as_ref() {
-                    Some(checkpoint) => {
-                        let (indices, waiting_clients) = checkpoint.live_pending_view_protection();
-                        if let Some(&first) = indices.first() {
-                            self.state
-                                .conversation
-                                .iter()
-                                .enumerate()
-                                .skip(first)
-                                .take_while(|(idx, _)| *idx < before)
-                                .filter(|(idx, item)| {
-                                    indices.binary_search(idx).is_ok()
-                                        || match item {
-                                            ConversationItem::Assistant(assistant) => {
-                                                assistant.tool_calls.iter().any(|tc| {
-                                                    waiting_clients
-                                                        .iter()
-                                                        .any(|id| id.as_str() == tc.id.as_ref())
-                                                })
-                                            }
-                                            ConversationItem::ToolResult(result) => {
-                                                waiting_clients.iter().any(|id| {
-                                                    id.as_str() == result.tool_call_id.as_str()
-                                                })
-                                            }
-                                            _ => false,
-                                        }
-                                })
-                                .map(|(_, item)| item.clone())
-                                .collect()
-                        } else {
-                            Vec::new()
-                        }
-                    }
-                    None => Vec::new(),
-                };
+                let items = self.live_pending_discovery_items(before);
                 let _ = reply.send(items);
-            }
-            ChatStateCommand::RegisterNativeHistoryOwner {
-                key,
-                lineage,
-                request,
-                target,
-                owner_class,
-                run_active,
-                reply,
-            } => {
-                let result = self
-                    .register_native_history_owner(
-                        key,
-                        lineage,
-                        request,
-                        target,
-                        owner_class,
-                        run_active,
-                    )
-                    .await;
-                let _ = reply.send(result);
-            }
-            ChatStateCommand::CommitNativeHistoryProjection {
-                preparation,
-                request,
-                route,
-                reply,
-            } => {
-                let result = self
-                    .commit_native_history_projection(preparation, *request, route)
-                    .await;
-                let _ = reply.send(result);
             }
 
             // ═══ Mutations ═══
@@ -811,10 +358,16 @@ impl ChatStateActor {
             } => {
                 let generation = cwd_generation.get();
                 let candidate = ConversationItem::working_directory_switch(content, generation);
-                // Pop a crash-stranded reminder BEFORE the strict append: the
-                // pop rewrites history from the in-memory image, which must
-                // not yet contain the acked append, or the rewrite erases it.
+                // The accepted append must never race a rewrite of the old tail.
                 self.pop_stranded_continue_reminder();
+                if !self.settle_history_rewrite().await {
+                    let _ = reply.send(Err(crate::commands::StrictAppendError::NotCommitted(
+                        std::io::Error::other(
+                            "could not remove the stranded continuation reminder",
+                        ),
+                    )));
+                    return;
+                }
                 let persist_rx = self
                     .persistence
                     .persist_working_directory_switch_and_ack(&candidate);
@@ -844,130 +397,6 @@ impl ChatStateActor {
                 }
                 let _ = reply.send(result);
             }
-            ChatStateCommand::BeginNativeCapture {
-                lineage,
-                request,
-                turn,
-                reply,
-            } => {
-                let result = self
-                    .begin_native_capture(
-                        lineage,
-                        request,
-                        turn,
-                        None,
-                        crate::persistence::native::NativePrimaryPublication::Legacy,
-                    )
-                    .map(|lease| crate::persistence::native::NativeCaptureReply {
-                        lease: Some(lease),
-                    });
-                if let Err(Ok(mut abandoned)) = reply.send(result)
-                    && let Some(lease) = abandoned.lease.take()
-                {
-                    lease.finish();
-                    self.state.native.leases.remove(&lease.ordinal());
-                }
-            }
-            ChatStateCommand::BeginNativeCaptureWithIdentity {
-                lineage,
-                request,
-                turn,
-                inputs,
-                publication,
-                reply,
-            } => {
-                let result = self
-                    .begin_native_capture(lineage, request, turn, inputs, publication)
-                    .map(|lease| crate::persistence::native::NativeCaptureReply {
-                        lease: Some(lease),
-                    });
-                if let Err(Ok(mut abandoned)) = reply.send(result)
-                    && let Some(lease) = abandoned.lease.take()
-                {
-                    lease.finish();
-                    self.state.native.leases.remove(&lease.ordinal());
-                }
-            }
-            ChatStateCommand::AdmitQualificationReceipt {
-                request,
-                lease,
-                receipt,
-                reply,
-            } => {
-                let result = self.admit_qualification_receipt(&request, &lease, receipt);
-                let _ = reply.send(result);
-            }
-            ChatStateCommand::AdmitProducingOrigin {
-                request,
-                lease,
-                origin,
-                reply,
-            } => {
-                let result = self.admit_producing_origin(&request, &lease, origin);
-                let _ = reply.send(result);
-            }
-            ChatStateCommand::AppendNativeEvidence {
-                request,
-                lease,
-                event,
-                reply,
-            } => {
-                let result = self.append_native_evidence(request, lease, event).await;
-                let _ = reply.send(result);
-            }
-            ChatStateCommand::ResolveNativePrimary {
-                lease,
-                decision,
-                reply,
-            } => {
-                let result = self.resolve_native_primary(lease, decision).await;
-                let _ = reply.send(result);
-            }
-            ChatStateCommand::NativeSourceUnretained { reply } => {
-                let blocked = self
-                    .state
-                    .native
-                    .leases
-                    .values()
-                    .any(|lease| !lease.pending.is_empty());
-                let _ = reply.send(blocked);
-            }
-            ChatStateCommand::DivergeNativeCheckpointFromDisk { reply } => {
-                let diverged = self.diverge_native_checkpoint_from_disk();
-                let _ = reply.send(diverged);
-            }
-            ChatStateCommand::LandTimedOutNativeWrite { reply } => {
-                let result = self.land_timed_out_native_write().await;
-                let _ = reply.send(result);
-            }
-            ChatStateCommand::SeedNativeWaitingClient { client_id, reply } => {
-                let seeded = self.seed_native_waiting_client(client_id);
-                let _ = reply.send(seeded);
-            }
-            ChatStateCommand::ReloadNativeHistoryFromDisk { reply } => {
-                let result = self.reload_native_history_from_disk().await;
-                let _ = reply.send(result);
-            }
-            ChatStateCommand::ReadNativeHistory { reply } => {
-                let result = if let Some(reason) = self.state.native.unavailable {
-                    Err(reason)
-                } else if self.state.native.reload_after_reject {
-                    // q2: transient; memory may lag the disk. Does not set `unavailable`.
-                    Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate)
-                } else if let Some(checkpoint) = &self.state.native.checkpoint
-                    && let Err(reason) = checkpoint.matches_history(&self.state.conversation)
-                {
-                    Err(reason)
-                } else if let Some(lineage) = &self.state.native.lineage {
-                    Ok(crate::persistence::native::NativeRead {
-                        lineage: lineage.clone(),
-                        checkpoint: self.state.native.checkpoint.clone(),
-                    })
-                } else {
-                    Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence)
-                };
-                let _ = reply.send(result);
-            }
             ChatStateCommand::PushUserMessageWithRepairReason { item, reason } => {
                 self.push_user_message_with_repair_reason(item, reason);
             }
@@ -978,7 +407,8 @@ impl ChatStateActor {
                 if stop.is_cancelled() || self.turn_head() != head {
                     // Discovery grants are valid only at the head that was
                     // sampled. Do not leave a half on a different branch.
-                    if items.iter().any(|item| item.discovery().is_some()) {
+                    if items.iter().any(|item| item.discovery().is_some() ||
+ matches!(item, ConversationItem::Assistant(assistant) if !assistant.tool_calls.is_empty())) {
                         let _ = reply.send(false);
                         return;
                     }
@@ -987,23 +417,14 @@ impl ChatStateActor {
                             && let Some(metadata) = assistant.replay.as_mut()
                         {
                             metadata.overlay = Default::default();
+                            metadata.rejected_image = None;
                         }
                     }
                 } else {
                     self.mark_prompt_rewrite(&mut items);
                 }
-                for item in items {
-                    match (&item, usage_reported) {
-                        (ConversationItem::Discovery { item: search }, _) if search.is_client_output() => {
-                            self.push_unreported_model_output(item);
-                        }
-                        (ConversationItem::Assistant(_), true) => self.push_message(item),
-                        (ConversationItem::Assistant(_), false) => self.push_unreported_model_output(item),
-                        (_, true) => self.push_model_output(item),
-                        (_, false) => self.push_tool_result(item),
-                    }
-                }
-                let _ = reply.send(true);
+                let accepted = self.accept_attempt(items, usage_reported).await;
+                let _ = reply.send(accepted);
             }
             ChatStateCommand::PushAssistantResponse { item } => {
                 self.push_message(item);
@@ -1053,8 +474,7 @@ impl ChatStateActor {
             }
             ChatStateCommand::InstallTransportBinding { binding, reply } => {
                 self.state.sampling_config = binding.config;
-                self.state.native.install_generation =
-                    self.state.native.install_generation.saturating_add(1);
+                self.state.install_generation = self.state.install_generation.saturating_add(1);
                 self.state.credentials = binding.credentials;
                 let _ = reply.send(());
             }
@@ -1075,7 +495,7 @@ impl ChatStateActor {
                     || self.switch_gen >= switch_gen
                 {
                     crate::SwitchInstall::Stale
-                } else if let Some(next) = self.state.native.install_generation.checked_add(1) {
+                } else if let Some(next) = self.state.install_generation.checked_add(1) {
                     if system_prompt.is_some() && system_prompt != self.active_system_prompt() {
                         let Some(sequence) = self.next_prompt_rewrite() else {
                             let _ = reply.send(crate::SwitchInstall::Exhausted);
@@ -1083,11 +503,8 @@ impl ChatStateActor {
                         };
                         self.prompt_rewrite = sequence;
                     }
-                    self.state.native.install_generation = next;
+                    self.state.install_generation = next;
                     self.switch_gen = switch_gen;
-                    // Loaded declarations grant authority only for their producing row.
-                    // The next Selected request will re-prove them against its inventory.
-                    self.state.native.loaded = Default::default();
                     self.state.sampling_config = binding.config;
                     self.state.credentials = binding.credentials;
                     if system_prompt.is_some() {
@@ -1116,11 +533,23 @@ impl ChatStateActor {
                     return;
                 }
                 // A successful refresh may change token bytes but never the authority.
-                snapshot.binding.credentials.api_key.clone_from(&self.state.credentials.api_key);
-                if let Some((request, binding)) = self.bound_build(
-                    Some(*snapshot), tool_candidates, memory_reminder, persist_memory_reminder,
-                    trace, conv_id, req_id,
-                ) {
+                snapshot
+                    .binding
+                    .credentials
+                    .api_key
+                    .clone_from(&self.state.credentials.api_key);
+                if let Some((request, binding)) = self
+                    .bound_build(
+                        Some(*snapshot),
+                        tool_candidates,
+                        memory_reminder,
+                        persist_memory_reminder,
+                        trace,
+                        conv_id,
+                        req_id,
+                    )
+                    .await
+                {
                     let _ = reply.send((request, binding, self.turn_head()));
                 }
             }
@@ -1141,8 +570,7 @@ impl ChatStateActor {
                     && self.state.credentials == expected.credentials;
                 if applied {
                     self.state.sampling_config = binding.config;
-                    self.state.native.install_generation =
-                        self.state.native.install_generation.saturating_add(1);
+                    self.state.install_generation = self.state.install_generation.saturating_add(1);
                     self.state.credentials = binding.credentials;
                 }
                 let _ = reply.send(applied);
@@ -1223,8 +651,7 @@ impl ChatStateActor {
                 // shell's two such sites: `acp_session_impl/model_switch.rs`'s effort router and
                 // `acp_session_impl/run_loop.rs`'s `OverrideModelName`).
                 self.state.sampling_config = *config;
-                self.state.native.install_generation =
-                    self.state.native.install_generation.saturating_add(1);
+                self.state.install_generation = self.state.install_generation.saturating_add(1);
             }
             ChatStateCommand::RecordAgentEditedPath { path } => {
                 self.state.agent_edited_paths.insert(path);
@@ -1246,11 +673,7 @@ impl ChatStateActor {
             }
             ChatStateCommand::ReplaceConversationGuardedAcked { items, reply } => {
                 self.replace_conversation_guarded(items);
-                let installed = if self.state.native.pending_rewrite.is_some() {
-                    self.settle_native_rewrite().await
-                } else {
-                    true
-                };
+                let installed = self.settle_history_rewrite().await;
                 let _ = reply.send(installed);
             }
             ChatStateCommand::ReplaceConversationForCompactionAcked {
@@ -1286,11 +709,7 @@ impl ChatStateActor {
                     return;
                 }
                 self.replace_conversation(items, true);
-                let installed = if self.state.native.pending_rewrite.is_some() {
-                    self.settle_native_rewrite().await
-                } else {
-                    true
-                };
+                let installed = self.settle_history_rewrite().await;
                 let _ = reply.send(if installed {
                     crate::CompactionInstall::Installed
                 } else {
@@ -1312,43 +731,18 @@ impl ChatStateActor {
                 let result = if blocked {
                     Err(crate::commands::RepairHistoryBlocked)
                 } else {
-                    Ok(self.repair_history(dry_run))
+                    let report = self.repair_history(dry_run);
+                    if !self.settle_history_rewrite().await {
+                        // Never report a repair as committed when storage rejected it.
+                        return;
+                    }
+                    Ok(report)
                 };
                 let _ = reply.send(result);
             }
-            // kp-wedge item 6 (formal's strip addendum, lab 76b4b59): with a settling storage
-            // each strip-flavor writer is a rewrite intent and the reply waits for its settle
-            // in-actor, like ReplaceConversationForCompactionAcked above.
-            ChatStateCommand::StripConversationImages { urls, reply } => {
-                let strip = self.strip_conversation_images(&urls);
-                self.reply_strip(strip, reply).await;
-            }
-            ChatStateCommand::StripModelBoundHistory { reply } => {
-                let strip = self.strip_model_bound_history();
-                self.reply_strip(strip, reply).await;
-            }
-            ChatStateCommand::RewriteHistoryAcked { reply } => {
-                if self.rewrites_settle() {
-                    let outcome = if self.settle_history_rewrite_acked().await {
-                        crate::StripOutcome::Applied { stripped: 0 }
-                    } else {
-                        crate::StripOutcome::WriteFailed { stripped: 0 }
-                    };
-                    let _ = reply.send(outcome);
-                } else {
-                    self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
-                    let ack_rx = self
-                        .persistence
-                        .replace_history_for_strip_and_ack(&self.state.conversation);
-                    self.reply_strip(Some((0, mutations::StripAck::Disk(ack_rx))), reply)
-                        .await;
-                }
-            }
-            ChatStateCommand::ReplaceSystemHead { prompt, reply } => {
-                let _ = reply.send(self.replace_active_system_head(&prompt, false).await);
-            }
-            ChatStateCommand::ReplaceSystemHeadGuarded { prompt, reply } => {
-                let _ = reply.send(self.replace_active_system_head(&prompt, true).await);
+            ChatStateCommand::ReplaceSystemHead { prompt, reply }
+            | ChatStateCommand::ReplaceSystemHeadGuarded { prompt, reply } => {
+                let _ = reply.send(self.replace_active_system_head(&prompt).await);
             }
             ChatStateCommand::CachePromptText { text } => {
                 self.state.prompt_texts.push(text);
@@ -1401,6 +795,9 @@ impl ChatStateActor {
                 reply,
             } => {
                 self.ensure_conversation_integrity();
+                if !self.settle_history_rewrite().await {
+                    return;
+                }
                 let snapshot = self.turn_snapshot();
                 let request = self
                     .build_conversation_request(
@@ -1412,10 +809,11 @@ impl ChatStateActor {
                         trace,
                         conv_id,
                         req_id,
-                        NativeBuildCapture::Legacy,
                     )
-                    .request;
-                let _ = reply.send(request);
+                    .await;
+                if let Some(request) = request {
+                    let _ = reply.send(request);
+                }
             }
             ChatStateCommand::BuildConversationRequestWithBinding {
                 tool_candidates,
@@ -1426,15 +824,17 @@ impl ChatStateActor {
                 req_id,
                 reply,
             } => {
-                let built = self.bound_build(
-                    None,
-                    tool_candidates,
-                    memory_reminder,
-                    persist_memory_reminder,
-                    trace,
-                    conv_id,
-                    req_id,
-                );
+                let built = self
+                    .bound_build(
+                        None,
+                        tool_candidates,
+                        memory_reminder,
+                        persist_memory_reminder,
+                        trace,
+                        conv_id,
+                        req_id,
+                    )
+                    .await;
                 // A refusal drops the reply: the handle's query resolves to
                 // None, so the unchanged public signature reports it without a
                 // new error type.
@@ -1498,7 +898,9 @@ impl ChatStateActor {
                 target_prompt_index,
                 reply,
             } => {
-                self.truncate_to_prompt_index(target_prompt_index);
+                if !self.truncate_to_prompt_index(target_prompt_index).await {
+                    return;
+                }
                 self.state.turn_capture = None;
                 self.state.prompt_usage = None;
                 // `harness_trace_buffer` / `harness_trace_turns` survive a rewind: the
@@ -1578,846 +980,5 @@ impl ChatStateActor {
                 let _ = reply.send(state::estimate_messages_tokens(&self.state.conversation));
             }
         }
-    }
-}
-
-impl ChatStateActor {
-    fn diverge_native_checkpoint_from_disk(&mut self) -> bool {
-        let Some(slot) = self.state.native.checkpoint.as_mut() else {
-            return false;
-        };
-        let checkpoint = std::sync::Arc::make_mut(slot);
-        if checkpoint.record.generation == 0 {
-            checkpoint.record.generation = 1;
-        }
-        checkpoint.authority_digest = None;
-        let mut bytes = checkpoint.bytes.to_vec();
-        bytes.push(0xff);
-        checkpoint.bytes = bytes.into();
-        true
-    }
-
-    /// Persist one successor generation and leave memory where it is.
-    /// A late ack: disk moves, the authority digest in memory stays `Some`.
-    async fn land_timed_out_native_write(&mut self) -> Result<(), String> {
-        use crate::persistence::native::{NativeAppendAck, NativeWrite, digest};
-        let current = self
-            .state
-            .native
-            .checkpoint
-            .clone()
-            .ok_or_else(|| "no native checkpoint".to_owned())?;
-        if current.record.generation == 0 {
-            return Err("checkpoint generation is 0".to_owned());
-        }
-        if current.authority_digest.is_none() {
-            return Err("authority digest is unset; this stimulus must not clear it".to_owned());
-        }
-        let digest_before = current.authority_digest.clone();
-        let bytes_before = current.bytes.clone();
-        let generation_before = current.record.generation;
-        let successor = current
-            .successor_generation()
-            .map_err(|reason| format!("successor generation refused: {reason:?}"))?;
-        let expected_generation = successor.record.generation;
-        let expected_digest = digest(&successor.bytes);
-        let write = NativeWrite {
-            previous_generation: generation_before,
-            transaction: format!("late-ack:{expected_generation}"),
-            checkpoint: std::sync::Arc::new(successor),
-        };
-        let ack = self
-            .persistence
-            .persist_native_checkpoint_and_ack(
-                write,
-                crate::persistence::native::NativePendingProtection::default(),
-            )
-            .await
-            .map_err(|_| "native generation persist reply dropped".to_owned())?
-            .map_err(|reason| format!("native generation persist refused: {reason:?}"))?;
-        match ack {
-            NativeAppendAck::Applied {
-                generation,
-                digest: got,
-            } if generation == expected_generation && got == expected_digest => {}
-            other => return Err(format!("unexpected native generation ack: {other:?}")),
-        }
-        let still = self
-            .state
-            .native
-            .checkpoint
-            .as_ref()
-            .ok_or_else(|| "timed-out write dropped the checkpoint".to_owned())?;
-        if still.authority_digest != digest_before
-            || still.bytes != bytes_before
-            || still.record.generation != generation_before
-        {
-            return Err("timed-out write mutated the in-memory checkpoint".to_owned());
-        }
-        Ok(())
-    }
-
-    /// Point the in-memory checkpoint at one waiting client so the native
-    /// handoff can see a live exchange. Disk is left alone. Production turns
-    /// do not call this.
-    fn seed_native_waiting_client(&mut self, client_id: String) -> bool {
-        use xai_grok_sampling_types::conversation::native_search_history::{
-            NativeBlobRef, NativeGroupRecord, NativeProducingBinding, NativeSourceCoordinate,
-            NativeWaitingClient,
-        };
-        let Some(slot) = self.state.native.checkpoint.as_mut() else {
-            return false;
-        };
-        let checkpoint = std::sync::Arc::make_mut(slot);
-        if checkpoint.source.producing_bindings.is_empty() {
-            let request = checkpoint
-                .source
-                .responses
-                .last()
-                .map(|response| response.request.clone())
-                .unwrap_or_else(|| "seed-request".to_owned());
-            checkpoint
-                .source
-                .producing_bindings
-                .push(NativeProducingBinding {
-                    request,
-                    generation: None,
-                    origin: serde_json::json!({
-                        "status": "Unknown",
-                        "reason": "test seed"
-                    }),
-                    receipt: None,
-                    origin_ref: NativeBlobRef {
-                        kind: "producing_binding".to_owned(),
-                        byte_len: 1,
-                        digest: "seed".to_owned(),
-                    },
-                });
-        }
-        let Some(origin) = checkpoint.source.producing_bindings.last().cloned() else {
-            return false;
-        };
-        checkpoint
-            .ledger
-            .lifecycle
-            .exchanges
-            .insert(origin.request.clone(), "LiveBound".to_owned());
-        checkpoint.ledger.groups.push(NativeGroupRecord {
-            key: "seed-waiting".to_owned(),
-            family: "client".to_owned(),
-            execution: "client".to_owned(),
-            origin_ref: origin.origin_ref.clone(),
-            validated_join: None,
-            keyless_server_fifo: false,
-            members: Vec::new(),
-            duplicate_observations: Vec::new(),
-            state: "LivePending".to_owned(),
-        });
-        checkpoint
-            .ledger
-            .lifecycle
-            .waiting_clients
-            .push(NativeWaitingClient {
-                client_id,
-                source: NativeSourceCoordinate {
-                    lineage: checkpoint.source.lineage.clone(),
-                    producing_binding: origin.request.clone(),
-                    turn: 1,
-                    item: 0,
-                    response: 0,
-                    block: 0,
-                    submember: None,
-                    occurrence: 0,
-                },
-                result: None,
-                delivery: "Waiting".to_owned(),
-            });
-        true
-    }
-
-    async fn reload_native_history_from_disk(
-        &mut self,
-    ) -> Result<
-        bool,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        let read = await_native_reply(
-            "reload_read",
-            self.native_timeouts().reload_read,
-            self.persistence.read_native_history(),
-        )
-        .await?;
-        match read.checkpoint {
-            Some(checkpoint) => {
-                self.state.native.lineage = Some(read.lineage);
-                self.state.native.checkpoint = Some(checkpoint);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
-    }
-
-    async fn register_native_history_owner(
-        &mut self,
-        key: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey,
-        lineage: String,
-        request: String,
-        target: xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain,
-        owner_class: xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner,
-        run_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<
-        crate::NativeHistoryOwnerGuard,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use xai_grok_sampling_types::conversation::native_search_history::*;
-        if !self.state.native.issuer.accepts_registration_key(&key) {
-            return Err(NativeUnavailable::Incomplete);
-        }
-        if request.is_empty()
-            || (owner_class == NativeProjectionOwner::OwningPrimary)
-                != run_active.load(std::sync::atomic::Ordering::Acquire)
-            || self
-                .state
-                .native
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.seal().is_live())
-        {
-            return Err(NativeUnavailable::Incomplete);
-        }
-        self.reconcile_native_projection().await?;
-        let read = await_native_reply(
-            "register_read",
-            self.native_timeouts().register_read,
-            self.persistence.read_native_history(),
-        )
-        .await?;
-        if read.lineage != lineage {
-            return Err(NativeUnavailable::StaleHistory);
-        }
-        if let Some(checkpoint) = &read.checkpoint {
-            checkpoint.matches_history(&self.state.conversation)?;
-        }
-        self.state.native.lineage = Some(read.lineage);
-        self.state.native.checkpoint = read.checkpoint;
-        NativeProjectionDomain::from(&target).validate()?;
-        if target.model != self.state.sampling_config.model
-            || target.backend != self.state.sampling_config.api_backend
-            || !target
-                .endpoint
-                .starts_with(self.state.sampling_config.base_url.trim_end_matches('/'))
-        {
-            return Err(NativeUnavailable::UnknownIdentity);
-        }
-        self.state.native.next_run = self
-            .state
-            .native
-            .next_run
-            .checked_add(1)
-            .ok_or(NativeUnavailable::Capacity)?;
-        let purpose = match owner_class {
-            NativeProjectionOwner::OwningPrimary => NativeHistorySealPurpose::OwningPrimary,
-            NativeProjectionOwner::SwitchStore => NativeHistorySealPurpose::SwitchStore,
-        };
-        let seal = self.state.native.issuer.issue_owner(
-            purpose,
-            self.actor_nonce,
-            lineage,
-            self.state.native.next_run,
-        )?;
-        // kp-port-b load pass: an owner registration is a Selected send. It runs
-        // only after every refusal above, so a refused registration writes no
-        // cancel (k) and no stamped history (h); nothing above reads its effects.
-        self.apply_native_orphan_primary_rejects(true).await;
-        self.apply_native_load_cancels(true);
-        let token = crate::NativeHistoryOwnerToken::new(seal);
-        self.state.native.owner = Some(token.clone());
-        self.state.native.owner_target = Some(target);
-        self.state.native.run_active = Some(run_active);
-        Ok(crate::NativeHistoryOwnerGuard::new(token))
-    }
-
-    fn native_owner_is_current(&self, token: &crate::NativeHistoryOwnerToken) -> bool {
-        self.state.native.owner.as_ref() == Some(token)
-            && self.state.native.issuer.owns(token.seal())
-            && token.actor_instance() == self.actor_nonce
-            && self.state.native.lineage.as_deref() == Some(token.lineage())
-            && self.state.native.run_active.as_ref().is_some_and(|active| {
-                let live = active.load(std::sync::atomic::Ordering::Acquire);
-                match token.seal().purpose() {
-                    xai_grok_sampling_types::conversation::native_search_history::NativeHistorySealPurpose::SwitchStore => !live,
-                    xai_grok_sampling_types::conversation::native_search_history::NativeHistorySealPurpose::OwningPrimary => live,
-                    _ => false,
-                }
-            })
-    }
-
-    async fn reconcile_native_projection(
-        &mut self,
-    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
-    {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let Some(pending) = self.state.native.pending_projection.clone() else {
-            return Ok(());
-        };
-        // n15 (RECON=split): a refused turn's projection can land after the refusal, and memory
-        // can grow before this runs. Only an unchanged memory re-sends the staged write.
-        let count = usize::try_from(pending.stage.write.commit.before.boundary.items)
-            .map_err(|_| NativeUnavailable::InvalidReference)?;
-        let intact = self.state.conversation.len() >= count
-            && crate::persistence::native::history_boundary(&self.state.conversation[..count])?
-                == pending.stage.write.commit.before.boundary;
-        if !intact || self.state.conversation.len() != count {
-            return self.reconcile_moved_native_projection(pending, count, intact).await;
-        }
-        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
-        let acknowledgement = await_native_reply(
-            "reconcile_ack",
-            self.native_timeouts().reconcile_ack,
-            self.persistence
-                .persist_native_projection_and_ack(pending.stage.write.clone()),
-        )
-        .await?;
-        let expected = &pending.stage.write;
-        if acknowledgement.transaction() != expected.commit.transaction
-            || acknowledgement.generation() != expected.commit.high_water
-            || acknowledgement.checkpoint().digest
-                != crate::persistence::native::digest(&expected.checkpoint.bytes)
-            || acknowledgement.authority_digest()
-                != crate::persistence::native::digest(&expected.authority_bytes)
-            || acknowledgement.before() != &expected.commit.before.boundary
-            || acknowledgement.after() != &expected.checkpoint.record.history_boundary
-        {
-            return Err(NativeUnavailable::InvalidReference);
-        }
-        let conversation = pending.stage.durable_after.clone();
-        self.adopt_native_projection(&pending, conversation)
-    }
-
-    /// Reconcile a pending projection after memory moved past its staged `before`; nothing is
-    /// re-sent. The worker flushes queued chat writes first, and a prior append that never
-    /// reached the chat file refuses here once (the flush reports it).
-    /// - Never landed (the authority on disk is not the staged one): drop the pending record,
-    ///   keep memory.
-    /// - Landed, memory's prefix is `before`, and the chat file is the after image followed by a
-    ///   prefix of memory's later items (guards 1, 2 and 4): memory becomes after ++ those items,
-    ///   and the items the chat file lacks (lost to a failed append) are appended again.
-    /// - Landed, memory's prefix is not `before` (guard 3): unreachable once prefix rewrites are
-    ///   compounds; logged as a defect and refused.
-    /// - Landed and the chat file diverged otherwise (an outside writer): memory is re-derived
-    ///   from the chat file and the disk checkpoint, as a restart would.
-    async fn reconcile_moved_native_projection(
-        &mut self,
-        pending: crate::persistence::native::NativePendingProjection,
-        count: usize,
-        intact: bool,
-    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
-    {
-        use crate::persistence::native::{digest, history_jsonl, strict_history_jsonl};
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let read = await_native_reply(
-            "reconcile_moved_read",
-            self.native_timeouts().reconcile_moved_read,
-            self.persistence.read_native_reconcile(),
-        )
-        .await?;
-        let commit = &pending.stage.write.commit;
-        if read.authority.as_deref() != Some(pending.stage.write.authority_bytes.as_ref()) {
-            tracing::info!("native projection superseded: the staged write never landed");
-            self.state.native.pending_projection = None;
-            return Ok(());
-        }
-        if !intact {
-            crate::persistence::native::DEFECT_LOG_COUNT
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tracing::error!(
-                classification = "native_history_defect",
-                "native projection landed but memory's before prefix was rewritten"
-            );
-            return Err(NativeUnavailable::Indeterminate);
-        }
-        let image = commit
-            .after_image
-            .as_ref()
-            .ok_or(NativeUnavailable::InvalidReference)?;
-        let split =
-            usize::try_from(image.blob.byte_len).map_err(|_| NativeUnavailable::InvalidReference)?;
-        let later = &self.state.conversation[count..];
-        if read.chat.len() >= split && digest(&read.chat[..split]) == image.blob.digest {
-            let on_disk = &read.chat[split..];
-            let mut offset = 0usize;
-            let mut kept = 0usize;
-            for item in later {
-                if offset == on_disk.len() {
-                    break;
-                }
-                let line = history_jsonl(std::slice::from_ref(item))?;
-                if on_disk.get(offset..offset + line.len()) != Some(&line[..]) {
-                    break;
-                }
-                offset += line.len();
-                kept += 1;
-            }
-            if offset == on_disk.len() {
-                let missing = later[kept..].to_vec();
-                if !missing.is_empty() {
-                    tracing::warn!(
-                        missing = missing.len(),
-                        "native projection rebased: appending items the chat file lacks"
-                    );
-                }
-                let mut conversation = pending.stage.durable_after.clone();
-                conversation.extend_from_slice(later);
-                for item in &missing {
-                    self.persistence.persist_message(item);
-                }
-                tracing::info!(later = later.len(), "native projection rebased onto later items");
-                return self.adopt_native_projection(&pending, conversation);
-            }
-        }
-        let history = strict_history_jsonl(&read.chat)?;
-        let disk = await_native_reply(
-            "reconcile_moved_disk_read",
-            self.native_timeouts().reconcile_moved_disk_read,
-            self.persistence.read_native_history(),
-        )
-        .await?;
-        let checkpoint = disk.checkpoint.ok_or(NativeUnavailable::StaleHistory)?;
-        checkpoint.matches_history(&history)?;
-        tracing::warn!(
-            classification = "operator_repair_required",
-            "native projection landed under a divergent chat file: memory re-derived from disk"
-        );
-        self.snapshot_turn_slice();
-        self.swap_native_conversation(history);
-        self.rebase_turn_capture_offset();
-        self.state.native.history_revision = self
-            .state
-            .native
-            .history_revision
-            .checked_add(1)
-            .ok_or(NativeUnavailable::Capacity)?;
-        if checkpoint.bytes == pending.stage.write.checkpoint.bytes {
-            self.state.native.loaded = pending.stage.send_core.loaded.clone();
-        }
-        self.state.native.lineage = Some(disk.lineage);
-        self.state.native.checkpoint = Some(checkpoint);
-        self.state.native.pending_projection = None;
-        Ok(())
-    }
-
-    /// kp-bud: a reconcile that swaps memory's history must not leave the budget estimate
-    /// behind it (`GetEstimatedTotalTokens` is `total_tokens + estimated_tokens_since_model`, and
-    /// neither follows a plain swap). Every reconcile swap (adopt, re-derive, commit) goes through
-    /// here, so none can skip the raise. `since += max(delta, history - estimate)`, where `delta`
-    /// is what the swap grew the history's own estimate by and `history - estimate` is the gap
-    /// from the current estimate to the new history: the delta keeps a provider overhead already
-    /// in the estimate, and the floor lifts a base that already lags the history. Never lower it
-    /// (an over-count only compacts early, and the next model response reseeds).
-    fn swap_native_conversation(
-        &mut self,
-        conversation: Vec<xai_grok_sampling_types::ConversationItem>,
-    ) {
-        // kp-bud N-me1: add what the swap added to the history's own estimate, so a provider
-        // overhead already in the estimate is kept. Flooring the estimate to the new history's
-        // size lost that overhead and let a history over the window by it through.
-        let before = state::estimate_conversation_tokens(&self.state.conversation);
-        self.state.conversation = conversation;
-        let after = state::estimate_conversation_tokens(&self.state.conversation);
-        // kp-bud N-me2 (formal HANDOFF-formal-kpbud-estimate-delta.md): the delta alone inherits a
-        // base that already lags the history (a resumed session whose persisted total predates
-        // appended items, or growth that bypassed this helper). Take the larger of the delta and
-        // the gap from the current estimate to the new history, so the estimate ends at
-        // max(estimate + delta, after) and never above it by more than the delta.
-        let delta = after.saturating_sub(before);
-        let estimate = self
-            .state
-            .total_tokens
-            .saturating_add(self.state.estimated_tokens_since_model);
-        let floor_gap = after.saturating_sub(estimate);
-        self.state.estimated_tokens_since_model += delta.max(floor_gap);
-    }
-
-    fn adopt_native_projection(
-        &mut self,
-        pending: &crate::persistence::native::NativePendingProjection,
-        conversation: Vec<xai_grok_sampling_types::ConversationItem>,
-    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
-    {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        self.snapshot_turn_slice();
-        self.swap_native_conversation(conversation);
-        self.rebase_turn_capture_offset();
-        self.state.native.history_revision = self
-            .state
-            .native
-            .history_revision
-            .checked_add(1)
-            .ok_or(NativeUnavailable::Capacity)?;
-        self.state.native.checkpoint = Some(pending.stage.write.checkpoint.clone());
-        self.state.native.loaded = pending.stage.send_core.loaded.clone();
-        self.state.native.pending_projection = None;
-        Ok(())
-    }
-
-    async fn commit_native_history_projection(
-        &mut self,
-        preparation: xai_grok_sampling_types::conversation::native_search_history::NativeBoundPreparation,
-        request: xai_grok_sampling_types::ConversationRequest,
-        route: xai_grok_sampling_types::conversation::projection::TargetRoute,
-    ) -> Result<
-        crate::persistence::native::NativeProjectionCompletion,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use xai_grok_sampling_types::conversation::native_search_history::*;
-        let token = self
-            .state
-            .native
-            .owner
-            .clone()
-            .ok_or(NativeUnavailable::Incomplete)?;
-        if !self.native_owner_is_current(&token) {
-            tracing::warn!("native commit stale: owner");
-            return Err(NativeUnavailable::StaleHistory);
-        }
-        if self.state.native.issued.as_ref() != Some(&preparation) {
-            tracing::warn!("native commit stale: issued preparation");
-            return Err(NativeUnavailable::StaleHistory);
-        }
-        if !preparation
-            .seal()
-            .is_some_and(|seal| self.state.native.issuer.owns(seal))
-        {
-            tracing::warn!("native commit stale: seal");
-            return Err(NativeUnavailable::StaleHistory);
-        }
-        if preparation.history_revision() != Some(self.state.native.history_revision) {
-            tracing::warn!(
-                prepared = ?preparation.history_revision(),
-                current = self.state.native.history_revision,
-                "native commit stale: history revision"
-            );
-            return Err(NativeUnavailable::StaleHistoryRace);
-        }
-        if crate::persistence::native::history_boundary(&self.state.conversation)?
-            != *preparation.history()
-        {
-            tracing::warn!("native commit stale: history boundary");
-            return Err(NativeUnavailable::StaleHistoryRace);
-        }
-        let checkpoint = match self.state.native.checkpoint.clone() {
-            Some(checkpoint) => checkpoint,
-            None => std::sync::Arc::new(
-                crate::persistence::native::NativeCheckpoint::empty_projection_input(
-                    token.lineage().into(),
-                    &self.state.conversation,
-                )?,
-            ),
-        };
-        // Disk divergence is checked whenever a generation exists. A digest
-        // left by the previous projection commit must not skip the read:
-        // a native write can land on disk after the actor times out, and the
-        // jsonl CAS would then return a plain StaleHistory (u1a).
-        let checkpoint =
-            if checkpoint.record.generation != 0 {
-                let read = await_native_reply(
-                    "prepare_read",
-                    self.native_timeouts().prepare_read,
-                    self.persistence.read_native_history(),
-                )
-                .await?;
-                let persisted = match read.checkpoint {
-                    Some(checkpoint) => checkpoint,
-                    None => {
-                        tracing::warn!("native commit stale: persisted checkpoint missing");
-                        return Err(NativeUnavailable::StaleHistoryDurable);
-                    }
-                };
-                if read.lineage != token.lineage()
-                    || persisted.bytes != checkpoint.bytes
-                    || persisted.authority_digest.is_none()
-                {
-                    tracing::warn!("native commit stale: persisted checkpoint mismatch");
-                    return Err(NativeUnavailable::StaleHistoryDurable);
-                }
-                self.state.native.checkpoint = Some(persisted.clone());
-                persisted
-            } else {
-                checkpoint
-            };
-        let context = preparation.context().ok_or(NativeUnavailable::Incomplete)?;
-        if checkpoint.record.generation != context.capture().native_generation
-            || checkpoint.record.high_water != context.capture().high_water
-        {
-            tracing::warn!(
-                checkpoint_generation = checkpoint.record.generation,
-                capture_generation = context.capture().native_generation,
-                checkpoint_high_water = checkpoint.record.high_water,
-                capture_high_water = context.capture().high_water,
-                "native commit stale: checkpoint generation"
-            );
-            return Err(NativeUnavailable::StaleHistoryDurable);
-        }
-        let stage = checkpoint.prepare_projection(&preparation, &request, &route)?;
-        self.commit_native_prepared_projection(preparation, stage)
-            .await
-    }
-
-    async fn commit_native_prepared_projection(
-        &mut self,
-        preparation: xai_grok_sampling_types::conversation::native_search_history::NativeBoundPreparation,
-        stage: crate::persistence::native::NativePreparedProjection,
-    ) -> Result<
-        crate::persistence::native::NativeProjectionCompletion,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use xai_grok_sampling_types::conversation::native_search_history::*;
-        let token = self
-            .state
-            .native
-            .owner
-            .clone()
-            .ok_or(NativeUnavailable::Incomplete)?;
-        if !self.native_owner_is_current(&token)
-            || self.state.native.issued.as_ref() != Some(&preparation)
-        {
-            return Err(NativeUnavailable::StaleHistory);
-        }
-        if crate::persistence::native::history_boundary(&self.state.conversation)?
-            != *preparation.history()
-        {
-            return Err(NativeUnavailable::StaleHistoryRace);
-        }
-        self.state.native.pending_projection =
-            Some(crate::persistence::native::NativePendingProjection {
-                preparation: preparation.clone(),
-                stage: stage.clone(),
-            });
-        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
-        let first = await_native_reply(
-            "projection_ack",
-            self.native_timeouts().projection_ack,
-            self.persistence
-                .persist_native_projection_and_ack(stage.write.clone()),
-        )
-        .await;
-        let acknowledgement = match first {
-            Ok(acknowledgement) => acknowledgement,
-            Err(NativeUnavailable::Indeterminate) if self.native_owner_is_current(&token) => {
-                await_native_reply(
-                    "projection_ack_retry",
-                    self.native_timeouts().projection_retry_ack,
-                    self.persistence
-                        .persist_native_projection_and_ack(stage.write.clone()),
-                )
-                .await?
-            }
-            Err(reason) => return Err(reason),
-        };
-        if acknowledgement.transaction() != stage.write.commit.transaction
-            || acknowledgement.generation() != stage.write.commit.high_water
-            || acknowledgement.authority_digest()
-                != crate::persistence::native::digest(&stage.write.authority_bytes)
-            || acknowledgement.checkpoint().digest
-                != crate::persistence::native::digest(&stage.write.checkpoint.bytes)
-            || acknowledgement.before() != preparation.history()
-            || acknowledgement.after() != &stage.write.checkpoint.record.history_boundary
-        {
-            return Err(NativeUnavailable::InvalidReference);
-        }
-        self.snapshot_turn_slice();
-        self.swap_native_conversation(stage.durable_after.clone());
-        self.rebase_turn_capture_offset();
-        self.state.native.history_revision = self
-            .state
-            .native
-            .history_revision
-            .checked_add(1)
-            .ok_or(NativeUnavailable::Capacity)?;
-        self.state.native.checkpoint = Some(stage.write.checkpoint.clone());
-        self.state.native.loaded = stage.send_core.loaded.clone();
-        self.state.native.pending_projection = None;
-        if !self.native_owner_is_current(&token) {
-            return Err(NativeUnavailable::Incomplete);
-        }
-        let certificate = self.state.native.issuer.confirm_compound(
-            &preparation,
-            acknowledgement,
-            &stage.write.checkpoint.record.history_boundary,
-        )?;
-        Ok(crate::persistence::native::NativeProjectionCompletion {
-            head: self.turn_head(),
-            preparation,
-            certificate,
-            send_record: stage.send_record,
-            send_ledger_bytes: stage.send_ledger_bytes,
-            send_before: stage.send_before,
-            send_after: stage.send_after,
-            core: stage.send_core,
-        })
-    }
-}
-
-impl ChatStateActor {
-    async fn project_native_switch_history(
-        &mut self,
-        candidates: crate::NativeToolCandidates,
-        target_model: String,
-        target_pin: Option<String>,
-        route: xai_grok_sampling_types::conversation::projection::TargetRoute,
-    ) -> Result<
-        Option<crate::persistence::native::NativeProjectionCompletion>,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use xai_grok_sampling_types::conversation::native_search_history::*;
-        let entry = candidates.history_entry()?.clone();
-        let crate::NativeHistoryEntryIntent::SwitchStore(token) = entry.intent() else {
-            return Err(NativeUnavailable::Incomplete);
-        };
-        if entry.requirement() != NativeHistoryRequirement::Selected
-            || !self.native_owner_is_current(token)
-            || self.state.sampling_config.model != target_model
-            || self.state.sampling_config.api_backend != route.backend()
-        {
-            return Err(NativeUnavailable::StaleHistory);
-        }
-        let (tools, native_eligible_inputs, _, generation, drops) =
-            candidates.select_for_bound_build(&self.state.sampling_config)?;
-        for notice in self.hosted_mcp_drop_ledger.observe(generation, &drops) {
-            self.send_event(ChatStateEvent::McpToolRegistrationFailed {
-                server_name: notice.server_name,
-                tool_name: notice.tool_name,
-                error: notice.reason,
-            });
-        }
-        let admission = xai_grok_sampling_types::SearchAdmission::for_row(
-            self.state.sampling_config.supports_search_tool,
-            &tools,
-        );
-        if admission != route.admission() {
-            return Err(NativeUnavailable::UnknownIdentity);
-        }
-        let history = crate::persistence::native::history_boundary(&self.state.conversation)?;
-        let checkpoint = match self.state.native.checkpoint.clone() {
-            Some(checkpoint) => checkpoint,
-            None => std::sync::Arc::new(
-                crate::persistence::native::NativeCheckpoint::empty_projection_input(
-                    token.lineage().into(),
-                    &self.state.conversation,
-                )?,
-            ),
-        };
-        let mut entries = Vec::with_capacity(self.state.conversation.len());
-        for (index, item) in self.state.conversation.iter().enumerate() {
-            let digest = crate::persistence::native::digest(
-                &serde_json::to_vec(item).map_err(|_| NativeUnavailable::Fidelity)?,
-            );
-            entries.push(NativeHistoryMappingEntry::durable(
-                u32::try_from(index).map_err(|_| NativeUnavailable::Capacity)?,
-                digest.clone(),
-                digest,
-                vec![NativeHistoryTransform::Kept],
-                None,
-            ));
-        }
-        let mapping =
-            NativeHistoryTransformMapping::checked(history.clone(), history.clone(), entries)?;
-        self.native_build_sequence = self
-            .native_build_sequence
-            .checked_add(1)
-            .ok_or(NativeUnavailable::Capacity)?;
-        self.state.native.binding_generation = self
-            .state
-            .native
-            .binding_generation
-            .checked_add(1)
-            .ok_or(NativeUnavailable::Capacity)?;
-        let request_id = format!(
-            "switch:{}:{}",
-            self.state.native.install_generation, target_model
-        );
-        let capture = NativeHistoryCapture {
-            history: history.clone(),
-            history_revision: self.state.native.history_revision,
-            lineage: checkpoint.record.lineage.clone(),
-            native_generation: checkpoint.record.generation,
-            high_water: checkpoint.record.high_water,
-            projection_revision: checkpoint.active.projection_revision,
-            strict_append_sequence: 0,
-            binding_generation: self.state.native.binding_generation,
-            install_generation: self.state.native.install_generation,
-            issued_request: request_id.clone(),
-            target: self
-                .state
-                .native
-                .owner_target
-                .clone()
-                .ok_or(NativeUnavailable::Incomplete)?,
-            execution: if route.backend() == xai_grok_sampling_types::ApiBackend::Messages {
-                NativeHistoryExecution::Server
-            } else {
-                NativeHistoryExecution::Client
-            },
-            original_admission: admission,
-            versions: NativeHistoryVersions {
-                schema: checkpoint.record.schema_version,
-                policy: 1,
-                projection: 1,
-                reader: checkpoint.record.reader_floor,
-                limits: checkpoint.record.limits_revision,
-            },
-        };
-        let seal = self
-            .state
-            .native
-            .issuer
-            .issue_bound(token.seal(), capture.clone())?;
-        let context = NativeHistoryRequestContext::captured(
-            NativeHistoryRequirement::Selected,
-            capture,
-            NativeHistoryWriteAuthority::SwitchStore {
-                lineage: token.lineage().into(),
-                binding_generation: self.state.native.binding_generation,
-            },
-        );
-        let preparation = NativeBoundPreparation::issued(
-            NativeHistoryRequirement::Selected,
-            NativePreparationGrant::SwitchStore,
-            request_id,
-            history,
-            mapping,
-            Some(self.state.native.history_revision),
-            Some(self.state.native.install_generation),
-            self.native_build_sequence,
-            self.actor_nonce,
-        )
-        .with_issued_context(
-            context,
-            seal,
-            serde_json::to_vec(&self.state.conversation)
-                .map_err(|_| NativeUnavailable::Fidelity)?
-                .into(),
-        )?
-        .with_switch_projection(NativeSwitchProjection::captured(
-            target_model.clone(),
-            target_pin,
-            &route,
-        ))?;
-        let request = xai_grok_sampling_types::ConversationRequest {
-            items: self.state.conversation.clone(),
-            tools,
-            search_admission: Some(admission),
-            tool_search: self.state.sampling_config.tool_search,
-            tool_search_variants: self.state.sampling_config.tool_search_variants.clone(),
-            responses_dialect: self.state.sampling_config.responses_dialect,
-            native_eligible_inputs,
-            model: Some(target_model),
-            native_bound_preparation: Some(preparation.clone()),
-            ..Default::default()
-        };
-        // Preserve Selected's validation and exact source mapping. Switching
-        // is a view operation and grants no authority to rewrite the branch.
-        let _ = checkpoint.prepare_projection(&preparation, &request, &route)?;
-        Ok(None)
     }
 }

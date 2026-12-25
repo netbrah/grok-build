@@ -1,9 +1,12 @@
-//! An image the client accepts but the server rejects is stripped within the failing turn.
-//! The strip persists so the next turn does not resend the image.
+//! A server-rejected image is suppressed on retries and later requests.
+//! The accepted history retains the original image.
 
 mod acp_harness;
 
-use acp_harness::{AutoApproveClient, RPC_TIMEOUT, connect_and_auth, prompt_turn, run_agent_test};
+use acp_harness::{
+    AutoApproveClient, RPC_TIMEOUT, connect_and_auth_live, loopback_config, prompt_turn,
+    run_agent_test,
+};
 use agent_client_protocol::{self as acp, Agent as _};
 use base64::Engine as _;
 use serde_json::json;
@@ -28,7 +31,7 @@ fn poisoned_image_data_uri() -> String {
     )
 }
 
-/// Seed `chat_history.jsonl` with the poisoned image.
+/// Seed the journal with the image the mock will reject.
 async fn seed_poisoned_session(cwd: &std::path::Path, image_url: &str) -> Info {
     let info = Info {
         id: acp::SessionId::new(SESSION_ID),
@@ -55,6 +58,10 @@ async fn seed_poisoned_session(cwd: &std::path::Path, image_url: &str) -> Info {
         .append_chat_message(&info, &ConversationItem::assistant("A test pattern."))
         .await
         .expect("append assistant message");
+    storage
+        .close_writer(&info)
+        .await
+        .expect("close seed writer");
     info
 }
 
@@ -80,7 +87,8 @@ fn poisoned_image_session_recovers_within_the_failing_turn() {
         let image_marker = &image_url[image_url.len() - 48..];
         let info = seed_poisoned_session(&cwd, &image_url).await;
 
-        let (conn, _init) = connect_and_auth(AutoApproveClient, "test-client").await;
+        let (conn, _init) =
+            connect_and_auth_live(AutoApproveClient, "test-client", loopback_config(&server)).await;
         tokio::time::timeout(
             RPC_TIMEOUT,
             conn.load_session(acp::LoadSessionRequest::new(
@@ -153,36 +161,27 @@ fn poisoned_image_session_recovers_within_the_failing_turn() {
             "second turn must not resend the stripped image"
         );
 
-        // Persist is async; poll for the placeholder.
-        let chat_file = session_chat_jsonl();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let on_disk = loop {
-            let contents = tokio::fs::read_to_string(&chat_file)
-                .await
-                .expect("read session chat jsonl");
-            if contents.contains("[image removed") || tokio::time::Instant::now() >= deadline {
-                break contents;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        };
-        assert!(
-            !on_disk.contains(image_marker),
-            "persisted conversation must not retain the stripped image bytes"
-        );
-        assert!(
-            on_disk.contains("[image removed"),
-            "persisted conversation must carry the strip placeholder"
-        );
+        tokio::time::timeout(
+            RPC_TIMEOUT,
+            conn.close_session(acp::CloseSessionRequest::new(info.id.clone())),
+        )
+        .await
+        .expect("session/close timed out")
+        .expect("session/close failed");
+        let dir = xai_grok_shell::session::persistence::session_dir(&info);
+        let view = xai_grok_shell::session::SessionTranscriptReader::open(&dir)
+            .expect("read accepted transcript");
+        assert!(view.active_segment().is_some());
+        let history = view.chat_history().expect("decode journal history");
+        let original = history.iter().find_map(|item| match item {
+            ConversationItem::User(user) if user.content.iter().any(
+                |part| matches!(part, ContentPart::Image { url } if url.as_ref() == image_url.as_str()),
+            ) => Some(user),
+            _ => None,
+        }).expect("the original image must survive request-local suppression");
+        assert!(!original.content.iter().any(
+            |part| matches!(part, ContentPart::Text { text } if text.contains("[image removed")),
+        ));
+        assert!(!dir.join("chat_history.jsonl").exists());
     });
-}
-
-/// The session's `chat_history.jsonl`; the sessions dir name encodes the cwd in an internal format, so we scan for the file.
-fn session_chat_jsonl() -> std::path::PathBuf {
-    let sessions = std::path::PathBuf::from(std::env::var("GROK_HOME").expect("GROK_HOME set"))
-        .join("sessions");
-    std::fs::read_dir(&sessions)
-        .expect("read sessions dir")
-        .filter_map(|e| Some(e.ok()?.path().join(SESSION_ID).join("chat_history.jsonl")))
-        .find(|p| p.exists())
-        .expect("session chat_history.jsonl not found")
 }

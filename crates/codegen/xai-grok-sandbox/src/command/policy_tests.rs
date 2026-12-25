@@ -212,7 +212,10 @@ fn workspace_tmp_session_command_dir_and_verified_caches_are_the_default_write_r
         "the whole grok home is never a child write root"
     );
     assert!(
-        !policy.write_roots.contains(&f.grok_home.join("sessions")),
+        !policy.write_roots.contains(&f.grok_home.join("sessions"))
+            && !policy
+                .write_roots
+                .contains(&f.grok_home.join("sessions-v2")),
         "the sessions tree is the floor's, not a write root"
     );
     let write = |path: PathBuf| policy.would_allow(&Blocked::FsWrite { path });
@@ -505,6 +508,7 @@ fn writable_locations_hold_every_place_a_command_may_write_or_may_have_written()
         f.ws.join("d"),
         recorded.join("e"),
         f.grok_home.join("sessions/f"),
+        f.grok_home.join("sessions-v2/f"),
         other.join("g"),
         global.join("h"),
         folder.join("i"),
@@ -953,6 +957,7 @@ fn write_grant_widens_and_keeps_protected_carve_outs() {
         ".grok/workspaced.toml",
         ".grok/hooks/pre-tool",
         ".grok/sessions/%2Fopt%2Fother/sandbox_grants.toml",
+        ".grok/sessions-v2/%2Fopt%2Fother/sandbox_grants.toml",
     ] {
         expect_carved(rel);
     }
@@ -2200,7 +2205,7 @@ fn the_spelling_keys_the_session_directory_and_nothing_else() {
     let profile = profile(&l.spelled, &l.f.grok_home);
     let policy = SandboxPolicy::build(l.inputs(&root, &profile)).unwrap();
     let sessions = DenyEntry::TreeExcept {
-        tree: canonical_path(&l.f.grok_home).join("sessions"),
+        tree: canonical_path(&l.f.grok_home).join("sessions-v2"),
         except: own.clone(),
     };
     assert!(policy.read.deny().contains(&sessions), "{:?}", policy.read);

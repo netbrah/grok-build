@@ -2,7 +2,6 @@
 pub mod agent;
 pub(crate) mod chat_models_client;
 pub(crate) mod fork_barrier;
-pub(crate) mod latch_carry;
 pub mod client;
 pub mod conversations_client;
 pub(crate) mod model_source;
@@ -43,3 +42,19 @@ pub use skills_client::{
 pub use sync::RemoteSync;
 pub use workspaces_client::{ListWorkspacesPage, Workspace, WorkspacesClient, WsError, WsQuery};
 pub use xai_grok_cloud_config::{SettingsFetch, fetch_settings_blocking};
+
+#[cfg(test)]
+pub(crate) fn writeback_test_auth_manager(
+    auth_dir: &std::path::Path,
+) -> std::sync::Arc<xai_grok_login::AuthManager> {
+    let mgr = xai_grok_login::AuthManager::new(auth_dir, xai_grok_login::GrokComConfig::default());
+    mgr.hot_swap(xai_grok_login::GrokAuth {
+        key: uuid::Uuid::new_v4().to_string(),
+        user_id: "user-1".into(),
+        email: None,
+        coding_data_retention_opt_out: false,
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        ..xai_grok_login::GrokAuth::default()
+    });
+    std::sync::Arc::new(mgr)
+}

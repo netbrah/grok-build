@@ -1,15 +1,12 @@
 //! Turns a session record plus its extracted text into an index document.
 
-use std::path::Path;
-
 use crate::fts::{SessionDoc, SessionSearchIndex};
 use crate::source::IndexableSession;
 
-pub(crate) fn should_skip_session(updates_path: &Path, max_size: u64) -> bool {
-    match std::fs::metadata(updates_path) {
-        Ok(meta) => meta.len() > max_size,
-        Err(_) => false,
-    }
+pub(crate) const MAX_TRANSCRIPT_BYTES: u64 = 30 * 1024 * 1024;
+
+pub(crate) fn should_skip_session(bytes: u64, max_size: u64) -> bool {
+    bytes > max_size
 }
 
 #[derive(Debug)]
@@ -17,27 +14,46 @@ pub(crate) enum UpsertOutcome {
     Indexed {
         bytes_read: u64,
     },
-    /// Content hash matched the existing index entry.
+    /// The hash, cwd and recency match the existing index entry.
     Unchanged {
         bytes_read: u64,
     },
-    /// Nothing to write: the store exposes no updates file.
     NoContent,
+    Stale,
+    Oversized,
 }
 
-/// Upsert `doc` unless the stored content hash already matches.
-pub(crate) fn upsert_unless_unchanged(
+/// Check after obtaining the database write lock. A late bootstrap task cannot
+/// replace a newer document or resurrect a deleted session.
+pub(crate) fn upsert_snapshot(
     index: &SessionSearchIndex,
-    doc: &SessionDoc,
-    bytes_read: u64,
+    snapshot: &crate::SessionContent,
 ) -> Result<UpsertOutcome, rusqlite::Error> {
-    if let Ok(Some(existing_hash)) = index.get_content_hash(&doc.session_id)
-        && existing_hash == doc.content_hash
-    {
-        return Ok(UpsertOutcome::Unchanged { bytes_read });
-    }
-    index.upsert_doc(doc)?;
-    Ok(UpsertOutcome::Indexed { bytes_read })
+    let bytes_read = snapshot.logical_bytes;
+    let oversized = should_skip_session(bytes_read, MAX_TRANSCRIPT_BYTES);
+    let doc = build_session_doc(
+        &snapshot.session,
+        if oversized {
+            String::new()
+        } else {
+            snapshot.text.clone()
+        },
+    );
+    index.write_transaction(|| {
+        if !(snapshot.is_current)() {
+            return Ok(UpsertOutcome::Stale);
+        }
+        if index.matches_doc(&doc)? {
+            return Ok(UpsertOutcome::Unchanged { bytes_read });
+        }
+        // A title-only replacement also drops text from a discarded branch.
+        index.upsert_doc(&doc)?;
+        Ok(if oversized {
+            UpsertOutcome::Oversized
+        } else {
+            UpsertOutcome::Indexed { bytes_read }
+        })
+    })
 }
 
 /// The title is hashed alongside the content so a rename is not deduped away by an unchanged transcript.

@@ -1,11 +1,14 @@
-//! Session fork/copy for the JSONL adapter.
-//!
-//! The `updates.jsonl` transcript is unbounded, so the copy streams it line by line.
-//! Peak memory tracks a single capped line, plus one small per-line record when a prompt cut is requested.
-//! Chat history stays materialized: its transforms need random access and the compacted history is bounded by the context window.
+//! A fork reads one accepted branch and imports the transformed child in one transaction.
+//! Prompt cuts classify bounded lines before rewriting the selected notifications.
 
+use crate::session::SessionTranscriptReader;
+use crate::session::helpers::session_summary::TITLE_REFRESH_WATERMARK_FILE;
+use crate::session::storage::{
+    ANNOUNCEMENT_STATE_FILE, CHAT_HISTORY_FILE, PLAN_FILE, PLAN_MODE_FILE, SIGNALS_FILE,
+    SUMMARY_FILE, UPDATES_FILE, USAGE_FILE, journal_v2,
+};
 use std::collections::BTreeSet;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufRead, BufWriter, Cursor, Read, Write};
 use std::ops::ControlFlow;
 use std::path::Path;
 
@@ -39,6 +42,7 @@ fn is_orchestration_projection_update(update: &SessionUpdate) -> bool {
 /// Updates written plus the `compaction_checkpoints/{uuid}.json` files the surviving records reference, collected in the same pass.
 #[derive(Default)]
 struct CopiedUpdates {
+    bytes: Vec<u8>,
     count: usize,
     checkpoint_files: BTreeSet<String>,
 }
@@ -120,7 +124,7 @@ fn for_each_jsonl_line_capped<R: BufRead>(
 /// As in replay, an unparseable line classifies as [`RewindStep::Other`] (ending a user run) and is skipped later at parse.
 fn surviving_line_indexes<R: BufRead>(
     reader: R,
-    target_prompt_index: usize,
+    target_prompt_index: Option<usize>,
 ) -> io::Result<Vec<usize>> {
     struct LineRecord {
         index: usize,
@@ -133,15 +137,17 @@ fn surviving_line_indexes<R: BufRead>(
         Ok(ControlFlow::Continue(()))
     })?;
     let mut records = filter_rewind_by(records, |record| record.step);
-    let keep = truncate_for_prompt_by(&records, target_prompt_index, |record| record.step);
-    records.truncate(keep);
+    if let Some(target) = target_prompt_index {
+        let keep = truncate_for_prompt_by(&records, target, |record| record.step);
+        records.truncate(keep);
+    }
     Ok(records.into_iter().map(|record| record.index).collect())
 }
 
 /// Streaming writer for the fork target's `updates.jsonl`.
 /// Corruption-tolerant like the load path: a torn or undecodable line is skipped with a warning instead of failing the fork.
 struct UpdateLineWriter<'a> {
-    writer: BufWriter<std::fs::File>,
+    writer: BufWriter<Vec<u8>>,
     source: &'a Path,
     target_session_id: &'a acp::SessionId,
     copied: CopiedUpdates,
@@ -149,18 +155,14 @@ struct UpdateLineWriter<'a> {
 }
 
 impl<'a> UpdateLineWriter<'a> {
-    fn try_new(
-        target: &Path,
-        source: &'a Path,
-        target_session_id: &'a acp::SessionId,
-    ) -> io::Result<Self> {
-        Ok(Self {
-            writer: BufWriter::new(std::fs::File::create(target)?),
+    fn new(source: &'a Path, target_session_id: &'a acp::SessionId) -> Self {
+        Self {
+            writer: BufWriter::new(Vec::new()),
             source,
             target_session_id,
             copied: CopiedUpdates::default(),
             skipped_lines: 0,
-        })
+        }
     }
 
     fn copy_line(&mut self, line: &[u8]) -> io::Result<()> {
@@ -215,50 +217,31 @@ impl<'a> UpdateLineWriter<'a> {
                 "skipped unparseable session update lines during fork copy"
             );
         }
-        self.writer.flush()?;
+        self.copied.bytes = self.writer.into_inner().map_err(|err| err.into_error())?;
         Ok(self.copied)
     }
 }
 
-/// Copy `source` (an `updates.jsonl`) to `target` without materializing it.
-/// Without one, every line streams through, preserving rewind markers and dead branches.
-/// `updates.jsonl` is append-only by contract, so lines appended after pass one land past every survivor index.
+/// Transform the accepted update stream. A requested prompt cut is inclusive.
 fn copy_updates_streaming(
     source: &Path,
-    target: &Path,
+    updates: &[u8],
     target_session_id: &acp::SessionId,
     target_prompt_index: Option<usize>,
 ) -> io::Result<CopiedUpdates> {
-    let mut writer = UpdateLineWriter::try_new(target, source, target_session_id)?;
-    let mut file = match std::fs::File::open(source) {
-        Ok(file) => file,
-        // A missing source is an empty transcript; still write the target.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return writer.finish(),
-        Err(error) => return Err(error),
-    };
-    match target_prompt_index {
-        None => {
-            for_each_jsonl_line(BufReader::new(file), |_, line| {
-                writer.copy_line(line)?;
-                Ok(ControlFlow::Continue(()))
-            })?;
+    let mut writer = UpdateLineWriter::new(source, target_session_id);
+    let survivors = surviving_line_indexes(Cursor::new(updates), target_prompt_index)?;
+    let mut survivors = survivors.into_iter().peekable();
+    for_each_jsonl_line(Cursor::new(updates), |index, line| {
+        if survivors.next_if_eq(&index).is_some() {
+            writer.copy_line(line)?;
         }
-        Some(target_idx) => {
-            let survivors = surviving_line_indexes(BufReader::new(&mut file), target_idx)?;
-            file.seek(io::SeekFrom::Start(0))?;
-            let mut survivors = survivors.into_iter().peekable();
-            for_each_jsonl_line(BufReader::new(file), |index, line| {
-                if survivors.next_if_eq(&index).is_some() {
-                    writer.copy_line(line)?;
-                }
-                Ok(if survivors.peek().is_none() {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                })
-            })?;
-        }
-    }
+        Ok(if survivors.peek().is_none() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    })?;
     writer.finish()
 }
 
@@ -270,54 +253,39 @@ impl JsonlStorageAdapter {
         target_info: &Info,
         options: CopySessionOptions,
     ) -> io::Result<CopySessionResult> {
-        let source_summary = self.read_summary_sync(source_info)?;
-        let chat_format_version = source_summary.chat_format_version;
+        journal_v2::validate_lookup_id(source_info.id.0.as_ref())?;
+        journal_v2::validate_id(target_info.id.0.as_ref())?;
+        let view = SessionTranscriptReader::open(&self.session_dir(source_info))?;
+        self.copy_session_snapshot(source_info, target_info, options, view)
+    }
 
-        let mut chat_to_copy: Vec<ConversationItem> =
-            self.read_chat_history_sync(self.chat_file(source_info), chat_format_version)?;
-        let existing_target = self.session_dir(target_info);
-        for name in [
-            "authority.json",
-            "authority.required",
-            "current.json",
-            "backup.json",
-        ] {
-            if std::fs::symlink_metadata(existing_target.join("native_history").join(name)).is_ok()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "copy target has native history authority",
-                ));
-            }
+    pub(crate) fn copy_session_snapshot(
+        &self,
+        source_info: &Info,
+        target_info: &Info,
+        options: CopySessionOptions,
+        view: SessionTranscriptReader,
+    ) -> io::Result<CopySessionResult> {
+        let source_dir = self.session_dir(source_info);
+        let source_summary = view.summary()?;
+        if source_summary.info.id != source_info.id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fork source identity mismatch",
+            ));
         }
-        let target_dir = self.create_session_dir_owner_only(target_info)?;
-        let _native_target_guard =
-            super::guard_non_native_history_target(&self.chat_file(target_info))?;
+        let mut chat_to_copy = view.chat_history()?;
 
         if let Some(target_idx) = options.target_prompt_index {
             // +1: the cut keeps the target prompt inclusive.
             crate::sampling::conversation::truncate_conversation_for_prompt(
                 &mut chat_to_copy,
-                target_idx + 1,
+                target_idx.saturating_add(1),
             );
         }
 
         if options.fork_filter {
             fork_filter_chat(&mut chat_to_copy);
-        }
-
-        for target in [
-            self.workflows_dir(target_info),
-            self.goal_mode_state_file(target_info)
-                .parent()
-                .expect("goal state has a parent")
-                .to_path_buf(),
-        ] {
-            match std::fs::remove_dir_all(&target) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
         }
 
         // The child inherits everything below this boundary; compaction preserves it
@@ -344,25 +312,16 @@ impl JsonlStorageAdapter {
             .max()
             .unwrap_or(0);
 
-        // Release chat history before the (typically much larger) updates copy.
-        {
-            let mut writer = BufWriter::new(std::fs::File::create(self.chat_file(target_info))?);
-            for item in &chat_to_copy {
-                serde_json::to_writer(&mut writer, item).map_err(invalid_data)?;
-                writer.write_all(b"\n")?;
-            }
-            writer.flush()?;
-        }
+        let chat = crate::session::storage::to_jsonl_bytes(&chat_to_copy)?;
         drop(chat_to_copy);
 
-        // A fork_filter copy (subagent context bootstrap) starts the child with an empty replay transcript, so the source updates are never read
+        // Filtered subagent forks begin with no replay notifications.
         let copied_updates = if options.fork_filter {
-            std::fs::write(self.updates_file(target_info), b"")?;
             CopiedUpdates::default()
         } else {
             copy_updates_streaming(
-                &self.updates_file(source_info),
-                &self.updates_file(target_info),
+                &source_dir,
+                view.bytes(UPDATES_FILE).unwrap_or_default(),
                 &target_info.id,
                 options.target_prompt_index,
             )?
@@ -382,120 +341,93 @@ impl JsonlStorageAdapter {
             },
         );
         let minted_agent_id = target_summary.agent_id.clone();
-        let child_native_form_latch = target_summary.native_form_latch;
         let summary_bytes = serde_json::to_vec_pretty(&target_summary).map_err(invalid_data)?;
-        std::fs::write(self.summary_file(target_info), summary_bytes)?;
-
-        let plan_copied = copy_sidecar_file(
-            options.copy_plan_state,
-            &self.plan_file(source_info),
-            &self.plan_file(target_info),
-        )?;
-        let signals_copied = copy_sidecar_file(
-            options.copy_signals,
-            &self.signals_file(source_info),
-            &self.signals_file(target_info),
-        )?;
-        let usage_copied = copy_sidecar_file(
-            options.copy_usage,
-            &self.usage_file(source_info),
-            &self.usage_file(target_info),
-        )?;
-        if let Some(max_turn) = options.target_prompt_index.map(|i| (i + 1) as u32) {
-            if usage_copied {
-                restamp_copied_usage(
-                    &self.usage_file(target_info),
-                    &target_info.id,
-                    Some(max_turn),
-                )?;
-            }
-            if usage_copied && signals_copied {
-                clip_copied_signals_turns(&self.signals_file(target_info), max_turn)?;
-            }
-        } else if usage_copied {
-            restamp_copied_usage(&self.usage_file(target_info), &target_info.id, None)?;
-        }
-        if usage_copied && !signals_copied {
-            // Resume copies billed history without signals, so the child would start at turn 0 and fold new work into inherited rows
-            seed_signals_turn_from_usage(
-                &self.usage_file(target_info),
-                &self.signals_file(target_info),
-            )?;
-        }
-        let plan_mode_state_copied = copy_sidecar_file(
-            options.copy_plan_mode_state,
-            &self.plan_mode_state_file(source_info),
-            &self.plan_mode_state_file(target_info),
-        )?;
-        let tool_state_copied = copy_sidecar_file(
-            options.copy_tool_state,
-            &self.session_dir(source_info).join("tool_state.json"),
-            &self.session_dir(target_info).join("tool_state.json"),
-        )?;
-        let announcement_state_copied = copy_sidecar_file(
-            options.copy_announcement_state,
-            &self.announcement_state_file(source_info),
-            &self.announcement_state_file(target_info),
-        )?;
-        // A truncating or filtering copy can drop the failure announcement from the child's context.
-        // The copied state still marks it announced, permanently muting it.
-        // End the episodes so still-down servers re-announce, the same rule as after rewind or compaction.
-        if announcement_state_copied
-            && (options.target_prompt_index.is_some() || options.fork_filter)
-        {
-            clear_announced_failure_episodes(&self.announcement_state_file(target_info))?;
-        }
-
-        // Title-refresh watermark: only a managed parent (one with a watermark) passes managed state to the child.
-        // So a fork of a pre-feature session stays unmanaged (frozen) rather than being adopted.
-        // A full fork inherits the parent's checkpoint (keeping the inherited title frozen).
-        if let Some(parent_idx) =
-            crate::session::helpers::session_summary::load_title_refresh_watermark(
-                &self.session_dir(source_info),
-            )
-        {
-            let child_idx = if options.target_prompt_index.is_none() {
-                parent_idx
+        let mut files = vec![
+            (SUMMARY_FILE.to_owned(), summary_bytes),
+            (CHAT_HISTORY_FILE.to_owned(), chat),
+            (UPDATES_FILE.to_owned(), copied_updates.bytes),
+        ];
+        let mut inherit = |name: &str, enabled: bool| {
+            if enabled && let Some(bytes) = view.bytes(name) {
+                files.push((name.to_owned(), bytes.to_owned()));
+                true
             } else {
-                0
-            };
-            crate::session::helpers::session_summary::save_title_refresh_watermark(
-                &self.session_dir(target_info),
-                child_idx,
-            );
+                false
+            }
+        };
+        let plan_copied = inherit(PLAN_FILE, options.copy_plan_state);
+        let plan_mode_state_copied = inherit(PLAN_MODE_FILE, options.copy_plan_mode_state);
+        let tool_state_copied = inherit("tool_state.json", options.copy_tool_state);
+        let max_turn = options
+            .target_prompt_index
+            .map(|index| u32::try_from(index.saturating_add(1)).unwrap_or(u32::MAX));
+        let usage = view.bytes(USAGE_FILE).filter(|_| options.copy_usage);
+        let signals = view.bytes(SIGNALS_FILE).filter(|_| options.copy_signals);
+        let signals_copied = signals.is_some();
+        if let Some(raw) = signals {
+            let mut data = raw.to_vec();
+            if usage.is_some()
+                && let Some(limit) = max_turn
+            {
+                clip_copied_signals_turns(&mut data, limit)?;
+            }
+            files.push((SIGNALS_FILE.to_owned(), data));
         }
-
-        // Copied verbatim: the archive is immutable, so no cwd rewrite.
-        let compaction_segments_copied = if options.copy_compaction_segments {
-            let src_dir = self
-                .session_dir(source_info)
-                .join(xai_compaction_transcript::COMPACTION_DIR);
-            let mut copied = 0usize;
-            if src_dir.is_dir() {
-                let dst_dir = self
-                    .session_dir(target_info)
-                    .join(xai_compaction_transcript::COMPACTION_DIR);
-                std::fs::create_dir_all(&dst_dir)?;
-                for entry in std::fs::read_dir(&src_dir)? {
-                    let entry = entry?;
-                    if entry.file_type()?.is_file() {
-                        std::fs::copy(entry.path(), dst_dir.join(entry.file_name()))?;
-                        copied += 1;
-                    }
+        if let Some(raw) = usage {
+            let mut data = raw.to_vec();
+            restamp_copied_usage(&mut data, &target_info.id, max_turn)?;
+            if !signals_copied && let Some(seed) = seed_signals_turn_from_usage(&data)? {
+                files.push((SIGNALS_FILE.to_owned(), seed));
+            }
+            files.push((USAGE_FILE.to_owned(), data));
+        }
+        let announcement = view
+            .bytes(ANNOUNCEMENT_STATE_FILE)
+            .filter(|_| options.copy_announcement_state);
+        let announcement_state_copied = announcement.is_some();
+        if let Some(raw) = announcement {
+            let mut data = raw.to_vec();
+            if options.target_prompt_index.is_some() || options.fork_filter {
+                clear_announced_failure_episodes(&mut data)?;
+            }
+            files.push((ANNOUNCEMENT_STATE_FILE.to_owned(), data));
+        }
+        // Managed titles stay frozen for a full fork. Truncation reopens refresh.
+        if let Some(parent) = view.bytes(TITLE_REFRESH_WATERMARK_FILE) {
+            let watermark = if options.target_prompt_index.is_some() {
+                b"0".to_vec()
+            } else {
+                parent.to_vec()
+            };
+            files.push((TITLE_REFRESH_WATERMARK_FILE.to_owned(), watermark));
+        }
+        let mut compaction_segments_copied = 0;
+        if options.copy_compaction_segments {
+            for (name, bytes) in view.files() {
+                if Path::new(name).parent()
+                    == Some(Path::new(xai_compaction_transcript::COMPACTION_DIR))
+                {
+                    files.push((name.to_owned(), bytes.to_owned()));
+                    compaction_segments_copied += 1;
                 }
             }
-            copied
-        } else {
-            0
-        };
-
-        let compaction_checkpoints_copied = copy_referenced_checkpoints(
-            &checkpoint_files,
-            &self.session_dir(source_info),
-            &target_dir,
-            &source_info.id,
-        )?;
-
+        }
+        // A reconstructed record can reference a missing or invalid checkpoint.
+        // Look up only canonical checkpoint keys already present in the snapshot.
+        let mut compaction_checkpoints_copied = 0;
+        for key in checkpoint_files {
+            if let Some(id) = key
+                .strip_prefix("compaction_checkpoints/")
+                .and_then(|rest| rest.strip_suffix(".json"))
+                && uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+                && let Some(bytes) = view.bytes(&key)
+            {
+                files.push((key, bytes.to_vec()));
+                compaction_checkpoints_copied += 1;
+            }
+        }
+        let target_dir = self.create_session_dir_owner_only(target_info)?;
+        journal_v2::import(&target_dir, files)?;
         self.persist_fork_status(source_info, target_info, &target_dir, &options);
 
         Ok(CopySessionResult {
@@ -509,7 +441,6 @@ impl JsonlStorageAdapter {
             announcement_state_copied,
             compaction_segments_copied,
             compaction_checkpoints_copied,
-            native_form_latch: child_native_form_latch,
         })
     }
 
@@ -593,13 +524,6 @@ fn fork_summary(
         fork_context_source: options.fork_context_source.clone(),
         fork_parent_prompt_id: options.fork_parent_prompt_id.clone(),
         inherited_prefix_len: counters.inherited_prefix_len,
-        native_form_latch_raw: None,
-        native_form_latch: source.native_form_latch.map(|mut latch| {
-            if options.strip_reasoning {
-                latch.thinking_cut_after_item = None;
-            }
-            latch
-        }),
         hidden: None,
         source_workspace_dir: options.source_workspace_dir.clone(),
         git_root_dir: None,
@@ -653,9 +577,8 @@ fn inherit_for_full_fork(options: &CopySessionOptions, value: Option<String>) ->
 
 /// Remove `announced_failed_servers` from a copied `announcement_state.json`, preserving every other field (including ones this build doesn't know).
 /// A file that doesn't parse is left as copied: the next persist rewrites it.
-fn clear_announced_failure_episodes(path: &Path) -> io::Result<()> {
-    let bytes = std::fs::read(path)?;
-    let Ok(mut state) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+fn clear_announced_failure_episodes(bytes: &mut Vec<u8>) -> io::Result<()> {
+    let Ok(mut state) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return Ok(());
     };
     let Some(fields) = state.as_object_mut() else {
@@ -664,19 +587,12 @@ fn clear_announced_failure_episodes(path: &Path) -> io::Result<()> {
     if fields.remove("announced_failed_servers").is_none() {
         return Ok(());
     }
-    crate::session::storage::write_bytes_atomic(
-        path,
-        &serde_json::to_vec(&state).map_err(invalid_data)?,
-    )
+    *bytes = serde_json::to_vec(&state).map_err(invalid_data)?;
+    Ok(())
 }
 
-fn clip_copied_signals_turns(path: &Path, max_turn: u32) -> io::Result<()> {
-    let data = match std::fs::read(path) {
-        Ok(data) => data,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let Ok(mut signals) = serde_json::from_slice::<crate::session::signals::SessionSignals>(&data)
+fn clip_copied_signals_turns(data: &mut Vec<u8>, max_turn: u32) -> io::Result<()> {
+    let Ok(mut signals) = serde_json::from_slice::<crate::session::signals::SessionSignals>(data)
     else {
         return Ok(());
     };
@@ -689,48 +605,32 @@ fn clip_copied_signals_turns(path: &Path, max_turn: u32) -> io::Result<()> {
     if signals.assistant_message_count > max_turn {
         signals.assistant_message_count = max_turn;
     }
-    crate::session::storage::write_bytes_atomic(
-        path,
-        &serde_json::to_vec(&signals).map_err(invalid_data)?,
-    )
+    *data = serde_json::to_vec(&signals).map_err(invalid_data)?;
+    Ok(())
 }
 
-fn seed_signals_turn_from_usage(usage_path: &Path, signals_path: &Path) -> io::Result<()> {
-    let data = match std::fs::read(usage_path) {
-        Ok(data) => data,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let Ok(file) = serde_json::from_slice::<crate::session::usage_file::SessionUsageFile>(&data)
+fn seed_signals_turn_from_usage(data: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let Ok(file) = serde_json::from_slice::<crate::session::usage_file::SessionUsageFile>(data)
     else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(max_turn) = file.turns.iter().map(|turn| turn.turn_number).max() else {
-        return Ok(());
+        return Ok(None);
     };
     let signals = crate::session::signals::SessionSignals {
         turn_count: max_turn,
         user_message_count: max_turn,
         ..Default::default()
     };
-    crate::session::storage::write_bytes_atomic(
-        signals_path,
-        &serde_json::to_vec(&signals).map_err(invalid_data)?,
-    )
+    Ok(Some(serde_json::to_vec(&signals).map_err(invalid_data)?))
 }
 
 fn restamp_copied_usage(
-    path: &Path,
+    data: &mut Vec<u8>,
     session_id: &acp::SessionId,
     max_turn: Option<u32>,
 ) -> io::Result<()> {
-    let data = match std::fs::read(path) {
-        Ok(data) => data,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let Ok(mut file) =
-        serde_json::from_slice::<crate::session::usage_file::SessionUsageFile>(&data)
+    let Ok(mut file) = serde_json::from_slice::<crate::session::usage_file::SessionUsageFile>(data)
     else {
         return Ok(());
     };
@@ -738,112 +638,8 @@ fn restamp_copied_usage(
     if let Some(max_turn) = max_turn {
         file.retain_turns_through(max_turn);
     }
-    crate::session::storage::write_bytes_atomic(
-        path,
-        &serde_json::to_vec_pretty(&file).map_err(invalid_data)?,
-    )
-}
-
-/// Copy one optional sidecar file (plan, signals, tool state, ...) when enabled and present; reports whether a copy happened.
-/// A sidecar that exists but is not a regular file is skipped with a warning rather than failing the fork.
-fn copy_sidecar_file(enabled: bool, src: &Path, dst: &Path) -> io::Result<bool> {
-    if !enabled {
-        return Ok(false);
-    }
-    if !src.is_file() {
-        if src.exists() {
-            tracing::warn!(
-                path = %src.display(),
-                "sidecar is not a regular file; skipping copy",
-            );
-        }
-        return Ok(false);
-    }
-    std::fs::copy(src, dst)?;
-    Ok(true)
-}
-
-/// Copy the `compaction_checkpoints/{uuid}.json` files referenced by the retained records; returns how many copied.
-/// Records are user-editable data, so only the exact path shape this feature writes may resolve and symlinks are never followed.
-/// Dangling references are skipped rather than failing the fork (otherwise every /rewind in the target session would fail).
-fn copy_referenced_checkpoints(
-    checkpoint_files: &BTreeSet<String>,
-    source_session_dir: &Path,
-    target_dir: &Path,
-    source_id: &acp::SessionId,
-) -> io::Result<usize> {
-    if checkpoint_files.is_empty() {
-        return Ok(0);
-    }
-    // The per-file `symlink_metadata` below only vets the final path component
-    // So the intermediate `compaction_checkpoints` dir must itself be a real directory
-    // A symlinked dir would resolve every matching name outside the session
-    match std::fs::symlink_metadata(source_session_dir.join("compaction_checkpoints")) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(meta) => {
-            tracing::warn!(
-                file_type = ?meta.file_type(),
-                session_id = %source_id,
-                "compaction_checkpoints is not a real directory; skipping checkpoint copy",
-            );
-            return Ok(0);
-        }
-        // Dir gone means every record is dangling; same policy as a missing checkpoint file
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            tracing::warn!(
-                session_id = %source_id,
-                "compaction_checkpoints directory missing; skipping checkpoint copy",
-            );
-            return Ok(0);
-        }
-        Err(error) => return Err(error),
-    }
-    let mut copied = 0usize;
-    for checkpoint_file in checkpoint_files {
-        let relative = Path::new(checkpoint_file);
-        // A doctored record path must not address other session files (e.g. the fork's rewritten updates.jsonl).
-        let well_formed = relative.parent() == Some(Path::new("compaction_checkpoints"))
-            && relative.extension() == Some("json".as_ref());
-        if !well_formed {
-            tracing::warn!(
-                checkpoint_file = %checkpoint_file,
-                session_id = %source_id,
-                "skipping compaction checkpoint with unexpected path during copy",
-            );
-            continue;
-        }
-        let src = source_session_dir.join(relative);
-        match std::fs::symlink_metadata(&src) {
-            Ok(meta) if meta.file_type().is_file() => {}
-            Ok(meta) => {
-                // This feature only ever writes regular files, so don't follow symlinks planted in the source session
-                tracing::warn!(
-                    path = %src.display(),
-                    file_type = ?meta.file_type(),
-                    session_id = %source_id,
-                    "compaction checkpoint source is not a regular file; skipping copy",
-                );
-                continue;
-            }
-            // Already-dangling record (e.g. a chained fork of a broken session): the copy can't invent the file, so don't fail.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                tracing::warn!(
-                    path = %src.display(),
-                    session_id = %source_id,
-                    "compaction checkpoint file missing from source; skipping copy",
-                );
-                continue;
-            }
-            Err(error) => return Err(error),
-        }
-        let dst = target_dir.join(relative);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::copy(&src, &dst)?;
-        copied += 1;
-    }
-    Ok(copied)
+    *data = serde_json::to_vec_pretty(&file).map_err(invalid_data)?;
+    Ok(())
 }
 
 fn invalid_data(error: serde_json::Error) -> io::Error {

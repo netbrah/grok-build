@@ -1519,101 +1519,187 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn switch_gen_reverse_completion_pins_retry_prompt_inventory_and_model() {
-        tokio::task::LocalSet::new().run_until(async {
-            let (gateway, _gateway_rx) = mpsc::unbounded_channel();
-            let (persistence, mut records) = mpsc::unbounded_channel();
-            let actor = Arc::new(super::super::support::create_test_actor(
-                0, 256_000, 85, gateway, persistence,
-            ).await);
-            actor.chat_state_handle.replace_conversation(vec![
-                ConversationItem::system("original\n\n<memory-context>\nfrozen\n</memory-context>"),
-                ConversationItem::user("question"),
-            ]);
-            actor.switches.highest.set(6);
-            actor.switch_direct(row_intent("row-a", "Alpha", 80)).await.unwrap();
-            while records.try_recv().is_ok() {}
-            let epoch = actor.turn_report.epoch();
-            let turn = actor.capture_turn_context(epoch).await.unwrap();
-            let original = &turn.snapshot;
-            assert_eq!(original.head.switch_gen, 7);
-            let (tx, mut rx) = mpsc::unbounded_channel();
-            let (b_tx, b_rx) = oneshot::channel();
-            let (c_tx, mut c_rx) = oneshot::channel();
-            actor.begin_switch(row_intent("row-b", "Beta", 70), Some(b_tx), &tx);
-            actor.begin_switch(row_intent("row-c", "Gamma", 60), Some(c_tx), &tx);
-            assert!(b_rx.await.unwrap().is_err());
-            let mut results = [rx.recv().await.unwrap(), rx.recv().await.unwrap()];
-            results.sort_by_key(|completion| completion.generation);
-            let [b, c] = results;
-            assert_eq!((b.generation, c.generation), (8, 9));
-            actor.complete_switch(c).await.unwrap();
-            assert!(actor.complete_switch(b).await.is_err());
-            assert!(matches!(c_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
-            assert_eq!(actor.current_model_id().await, "row-a");
-            assert_eq!(actor.compaction.threshold_percent.get(), 80);
-            assert!(Arc::ptr_eq(&turn.inventory, &actor.turn_inventory()));
-            assert_eq!(actor.rebuild_spec.session_model_id.read().unwrap().0.as_ref(), "row-a");
-            assert_eq!(actor.agent.borrow().prompt_context().system_prompt_label, "Alpha");
-            assert_eq!(
-                actor.chat_state_handle.patch_api_key(
-                    original.binding.clone(), Some("same-authority-refresh".into()),
-                ).await,
-                Some(true),
-            );
-            let (side, side_items) = actor.capture_turn_history().await.unwrap();
-            assert_eq!(side.head, original.head);
-            assert_eq!(side.binding.config.model, "row-a");
-            assert_eq!(side.binding.credentials.api_key.as_deref(), Some("same-authority-refresh"));
-            assert!(matches!(side_items.first(), Some(ConversationItem::System(system))
-                if system.content.contains("Alpha") && system.content.contains("frozen")));
-            let candidates = || xai_chat_state::NativeToolCandidates::builtins_only(Vec::new())
-                .with_history_entry(xai_chat_state::NativeHistoryEntry::send_only(
-                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
-                )).unwrap();
-            let mut expected = None;
-            for attempt in ["first", "retry"] {
-                let (request, binding, head) = actor.chat_state_handle.build_pinned_conversation(
-                    original, expected, candidates(), None, false, None, "lineage".into(), attempt.into(),
-                ).await.unwrap();
-                assert_eq!(binding.config.model, "row-a");
-                assert_eq!(binding.credentials.api_key.as_deref(), Some("same-authority-refresh"));
-                assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
-                assert!(matches!(request.items.first(), Some(ConversationItem::System(system))
-                    if system.content.contains("Alpha") && system.content.contains("frozen")));
-                expected = Some(head);
-            }
-            actor.chat_state_handle.push_model_output(ConversationItem::assistant("accepted"));
-            assert!(actor.chat_state_handle.build_pinned_conversation(
-                original, expected, candidates(), None, false, None, "lineage".into(), "stale".into(),
-            ).await.is_none());
-            let canonical = serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap();
-            while let Ok(record) = records.try_recv() {
-                assert!(!matches!(record, PersistenceMsg::CurrentModel { .. }));
-            }
-            actor.switches.turn.take();
-            actor.publish_ready_switch().await.unwrap().unwrap();
-            let published = c_rx.await.unwrap().unwrap();
-            assert_eq!(published.model_id.0.as_ref(), "row-c");
-            assert_eq!(published.generation, 9);
-            assert_eq!(published.agent_name, actor.agent.borrow().definition().name);
-            let installed = actor.chat_state_handle.capture_turn_snapshot().await.unwrap();
-            assert_eq!(installed.head.switch_gen, 9);
-            assert_eq!(installed.head.install_generation, original.head.install_generation + 1);
-            assert_eq!(installed.binding.config.model, "row-c");
-            assert_ne!(installed.binding.credentials.api_key.as_deref(), Some("same-authority-refresh"));
-            assert_eq!(actor.agent.borrow().prompt_context().system_prompt_label, "Gamma");
-            assert_eq!(actor.compaction.threshold_percent.get(), 60);
-            assert_eq!(actor.rebuild_spec.session_model_id.read().unwrap().0.as_ref(), "row-c");
-            assert!(installed.system_prompt.unwrap().contains("frozen"));
-            assert_eq!(canonical, serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap());
-            let mut persisted = Vec::new();
-            while let Ok(record) = records.try_recv() {
-                if let PersistenceMsg::CurrentModel { model_id, .. } = record {
-                    persisted.push(model_id.0.to_string());
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (gateway, _gateway_rx) = mpsc::unbounded_channel();
+                let (persistence, mut records) = mpsc::unbounded_channel();
+                let actor = Arc::new(
+                    super::super::support::create_test_actor(0, 256_000, 85, gateway, persistence)
+                        .await,
+                );
+                actor.chat_state_handle.replace_conversation(vec![
+                    ConversationItem::system(
+                        "original\n\n<memory-context>\nfrozen\n</memory-context>",
+                    ),
+                    ConversationItem::user("question"),
+                ]);
+                actor.switches.highest.set(6);
+                actor
+                    .switch_direct(row_intent("row-a", "Alpha", 80))
+                    .await
+                    .unwrap();
+                while records.try_recv().is_ok() {}
+                let epoch = actor.turn_report.epoch();
+                let turn = actor.capture_turn_context(epoch).await.unwrap();
+                let original = &turn.snapshot;
+                assert_eq!(original.head.switch_gen, 7);
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let (b_tx, b_rx) = oneshot::channel();
+                let (c_tx, mut c_rx) = oneshot::channel();
+                actor.begin_switch(row_intent("row-b", "Beta", 70), Some(b_tx), &tx);
+                actor.begin_switch(row_intent("row-c", "Gamma", 60), Some(c_tx), &tx);
+                assert!(b_rx.await.unwrap().is_err());
+                let mut results = [rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+                results.sort_by_key(|completion| completion.generation);
+                let [b, c] = results;
+                assert_eq!((b.generation, c.generation), (8, 9));
+                actor.complete_switch(c).await.unwrap();
+                assert!(actor.complete_switch(b).await.is_err());
+                assert!(matches!(
+                    c_rx.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                assert_eq!(actor.current_model_id().await, "row-a");
+                assert_eq!(actor.compaction.threshold_percent.get(), 80);
+                assert!(Arc::ptr_eq(&turn.inventory, &actor.turn_inventory()));
+                assert_eq!(
+                    actor
+                        .rebuild_spec
+                        .session_model_id
+                        .read()
+                        .unwrap()
+                        .0
+                        .as_ref(),
+                    "row-a"
+                );
+                assert_eq!(
+                    actor.agent.borrow().prompt_context().system_prompt_label,
+                    "Alpha"
+                );
+                assert_eq!(
+                    actor
+                        .chat_state_handle
+                        .patch_api_key(
+                            original.binding.clone(),
+                            Some("same-authority-refresh".into()),
+                        )
+                        .await,
+                    Some(true),
+                );
+                let (side, side_items) = actor.capture_turn_history().await.unwrap();
+                assert_eq!(side.head, original.head);
+                assert_eq!(side.binding.config.model, "row-a");
+                assert_eq!(
+                    side.binding.credentials.api_key.as_deref(),
+                    Some("same-authority-refresh")
+                );
+                assert!(
+                    matches!(side_items.first(), Some(ConversationItem::System(system))
+                if system.content.contains("Alpha") && system.content.contains("frozen"))
+                );
+                let candidates = || xai_chat_state::NativeToolCandidates::builtins_only(Vec::new());
+                let mut expected = None;
+                for attempt in ["first", "retry"] {
+                    let (request, binding, head) = actor
+                        .chat_state_handle
+                        .build_pinned_conversation(
+                            original,
+                            expected,
+                            candidates(),
+                            None,
+                            false,
+                            None,
+                            "lineage".into(),
+                            attempt.into(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(binding.config.model, "row-a");
+                    assert_eq!(
+                        binding.credentials.api_key.as_deref(),
+                        Some("same-authority-refresh")
+                    );
+                    assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
+                    assert!(
+                        matches!(request.items.first(), Some(ConversationItem::System(system))
+                    if system.content.contains("Alpha") && system.content.contains("frozen"))
+                    );
+                    expected = Some(head);
                 }
-            }
-            assert_eq!(persisted, ["row-c"]);
-        }).await;
+                actor
+                    .chat_state_handle
+                    .push_model_output(ConversationItem::assistant("accepted"));
+                assert!(
+                    actor
+                        .chat_state_handle
+                        .build_pinned_conversation(
+                            original,
+                            expected,
+                            candidates(),
+                            None,
+                            false,
+                            None,
+                            "lineage".into(),
+                            "stale".into(),
+                        )
+                        .await
+                        .is_none()
+                );
+                let canonical =
+                    serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap();
+                while let Ok(record) = records.try_recv() {
+                    assert!(!matches!(record, PersistenceMsg::CurrentModel { .. }));
+                }
+                actor.switches.turn.take();
+                actor.publish_ready_switch().await.unwrap().unwrap();
+                let published = c_rx.await.unwrap().unwrap();
+                assert_eq!(published.model_id.0.as_ref(), "row-c");
+                assert_eq!(published.generation, 9);
+                assert_eq!(published.agent_name, actor.agent.borrow().definition().name);
+                let installed = actor
+                    .chat_state_handle
+                    .capture_turn_snapshot()
+                    .await
+                    .unwrap();
+                assert_eq!(installed.head.switch_gen, 9);
+                assert_eq!(
+                    installed.head.install_generation,
+                    original.head.install_generation + 1
+                );
+                assert_eq!(installed.binding.config.model, "row-c");
+                assert_ne!(
+                    installed.binding.credentials.api_key.as_deref(),
+                    Some("same-authority-refresh")
+                );
+                assert_eq!(
+                    actor.agent.borrow().prompt_context().system_prompt_label,
+                    "Gamma"
+                );
+                assert_eq!(actor.compaction.threshold_percent.get(), 60);
+                assert_eq!(
+                    actor
+                        .rebuild_spec
+                        .session_model_id
+                        .read()
+                        .unwrap()
+                        .0
+                        .as_ref(),
+                    "row-c"
+                );
+                assert!(installed.system_prompt.unwrap().contains("frozen"));
+                assert_eq!(
+                    canonical,
+                    serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap()
+                );
+                let mut persisted = Vec::new();
+                while let Ok(record) = records.try_recv() {
+                    if let PersistenceMsg::CurrentModel { model_id, .. } = record {
+                        persisted.push(model_id.0.to_string());
+                    }
+                }
+                assert_eq!(persisted, ["row-c"]);
+            })
+            .await;
     }
 
     #[tokio::test(flavor = "current_thread")]

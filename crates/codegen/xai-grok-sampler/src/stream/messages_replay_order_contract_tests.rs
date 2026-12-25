@@ -10,7 +10,7 @@ use xai_grok_sampling_types::request_validation::validate_and_encode_messages_re
 use xai_grok_sampling_types::{ConversationItem, ConversationRequest, ToolExposure, ToolSpec};
 
 use crate::events::SamplingEvent;
-use crate::stream::messages::stream_messages_tracked;
+use crate::stream::messages::stream_messages;
 use crate::types::RequestId;
 
 const MODEL: &str = "claude-opus-5.5";
@@ -264,12 +264,11 @@ async fn encoded_replay(
             crate::client::parse_messages_stream_event(&frame.data)
         })
         .boxed();
-    let events = stream_messages_tracked(
+    let events = stream_messages(
         frames,
         None,
         RequestId::from("order-contract"),
         Duration::from_secs(1),
-        None,
     )
     .collect::<Vec<_>>()
     .await;
@@ -313,10 +312,6 @@ async fn encoded_replay(
         }
     }
     request.items = items;
-    assert!(
-        request.native_history.is_none() && request.native_bound_preparation.is_none(),
-        "Inactive builder must not be replaced by a Selected test plan"
-    );
     let encoded = validate_and_encode_messages_request(
         &xai_grok_sampling_types::build_messages_request(&request),
     )
@@ -535,19 +530,38 @@ fn captured_regex_search_assembly_and_d2_replay() {
     let provider = fixture["content"].as_array().unwrap();
     let frames = fixture["frames"].as_array().unwrap();
     let rt = runtime();
-    let parsed = frames.iter().map(|frame| {
-        crate::client::parse_messages_stream_event(&frame.to_string())
-    }).collect::<Vec<_>>();
-    let events = rt.block_on(stream_messages_tracked(
-        stream::iter(parsed).boxed(), None, RequestId::from("regex-capture"),
-        Duration::from_secs(1), None,
-    ).collect::<Vec<_>>());
-    let response = events.iter().find_map(|event| match event {
-        SamplingEvent::Completed { response, .. } => Some(response),
-        _ => None,
-    }).expect("captured regex response completes");
-    let discovery = response.items.iter().filter_map(ConversationItem::discovery).collect::<Vec<_>>();
-    assert_eq!(discovery.iter().map(|item| item.raw().clone()).collect::<Vec<_>>(), provider[..2]);
+    let parsed = frames
+        .iter()
+        .map(|frame| crate::client::parse_messages_stream_event(&frame.to_string()))
+        .collect::<Vec<_>>();
+    let events = rt.block_on(
+        stream_messages(
+            stream::iter(parsed).boxed(),
+            None,
+            RequestId::from("regex-capture"),
+            Duration::from_secs(1),
+        )
+        .collect::<Vec<_>>(),
+    );
+    let response = events
+        .iter()
+        .find_map(|event| match event {
+            SamplingEvent::Completed { response, .. } => Some(response),
+            _ => None,
+        })
+        .expect("captured regex response completes");
+    let discovery = response
+        .items
+        .iter()
+        .filter_map(ConversationItem::discovery)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        discovery
+            .iter()
+            .map(|item| item.raw().clone())
+            .collect::<Vec<_>>(),
+        provider[..2]
+    );
     assert_eq!(discovery[0].call_id(), discovery[1].call_id());
     let displays = events.iter().filter_map(|event| match event {
         SamplingEvent::MessagesToolSearchDisplay { item, .. } => Some(item),

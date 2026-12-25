@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use tokio::sync::oneshot;
 use xai_grok_sampling_types::{
     ConversationItem, ConversationRequest, DanglingToolCallReason, SamplingConfig, TokenUsage,
-    ToolSpec, TraceContext, conversation::projection::TargetRoute,
+    ToolSpec, TraceContext,
 };
 
 use crate::types::{
@@ -67,9 +67,7 @@ impl CompactionSnapshot {
     pub fn of(items: &[ConversationItem]) -> Self {
         Self {
             len: items.len(),
-            digest: crate::persistence::native::history_boundary(items)
-                .ok()
-                .map(|boundary| boundary.digest),
+            digest: Self::digest(items),
         }
     }
 
@@ -104,7 +102,7 @@ impl CompactionSnapshot {
         let Some(owner) = image.iter().position(is_call_owner) else {
             return image.len();
         };
-        let ConversationItem::Assistant(assistant) = &image[owner] else {
+        let Some(ConversationItem::Assistant(assistant)) = image.get(owner) else {
             return image.len();
         };
         let sibling_ids: Vec<&str> = assistant.tool_calls.iter().map(|call| call.id.as_ref()).collect();
@@ -126,9 +124,29 @@ impl CompactionSnapshot {
         let Some(digest) = &self.digest else {
             return false;
         };
-        crate::persistence::native::history_boundary(prefix)
-            .ok()
-            .is_some_and(|boundary| &boundary.digest == digest)
+        Self::digest(prefix).as_ref() == Some(digest)
+    }
+
+    /// Check the entire history, including its end, for a guarded rewrite.
+    pub fn matches(&self, items: &[ConversationItem]) -> bool {
+        items.len() == self.len && self.is_prefix_of(items)
+    }
+
+    fn digest(items: &[ConversationItem]) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        struct HashWriter(Sha256);
+        impl std::io::Write for HashWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = HashWriter(Sha256::new());
+        serde_json::to_writer(&mut writer, items).ok()?;
+        Some(format!("{:x}", writer.0.finalize()))
     }
 }
 
@@ -148,37 +166,11 @@ pub enum CompactionInstall {
 
 /// Commands sent to the ChatStateActor via mpsc channel.
 pub enum ChatStateCommand {
-    ProjectNativeSwitchHistory {
-        candidates: crate::NativeToolCandidates, target_model: String, target_pin: Option<String>, route: TargetRoute,
-        reply: oneshot::Sender<Result<Option<crate::persistence::native::NativeProjectionCompletion>, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>>,
-    },
-
-    ReadNativeLoadedAuthority { reply: oneshot::Sender<xai_grok_sampling_types::conversation::native_search_history::NativeLoadedAuthority> },
-    ReconcileNativeHistoryProjection { reply: oneshot::Sender<Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>> },
-    /// Test observation: whether a staged projection is still pending. Production turns do not
-    /// send this.
-    NativeProjectionPending { reply: oneshot::Sender<bool> },
-    /// Conversation items belonging to any live pending Discovery group (and any waiting client
-    /// tool call / tool result tail for those exchanges), in conversation order, so compaction
-    /// never drops pending groups (kp-disc, formal hybrid). Only items before index `before`:
-    /// the compaction's history read length. Items at or after it are the replace's window and
-    /// are carried from there in order (kp-compact-summary), so the retention must not add them
-    /// a second time.
-    LivePendingDiscoveryItems { before: usize, reply: oneshot::Sender<Vec<ConversationItem>> },
-    RegisterNativeHistoryOwner {
-        key: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey,
-        lineage: String,
-        request: String,
-        target: xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain,
-        owner_class: xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner,
-        run_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        reply: oneshot::Sender<Result<crate::NativeHistoryOwnerGuard, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>>,
-    },
-    CommitNativeHistoryProjection {
-        preparation: xai_grok_sampling_types::conversation::native_search_history::NativeBoundPreparation,
-        request: Box<ConversationRequest>,
-        route: xai_grok_sampling_types::conversation::projection::TargetRoute,
-        reply: oneshot::Sender<Result<crate::persistence::native::NativeProjectionCompletion, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>>,
+    /// Pending searches and their client calls and results, in conversation order.
+    /// The compaction window already owns everything at or after `before`.
+    LivePendingDiscoveryItems {
+        before: usize,
+        reply: oneshot::Sender<Vec<ConversationItem>>,
     },
 
     PatchApiKey {
@@ -350,12 +342,10 @@ pub enum ChatStateCommand {
         is_compaction: bool,
     },
 
-    /// Replace conversation history outside compaction through the guarded settle (formal's N1):
-    /// a native compound or the guarded plain replace; memory takes it on the ack.
+    /// Replace history outside compaction after the store accepts the current head.
     ReplaceConversationGuarded { items: Vec<ConversationItem> },
 
-    /// `ReplaceConversationGuarded` that replies once the rewrite settled: `true` only when
-    /// memory took `items` (a wake's deferred spawn install, formal SpawnWake v2 option 3).
+    /// Reply with whether the acknowledged replacement was installed.
     ReplaceConversationGuardedAcked {
         items: Vec<ConversationItem>,
         reply: oneshot::Sender<bool>,
@@ -390,27 +380,6 @@ pub enum ChatStateCommand {
         >,
     },
 
-    /// Persist a URL-scoped strip. In-actor so it serializes with turn pushes.
-    /// Replies with [`crate::StripOutcome`] after the disk ack: `Applied` means backup and rewrite both landed.
-    StripConversationImages {
-        urls: Vec<std::sync::Arc<str>>,
-        reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
-    },
-
-    /// Persist the model-bound history strip (XSWITCH-1, apex-ayl.58): drop every
-    /// `Reasoning` + `BackendToolCall` item. In-actor so it serializes with turn pushes.
-    /// Replies with [`crate::StripOutcome`] after the disk ack: `Applied` means backup and rewrite both landed.
-    StripModelBoundHistory {
-        reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
-    },
-
-    /// Rewrite the stored history from memory and wait for the disk ack.
-    /// `Applied { stripped: 0 }` once the write lands, `WriteFailed { stripped: 0 }`
-    /// otherwise.
-    RewriteHistoryAcked {
-        reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
-    },
-
     /// Atomically align the leading `System` message with `prompt`, persisting inside the actor.
     /// Serializes with turn pushes so a mid-turn reconnect cannot lose updates the way RMW would.
     /// A changed head re-bases `total_tokens`; acceptable because it invalidates the KV prefix anyway.
@@ -419,8 +388,7 @@ pub enum ChatStateCommand {
         reply: oneshot::Sender<bool>,
     },
 
-    /// `ReplaceSystemHead` through the guarded settle (formal's N1); replies after the settle
-    /// whether the head changed.
+    /// Reply with whether the accepted system head changed.
     ReplaceSystemHeadGuarded {
         prompt: String,
         reply: oneshot::Sender<bool>,
@@ -553,118 +521,6 @@ pub enum ChatStateCommand {
     Snapshot {
         reply: oneshot::Sender<ChatStateSnapshot>,
     },
-    BeginNativeCaptureWithIdentity {
-        lineage: String,
-        request: String,
-        turn: u64,
-        inputs: Option<
-            std::sync::Arc<
-                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-            >,
-        >,
-        publication: crate::persistence::native::NativePrimaryPublication,
-        reply: oneshot::Sender<
-            Result<
-                crate::persistence::native::NativeCaptureReply,
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    BeginNativeCapture {
-        lineage: String,
-        request: String,
-        turn: u64,
-        reply: oneshot::Sender<
-            Result<
-                crate::persistence::native::NativeCaptureReply,
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    AdmitQualificationReceipt {
-        request: String,
-        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        receipt: String,
-        reply: oneshot::Sender<
-            Result<
-                (),
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    AdmitProducingOrigin {
-        request: String,
-        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        origin: serde_json::Value,
-        reply: oneshot::Sender<
-            Result<
-                (),
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    AppendNativeEvidence {
-        request: String,
-        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        event: xai_grok_sampling_types::conversation::native_search_history::NativeEvidenceEvent,
-        reply: oneshot::Sender<
-            Result<
-                crate::persistence::native::NativeAppendAck,
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    ResolveNativePrimary {
-        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        decision: crate::persistence::native::NativePrimaryDecision,
-        reply: oneshot::Sender<
-            Result<
-                crate::persistence::native::NativeAppendAck,
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    ReadNativeHistory {
-        reply: oneshot::Sender<
-            Result<
-                crate::persistence::native::NativeRead,
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    /// Read the checkpoint from disk and install it when one is present.
-    /// `Ok(false)` means the read succeeded and disk has no checkpoint.
-    /// Test stimulus: make the in-memory checkpoint disagree with the bytes on disk.
-    /// Production turns do not send this. The durable-stale test does, after a
-    /// preparation is sealed and before commit.
-    DivergeNativeCheckpointFromDisk {
-        reply: oneshot::Sender<bool>,
-    },
-    /// Test stimulus: persist the next native generation on disk and leave the
-    /// in-memory checkpoint, including its authority digest, unchanged.
-    /// Production turns do not send this. The late-ack disk-CAS test does,
-    /// after a preparation is sealed and before commit.
-    LandTimedOutNativeWrite {
-        reply: oneshot::Sender<Result<(), String>>,
-    },
-    /// Test stimulus: mark the in-memory checkpoint as a live handoff that is
-    /// still waiting on `client_id`. Production turns do not send this.
-    SeedNativeWaitingClient {
-        client_id: String,
-        reply: oneshot::Sender<bool>,
-    },
-    ReloadNativeHistoryFromDisk {
-        reply: oneshot::Sender<
-            Result<
-                bool,
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    /// True while a capture lease still holds attempt evidence that has not been
-    /// written into the native checkpoint.
-    NativeSourceUnretained { reply: oneshot::Sender<bool> },
-
     /// Truncate conversation to a target prompt index (for rewind).
     TruncateToPromptIndex {
         target_prompt_index: usize,

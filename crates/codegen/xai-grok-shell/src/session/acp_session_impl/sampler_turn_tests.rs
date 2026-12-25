@@ -1443,7 +1443,7 @@ async fn bound_test_request(
     actor
         .chat_state_handle
         .build_request_with_binding(
-            u8_with_entry(xai_chat_state::NativeToolCandidates::builtins_only(tools)),
+            xai_chat_state::NativeToolCandidates::builtins_only(tools),
             None,
             false,
             None,
@@ -1479,46 +1479,6 @@ pub(super) async fn observe_outer_bound_build(
     request: &xai_grok_sampling_types::ConversationRequest,
     binding: &xai_chat_state::RequestTransportBinding,
 ) {
-    use crate::session::acp_session::native_history_policy_tests::selected_self_reference_tests::{
-        SELECTED_BOUND_DECLARATIONS, SELECTED_CLEAR_REGEX_AFTER_FIRST_BUILD,
-    };
-    let first = SELECTED_BOUND_DECLARATIONS
-        .try_with(|trace| {
-            let mut trace = trace.borrow_mut();
-            let first = trace.is_empty();
-            assert!(trace.len() < 4);
-            let body =
-                serde_json::to_value(xai_grok_sampling_types::build_messages_request(request))
-                    .unwrap();
-            trace.push(
-                body["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|tool| {
-                        let name = tool["name"].as_str()?;
-                        matches!(
-                            name,
-                            "tool_search_tool_bm25"
-                                | "tool_search_tool_regex"
-                                | "DeferredToolPlaceholder"
-                        )
-                        .then(|| name.to_owned())
-                    })
-                    .collect(),
-            );
-            first
-        })
-        .unwrap_or(false);
-    if first
-        && SELECTED_CLEAR_REGEX_AFTER_FIRST_BUILD
-            .try_with(|clear| *clear)
-            .unwrap_or(false)
-    {
-        let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
-        sampling.server_tools = None;
-        actor.chat_state_handle.update_sampling_config(sampling);
-    }
     let next = OUTER_BOUND_TRACE.with(|trace| {
         trace.borrow_mut().as_mut().and_then(|trace| {
             assert!(trace.builds.len() < 4);
@@ -2239,7 +2199,7 @@ async fn native_bound_request(
     actor
         .chat_state_handle
         .build_request_with_binding(
-            u8_with_entry(actor.tool_candidates_for_turn(candidates, None)),
+            actor.tool_candidates_for_turn(candidates, None),
             None,
             false,
             None,
@@ -2274,15 +2234,6 @@ fn assert_native_specs(actual: &[ToolSpec], expected: &[ToolSpec], marker: &str)
         serde_json::to_value(expected).unwrap(),
         "{marker}"
     );
-}
-
-fn messages_expected(mut specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
-    for spec in &mut specs {
-        if spec.name == "search_tool" {
-            spec.parameters = xai_grok_sampling_types::conversation::tool_search_d2_input_schema();
-        }
-    }
-    specs
 }
 
 fn native_selected_mcp(specs: &[ToolSpec]) -> Vec<ToolSpec> {
@@ -2369,7 +2320,7 @@ async fn assert_native_membership(
         .collect();
     assert_native_specs(
         &admitted,
-        &messages_expected(expected),
+        &expected,
         "U3 qualified suffix must preserve lexical order and complete schemas",
     );
 }
@@ -2454,20 +2405,20 @@ async fn candidate_removal_and_reregistration_refresh_snapshot() {
         let row = actor.chat_state_handle.capture_transport_binding().await.unwrap().config;
         let original_selected = original_candidates.clone().select_for_row(&row);
         let expected: Vec<_> = actor.turn_base_tool_specs(&original.for_backend(&row.api_backend).builtin_defs).into_iter().chain(native_selected_mcp(&pair)).collect();
-        assert_native_specs(&original_selected, &messages_expected(expected), "U3 lifecycle starts with the registered qualified schemas");
+        assert_native_specs(&original_selected, &expected, "U3 lifecycle starts with the registered qualified schemas");
         let bridge = actor.agent.borrow().tool_bridge().clone();
         assert!(bridge.unregister_tool_by_name("alpha__lookup"));
         let (removed, _) = actor.prepare_native_tool_candidates_timed().await;
         let removed_candidates = actor.turn_native_tool_candidates(&removed);
         let remaining: Vec<_> = actor.turn_base_tool_specs(&original.for_backend(&row.api_backend).builtin_defs).into_iter().chain(native_selected_mcp(&pair[1..])).collect();
-        assert_native_specs(&removed_candidates.clone().select_for_row(&row), &messages_expected(remaining), "U3 removal must refresh the owned candidate snapshot");
+        assert_native_specs(&removed_candidates.clone().select_for_row(&row), &remaining, "U3 removal must refresh the owned candidate snapshot");
         let replacement = register_native_fixture(actor, "alpha__lookup", ToolNamespace::MCP, "Changed lookup schema",
             serde_json::json!({"type":"object","properties":{"query":{"type":"integer"},"exact":{"type":"boolean"}},"required":["query","exact"],"additionalProperties":false}));
         let (updated, _) = actor.prepare_native_tool_candidates_timed().await;
         let updated_candidates = actor.turn_native_tool_candidates(&updated);
         let changed: Vec<_> = actor.turn_base_tool_specs(&original.for_backend(&row.api_backend).builtin_defs).into_iter()
             .chain(native_selected_mcp(&[replacement, pair[1].clone()])).collect();
-        assert_native_specs(&updated_candidates.clone().select_for_row(&row), &messages_expected(changed), "U3 reregistration must expose the changed schema in lexical order");
+        assert_native_specs(&updated_candidates.clone().select_for_row(&row), &changed, "U3 reregistration must expose the changed schema in lexical order");
         assert_native_specs(&original_candidates.clone().select_for_row(&row), &original_selected, "U3 an old owned candidate snapshot must remain stable");
         let snapshots = observed_native_snapshots();
         assert_eq!(snapshots.len(), 3);
@@ -2576,7 +2527,7 @@ async fn native_tool_forms_follow_bound_row_and_fork_inventory() {
                 binding.config.api_backend = backend.clone();
                 actor.chat_state_handle.install_transport_binding(binding.clone()).await.unwrap();
                 let (request, captured) = actor.chat_state_handle.build_request_with_binding(
-                    u8_with_entry(projection.candidates()), None, false, None,
+                    projection.candidates(), None, false, None,
                     "native-forms".into(), format!("{site}-{backend:?}"),
                 ).await.unwrap();
                 assert_binding_eq(&captured, &binding);
@@ -2589,14 +2540,6 @@ async fn native_tool_forms_follow_bound_row_and_fork_inventory() {
                 assert_native_specs(std::slice::from_ref(actual), std::slice::from_ref(&expected), site);
                 let bundle = projection.bundle.for_backend(&backend);
                 assert!(bundle.has_valid_identity());
-                if site == "primary" {
-                    let inputs = request.native_eligible_inputs.as_ref().expect("the primary retains its native identity envelope");
-                    assert!(inputs.matches_specs(&request.tools));
-                    let identity = inputs.entries().iter().find(|entry| entry.declaration().name == "use_tool").unwrap();
-                    assert_native_specs(std::slice::from_ref(identity.declaration()), std::slice::from_ref(actual), site);
-                } else {
-                    assert!(request.native_eligible_inputs.is_none(), "parent native producer remains staged");
-                }
                 assert!(request.tools.iter().any(|spec| spec.name == "builtin__renamed"));
                 let mut later = captured.clone();
                 later.config.api_backend = if backend == ApiBackend::Messages {
@@ -2949,6 +2892,7 @@ fn assert_child_candidate_membership(
     let mut row = config.clone();
     row.api_backend = ApiBackend::Messages;
     row.supports_search_tool = true;
+    row.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     let actual_admitted = candidates.clone().select_for_row(&row);
     row.api_backend = ApiBackend::Responses;
     let actual_excluded = candidates.clone().select_for_row(&row);
@@ -2979,7 +2923,7 @@ fn assert_child_candidate_membership(
     assert_native_specs(&actual_excluded, excluded, marker);
     row.api_backend = ApiBackend::Messages;
     row.supports_search_tool = false;
-    assert_native_specs(&candidates.select_for_row(&row), excluded, marker);
+    assert_native_specs(&candidates.select_for_row(&row), admitted, marker);
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -3038,6 +2982,7 @@ async fn rebuilt_children_retain_only_surviving_mcp_candidates() {
                 binding.config.base_url = server.url();
                 binding.config.api_backend = ApiBackend::Messages;
                 binding.config.supports_search_tool = flag;
+                binding.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
                 binding.config.max_retries = Some(0);
                 binding.credentials.auth_type = xai_chat_state::AuthType::ApiKey;
                 binding.credentials.api_key = Some("rebuilt-child-fixture-key".into());
@@ -3082,8 +3027,7 @@ async fn rebuilt_children_retain_only_surviving_mcp_candidates() {
                     .into_iter().chain(native_selected_mcp(std::slice::from_ref(&survivor)))
                     .chain([structured.clone()]).collect();
                 let excluded = vec![operator, delimiter, structured.clone()];
-                let expected = if flag { &admitted } else { &excluded };
-                assert_native_specs(&request.tools, expected,
+                assert_native_specs(&request.tools, &admitted,
                     "U4 rebuilt bound build keeps the eligible MCP survivor and exact structured output");
                 assert_eq!(request.search_admission.unwrap().admitted(), flag);
                 assert_eq!(server.messages_request_count(), 1);
@@ -3209,10 +3153,9 @@ async fn definition_display_consumers_remain_builtins_only() {
                     let specs = baseline.actor.turn_base_tool_specs(&expected);
                     assert!(specs.iter().any(|spec| spec.name == "builtin__renamed"
                         && spec.exposure == ToolExposure::Deferred));
-                    assert_eq!(
-                        specs.iter().any(|spec| spec.name == "web_search"),
-                        !backend_search
-                    );
+                    // The captured registry includes the builtin. The display
+                    // filters it only when backend search is active.
+                    assert!(specs.iter().any(|spec| spec.name == "web_search"));
                     let displayed: Vec<_> = expected
                         .into_iter()
                         .filter(|definition| {
@@ -3544,6 +3487,16 @@ fn parent_golden_assert_lifecycle(
     mut expected: serde_json::Value,
 ) {
     let mut actual = value["frozen"].clone();
+    // Compare the old history rows through the v1 reader. Keep wire bodies
+    // byte-exact, including any provider-authored search payload they contain.
+    for field in expected.as_object_mut().unwrap().values_mut() {
+        if let Some(rows) = field.as_array_mut() {
+            for row in rows.iter_mut().filter(|row| row["type"] == "discovery") {
+                let item: ConversationItem = serde_json::from_value(row.take()).unwrap();
+                *row = serde_json::to_value(item).unwrap();
+            }
+        }
+    }
     if let Some(bodies) = actual
         .get_mut("bodies")
         .and_then(serde_json::Value::as_array_mut)
@@ -3560,6 +3513,24 @@ fn parent_golden_assert_lifecycle(
         for body in bodies {
             parent_golden_map_body_identity(body);
         }
+    }
+    if matches!(case, "lifecycle-compaction/remote" | "remote-wire/received") {
+        // The hosted Responses route declares search by type only. Keep
+        // every other byte of the original client declaration fixture.
+        let body = if case == "remote-wire/received" {
+            &mut expected
+        } else {
+            &mut expected["bodies"][0]
+        };
+        let declaration = &mut body["parsed_body"]["tools"][0];
+        assert_eq!(declaration["type"], "tool_search");
+        assert_eq!(declaration["execution"], "client");
+        let old = declaration.to_string();
+        *declaration = serde_json::json!({"type":"tool_search"});
+        let new = declaration.to_string();
+        let raw = body["raw_body"].as_str().unwrap();
+        assert!(raw.contains(&old));
+        body["raw_body"] = raw.replacen(&old, &new, 1).into();
     }
     if matches!(
         case,
@@ -3872,10 +3843,9 @@ async fn parent_golden_fixture(
     }
     let (manager, home) = support::manager_with_entries();
     for model in ["r12-parent", "r12-live"] {
-        manager.insert_test_entry(
-            model,
-            support::entry_with_deferred_tools(model, true, &["z_builtin"]),
-        );
+        let mut entry = support::entry_with_deferred_tools(model, true, &["z_builtin"]);
+        entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+        manager.insert_test_entry(model, entry);
     }
     manager.set_current_model_id(agent_client_protocol::ModelId::new("r12-parent"));
     actor.models_manager = manager;
@@ -3888,6 +3858,7 @@ async fn parent_golden_fixture(
     binding.config.base_url = wire.url.clone();
     binding.config.api_backend = backend;
     binding.config.supports_search_tool = true;
+    binding.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     binding.config.max_retries = Some(0);
     binding.config.max_completion_tokens = Some(512);
     binding.config.extra_headers.clear();
@@ -4507,7 +4478,6 @@ async fn interim_messages_discovery_holds_cleanup_and_refusals() {
             let (snapshot, snapshots) = a4_lifecycle_identity_snapshots(&mut parent).await;
             let bundle = snapshots.into_iter().find(|(state, _)| *state == "valid").unwrap().1;
             assert!(bundle.has_valid_identity());
-            assert!(bundle.native_inputs.is_none());
             assert_eq!(serde_json::to_value(parent.actor.chat_state_handle.get_conversation().await).unwrap(), serde_json::to_value(&parent.history).unwrap());
             let mut fixture = parent_golden_fixture(ApiBackend::Messages).await;
             if registration != "matching" {
@@ -4558,7 +4528,6 @@ async fn interim_messages_discovery_holds_cleanup_and_refusals() {
             expected_tools.retain(|tool| !matches!(tool.name.as_str(), "search_tool" | "use_tool"));
             assert_native_specs(&request.tools, &expected_tools,
                 "fork lifecycle preserves the captured-row parent capabilities");
-            assert!(request.native_bound_preparation.is_none());
             assert_eq!(serde_json::to_value(&fixture.actor.forked_tool_override.as_ref().unwrap().specs).unwrap(), serde_json::to_value(&snapshot).unwrap());
             assert!(fixture.live_wire.exchanges.borrow().is_empty());
             let exchanges = fixture.wire.exchanges.borrow();
@@ -4878,7 +4847,6 @@ fn identity_snapshot_handle(
         ask_user_question_enabled: true,
         non_interactive: false,
         plan_mode: actor.plan_mode.clone(),
-        native_form_latch: actor.native_form_latch.clone(),
         force_compact: actor.compaction.force_compact.clone(),
         permission_handle: xai_grok_workspace::permission::PermissionHandle::allow_all(),
         attribution_callback: None,
@@ -5281,6 +5249,7 @@ async fn a2_projection_fixture(
         &["bridge__invoke", "builtin__renamed"],
     );
     entry.info.model_family = Some(family.into());
+    entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     actor.models_manager.insert_test_entry("a2-bound", entry);
     actor
         .models_manager
@@ -5294,6 +5263,7 @@ async fn a2_projection_fixture(
     binding.config.api_backend = backend.clone();
     binding.config.base_url = wire.url.clone();
     binding.config.supports_search_tool = flag;
+    binding.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     actor
         .chat_state_handle
         .install_transport_binding(binding)
@@ -5310,7 +5280,7 @@ async fn a2_build_projection_request(
     actor
         .chat_state_handle
         .build_request_with_binding(
-            u8_with_entry(projection.candidates()),
+            projection.candidates(),
             None,
             false,
             None,
@@ -5490,23 +5460,6 @@ async fn responses_projection_uses_bound_admission_and_typed_identity() {
             actor.project_bound_bridge_declarations(&mut request, &binding, &projection).unwrap();
             if matches!(inventory, A2Inventory::Mixed) {
                 assert_native_specs(&request.tools[request.tools.len() - 1..], &[child_structured_output_spec()], "NJ22E A-2 final kind-less declaration retained");
-                let inputs = request.native_eligible_inputs.as_ref().unwrap();
-                assert!(inputs.matches_specs(&request.tools), "NJ22E A-2 selected companion matches final declarations");
-                let entry = inputs.entries().iter().find(|entry| entry.position() == request.tools.len() - 1).expect("NJ22E A-2 selected final built-in identity survives");
-                assert_eq!((entry.namespace_kind(), entry.qualified_namespace(), entry.child_name()), (xai_grok_sampling_types::conversation::native_search_history::NativeNamespaceKind::GrokBuild, "grok_build", "StructuredOutput"), "NJ22E A-1 closed built-in namespace");
-                assert_native_specs(std::slice::from_ref(entry.declaration()), &[child_structured_output_spec()], "NJ22E A-1 exact emitted declaration");
-                let schema = xai_grok_sampling_types::conversation::native_search_history::encode_native(&child_structured_output_spec().parameters, xai_grok_sampling_types::conversation::native_search_history::NATIVE_SOURCE_BYTES).unwrap();
-                use sha2::Digest;
-                assert_eq!(entry.schema_bytes(), schema.as_slice(), "NJ22E A-1 full retained schema bytes");
-                assert_eq!(entry.schema_digest(), format!("{:x}", sha2::Sha256::digest(&schema)), "NJ22E A-1 independently computed schema digest");
-                let prefix = original.native_eligible_inputs.as_ref().unwrap();
-                let retained_prefix: Vec<_> = prefix.entries().iter().take(prefix.entries().len() - 1)
-                    .filter(|entry| !eligible || !["bridge__discover", "bridge__invoke"].contains(&entry.declaration().name.as_str())).collect();
-                assert_eq!(inputs.entries().len(), retained_prefix.len() + 1, "NJ22E A-1 one appended identity after bridge projection");
-                for (position, (actual, original)) in inputs.entries().iter().zip(retained_prefix).enumerate() {
-                    assert_eq!((actual.position(), actual.namespace_kind(), actual.qualified_namespace(), actual.child_name(), actual.schema_bytes(), actual.schema_digest()), (position, original.namespace_kind(), original.qualified_namespace(), original.child_name(), original.schema_bytes(), original.schema_digest()), "NJ22E A-1 sent row-selected prefix identity unchanged except removed bridge positions");
-                    assert_native_specs(std::slice::from_ref(actual.declaration()), std::slice::from_ref(original.declaration()), "NJ22E A-1 sent row-selected prefix declaration unchanged");
-                }
             }
             if backend == ApiBackend::ChatCompletions {
                 assert_eq!(native_lowered_body(&request, &backend), native_lowered_body(&original, &backend), "A2 unsupported Chat admission keeps the full parent body");
@@ -5515,12 +5468,16 @@ async fn responses_projection_uses_bound_admission_and_typed_identity() {
                 let after = a2_received_body(actor, &request, &binding, &wire, family).await;
                 if backend == ApiBackend::Responses {
                     let native: Vec<_> = after.parsed_body["tools"].as_array().into_iter().flatten().filter(|tool| tool["type"] == "tool_search").collect();
-                    assert_eq!(native.len(), usize::from(original_admission.is_some_and(xai_grok_sampling_types::SearchAdmission::admitted)), "A2 independent native search survives projection, including bridge-only input: {inventory:?}");
-                    for tool in native { assert_eq!(tool["execution"], "client"); }
+                    let declared = request.tools.iter().any(|tool| tool.exposure == ToolExposure::Deferred);
+                    assert_eq!(native.len(), usize::from(declared), "hosted search follows the surviving deferred declarations: {inventory:?}");
+                    for tool in native { assert_eq!(tool, &serde_json::json!({"type":"tool_search"})); }
                 }
                 let mut expected = before.parsed_body.clone();
                 if eligible {
                     expected["tools"].as_array_mut().unwrap().retain(|tool| !["bridge__discover", "bridge__invoke"].contains(&tool["name"].as_str().unwrap_or_default()));
+                    if matches!(inventory, A2Inventory::BridgeOnly) {
+                        expected.as_object_mut().unwrap().remove("tools");
+                    }
                 }
                 assert_eq!(after.parsed_body["tools"], expected["tools"], "A2 typed Responses declarations: {backend:?} {admission} {inventory:?}");
                 assert_eq!(after.parsed_body, expected, "A2 full body changes only selected typed bridge declarations");
@@ -5537,7 +5494,7 @@ async fn responses_projection_uses_bound_admission_and_typed_identity() {
             if matches!(inventory, A2Inventory::Mixed | A2Inventory::BridgeLess) {
                 for name in ["search_tool", "use_tool", "builtin__renamed"] { assert!(request.tools.iter().any(|spec| spec.name == name)); }
                 let mcp: Vec<_> = request.tools.iter().filter(|spec| ["alpha__lookup", "zeta__fetch"].contains(&spec.name.as_str())).cloned().collect();
-                assert_native_specs(&mcp, &if backend == ApiBackend::Messages && flag { native_selected_mcp(&prepared.mcp_specs) } else { Vec::new() }, "A2 inherited typed MCP selection is unchanged");
+                assert_native_specs(&mcp, &if backend == ApiBackend::Messages { native_selected_mcp(&prepared.mcp_specs) } else { Vec::new() }, "A2 inherited typed MCP selection is unchanged");
             }
             a2_assert_one_bound_build(&mut fixture.events);
         }
@@ -5605,15 +5562,6 @@ async fn messages_server_search_withholds_bridge_identities() {
                     "historical bridge obligations are unchanged"
                 );
                 assert_eq!(request.search_admission, original.search_admission);
-                if flag {
-                    assert!(
-                        request
-                            .native_eligible_inputs
-                            .as_ref()
-                            .unwrap()
-                            .matches_specs(&request.tools)
-                    );
-                }
                 let body = a2_received_body(actor, &request, &binding, &wire, "claude")
                     .await
                     .parsed_body;
@@ -5637,14 +5585,13 @@ async fn messages_server_search_withholds_bridge_identities() {
                     }
                 }
                 for spec in native_selected_mcp(&prepared.mcp_specs) {
-                    let tool = tools.iter().find(|tool| tool["name"] == spec.name);
-                    if flag {
-                        let tool = tool.unwrap();
-                        assert_eq!(tool["input_schema"], spec.parameters);
-                        assert_eq!(tool["defer_loading"], true);
-                    } else {
-                        assert!(tool.is_none());
-                    }
+                    let tool = tools.iter().find(|tool| tool["name"] == spec.name).unwrap();
+                    assert_eq!(tool["input_schema"], spec.parameters);
+                    assert_eq!(
+                        tool.get("defer_loading")
+                            .and_then(serde_json::Value::as_bool),
+                        flag.then_some(true)
+                    );
                 }
             }
         })
@@ -5680,7 +5627,11 @@ async fn a2_parent_bridge_snapshots() -> (super::ToolSpecBundle, super::ToolSpec
     let (manager, _home) = support::manager_with_entries();
     manager.insert_test_entry(
         "a2-parent",
-        support::entry_with_deferred_tools("a2-parent", true, &["bridge__invoke"]),
+        support::entry_with_deferred_tools(
+            "a2-parent",
+            true,
+            &["bridge__invoke", "builtin__ordinary"],
+        ),
     );
     manager.set_current_model_id(agent_client_protocol::ModelId::new("a2-parent"));
     actor.models_manager = manager;
@@ -5735,10 +5686,10 @@ async fn a2_build_fork_request(
     actor
         .chat_state_handle
         .build_request_with_binding(
-            u8_with_entry(actor.tool_candidates_for_turn(
+            actor.tool_candidates_for_turn(
                 projection.candidates(),
                 Some(child_structured_output_spec().parameters),
-            )),
+            ),
             None,
             false,
             None,
@@ -5778,12 +5729,7 @@ async fn responses_fork_projection_uses_parent_provenance() {
             child.startup_hints.is_subagent = true;
             child.forked_tool_override = Some(snapshot.clone());
             let mut projection = super::BridgeDeclarationProjection::fork(child.forked_tool_override.as_ref().unwrap().clone());
-            let candidate_row = child.chat_state_handle.get_sampling_config().await.unwrap(); let absent_without = projection.candidates().select_with_identity(&candidate_row).1.is_none();
-            assert!(absent_without, "NJ22E A-4 valid-registration fork has no companion without built-in: {registration}");
             projection.append_structured_output(child_structured_output_spec().parameters);
-            let absent_with = projection.candidates().select_with_identity(&candidate_row).1.is_none();
-            println!("NJ22E_FAC_BASE_STATE {}", serde_json::json!({"loop":"valid-registration", "registration":registration, "backend":"Responses", "flag":true, "companion_absent_without":absent_without, "companion_absent_with":absent_with}));
-            assert!(absent_with, "NJ22E A-4 valid-registration fork has no companion with built-in: {registration}");
             assert!(projection.mcp_membership.is_empty());
             let (mut request, binding) = a2_build_fork_request(child, &projection).await;
             let mut original_specs = parent_specs.clone();
@@ -5829,12 +5775,7 @@ async fn responses_fork_projection_uses_parent_provenance() {
                 child.forked_tool_override = Some(invalid.clone());
                 parent_golden_register(child, "child__lookup", ToolNamespace::MCP, ToolKind::Other);
                 let mut projection = super::BridgeDeclarationProjection::fork(child.forked_tool_override.as_ref().unwrap().clone());
-                let candidate_row = child.chat_state_handle.get_sampling_config().await.unwrap(); let absent_without = projection.candidates().select_with_identity(&candidate_row).1.is_none();
-                assert!(absent_without, "NJ22E A-4 invalid-state fork has no companion without built-in: {state} {backend:?} {flag}");
                 projection.append_structured_output(child_structured_output_spec().parameters);
-                let absent_with = projection.candidates().select_with_identity(&candidate_row).1.is_none();
-                println!("NJ22E_FAC_BASE_STATE {}", serde_json::json!({"loop":"invalid-state", "state":state, "backend":format!("{backend:?}"), "flag":flag, "companion_absent_without":absent_without, "companion_absent_with":absent_with}));
-                assert!(absent_with, "NJ22E A-4 invalid-state fork has no companion with built-in: {state} {backend:?} {flag}");
                 let (mut request, binding) = a2_build_fork_request(child, &projection).await;
                 let original = request.clone();
                 let result = child.project_bound_bridge_declarations(&mut request, &binding, &projection);
@@ -5940,19 +5881,6 @@ async fn a3_sampler_for_surface(
     receiver
 }
 
-fn a3_flat_mcp() -> impl Iterator<Item = ToolSpec> {
-    [
-        ("alpha__lookup", "Look up one exact query", native_alpha_schema()),
-        ("zeta__fetch", "Fetch one URL with an optional limit", native_zeta_schema()),
-    ].into_iter().map(|(name, description, parameters)| ToolSpec {
-        name: name.into(),
-        description: Some(description.into()),
-        exposure: ToolExposure::Deferred,
-        namespace: None,
-        parameters,
-    })
-}
-
 async fn a3_main_surface(rebuilt: bool) {
     let mut fixture = a3_main_fixture(rebuilt).await;
     let actor = std::sync::Arc::get_mut(&mut fixture.actor).unwrap();
@@ -6053,7 +5981,6 @@ async fn a3_main_surface(rebuilt: bool) {
     );
     let mut original = request.clone();
     original.hosted_tools = fixture.actor.hosted_tools_for_turn();
-    original.tools.extend(a3_flat_mcp());
     let baseline = a2_received_body(&fixture.actor, &original, binding, &fixture.wire, "xai").await;
     let mut expected = baseline.parsed_body;
     expected["tools"].as_array_mut().unwrap().retain(|tool| {
@@ -6126,12 +6053,6 @@ async fn a3_unprojected_wire(
 ) -> serde_json::Value {
     let mut original = original.clone();
     original.hosted_tools = actor.hosted_tools_for_turn();
-    if binding.config.api_backend == ApiBackend::Responses
-        && original.search_admission.is_some_and(xai_grok_sampling_types::SearchAdmission::admitted)
-        && !original.mcp_namespace_defer_eligible()
-    {
-        original.tools.extend(a3_flat_mcp());
-    }
     let client = xai_grok_sampler::SamplingClient::new(
         actor.turn_sampler_config_from_binding(binding).await,
     )
@@ -6503,7 +6424,7 @@ async fn a3_bound_auth_resubmit() {
             let error = outcome.err().expect("foreign install invalidates the bound retry");
             assert_eq!(
                 crate::sampling::error::error_code_from_data(&error),
-                Some("native_history_build_refused"),
+                Some("request_build_refused"),
                 "{error}"
             );
             assert_eq!(builds.len(), 1);
@@ -6711,7 +6632,13 @@ async fn a3_post_compaction_build() {
     next.config.base_url = fixture.live_wire.url.clone();
     next.config.api_backend = ApiBackend::Responses;
     next.config.supports_search_tool = true;
-    let mut entry = support::entry_with_deferred_tools("r12-live", true, &["bridge__invoke"]);
+    // A retained deferred function keeps the search declaration alive
+    // after projection removes the bridge.
+    let mut entry = support::entry_with_deferred_tools(
+        "r12-live",
+        true,
+        &["bridge__invoke", "builtin__renamed"],
+    );
     entry.info.model_family = Some("xai".into());
     actor.models_manager.insert_test_entry("r12-live", entry);
     actor
@@ -6762,8 +6689,7 @@ async fn a3_post_compaction_build() {
     assert!(builds[0].0.search_admission.unwrap().admitted());
     assert_eq!(fixture.live_wire.exchanges.borrow().len(), 1);
     let sent = fixture.live_wire.exchanges.borrow()[0].parsed_body.clone();
-    let mut original = builds[0].0.clone();
-    original.tools.extend(a3_flat_mcp());
+    let original = builds[0].0.clone();
     let baseline = a2_received_body(
         &fixture.actor,
         &original,
@@ -6978,8 +6904,6 @@ async fn a4_lifecycle_companion_scenarios() {
                 &expected_selected,
                 "A4 fork uses only the captured-row parent companion's capabilities",
             );
-            assert!(bundle.native_inputs.is_none());
-            assert!(request.native_bound_preparation.is_none());
             assert_eq!(
                 serde_json::to_value(&fixture.actor.forked_tool_override.as_ref().unwrap().specs)
                     .unwrap(),
@@ -7181,6 +7105,27 @@ struct A5Fixture {
 }
 
 async fn a5_fixture(backend: ApiBackend, admitted: bool, rebuilt: bool) -> A5Fixture {
+    a5_fixture_for_mode(
+        backend,
+        admitted,
+        rebuilt,
+        xai_grok_sampling_types::ToolSearchMode::Server,
+    )
+    .await
+}
+
+async fn a5_client_fixture(admitted: bool, rebuilt: bool) -> A5Fixture {
+    let mode =
+        xai_grok_sampling_types::ToolSearchMode::from_legacy_flag(admitted, ApiBackend::Responses);
+    a5_fixture_for_mode(ApiBackend::Responses, admitted, rebuilt, mode).await
+}
+
+async fn a5_fixture_for_mode(
+    backend: ApiBackend,
+    admitted: bool,
+    rebuilt: bool,
+    mode: xai_grok_sampling_types::ToolSearchMode,
+) -> A5Fixture {
     let server = xai_grok_test_support::MockInferenceServer::start_with_models(vec![
         xai_grok_test_support::MockModelEntry::new("r12-parent"),
     ])
@@ -7189,6 +7134,7 @@ async fn a5_fixture(backend: ApiBackend, admitted: bool, rebuilt: bool) -> A5Fix
     let mut parent = parent_golden_fixture(backend.clone()).await;
     parent.binding.config.base_url = server.url();
     parent.binding.config.supports_search_tool = admitted;
+    parent.binding.config.tool_search = mode;
     let actor = std::sync::Arc::get_mut(&mut parent.actor).unwrap();
     support::approve_permission_prompts(actor);
     actor.max_retries = 0;
@@ -7198,6 +7144,7 @@ async fn a5_fixture(backend: ApiBackend, admitted: bool, rebuilt: bool) -> A5Fix
     let mut entry = support::entry_with_deferred_tools("r12-parent", admitted, &[]);
     entry.info.model_family = Some("codex".into());
     entry.info.api_backend = backend;
+    entry.info.tool_search = mode;
     actor.models_manager.insert_test_entry("r12-parent", entry);
     actor
         .chat_state_handle
@@ -7279,9 +7226,18 @@ async fn a5_assert_answer(fixture: &A5Fixture, id: &str, tools: Vec<serde_json::
     assert_eq!(
         answers[0]["tools"],
         serde_json::json!(tools),
-        "A5 recovered metadata precedes the committed answer"
+        "the committed answer must use the request's pinned registry"
     );
     let requests = fixture.server.requests();
+    // The local model lacks the Tier 1 Responses wire. Its client route
+    // projects each accepted search as one ordinary function pair.
+    let portable = fixture.parent.binding.config.tool_search
+        != xai_grok_sampling_types::ToolSearchMode::Server;
+    let (call_type, output_type) = if portable {
+        ("function_call", "function_call_output")
+    } else {
+        ("tool_search_call", "tool_search_output")
+    };
     let following = requests
         .iter()
         .filter_map(|r| r.body.as_ref())
@@ -7289,19 +7245,19 @@ async fn a5_assert_answer(fixture: &A5Fixture, id: &str, tools: Vec<serde_json::
             body["input"].as_array().is_some_and(|input| {
                 input
                     .iter()
-                    .any(|i| i["type"] == "tool_search_output" && i["call_id"] == id)
+                    .any(|i| i["type"] == output_type && i["call_id"] == id)
             })
         })
         .expect("A5 committed answer is present before continuation");
     let input = following["input"].as_array().unwrap();
     let call = input
         .iter()
-        .position(|i| i["type"] == "tool_search_call" && i["call_id"] == id)
+        .position(|i| i["type"] == call_type && i["call_id"] == id)
         .unwrap();
     let outputs: Vec<_> = input
         .iter()
         .enumerate()
-        .filter(|(_, i)| i["type"] == "tool_search_output" && i["call_id"] == id)
+        .filter(|(_, i)| i["type"] == output_type && i["call_id"] == id)
         .collect();
     assert_eq!(
         outputs.len(),
@@ -7309,23 +7265,33 @@ async fn a5_assert_answer(fixture: &A5Fixture, id: &str, tools: Vec<serde_json::
         "A5 continuation never duplicates an answer"
     );
     assert!(call < outputs[0].0);
-    assert_eq!(outputs[0].1["tools"], serde_json::json!(tools));
+    if portable {
+        assert_eq!(input[call]["name"], "search_tool");
+        let summary = if tools.is_empty() {
+            "No matching tools."
+        } else {
+            "shipping__lookup_eta shipping ETA lookup by order ID"
+        };
+        assert_eq!(outputs[0].1["output"], summary);
+    } else {
+        assert_eq!(outputs[0].1["tools"], serde_json::json!(tools));
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn responses_native_auth_recovery_precedes_committed_answer() {
-    const NAME: &str = "session::acp_session::sampler_turn::tests::responses_native_auth_recovery_precedes_committed_answer";
+async fn responses_native_auth_uses_the_pinned_search_registry() {
+    const NAME: &str = "session::acp_session::sampler_turn::tests::responses_native_auth_uses_the_pinned_search_registry";
     if parent_golden_isolated(NAME) {
         return;
     }
     tokio::task::LocalSet::new().run_until(async {
         for rebuilt in [false, true] {
-            let fixture = a5_fixture(ApiBackend::Responses, true, rebuilt).await;
+            let fixture = a5_client_fixture(true, rebuilt).await;
             let trace = a5_trace_recovery(true);
             fixture.server.enqueue_response("/v1/responses", a5_response(vec![a5_native_call("a5-first")], false));
             a5_run_turn(&fixture, &mut Default::default()).await;
-            a5_assert_answer(&fixture, "a5-first", vec![a5_shipping_definition(true)]).await;
-            assert_eq!(trace.0.borrow().entries, 1, "A5 first eligible lookup has one recovery opportunity");
+            a5_assert_answer(&fixture, "a5-first", vec![a5_shipping_definition(false)]).await;
+            assert_eq!(trace.0.borrow().entries, 0, "client lookup must use the pinned registry");
             assert_eq!(fixture.server.requests().len(), 2);
         }
         {
@@ -7334,7 +7300,7 @@ async fn responses_native_auth_recovery_precedes_committed_answer() {
             let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             trace.0.borrow_mut().gate = Some((entered_tx, release_rx));
-            fixture.server.enqueue_response("/v1/responses", a5_response(vec![a5_native_call("a5-held")], false));
+            fixture.server.enqueue_response("/v1/responses", a5_response(vec![a5_native_call("a5-held"), a5_bridge_call("a5-held-bridge")], false));
             let mut sampling = Default::default();
             let turn = a5_run_turn(&fixture, &mut sampling);
             tokio::pin!(turn);
@@ -7344,35 +7310,37 @@ async fn responses_native_auth_recovery_precedes_committed_answer() {
             }
             assert_eq!(trace.0.borrow().consumed, vec![true], "A5 opportunity is consumed before the recovery await");
             assert_eq!(fixture.server.requests().len(), 1, "A5 no continuation while recovery is pending");
-            assert!(a5_answers(&fixture.parent.actor, "a5-held").await.is_empty());
+            // The hosted row has no deferred shipping definition. Its pair
+            // is already committed when the bridge starts auth recovery.
+            assert_eq!(a5_answers(&fixture.parent.actor, "a5-held").await[0]["tools"], serde_json::json!([]));
             assert!(fixture.parent.actor.chat_state_handle.get_conversation().await.iter().any(|i| matches!(i, ConversationItem::Discovery { item } if item.call_id() == Some("a5-held"))));
             release_tx.send(()).unwrap();
             turn.await;
-            a5_assert_answer(&fixture, "a5-held", vec![a5_shipping_definition(true)]).await;
+            a5_assert_answer(&fixture, "a5-held", vec![]).await;
         }
         for recover in [false, true] {
-            let fixture = a5_fixture(ApiBackend::Responses, true, false).await;
+            let fixture = a5_client_fixture(true, false).await;
             let trace = a5_trace_recovery(recover);
             fixture.server.enqueue_response("/v1/responses", a5_response((0..6).map(|n| a5_native_call(&format!("a5-budget-{n}"))).collect(), false));
             a5_run_turn(&fixture, &mut Default::default()).await;
             for n in 0..6 {
-                a5_assert_answer(&fixture, &format!("a5-budget-{n}"), if n < 4 { vec![a5_shipping_definition(recover)] } else { vec![] }).await;
+                a5_assert_answer(&fixture, &format!("a5-budget-{n}"), if n < 4 { vec![a5_shipping_definition(false)] } else { vec![] }).await;
             }
-            assert_eq!(trace.0.borrow().entries, 1, "A5 failed or successful sweep is never repeated for later searches");
-            assert_eq!(fixture.parent.actor.mcp_state.lock().await.auth_required.contains("shipping"), !recover);
+            assert_eq!(trace.0.borrow().entries, 0, "client lookups do not consume the bridge recovery opportunity");
+            assert!(fixture.parent.actor.mcp_state.lock().await.auth_required.contains("shipping"));
         }
         {
-            let fixture = a5_fixture(ApiBackend::Responses, true, false).await;
+            let fixture = a5_client_fixture(true, false).await;
             let trace = a5_trace_recovery(true);
-            let answer = serde_json::json!({"type":"tool_search_output", "id":"tso_a5-provider", "call_id":"a5-provider", "execution":"client", "status":"completed", "tools":[a5_shipping_definition(false)]});
+            let answer = serde_json::json!({"type":"tool_search_output", "id":"tso_a5-provider", "call_id":"a5-provider", "execution":"client", "status":"completed", "tools":[a5_shipping_definition(true)]});
             fixture.server.enqueue_response("/v1/responses", a5_response(vec![a5_native_call("a5-provider"), answer], false));
             a5_run_turn(&fixture, &mut Default::default()).await;
-            assert_eq!(a5_answers(&fixture.parent.actor, "a5-provider").await.len(), 1, "A5 provider answer is not duplicated");
+            a5_assert_answer(&fixture, "a5-provider", vec![a5_shipping_definition(false)]).await;
             assert_eq!(trace.0.borrow().entries, 0, "A5 provider-answered calls do not trigger recovery");
-            assert_eq!(fixture.server.requests().len(), 1);
+            assert_eq!(fixture.server.requests().len(), 2);
         }
         {
-            let fixture = a5_fixture(ApiBackend::Responses, false, false).await;
+            let fixture = a5_client_fixture(false, false).await;
             let trace = a5_trace_recovery(true);
             let _outer = super::SessionActor::a3_trace_outer(None);
             fixture.server.enqueue_response("/v1/responses", a5_response((0..4).map(|n| a5_native_call(&format!("a5-unadmitted-{n}"))).collect(), false));
@@ -7416,7 +7384,7 @@ async fn a5_shared_order(bridge_first: bool, rebuilt: bool, recover: bool) {
         1,
         "A5 bridge/native recovery is shared once per logical turn"
     );
-    a5_assert_answer(&fixture, "a5-shared", vec![a5_shipping_definition(recover)]).await;
+    a5_assert_answer(&fixture, "a5-shared", vec![]).await;
     assert_eq!(
         trace.0.borrow().native_calls_at_entry,
         vec![usize::from(!bridge_first)],
@@ -7431,7 +7399,7 @@ async fn a5_shared_order(bridge_first: bool, rebuilt: bool, recover: bool) {
         ));
     fixture.server.enqueue_response(
         "/v1/responses",
-        a5_response(vec![a5_native_call("a5-reentry")], false),
+        a5_response(vec![a5_bridge_call("a5-reentry")], false),
     );
     a5_run_turn(&fixture, &mut sampling).await;
     assert_eq!(
@@ -7446,7 +7414,7 @@ async fn a5_shared_order(bridge_first: bool, rebuilt: bool, recover: bool) {
         .push_user_message(ConversationItem::user("A genuine next logical turn."));
     fixture.server.enqueue_response(
         "/v1/responses",
-        a5_response(vec![a5_native_call("a5-next-turn")], false),
+        a5_response(vec![a5_bridge_call("a5-next-turn")], false),
     );
     a5_run_turn(&fixture, &mut Default::default()).await;
     assert_eq!(
@@ -7547,8 +7515,8 @@ async fn a5_bound_recovery_row_flip(
         assert_eq!(answers.len(), 1);
         assert_eq!(
             answers[0]["tools"],
-            serde_json::json!([a5_shipping_definition(true)]),
-            "A5 bound Responses lookup recovers despite a live Messages install"
+            serde_json::json!([]),
+            "the pinned hosted row cannot import a tool from a later binding"
         );
     }
     let builds = super::SessionActor::a3_take_outer_builds();
@@ -7593,7 +7561,13 @@ async fn a5_retry_budget(kind: &str) {
     }
     fixture.server.enqueue_response(
         "/v1/responses",
-        a5_response(vec![a5_native_call("a5-retry-first")], kind == "length"),
+        a5_response(
+            vec![
+                a5_native_call("a5-retry-first"),
+                a5_bridge_call("a5-first-bridge"),
+            ],
+            kind == "length",
+        ),
     );
     if kind == "auth" || kind == "429" {
         fixture.server.enqueue_response(
@@ -7606,7 +7580,13 @@ async fn a5_retry_budget(kind: &str) {
     }
     fixture.server.enqueue_response(
         "/v1/responses",
-        a5_response(vec![a5_native_call("a5-retry-second")], false),
+        a5_response(
+            vec![
+                a5_native_call("a5-retry-second"),
+                a5_bridge_call("a5-second-bridge"),
+            ],
+            false,
+        ),
     );
     if kind == "429" {
         tokio::time::pause();
@@ -7620,18 +7600,8 @@ async fn a5_retry_budget(kind: &str) {
         1,
         "A5 auth, paced 429 and Length retries cannot reset recovery: {kind}"
     );
-    a5_assert_answer(
-        &fixture,
-        "a5-retry-first",
-        vec![a5_shipping_definition(false)],
-    )
-    .await;
-    a5_assert_answer(
-        &fixture,
-        "a5-retry-second",
-        vec![a5_shipping_definition(false)],
-    )
-    .await;
+    a5_assert_answer(&fixture, "a5-retry-first", vec![]).await;
+    a5_assert_answer(&fixture, "a5-retry-second", vec![]).await;
     let builds = super::SessionActor::a3_take_outer_builds();
     assert_eq!(
         builds.len(),
@@ -7862,9 +7832,6 @@ async fn a6_bound_fixture(
     expected
         .tools
         .retain(|t| !["bridge__discover", "bridge__invoke"].contains(&t.name.as_str()));
-    if surface != BoundProjectionSurface::Fork {
-        expected.tools.extend(a3_flat_mcp());
-    }
     assert_eq!(summary.retained_functions, expected.tools.len());
     assert_eq!(summary.removed_functions, summary.selected_functions.saturating_sub(expected.tools.len()));
     assert_eq!(
@@ -8404,1954 +8371,6 @@ async fn equal_cutover_requests_keep_equal_prefix_bytes() {
     }).await;
 }
 
-struct U3IdentitySession {
-    actor: std::sync::Arc<super::SessionActor>,
-    persistence: crate::session::persistence::PersistenceHandle,
-    directory: tempfile::TempDir,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-    fail_native_generation: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    failed_native_generations: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    _models: tempfile::TempDir,
-}
-
-impl Drop for U3IdentitySession {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
-}
-
-impl U3IdentitySession {
-    async fn new(server: &xai_grok_test_support::MockInferenceServer) -> Self {
-        use crate::session::persistence::PersistenceMsg;
-        let directory = tempfile::tempdir().unwrap();
-        let config = xai_grok_sampler::SamplerConfig {
-            base_url: server.url(),
-            model: "u3-identity".into(),
-            api_key: Some("u3-loopback-fixture".into()),
-            api_backend: ApiBackend::Messages,
-            max_completion_tokens: Some(4096),
-            max_retries: Some(0),
-            ..Default::default()
-        };
-        let info = crate::session::info::Info {
-            id: agent_client_protocol::SessionId::new(format!(
-                "u3-identity-{}",
-                directory.path().file_name().unwrap().to_string_lossy()
-            )),
-            cwd: directory.path().to_string_lossy().into_owned(),
-        };
-        let persistence = crate::session::persistence::new_with_explicit_dir(
-            &info,
-            directory.path().to_path_buf(),
-            agent_client_protocol::ModelId::new("u3-identity"),
-            xai_grok_sampler::SamplingClient::new(config.clone()).unwrap(),
-            "u3-identity".into(),
-            crate::session::persistence::ExplicitSessionOpen::New {
-                identity: None,
-                next_trace_turn: None,
-            },
-        )
-        .await
-        .unwrap();
-        let disk_tx = persistence.tx.clone();
-        let fail_native_generation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let failed_native_generations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let fail_generation = fail_native_generation.clone();
-        let failure_count = failed_native_generations.clone();
-        let transaction_lock = directory.path().join("native_history/transaction.lock");
-        let (persistence_tx, mut persistence_rx) = tokio::sync::mpsc::unbounded_channel();
-        let persistence_task = tokio::task::spawn_local(async move {
-            use std::sync::atomic::Ordering;
-            while let Some(message) = persistence_rx.recv().await {
-                match message {
-                    PersistenceMsg::PersistNativeGenerationAndAck { write, respond_to }
-                        if fail_generation.load(Ordering::SeqCst) =>
-                    {
-                        let (flush_to, flushed) = tokio::sync::oneshot::channel();
-                        disk_tx
-                            .send(PersistenceMsg::FlushAndAck {
-                                respond_to: flush_to,
-                            })
-                            .unwrap();
-                        flushed.await.unwrap().unwrap();
-                        let lock = std::fs::OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .open(&transaction_lock)
-                            .unwrap();
-                        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
-                        let (native_to, native_result) = tokio::sync::oneshot::channel();
-                        disk_tx
-                            .send(PersistenceMsg::PersistNativeGenerationAndAck {
-                                write,
-                                respond_to: native_to,
-                            })
-                            .unwrap();
-                        let result = native_result.await;
-                        fs2::FileExt::unlock(&lock).unwrap();
-                        let result = result.unwrap();
-                        assert!(matches!(
-                                &result,
-                                Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate)
-                            ), "U3 held native lock must refuse the real native write");
-                        failure_count.fetch_add(1, Ordering::SeqCst);
-                        eprintln!("U3_NATIVE_LOCK_REFUSAL {result:?}");
-                        let _ = respond_to.send(result);
-                    }
-                    message => disk_tx.send(message).unwrap(),
-                }
-            }
-        });
-        let persistence =
-            crate::session::persistence::PersistenceHandle::from_sender_for_test(persistence_tx);
-
-        let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel();
-        support::drain_gateway(gateway_rx);
-        let (mut actor, _) = support::create_test_actor_with_chat_persistence(
-            0,
-            256_000,
-            85,
-            gateway_tx,
-            persistence.tx.clone(),
-            Box::new(
-                crate::session::chat_persistence::ChannelChatPersistence::new(
-                    persistence.tx.clone(),
-                ),
-            ),
-        )
-        .await;
-        actor.session_info = info;
-        actor.max_retries = 0;
-        actor.attach_non_interactive.set(true);
-        actor.memory.flush_config.enabled = false;
-        actor.memory.dream_config.enabled = false;
-        actor.memory.save_on_end = false;
-        let (manager, models) = support::manager_with_entries();
-        let mut entry = support::entry_with_search_flag("u3-identity", true);
-        entry.info.api_backend = ApiBackend::Messages;
-        entry.api_base_url = Some(server.url());
-        entry.api_key = Some("u3-loopback-fixture".into());
-        manager.insert_test_entry("u3-identity", entry);
-        manager.set_current_model_id(agent_client_protocol::ModelId::new("u3-identity"));
-        actor.models_manager = manager;
-        let mut binding = actor
-            .chat_state_handle
-            .capture_transport_binding()
-            .await
-            .unwrap();
-        binding.config.base_url = server.url();
-        binding.config.model = "u3-identity".into();
-        binding.config.api_backend = ApiBackend::Messages;
-        binding.config.supports_search_tool = true;
-        binding.config.max_completion_tokens = Some(4096);
-        binding.config.max_retries = Some(0);
-        binding.credentials.api_key = Some("u3-loopback-fixture".into());
-        binding.credentials.auth_type = xai_chat_state::AuthType::ApiKey;
-        actor
-            .chat_state_handle
-            .install_transport_binding(binding)
-            .await
-            .unwrap();
-        let (sampler_tx, mut sampler_rx) = tokio::sync::mpsc::unbounded_channel();
-        actor.sampler_handle = xai_grok_sampler::SamplerActor::spawn(
-            config,
-            xai_grok_sampler::RetryPolicy {
-                max_retries: 0,
-                ..Default::default()
-            },
-            sampler_tx,
-        );
-        let actor = std::sync::Arc::new(actor);
-        let drainer = actor.clone();
-        let sampler_task = tokio::task::spawn_local(async move {
-            while let Some(event) = sampler_rx.recv().await {
-                drainer.handle_sampling_event(event).await;
-            }
-        });
-        let (respond_to, receiver) = tokio::sync::oneshot::channel();
-        persistence
-            .tx
-            .send(PersistenceMsg::FlushAndAck { respond_to })
-            .unwrap();
-        receiver.await.unwrap().unwrap();
-        Self {
-            actor,
-            persistence,
-            directory,
-            tasks: vec![sampler_task, persistence_task],
-            fail_native_generation,
-            failed_native_generations,
-            _models: models,
-        }
-    }
-
-    async fn primary(&self, request: &str) {
-        use crate::session::persistence::PersistenceMsg;
-        self.actor
-            .chat_state_handle
-            .push_user_message_and_ack(ConversationItem::user("find both registered tools"))
-            .await;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            self.actor.process_conversation_turn_with_recovery(
-                request,
-                None,
-                None,
-                None,
-                &mut super::super::length_salvage::LengthSalvage::new(None),
-                &mut Default::default(),
-            ),
-        )
-        .await
-        .expect("U3 real primary deadline")
-        .expect("U3 real primary completes");
-        self.actor.chat_state_handle.get_conversation().await;
-        let (respond_to, receiver) = tokio::sync::oneshot::channel();
-        self.persistence
-            .tx
-            .send(PersistenceMsg::FlushAndAck { respond_to })
-            .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(30), receiver)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-}
-
-fn u3_identity_frames(names: &[&str]) -> xai_grok_test_support::ScriptedResponse {
-    use serde_json::json;
-    // Distinct provider turns must not reuse a live discovery join.
-    let call_id = format!("srvtoolu_u3_{}", uuid::Uuid::new_v4().simple());
-    let references: Vec<_> = names
-        .iter()
-        .map(|name| json!({"type":"tool_reference","tool_name":name}))
-        .collect();
-    let frames = vec![
-        json!({"type":"message_start","message":{"id":"msg_u3","type":"message","role":"assistant","model":"u3-identity","content":[],"stop_reason":null,"usage":{"input_tokens":11,"output_tokens":0}}}),
-        json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":call_id,"name":"tool_search_tool_regex","input":{}}}),
-        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"lookup\"}"}}),
-        json!({"type":"content_block_stop","index":0}),
-        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_search_tool_result","tool_use_id":call_id,"content":{"type":"tool_search_tool_search_result","tool_references":references}}}),
-        json!({"type":"content_block_stop","index":1}),
-        json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":"Both tools found."}}),
-        json!({"type":"content_block_stop","index":2}),
-        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":11,"output_tokens":7}}),
-        json!({"type":"message_stop"}),
-    ];
-    xai_grok_test_support::ScriptedResponse::sse(
-        frames
-            .into_iter()
-            .map(|frame| xai_grok_test_support::SseEvent::data(frame.to_string()))
-            .collect(),
-    )
-}
-
-fn u3_disk_value(directory: &std::path::Path, reference: &serde_json::Value) -> serde_json::Value {
-    use sha2::{Digest, Sha256};
-    let digest = reference["digest"].as_str().unwrap();
-    assert_eq!(digest.len(), 64);
-    assert!(
-        digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    );
-    let raw = std::fs::read(
-        directory
-            .join("native_history/blobs")
-            .join(format!("{digest}.json")),
-    )
-    .unwrap();
-    assert_eq!(raw.len() as u64, reference["byte_len"].as_u64().unwrap());
-    assert_eq!(format!("{:x}", Sha256::digest(&raw)), digest);
-    serde_json::from_slice(&raw).unwrap()
-}
-
-const MSS_U3_LEGACY_LINEAGE: &str = "mss-u3-legacy-read";
-
-fn mss_u3_legacy_predecessor(
-    schema: u32,
-    inputs: &xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-) -> xai_chat_state::persistence::native::NativeCheckpoint {
-    use xai_chat_state::persistence::native::NativeCheckpoint;
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    let raw = [
-        serde_json::json!({"type":"server_tool_use","id":"srvtoolu_u3","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
-        serde_json::json!({"type":"tool_search_tool_result","tool_use_id":"srvtoolu_u3","content":{"type":"tool_search_tool_search_result","tool_references":[
-            {"type":"tool_reference","tool_name":"alpha__lookup"},{"type":"tool_reference","tool_name":"zeta__fetch"}]}}),
-        serde_json::json!({"type":"text","text":"Both tools found."}),
-    ];
-    let attempt = NativeAttemptEvidence {
-        attempt: 1,
-        admitted: true,
-        response_started: true,
-        provider_response_id: Some(serde_json::json!("msg_u3")),
-        source_stop_reason: Some("end_turn".into()),
-        stream_complete: true,
-        status: NativeResponseStatus::Accepted,
-        blocks: raw
-            .into_iter()
-            .enumerate()
-            .map(|(index, raw)| NativeCapturedBlock {
-                wire_index: index as u32,
-                arrival_ordinal: index as u64,
-                raw: raw.to_string(),
-                partial_json: None,
-                state: NativeBlockState::ClosedFaithful,
-            })
-            .collect(),
-        usage: std::collections::BTreeMap::from([
-            ("input_tokens".into(), serde_json::json!(11)),
-            ("output_tokens".into(), serde_json::json!(7)),
-        ]),
-        messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
-        latency_ms: Some(1),
-        http_dispatches: 1,
-        observed_bytes: 100,
-        failed_block: None,
-        view_roles: vec![None, None, None],
-        view_digests: Vec::new(),
-    };
-    let lease = NativeCaptureLease::issue(
-        MSS_U3_LEGACY_LINEAGE.into(),
-        "mss-u3-frozen".into(),
-        1,
-        1,
-        NATIVE_SOURCE_BYTES,
-    );
-    match schema {
-        1 => NativeCheckpoint::append(None, &lease, &[std::sync::Arc::new(attempt)], &[]).unwrap(),
-        2 => NativeCheckpoint::append_with_identity(
-            None,
-            &lease,
-            &[std::sync::Arc::new(attempt)],
-            &[],
-            Some(inputs),
-        )
-        .unwrap(),
-        _ => unreachable!(),
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn native_identity_companion_comes_from_single_typed_snapshot() {
-    use crate::session::storage::StorageAdapter;
-    use serde_json::json;
-    tokio::task::LocalSet::new().run_until(async {
-        let server = xai_grok_test_support::MockInferenceServer::start().await.unwrap();
-        server.enqueue_response("/v1/messages", u3_identity_frames(&["alpha__lookup", "zeta__fetch"]));
-        let session = U3IdentitySession::new(&server).await;
-        let schemas = [
-            json!({"type":"object","description":"Lookup schema retained verbatim","properties":{"query":{"type":"string","default":"account","description":"Exact query"}},"required":["query"],"additionalProperties":false}),
-            json!({"type":"object","properties":{"url":{"type":"string"},"limit":{"type":"integer","default":7}},"required":["url"],"additionalProperties":false}),
-        ];
-        register_native_fixture(&session.actor, "alpha__lookup", ToolNamespace::MCP, "Typed lookup declaration", schemas[0].clone());
-        register_native_fixture(&session.actor, "zeta__fetch", ToolNamespace::MCP, "Typed fetch declaration", schemas[1].clone());
-        let _trace = trace_native_snapshots(None);
-        let _outer = super::SessionActor::a3_trace_outer(None);
-        session.primary("u3-primary").await;
-        assert_eq!(observed_native_snapshots().len(), 1, "U3 uses one typed preparation snapshot");
-        let builds = super::SessionActor::a3_take_outer_builds();
-        assert_eq!(builds.len(), 1, "U3 builds the submitted request once");
-        assert_eq!(server.messages_request_count(), 1);
-        let requests = server.requests();
-        let body = requests.iter().find(|request| request.path == "/v1/messages").unwrap().body.as_ref().unwrap();
-        for (name, schema) in ["alpha__lookup", "zeta__fetch"].into_iter().zip(&schemas) {
-            let tool = body["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == name).unwrap();
-            assert_eq!(tool["input_schema"], *schema);
-            assert_eq!(tool["defer_loading"], true);
-        }
-        let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(session.directory.path().to_path_buf());
-        let full = adapter.load_session(&session.actor.session_info).await.unwrap();
-        let light = adapter.load_session_without_updates(&session.actor.session_info).await.unwrap();
-        assert_eq!(serde_json::to_value(&full.chat_history).unwrap(), serde_json::to_value(&light.chat_history).unwrap());
-        let read = adapter.read_native_history(&session.actor.session_info).await.unwrap().checkpoint.expect("U3 typed identities must reach a real acknowledged checkpoint");
-        read.matches_history(&full.chat_history).unwrap();
-        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(session.directory.path().join("native_history/current.json")).unwrap()).unwrap();
-        let source = u3_disk_value(session.directory.path(), &record["source"]);
-        let ledger = u3_disk_value(session.directory.path(), &record["ledger"]);
-        assert_eq!(source["responses"].as_array().unwrap().len(), 1);
-        assert_eq!(source["ordered_blocks"].as_array().unwrap().len(), 3);
-        assert_eq!(ledger["usage"][0]["observed"]["output_tokens"], 7);
-        assert_eq!(source["eligible_snapshots"].as_array().unwrap().len(), 2, "U3 typed producer identities must reach the actual persisted source");
-        assert_eq!(record["schema_version"], 3);
-        assert_eq!(record["reader_floor"], 3);
-        let links = source["eligible_member_links"].as_array().expect("A1 required source relation");
-        assert_eq!(links.len(), 2);
-        assert_eq!(ledger["eligible_member_accounting"].as_array().unwrap().len(), 2);
-        use xai_grok_sampling_types::conversation::native_search_history::*;
-        let original = u3_reload(&session).await;
-        u3_assert_backed(&original, 0, NativeNamespaceKind::Mcp, "alpha", "lookup", &schemas[0]);
-        u3_assert_backed(&original, 1, NativeNamespaceKind::Mcp, "zeta", "fetch", &schemas[1]);
-        assert_eq!(original.eligible_members().unwrap().iter().map(|link| link.source.submember).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
-        u3_deterministic_payload(builds[0].0.native_eligible_inputs.as_deref().unwrap());
-        u3_authority_mismatch(&session).await;
-        u3_wrong_member_reader_fixture(&session, builds[0].0.native_eligible_inputs.as_deref().unwrap()).await;
-        let bridge = session.actor.agent.borrow().tool_bridge().clone();
-        assert!(bridge.unregister_tool_by_name("alpha__lookup"));
-        assert!(bridge.unregister_tool_by_name("zeta__fetch"));
-        register_native_fixture(&session.actor, "zeta__fetch", ToolNamespace::MCP, "Typed fetch declaration", schemas[1].clone());
-        register_native_fixture(&session.actor, "alpha__lookup", ToolNamespace::MCP, "Typed lookup declaration", schemas[0].clone());
-        server.enqueue_response("/v1/messages", u3_identity_frames(&["zeta__fetch", "alpha__lookup", "alpha__lookup"]));
-        session.primary("u3-reregistered").await;
-        let reordered = u3_reload(&session).await;
-        u3_assert_backed(&reordered, 2, NativeNamespaceKind::Mcp, "zeta", "fetch", &schemas[1]);
-        u3_assert_backed(&reordered, 3, NativeNamespaceKind::Mcp, "alpha", "lookup", &schemas[0]);
-        u3_assert_backed(&reordered, 4, NativeNamespaceKind::Mcp, "alpha", "lookup", &schemas[0]);
-        assert_eq!(reordered.eligible_members().unwrap()[3].identity, reordered.eligible_members().unwrap()[4].identity);
-        assert_ne!(reordered.eligible_members().unwrap()[3].source, reordered.eligible_members().unwrap()[4].source);
-        for reference in &original.source.eligible_snapshots { assert_eq!(reordered.blobs[&reference.digest], original.blobs[&reference.digest]); }
-        assert!(bridge.unregister_tool_by_name("zeta__fetch"));
-        server.enqueue_response("/v1/messages", u3_identity_frames(&["alpha__lookup", "zeta__fetch"]));
-        session.primary("u3-removed-second").await;
-        let removed = u3_reload(&session).await;
-        u3_assert_backed(&removed, 5, NativeNamespaceKind::Mcp, "alpha", "lookup", &schemas[0]);
-        assert!(matches!(removed.eligible_members().unwrap()[6].identity, NativeEligibleMemberIdentity::Unavailable { reason: NativeUnavailable::UnknownIdentity }));
-        let mut changed_schema = schemas[1].clone();
-        changed_schema["properties"]["limit"]["default"] = json!(8);
-        changed_schema["description"] = json!("Changed schema and declaration");
-        register_native_fixture(&session.actor, "zeta__fetch", ToolNamespace::MCP, "Changed declaration", changed_schema.clone());
-        server.enqueue_response("/v1/messages", u3_identity_frames(&["zeta__fetch"]));
-        session.primary("u3-changed-schema").await;
-        let changed = u3_reload(&session).await;
-        u3_assert_backed(&changed, 7, NativeNamespaceKind::Mcp, "zeta", "fetch", &changed_schema);
-        u3_assert_backed(&changed, 1, NativeNamespaceKind::Mcp, "zeta", "fetch", &schemas[1]);
-        assert!(bridge.unregister_tool_by_name("zeta__fetch"));
-        register_native_fixture(&session.actor, "zeta__fetch", ToolNamespace::GrokBuild, "Typed fetch declaration", schemas[1].clone());
-        server.enqueue_response("/v1/messages", u3_identity_frames(&["zeta__fetch"]));
-        session.primary("u3-namespace-collision").await;
-        let collision = u3_reload(&session).await;
-        u3_assert_backed(&collision, 8, NativeNamespaceKind::GrokBuild, "grok_build", "zeta__fetch", &schemas[1]);
-        assert_eq!(observed_native_snapshots().len(), 5, "one typed snapshot per real primary");
-        assert_eq!(super::SessionActor::a3_take_outer_builds().len(), 4);
-        for source in [&reordered, &removed, &changed, &collision] {
-            assert_eq!(&source.source.ordered_blocks[..3], original.source.ordered_blocks.as_slice());
-            assert_eq!(source.ledger.usage[0], original.ledger.usage[0]);
-        }
-        let empty_server = xai_grok_test_support::MockInferenceServer::start().await.unwrap();
-        let empty = U3IdentitySession::new(&empty_server).await;
-        register_native_fixture(&empty.actor, "alpha__lookup", ToolNamespace::MCP, "Typed lookup declaration", schemas[0].clone());
-        let mut binding = empty.actor.chat_state_handle.capture_transport_binding().await.unwrap();
-        binding.config.supports_search_tool = false;
-        empty.actor.chat_state_handle.install_transport_binding(binding).await.unwrap();
-        empty_server.enqueue_response("/v1/messages", u3_identity_frames(&[]));
-        empty.primary("u3-empty-selection").await;
-        let selected_empty = u3_reload(&empty).await;
-        assert_eq!(selected_empty.record.schema_version, 3, "R4 a nonempty registry snapshot retains a checked empty selection");
-        assert!(selected_empty.eligible_members().unwrap().is_empty());
-        assert!(selected_empty.source.eligible_snapshots.is_empty());
-        let empty_builds = super::SessionActor::a3_take_outer_builds();
-        let empty_request = &empty_builds.last().unwrap().0;
-        assert!(empty_request.tools.is_empty());
-        assert!(empty_request.native_eligible_inputs.as_ref().unwrap().entries().is_empty());
-        for fail_migration in [false, true] {
-            let server = xai_grok_test_support::MockInferenceServer::start().await.unwrap();
-            let migration = U3IdentitySession::new(&server).await;
-            server.enqueue_response("/v1/messages", u3_identity_frames(&["alpha__lookup", "zeta__fetch"]));
-            migration.primary("u3-legacy-primary").await;
-            let legacy = u3_reload(&migration).await;
-            assert_eq!((legacy.record.schema_version, legacy.record.policy_revision, legacy.record.reader_floor, legacy.record.limits_revision), (3, 1, 3, 2));
-            assert!(legacy.eligible_members().unwrap().iter().all(|link| matches!(link.identity, NativeEligibleMemberIdentity::Unavailable { reason: NativeUnavailable::UnknownIdentity })));
-            register_native_fixture(&migration.actor, "alpha__lookup", ToolNamespace::MCP, "Typed lookup declaration", schemas[0].clone());
-            register_native_fixture(&migration.actor, "zeta__fetch", ToolNamespace::MCP, "Typed fetch declaration", schemas[1].clone());
-            migration
-                .fail_native_generation
-                .store(fail_migration, std::sync::atomic::Ordering::SeqCst);
-            server.enqueue_response("/v1/messages", u3_identity_frames(&["alpha__lookup", "zeta__fetch"]));
-            migration.primary("u3-typed-successor").await;
-            migration
-                .fail_native_generation
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            let migrated = u3_reload(&migration).await;
-            if fail_migration {
-                assert!(
-                    migration
-                        .failed_native_generations
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                        > 0,
-                    "U3 migration failure must observe a real native-lock refusal"
-                );
-                assert_eq!(migrated.bytes, legacy.bytes, "failed real migration acknowledgement retains the old generation");
-                assert_eq!(migrated.source, legacy.source);
-            } else {
-                assert_eq!((migrated.record.schema_version, migrated.record.policy_revision, migrated.record.reader_floor, migrated.record.limits_revision), (3, 1, 3, 2));
-                assert_eq!(&migrated.source.ordered_blocks[..3], legacy.source.ordered_blocks.as_slice());
-                assert_eq!(&migrated.ledger.accounting[..3], legacy.ledger.accounting.as_slice());
-                assert_eq!(migrated.ledger.usage[0], legacy.ledger.usage[0]);
-                let (NativeMessagesMetadataState::Revision3 { messages_response_metadata: current },
-                    NativeMessagesMetadataState::Revision3 { messages_response_metadata: previous }) =
-                    (&migrated.messages_metadata, &legacy.messages_metadata) else { panic!("MSS_U3_T3H_REQUIRED_METADATA"); };
-                assert!(current.starts_with(previous), "MSS_U3_T3H_METADATA_PREFIX");
-                assert!(migrated.eligible_members().unwrap()[..2].iter().all(|link| matches!(link.identity, NativeEligibleMemberIdentity::Unavailable { reason: NativeUnavailable::UnknownIdentity })));
-                u3_assert_backed(&migrated, 2, NativeNamespaceKind::Mcp, "alpha", "lookup", &schemas[0]);
-                u3_assert_backed(&migrated, 3, NativeNamespaceKind::Mcp, "zeta", "fetch", &schemas[1]);
-            }
-            assert_eq!(server.messages_request_count(), 2, "native migration does not replay ordinary inference");
-        }
-
-        let legacy_inputs = builds[0].0.native_eligible_inputs.as_deref().unwrap();
-        for schema in [1, 2] {
-            let frozen = mss_u3_legacy_predecessor(schema, legacy_inputs);
-            let rebuilt = mss_u3_legacy_predecessor(schema, legacy_inputs);
-            assert_eq!(frozen.bytes, rebuilt.bytes);
-            assert_eq!(frozen.blobs, rebuilt.blobs);
-            let pin = (frozen.bytes.len(), xai_chat_state::persistence::native::digest(&frozen.bytes));
-            assert_eq!(pin, (rebuilt.bytes.len(), xai_chat_state::persistence::native::digest(&rebuilt.bytes)));
-            println!("{}", json!({"MSS_U3_LEGACY_FIXTURE_PIN":true,"schema":schema,"bytes":pin.0,"sha256":pin.1}));
-            let expected_links = frozen.eligible_members().unwrap();
-            let scratch = tempfile::tempdir().unwrap();
-            let info = crate::session::info::Info { id: agent_client_protocol::SessionId::new(MSS_U3_LEGACY_LINEAGE), cwd: scratch.path().to_string_lossy().into_owned() };
-            let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(scratch.path().to_path_buf());
-            adapter.init_session(&info, agent_client_protocol::ModelId::new("u3-identity")).await.unwrap();
-            adapter.append_chat_message(&info, &ConversationItem::user("find both registered tools")).await.unwrap();
-            adapter.persist_native_generation_and_ack(&info, xai_chat_state::persistence::native::NativeWrite {
-                previous_generation: 0, transaction: "mss-u3-legacy-read".into(), checkpoint: std::sync::Arc::new(frozen.clone()),
-            }).await.unwrap();
-            let full = adapter.load_session(&info).await.unwrap();
-            let light = adapter.load_session_without_updates(&info).await.unwrap();
-            assert_eq!(serde_json::to_value(&full.chat_history).unwrap(), serde_json::to_value(&light.chat_history).unwrap());
-            assert_eq!(full.chat_history.len(), 1);
-            let read = adapter.read_native_history(&info).await.unwrap().checkpoint.unwrap();
-            read.matches_history(&full.chat_history).unwrap();
-            assert_eq!(read.bytes, frozen.bytes);
-            assert_eq!(read.bytes.as_ref(), std::fs::read(scratch.path().join("native_history/current.json")).unwrap());
-            let authority: serde_json::Value = serde_json::from_slice(&std::fs::read(scratch.path().join("native_history/authority.json")).unwrap()).unwrap();
-            assert_eq!(authority["schema_version"], schema);
-            assert_eq!(authority["high_water"], read.record.high_water);
-            let expected = if schema == 1 { (1,1,1,1) } else { (2,1,2,1) };
-            assert_eq!((read.record.schema_version,read.record.policy_revision,read.record.reader_floor,read.record.limits_revision), expected);
-            if schema == 1 {
-                assert!(read.eligible_members().unwrap().iter().all(|link| matches!(link.identity,
-                    NativeEligibleMemberIdentity::Unavailable { reason: NativeUnavailable::UnknownIdentity })));
-            } else { assert_eq!(read.eligible_members().unwrap(), expected_links); }
-            assert!(matches!(read.messages_metadata, NativeMessagesMetadataState::LegacyUnrecorded));
-        }
-        super::SessionActor::a3_take_outer_builds();
-        for unknown_block in [false, true] {
-            let server = xai_grok_test_support::MockInferenceServer::start().await.unwrap();
-            let partial = U3IdentitySession::new(&server).await;
-            register_native_fixture(&partial.actor, "alpha__lookup", ToolNamespace::MCP, "Typed lookup declaration", schemas[0].clone());
-            register_native_fixture(&partial.actor, "zeta__fetch", ToolNamespace::MCP, "Typed fetch declaration", schemas[1].clone());
-            let mut scripted = u3_identity_frames(&["alpha__lookup", "zeta__fetch"]);
-            let xai_grok_test_support::scripted::ScriptedBody::Sse(events) = &mut scripted.body else { unreachable!() };
-            let at = events.len() - 2;
-            if unknown_block {
-                events.insert(at, xai_grok_test_support::SseEvent::data(json!({"type":"content_block_start","index":3,"content_block":{"type":"future_block","payload":"bounded unknown"}}).to_string()));
-                events.insert(at + 1, xai_grok_test_support::SseEvent::data(json!({"type":"content_block_stop","index":3}).to_string()));
-            } else {
-                events.insert(at, xai_grok_test_support::SseEvent::data(json!({"type":"future_event","payload":"bounded unknown"}).to_string()));
-            }
-            server.enqueue_response("/v1/messages", scripted);
-            partial.actor.chat_state_handle.push_user_message_and_ack(
-                ConversationItem::user("find both registered tools")).await;
-            let outcome = tokio::time::timeout(std::time::Duration::from_secs(60),
-                partial.actor.process_conversation_turn_with_recovery("u3-typed-partial", None, None, None,
-                    &mut super::super::length_salvage::LengthSalvage::new(None), &mut Default::default()))
-                .await.expect("U3 real primary deadline");
-            assert!(outcome.is_err(), "AM14 T3H strict unknown shape cannot complete");
-            let error = outcome.as_ref().err().unwrap();
-            assert!(error.data.as_ref().and_then(serde_json::Value::as_str)
-                .is_some_and(|data| data.starts_with("serialization error: ")),
-                "AM14 T3H exact Serialization data prefix");
-            partial.actor.chat_state_handle.get_conversation().await;
-            let (respond_to, receiver) = tokio::sync::oneshot::channel();
-            partial.persistence.tx.send(crate::session::persistence::PersistenceMsg::FlushAndAck { respond_to }).unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(30), receiver).await.unwrap().unwrap().unwrap();
-            let checkpoint = u3_reload(&partial).await;
-            assert_eq!(checkpoint.source.responses[0].status, NativeResponseStatus::PartialTerminal(NativeUnavailable::Failed));
-            assert!(checkpoint.active.view_links.is_empty(), "typed partial source never becomes an accepted view");
-            assert_eq!(checkpoint.ledger.usage[0].observed["output_tokens"], 0);
-            u3_assert_backed(&checkpoint, 0, NativeNamespaceKind::Mcp, "alpha", "lookup", &schemas[0]);
-            u3_assert_backed(&checkpoint, 1, NativeNamespaceKind::Mcp, "zeta", "fetch", &schemas[1]);
-            assert_eq!(super::SessionActor::a3_take_outer_builds().len(), 1);
-        }
-        u3_bridge_identity_surfaces().await;
-    }).await;
-}
-
-async fn u3_reload(
-    session: &U3IdentitySession,
-) -> xai_chat_state::persistence::native::NativeCheckpoint {
-    use crate::session::storage::StorageAdapter;
-    let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
-        session.directory.path().to_path_buf(),
-    );
-    let full = adapter
-        .load_session(&session.actor.session_info)
-        .await
-        .unwrap();
-    let light = adapter
-        .load_session_without_updates(&session.actor.session_info)
-        .await
-        .unwrap();
-    assert_eq!(
-        serde_json::to_value(&full.chat_history).unwrap(),
-        serde_json::to_value(&light.chat_history).unwrap()
-    );
-    let checkpoint = adapter
-        .read_native_history(&session.actor.session_info)
-        .await
-        .unwrap()
-        .checkpoint
-        .expect("U3 typed identities must reach a real acknowledged checkpoint");
-    checkpoint.matches_history(&full.chat_history).unwrap();
-    assert_eq!(
-        checkpoint.bytes.as_ref(),
-        std::fs::read(session.directory.path().join("native_history/current.json")).unwrap()
-    );
-    let authority: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(
-            session
-                .directory
-                .path()
-                .join("native_history/authority.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        authority["schema_version"],
-        checkpoint.record.schema_version
-    );
-    assert_eq!(authority["high_water"], checkpoint.record.high_water);
-    (*checkpoint).clone()
-}
-
-fn u3_assert_backed(
-    checkpoint: &xai_chat_state::persistence::native::NativeCheckpoint,
-    index: usize,
-    kind: xai_grok_sampling_types::conversation::native_search_history::NativeNamespaceKind,
-    namespace: &str,
-    child: &str,
-    expected_schema: &serde_json::Value,
-) {
-    use sha2::{Digest, Sha256};
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    let links = checkpoint.eligible_members().unwrap();
-    let link = &links[index];
-    let NativeEligibleMemberIdentity::Backed { eligible_ref } = &link.identity else {
-        panic!("every selected reference must retain its own typed identity at {index}");
-    };
-    let bytes = &checkpoint.blobs[&eligible_ref.digest];
-    assert_eq!(bytes.len() as u64, eligible_ref.byte_len);
-    assert_eq!(format!("{:x}", Sha256::digest(bytes)), eligible_ref.digest);
-    let snapshot: NativeEligibleSnapshot = serde_json::from_slice(bytes).unwrap();
-    assert_eq!(
-        (
-            snapshot.version,
-            snapshot.namespace_kind,
-            snapshot.qualified_namespace.as_str(),
-            snapshot.child_name.as_str()
-        ),
-        (1, kind, namespace, child)
-    );
-    let schema_bytes = serde_json::to_vec(expected_schema).unwrap();
-    assert_eq!(
-        checkpoint.blobs[&snapshot.schema.digest].as_ref(),
-        schema_bytes
-    );
-    assert_eq!(
-        snapshot.schema.digest,
-        format!("{:x}", Sha256::digest(&schema_bytes))
-    );
-    assert_eq!(snapshot.schema.kind, "eligible_schema");
-    assert_eq!(snapshot.schema.byte_len, schema_bytes.len() as u64);
-    let parent = &checkpoint.source.ordered_blocks[link.source.occurrence as usize];
-    let mut coordinate = parent.coordinates.clone();
-    coordinate.submember = link.source.submember;
-    assert_eq!(link.source, coordinate);
-    let binding = checkpoint
-        .source
-        .producing_bindings
-        .iter()
-        .find(|binding| binding.request == parent.coordinates.producing_binding)
-        .unwrap();
-    assert_eq!(snapshot.binding, binding.origin_ref);
-    assert_eq!(
-        binding.origin["status"], "Unknown",
-        "typed eligibility is not domain readiness"
-    );
-    let NativeIdentityExtension::Revision2 {
-        eligible_member_accounting,
-        ..
-    } = &checkpoint.identity
-    else {
-        panic!("A1 requires witnesses");
-    };
-    let witness = &eligible_member_accounting[index];
-    assert_eq!(witness.source, coordinate);
-    assert_eq!(
-        witness.source_digest,
-        checkpoint
-            .ledger
-            .accounting
-            .iter()
-            .find(|entry| entry.source == parent.coordinates)
-            .unwrap()
-            .source_digest
-    );
-    assert!(checkpoint.source.eligible_snapshots.contains(eligible_ref));
-}
-
-fn u3_deterministic_payload(
-    inputs: &xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-) {
-    use serde_json::json;
-    use xai_chat_state::persistence::native::NativeCheckpoint;
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    let raws = [
-        json!({"type":"server_tool_use","id":"srvtoolu_u3","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
-        json!({"type":"tool_search_tool_result","tool_use_id":"srvtoolu_u3","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"alpha__lookup"},{"type":"tool_reference","tool_name":"zeta__fetch"}]}}),
-    ];
-    let attempt = NativeAttemptEvidence {
-        attempt: 1,
-        admitted: true,
-        response_started: true,
-        provider_response_id: Some(json!("msg_u3")),
-        source_stop_reason: Some("end_turn".into()),
-        stream_complete: true,
-        status: NativeResponseStatus::Accepted,
-        blocks: raws
-            .into_iter()
-            .enumerate()
-            .map(|(index, raw)| NativeCapturedBlock {
-                wire_index: index as u32,
-                arrival_ordinal: index as u64,
-                raw: raw.to_string(),
-                partial_json: None,
-                state: NativeBlockState::ClosedFaithful,
-            })
-            .collect(),
-        usage: std::collections::BTreeMap::from([
-            ("input_tokens".into(), json!(11)),
-            ("output_tokens".into(), json!(7)),
-        ]),
-        messages_metadata: xai_grok_sampling_types::conversation::native_search_history::NativeMessagesCapture::CompatibilityUnrecorded,
-        latency_ms: Some(1),
-        http_dispatches: 1,
-        observed_bytes: 100,
-        failed_block: None,
-        view_roles: vec![None, None],
-        view_digests: Vec::new(),
-    };
-    let encode = || {
-        let lease = NativeCaptureLease::issue(
-            "mock".into(),
-            "u3-deterministic".into(),
-            1,
-            1,
-            NATIVE_SOURCE_BYTES,
-        );
-        NativeCheckpoint::append_with_identity(
-            None,
-            &lease,
-            &[std::sync::Arc::new(attempt.clone())],
-            &[],
-            Some(inputs),
-        )
-        .unwrap()
-    };
-    let first = encode();
-    let second = encode();
-    assert_eq!(first.bytes, second.bytes);
-    assert_eq!(first.blobs, second.blobs);
-    let legacy_lease = NativeCaptureLease::issue(
-        "mock".into(),
-        "u3-legacy-fixture".into(),
-        1,
-        1,
-        NATIVE_SOURCE_BYTES,
-    );
-    let legacy =
-        NativeCheckpoint::append(None, &legacy_lease, &[std::sync::Arc::new(attempt)], &[])
-            .unwrap();
-    assert_eq!(
-        (legacy.record.schema_version, legacy.record.reader_floor),
-        (1, 1)
-    );
-    let payloads = |checkpoint: &NativeCheckpoint| {
-        checkpoint
-            .blobs
-            .iter()
-            .map(|(digest, bytes)| (digest.clone(), String::from_utf8(bytes.to_vec()).unwrap()))
-            .collect::<std::collections::BTreeMap<_, _>>()
-    };
-    println!(
-        "U3_DETERMINISTIC_PAYLOAD {}",
-        json!({"record":String::from_utf8(first.bytes.to_vec()).unwrap(),"blobs":payloads(&first),"legacy_record":String::from_utf8(legacy.bytes.to_vec()).unwrap(),"legacy_blobs":payloads(&legacy)})
-    );
-}
-
-async fn u3_authority_mismatch(session: &U3IdentitySession) {
-    use crate::session::storage::StorageAdapter;
-    let path = session
-        .directory
-        .path()
-        .join("native_history/authority.json");
-    let bytes = std::fs::read(&path).unwrap();
-    let mut authority: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    authority["schema_version"] = serde_json::json!(1);
-    std::fs::write(&path, serde_json::to_vec(&authority).unwrap()).unwrap();
-    let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
-        session.directory.path().to_path_buf(),
-    );
-    let full = adapter.load_session(&session.actor.session_info).await;
-    let light = adapter
-        .load_session_without_updates(&session.actor.session_info)
-        .await;
-    std::fs::write(&path, bytes).unwrap();
-    assert!(
-        full.is_err() && light.is_err(),
-        "both real readers reject an authority/checkpoint schema mismatch"
-    );
-    u3_reload(session).await;
-}
-
-async fn u3_wrong_member_reader_fixture(
-    session: &U3IdentitySession,
-    inputs: &xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-) {
-    use crate::session::storage::StorageAdapter;
-    use sha2::{Digest, Sha256};
-    use xai_chat_state::persistence::native::NativeCheckpoint;
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    let head = u3_reload(session).await;
-    let previous_ref = head
-        .record
-        .previous_checkpoint
-        .as_ref()
-        .expect("accepted primary resolution must retain its predecessor checkpoint");
-    let previous_bytes = &head.blobs[&previous_ref.digest];
-    assert_eq!(previous_bytes.len() as u64, previous_ref.byte_len);
-    assert_eq!(
-        format!("{:x}", Sha256::digest(previous_bytes)),
-        previous_ref.digest
-    );
-    let previous = NativeCheckpoint::decode(previous_bytes.to_vec(), |reference| {
-        Ok(head.blobs[&reference.digest].to_vec())
-    })
-    .unwrap();
-    assert_eq!(head.record.generation, previous.record.generation + 1);
-    assert_eq!(head.record.high_water, head.record.generation);
-    assert_eq!(head.record.lineage.id, previous.record.lineage.id);
-    head.extends(&previous).unwrap();
-    let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
-        session.directory.path().to_path_buf(),
-    );
-    let history = adapter
-        .load_session(&session.actor.session_info)
-        .await
-        .unwrap();
-    let response = &head.source.responses[0];
-    let usage = &head.ledger.usage[0];
-    let blocks: Vec<_> = head.source.ordered_blocks
-        [response.block_start as usize..response.block_end as usize]
-        .iter()
-        .map(|block| NativeCapturedBlock {
-            wire_index: block.wire_index,
-            arrival_ordinal: block.arrival_ordinal,
-            raw: String::from_utf8(head.blobs[&block.block.digest].to_vec()).unwrap(),
-            partial_json: None,
-            state: block.state,
-        })
-        .collect();
-    let observed_bytes = blocks.iter().map(|block| block.raw.len() as u64).sum();
-    let attempt = NativeAttemptEvidence {
-        attempt: 1,
-        admitted: true,
-        response_started: true,
-        provider_response_id: response.provider_response_id.clone(),
-        source_stop_reason: response.source_stop_reason.clone(),
-        stream_complete: response.stream_complete,
-        status: response.status,
-        view_roles: vec![None; blocks.len()],
-        blocks,
-        usage: usage.observed.clone(),
-        messages_metadata: xai_grok_sampling_types::conversation::native_search_history::NativeMessagesCapture::CompatibilityUnrecorded,
-        latency_ms: usage.latency_ms,
-        http_dispatches: usage.http_dispatches,
-        observed_bytes,
-        failed_block: None,
-        view_digests: Vec::new(),
-    };
-    // The malformed member is new; sealed predecessor identities stay immutable.
-    let lease = NativeCaptureLease::issue(
-        head.record.lineage.id.clone(),
-        "u3-reader-successor".into(),
-        1,
-        head.record.generation + 1,
-        NATIVE_SOURCE_BYTES,
-    );
-    lease.revoke_view();
-    let fixture = NativeCheckpoint::append_with_identity(
-        Some(&head),
-        &lease,
-        &[std::sync::Arc::new(attempt)],
-        &history.chat_history,
-        Some(inputs),
-    )
-    .unwrap();
-    fixture.extends(&head).unwrap();
-    fixture.matches_history(&history.chat_history).unwrap();
-    let first = head.eligible_members().unwrap().len();
-    assert_eq!(fixture.eligible_members().unwrap().len(), first + 2);
-    let directory = session.directory.path().join("native_history");
-    for (digest, bytes) in &fixture.blobs {
-        let path = directory.join("blobs").join(format!("{digest}.json"));
-        if path.exists() {
-            assert_eq!(std::fs::read(path).unwrap(), bytes.as_ref());
-        } else {
-            std::fs::write(path, bytes).unwrap();
-        }
-    }
-    let decoded = NativeCheckpoint::decode(fixture.bytes.to_vec(), |reference| {
-        std::fs::read(
-            directory
-                .join("blobs")
-                .join(format!("{}.json", reference.digest)),
-        )
-        .map_err(|_| NativeUnavailable::Persistence)
-    })
-    .unwrap();
-    decoded.extends(&head).unwrap();
-    decoded.matches_history(&history.chat_history).unwrap();
-    for wrong_binding in [false, true] {
-        let directory = session.directory.path().join("native_history");
-        let original_authority = std::fs::read(directory.join("authority.json")).unwrap();
-        let original_record = std::fs::read(directory.join("current.json")).unwrap();
-        assert_eq!(original_record, head.bytes.as_ref());
-        let mut record: serde_json::Value = serde_json::from_slice(&fixture.bytes).unwrap();
-        assert_eq!(
-            record["previous_checkpoint"]["digest"],
-            format!("{:x}", Sha256::digest(&original_record))
-        );
-        let original_source_digest = record["source"]["digest"].clone();
-        let mut source = u3_disk_value(session.directory.path(), &record["source"]);
-        let mut ledger = u3_disk_value(session.directory.path(), &record["ledger"]);
-        let mut active = u3_disk_value(session.directory.path(), &record["active"]);
-        let put = |kind: &str, value: &serde_json::Value| {
-            let bytes = serde_json::to_vec(value).unwrap();
-            let digest = format!("{:x}", Sha256::digest(&bytes));
-            let path = directory.join("blobs").join(format!("{digest}.json"));
-            if path.exists() {
-                assert_eq!(std::fs::read(path).unwrap(), bytes);
-            } else {
-                std::fs::write(path, &bytes).unwrap();
-            }
-            serde_json::json!({"kind":kind,"byte_len":bytes.len(),"digest":digest})
-        };
-        let mut added_source = 0;
-        if wrong_binding {
-            let old_ref =
-                source["eligible_member_links"][first + 1]["identity"]["eligible_ref"].clone();
-            let mut snapshot = u3_disk_value(session.directory.path(), &old_ref);
-            let mut descriptor = u3_disk_value(session.directory.path(), &snapshot["binding"]);
-            descriptor["request"] =
-                serde_json::json!("x".repeat(descriptor["request"].as_str().unwrap().len()));
-            let binding = put("producing_binding", &descriptor);
-            assert_ne!(binding, snapshot["binding"]);
-            assert_eq!(binding["byte_len"], snapshot["binding"]["byte_len"]);
-            added_source = binding["byte_len"].as_u64().unwrap();
-            snapshot["binding"] = binding;
-            let reference = put("eligible_snapshot", &snapshot);
-            assert_eq!(reference["byte_len"], old_ref["byte_len"]);
-            for member in source["eligible_snapshots"].as_array_mut().unwrap() {
-                if *member == old_ref {
-                    *member = reference.clone();
-                }
-            }
-            source["eligible_member_links"][first + 1]["identity"]["eligible_ref"] = reference;
-        } else {
-            source["eligible_member_links"][first + 1]["identity"] =
-                source["eligible_member_links"][first]["identity"].clone();
-        }
-        let source_ref = put("source", &source);
-        assert_eq!(source_ref["byte_len"], record["source"]["byte_len"]);
-        for link in active["view_links"].as_array_mut().unwrap() {
-            if link["source_digest"] == original_source_digest {
-                link["source_digest"] = source_ref["digest"].clone();
-            }
-        }
-        let active_ref = put("active", &active);
-        assert_eq!(active_ref["byte_len"], record["active"]["byte_len"]);
-        for link in ledger["accounting"].as_array_mut().unwrap() {
-            if link["source_digest"] == original_source_digest {
-                link["source_digest"] = source_ref["digest"].clone();
-            }
-        }
-        for link in ledger["eligible_member_accounting"].as_array_mut().unwrap() {
-            if link["source_digest"] == original_source_digest {
-                link["source_digest"] = source_ref["digest"].clone();
-            }
-        }
-        ledger["source_digest"] = source_ref["digest"].clone();
-        ledger["active_digest"] = active_ref["digest"].clone();
-        let ledger_ref = put("ledger", &ledger);
-        assert_eq!(ledger_ref["byte_len"], record["ledger"]["byte_len"]);
-        record["lineage"]["source_digest"] = source_ref["digest"].clone();
-        record["source"] = source_ref;
-        record["active"] = active_ref;
-        record["ledger"] = ledger_ref;
-        for key in [
-            "source_bytes",
-            "reserved_current_bytes",
-            "reserved_staging_bytes",
-            "reserved_backup_bytes",
-        ] {
-            record["capacity"][key] =
-                serde_json::json!(record["capacity"][key].as_u64().unwrap() + added_source);
-        }
-        record["capacity"]["reserved_lineage_bytes"] = serde_json::json!(
-            record["capacity"]["reserved_lineage_bytes"]
-                .as_u64()
-                .unwrap()
-                + 3 * added_source
-        );
-        let record_ref = put("checkpoint", &record);
-        assert_eq!(record_ref["byte_len"], fixture.bytes.len());
-        let (chain_source, chain_links) = if fixture.record.schema_version == 3 {
-            serde_json::from_value::<NativeSourceV3>(source.clone())
-                .unwrap()
-                .into_parts()
-        } else {
-            serde_json::from_value::<NativeSourceV2>(source.clone())
-                .unwrap()
-                .into_parts()
-        };
-        let (chain_ledger, chain_witnesses) = if fixture.record.schema_version == 3 {
-            let (common, witnesses, _) = serde_json::from_value::<NativeLedgerV3>(ledger.clone())
-                .unwrap()
-                .into_parts();
-            (common, witnesses)
-        } else {
-            serde_json::from_value::<NativeLedgerV2>(ledger.clone())
-                .unwrap()
-                .into_parts()
-        };
-        let mut chain = fixture.clone();
-        chain.record = serde_json::from_value(record.clone()).unwrap();
-        chain.source = chain_source;
-        chain.active = serde_json::from_value(active.clone()).unwrap();
-        chain.ledger = chain_ledger;
-        chain.identity = NativeIdentityExtension::Revision2 {
-            eligible_member_links: chain_links,
-            eligible_member_accounting: chain_witnesses,
-        };
-        chain.bytes = serde_json::to_vec(&record).unwrap().into();
-        assert_eq!(
-            chain.extends(&head),
-            Ok(()),
-            "malformed reader fixture must preserve the predecessor chain"
-        );
-        assert_eq!(chain.record.generation, head.record.generation + 1);
-        assert_eq!(chain.record.high_water, chain.record.generation);
-        for (digest, bytes) in &head.blobs {
-            assert_eq!(
-                std::fs::read(directory.join("blobs").join(format!("{digest}.json"))).unwrap(),
-                bytes.as_ref()
-            );
-        }
-
-        let mut authority: serde_json::Value = serde_json::from_slice(&original_authority).unwrap();
-        authority["checkpoint"] = record_ref;
-        authority["high_water"] = record["high_water"].clone();
-        std::fs::write(
-            directory.join("authority.json"),
-            serde_json::to_vec(&authority).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            directory.join("current.json"),
-            serde_json::to_vec(&record).unwrap(),
-        )
-        .unwrap();
-        let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
-            session.directory.path().to_path_buf(),
-        );
-        let full = adapter.load_session(&session.actor.session_info).await;
-        let light = adapter
-            .load_session_without_updates(&session.actor.session_info)
-            .await;
-        std::fs::write(directory.join("authority.json"), original_authority).unwrap();
-        std::fs::write(directory.join("current.json"), original_record).unwrap();
-        println!(
-            "R9_READER_REJECTION {}",
-            serde_json::json!({
-                "wrong_binding": wrong_binding,
-                "expected_inner_check": if wrong_binding { "snapshot producing-binding equality" } else { "reference_matches snapshot-to-member identity" },
-                "predecessor_generation": head.record.generation,
-                "fixture_generation": chain.record.generation,
-                "predecessor_digest": format!("{:x}", Sha256::digest(&head.bytes)),
-                "chain_extends": true,
-                "full_error": full.as_ref().err().map(|error| format!("{error:#}")),
-                "light_error": light.as_ref().err().map(|error| format!("{error:#}")),
-            })
-        );
-        assert!(
-            full.is_err() && light.is_err(),
-            "both real readers must reject hash-consistent second-member or binding mismatch: {wrong_binding}"
-        );
-        u3_reload(session).await;
-    }
-}
-
-async fn u3_bridge_identity_surfaces() {
-    for inventory in [A2Inventory::Mixed, A2Inventory::BridgeOnly] {
-        let wire = ParentGoldenWire::start().await;
-        let fixture =
-            a2_projection_fixture(&ApiBackend::Responses, true, "xai", inventory, &wire).await;
-        let actor = &fixture.actor;
-        let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;
-        let bundle = actor.prepared_tool_bundle(&prepared);
-        let mut projection = super::BridgeDeclarationProjection::prepared(
-            bundle,
-            prepared
-                .mcp_specs
-                .iter()
-                .map(|spec| spec.name.clone())
-                .collect(),
-        );
-        // Compare the Messages-selected registry on both sides of the append.
-        // Its carrier specializes search_tool as well as the inline MCP schema.
-        let registry = projection.candidates();
-        if matches!(inventory, A2Inventory::Mixed) {
-            projection.append_structured_output(child_structured_output_spec().parameters);
-        }
-        let (mut request, binding) = a2_build_projection_request(actor, &projection).await;
-
-        if matches!(inventory, A2Inventory::Mixed) {
-            if request
-                .search_admission
-                .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted)
-            {
-                let mut retained = request.clone();
-                actor
-                    .project_bound_bridge_declarations(&mut retained, &binding, &projection)
-                    .unwrap();
-                assert_native_specs(
-                    &retained.tools[retained.tools.len() - 1..],
-                    &[child_structured_output_spec()],
-                    "NJ22E A-2 kind-less StructuredOutput spec survives Responses bridge filtering",
-                );
-            }
-            let mut candidate_row = binding.config.clone();
-            candidate_row.api_backend = ApiBackend::Messages;
-            candidate_row.supports_search_tool = true;
-            let (candidate_specs, candidate_inputs) =
-                projection.candidates().select_with_identity(&candidate_row);
-            let inputs = candidate_inputs
-                .as_ref()
-                .expect("NJ22E A-1 prepared native companion is present");
-            let entry = inputs
-                .entries()
-                .iter()
-                .find(|entry| entry.position() == candidate_specs.len() - 1)
-                .expect("NJ22E A-1 StructuredOutput has a typed final-position entry");
-            assert_eq!((entry.namespace_kind(), entry.qualified_namespace(), entry.child_name()), (xai_grok_sampling_types::conversation::native_search_history::NativeNamespaceKind::GrokBuild, "grok_build", "StructuredOutput"), "NJ22E A-1 closed built-in namespace");
-            assert_native_specs(
-                std::slice::from_ref(entry.declaration()),
-                &[child_structured_output_spec()],
-                "NJ22E A-1 exact emitted declaration",
-            );
-            let schema = xai_grok_sampling_types::conversation::native_search_history::encode_native(&child_structured_output_spec().parameters, xai_grok_sampling_types::conversation::native_search_history::NATIVE_SOURCE_BYTES).unwrap();
-            use sha2::Digest;
-            assert_eq!(
-                entry.schema_bytes(),
-                schema.as_slice(),
-                "NJ22E A-1 full retained schema bytes"
-            );
-            assert_eq!(
-                entry.schema_digest(),
-                format!("{:x}", sha2::Sha256::digest(&schema)),
-                "NJ22E A-1 independently computed schema digest"
-            );
-            let (registry_specs, prefix) = registry.select_with_identity(&candidate_row);
-            let prefix = prefix.expect("Messages registry identity before appending");
-            assert!(prefix.matches_specs(&registry_specs));
-            assert_eq!(
-                inputs.entries().len(),
-                prefix.entries().len() + 1,
-                "NJ22E A-1 one appended identity only"
-            );
-            for (actual, original) in inputs.entries().iter().zip(prefix.entries()) {
-                assert_eq!(
-                    (
-                        actual.position(),
-                        actual.namespace_kind(),
-                        actual.qualified_namespace(),
-                        actual.child_name(),
-                        actual.schema_bytes(),
-                        actual.schema_digest()
-                    ),
-                    (
-                        original.position(),
-                        original.namespace_kind(),
-                        original.qualified_namespace(),
-                        original.child_name(),
-                        original.schema_bytes(),
-                        original.schema_digest()
-                    ),
-                    "NJ22E A-1 registry prefix identity unchanged"
-                );
-                assert_native_specs(
-                    std::slice::from_ref(actual.declaration()),
-                    std::slice::from_ref(original.declaration()),
-                    "NJ22E A-1 registry prefix declaration unchanged under the existing exposure selector",
-                );
-            }
-        }
-        let original = request.clone();
-        assert!(
-            request
-                .native_eligible_inputs
-                .as_ref()
-                .unwrap()
-                .matches_specs(&request.tools)
-        );
-        actor
-            .project_bound_bridge_declarations(&mut request, &binding, &projection)
-            .unwrap();
-        let identities = request.native_eligible_inputs.as_ref().unwrap();
-        if matches!(inventory, A2Inventory::Mixed) {
-            assert_native_specs(
-                &request.tools[request.tools.len() - 1..],
-                &[child_structured_output_spec()],
-                "NJ22E A-2 final kind-less declaration retained",
-            );
-            assert!(
-                identities
-                    .entries()
-                    .iter()
-                    .any(|entry| entry.position() == request.tools.len() - 1
-                        && entry.qualified_namespace() == "grok_build"
-                        && entry.child_name() == "StructuredOutput"),
-                "NJ22E A-2 selected final built-in identity survives"
-            );
-        }
-        assert!(
-            identities.matches_specs(&request.tools),
-            "late primary bridge filtering must filter the native companion at the same positions"
-        );
-        assert!(!identities.entries().iter().any(|entry| {
-            ["bridge__discover", "bridge__invoke"].contains(&entry.declaration().name.as_str())
-        }));
-        if matches!(inventory, A2Inventory::BridgeOnly) {
-            assert!(identities.entries().is_empty());
-            assert!(request.tools.is_empty());
-        }
-        let sent = a2_received_body(actor, &request, &binding, &wire, "xai").await;
-        assert_eq!(sent.parsed_body["store"], false);
-        assert_eq!(request.search_admission, original.search_admission);
-        let tools = actor.prepare_side_call_tool_specs(&binding).await;
-        let auxiliary = actor.parent_cached_request(super::super::side_call::AuxCall {
-            items: request.items.clone(),
-            tools,
-            hosted_tools: Vec::new(),
-            config: binding.config.clone(),
-            latch: Default::default(),
-            conv_id: "u3-aux".into(),
-            req_id: "u3-aux-request".into(),
-        });
-        let auxiliary_identity = auxiliary.native_eligible_inputs.as_ref().unwrap();
-        assert!(
-            auxiliary_identity.matches_specs(&auxiliary.tools),
-            "synchronous auxiliary projection must preserve final-surface identity correspondence"
-        );
-        assert!(!auxiliary_identity.entries().iter().any(|entry| {
-            ["bridge__discover", "bridge__invoke"].contains(&entry.declaration().name.as_str())
-        }));
-        assert!(
-            !auxiliary_identity
-                .entries()
-                .iter()
-                .any(|entry| entry.declaration().name == child_structured_output_spec().name)
-        );
-        a2_received_body(actor, &auxiliary, &binding, &wire, "xai").await;
-    }
-}
-
-fn u7_core(
-    checkpoint: &xai_chat_state::persistence::native::NativeCheckpoint,
-    request: &ConversationRequest,
-    selected: &[xai_grok_sampling_types::conversation::native_search_history::NativeSourceCoordinate],
-    qualified: bool,
-) -> Result<
-    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryCore,
-    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRefusal,
-> {
-    u7_core_for_domain(checkpoint, request, selected, qualified, &u7_domain())
-}
-
-fn u7_domain() -> xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain {
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    NativeReplayDomain {
-        backend: ApiBackend::Messages,
-        dialect: NativeReplayDialect::Messages,
-        model: "u3-identity".into(),
-        row: "u3-identity".into(),
-        provider: "offline".into(),
-        deployment: "offline".into(),
-        deployment_revision: "1".into(),
-        endpoint: "https://offline.invalid/v1".into(),
-        principal: "nonsecret-fixture".into(),
-    }
-}
-
-fn u7_core_for_domain(
-    checkpoint: &xai_chat_state::persistence::native::NativeCheckpoint,
-    request: &ConversationRequest,
-    selected: &[xai_grok_sampling_types::conversation::native_search_history::NativeSourceCoordinate],
-    qualified: bool,
-    domain: &xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain,
-) -> Result<
-    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryCore,
-    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRefusal,
-> {
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    use xai_grok_sampling_types::conversation::projection::{Boundary, TargetRoute};
-    let authorship = checkpoint
-        .source
-        .ordered_blocks
-        .iter()
-        .map(|block| (block.coordinates.occurrence, NativeIdAuthorship::Provider))
-        .collect();
-    let history = NativePureHistory {
-        record: &checkpoint.record,
-        source: &checkpoint.source,
-        ledger: &checkpoint.ledger,
-        identity: &checkpoint.identity,
-        blobs: &checkpoint.blobs,
-        authorship: &authorship,
-    };
-    let admission = request.search_admission.unwrap();
-    let target = TargetRoute::new(ApiBackend::Messages, Boundary::Vertex, admission);
-    prepare_native_history_core(
-        &history,
-        &NativeProjectionInputs {
-            messages_replay_declarations: &xai_grok_sampling_types::conversation::native_search_history::NativeMessagesReplayDeclarations::for_request(request, &target),
-            target_model_id: "u3-identity",
-            target: &target,
-            tools: &request.tools,
-            current: request.native_eligible_inputs.as_deref(),
-            selected,
-            origin_domains: &Default::default(),
-            pending: &Default::default(),
-            prior_f: None,
-        },
-        |group| {
-            let result = checkpoint
-                .source
-                .ordered_blocks
-                .iter()
-                .find(|block| block.coordinates == group.members[1])
-                .unwrap();
-            let raw: serde_json::Value =
-                serde_json::from_slice(&checkpoint.blobs[&result.block.digest]).unwrap();
-            let shape = NativeReplayShape {
-                family: NativeReplayFamily::MessagesServer,
-                keyless_server: false,
-                output_id_present: false,
-                completed: true,
-                result_error: false,
-                referenced_members: native_candidate_references(&raw).unwrap().len() as u64,
-            };
-            (
-                DiscoveryOrigin {
-                    boundary: Boundary::Vertex,
-                    owner_model_id: Some("u3-identity".into()),
-                },
-                NativeQualification {
-                    source: qualified.then(|| domain.clone()),
-                    target: Some(domain.clone()),
-                    request: Some(domain.clone()),
-                    original_admission: admission,
-                    shape: shape.clone(),
-                    receipt: qualified.then(|| NativeShapeReceipt {
-                        target: domain.clone(),
-                        shape,
-                        receipt_id: "offline-shape-only".into(),
-                    }),
-                    intact_membership: true,
-                    current_backing: true,
-                    faithful_identity: true,
-                },
-            )
-        },
-    )
-}
-
-/// The old declaration is frozen from 6be76f9e's generated Messages parent witness.
-#[tokio::test(flavor = "current_thread")]
-async fn pre_upgrade_use_tool_loaded_history_degrades_on_resume() {
-    use serde_json::json;
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    tokio::task::LocalSet::new().run_until(async {
-        let old: ToolSpec = serde_json::from_str(r###"{"name":"use_tool","description":"Call an MCP integration tool.\n\nThe `tool_name` must be the qualified `server__tool` name (e.g., `linear__save_issue`). The `tool_input` must conform exactly to the tool's input schema as returned by `search_tool`.","parameters":{"$schema":"http://json-schema.org/draft-07/schema#","required":["tool_name","tool_input"],"properties":{"tool_name":{"description":"The qualified name of the integration tool to call (e.g., \"linear__save_issue\").\nMust be a tool previously discovered via `search_tool`.","type":"string"},"tool_input":{"description":"The arguments to pass to the tool, as a JSON object.\nUse the parameter schema returned by `search_tool` to construct this.","type":"object","additionalProperties":true}},"type":"object"},"exposure":"deferred"}"###).unwrap();
-        let server = xai_grok_test_support::MockInferenceServer::start().await.unwrap();
-        server.enqueue_response("/v1/messages", u3_identity_frames(&["use_tool", "alpha__lookup"]));
-        let session = U3IdentitySession::new(&server).await;
-        let mut entry = support::entry_with_deferred_tools("u3-identity", true, &["use_tool"]);
-        entry.info.api_backend = ApiBackend::Messages;
-        entry.api_base_url = Some(server.url());
-        entry.api_key = Some("u3-loopback-fixture".into());
-        session.actor.models_manager.insert_test_entry("u3-identity", entry);
-        session.actor.agent.replace(support::test_agent_with_tools(vec![
-            xai_grok_tools::registry::types::ToolConfig::for_tool::<xai_grok_tools::implementations::search_tool::SearchTool>(),
-            xai_grok_tools::registry::types::ToolConfig::for_tool::<xai_grok_tools::implementations::use_tool::UseTool>(),
-        ]).await);
-        let bridge = session.actor.agent.borrow().tool_bridge().clone();
-        let current = bridge.tool_definitions_builtins_only_inline_mcp().await.into_iter()
-            .find(|definition| definition.function.name == "use_tool").unwrap();
-        assert!(bridge.unregister_tool_by_name("use_tool"));
-        register_native_fixture(&session.actor, "use_tool", ToolNamespace::GrokBuild,
-            old.description.as_deref().unwrap(), old.parameters.clone());
-        register_native_fixture(&session.actor, "alpha__lookup", ToolNamespace::MCP,
-            "Unchanged resume companion", native_alpha_schema());
-        let _outer = super::SessionActor::a3_trace_outer(None);
-        // Replay the pre-upgrade producer directly. The current turn path
-        // removes use_tool from admitted Messages before invoking the sampler.
-        let actor = &session.actor;
-        actor.chat_state_handle.push_user_message_and_ack(
-            ConversationItem::user("find both registered tools"),
-        ).await;
-        let (request, binding) = u7_current_build(&session).await;
-        assert!(request.tools.iter().any(|tool| tool.name == "use_tool"));
-        actor.observe_outer_bound_build(&request, &binding).await;
-        let mut budget = actor.rate_limit_wait_budget(None);
-        let (outcome, receipt) = actor.run_primary_turn_via_sampler(
-            request,
-            binding,
-            &mut budget,
-            super::TransientRetryState { enabled: false, ..originating_transient_state() },
-            false,
-            super::super::TurnParkState::Fresh,
-        ).await.unwrap();
-        let super::super::SamplerTurnOutcome::Response(response, _) = outcome else {
-            panic!("legacy Messages capture did not complete");
-        };
-        actor.record_response_items(response.items, response.usage.is_some()).await;
-        actor.resolve_primary_native(
-            receipt, xai_chat_state::persistence::native::NativePrimaryDecision::Committed,
-        ).await;
-        assert_eq!(server.messages_request_count(), 1);
-        let builds = super::SessionActor::a3_take_outer_builds();
-        assert_eq!(builds.len(), 1);
-        let checkpoint = u3_reload(&session).await;
-        let selected: Vec<_> = checkpoint.source.ordered_blocks.iter()
-            .map(|block| block.coordinates.clone()).collect();
-        let before = u7_core(&checkpoint, &builds[0].0, &selected, true).unwrap();
-        assert_eq!(before.loaded.definitions.len(), 2);
-        let loaded = before.loaded.definitions.iter().find(|definition| definition.child_name == "use_tool").unwrap();
-        assert_eq!(loaded.declaration["parameters"], old.parameters);
-        assert!(bridge.unregister_tool_by_name("use_tool"));
-        register_native_fixture(&session.actor, "use_tool", ToolNamespace::GrokBuild,
-            current.function.description.as_deref().unwrap(), current.function.parameters.clone());
-        let resumed = u7_current_request(&session).await;
-        let degraded = u7_assert_demoted(&checkpoint, &resumed, &selected, true);
-        assert!(degraded.loaded.definitions.is_empty());
-        assert!(degraded.accounting.rediscovery);
-        let binding = session.actor.chat_state_handle.capture_transport_binding().await.unwrap();
-        let domain = NativeReplayDomain {
-            backend: binding.config.api_backend.clone(), dialect: NativeReplayDialect::Messages,
-            model: binding.config.model.clone(), row: binding.config.model.clone(),
-            provider: "offline".into(), deployment: "loopback".into(), deployment_revision: "1".into(),
-            endpoint: format!("{}/messages", binding.config.base_url), principal: "nonsecret-fixture".into(),
-        };
-        session.actor.session_turn_active.store(true, std::sync::atomic::Ordering::SeqCst);
-        let owner = session.actor.chat_state_handle.register_native_history_owner(
-            session.actor.session_id_string(), "post-upgrade-resume".into(), domain,
-            NativeProjectionOwner::OwningPrimary, session.actor.session_turn_active.clone(),
-        ).await.unwrap();
-        let (prepared, _) = session.actor.prepare_native_tool_candidates_timed().await;
-        let candidates = session.actor.turn_native_tool_candidates(&prepared)
-            .with_history_entry(xai_chat_state::NativeHistoryEntry::captured(
-                NativeHistoryRequirement::Selected,
-                xai_chat_state::NativeHistoryEntryIntent::OwningPrimary(owner.token()),
-            )).unwrap();
-        let (request, binding) = session.actor.chat_state_handle.build_request_with_binding(
-            candidates, None, false, None, session.actor.session_id_string(), "post-upgrade-resume".into(),
-        ).await.unwrap();
-        let completion = session.actor.chat_state_handle.commit_native_history_projection(
-            request.native_bound_preparation.clone().unwrap(), request.clone(),
-            xai_grok_sampling_types::conversation::projection::TargetRoute::new(
-                binding.config.api_backend.clone(),
-                xai_grok_sampling_types::conversation::projection::model_boundary_class(&binding.config.model),
-                request.search_admission.unwrap(),
-            ),
-        ).await.unwrap();
-        assert!(completion.core.loaded.definitions.is_empty());
-        let client = xai_grok_sampler::SamplingClient::new(xai_grok_sampler::SamplerConfig {
-            base_url: binding.config.base_url, model: binding.config.model,
-            api_backend: ApiBackend::Messages, api_key: Some("u3-loopback-fixture".into()),
-            ..Default::default()
-        }).unwrap();
-        let mut final_request = request;
-        final_request.items = completion.send_after.clone();
-        let (normalized, encoded) = client.finalize_conversation_messages(&final_request).unwrap();
-        let carrier = NativeFinalCarrier::capture(encoded.as_bytes().into()).unwrap();
-        let plan = NativeHistoryPlan::checked_bound(
-            completion.preparation, completion.certificate,
-            NativeHistoryPlanInput {
-                record: completion.send_record, input_history_bytes: completion.send_before,
-                ledger_bytes: completion.send_ledger_bytes, lowering_request: &normalized,
-                post_history_bytes: serde_json::to_vec(&normalized.items).unwrap().into(),
-                carrier: carrier.clone(), identities: Vec::new(),
-                qualification: completion.core.accounting.qualification.clone(), core: completion.core,
-            },
-        ).expect("the resumed old declaration degrades before InvalidDeclarations validation");
-        assert_eq!(validate_native_history_plan(plan.context(), Some(&plan), &carrier),
-            Ok(NativeHistoryReady::OwningPrimary));
-        let after = u3_reload(&session).await;
-        for reference in &checkpoint.source.eligible_snapshots {
-            assert_eq!(after.blobs[&reference.digest], checkpoint.blobs[&reference.digest]);
-        }
-        println!("MIDDLEWARE_PRE_UPGRADE {}", json!({"old_loaded":before.loaded.definitions.len(),
-            "resumed_loaded":plan.core().loaded.definitions.len(),"ready":"OwningPrimary"}));
-        drop(owner);
-        session.actor.session_turn_active.store(false, std::sync::atomic::Ordering::SeqCst);
-    }).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn native_history_loaded_authority_and_accounting_core() {
-    use serde_json::json;
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    tokio::task::LocalSet::new().run_until(async {
-        let server = xai_grok_test_support::MockInferenceServer::start().await.unwrap();
-        server.enqueue_response("/v1/messages", u3_identity_frames(&["alpha__lookup", "zeta__fetch"]));
-        let session = U3IdentitySession::new(&server).await;
-        let schemas = [
-            json!({"type":"object","description":"Exact lookup schema","properties":{"query":{"type":"string","default":"account"}},"required":["query"],"additionalProperties":false}),
-            json!({"type":"object","description":"Exact fetch schema","properties":{"limit":{"type":"integer","default":7}},"required":["limit"],"additionalProperties":false}),
-        ];
-        for (index, name) in ["alpha__lookup", "zeta__fetch"].into_iter().enumerate() {
-            register_native_fixture(&session.actor, name, ToolNamespace::MCP, "U7 full declaration", schemas[index].clone());
-        }
-        let _trace = trace_native_snapshots(None);
-        let _outer = super::SessionActor::a3_trace_outer(None);
-        session.primary("u7-core-primary").await;
-        assert_eq!(observed_native_snapshots().len(), 1);
-        let builds = super::SessionActor::a3_take_outer_builds();
-        assert_eq!(builds.len(), 1, "the real primary performs one atomic actor build");
-        let checkpoint = u3_reload(&session).await;
-        u3_assert_backed(&checkpoint, 0, NativeNamespaceKind::Mcp, "alpha", "lookup", &schemas[0]);
-        u3_assert_backed(&checkpoint, 1, NativeNamespaceKind::Mcp, "zeta", "fetch", &schemas[1]);
-        let selected: Vec<_> = checkpoint.source.ordered_blocks.iter().map(|b| b.coordinates.clone()).collect();
-        let core = u7_core(&checkpoint, &builds[0].0, &selected, true).unwrap();
-        assert_eq!(core.accounting.raw_members.len(), checkpoint.source.ordered_blocks.len(), "U7 must return conservation for every raw source member");
-        assert_eq!(core.accounting.references.len(), 2, "U7 must return both A1 reference witnesses");
-        assert_eq!(core.loaded.definitions.len(), 2, "qualified current backing supplies complete definitions");
-        let domain = u7_domain();
-        let shape = NativeReplayShape {
-            family: NativeReplayFamily::MessagesServer,
-            keyless_server: false,
-            output_id_present: false,
-            completed: true,
-            result_error: false,
-            referenced_members: 2,
-        };
-        assert_eq!(
-            (&core.accounting.target, &core.accounting.qualification),
-            (&Some(domain.clone()), &vec![NativeGroupQualification {
-                group: checkpoint.ledger.groups[0].key.clone(),
-                source: Some(domain.clone()),
-                target: domain.clone(),
-                shape: shape.clone(),
-                receipt: Some(NativeShapeReceipt {
-                    target: domain.clone(),
-                    shape,
-                    receipt_id: "offline-shape-only".into(),
-                }),
-            }]),
-            "F4 returned accounting binds the actual target and computed qualification"
-        );
-        let base_f = u7_core_for_domain(&checkpoint, &builds[0].0, &selected, false, &domain).unwrap();
-        for field in ["deployment", "principal"] {
-            let mut changed = domain.clone();
-            match field {
-                "deployment" => changed.deployment.push_str("-other"),
-                "principal" => changed.principal.push_str("-other"),
-                _ => unreachable!(),
-            }
-            let other_f = u7_core_for_domain(&checkpoint, &builds[0].0, &selected, false, &changed).unwrap();
-            assert_ne!(base_f.accounting, other_f.accounting, "F4 same-model {field} bindings remain distinct");
-        }
-
-        u7_authority_matrix(&session, &checkpoint, &builds[0].0, &schemas).await;
-    }).await;
-}
-
-async fn u7_current_request(session: &U3IdentitySession) -> ConversationRequest {
-    u7_current_build(session).await.0
-}
-
-async fn u7_current_build(
-    session: &U3IdentitySession,
-) -> (ConversationRequest, xai_chat_state::RequestTransportBinding) {
-    let (prepared, _) = session.actor.prepare_native_tool_candidates_timed().await;
-    let bundle = session.actor.prepared_tool_bundle(&prepared);
-    let projection = super::BridgeDeclarationProjection::prepared(
-        bundle,
-        prepared
-            .mcp_specs
-            .iter()
-            .map(|spec| spec.name.clone())
-            .collect(),
-    );
-    let (request, binding) = session
-        .actor
-        .chat_state_handle
-        .build_request_with_binding(
-            u8_with_entry(projection.candidates()),
-            None,
-            false,
-            None,
-            "u7-current-conversation".into(),
-            "u7-current-request".into(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        request
-            .native_eligible_inputs
-            .as_ref()
-            .is_some_and(|inputs| inputs.matches_specs(&request.tools)),
-        "U7 re-registration fixture preserves the actual opaque companion"
-    );
-    (request, binding)
-}
-
-fn u7_assert_demoted(
-    checkpoint: &xai_chat_state::persistence::native::NativeCheckpoint,
-    request: &ConversationRequest,
-    selected: &[xai_grok_sampling_types::conversation::native_search_history::NativeSourceCoordinate],
-    qualified: bool,
-) -> xai_grok_sampling_types::conversation::native_search_history::NativeHistoryCore {
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    let core = u7_core(checkpoint, request, selected, qualified).unwrap();
-    assert!(
-        core.loaded.definitions.is_empty(),
-        "F/strip must never retain a forbidden historical definition"
-    );
-    assert!(core.loaded.names.is_empty() && core.loaded.promotion_names.is_empty());
-    assert_eq!(core.decision.groups.len(), 1);
-    assert!(matches!(
-        core.decision.groups[0].action,
-        NativeHistoryAction::F | NativeHistoryAction::Strip
-    ));
-    assert_eq!(core.accounting.raw_members.len(), 3);
-    assert_eq!(core.accounting.references.len(), 2);
-    assert!(
-        core.accounting
-            .references
-            .iter()
-            .all(|reference| reference.lost)
-    );
-    assert_eq!(
-        core.accounting.durable_dispositions,
-        checkpoint.active.dispositions
-    );
-    assert_eq!(
-        core.accounting.durable_projection_revision,
-        checkpoint.active.projection_revision
-    );
-    assert!(core.accounting.summary.len() <= 512 && core.accounting.reasons.len() <= 8);
-    assert!(
-        core.accounting
-            .summary
-            .starts_with("request-only native history")
-    );
-    assert!(core.accounting.rediscovery);
-    core
-}
-
-fn u7_structural_disposition(
-    checkpoint: &xai_chat_state::persistence::native::NativeCheckpoint,
-    disposition: &str,
-) -> xai_chat_state::persistence::native::NativeCheckpoint {
-    use sha2::{Digest, Sha256};
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    let mut result = checkpoint.clone();
-    result
-        .active
-        .dispositions
-        .insert(result.ledger.groups[0].key.clone(), disposition.into());
-    let bytes = serde_json::to_vec(&result.active).unwrap();
-    result.record.active = NativeBlobRef {
-        kind: "active".into(),
-        byte_len: bytes.len() as u64,
-        digest: format!("{:x}", Sha256::digest(&bytes)),
-    };
-    result
-        .blobs
-        .insert(result.record.active.digest.clone(), bytes.into());
-    result.ledger.active_digest = result.record.active.digest.clone();
-    let NativeIdentityExtension::Revision2 {
-        eligible_member_accounting,
-        ..
-    } = &result.identity
-    else {
-        unreachable!()
-    };
-    let bytes = match &result.messages_metadata {
-        NativeMessagesMetadataState::Revision3 {
-            messages_response_metadata,
-        } => serde_json::to_vec(&NativeLedgerV3::from_parts(
-            result.ledger.clone(),
-            eligible_member_accounting.clone(),
-            messages_response_metadata.clone(),
-        )),
-        NativeMessagesMetadataState::LegacyUnrecorded => serde_json::to_vec(
-            &NativeLedgerV2::from_parts(result.ledger.clone(), eligible_member_accounting.clone()),
-        ),
-    }
-    .unwrap();
-    result.record.ledger = NativeBlobRef {
-        kind: "ledger".into(),
-        byte_len: bytes.len() as u64,
-        digest: format!("{:x}", Sha256::digest(&bytes)),
-    };
-    result
-        .blobs
-        .insert(result.record.ledger.digest.clone(), bytes.into());
-    result
-}
-
-async fn u7_authority_matrix(
-    session: &U3IdentitySession,
-    checkpoint: &xai_chat_state::persistence::native::NativeCheckpoint,
-    original: &ConversationRequest,
-    schemas: &[serde_json::Value; 2],
-) {
-    use serde_json::json;
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    let selected: Vec<_> = checkpoint
-        .source
-        .ordered_blocks
-        .iter()
-        .map(|b| b.coordinates.clone())
-        .collect();
-    let core = u7_core(checkpoint, original, &selected, true).unwrap();
-    assert_eq!(
-        core.accounting.groups,
-        NativeHistoryCounts {
-            kept: 1,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        core.accounting.members,
-        NativeHistoryCounts {
-            kept: 3,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        core.loaded.names,
-        vec![
-            ("lookup".into(), "alpha".into()),
-            ("fetch".into(), "zeta".into())
-        ]
-    );
-    for (index, definition) in core.loaded.definitions.iter().enumerate() {
-        assert_eq!(definition.definition["parameters"], schemas[index]);
-        assert_eq!(definition.definition["description"], "U7 full declaration");
-        assert_eq!(definition.declaration["parameters"], schemas[index]);
-        assert_eq!(definition.namespace_kind, NativeNamespaceKind::Mcp);
-        assert_eq!(definition.source.submember, Some(index as u64));
-    }
-    for block in &checkpoint.source.ordered_blocks {
-        let witness = core
-            .accounting
-            .raw_members
-            .iter()
-            .find(|member| member.source == block.coordinates)
-            .unwrap();
-        assert_eq!(
-            witness.source_digest,
-            checkpoint
-                .ledger
-                .accounting
-                .iter()
-                .find(|row| row.source == block.coordinates)
-                .unwrap()
-                .source_digest
-        );
-        assert_eq!(witness.output, Some(block.coordinates.clone()));
-        assert!(!witness.lost);
-    }
-    for (index, reference) in core.accounting.references.iter().enumerate() {
-        assert_eq!(
-            reference.identity,
-            checkpoint.eligible_members().unwrap()[index].identity
-        );
-        assert_eq!(reference.action, NativeHistoryAction::Keep);
-        assert!(!reference.lost);
-    }
-    assert!(!core.accounting.rediscovery);
-    let foreign = u7_assert_demoted(checkpoint, original, &selected, false);
-    assert_ne!(foreign.loaded.cache_digest, core.loaded.cache_digest);
-    assert_eq!(
-        foreign.accounting.groups,
-        NativeHistoryCounts {
-            demoted: 1,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        foreign.accounting.members,
-        NativeHistoryCounts {
-            kept: 1,
-            demoted: 2,
-            ..Default::default()
-        }
-    );
-    assert!(foreign.decision.members.iter().all(|m| m.raw.is_none()));
-    for member in &foreign.decision.members {
-        let text = &member.neutral.as_ref().unwrap().text;
-        assert!(
-            !text.contains("alpha")
-                && !text.contains("lookup")
-                && !text.contains("u7-core-primary")
-        );
-    }
-    let mut no_identity = original.clone();
-    no_identity.native_eligible_inputs = None;
-    u7_assert_demoted(checkpoint, &no_identity, &selected, true);
-    let mut no_admission = original.clone();
-    no_admission
-        .search_admission
-        .as_mut()
-        .unwrap()
-        .supports_search_tool = false;
-    u7_assert_demoted(checkpoint, &no_admission, &selected, true);
-    let compaction = vec![selected[0].clone(), selected[2].clone()];
-    let lost = u7_assert_demoted(checkpoint, original, &compaction, true);
-    assert!(
-        lost.accounting
-            .reasons
-            .contains_key(&NativeHistoryReason::MissingView)
-    );
-    let mut missing = original.clone();
-    let position = missing
-        .tools
-        .iter()
-        .position(|tool| tool.name == "zeta__fetch")
-        .unwrap();
-    missing.tools.remove(position);
-    u7_assert_demoted(checkpoint, &missing, &selected, true);
-    let mut changed_description = original.clone();
-    changed_description.tools[0].description = Some("Changed declaration".into());
-    u7_assert_demoted(checkpoint, &changed_description, &selected, true);
-    let mut stub = original.clone();
-    for tool in &mut stub.tools {
-        tool.parameters = json!({"type":"object"});
-    }
-    u7_assert_demoted(checkpoint, &stub, &selected, true);
-    let mut stale = checkpoint.clone();
-    stale.record.reader_floor = 99;
-    let refusal = u7_core(&stale, original, &selected, true).unwrap_err();
-    assert_eq!(refusal.reason, NativeUnavailable::UnsupportedVersion);
-    assert!(refusal.summary.len() <= 512 && refusal.rediscovery);
-    let bridge = session.actor.agent.borrow().tool_bridge().clone();
-    assert!(bridge.unregister_tool_by_name("zeta__fetch"));
-    let absent = u7_current_request(session).await;
-    u7_assert_demoted(checkpoint, &absent, &selected, true);
-    register_native_fixture(
-        &session.actor,
-        "zeta__fetch",
-        ToolNamespace::MCP,
-        "U7 full declaration",
-        schemas[1].clone(),
-    );
-    let matching = u7_current_request(session).await;
-    let reregistered = u7_core(checkpoint, &matching, &selected, true).unwrap();
-    assert_eq!(
-        reregistered.loaded, core.loaded,
-        "identical-byte registration is current backing without occurrence continuity"
-    );
-    for field in ["default", "description"] {
-        assert!(bridge.unregister_tool_by_name("zeta__fetch"));
-        let mut changed = schemas[1].clone();
-        if field == "default" {
-            changed["properties"]["limit"]["default"] = json!(8);
-        } else {
-            changed["description"] = json!("Changed full-schema description");
-        }
-        register_native_fixture(
-            &session.actor,
-            "zeta__fetch",
-            ToolNamespace::MCP,
-            "U7 full declaration",
-            changed,
-        );
-        let request = u7_current_request(session).await;
-        u7_assert_demoted(checkpoint, &request, &selected, true);
-    }
-    assert!(bridge.unregister_tool_by_name("zeta__fetch"));
-    register_native_fixture(
-        &session.actor,
-        "zeta__fetch",
-        ToolNamespace::GrokBuild,
-        "U7 full declaration",
-        schemas[1].clone(),
-    );
-    let flat = u7_current_request(session).await;
-    let flat_entry = flat
-        .native_eligible_inputs
-        .as_ref()
-        .unwrap()
-        .entries()
-        .iter()
-        .find(|entry| entry.declaration().name == "zeta__fetch")
-        .unwrap();
-    assert_eq!(
-        (
-            flat_entry.namespace_kind(),
-            flat_entry.qualified_namespace(),
-            flat_entry.child_name()
-        ),
-        (NativeNamespaceKind::GrokBuild, "grok_build", "zeta__fetch")
-    );
-    u7_assert_demoted(checkpoint, &flat, &selected, true);
-    assert!(bridge.unregister_tool_by_name("zeta__fetch"));
-    register_native_fixture(
-        &session.actor,
-        "zeta__fetch",
-        ToolNamespace::MCP,
-        "U7 full declaration",
-        schemas[1].clone(),
-    );
-    let matching = u7_current_request(session).await;
-    for disposition in ["F", "strip"] {
-        let structural = u7_structural_disposition(checkpoint, disposition);
-        let before = structural.blobs.clone();
-        let result = u7_core(&structural, &matching, &selected, true).unwrap();
-        assert_eq!(
-            result.decision.groups[0].action,
-            if disposition == "F" {
-                NativeHistoryAction::F
-            } else {
-                NativeHistoryAction::Strip
-            },
-            "prior F/strip cannot resurrect after identical registration"
-        );
-        assert!(result.loaded.definitions.is_empty());
-        assert_eq!(
-            structural.blobs, before,
-            "structural prior disposition is not a durable acknowledgement"
-        );
-    }
-    let reread = u3_reload(session).await;
-    assert_eq!(
-        reread.bytes, checkpoint.bytes,
-        "pure current preparation never writes durable disposition"
-    );
-    assert_eq!(reread.active, checkpoint.active);
-}
-
 fn ctx_u2_expected_report(
     summary: &super::super::context_snapshot::LastBoundProjectionSummary,
     origin: crate::session::LastBoundOrigin,
@@ -10436,12 +8455,9 @@ async fn ctx_u2_check_actual_bound_report(
             omitted: 0,
         },
     );
-    // The count is the net reduction. Main and rebuilt sends replace the
-    // two missing bridge functions with the two flat MCP declarations.
-    assert_eq!(
-        expected.counts.removed,
-        if surface == super::super::context_snapshot::BoundProjectionSurface::Fork { 2 } else { 0 }
-    );
+    // This hosted Responses row omits both bridge functions and does
+    // not admit namespaced MCP tools on any of the three surfaces.
+    assert_eq!(expected.counts.removed, 2);
     assert!(!summary.declaration_view.lines().any(|name| {
         matches!(name, "bridge__discover" | "bridge__invoke")
     }));
@@ -10856,188 +8872,6 @@ async fn ctx_u2_auxiliary_preserves_last_bound_report() {
         .await;
 }
 
-/// waj2-U8 transport precondition: a bound build now needs an explicitly
-/// captured entry. These fixtures drive the legacy-equivalent route, so they
-/// attach Inactive/SendOnly; every assertion stays as written.
-fn u8_inactive_entry() -> xai_chat_state::NativeHistoryEntry {
-    xai_chat_state::NativeHistoryEntry::send_only(
-        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
-    )
-}
-
-fn u8_with_entry(
-    candidates: xai_chat_state::NativeToolCandidates,
-) -> xai_chat_state::NativeToolCandidates {
-    candidates
-        .with_history_entry(u8_inactive_entry())
-        .expect("freshly built candidates carry no entry")
-}
-
-impl super::SessionActor {
-    pub(in crate::session::acp_session) async fn native_history_shared_source_fixture() -> (
-        xai_chat_state::persistence::native::NativeCheckpoint,
-        ConversationRequest,
-        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequestContext,
-        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryCore,
-    ) {
-        use xai_grok_sampling_types::conversation::native_search_history::*;
-        let server = xai_grok_test_support::MockInferenceServer::start()
-            .await
-            .unwrap();
-        server.enqueue_response(
-            "/v1/messages",
-            u3_identity_frames(&["alpha__lookup", "zeta__fetch"]),
-        );
-        let session = U3IdentitySession::new(&server).await;
-        for name in ["alpha__lookup", "zeta__fetch"] {
-            register_native_fixture(
-                &session.actor,
-                name,
-                ToolNamespace::MCP,
-                "Current complete shared declaration",
-                serde_json::json!({"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}),
-            );
-        }
-        session.primary("u9-shared-source").await;
-        let checkpoint = u3_reload(&session).await;
-        let binding = session
-            .actor
-            .chat_state_handle
-            .capture_transport_binding()
-            .await
-            .unwrap();
-        let domain = NativeReplayDomain {
-            backend: binding.config.api_backend.clone(),
-            dialect: NativeReplayDialect::Messages,
-            model: binding.config.model.clone(),
-            row: binding.config.model.clone(),
-            provider: "offline".into(),
-            deployment: "loopback".into(),
-            deployment_revision: "1".into(),
-            endpoint: format!("{}/messages", binding.config.base_url),
-            principal: "nonsecret-fixture".into(),
-        };
-        session
-            .actor
-            .session_turn_active
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let owner = session
-            .actor
-            .chat_state_handle
-            .register_native_history_owner(
-                session.actor.session_id_string(),
-                "u9-shared-bound".into(),
-                domain.clone(),
-                NativeProjectionOwner::OwningPrimary,
-                session.actor.session_turn_active.clone(),
-            )
-            .await
-            .unwrap();
-        let (prepared, _) = session.actor.prepare_native_tool_candidates_timed().await;
-        let bundle = session.actor.prepared_tool_bundle(&prepared);
-        let projection = super::BridgeDeclarationProjection::prepared(bundle, Default::default());
-        let candidates = projection
-            .candidates()
-            .with_history_entry(xai_chat_state::NativeHistoryEntry::captured(
-                NativeHistoryRequirement::Selected,
-                xai_chat_state::NativeHistoryEntryIntent::OwningPrimary(owner.token()),
-            ))
-            .unwrap();
-        let (mut request, _) = session
-            .actor
-            .chat_state_handle
-            .build_request_with_binding(
-                candidates,
-                None,
-                false,
-                None,
-                session.actor.session_id_string(),
-                "u9-shared-bound".into(),
-            )
-            .await
-            .unwrap();
-        let capture = request
-            .native_bound_preparation
-            .as_ref()
-            .unwrap()
-            .context()
-            .unwrap()
-            .capture()
-            .clone();
-        request.items = session.actor.chat_state_handle.get_conversation().await;
-        checkpoint.matches_history(&request.items).unwrap();
-        let selected: Vec<_> = checkpoint
-            .source
-            .ordered_blocks
-            .iter()
-            .map(|block| block.coordinates.clone())
-            .collect();
-        let core = u7_core_for_domain(&checkpoint, &request, &selected, true, &domain).unwrap();
-        assert_eq!(core.loaded.definitions.len(), 2);
-        assert!(
-            core.decision
-                .groups
-                .iter()
-                .all(|group| group.action == NativeHistoryAction::Keep)
-        );
-        // This shared-binding fixture claims no primary ACK or Selected send.
-        let context = NativeHistoryRequestContext::captured(
-            NativeHistoryRequirement::Selected,
-            capture,
-            NativeHistoryWriteAuthority::SendOnly,
-        );
-        drop(owner);
-        session
-            .actor
-            .session_turn_active
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        (checkpoint, request, context, core)
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn native_history_identity_invalidates_loaded_authority() {
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    tokio::task::LocalSet::new().run_until(async {
-        let primary = crate::session::acp_session::native_history_policy_tests::native_late_a_first_b_scenario("pass").await;
-        let switch = super::SessionActor::native_idle_switch_observation("captured").await;
-        assert_eq!(switch["site"], "switch_view");
-        assert!(switch["notifications"].as_array().unwrap().is_empty());
-        assert_eq!(switch["loaded_definitions"], 0);
-        {
-            let (site, observation) = ("owning_primary", primary);
-            assert_eq!(observation["loaded_definitions"],0);
-            assert!(observation["resolution_names"].as_array().unwrap().is_empty());
-            assert!(observation["promotion_names"].as_array().unwrap().is_empty());
-            let notices = observation["notifications"].as_array().unwrap(); assert_eq!(notices.len(),1);
-            let accounting = &notices[0]["_meta"]["nativeHistoryAccounting"];
-            assert_eq!(accounting["site"],site);
-            let summary = accounting["summary"].as_str().unwrap();
-            assert_eq!(notices[0]["update"]["sessionUpdate"],"agent_message_chunk");
-            assert_eq!(notices[0]["update"]["content"]["text"],summary);
-            assert!(summary.len() <= 512 && summary.contains("aggregate="));
-            assert!(accounting["reasons"].as_u64().unwrap() <= 8);
-        }
-        let server = xai_grok_test_support::MockInferenceServer::start().await.unwrap();
-        server.enqueue_response("/v1/messages",u3_identity_frames(&["alpha__lookup","zeta__fetch"]));
-        let session = U3IdentitySession::new(&server).await;
-        let schemas = [
-            serde_json::json!({"type":"object","description":"Exact lookup schema","properties":{"query":{"type":"string","default":"account"}},"required":["query"],"additionalProperties":false}),
-            serde_json::json!({"type":"object","description":"Exact fetch schema","properties":{"limit":{"type":"integer","default":7}},"required":["limit"],"additionalProperties":false}),
-        ];
-        for (index,name) in ["alpha__lookup","zeta__fetch"].into_iter().enumerate() {
-            register_native_fixture(&session.actor,name,ToolNamespace::MCP,"U7 full declaration",schemas[index].clone());
-        }
-        session.primary("W11-real-current-identity").await;
-        let checkpoint = u3_reload(&session).await;
-        let request = u7_current_request(&session).await;
-        let selected:Vec<_> = checkpoint.source.ordered_blocks.iter().map(|block| block.coordinates.clone()).collect();
-        let core = u7_core(&checkpoint,&request,&selected,true).unwrap();
-        assert_eq!(core.loaded.definitions.len(),2,"the matching current producer has a real KEEP control before demotion");
-        u7_authority_matrix(&session,&checkpoint,&request,&schemas).await;
-    }).await;
-}
-
 // PR36-1 F2(i) (review of #36): the identity guard omits search_tool and
 // use_tool only when the request no longer declares them (the turn build drops
 // them, `turn.rs` `without_names`). The guard also runs on Inactive rows. If
@@ -11047,78 +8881,80 @@ async fn native_history_identity_invalidates_loaded_authority() {
 // as built, with no extra declaration, and passes.
 #[tokio::test(flavor = "current_thread")]
 async fn pr36_1_declared_bridge_names_still_refuse_on_admitted_messages_row() {
-    tokio::task::LocalSet::new().run_until(async {
-        let wire = ParentGoldenWire::start().await;
-        let fixture = a2_projection_fixture(
-            &ApiBackend::Messages,
-            true,
-            "xai",
-            A2Inventory::BridgeOnly,
-            &wire,
-        )
-        .await;
-        let actor = &fixture.actor;
-        assert_eq!(
-            crate::session::acp_session::switch_projection::select_native_history(
-                ApiBackend::Messages,
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let wire = ParentGoldenWire::start().await;
+            let fixture = a2_projection_fixture(
+                &ApiBackend::Messages,
                 true,
-                true
-            ),
-            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
-            "production is Inactive here; the guard is not gated on Selected"
-        );
-        let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;
-        let bundle = actor.prepared_tool_bundle(&prepared);
-        let projection = super::BridgeDeclarationProjection::prepared(
-            bundle,
-            prepared.mcp_specs.iter().map(|spec| spec.name.clone()).collect(),
-        );
-        let (built, binding) = a2_build_projection_request(actor, &projection).await;
-        let mut built = built;
-        built.search_admission = Some(xai_grok_sampling_types::SearchAdmission {
-            supports_search_tool: true,
-            has_searchable_tools: true,
-        });
-        let names: Vec<_> = built.tools.iter().map(|tool| tool.name.clone()).collect();
-        assert!(
-            names.iter().all(|name| name != "search_tool" && name != "use_tool"),
-            "the prepared bundle does not select either name: {names:?}"
-        );
-        assert!(
-            built
-                .tools
-                .iter()
-                .any(|tool| tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred),
-            "the admitted gate sees a deferred tool: {names:?}"
-        );
-        assert_eq!(binding.config.api_backend, ApiBackend::Messages);
-        assert!(binding.config.supports_search_tool);
-        let mut control = built.clone();
-        actor
-            .project_bound_bridge_declarations(&mut control, &binding, &projection)
-            .expect("the request as built passes");
-        for declared_names in [
-            &["search_tool"][..],
-            &["use_tool"][..],
-            &["search_tool", "use_tool"][..],
-        ] {
-            let mut request = built.clone();
-            for name in declared_names {
-                request
-                    .tools
-                    .push(crate::session::acp_session::support::declared_tool_spec(name));
-            }
-            let message = actor
-                .project_bound_bridge_declarations(&mut request, &binding, &projection)
-                .expect_err(&format!("a request that still declares {declared_names:?} is refused"))
-                .to_string();
-            assert!(
-                message.contains("prepared bridge identity is unavailable or mismatched"),
-                "refused by the identity comparison for {declared_names:?}: {message}"
+                "xai",
+                A2Inventory::BridgeOnly,
+                &wire,
+            )
+            .await;
+            let actor = &fixture.actor;
+            let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;
+            let bundle = actor.prepared_tool_bundle(&prepared);
+            let projection = super::BridgeDeclarationProjection::prepared(
+                bundle,
+                prepared
+                    .mcp_specs
+                    .iter()
+                    .map(|spec| spec.name.clone())
+                    .collect(),
             );
-        }
-    })
-    .await;
+            let (built, binding) = a2_build_projection_request(actor, &projection).await;
+            let mut built = built;
+            built.search_admission = Some(xai_grok_sampling_types::SearchAdmission {
+                supports_search_tool: true,
+                has_searchable_tools: true,
+            });
+            let names: Vec<_> = built.tools.iter().map(|tool| tool.name.clone()).collect();
+            assert!(
+                names
+                    .iter()
+                    .all(|name| name != "search_tool" && name != "use_tool"),
+                "the prepared bundle does not select either name: {names:?}"
+            );
+            assert!(
+                built
+                    .tools
+                    .iter()
+                    .any(|tool| tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred),
+                "the admitted gate sees a deferred tool: {names:?}"
+            );
+            assert_eq!(binding.config.api_backend, ApiBackend::Messages);
+            assert!(binding.config.supports_search_tool);
+            let mut control = built.clone();
+            actor
+                .project_bound_bridge_declarations(&mut control, &binding, &projection)
+                .expect("the request as built passes");
+            for declared_names in [
+                &["search_tool"][..],
+                &["use_tool"][..],
+                &["search_tool", "use_tool"][..],
+            ] {
+                let mut request = built.clone();
+                for name in declared_names {
+                    request
+                        .tools
+                        .push(crate::session::acp_session::support::declared_tool_spec(
+                            name,
+                        ));
+                }
+                let message = actor
+                    .project_bound_bridge_declarations(&mut request, &binding, &projection)
+                    .expect_err(&format!(
+                        "a request that still declares {declared_names:?} is refused"
+                    ))
+                    .to_string();
+                assert!(
+                    message.contains("prepared bridge identity is unavailable or mismatched"),
+                    "refused by the identity comparison for {declared_names:?}: {message}"
+                );
+            }
+        })
+        .await;
 }
 
 // PR36-1 F2(i) companion: when the request declares a name the prepared bundle
@@ -11263,161 +9099,6 @@ async fn pr36_1_same_length_element_mismatch_refuses_on_admitted_messages_row() 
     .await;
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn native_history_bridge_r11_uses_neutral_group_projection() {
-    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
-    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
-    tokio::task::LocalSet::new().run_until(async {
-        let wire = ParentGoldenWire::start().await;
-        let fixture = a2_projection_fixture(
-            &ApiBackend::Responses,
-            true,
-            "xai",
-            A2Inventory::BridgeOnly,
-            &wire,
-        )
-        .await;
-        let actor = &fixture.actor;
-        let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;
-        let bundle = actor.prepared_tool_bundle(&prepared);
-        let projection = super::BridgeDeclarationProjection::prepared(
-            bundle,
-            prepared.mcp_specs.iter().map(|spec| spec.name.clone()).collect(),
-        );
-        let (mut present, binding) = a2_build_projection_request(actor, &projection).await;
-        present.search_admission = Some(xai_grok_sampling_types::SearchAdmission {
-            supports_search_tool: true,
-            has_searchable_tools: true,
-        });
-        present.items.push(ConversationItem::Discovery {
-            item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
-                "type":"server_tool_use",
-                "id":"srvtoolu_bridge",
-                "name":"tool_search_tool_regex",
-                "input":{"query":"bridge query"}
-            }))
-            .unwrap(),
-        });
-        assert!(
-            present.tools.iter().any(|spec| spec.name == "bridge__discover"),
-            "the fixture starts with the bridge declaration"
-        );
-        crate::session::acp_session::switch_projection::HISTORY_S3_TEST_REQUIREMENT
-            .scope(
-                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
-                async {
-                    actor
-                        .project_bound_bridge_declarations(&mut present, &binding, &projection)
-                        .unwrap();
-                },
-            )
-            .await;
-        assert!(
-            present
-                .tools
-                .iter()
-                .all(|spec| spec.name != "bridge__discover" && spec.name != "bridge__invoke"),
-            "bridge-present D2 removes the bridge declarations"
-        );
-        let present_items = serde_json::to_string(&present.items).unwrap();
-        assert!(
-            present_items.contains("bridge query"),
-            "frozen D2 keeps the discovery group"
-        );
-        assert!(
-            !present_items.contains("Historical search recorded"),
-            "bridge-present D2 does not demote the group to neutral F"
-        );
-
-        let absent_projection = super::BridgeDeclarationProjection::prepared(
-            super::ToolSpecBundle::default(),
-            Default::default(),
-        );
-        let mut rejected = ConversationRequest {
-            items: vec![ConversationItem::assistant("[tool_search] \"bridge query\"")],
-            ..Default::default()
-        };
-        let rejected_summary = crate::session::acp_session::switch_projection::HISTORY_S3_TEST_REQUIREMENT
-            .scope(
-                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
-                async {
-                    let stored = crate::session::acp_session::switch_projection::select_native_history(
-                        ApiBackend::Messages,
-                        true,
-                        xai_grok_sampling_types::SearchAdmission::for_row(true, &rejected.tools)
-                            .has_searchable_tools,
-                    );
-                    actor.project_bridge_declarations(
-                        &mut rejected,
-                        &ApiBackend::Messages,
-                        true,
-                        &absent_projection,
-                        stored,
-                    )
-                },
-            )
-            .await;
-        assert!(
-            rejected_summary.is_err(),
-            "a bridge-absent query-bearing summary is rejected as F"
-        );
-
-        let mut neutral = ConversationRequest {
-            items: vec![ConversationItem::Discovery {
-                item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
-                    "type":"server_tool_use",
-                    "id":"srvtoolu_neutral",
-                    "name":"tool_search_tool_regex",
-                    "input":{"query":"bridge query"}
-                }))
-                .unwrap(),
-            }],
-            ..Default::default()
-        };
-        crate::session::acp_session::switch_projection::HISTORY_S3_TEST_REQUIREMENT
-            .scope(
-                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
-                async {
-                    let stored = crate::session::acp_session::switch_projection::select_native_history(
-                        ApiBackend::Messages,
-                        true,
-                        xai_grok_sampling_types::SearchAdmission::for_row(true, &neutral.tools)
-                            .has_searchable_tools,
-                    );
-                    actor
-                        .project_bridge_declarations(
-                            &mut neutral,
-                            &ApiBackend::Messages,
-                            true,
-                            &absent_projection,
-                            stored,
-                        )
-                        .unwrap();
-                },
-            )
-            .await;
-        let neutral_items = serde_json::to_string(&neutral.items).unwrap();
-        assert!(
-            neutral_items.contains("Historical search recorded"),
-            "bridge-absent discovery becomes one neutral group"
-        );
-        assert!(
-            !neutral_items.contains("bridge query"),
-            "neutral F drops the discovery query"
-        );
-        assert_eq!(
-            crate::session::acp_session::switch_projection::select_native_history(
-                xai_grok_sampling_types::ApiBackend::Messages,
-                true,
-                true,
-            ),
-            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
-            "K5 switches the production selector on"
-        );
-    }).await;
-    }).await
-}
-
 fn f2_tool(name: &str) -> xai_grok_sampling_types::ToolSpec {
     xai_grok_sampling_types::ToolSpec {
         name: name.to_owned(),
@@ -11509,7 +9190,6 @@ fn assert_turn_tools(
         &config.api_backend,
         config.supports_search_tool,
         &projection,
-        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
     )?;
     let namespaced = request
         .tools
@@ -11566,15 +9246,26 @@ async fn project_bridge_withholds_on_an_eligible_namespace_row() {
                     &ApiBackend::Responses,
                     false,
                     &projection,
-                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
                 )
                 .expect("eligible identity holds");
-            assert!(request.tools.iter().all(|tool| tool.name != "search_tool" && tool.name != "use_tool"));
-            assert!(request.tools.iter().any(|tool| tool.name == "crm__list" && tool.namespace.as_deref() == Some("mcp__crm")));
+            assert!(
+                request
+                    .tools
+                    .iter()
+                    .all(|tool| tool.name != "search_tool" && tool.name != "use_tool")
+            );
+            assert!(
+                request.tools.iter().any(|tool| tool.name == "crm__list"
+                    && tool.namespace.as_deref() == Some("mcp__crm"))
+            );
             assert!(request.tools.iter().any(|tool| tool.name == "read_file"));
 
             let empty = f2_projection(
-                vec![f2_tool("search_tool"), f2_tool("use_tool"), f2_tool("read_file")],
+                vec![
+                    f2_tool("search_tool"),
+                    f2_tool("use_tool"),
+                    f2_tool("read_file"),
+                ],
                 &[],
                 &[ToolKind::SearchTool, ToolKind::UseTool, ToolKind::Read],
             );
@@ -11584,13 +9275,7 @@ async fn project_bridge_withholds_on_an_eligible_namespace_row() {
                 ToolSearchMode::Server,
             );
             actor
-                .project_bridge_declarations(
-                    &mut zero,
-                    &ApiBackend::Responses,
-                    false,
-                    &empty,
-                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
-                )
+                .project_bridge_declarations(&mut zero, &ApiBackend::Responses, false, &empty)
                 .expect("zero MCP stays on the early return");
             assert!(zero.tools.iter().any(|tool| tool.name == "search_tool"));
             assert!(zero.tools.iter().any(|tool| tool.name == "use_tool"));
@@ -11624,11 +9309,20 @@ async fn project_bridge_withholds_on_an_eligible_namespace_row() {
                     &ApiBackend::Responses,
                     false,
                     &partial,
-                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
                 )
                 .expect("a partial drop still matches selection");
-            assert!(some_dropped.tools.iter().all(|tool| tool.name != "search_tool" && tool.name != over_name));
-            assert!(some_dropped.tools.iter().any(|tool| tool.name == "crm__list"));
+            assert!(
+                some_dropped
+                    .tools
+                    .iter()
+                    .all(|tool| tool.name != "search_tool" && tool.name != over_name)
+            );
+            assert!(
+                some_dropped
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "crm__list")
+            );
 
             let mut ineligible = f2_request_from_projection(
                 &projection,
@@ -11641,10 +9335,14 @@ async fn project_bridge_withholds_on_an_eligible_namespace_row() {
                     &ApiBackend::Responses,
                     false,
                     &projection,
-                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
                 )
                 .expect("ineligible row keeps the bridge");
-            assert!(ineligible.tools.iter().any(|tool| tool.name == "search_tool"));
+            assert!(
+                ineligible
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "search_tool")
+            );
             assert!(ineligible.tools.iter().all(|tool| tool.namespace.is_none()));
         })
         .await;
@@ -11903,34 +9601,30 @@ async fn aux_side_call_matches_the_eligible_turn_tools() {
                 ToolSearchMode::Server,
             );
             actor
-                .project_bridge_declarations(
-                    &mut turn,
-                    &ApiBackend::Responses,
-                    false,
-                    &projection,
-                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
-                )
+                .project_bridge_declarations(&mut turn, &ApiBackend::Responses, false, &projection)
                 .expect("turn projection");
-            let inventory: super::child_tool_projection::ToolIdentityInventory = std::sync::Arc::from(
-                specs
-                    .iter()
-                    .zip([ToolKind::SearchTool, ToolKind::UseTool, ToolKind::Other])
-                    .map(|(spec, kind)| {
-                        (
-                            ToolDefinition::function(
-                                spec.name.clone(),
-                                spec.description.clone(),
-                                spec.parameters.clone(),
-                            ),
-                            xai_grok_tools::types::tool::ToolNamespace::MCP,
-                            kind,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            );
-            let bundle = super::ToolSpecBundle::from_selected(inventory, specs.into_iter().enumerate())
-                .with_mcp_membership(["crm__list".to_owned()].into_iter().collect());
+            let inventory: super::child_tool_projection::ToolIdentityInventory =
+                std::sync::Arc::from(
+                    specs
+                        .iter()
+                        .zip([ToolKind::SearchTool, ToolKind::UseTool, ToolKind::Other])
+                        .map(|(spec, kind)| {
+                            (
+                                ToolDefinition::function(
+                                    spec.name.clone(),
+                                    spec.description.clone(),
+                                    spec.parameters.clone(),
+                                ),
+                                xai_grok_tools::types::tool::ToolNamespace::MCP,
+                                kind,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                );
+            let bundle =
+                super::ToolSpecBundle::from_selected(inventory, specs.into_iter().enumerate())
+                    .with_mcp_membership(["crm__list".to_owned()].into_iter().collect());
             super::super::side_call::AUX_BRIDGE_PROJECTION_FAILED.with(|failed| failed.set(false));
             let aux = actor.parent_cached_request(super::super::side_call::AuxCall {
                 items: Vec::new(),
@@ -11944,7 +9638,6 @@ async fn aux_side_call_matches_the_eligible_turn_tools() {
                     responses_dialect: Some(ResponsesReplayDialect::Codex),
                     ..Default::default()
                 },
-                latch: Default::default(),
                 conv_id: "aux".into(),
                 req_id: "aux".into(),
             });
@@ -11956,8 +9649,16 @@ async fn aux_side_call_matches_the_eligible_turn_tools() {
             let aux_names: Vec<_> = aux.tools.iter().map(|tool| tool.name.as_str()).collect();
             let turn_names: Vec<_> = turn.tools.iter().map(|tool| tool.name.as_str()).collect();
             assert_eq!(aux_names, turn_names);
-            assert!(aux.tools.iter().any(|tool| tool.namespace.as_deref() == Some("mcp__crm")));
-            assert!(aux.tools.iter().all(|tool| tool.name != "search_tool" && tool.name != "use_tool"));
+            assert!(
+                aux.tools
+                    .iter()
+                    .any(|tool| tool.namespace.as_deref() == Some("mcp__crm"))
+            );
+            assert!(
+                aux.tools
+                    .iter()
+                    .all(|tool| tool.name != "search_tool" && tool.name != "use_tool")
+            );
         })
         .await;
 }

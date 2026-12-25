@@ -98,7 +98,6 @@ async fn create_test_actor(
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
         switches: Default::default(),
-        native_form_latch: Default::default(),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
         active_work: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),

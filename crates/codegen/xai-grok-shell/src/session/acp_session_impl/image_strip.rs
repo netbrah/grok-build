@@ -61,13 +61,7 @@ impl SessionActor {
         stripped_urls: &[std::sync::Arc<str>],
         reason: &StripReason,
     ) -> bool {
-        let Some(first) = stripped_urls.first() else {
-            return false;
-        };
-        reason == &StripReason::ServerRejected
-            && stripped_urls
-                .iter()
-                .all(|url| url.as_ref() == first.as_ref())
+        reason.rejected_image(stripped_urls).is_some()
     }
 
     /// Drop abandoned strips at a turn boundary while retaining timed-out requests whose terminal event still owes one request-scoped side effect.
@@ -142,15 +136,15 @@ impl SessionActor {
         self.pending_image_strip.lock().clear();
     }
 
-    /// Wait for any active strip write before validating and restoring history.
+    /// Wait for any active retry notice before validating and restoring history.
     pub(crate) async fn prepare_image_strips_for_rewind(
         &self,
     ) -> tokio::sync::OwnedRwLockWriteGuard<()> {
         self.image_strip_rewrite_barrier.lock_rewind().await
     }
 
-    /// Handle `SamplingEvent::ImagesStripped`: buffer a request-local strip for [`Self::apply_pending_image_strip`].
-    /// A request-local strip instead notifies the user immediately.
+    /// Defer a confirmed single-image rejection until its terminal event.
+    /// Other retries notify the user immediately.
     pub(crate) async fn handle_images_stripped(
         &self,
         request_id: RequestId,

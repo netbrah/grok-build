@@ -162,11 +162,13 @@ fn reattach_completion_roundtrips_durable_log() {
         // The write is async relative to the PromptResponse, so poll briefly (the PTY port does the same via wait_for_turn_completed)
         let durable_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let recorded = find_session_updates_file(&sid).is_some_and(|updates| {
-                std::fs::read_to_string(&updates)
-                    .unwrap_or_default()
-                    .contains("turn_completed")
-            });
+            let recorded = xai_grok_shell::session::persistence::find_session_dir_by_id(&sid)
+                .and_then(|dir| xai_grok_shell::session::SessionTranscriptReader::open(&dir).ok())
+                .is_some_and(|view| {
+                    view.bytes("updates.jsonl")
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .is_some_and(|s| s.contains("turn_completed"))
+                });
             if recorded {
                 break;
             }
@@ -348,17 +350,4 @@ fn leader_kill_reconnect_reloads_without_duplicating_history() {
 
         a.sever();
     });
-}
-
-/// Locate `<grok_home>/sessions/<enc-cwd>/<sid>/updates.jsonl` without the (internal) cwd encoder.
-/// Scan one level of cwd dirs, the same approach as session_load_perf's `locate_session_dir`.
-fn find_session_updates_file(sid: &str) -> Option<PathBuf> {
-    let sessions = effective_grok_home().join("sessions");
-    for entry in std::fs::read_dir(&sessions).ok()?.flatten() {
-        let candidate = entry.path().join(sid).join("updates.jsonl");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }

@@ -2413,22 +2413,26 @@ Grok automatically persists conversations to disk. This works across all modes: 
 
 ### Storage Layout
 
-Sessions are stored under `~/.grok/sessions/`, organized by URL-encoded working directory:
+Grok groups sessions by working directory. New sessions use the following layout.
 
 ```
-~/.grok/sessions/<encoded-cwd>/<session-id>/
-  summary.json            # metadata: title, timestamps, model, message count
-  updates.jsonl           # ACP session update stream (conversation + tool calls)
-  chat_history.jsonl      # raw chat messages sent to the model
-  plan.json               # TODO/task list state
-  rewind_points.jsonl     # file snapshots for /rewind undo
-  signals.json            # session signals (turn count, token usage)
-  feedback.jsonl          # user feedback and ratings
-  compaction_checkpoints/ # saved state from auto-compact
-  subagents/              # child session directories (when subagents are enabled)
+~/.grok/sessions-v2/<encoded-cwd>/<session-id>/
+  lease/                   # writer reservations
+  journal/                 # numbered, checksummed segments
+  blobs/                   # content-addressed payloads
+  summary.json             # cached session metadata
+  usage.json               # cached usage totals
+  plan.json                # task list
+  signals.json             # session counters
+  goal/state.json          # goal progress
+  workflows/               # workflow state
+  feedback.jsonl           # feedback and ratings
+  subagents/               # child metadata
 ```
 
-`summary.json` is the index entry — it contains the session title, model ID, creation/update timestamps, and parent session reference (for restored sessions). `updates.jsonl` is the authoritative conversation log that drives `/load` and session restore.
+The journal records turns, updates, tool calls and results, rewind points and compaction checkpoints. Readers follow the selected branch through the last accepted record. Keep the lease, journal and blob directories together. The search index in `sessions-v2/session_search.sqlite` can be rebuilt.
+
+Grok reads older sessions from `sessions/` and copies them on first writable use. See the [session guide](../xai-grok-pager/docs/user-guide/17-sessions.md) for migration, rollback and recovery on shared storage.
 
 ### TUI
 
@@ -2493,7 +2497,8 @@ The agent persists all session updates automatically. Clients can reconnect and 
 | Path                  | Description                                         |
 | --------------------- | --------------------------------------------------- |
 | `~/.grok/config.toml` | Configuration file                                  |
-| `~/.grok/sessions/`   | Persisted sessions (organized by working directory) |
+| `~/.grok/sessions-v2/` | Session journals and search index |
+| `~/.grok/sessions/` | Read-only legacy sessions |
 | `~/.grok/auth.json`   | Authentication credentials (auto-managed)           |
 | `~/.grok/memory/`     | Cross-session memory files and index                |
 | `~/.grok/skills/`     | User-scoped skill definitions                       |
@@ -2673,21 +2678,7 @@ timeout_secs = 300.0
 
 ### Inspecting session data
 
-Session files are plain JSON/JSONL and can be inspected directly:
-
-```bash
-# Find sessions for the current directory
-ls ~/.grok/sessions/
-
-# Read session metadata
-cat ~/.grok/sessions/<encoded-cwd>/<session-id>/summary.json | jq .
-
-# View conversation history
-cat ~/.grok/sessions/<encoded-cwd>/<session-id>/updates.jsonl | head -20
-
-# Count turns in a session
-wc -l ~/.grok/sessions/<encoded-cwd>/<session-id>/chat_history.jsonl
-```
+To inspect cached metadata, locate the session directory under `~/.grok/sessions-v2/` and run `jq . summary.json` there. Use session updates for conversation history. A single segment may omit earlier turns and include records excluded by a rewind.
 
 ### Context window full
 

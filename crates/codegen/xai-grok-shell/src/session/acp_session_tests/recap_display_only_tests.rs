@@ -1602,7 +1602,6 @@ async fn parent_cached_request_pins_fail_length_policy() {
             responses_dialect: None,
             ..Default::default()
         },
-        latch: Default::default(),
         conv_id: "conv".to_string(),
         req_id: "req".to_string(),
     });
@@ -1711,7 +1710,6 @@ pub(super) fn assert_compact_recap_request(
     );
     assert!(request.tools.is_empty());
     assert!(request.hosted_tools.is_empty());
-    assert!(request.native_eligible_inputs.is_none());
     assert_eq!(request.search_admission, None);
     assert_eq!(request.ultra_wire_effort, None);
     assert_eq!(request.prompt_cache_key, None);
@@ -2000,19 +1998,6 @@ async fn auxiliary_mcp_selection_keeps_builtin_snapshot_and_captured_row() {
                     }
                     let binding = fixture.actor.chat_state_handle.capture_transport_binding().await.unwrap();
                     assert_auxiliary_binding(&binding, &fixture.a);
-                    let expected_native_inputs = if call == "recap" {
-                        None
-                    } else {
-                        let (prepared, _) = fixture.actor.prepare_native_tool_candidates_timed().await;
-                        let prepared = prepared.for_backend(&binding.config.api_backend);
-                        let bundle = fixture.actor.prepared_tool_bundle(prepared);
-                        let (_, inputs) = xai_chat_state::NativeToolCandidates::with_mcp_membership(
-                            bundle.specs,
-                            prepared.mcp_specs.iter().map(|spec| spec.name.clone()).collect(),
-                        ).with_native_inputs(bundle.native_inputs).select_with_identity(&binding.config);
-                        assert!(inputs.is_some());
-                        inputs
-                    };
                     let guard = AuxiliaryGuard::new(fixture.b.clone());
                     match call {
                         "btw" => { fixture.actor.handle_side_question("What matters?", Vec::new()).await.unwrap(); }
@@ -2040,27 +2025,10 @@ async fn auxiliary_mcp_selection_keeps_builtin_snapshot_and_captured_row() {
                         "U6 side-question admission uses captured A; recap stays tool-free");
                     let mut expected_request = baseline.clone();
                     expected_request.tools = expected_tools;
-                    expected_request.native_eligible_inputs = expected_native_inputs;
-                    let native_identity = |request: &ConversationRequest| {
-                        request.native_eligible_inputs.as_ref().map(|inputs| {
-                            assert!(inputs.matches_specs(&request.tools));
-                            inputs.entries().iter().map(|entry| serde_json::json!({
-                                "position": entry.position(),
-                                "namespace_kind": entry.namespace_kind(),
-                                "qualified_namespace": entry.qualified_namespace(),
-                                "child_name": entry.child_name(),
-                                "declaration": entry.declaration(),
-                                "schema_bytes": entry.schema_bytes(),
-                                "schema_digest": entry.schema_digest(),
-                            })).collect::<Vec<_>>()
-                        })
-                    };
-                    assert_eq!(native_identity(request), native_identity(&expected_request),
-                        "recap and side-question native inputs must match captured selection");
                     expected_request.x_grok_conv_id = request.x_grok_conv_id.clone();
                     expected_request.x_grok_req_id = request.x_grok_req_id.clone();
                     assert_eq!(format!("{request:?}"), format!("{expected_request:?}"),
-                        "U6 complete auxiliary request differs only by selected MCP, captured native inputs and fresh request IDs");
+                        "U6 complete auxiliary request differs only by selected MCP and fresh request IDs");
                     assert_auxiliary_wire(&fixture, &fixture.a.config.model);
                     assert_auxiliary_wire(&control, &control.a.config.model);
                     let body = fixture.server_a.requests()[0].body.clone().unwrap();

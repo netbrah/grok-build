@@ -179,8 +179,8 @@ impl From<PrefireOutcome> for PrefirePass1Run {
         }
     }
 }
-/// Test hook: runs once, on the compaction task, right after the retention read and before the
-/// replace is sent, so a test can land a chat-state command inside that window deterministically.
+// Test hook: runs once, on the compaction task, right after the retention read and before the
+// replace is sent, so a test can land a chat-state command inside that window deterministically.
 #[cfg(test)]
 thread_local! {
     pub(crate) static AFTER_RETENTION_READ: std::cell::RefCell<
@@ -251,21 +251,10 @@ impl SessionActor {
                 .and_then(|entry| entry.info.model_family)
         })
     }
-    #[cfg(test)]
     pub(super) async fn prepare_compaction_tool_surface(
         &self,
         binding: &xai_chat_state::RequestTransportBinding,
     ) -> Result<CompactionToolSurface, acp::Error> {
-        let history = self.chat_state_handle.get_conversation().await;
-        self.compaction_surface_at(binding, &history).await
-    }
-
-    async fn compaction_surface_at(
-        &self,
-        binding: &xai_chat_state::RequestTransportBinding,
-        history: &[ConversationItem],
-    ) -> Result<CompactionToolSurface, acp::Error> {
-        let latch = *self.native_form_latch.lock();
         let hosted_tools = self.captured_hosted_tools();
         let (prepared, _) = self.prepare_native_tool_candidates_timed().await;
         let projection = self
@@ -277,34 +266,15 @@ impl SessionActor {
             .ok_or_else(|| {
                 acp::Error::internal_error().data("native compaction projection is unavailable")
             })?;
-        let (tools, inputs) = projection
-            .candidates()
-            .select_with_identity(&binding.config);
+        let tools = projection.candidates().select_for_row(&binding.config);
         let mut request = ConversationRequest::default().with_tools(tools);
-        request.native_eligible_inputs = inputs;
-        // Admission uses the pre-strip tool surface (unlike the primary turn,
-        // which strips before `for_row`). On a bridge-only Messages+sst surface
-        // `request.search_admission.admitted()` stays true here while `stored`
-        // resolves Inactive; mode parity (`kpn9_mode_parity`) compares `stored`.
         request.search_admission = Some(xai_grok_sampling_types::SearchAdmission::for_row(
             binding.config.supports_search_tool,
             &request.tools,
         ));
         request.tool_search = binding.config.tool_search;
         request.responses_dialect = binding.config.responses_dialect;
-        // Same post-strip vote and history demote as the primary turn (n9).
-        let vote = super::switch_projection::vote_native_history(
-            &binding.config.api_backend,
-            binding.config.supports_search_tool,
-            &request.tools,
-            |spec| spec.name.as_str(),
-        );
-        let stored = if vote.needs_history() && latch.d2_sent_since_cut {
-            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive
-        } else {
-            vote.settle(history)
-        };
-        self.project_bound_bridge_declarations_stored(&mut request, binding, &projection, stored)
+        self.project_bound_bridge_declarations(&mut request, binding, &projection)
             .map_err(|error| {
                 acp::Error::internal_error().data(format!(
                     "native compaction tool preparation failed: {error}",
@@ -314,8 +284,6 @@ impl SessionActor {
             tools: request.tools,
             hosted_tools,
             search_admission: request.search_admission,
-            thinking_cut_after_item: latch.thinking_cut_after_item,
-            native_eligible_inputs: request.native_eligible_inputs,
         })
     }
 
@@ -341,7 +309,7 @@ impl SessionActor {
             .await
             .map_err(CompactFailure::Deterministic)?;
         let tool_surface = self
-            .compaction_surface_at(&binding, &history)
+            .prepare_compaction_tool_surface(&binding)
             .await
             .map_err(CompactFailure::Deterministic)?;
         let compaction_tool_tokens =
@@ -758,20 +726,11 @@ fn project_preserved_reseed_tokens(
     ((preserved_estimate as f64 * ratio).round() as u64).min(tokens_before)
 }
 impl SessionActor {
-    /// Where the transcript would be, without asking the filesystem: callers on a hot path do the `exists()` themselves, off the actor's thread.
-    pub(crate) fn transcript_path(&self) -> std::path::PathBuf {
-        crate::session::persistence::session_dir(&self.session_info).join("updates.jsonl")
-    }
-    /// Path to the raw `updates.jsonl` transcript if it exists, else `None`.
-    /// `pub(crate)` so the `Transcript`-mode dispatch in `compaction_segments` and transcript-location pointers can both reuse it.
-    /// The `path.exists()` guard keeps the pointer safe when a session never wrote one.
+    /// The journal may roll or change owners between calls.
     pub(crate) fn get_transcript_path(&self) -> Option<String> {
-        let path = self.transcript_path();
-        if path.exists() {
-            Some(path.to_string_lossy().into_owned())
-        } else {
-            None
-        }
+        let dir = crate::session::persistence::session_dir(&self.session_info);
+        crate::session::SessionTranscriptReader::published_segment(&dir)
+            .map(|path| path.to_string_lossy().into_owned())
     }
     /// Increment the compaction counter and launch a pre-compaction memory flush.
     ///
@@ -841,18 +800,6 @@ impl SessionActor {
         )
     )]
     pub(crate) async fn run_compact(self: &Arc<Self>) -> Result<(), acp::Error> {
-        // add30 B (øp Q3): the `run_compact_only` pre-loss refusal, scoped to
-        // Selected. Inactive manual compaction (slash `/compact`, ext
-        // `compact`) is unchanged.
-        if self.current_row_native_history().await
-            == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
-            && self.chat_state_handle.native_source_unretained().await
-        {
-            return Err(crate::sampling::error::local_error(
-                "native_history_pre_loss_compaction",
-                "compaction refused until the native source is retained",
-            ));
-        }
         let (_cancel, _cancel_scope) = self.compaction.cancel.enter();
         self.record_compaction_variant();
         let total_tokens = self.chat_state_handle.get_total_tokens().await;
@@ -1516,7 +1463,6 @@ impl SessionActor {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::Span::current().record("compaction_prefix_released", true);
         }
-        self.update_native_form_latch_after_compaction().await;
         // The replace may have carried results that landed after the retention read.
         let new_len = self.chat_state_handle.get_conversation_len().await;
         self.compaction
@@ -1586,44 +1532,6 @@ impl SessionActor {
         );
         Ok(())
     }
-    // apex-ayl.89 (C1-lite): project the candidate history to its final
-    // Messages form and run the N3 per-item caps. Items + the session's
-    // CURRENT model + the session's cache_ttl (tools are uniform across
-    // every turn of the session — not a compaction-specific vector; an
-    // over-cap tool definition bricks every turn regardless of
-    // compaction — pre-existing, out of scope). model + cache_ttl come
-    // from the SAME source the turn's request uses (request_builder.rs:85
-    // — chat-state actor turn-request source; sampler_turn.rs:777 — shell
-    // client-config source; both read sampling_config.cache_ttl, and
-    // get_sampling_config() here is the same state as the actor side —
-    // fix-pass 2 R5; the compaction summarization call at :1404 is the
-    // precedent) so R8 thinking suppression and the head system block's
-    // ttl field project identically (fix-pass 1 m1/m2).
-    /// kp-bud (a): a landed native projection that is still pending would leave this
-    /// compaction's rewrite stale. Reconcile it first, on any turn (Selected or not), with a
-    /// bounded wait; a failure leaves the rewrite to defer and the budget gate to decide.
-    pub(crate) async fn reconcile_pending_projection_before_compaction(&self) {
-        if self.chat_state_handle.native_projection_pending().await != Some(true) {
-            return;
-        }
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.chat_state_handle.reconcile_native_history_projection(),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(reason)) => {
-                tracing::warn!(?reason, "compaction: the pending native projection did not reconcile");
-            }
-            Err(_) => tracing::warn!("compaction: reconciling the pending native projection timed out"),
-        }
-    }
-
-    /// kp-bud (c), (d): no sample runs over the context window. Over it, compact once when the
-    /// caller may (a compaction reconciles a pending projection first and installs only on its
-    /// ack); if the history is still over the window, refuse the sample with a visible error
-    /// instead of sending an oversize request.
     pub(crate) async fn budget_gate_before_sample(
         self: &Arc<Self>,
         may_compact: bool,
@@ -1673,11 +1581,7 @@ impl SessionActor {
         if pending.is_empty() {
             return;
         }
-        let item_digest = |item: &ConversationItem| {
-            xai_chat_state::persistence::native::history_boundary(std::slice::from_ref(item))
-                .ok()
-                .map(|b| b.digest)
-        };
+        let item_digest = |item: &ConversationItem| serde_json::to_vec(item).ok();
         let mut cursor = 0usize;
         for item in pending {
             let Some(want) = item_digest(&item) else {
@@ -1685,7 +1589,7 @@ impl SessionActor {
                 continue;
             };
             if let Some(pos) = history.iter().skip(cursor)
-                .position(|existing| item_digest(existing).as_deref() == Some(want.as_str()))
+                .position(|existing| item_digest(existing).as_deref() == Some(want.as_slice()))
             {
                 cursor += pos + 1;
             } else {
@@ -1890,7 +1794,6 @@ impl SessionActor {
         original: &mut Option<(xai_chat_state::TurnHead, xai_chat_state::CompactionSnapshot)>,
     ) -> Result<(), acp::Error> {
         let (cancel, _cancel_scope) = self.compaction.cancel.enter();
-        self.reconcile_pending_projection_before_compaction().await;
         let tokens_before = self.chat_state_handle.get_total_tokens().await;
         tracing::Span::current().record("compaction_tokens_before", tokens_before as i64);
         self.signals_handle().record_compaction(tokens_before);
@@ -2093,9 +1996,7 @@ impl SessionActor {
         let sampling_client = self
             .prepare_chat_completion_from_binding(&mut binding, false)
             .await?;
-        let tool_surface = self
-            .compaction_surface_at(&binding, &codex_provider_conversation)
-            .await?;
+        let tool_surface = self.prepare_compaction_tool_surface(&binding).await?;
         let compaction_tool_tokens =
             xai_chat_state::estimate_tool_specs_tokens(&tool_surface.tools);
         #[cfg(test)]
@@ -2878,7 +2779,7 @@ impl SessionActor {
                 .is_some(),
             "compaction: last-turn image context"
         );
-        let transcript_hint = self.transcript_hint();
+        let transcript_hint = self.transcript_hint().await;
         let summary_count = self
             .compaction
             .count
@@ -3036,7 +2937,6 @@ impl SessionActor {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::Span::current().record("compaction_prefix_released", true);
         }
-        self.update_native_form_latch_after_compaction().await;
         self.reseed_active_goal_after_compaction().await;
         let new_len = self.chat_state_handle.get_conversation_len().await;
         if self.startup_hints.inherited_prefix_len.is_some() {
@@ -3364,32 +3264,6 @@ impl SessionActor {
             ));
         }
     }
-    /// Ruling 10 (kp-u4): clear the session form latch and positional thinking
-    /// cut at a compaction commit iff no `Discovery` item survives in the
-    /// installed post-compaction history (e.g. a fork child whose re-pinned
-    /// inherited prefix still holds D2-sent Discovery keeps the latch set).
-    async fn update_native_form_latch_after_compaction(&self) {
-        let installed = self.chat_state_handle.get_conversation().await;
-        let has_surviving_discovery = installed
-            .iter()
-            .any(|item| matches!(item, ConversationItem::Discovery { .. }));
-        if has_surviving_discovery {
-            return;
-        }
-        let changed = {
-            let mut latch = self.native_form_latch.lock();
-            if latch.d2_sent_since_cut || latch.thinking_cut_after_item.is_some() {
-                latch.d2_sent_since_cut = false;
-                latch.thinking_cut_after_item = None;
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
-            self.persist_native_form_latch();
-        }
-    }
 
     /// Compact without auto-continue. The outer turn loop rebuilds and retries.
     /// Emits telemetry (`auto_compact_fired`) and UI notifications automatically.
@@ -3413,12 +3287,6 @@ impl SessionActor {
         lossy_input: bool,
     ) -> Result<(), acp::Error> {
         use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
-        if self.chat_state_handle.native_source_unretained().await {
-            return Err(crate::sampling::error::local_error(
-                "native_history_pre_loss_compaction",
-                "compaction refused until the native source is retained",
-            ));
-        }
         let (_cancel, _cancel_scope) = self.compaction.cancel.enter();
         let _compaction_phase = self.turn_phases.begin_compaction();
         self.record_compaction_variant();
@@ -3890,6 +3758,7 @@ mod binding_tests {
             .set_current_model_id(acp::ModelId::new("u7-operator"));
         let mut entry = support::entry_with_search_flag("u7-source-a", case.admitted);
         entry.info.model_family = case.family.map(Into::into);
+        entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
         actor.models_manager.insert_test_entry("u7-source-a", entry);
         actor.models_manager.insert_test_entry(
             "u7-installed-b",
@@ -3912,6 +3781,7 @@ mod binding_tests {
         a.config.reasoning_effort = Some(ReasoningEffort::High);
         a.config.ultra_wire_effort = Some(ReasoningEffort::Medium);
         a.config.supports_search_tool = case.admitted;
+        a.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
         a.config.max_completion_tokens = Some(if case.expected_engine == ExpectedEngine::Remote {
             24_000
         } else {
@@ -5064,7 +4934,7 @@ mod binding_tests {
                 .count();
             assert_eq!(
                 candidate_count,
-                usize::from(index > 0 && case.backend == ApiBackend::Messages && case.admitted)
+                usize::from(index > 0 && case.backend == ApiBackend::Messages)
             );
             assert_eq!(
                 (inputs.token_kind, &inputs.token_input, inputs.tool_tokens),
@@ -5174,7 +5044,6 @@ mod binding_tests {
     async fn f10_primary_request(
         actor: &SessionActor,
     ) -> (ConversationRequest, RequestTransportBinding) {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
         let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;
         let projection = actor
             .bridge_projection_for_turn(
@@ -5183,12 +5052,7 @@ mod binding_tests {
                 super::super::child_tool_projection::ChildMessagingGrant::Ungranted,
             )
             .unwrap();
-        let candidates = projection
-            .candidates()
-            .with_history_entry(xai_chat_state::NativeHistoryEntry::send_only(
-                NativeHistoryRequirement::Inactive,
-            ))
-            .unwrap();
+        let candidates = projection.candidates();
         let (mut request, binding) = actor
             .chat_state_handle
             .build_request_with_binding(

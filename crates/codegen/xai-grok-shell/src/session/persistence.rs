@@ -249,9 +249,8 @@ pub enum PersistenceMsg {
     DispatchChat(Box<store_actor::DispatchChat>),
     #[doc(hidden)]
     Resume {
-        respond_to: tokio::sync::oneshot::Sender<
-            io::Result<crate::session::storage::PersistedDataLight>,
-        >,
+        respond_to:
+            tokio::sync::oneshot::Sender<io::Result<crate::session::storage::PersistedDataLight>>,
     },
     #[doc(hidden)]
     Retire(store_actor::Retire),
@@ -273,66 +272,24 @@ pub enum PersistenceMsg {
     },
     /// Replace the entire chat history (used for compaction)
     ReplaceChatHistory(Vec<ConversationItem>),
-    GuardedLegacyReplace(Vec<ConversationItem>),
-    ReadNativeHistory {
-        respond_to: tokio::sync::oneshot::Sender<
-            Result<
-                xai_chat_state::persistence::native::NativeRead,
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    /// Flush queued chat writes, then read the raw authority record and the chat file under one
-    /// lock (reconcile of a pending projection after memory moved on).
-    ReadNativeReconcile {
-        respond_to: tokio::sync::oneshot::Sender<
-            Result<
-                xai_chat_state::persistence::native::NativeReconcileRead,
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    /// Flush queued chat writes, then commit a prefix rewrite (n15 split): the native compound,
-    /// or a guarded replace while no native authority exists.
-    PersistNativeRewriteAndAck {
-        rewrite: xai_chat_state::persistence::native::NativeHistoryRewrite,
-        respond_to: tokio::sync::oneshot::Sender<
-            Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
-        >,
-    },
-    PersistNativeProjectionAndAck {
-        write: xai_chat_state::persistence::native::NativeProjectionWrite,
-        respond_to: tokio::sync::oneshot::Sender<
-            Result<
-                xai_grok_sampling_types::conversation::native_search_history::NativeCompoundAck,
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    PersistNativeCheckpointAndAck {
-        write: xai_chat_state::persistence::native::NativeWrite,
-        pending: xai_chat_state::persistence::native::NativePendingProtection,
-        respond_to: tokio::sync::oneshot::Sender<
-            Result<
-                xai_chat_state::persistence::native::NativeAppendAck,
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    PersistNativeGenerationAndAck {
-        write: xai_chat_state::persistence::native::NativeWrite,
-        respond_to: tokio::sync::oneshot::Sender<
-            Result<
-                xai_chat_state::persistence::native::NativeAppendAck,
-                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-            >,
-        >,
-    },
-    /// Destructive image-strip rewrite: back up the on-disk history first, and only rewrite if the backup landed.
-    /// Acks the combined disk outcome.
-    ReplaceChatHistoryForStripAndAck {
-        messages: Vec<ConversationItem>,
+    PersistHistoryRewriteAndAck {
+        expected: xai_chat_state::CompactionSnapshot,
+        items: Vec<ConversationItem>,
         respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
+    },
+    RecordToolIntent {
+        items: Vec<ConversationItem>,
+        respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
+    },
+    Rewind {
+        expected: xai_chat_state::CompactionSnapshot,
+        items: Vec<ConversationItem>,
+        target: usize,
+        respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
+    },
+    SyncAndPin {
+        respond_to:
+            tokio::sync::oneshot::Sender<io::Result<crate::session::SessionTranscriptReader>>,
     },
     /// Persist the attach winner's identity and seed the writeback cache.
     StampSessionIdentity {
@@ -351,7 +308,6 @@ pub enum PersistenceMsg {
     },
     PlanState(TodoState),
     PlanModeState(crate::session::plan_mode::PlanModeSnapshot),
-    NativeFormLatch(NativeFormLatch),
     /// The tool-search route a primary request is being sent with (search-mode-resume).
     SearchRoute(PersistedSearchRoute),
     RewindPoint(RewindPoint),
@@ -445,7 +401,9 @@ pub enum PersistenceMsg {
     /// live one, ordered in the sync FIFO. Replies `None` when this session has no RemoteSync (Local/ZDR).
     ShareToBackend {
         messages: Vec<crate::session::export::ExportedMessage>,
-        respond_to: tokio::sync::oneshot::Sender<Option<tokio::sync::oneshot::Receiver<Result<(), String>>>>,
+        respond_to: tokio::sync::oneshot::Sender<
+            Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+        >,
     },
     /// Per-turn dashboard summary as `(text, prompt_id)`.
     /// Replaces (`Some`) or clears (`None`, on conversation rewind) the previous one in `summary.json`.
@@ -579,19 +537,21 @@ fn storage_view(sessions_root: &Path) -> RelocationResult<RelocationView> {
 /// A session is only "already local" if it lives under the same cwd as the current invocation.
 /// A session stored under a different cwd does NOT satisfy this check; the caller must still run the remote restore into the requested cwd.
 pub fn session_exists_for_cwd(session_id: &str, cwd: &str) -> bool {
-    let sessions_root = crate::util::grok_home::grok_home().join("sessions");
+    let sessions_root = crate::util::grok_home::grok_home().join("sessions-v2");
     session_exists_for_cwd_in_root(session_id, cwd, &sessions_root)
 }
 
-/// A directory is a resumable session only if it has a `summary.json`; this skips `images/`-only stubs that would otherwise hijack `--resume`.
-/// Used by the resume/restore resolution path; `find_session_dir_by_id` intentionally stays dir-only for non-resume compatibility.
+/// A partial import does not publish a session.
 fn is_persisted_session_dir(session_path: &Path) -> bool {
-    session_path.join("summary.json").is_file()
+    crate::session::SessionTranscriptReader::open(session_path).is_ok()
 }
 
 /// Inner implementation of `session_exists_for_cwd` with an injectable root.
 /// Separated for deterministic tempdir-based tests.
 fn session_exists_for_cwd_in_root(session_id: &str, cwd: &str, sessions_root: &Path) -> bool {
+    if crate::session::storage::journal_v2::validate_lookup_id(session_id).is_err() {
+        return false;
+    }
     let encoded = crate::util::grok_home::encode_cwd_dirname(cwd);
     let session_path = sessions_root.join(&encoded).join(session_id);
     is_persisted_session_dir(&session_path)
@@ -601,7 +561,7 @@ fn session_exists_for_cwd_in_root(session_id: &str, cwd: &str, sessions_root: &P
 /// When a remote session is restored, a new local child is created with `summary.parent_session_id == remote_session_id`.
 /// On a second `grok -r <remote_id>` in the same cwd, this function returns the already-restored child so no duplicate restore is performed.
 pub fn find_local_child_for_remote(remote_session_id: &str, cwd: &str) -> Option<String> {
-    let sessions_root = crate::util::grok_home::grok_home().join("sessions");
+    let sessions_root = crate::util::grok_home::grok_home().join("sessions-v2");
     find_local_child_for_remote_in_root(remote_session_id, cwd, &sessions_root)
 }
 
@@ -641,7 +601,7 @@ pub(crate) fn resolve_local_session_for_repo(
     session_id: &str,
     candidate_cwds: &[&str],
 ) -> Option<ResolvedLocalSession> {
-    let sessions_root = crate::util::grok_home::grok_home().join("sessions");
+    let sessions_root = crate::util::grok_home::grok_home().join("sessions-v2");
     resolve_local_session_for_repo_in_root(session_id, candidate_cwds, &sessions_root)
 }
 
@@ -685,30 +645,16 @@ fn find_local_child_for_remote_in_root(
     cwd: &str,
     sessions_root: &Path,
 ) -> Option<String> {
-    let encoded = crate::util::grok_home::encode_cwd_dirname(cwd);
-    let cwd_dir = sessions_root.join(&encoded);
-    if !cwd_dir.exists() {
-        return None;
-    }
-
-    // Collect all matching children
-    // Multiple can exist from older versions that restored a duplicate on each `grok -r <remote_id>`
-    // Tuple: (updated_at, dir_mtime_nanos, session_id), all sorted descending
     let mut candidates: Vec<(String, u128, String)> = Vec::new();
 
-    let entries = std::fs::read_dir(&cwd_dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let summary_path = path.join("summary.json");
-        if !summary_path.exists() {
-            continue;
-        }
-        // Parse minimum fields without deserializing the full Summary, so we don't fail on missing/extra fields from older/newer formats
-        if let Ok(raw) = std::fs::read_to_string(&summary_path)
-            && let Ok(partial) = serde_json::from_str::<serde_json::Value>(&raw)
+    for path in storage_view(sessions_root)
+        .ok()?
+        .session_dirs(Some(cwd))
+        .ok()?
+    {
+        if let Ok(view) = crate::session::SessionTranscriptReader::open(&path)
+            && let Ok(partial) =
+                serde_json::from_slice::<serde_json::Value>(view.bytes("summary.json")?)
             && partial.get("parent_session_id").and_then(|v| v.as_str()) == Some(remote_session_id)
             && let Some(session_id) = path.file_name().and_then(|n| n.to_str())
         {
@@ -749,7 +695,7 @@ pub fn resolve_local_session_any_cwd(session_id: &str) -> Option<String> {
 pub fn resolve_local_session_ids_any_cwd<S: AsRef<str>>(
     session_ids: &[S],
 ) -> io::Result<std::collections::HashSet<String>> {
-    resolve_local_session_ids_any_cwd_in_root(session_ids, &grok_home().join("sessions"))
+    resolve_local_session_ids_any_cwd_in_root(session_ids, &grok_home().join("sessions-v2"))
         .map_err(io::Error::other)
 }
 
@@ -770,7 +716,7 @@ fn resolve_local_session_ids_any_cwd_in_root<S: AsRef<str>>(
 }
 
 pub(crate) fn resolve_local_session_any_cwd_result(session_id: &str) -> io::Result<Option<String>> {
-    resolve_local_session_any_cwd_in_root(session_id, &grok_home().join("sessions"))
+    resolve_local_session_any_cwd_in_root(session_id, &grok_home().join("sessions-v2"))
         .map_err(io::Error::other)
 }
 
@@ -784,7 +730,12 @@ fn resolve_local_session_any_cwd_in_root(
     };
     Ok(session_path
         .parent()
-        .and_then(crate::util::grok_home::decode_cwd_from_dirname))
+        .and_then(crate::util::grok_home::decode_cwd_from_dirname)
+        .or_else(|| {
+            read_summary_from_dir(&session_path)
+                .ok()
+                .map(|s| s.info.cwd.to_string())
+        }))
 }
 
 /// Scan all CWD directories for a session and return its directory path.
@@ -795,7 +746,7 @@ pub fn find_session_dir_by_id(session_id: &str) -> Option<PathBuf> {
 pub(crate) fn find_persisted_session_dir_by_id_result(
     session_id: &str,
 ) -> io::Result<Option<PathBuf>> {
-    find_persisted_session_dir_by_id_in_root_result(session_id, &grok_home().join("sessions"))
+    find_persisted_session_dir_by_id_in_root_result(session_id, &grok_home().join("sessions-v2"))
 }
 
 pub(crate) fn find_persisted_session_dir_by_id_in_root_result(
@@ -808,7 +759,7 @@ pub(crate) fn find_persisted_session_dir_by_id_in_root_result(
 }
 
 pub(crate) fn find_any_session_dir_by_id_result(session_id: &str) -> io::Result<Option<PathBuf>> {
-    storage_view(&grok_home().join("sessions"))
+    storage_view(&grok_home().join("sessions-v2"))
         .and_then(|view| view.find_any_session_dir(session_id))
         .map_err(io::Error::other)
 }
@@ -822,9 +773,8 @@ fn session_exists_in_root(session_id: &str, sessions_root: &Path) -> bool {
 /// Whether a session dir's `summary.json` records a manual `/rename` (`false` if missing/unreadable).
 /// Cheap read for paths that only need the manual flag without loading the full session.
 pub(crate) fn title_is_manual_in_dir(session_dir: &Path) -> bool {
-    std::fs::read(session_dir.join("summary.json"))
+    read_summary_from_dir(session_dir)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Summary>(&bytes).ok())
         .is_some_and(|summary| summary.title_is_manual)
 }
 
@@ -852,7 +802,7 @@ pub(crate) fn find_summary_by_session_id(session_id: &str) -> Option<Summary> {
         !FIND_SUMMARY_BY_SESSION_ID_FORBIDDEN.get(),
         "sessions-index walk invoked from a forbidden path"
     );
-    find_summary_by_session_id_in_root(session_id, &grok_home().join("sessions"))
+    find_summary_by_session_id_in_root(session_id, &grok_home().join("sessions-v2"))
 }
 
 /// Inner implementation with injectable root for testing.
@@ -869,13 +819,13 @@ pub(crate) fn find_summary_by_session_id_in_root(
 }
 
 fn read_summary_from_dir(session_dir: &Path) -> RelocationResult<Summary> {
-    let path = session_dir.join("summary.json");
-    let bytes = std::fs::read(&path).map_err(|error| RelocationError::Io {
-        operation: "read",
-        path: path.clone(),
-        source: error,
-    })?;
-    serde_json::from_slice(&bytes).map_err(|source| RelocationError::Json { path, source })
+    crate::session::SessionTranscriptReader::published_summary(session_dir)
+        .map(|(summary, _)| summary)
+        .map_err(|source| RelocationError::Io {
+            operation: "read",
+            path: session_dir.to_owned(),
+            source,
+        })
 }
 
 #[derive(Clone, Debug)]
@@ -902,8 +852,11 @@ pub(crate) async fn read_wake_summary_state_from_dir(
     session_dir: PathBuf,
 ) -> io::Result<WakeSummaryState> {
     tokio::task::spawn_blocking(move || {
-        let path = session_dir.join("summary.json");
-        let bytes = std::fs::read(&path)?;
+        let view = crate::session::SessionTranscriptReader::open(&session_dir)?;
+        let bytes = view
+            .bytes("summary.json")
+            .ok_or(io::ErrorKind::NotFound)?
+            .to_vec();
         serde_json::from_slice::<Summary>(&bytes)
             .map(|summary| {
                 let agent_name = summary.agent_name().map(String::from);
@@ -931,7 +884,7 @@ pub(crate) struct SessionKindIndex {
 
 impl SessionKindIndex {
     pub(crate) fn load() -> io::Result<Self> {
-        Self::load_in_root(&grok_home().join("sessions"))
+        Self::load_in_root(&grok_home().join("sessions-v2"))
     }
 
     pub(crate) fn load_in_root(sessions_root: &Path) -> io::Result<Self> {
@@ -1028,7 +981,7 @@ pub fn local_summaries_for_cwd_sync(
     cwd: &str,
     selection: RecentSessionSelection,
 ) -> io::Result<Vec<Summary>> {
-    local_summaries_for_cwd_sync_in_root(cwd, selection, &grok_home().join("sessions"))
+    local_summaries_for_cwd_sync_in_root(cwd, selection, &grok_home().join("sessions-v2"))
 }
 
 fn local_summaries_for_cwd_sync_in_root(
@@ -1052,7 +1005,7 @@ pub fn resumed_session_sandbox_profile(
     session_id: Option<&str>,
     cwd: Option<&str>,
 ) -> Option<String> {
-    resumed_session_sandbox_profile_in_root(session_id, cwd, &grok_home().join("sessions"))
+    resumed_session_sandbox_profile_in_root(session_id, cwd, &grok_home().join("sessions-v2"))
 }
 
 /// Resolve the saved profile for the same typed most-recent view used at startup.
@@ -1062,7 +1015,7 @@ pub fn resolve_recent_session_sandbox_profile(
 ) -> Option<String> {
     most_recent_local_summary_for_cwd_in_view(
         cwd?,
-        &storage_view(&grok_home().join("sessions")).ok()?,
+        &storage_view(&grok_home().join("sessions-v2")).ok()?,
         read_summary_from_dir,
         selection,
     )
@@ -1126,18 +1079,14 @@ fn ensure_owner_only_session_dir_in_with(
     sync_dir: impl Fn(&Path) -> std::io::Result<()>,
     sync_file: impl Fn(&std::fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<PathBuf> {
+    crate::session::storage::journal_v2::validate_id(&info.id.to_string())?;
     let dir = session_dir_in(grok_home, info);
     crate::session::storage::create_dir_all_durable_with(
         &dir,
         |dir| {
-            // Keep swallowing ensure errors: other failures must not block session-dir create
-            // But fsync `.cwd` on Ok so a later parent-dir sync cannot freeze a torn marker
-            if let Ok(cwd_dir) =
-                crate::util::grok_home::ensure_sessions_cwd_dir_in(grok_home, &info.cwd)
-            {
-                crate::session::storage::sync_cwd_marker_if_present_with(&cwd_dir, &sync_file)?;
-            }
-            crate::util::grok_home::create_dir_all_owner_only(dir)
+            let cwd_dir = crate::util::grok_home::ensure_sessions_cwd_dir_in(grok_home, &info.cwd)?;
+            crate::session::storage::sync_cwd_marker_if_present_with(&cwd_dir, &sync_file)?;
+            xai_grok_config::session_io::ensure_dir(dir)
         },
         sync_dir,
     )?;
@@ -1152,7 +1101,7 @@ fn session_dir_in(grok_home: &Path, info: &Info) -> PathBuf {
 /// Get file path for storing a large prompt.
 /// Creates the prompts subdirectory if it doesn't exist.
 /// Path format: `{session_dir}/prompts/prompt_{prompt_index}.txt`
-pub(crate) fn get_prompt_file_path(info: &Info, prompt_index: usize) -> PathBuf {
+pub(crate) fn get_prompt_file_path(info: &Info, prompt_index: usize) -> std::io::Result<PathBuf> {
     #[cfg(test)]
     return get_prompt_file_path_in(&effective_grok_home(), info, prompt_index);
     #[cfg(not(test))]
@@ -1160,12 +1109,15 @@ pub(crate) fn get_prompt_file_path(info: &Info, prompt_index: usize) -> PathBuf 
 }
 
 /// Inner implementation with an injectable grok home for tests.
-fn get_prompt_file_path_in(grok_home: &Path, info: &Info, prompt_index: usize) -> PathBuf {
-    // Best-effort; failures surface on the prompt-file write itself.
-    let _ = ensure_owner_only_session_dir_in(grok_home, info);
+fn get_prompt_file_path_in(
+    grok_home: &Path,
+    info: &Info,
+    prompt_index: usize,
+) -> std::io::Result<PathBuf> {
+    ensure_owner_only_session_dir_in(grok_home, info)?;
     let prompts_dir = session_dir_in(grok_home, info).join("prompts");
-    let _ = crate::util::grok_home::create_dir_all_owner_only(&prompts_dir);
-    prompts_dir.join(format!("prompt_{}.txt", prompt_index))
+    xai_grok_config::session_io::ensure_dir(&prompts_dir)?;
+    Ok(prompts_dir.join(format!("prompt_{prompt_index}.txt")))
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -1420,58 +1372,6 @@ where
     Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
-/// Persisted session form latch (kp-u4, apex rulings 8/9/10/14).
-///
-/// Tracks whether any retained `Discovery` item has been sent converted (D2)
-/// since the last compaction cut that dropped all D2-sent Discovery items,
-/// along with any positional thinking cut index recorded on a raw->D2 flip.
-///
-/// Absent (`None` on `Summary`) for pre-port sessions: resume conservatively
-/// treats a pre-port session containing `Discovery` as latched (`ResumePre`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct NativeFormLatch {
-    #[serde(default)]
-    pub d2_sent_since_cut: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_cut_after_item: Option<usize>,
-}
-
-impl NativeFormLatch {
-    /// Resolve the initial latch on session bring-up or resume.
-    ///
-    /// - `Some(saved)`: post-port session or fork child — restore verbatim
-    ///   (`ResumePost` / `ForkSplice`).
-    /// - `None`: pre-port session — conservatively latch iff the loaded
-    ///   conversation carries any `ConversationItem::Discovery` (`ResumePre`).
-    pub(crate) fn resolve_initial(
-        persisted: Option<Self>,
-        conversation: &[ConversationItem],
-    ) -> Self {
-        match persisted {
-            Some(saved) => saved,
-            None => {
-                let has_discovery = conversation
-                    .iter()
-                    .any(|item| matches!(item, ConversationItem::Discovery { .. }));
-                Self {
-                    d2_sent_since_cut: has_discovery,
-                    thinking_cut_after_item: None,
-                }
-            }
-        }
-    }
-
-    /// Shift `thinking_cut_after_item` when an item is inserted at `insert_at`
-    /// (matching `inherited_prefix_len += 1`).
-    pub(crate) fn shift_for_insert(&mut self, insert_at: usize) {
-        if let Some(ref mut cut) = self.thinking_cut_after_item
-            && insert_at <= *cut
-        {
-            *cut += 1;
-        }
-    }
-}
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
     pub info: Info,
@@ -1534,15 +1434,6 @@ pub struct Summary {
     /// `None` means no inherited prefix (non-forked session).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_prefix_len: Option<usize>,
-    /// Ruling 8/9/10/14 session form latch (`d2_sent_since_cut` + thinking cut index).
-    /// `None` on pre-port sessions (resume conservatively latches if Discovery is present).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_form_latch: Option<NativeFormLatch>,
-    /// Latch replace-safety P1: a remote `nativeFormLatch` that failed to parse at pull, kept raw so the next
-    /// metadata write echoes it back instead of omitting it (the backend replace would erase it). Set only while
-    /// `native_form_latch` is None; the first latch the live session authors supersedes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_form_latch_raw: Option<serde_json::Value>,
     /// Visibility override. `None` means the default for `session_kind`, `Some` is explicit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
@@ -1684,8 +1575,6 @@ impl Summary {
             fork_context_source: None,
             fork_parent_prompt_id: None,
             inherited_prefix_len: None,
-            native_form_latch_raw: None,
-            native_form_latch: Some(NativeFormLatch::default()),
             hidden: None,
             source_workspace_dir: None,
             git_root_dir: git_metadata.git_root_dir,
@@ -1811,9 +1700,6 @@ pub struct PersistenceHandle {
     pub tx: mpsc::UnboundedSender<PersistenceMsg>,
     noop: bool,
     disk_full_rx: watch::Receiver<bool>,
-    /// kp-wedge item 1 (c_raw): the pin of the raw chat bytes the load that made this handle
-    /// read; the session's chat-state actor takes it once.
-    loaded_pin: Arc<std::sync::Mutex<Option<xai_chat_state::persistence::native::LoadedHistoryPin>>>,
 }
 
 fn actor_channel() -> (
@@ -1829,7 +1715,6 @@ fn actor_channel() -> (
         tx,
         noop: false,
         disk_full_rx,
-        loaded_pin: Default::default(),
     };
     (handle, rx, weak, disk_full_tx)
 }
@@ -1878,7 +1763,6 @@ impl PersistenceHandle {
             tx,
             noop: false,
             disk_full_rx,
-            loaded_pin: Default::default(),
         }
     }
 
@@ -1888,17 +1772,11 @@ impl PersistenceHandle {
             tx,
             noop: true,
             disk_full_rx: watch::channel(false).1,
-            loaded_pin: Default::default(),
         }
     }
 
     pub fn is_noop(&self) -> bool {
         self.noop
-    }
-
-    /// Hand the pin of the load that made this handle to its chat-state actor (once).
-    pub(crate) fn set_loaded_history_pin(&self, pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>) {
-        *self.loaded_pin.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = pin;
     }
 
     #[cfg(test)]
@@ -1959,13 +1837,7 @@ fn memory_export_closed(dir: &Path) -> bool {
 
 fn persist_memory_export_closure(dir: &Path) -> io::Result<()> {
     let path = dir.join(CLOSED_MEMORY_EXPORT);
-    match std::fs::File::create_new(&path) {
-        Ok(file) => file.sync_all()?,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists
-            && path.symlink_metadata()?.is_file() => std::fs::File::open(path)?.sync_all()?,
-        Err(error) => return Err(error),
-    }
-    crate::session::storage::sync_dir_durable(dir)
+    xai_grok_config::session_io::publish(&path, b"", true)
 }
 
 pub(crate) async fn close_memory_export(
@@ -1973,8 +1845,11 @@ pub(crate) async fn close_memory_export(
     session_id: &str,
 ) -> io::Result<()> {
     let (respond_to, ack) = tokio::sync::oneshot::channel();
-    tx.send(PersistenceMsg::CloseMemoryExport { session_id: session_id.to_owned(), respond_to })
-        .map_err(|_| io::Error::other("session persistence unavailable"))?;
+    tx.send(PersistenceMsg::CloseMemoryExport {
+        session_id: session_id.to_owned(),
+        respond_to,
+    })
+    .map_err(|_| io::Error::other("session persistence unavailable"))?;
     tokio::time::timeout(std::time::Duration::from_secs(30), ack)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "memory export closure timed out"))?
@@ -2008,12 +1883,18 @@ mod memory_export_tests {
             _ = &mut close => panic!("queued operation did not wait for persistence"),
             Some(request) = rx.recv() => request,
         };
-        let PersistenceMsg::CloseMemoryExport { session_id, respond_to } = first else {panic!()};
+        let PersistenceMsg::CloseMemoryExport {
+            session_id,
+            respond_to,
+        } = first
+        else {
+            panic!()
+        };
         assert_eq!(session_id, "fixture");
         drop(respond_to);
         assert!(close.await.is_err());
         drop(rx);
-        assert!(close_memory_export(&tx,"fixture").await.is_err());
+        assert!(close_memory_export(&tx, "fixture").await.is_err());
     }
 }
 
@@ -2027,9 +1908,6 @@ struct SessionPersistence {
     /// Generation this actor registered under (`register_legacy_sync`); `RemoteSync` compares it with the
     /// session's newest registered generation to detect that a reattach superseded this actor (M1).
     legacy_sync_generation: Option<u64>,
-    /// Latch replace-safety D1: the last native form latch whose disk write failed (None once disk holds it).
-    /// Retried on the next flush and overlaid on the disk summary at the writeback upgrade.
-    unpersisted_native_form_latch: Option<NativeFormLatch>,
     /// The search route this actor last wrote to the summary; a repeat send is not rewritten.
     persisted_search_route: Option<PersistedSearchRoute>,
     /// The route summary.json held at resume, checked once against the first send.
@@ -2079,7 +1957,6 @@ impl SessionPersistence {
             pending_notification: None,
             remote_sync: None,
             legacy_sync_generation: None,
-            unpersisted_native_form_latch: None,
             persisted_search_route: None,
             resumed_search_route_check: ResumedSearchRouteCheck::default(),
             created_fresh: false,
@@ -2129,6 +2006,22 @@ impl SessionPersistence {
 mod archive_logs;
 
 /// Collect MCP server stderr logs from `~/.grok/logs/mcp/` for inclusion in the session archive.
+fn collect_session_files(
+    dir: &Path,
+    view: &crate::session::SessionTranscriptReader,
+) -> Vec<CopiedSessionFile> {
+    let mut files: Vec<_> = view
+        .trace_files()
+        .map(|(name, data)| CopiedSessionFile {
+            name: name.to_owned(),
+            data: data.to_vec(),
+        })
+        .collect();
+    let artifacts = xai_grok_feedback::FeedbackDraftArtifactSet::for_session(dir);
+    archive_logs::collect_terminal_logs(dir, &mut files, &artifacts);
+    files
+}
+
 fn collect_mcp_stderr_logs(files: &mut Vec<CopiedSessionFile>) {
     let mcp_log_dir = xai_grok_config::grok_home().join("logs").join("mcp");
     let Ok(entries) = std::fs::read_dir(&mcp_log_dir) else {
@@ -2138,8 +2031,8 @@ fn collect_mcp_stderr_logs(files: &mut Vec<CopiedSessionFile>) {
         let path = entry.path();
         if path.is_file()
             && path.extension().is_some_and(|ext| ext == "log")
-            && let Ok(data) =
-                std::fs::File::open(&path).and_then(archive_logs::read_log_for_archive)
+            && let Ok(data) = xai_grok_config::session_io::open(&path)
+                .and_then(archive_logs::read_log_for_archive)
             && !data.is_empty()
         {
             let name = format!(
@@ -2147,63 +2040,6 @@ fn collect_mcp_stderr_logs(files: &mut Vec<CopiedSessionFile>) {
                 path.file_name().unwrap_or_default().to_string_lossy()
             );
             files.push(CopiedSessionFile { name, data });
-        }
-    }
-}
-
-/// Recursively collect all files from `dir` into `files`, using paths relative to `base`.
-/// This captures subdirectories like `prompts/` which contain large-prompt files referenced by truncated chat history entries.
-fn collect_session_files_recursive(base: &Path, dir: &Path, files: &mut Vec<CopiedSessionFile>) {
-    let artifacts = xai_grok_feedback::FeedbackDraftArtifactSet::for_session(base);
-    collect_session_files_recursive_with_artifacts(base, dir, files, &artifacts);
-    archive_logs::collect_terminal_logs(base, files, &artifacts);
-}
-
-fn collect_session_files_recursive_with_artifacts(
-    base: &Path,
-    dir: &Path,
-    files: &mut Vec<CopiedSessionFile>,
-    artifacts: &xai_grok_feedback::FeedbackDraftArtifactSet,
-) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        Err(e) => {
-            tracing::warn!(?dir, ?e, "Failed to read directory during session copy");
-            return;
-        }
-    };
-
-    for entry in entries.flatten() {
-        if xai_grok_feedback::is_feedback_draft_artifact_name(&entry.file_name()) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_file() {
-            let rel_path = match path.strip_prefix(base) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            let Some(name) = rel_path.to_str() else {
-                continue;
-            };
-            let Ok(Some(mut file)) = artifacts.open_non_artifact(&path) else {
-                continue;
-            };
-            let mut data = Vec::new();
-            if let Err(e) = std::io::Read::read_to_end(&mut file, &mut data) {
-                tracing::warn!(?e, "Failed to read session file during copy");
-                continue;
-            }
-            files.push(CopiedSessionFile {
-                name: name.to_string(),
-                data,
-            });
-        } else if file_type.is_dir() && path != base.join(archive_logs::TERMINAL_DIR) {
-            collect_session_files_recursive_with_artifacts(base, &path, files, artifacts);
         }
     }
 }
@@ -2436,7 +2272,6 @@ pub(crate) async fn new(
     let mut opening = store_actor::Opening::reserve(&session_dir(info)).await?;
     opening.retire().await;
     let storage = JsonlStorageAdapter::with_root(root_dir);
-    storage.reopen_native_durable(info).await;
 
     let mut summary = storage.init_session(info, model_id.clone()).await?;
     touch_worktree_for_session(info).await;
@@ -2502,23 +2337,8 @@ pub(crate) enum ExplicitSessionOpen {
     Wake,
 }
 
-/// Used for subagent child sessions (top-level `sessions/<cwd>/<id>` dirs; only their metadata nests under the parent's session dir).
+/// Used for subagent child sessions (top-level `sessions-v2/<cwd>/<id>` dirs; only their metadata nests under the parent's session dir).
 /// Skips remote and relay sync; lifecycle notifications are handled by the coordinator.
-#[cfg(test)]
-type NativeProjectionFixtureProbe =
-    std::sync::Arc<dyn Fn(&'static str) -> io::Result<()> + Send + Sync>;
-#[cfg(test)]
-thread_local! {
-    static NEXT_NATIVE_PROJECTION_PROBE: std::cell::RefCell<Option<NativeProjectionFixtureProbe>> = const { std::cell::RefCell::new(None) };
-}
-#[cfg(test)]
-pub(crate) fn set_next_native_projection_probe(probe: NativeProjectionFixtureProbe) {
-    NEXT_NATIVE_PROJECTION_PROBE.with(|slot| {
-        assert!(slot.borrow().is_none());
-        *slot.borrow_mut() = Some(probe);
-    });
-}
-
 pub(crate) async fn new_with_explicit_dir(
     info: &Info,
     target_dir: PathBuf,
@@ -2530,12 +2350,9 @@ pub(crate) async fn new_with_explicit_dir(
     let mut opening = store_actor::Opening::reserve(&target_dir).await?;
     opening.retire().await;
     let storage = JsonlStorageAdapter::with_explicit_session_dir(target_dir);
-    #[cfg(test)]
-    let storage = NEXT_NATIVE_PROJECTION_PROBE.with(|slot| match slot.borrow_mut().take() {
-        Some(probe) => storage.with_native_projection_probe(move |phase| probe(phase)),
-        None => storage,
-    });
-    storage.reopen_native_durable(info).await;
+    if matches!(open, ExplicitSessionOpen::Wake) {
+        storage.open_writer(info).await?;
+    }
 
     let is_wake = matches!(open, ExplicitSessionOpen::Wake);
     let (identity, next_trace_turn) = match open {
@@ -2667,7 +2484,9 @@ async fn pull_on_miss(
 /// `starts_attempt` is false unless the caller already won cold actor creation.
 /// R-pr80-fence D3: the user-facing error for resuming or loading a tombstoned id.
 fn deleted_session_error(session_id: &str) -> io::Error {
-    io::Error::other(format!("session id {session_id} was deleted and cannot be resumed"))
+    io::Error::other(format!(
+        "session id {session_id} was deleted and cannot be resumed"
+    ))
 }
 
 pub(crate) fn retire_writer(tx: &mpsc::UnboundedSender<PersistenceMsg>) {
@@ -2681,7 +2500,15 @@ pub(crate) async fn load_light(
     starts_attempt: bool,
     deps: SessionDeps,
 ) -> io::Result<(PersistedInfo, PersistenceHandle)> {
-    load_session_owner(info, backend, starts_attempt, || Ok(None), !starts_attempt, deps).await
+    load_session_owner(
+        info,
+        backend,
+        starts_attempt,
+        || Ok(None),
+        !starts_attempt,
+        deps,
+    )
+    .await
 }
 
 pub(crate) async fn load_for_attach(
@@ -2732,7 +2559,10 @@ async fn load_session_owner(
             && (join_open || warm.is_some_and(|tx| tx.same_channel(&handle.tx)))
         {
             let (respond_to, response) = tokio::sync::oneshot::channel();
-            if handle.tx.send(PersistenceMsg::Resume { respond_to }).is_ok()
+            if handle
+                .tx
+                .send(PersistenceMsg::Resume { respond_to })
+                .is_ok()
                 && let Ok(result) = response.await
             {
                 match result {
@@ -2747,8 +2577,11 @@ async fn load_session_owner(
             }
         }
         opening.retire().await;
-        match storage.load_session_without_updates(&loaded_info).await {
-            Ok(data) => break data,
+        match storage.load_summary(&loaded_info).await {
+            Ok(_) => {
+                storage.open_writer(&loaded_info).await?;
+                break storage.load_session_without_updates(&loaded_info).await?;
+            }
             Err(error) => {
                 let Some(client) = source.take() else {
                     return Err(error);
@@ -2761,7 +2594,6 @@ async fn load_session_owner(
             }
         }
     };
-    storage.reopen_native_durable(&loaded_info).await;
     // Touch on load too: resuming must reset the worktree's gc expiry clock.
     touch_worktree_for_session(&loaded_info).await;
     if starts_attempt {
@@ -2775,29 +2607,11 @@ async fn load_session_owner(
         persisted.summary.attempt_id = Some(identity.attempt_id);
     }
 
-    let chat_pin = persisted.chat_pin.take();
-    let mut persisted_info = PersistedInfo::loaded(persisted, &storage, &loaded_info);
+    let persisted_info = PersistedInfo::loaded(persisted, &storage, &loaded_info);
 
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
-    handle.set_loaded_history_pin(chat_pin);
     let legacy_sync_registration = register_legacy_sync(&loaded_info, &handle.tx);
     let legacy_sync_generation = legacy_sync_registration.generation();
-
-    // A pre-port session (no stored latch) whose history carries Discovery resumes latched by
-    // derivation (NativeFormLatch::resolve_initial). Store and push that derived latch once:
-    // a later fresh-dir pull rebuilds with zero Discovery, so the pushed latch is its only carrier.
-    let derived_native_form_latch = match persisted_info.summary.native_form_latch {
-        Some(_) => None,
-        None => Some(NativeFormLatch::resolve_initial(
-            None,
-            &persisted_info.chat_history,
-        ))
-        .filter(|latch| latch.d2_sent_since_cut),
-    };
-    if let Some(latch) = derived_native_form_latch {
-        persisted_info.summary.native_form_latch = Some(latch);
-        let _ = handle.tx.send(PersistenceMsg::NativeFormLatch(latch));
-    }
 
     let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
     let remote_sync = init_remote_sync(
@@ -2855,7 +2669,9 @@ pub enum DeleteSessionError {
     #[error("failed to record the session deletion: {0}")]
     Tombstone(#[source] io::Error),
     /// R-pr80-fence D1: the tombstone is written, so the id is fenced, but a later step failed and the delete is incomplete.
-    #[error("session is marked deleted but the delete is incomplete ({0}); retry the delete to finish it")]
+    #[error(
+        "session is marked deleted but the delete is incomplete ({0}); retry the delete to finish it"
+    )]
     Incomplete(#[source] Box<DeleteSessionError>),
 }
 
@@ -2900,13 +2716,20 @@ pub async fn delete_session_history(
 
     // Resolve the local session info, scoping to cwd if provided
     // A remote-only session won't be found here; that's fine, the remote delete (if applicable) still runs
-    let summaries = list_summaries(cwd)
-        .await
-        .map_err(DeleteSessionError::List).map_err(DeleteSessionError::incomplete)?;
-    let local_info = summaries
-        .iter()
-        .find(|s| s.info.id == sid)
-        .map(|s| s.info.clone());
+    #[cfg(test)]
+    let root = effective_grok_home();
+    #[cfg(not(test))]
+    let root = grok_home();
+    let local_info = RelocationView::find_for_delete(&root, session_id)
+        .map_err(|e| DeleteSessionError::List(io::Error::other(e)).incomplete())?
+        .map(|dir| {
+            crate::session::SessionTranscriptReader::open_for_delete(&dir)
+                .and_then(|view| view.summary())
+        })
+        .transpose()
+        .map_err(|e| DeleteSessionError::List(e).incomplete())?
+        .filter(|s| s.info.id == sid && cwd.is_none_or(|cwd| s.info.cwd == cwd))
+        .map(|s| s.info);
 
     // Remote delete first (authoritative for cloud history)
     // A genuine failure aborts before any local mutation so the row does not reappear
@@ -2920,14 +2743,16 @@ pub async fn delete_session_history(
         .with_auth_manager(auth_manager);
         #[cfg(not(test))]
         let client = crate::remote::client::BackendClient::new().with_auth_manager(auth_manager);
-        delete_remote_session(&client, session_id).await.map_err(DeleteSessionError::incomplete)?
+        delete_remote_session(&client, session_id)
+            .await
+            .map_err(DeleteSessionError::incomplete)?
     } else {
         false
     };
 
     let removed = match local_info {
         Some(info) => {
-            JsonlStorageAdapter::default()
+            JsonlStorageAdapter::with_root(root)
                 .delete_session(&info)
                 .await
                 .map_err(DeleteSessionError::Local)
@@ -3030,7 +2855,7 @@ pub(crate) fn cleanup_stale_sessions(live_session_dir: &Path) {
         let Some(ttl_days) = resolve_cleanup_ttl_days() else {
             return;
         };
-        let sessions_root = grok_home().join("sessions");
+        let sessions_root = grok_home().join("sessions-v2");
 
         tracing::info!(
             target: "xai_grok_shell::session::persistence",
@@ -3069,17 +2894,24 @@ pub(crate) fn session_sweep_done() -> bool {
 /// rewrites the summary. A dir without a summary (fresh `session/new`, stub) has nothing to bump.
 pub(crate) fn mark_session_live(session_dir: &Path) {
     let summary = session_dir.join("summary.json");
-    let Ok(metadata) = std::fs::symlink_metadata(&summary) else {
-        return;
-    };
-    if !metadata.file_type().is_file() {
+    if session_dir
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|root| root.ends_with("sessions"))
+    {
         return;
     }
-    // Write access is required for `set_modified` on Windows; nothing is written
-    let touched = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&summary)
-        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+    let Ok(file) = xai_grok_config::session_io::open(&summary) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !file.metadata().is_ok_and(|metadata| metadata.nlink() == 1) {
+            return;
+        }
+    }
+    let touched = file.set_modified(std::time::SystemTime::now());
     if let Err(error) = touched {
         tracing::debug!(
             target: "xai_grok_shell::session::persistence",
@@ -3247,7 +3079,11 @@ fn cleanup_session_dir(session_dir: &Path, ttl_days: u32) -> CleanupStats {
         }
     };
     if is_stale(last_activity, ttl_days) {
-        crate::session::storage::jsonl::native_durable::forget_under(session_dir);
+        if !crate::session::storage::journal_v2::eligible_for_expiration(session_dir)
+            .unwrap_or(false)
+        {
+            return stats;
+        }
         match std::fs::remove_dir_all(session_dir) {
             Ok(()) => {
                 stats.sessions_removed += 1;
@@ -3489,35 +3325,6 @@ fn register_legacy_sync_inner(
         session,
         generation,
     }
-}
-
-pub(crate) fn enqueue_guarded_legacy_replace(
-    info: &Info,
-    history: Vec<ConversationItem>,
-) -> io::Result<()> {
-    let sender = LEGACY_SYNC_CHANNELS
-        .get()
-        .and_then(|channels| {
-            channels.lock().ok().and_then(|channels| {
-                channels
-                    .get(&info.id.to_string())
-                    .and_then(|(_, sender)| sender.upgrade())
-            })
-        })
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "legacy snapshot requires its live persistence FIFO",
-            )
-        })?;
-    sender
-        .send(PersistenceMsg::GuardedLegacyReplace(history))
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "legacy snapshot persistence FIFO is closed",
-            )
-        })
 }
 
 #[cfg(test)]

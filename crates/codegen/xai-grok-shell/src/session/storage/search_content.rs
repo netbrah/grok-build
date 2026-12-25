@@ -1,16 +1,17 @@
-//! Extracting searchable text from session update files.
+//! Extracting searchable text from a pinned session transcript.
 //!
 //! The peek structs are shared with the resume/replay collectors in [`super`], so the indexed text cannot drift from what a resumed session replays.
 //! Everything downstream of the extracted string (hashing, dedup, the SQLite index itself) lives in `xai-grok-session-search`.
 
-use std::io::{self, BufRead};
+use std::io;
+#[cfg(test)]
 use std::path::Path;
 
 use super::{
     ContentPeek, PromptExtractEvent, RawLinePeek, RawParamsPeek, XAI_SESSION_UPDATE_METHOD,
     collect_prompts_from_events,
 };
-use crate::session::wire_tags::{REWIND_MARKER, USER_MESSAGE_CHUNK};
+use crate::session::wire_tags::USER_MESSAGE_CHUNK;
 
 const SEARCH_CONTENT_CHAR_LIMIT: usize = 200_000;
 
@@ -76,18 +77,21 @@ struct ToolLocationPeek<'a> {
     path: Option<std::borrow::Cow<'a, str>>,
 }
 
-/// Collect all indexable content from a session's `updates.jsonl` in one pass, without deserializing full `acp::SessionNotification` objects.
-pub(super) fn collect_all_indexable_content_single_pass(
-    updates_path: &Path,
-) -> io::Result<(String, u64)> {
-    let file = match std::fs::File::open(updates_path) {
-        Ok(f) => f,
+#[cfg(test)]
+fn collect_all_indexable_content_single_pass(updates_path: &Path) -> io::Result<(String, u64)> {
+    let bytes = match std::fs::read(updates_path) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((String::new(), 0)),
         Err(e) => return Err(e),
     };
-    let bytes_read = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let reader = io::BufReader::new(file);
+    Ok((extract_content(&bytes)?, bytes.len() as u64))
+}
 
+/// Apply branch selection before spending text budgets, including assistant
+/// chunks and tool paths that belong to a discarded prompt.
+pub(super) fn extract_content(bytes: &[u8]) -> io::Result<String> {
+    let contents =
+        std::str::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut prompt_events: Vec<PromptExtractEvent> = Vec::new();
     let mut assistant_texts: Vec<String> = Vec::new();
     let mut current_assistant: String = String::new();
@@ -111,17 +115,11 @@ pub(super) fn collect_all_indexable_content_single_pass(
         }
     };
 
-    for line_result in reader.lines() {
-        let line = match line_result {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::warn!(error = %e, "skipping unreadable line in single-pass content collector");
-                // An I/O error is a turn boundary, matching the iterator-based collectors
-                flush_assistant(&mut current_assistant, &mut assistant_texts);
-                prompt_events.push(PromptExtractEvent::NotUserMessage);
-                continue;
-            }
-        };
+    let lines = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    for line in super::filter_rewind_lines(lines) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -255,22 +253,8 @@ pub(super) fn collect_all_indexable_content_single_pass(
                 }
             }
         } else {
-            match tag {
-                Some(t) if t == *REWIND_MARKER => {
-                    flush_assistant(&mut current_assistant, &mut assistant_texts);
-                    if let Some(ref u) = update_peek
-                        && let Some(idx) = u.target_prompt_index
-                    {
-                        prompt_events.push(PromptExtractEvent::RewindTo(idx));
-                    } else {
-                        prompt_events.push(PromptExtractEvent::NotUserMessage);
-                    }
-                }
-                _ => {
-                    flush_assistant(&mut current_assistant, &mut assistant_texts);
-                    prompt_events.push(PromptExtractEvent::NotUserMessage);
-                }
-            }
+            flush_assistant(&mut current_assistant, &mut assistant_texts);
+            prompt_events.push(PromptExtractEvent::NotUserMessage);
         }
     }
 
@@ -299,12 +283,22 @@ pub(super) fn collect_all_indexable_content_single_pass(
         joined = joined.get(start..).unwrap_or("").to_string();
     }
 
-    Ok((joined, bytes_read))
+    Ok(joined)
+}
+
+#[cfg(test)]
+pub(crate) fn write_test_summary(dir: &std::path::Path, id: &str, cwd: &str) {
+    let summary = test_summary(id, cwd, "test");
+    std::fs::write(
+        dir.join(super::SUMMARY_FILE),
+        serde_json::to_vec(&summary).unwrap(),
+    )
+    .unwrap();
 }
 
 /// Summary fixture shared by this module's tests and `search.rs`.
 #[cfg(test)]
-pub(super) fn test_summary(
+pub(crate) fn test_summary(
     session_id: &str,
     cwd: &str,
     title: &str,
@@ -340,8 +334,6 @@ pub(super) fn test_summary(
         fork_context_source: None,
         fork_parent_prompt_id: None,
         inherited_prefix_len: None,
-        native_form_latch_raw: None,
-        native_form_latch: None,
         hidden: None,
         source_workspace_dir: None,
         git_root_dir: None,
@@ -368,3 +360,14 @@ pub(super) fn test_summary(
 #[cfg(test)]
 #[path = "search_content_tests.rs"]
 mod tests;
+
+#[test]
+fn discarded_assistant_and_tool_contents_leave_the_index() {
+    let contents = br#"{"method":"session/update","params":{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"discard"}}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"obsolete"}}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","title":"deadtool","locations":[{"path":"secretfile"}]}}}
+{"method":"_x.ai/session/update","params":{"update":{"sessionUpdate":"rewind_marker","target_prompt_index":0}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"replacement"}}}}"#;
+    let text = extract_content(contents).unwrap();
+    assert_eq!(text.trim(), "replacement");
+}

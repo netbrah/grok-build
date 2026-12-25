@@ -190,7 +190,8 @@ fn protected_table_is_pinned() {
     // the whole grok home, every session directory and all of the own one but its command
     // directory; the own grant files named too, for the hard-link check
     let commands = own_session.join("commands");
-    for tree in [grok_home.to_path_buf(), grok_home.join("sessions")] {
+    expected.push(path(grok_home.join("sessions")));
+    for tree in [grok_home.to_path_buf(), grok_home.join("sessions-v2")] {
         expected.push(Protected::TreeExcept {
             tree,
             except: commands.clone(),

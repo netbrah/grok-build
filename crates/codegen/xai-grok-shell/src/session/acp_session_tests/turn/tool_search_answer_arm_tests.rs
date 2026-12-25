@@ -612,6 +612,77 @@ fn mixed_response_pairs_search_and_dispatches_the_ordinary_tool() {
 }
 
 #[test]
+fn failed_journal_commit_blocks_search_visibility_and_tool_dispatch() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            use crate::session::chat_persistence::ChannelChatPersistence;
+            use crate::session::persistence::PersistenceMsg;
+            use crate::tools::todo::TodoState;
+            use xai_grok_tools::types::resources::State;
+
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            server.enqueue_response(
+                "/v1/responses",
+                discovery_only_response(&[
+                    lone_client_call_item("search_uncommitted"),
+                    ordinary_call_item("todo_uncommitted"),
+                ]),
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::task::spawn_local(async move {
+                while let Some(message) = rx.recv().await {
+                    match message {
+                        PersistenceMsg::RecordToolIntent { items, respond_to } => {
+                            observed_tx.send(items).unwrap();
+                            let _ = respond_to.send(Err(std::io::ErrorKind::StorageFull.into()));
+                        }
+                        PersistenceMsg::PersistHistoryRewriteAndAck { respond_to, .. }
+                        | PersistenceMsg::FlushAndAck { respond_to } => {
+                            let _ = respond_to.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let fixture =
+                answer_actor_with_persistence(&server, Box::new(ChannelChatPersistence::new(tx)))
+                    .await;
+            let actor = &fixture.actor;
+            seed_codex_family(actor).await;
+            install_ordinary_tool(actor).await;
+            seed_searchable_mcp(actor);
+            let outcome = run_discovery_turn(&server, actor, "failed-commit").await;
+            pump_local_tasks().await;
+            let items = observed_rx
+                .try_recv()
+                .expect("mixed response reached the journal");
+            assert!(items.iter().any(|item| matches!(item, ConversationItem::Assistant(message) if !message.tool_calls.is_empty())));
+            assert!(items.iter().any(|item| matches!(item, ConversationItem::Discovery { item } if !item.tools().is_empty())));
+            assert!(observed_rx.try_recv().is_err());
+            assert_eq!(
+                outcome
+                    .as_ref()
+                    .err()
+                    .and_then(crate::sampling::error::error_code_from_data),
+                Some("response_not_committed")
+            );
+            assert_eq!(server.request_count_for("/v1/responses"), 1);
+            assert!(transcript_discovery_items(actor).await.is_empty());
+            let todo = actor
+                .agent
+                .borrow()
+                .tool_bridge()
+                .read_resource::<State<TodoState>>()
+                .await;
+            assert!(todo.is_none_or(|state| !state.0.has_id("todo_uncommitted")));
+        });
+    });
+}
+
+#[test]
 fn refusal_blocks_discovery_and_ordinary_calls_before_commit() {
     on_session_stack(|| {
         run_paused(|| async {
@@ -1079,6 +1150,10 @@ fn a_server_executed_search_is_never_answered_by_the_harness() {
                 actor_under_test(&server, SessionKind::Main, sampler_no_retries(), false).await;
             seed_codex_family(&actor).await;
             seed_searchable_mcp(&actor);
+            let mut config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+            config.supports_search_tool = false;
+            actor.chat_state_handle.update_sampling_config(config);
             let outcome = run_discovery_turn(&server, &actor, "req-j086-server").await;
             pump_local_tasks().await;
             assert!(outcome.is_ok());
@@ -1105,6 +1180,13 @@ struct NativeAnswerFixture {
 }
 
 async fn native_answer_actor(server: &MockInferenceServer) -> NativeAnswerFixture {
+    answer_actor_with_persistence(server, Box::new(xai_chat_state::NullChatPersistence)).await
+}
+
+async fn answer_actor_with_persistence(
+    server: &MockInferenceServer,
+    persistence: Box<dyn xai_chat_state::ChatPersistence>,
+) -> NativeAnswerFixture {
     let sampling_cfg = xai_grok_sampler::SamplerConfig {
         base_url: server.url(),
         model: "test".to_string(),
@@ -1131,8 +1213,15 @@ async fn native_answer_actor(server: &MockInferenceServer) -> NativeAnswerFixtur
     });
     let (persistence_tx, persistence_rx) = tokio::sync::mpsc::unbounded_channel();
     super::rate_limit_backoff_tests::drain_persistence(persistence_rx);
-    let (mut actor, event_rx) =
-        super::support::create_test_actor_ex(0, 256_000, 85, gateway_tx, persistence_tx).await;
+    let (mut actor, event_rx) = super::support::create_test_actor_with_chat_persistence(
+        0,
+        256_000,
+        85,
+        gateway_tx,
+        persistence_tx,
+        persistence,
+    )
+    .await;
     actor.sampler_handle = sampler;
     actor.transient_retry_enabled = false;
     actor.max_retries = 0;
@@ -2655,11 +2744,6 @@ fn interactions_turn_loop_replays_client_search_as_an_ordinary_function() {
             assert_eq!(disc.len(), 2);
             assert_search_pair(&disc, "call_inter_ts_1", vec![shipping_tool_definition()]);
 
-            // P5: Inactive Interactions primary turn sending Discovery latched d2_sent_since_cut
-            assert!(
-                actor.native_form_latch.lock().d2_sent_since_cut,
-                "P5: Inactive Interactions primary turn carrying Discovery must set d2_sent_since_cut"
-            );
         }));
     });
 }

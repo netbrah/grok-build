@@ -4,10 +4,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
-use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey;
 use xai_grok_sampling_types::{
     ConversationItem, ConversationRequest, DanglingToolCallReason, SamplingConfig, TokenUsage,
-    ToolSpec, TraceContext, conversation::projection::TargetRoute,
+    ToolSpec, TraceContext,
 };
 
 use crate::commands::{ChatStateCommand, CompactionSnapshot, RepairHistoryBlocked, StrictAppendAck, StrictAppendError};
@@ -41,7 +40,6 @@ impl CommandSink {
 /// This is cheap to clone and can be shared across tasks.
 pub struct ChatStateHandle {
     cmd_tx: CommandSink,
-    native_registration_key: Option<NativeHistoryRegistrationKey>,
     #[cfg(test)]
     pub(crate) pair_install_probe:
         std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<crate::RequestTransportBinding>>>>,
@@ -66,7 +64,6 @@ impl Clone for ChatStateHandle {
     fn clone(&self) -> Self {
         Self {
             cmd_tx: self.cmd_tx.clone(),
-            native_registration_key: None,
             #[cfg(test)]
             pair_install_probe: self.pair_install_probe.clone(),
             #[cfg(test)]
@@ -76,68 +73,6 @@ impl Clone for ChatStateHandle {
 }
 
 impl ChatStateHandle {
-    pub(crate) fn with_native_registration_key(
-        mut self,
-        key: NativeHistoryRegistrationKey,
-    ) -> Self {
-        self.native_registration_key = Some(key);
-        self
-    }
-    pub async fn project_native_switch_history(
-        &self,
-        candidates: crate::NativeToolCandidates,
-        target_model: String,
-        target_pin: Option<String>,
-        route: TargetRoute,
-    ) -> Result<
-        Option<crate::persistence::native::NativeProjectionCompletion>,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let (reply, response) = oneshot::channel();
-        self.cmd_tx
-            .send(ChatStateCommand::ProjectNativeSwitchHistory {
-                candidates,
-                target_model,
-                target_pin,
-                route,
-                reply,
-            })
-            .map_err(|_| NativeUnavailable::Incomplete)?;
-        response.await.map_err(|_| NativeUnavailable::Incomplete)?
-    }
-
-    pub async fn read_native_loaded_authority(
-        &self,
-    ) -> Option<xai_grok_sampling_types::conversation::native_search_history::NativeLoadedAuthority>
-    {
-        let (reply, response) = oneshot::channel();
-        self.cmd_tx
-            .send(ChatStateCommand::ReadNativeLoadedAuthority { reply })
-            .ok()?;
-        response.await.ok()
-    }
-
-    pub async fn reconcile_native_history_projection(
-        &self,
-    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
-    {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let (reply, response) = oneshot::channel();
-        self.cmd_tx
-            .send(ChatStateCommand::ReconcileNativeHistoryProjection { reply })
-            .map_err(|_| NativeUnavailable::Incomplete)?;
-        response.await.map_err(|_| NativeUnavailable::Incomplete)?
-    }
-
-    /// Whether a staged projection is still pending; `None` when the actor is gone.
-    pub async fn native_projection_pending(&self) -> Option<bool> {
-        self.query("NativeProjectionPending", |reply| {
-            ChatStateCommand::NativeProjectionPending { reply }
-        })
-        .await
-    }
-
     /// Conversation items belonging to live pending Discovery groups (and their waiting client
     /// tool call / result tail) before index `before`, in conversation order, so compaction
     /// preserves them. `before` is the length of the history read the compaction was built from;
@@ -150,59 +85,6 @@ impl ChatStateHandle {
         .unwrap_or_default()
     }
 
-    pub async fn register_native_history_owner(
-        &self,
-        lineage: String,
-        request: String,
-        target: xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain,
-        owner_class: xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner,
-        run_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<
-        crate::NativeHistoryOwnerGuard,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let key = self
-            .native_registration_key
-            .clone()
-            .ok_or(NativeUnavailable::Incomplete)?;
-        let (reply, response) = oneshot::channel();
-        self.cmd_tx
-            .send(ChatStateCommand::RegisterNativeHistoryOwner {
-                key,
-                lineage,
-                request,
-                target,
-                owner_class,
-                run_active,
-                reply,
-            })
-            .map_err(|_| NativeUnavailable::Incomplete)?;
-        response.await.map_err(|_| NativeUnavailable::Incomplete)?
-    }
-
-    pub async fn commit_native_history_projection(
-        &self,
-        preparation: xai_grok_sampling_types::conversation::native_search_history::NativeBoundPreparation,
-        request: xai_grok_sampling_types::ConversationRequest,
-        route: xai_grok_sampling_types::conversation::projection::TargetRoute,
-    ) -> Result<
-        crate::persistence::native::NativeProjectionCompletion,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let (reply, response) = oneshot::channel();
-        self.cmd_tx
-            .send(ChatStateCommand::CommitNativeHistoryProjection {
-                preparation,
-                request: Box::new(request),
-                route,
-                reply,
-            })
-            .map_err(|_| NativeUnavailable::Incomplete)?;
-        response.await.map_err(|_| NativeUnavailable::Incomplete)?
-    }
-
     /// Create a new handle with the given command sender.
     pub(crate) fn new(cmd_tx: mpsc::UnboundedSender<ChatStateCommand>) -> Self {
         Self::from_sink(CommandSink::Standalone(cmd_tx))
@@ -212,15 +94,13 @@ impl ChatStateHandle {
     /// `dispatch` must return the original command in the send error.
     pub fn from_dispatch(
         dispatch: impl Fn(ChatStateCommand) -> SendResult + Send + Sync + 'static,
-        key: NativeHistoryRegistrationKey,
     ) -> Self {
-        Self::from_sink(CommandSink::Embedded(Arc::new(dispatch))).with_native_registration_key(key)
+        Self::from_sink(CommandSink::Embedded(Arc::new(dispatch)))
     }
 
     fn from_sink(cmd_tx: CommandSink) -> Self {
         Self {
             cmd_tx,
-            native_registration_key: None,
             #[cfg(test)]
             pair_install_probe: Default::default(),
             #[cfg(test)]
@@ -490,19 +370,25 @@ impl ChatStateHandle {
         trace: Option<Box<dyn TraceContext>>,
         conv_id: String,
         req_id: String,
-    ) -> Option<(ConversationRequest, crate::RequestTransportBinding, crate::TurnHead)> {
-        tool_candidates.history_entry().ok()?;
-        self.query("BuildPinnedConversation", |reply| ChatStateCommand::BuildPinnedConversation {
-            snapshot: Box::new(snapshot.clone()),
-            expected,
-            tool_candidates,
-            memory_reminder,
-            persist_memory_reminder,
-            trace,
-            conv_id,
-            req_id,
-            reply,
-        }).await
+    ) -> Option<(
+        ConversationRequest,
+        crate::RequestTransportBinding,
+        crate::TurnHead,
+    )> {
+        self.query("BuildPinnedConversation", |reply| {
+            ChatStateCommand::BuildPinnedConversation {
+                snapshot: Box::new(snapshot.clone()),
+                expected,
+                tool_candidates,
+                memory_reminder,
+                persist_memory_reminder,
+                trace,
+                conv_id,
+                req_id,
+                reply,
+            }
+        })
+        .await
     }
 
     pub async fn capture_transport_binding(&self) -> Option<crate::RequestTransportBinding> {
@@ -607,11 +493,9 @@ impl ChatStateHandle {
         self.send_replace(items, true);
     }
 
-    /// Replace conversation history for compaction and wait for the outcome: `true` only when
-    /// memory took `items` (on the native and the guarded-replace paths, after the storage ack).
-    /// A gone actor is `false`. `snapshot` describes the history read the image was built from;
-    /// the items processed after it are carried into the image, and a conversation that no longer
-    /// starts with the snapshot's items is refused.
+    /// Replace history after checking the snapshot used to build the compacted image.
+    /// Carry forward later appends. A changed prefix or a missing acknowledgement
+    /// leaves the image uninstalled and returns `false`.
     pub async fn replace_conversation_for_compaction_acked(
         &self,
         items: Vec<ConversationItem>,
@@ -663,8 +547,7 @@ impl ChatStateHandle {
         response.await.unwrap_or(crate::CompactionInstall::NotAcked)
     }
 
-    /// Replace conversation history outside compaction through the guarded settle (formal's N1:
-    /// goal pruning, model switch, rewind, session mode).
+    /// Replace conversation history outside compaction after the store accepts the current head.
     pub fn replace_conversation_guarded(&self, items: Vec<ConversationItem>) {
         let _ = self
             .cmd_tx
@@ -690,39 +573,6 @@ impl ChatStateHandle {
             items,
             is_compaction,
         });
-    }
-
-    /// See [`ChatStateCommand::StripConversationImages`]. Outcome is typed and disk-acknowledged.
-    /// `Applied` means backup and rewrite both reached disk; a dead actor is `ActorUnavailable`, never a no-op.
-    pub async fn strip_conversation_images(
-        &self,
-        urls: Vec<std::sync::Arc<str>>,
-    ) -> crate::StripOutcome {
-        self.query("StripConversationImages", |reply| {
-            ChatStateCommand::StripConversationImages { urls, reply }
-        })
-        .await
-        .unwrap_or(crate::StripOutcome::ActorUnavailable)
-    }
-
-    /// See [`ChatStateCommand::StripModelBoundHistory`] (XSWITCH-1, apex-ayl.58).
-    /// Outcome is typed and disk-acknowledged like the image strip.
-    pub async fn strip_model_bound_history(&self) -> crate::StripOutcome {
-        self.query("StripModelBoundHistory", |reply| {
-            ChatStateCommand::StripModelBoundHistory { reply }
-        })
-        .await
-        .unwrap_or(crate::StripOutcome::ActorUnavailable)
-    }
-
-    /// See [`ChatStateCommand::RewriteHistoryAcked`]. A dead actor is
-    /// `ActorUnavailable`, never a no-op.
-    pub async fn rewrite_history_acked(&self) -> crate::StripOutcome {
-        self.query("RewriteHistoryAcked", |reply| {
-            ChatStateCommand::RewriteHistoryAcked { reply }
-        })
-        .await
-        .unwrap_or(crate::StripOutcome::ActorUnavailable)
     }
 
     /// Out-of-band history repair (`x.ai/session/repair`); see
@@ -777,8 +627,7 @@ impl ChatStateHandle {
         .await
     }
 
-    /// [`Self::replace_system_head`] through the guarded settle (formal's N1: the model switch's
-    /// system-prompt swap). `Some(changed)`, or `None` if the actor is dead.
+    /// Return whether the accepted system head changed, or `None` if the actor is gone.
     pub async fn replace_system_head_guarded(&self, prompt: &str) -> Option<bool> {
         let prompt = prompt.to_owned();
         self.query("ReplaceSystemHeadGuarded", |reply| {
@@ -919,10 +768,6 @@ impl ChatStateHandle {
     }
 
     /// Build a request with the config and credentials that produced it.
-    ///
-    /// Refuses before the command is ever queued when the candidates carry no
-    /// explicitly captured history entry: a missing capture is not `Inactive`,
-    /// and the actor must not run its side-effecting builder for it.
     pub async fn build_request_with_binding(
         &self,
         tool_candidates: crate::NativeToolCandidates,
@@ -932,9 +777,6 @@ impl ChatStateHandle {
         conv_id: String,
         req_id: String,
     ) -> Option<(ConversationRequest, crate::RequestTransportBinding)> {
-        if tool_candidates.history_entry().is_err() {
-            return None;
-        }
         let built = self
             .query("BuildConversationRequestWithBinding", |reply| {
                 ChatStateCommand::BuildConversationRequestWithBinding {
@@ -1124,186 +966,6 @@ impl ChatStateHandle {
         self.query("Snapshot", |reply| ChatStateCommand::Snapshot { reply })
             .await
     }
-    pub async fn begin_native_capture(
-        &self,
-        lineage: String,
-        request: String,
-        turn: u64,
-    ) -> Result<
-        xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        self.query("BeginNativeCapture", |reply| ChatStateCommand::BeginNativeCapture { lineage, request, turn, reply })
-            .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
-            .and_then(|mut reply| reply.lease.take().ok_or(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate))
-    }
-    pub async fn begin_native_capture_with_identity(
-        &self,
-        lineage: String,
-        request: String,
-        turn: u64,
-        inputs: Option<
-            std::sync::Arc<
-                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-            >,
-        >,
-    ) -> Result<
-        xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        self.query("BeginNativeCaptureWithIdentity", |reply| ChatStateCommand::BeginNativeCaptureWithIdentity { lineage, request, turn, inputs, publication: crate::persistence::native::NativePrimaryPublication::Legacy, reply })
-            .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
-            .and_then(|mut reply| reply.lease.take().ok_or(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate))
-    }
-    pub async fn begin_native_primary_capture(
-        &self,
-        lineage: String,
-        request: String,
-        turn: u64,
-        inputs: Option<
-            std::sync::Arc<
-                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-            >,
-        >,
-    ) -> Result<
-        xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        self.query("BeginNativePrimaryCapture", |reply| ChatStateCommand::BeginNativeCaptureWithIdentity { lineage, request, turn, inputs, publication: crate::persistence::native::NativePrimaryPublication::Deferred, reply })
-            .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
-            .and_then(|mut reply| reply.lease.take().ok_or(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate))
-    }
-    pub async fn admit_qualification_receipt(
-        &self,
-        request: String,
-        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        receipt: String,
-    ) -> Result<
-        (),
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        self.query("AdmitQualificationReceipt", |reply| {
-            ChatStateCommand::AdmitQualificationReceipt {
-                request,
-                lease,
-                receipt,
-                reply,
-            }
-        })
-        .await
-        .unwrap_or(Err(
-            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence,
-        ))
-    }
-    pub async fn admit_producing_origin(
-        &self,
-        request: String,
-        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        origin: serde_json::Value,
-    ) -> Result<
-        (),
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        self.query("AdmitProducingOrigin", |reply| {
-            ChatStateCommand::AdmitProducingOrigin {
-                request,
-                lease,
-                origin,
-                reply,
-            }
-        })
-        .await
-        .unwrap_or(Err(
-            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence,
-        ))
-    }
-    pub async fn append_native_evidence(
-        &self,
-        request: String,
-        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        event: xai_grok_sampling_types::conversation::native_search_history::NativeEvidenceEvent,
-    ) -> Result<
-        crate::persistence::native::NativeAppendAck,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        self.query("AppendNativeEvidence", |reply| ChatStateCommand::AppendNativeEvidence { request, lease, event, reply })
-            .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
-    }
-    pub async fn resolve_native_primary(
-        &self,
-        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        decision: crate::persistence::native::NativePrimaryDecision,
-    ) -> Result<
-        crate::persistence::native::NativeAppendAck,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        self.query("ResolveNativePrimary", |reply| ChatStateCommand::ResolveNativePrimary { lease, decision, reply })
-            .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
-    }
-    /// A capture lease is holding attempt evidence that is not in the checkpoint yet.
-    pub async fn native_source_unretained(&self) -> bool {
-        self.query("NativeSourceUnretained", |reply| {
-            ChatStateCommand::NativeSourceUnretained { reply }
-        })
-        .await
-        .unwrap_or(true)
-    }
-    /// Make the in-memory checkpoint's bytes differ from disk and clear its authority.
-    /// The next commit of a sealed preparation then returns `StaleHistoryDurable`
-    /// until `reload_native_history_from_disk` installs the disk checkpoint.
-    /// Mark the in-memory checkpoint as a live handoff waiting on `client_id`.
-    /// Returns false when there is no checkpoint or no producing binding.
-    /// Production turns do not call this. The undeclared-tool handoff test does.
-    pub async fn seed_native_waiting_client(&self, client_id: impl Into<String>) -> bool {
-        let client_id = client_id.into();
-        self.query("SeedNativeWaitingClient", |reply| {
-            ChatStateCommand::SeedNativeWaitingClient { client_id, reply }
-        })
-        .await
-        .unwrap_or(false)
-    }
-    pub async fn diverge_native_checkpoint_from_disk(&self) -> bool {
-        self.query("DivergeNativeCheckpointFromDisk", |reply| {
-            ChatStateCommand::DivergeNativeCheckpointFromDisk { reply }
-        })
-        .await
-        .unwrap_or(false)
-    }
-    /// Land the next native generation on disk without touching memory.
-    /// The authority digest stays `Some`, so a commit that skips the disk read
-    /// reaches the jsonl CAS and gets a plain `StaleHistory`.
-    pub async fn land_timed_out_native_write(&self) -> Result<(), String> {
-        self.query("LandTimedOutNativeWrite", |reply| {
-            ChatStateCommand::LandTimedOutNativeWrite { reply }
-        })
-        .await
-        .unwrap_or_else(|| Err("chat-state actor mailbox is closed".to_owned()))
-    }
-    /// Install the on-disk checkpoint onto the actor when one exists.
-    /// `Ok(false)` is a successful read with nothing to install. The caller
-    /// does not retry a durable stale history in that case.
-    pub async fn reload_native_history_from_disk(
-        &self,
-    ) -> Result<bool, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
-    {
-        self.query("ReloadNativeHistoryFromDisk", |reply| {
-            ChatStateCommand::ReloadNativeHistoryFromDisk { reply }
-        })
-        .await
-        .unwrap_or(Err(
-            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence,
-        ))
-    }
-    pub async fn read_native_history(
-        &self,
-    ) -> Result<
-        crate::persistence::native::NativeRead,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        self.query("ReadNativeHistory", |reply| ChatStateCommand::ReadNativeHistory { reply })
-            .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
-    }
-
     /// Truncate conversation to a target prompt index (for rewind).
     pub async fn truncate_to_prompt_index(&self, target: usize) {
         self.query("TruncateToPromptIndex", |reply| {

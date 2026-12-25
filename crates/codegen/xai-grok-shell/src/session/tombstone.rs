@@ -72,11 +72,8 @@ pub fn mark_deleted(session_id: &str) -> io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("tombstone path has no parent"))?;
-    std::fs::create_dir_all(dir)?;
-    let file = std::fs::File::create(&path)?;
-    file.sync_all()?;
-    #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
+    xai_grok_config::session_io::ensure_dir(dir)?;
+    xai_grok_config::session_io::publish(&path, b"", true)?;
     SEEN.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(path);
@@ -86,7 +83,12 @@ pub fn mark_deleted(session_id: &str) -> io::Result<()> {
 /// True when `session_id` has a tombstone. Read from disk at every call (unless already seen), so writers must call
 /// it right before a send, never when queueing. An unreadable marker dir counts as deleted (fail closed).
 pub fn is_deleted(session_id: &str) -> bool {
-    let path = marker_path_in(&home(), session_id);
+    is_deleted_in(&home(), session_id)
+}
+
+/// Check the deletion marker in the same home as the selected transcript.
+pub fn is_deleted_in(home: &Path, session_id: &str) -> bool {
+    let path = marker_path_in(home, session_id);
     if SEEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -94,14 +96,14 @@ pub fn is_deleted(session_id: &str) -> bool {
     {
         return true;
     }
-    match path.try_exists() {
-        Ok(true) => {
+    match xai_grok_config::session_io::open(&path) {
+        Ok(_) => {
             SEEN.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(path);
             true
         }
-        Ok(false) => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => {
             tracing::warn!(error = %e, session_id, "session tombstone unreadable; treating the session as deleted");
             true

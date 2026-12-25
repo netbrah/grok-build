@@ -15,7 +15,7 @@ A session is a persistent conversation with full history. It includes:
 - Token usage and turn counts
 - Subagent sessions (when enabled)
 
-Sessions are identified by a unique session ID (a UUIDv7 when Grok generates it; a client may supply its own ID with `-s`) and stored on disk under `~/.grok/sessions/`. Set `GROK_HOME` to override the base directory; when it is unset, Grok uses `~/.grok`.
+Grok generates a UUIDv7 for each session. A custom ID supplied with `-s` must contain 1 to 64 lowercase ASCII letters, digits, hyphens or underscores. Set `GROK_HOME` to change the base directory from `~/.grok`.
 
 ---
 
@@ -24,22 +24,29 @@ Sessions are identified by a unique session ID (a UUIDv7 when Grok generates it;
 Grok stores each session in its own directory, grouped by working directory. It URL-encodes the working directory to name the group. When the encoded name exceeds 255 bytes, it instead uses a slug plus a hash and records the original path in a `.cwd` file inside the group.
 
 ```
-~/.grok/sessions/<encoded-cwd>/<session-id>/
-  summary.json            # metadata: summary/title, timestamps, model ID, message counts
-  updates.jsonl           # ACP session update stream (conversation + tool calls)
-  chat_history.jsonl      # raw chat messages sent to the model
-  system_prompt.txt       # the rendered system prompt, as sent to the model
-  prompt_context.json     # the inputs the system prompt was rendered from
-  tool_definitions.json   # function tools sent on the latest model call (no MCP server__tool entries)
-  plan.json               # TODO/task list state
-  rewind_points.jsonl     # rewind points for /rewind undo
-  signals.json            # session signals (token usage, tool/turn counters)
-  feedback.jsonl          # user feedback and ratings
-  compaction_checkpoints/ # saved state from compaction (manual or auto)
-  subagents/              # per-subagent metadata (meta.json); the child sessions live in the normal sessions tree
+~/.grok/sessions-v2/<encoded-cwd>/<session-id>/
+  lease/                   # writer reservations
+  journal/                 # numbered, checksummed segments
+  blobs/                   # content-addressed payloads
+  summary.json             # cached session metadata
+  usage.json               # cached usage totals
+  plan.json                # task list
+  signals.json             # session counters
+  goal/state.json          # goal progress
+  workflows/               # workflow state
+  feedback.jsonl           # feedback and ratings
+  subagents/               # child metadata
 ```
 
-`summary.json` is the index entry. It records the session summary and generated title, the model ID, the creation and update timestamps, the message counts, and a parent session reference for forked or restored sessions. It also records the latest last-turn summary and session recap so listing surfaces can show them. `updates.jsonl` is the authoritative conversation log that drives `/resume` and session restore. `tool_definitions.json` omits MCP `server__tool` entries because the model reaches those through `search_tool` and `use_tool`, which are listed. Per-turn token and cost totals are available through `grok usage`.
+The journal records turns, updates, tool calls and results, rewind points and compaction checkpoints. Readers follow the selected branch through the last accepted record. Keep the lease, journal and blob directories together. The search index in `sessions-v2/session_search.sqlite` can be rebuilt.
+
+### Upgrading and rolling back
+
+The picker includes older sessions from `sessions/`. On the first writable resume, Grok copies the selected history and writable state into `sessions-v2/`. The older copy stays unchanged. Older binaries see only the older history. Keep both directories when rolling back. Changes made by an older binary after migration do not merge into the v2 session.
+
+### Recovering a writer on shared storage
+
+Only one writer can own a session. A writer on another host or with an unverifiable boot identity requires an operator to stop it and prevent further writes. After verifying that the old writer has lost access, set `GROK_SESSION_FENCED_WRITER` to the exact writer UUID shown in the error for one resume command. Clear it afterward. This setting records your confirmation. It cannot stop another process.
 
 ### Session titles
 
@@ -379,13 +386,7 @@ Those names do not accumulate. Each gc pass drops the ones that no longer hold a
 
 ### Persistence Format
 
-Grok stores the conversation as newline-delimited JSON (JSONL). Each line in `updates.jsonl` is a self-contained ACP session update event. This format supports:
-
-- Incremental writes (append-only during a session)
-- Efficient streaming reads (for session restore)
-- Easy debugging (each line is valid JSON)
-
-The smaller state files -- `summary.json`, `plan.json`, and `signals.json` -- are plain JSON rather than JSONL. JSONL is the source of truth for session content; `grok sessions search` additionally maintains a local SQLite FTS5 index over session titles and prompts for fast keyword search.
+Every journal record has the form `v2 <len_hex:08x> <crc32c_hex:08x> <json_bytes>\n`. The length and CRC32C cover the JSON bytes. Segments rotate before a record would push them over 16 MiB. Payloads above 16 KiB live in `blobs/`. A writer change starts a new segment and seals the accepted portion of the previous writer's history. Use the session updates API for the selected conversation, including after a rewind.
 
 ### Session Metadata
 
@@ -404,7 +405,7 @@ The smaller state files -- `summary.json`, `plan.json`, and `signals.json` -- ar
 
 ### Disk Usage
 
-Session history (`updates.jsonl`, `chat_history.jsonl`) dominates disk usage in long sessions. Use `/compact` to reduce history size.
+Use `/compact` to reduce the active model context. Rewinding or compacting a session retains earlier journal records and their blobs on disk.
 
 ---
 

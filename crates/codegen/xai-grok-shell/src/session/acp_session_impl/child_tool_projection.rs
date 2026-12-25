@@ -81,11 +81,6 @@ pub struct ToolSpecBundle {
     pub(crate) specs: Vec<ToolSpec>,
     inventory: Option<ToolIdentityInventory>,
     pub(crate) companion: Option<ToolIdentityCompanion>,
-    pub(crate) native_inputs: Option<
-        std::sync::Arc<
-            xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-        >,
-    >,
     pub(crate) messages_variant: Option<Box<Self>>,
     /// Catalog keys that selection treats as MCP members. Empty means every
     /// spec is a non-MCP tool, so an eligible row will not stamp namespaces.
@@ -114,7 +109,6 @@ impl ToolSpecBundle {
             specs,
             inventory: Some(inventory),
             companion: Some(companion),
-            native_inputs: None,
             messages_variant: None,
             mcp_membership: BTreeSet::new(),
         }
@@ -207,13 +201,6 @@ impl ToolSpecBundle {
                 self.specs.extend(survivor);
             }
         }
-        self.native_inputs = if valid {
-            self.native_inputs
-                .and_then(|inputs| inputs.select(&positions, &self.specs).ok())
-                .map(std::sync::Arc::new)
-        } else {
-            None
-        };
         if valid {
             if let Some(variant) = messages_variant {
                 let mut retained = positions.iter().copied().peekable();
@@ -279,17 +266,6 @@ impl ToolSpecBundle {
             *specs =
                 child_safe_tool_specs(std::mem::take(specs), projection, messaging_grant, |_| kind);
         })
-    }
-    pub(super) fn with_native_inputs(
-        mut self,
-        inputs: Option<
-            std::sync::Arc<
-                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-            >,
-        >,
-    ) -> Self {
-        self.native_inputs = inputs.filter(|inputs| inputs.matches_specs(&self.specs));
-        self
     }
 }
 

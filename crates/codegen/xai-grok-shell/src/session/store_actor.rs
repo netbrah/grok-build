@@ -3,22 +3,17 @@
 //! Its private port never sends work back to that mailbox.
 
 use super::*;
+use crate::session::SessionTranscriptReader;
 use crate::session::chat_persistence::ChannelChatPersistence;
 use crate::session::storage::{AppendUpdateError, PersistedDataLight};
 use crate::session::usage_file::{SessionUsageFile, UsageSummary};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::oneshot;
-use xai_chat_state::persistence::native;
 use xai_chat_state::{
     ChatStateActor, ChatStateEvent, ChatStateHandle, PruningConfig, StrictAppendAck,
     StrictAppendError, commands::ChatStateCommand,
 };
-use xai_grok_sampling_types::conversation::native_search_history::{
-    NativeCompoundAck, NativeUnavailable,
-};
-use xai_grok_sampling_types::{
-    SamplingConfig, conversation::native_search_history::NativeHistoryRegistrationKey,
-};
+use xai_grok_sampling_types::SamplingConfig;
 
 type Reply<T> = oneshot::Sender<io::Result<T>>;
 type Backfill = (Summary, Vec<SessionUpdate>);
@@ -28,8 +23,7 @@ pub struct AttachChat {
     sampling: SamplingConfig,
     pruning: PruningConfig,
     events: mpsc::UnboundedSender<ChatStateEvent>,
-    pin: Arc<std::sync::Mutex<Option<native::LoadedHistoryPin>>>,
-    ready: Reply<NativeHistoryRegistrationKey>,
+    ready: Reply<()>,
 }
 
 pub struct DispatchChat(ChatStateCommand);
@@ -77,15 +71,10 @@ impl PersistenceHandle {
             sampling,
             pruning,
             events,
-            pin: self.loaded_pin.clone(),
             ready,
         })))
         .map_err(|_| closed())?;
-        let key = response.await.map_err(|_| closed())??;
-        #[expect(
-            clippy::result_large_err,
-            reason = "ChatStateHandle requires Tokio's original SendError to recover a rejected pruning command"
-        )]
+        response.await.map_err(|_| closed())??;
         let dispatch = move |command| {
             let message = PersistenceMsg::DispatchChat(Box::new(DispatchChat(command)));
             tx.send(message)
@@ -96,7 +85,7 @@ impl PersistenceHandle {
                     mpsc::error::SendError(command.0)
                 })
         };
-        Ok(ChatStateHandle::from_dispatch(dispatch, key))
+        Ok(ChatStateHandle::from_dispatch(dispatch))
     }
 }
 
@@ -109,7 +98,12 @@ enum Barrier {
 enum SessionChange {
     Update(SessionUpdate),
     Chat(ConversationItem),
-    GuardedLegacyReplace(Vec<ConversationItem>),
+    CheckedReplace {
+        expected: xai_chat_state::CompactionSnapshot,
+        items: Vec<ConversationItem>,
+        target: Option<usize>,
+    },
+    RecordToolIntent(Vec<ConversationItem>),
     ReplaceChatHistory(Vec<ConversationItem>),
     CurrentModel {
         model_id: acp::ModelId,
@@ -121,7 +115,6 @@ enum SessionChange {
     },
     PlanState(TodoState),
     PlanModeState(crate::session::plan_mode::PlanModeSnapshot),
-    NativeFormLatch(NativeFormLatch),
     SearchRoute(PersistedSearchRoute),
     GoalModeState(Box<crate::session::goal_tracker::GoalOrchestration>),
     WorkflowRunState(crate::session::workflow::store::WorkflowRunManifest),
@@ -163,43 +156,6 @@ enum SessionChange {
     CloseMemoryExport,
 }
 
-type NativeReply<T> = oneshot::Sender<Result<T, NativeUnavailable>>;
-
-enum V1Io {
-    ReadNativeHistory {
-        respond_to: NativeReply<native::NativeRead>,
-    },
-    ReadNativeReconcile {
-        respond_to: NativeReply<native::NativeReconcileRead>,
-    },
-    PersistNativeRewriteAndAck {
-        rewrite: native::NativeHistoryRewrite,
-        respond_to: NativeReply<()>,
-    },
-    PersistNativeProjectionAndAck {
-        write: native::NativeProjectionWrite,
-        respond_to: NativeReply<NativeCompoundAck>,
-    },
-    PersistNativeCheckpointAndAck {
-        write: native::NativeWrite,
-        pending: native::NativePendingProtection,
-        respond_to: NativeReply<native::NativeAppendAck>,
-    },
-    PersistNativeGenerationAndAck {
-        write: native::NativeWrite,
-        respond_to: NativeReply<native::NativeAppendAck>,
-    },
-    ReplaceChatHistoryForStripAndAck {
-        messages: Vec<ConversationItem>,
-        respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
-    },
-    #[cfg(test)]
-    HoldForTest {
-        entered: tokio::sync::oneshot::Sender<()>,
-        release: tokio::sync::oneshot::Receiver<()>,
-    },
-}
-
 enum ExternalEffect {
     SetRemoteAgentId(String),
     ContentChunk(PersistenceContentChunk),
@@ -220,7 +176,6 @@ enum ExternalEffect {
     Acp(Box<acp::SessionNotification>),
     Title(String),
     Model(String),
-    Latch(NativeFormLatch),
     Flush,
     Upgrade {
         auth_manager: Arc<xai_grok_login::AuthManager>,
@@ -241,11 +196,12 @@ trait SessionStorageBackend: Send + 'static {
     async fn stamp(&mut self, identity: SessionIdentity) -> io::Result<SessionIdentity>;
     async fn usage(&mut self) -> io::Result<Option<SessionUsageFile>>;
     async fn barrier(&mut self, kind: Barrier) -> io::Result<()>;
+    async fn pin(&mut self) -> io::Result<SessionTranscriptReader>;
     async fn snapshot(&mut self) -> anyhow::Result<SessionStateCopy>;
 
     async fn best_effort_export(&mut self) -> anyhow::Result<SessionStateCopy> {
         if let Err(error) = self.barrier(Barrier::SyncAllForExport).await {
-            tracing::warn!(%error, "exporting the available v1 files after a sync failure");
+            tracing::warn!(%error, "exporting the available session files after a sync failure");
         }
         self.snapshot().await
     }
@@ -274,6 +230,7 @@ impl Commit {
 }
 
 enum Snapshot {
+    Pin(Reply<SessionTranscriptReader>),
     Export(oneshot::Sender<anyhow::Result<SessionStateCopy>>),
     Resume(Reply<PersistedDataLight>),
     Backfill(Reply<Backfill>),
@@ -284,7 +241,11 @@ enum LocalJob {
     Commit(Commit),
     Barrier(Barrier, Option<Reply<()>>),
     Snapshot(Snapshot),
-    V1(Box<V1Io>),
+    #[cfg(test)]
+    HoldForTest {
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    },
     Forward(Box<ExternalEffect>),
     Close(Reply<()>),
 }
@@ -315,8 +276,43 @@ impl LocalIoPort {
         let change = match msg {
             PersistenceMsg::Update(update) => SessionChange::Update(update),
             PersistenceMsg::Chat(chat_msg) => SessionChange::Chat(chat_msg),
-            PersistenceMsg::GuardedLegacyReplace(messages) => {
-                SessionChange::GuardedLegacyReplace(messages)
+            PersistenceMsg::PersistHistoryRewriteAndAck {
+                expected,
+                items,
+                respond_to,
+            } => {
+                return self.commit(Commit::write(
+                    SessionChange::CheckedReplace {
+                        expected,
+                        items,
+                        target: None,
+                    },
+                    Some(respond_to),
+                ));
+            }
+            PersistenceMsg::RecordToolIntent { items, respond_to } => {
+                return self.commit(Commit::write(
+                    SessionChange::RecordToolIntent(items),
+                    Some(respond_to),
+                ));
+            }
+            PersistenceMsg::Rewind {
+                expected,
+                items,
+                target,
+                respond_to,
+            } => {
+                return self.commit(Commit::write(
+                    SessionChange::CheckedReplace {
+                        expected,
+                        items,
+                        target: Some(target),
+                    },
+                    Some(respond_to),
+                ));
+            }
+            PersistenceMsg::SyncAndPin { respond_to } => {
+                return self.submit(LocalJob::Snapshot(Snapshot::Pin(respond_to)));
             }
             PersistenceMsg::ReplaceChatHistory(messages) => {
                 SessionChange::ReplaceChatHistory(messages)
@@ -334,7 +330,6 @@ impl LocalIoPort {
             },
             PersistenceMsg::PlanState(state) => SessionChange::PlanState(state),
             PersistenceMsg::PlanModeState(state) => SessionChange::PlanModeState(state),
-            PersistenceMsg::NativeFormLatch(latch) => SessionChange::NativeFormLatch(latch),
             PersistenceMsg::SearchRoute(route) => SessionChange::SearchRoute(route),
             PersistenceMsg::GoalModeState(state) => SessionChange::GoalModeState(Box::new(state)),
             PersistenceMsg::WorkflowRunState(manifest) => SessionChange::WorkflowRunState(manifest),
@@ -373,59 +368,6 @@ impl LocalIoPort {
             PersistenceMsg::CompactionRequest(request) => SessionChange::CompactionRequest(request),
             PersistenceMsg::RecapRequest(request) => SessionChange::RecapRequest(request),
             PersistenceMsg::CompactionSegment(segment) => SessionChange::CompactionSegment(segment),
-            PersistenceMsg::ReadNativeHistory { respond_to } => {
-                return self.submit(LocalJob::V1(Box::new(V1Io::ReadNativeHistory {
-                    respond_to,
-                })));
-            }
-            PersistenceMsg::ReadNativeReconcile { respond_to } => {
-                return self.submit(LocalJob::V1(Box::new(V1Io::ReadNativeReconcile {
-                    respond_to,
-                })));
-            }
-            PersistenceMsg::PersistNativeRewriteAndAck {
-                rewrite,
-                respond_to,
-            } => {
-                return self.submit(LocalJob::V1(Box::new(V1Io::PersistNativeRewriteAndAck {
-                    rewrite,
-                    respond_to,
-                })));
-            }
-            PersistenceMsg::PersistNativeProjectionAndAck { write, respond_to } => {
-                return self.submit(LocalJob::V1(Box::new(
-                    V1Io::PersistNativeProjectionAndAck { write, respond_to },
-                )));
-            }
-            PersistenceMsg::PersistNativeCheckpointAndAck {
-                write,
-                pending,
-                respond_to,
-            } => {
-                return self.submit(LocalJob::V1(Box::new(
-                    V1Io::PersistNativeCheckpointAndAck {
-                        write,
-                        pending,
-                        respond_to,
-                    },
-                )));
-            }
-            PersistenceMsg::PersistNativeGenerationAndAck { write, respond_to } => {
-                return self.submit(LocalJob::V1(Box::new(
-                    V1Io::PersistNativeGenerationAndAck { write, respond_to },
-                )));
-            }
-            PersistenceMsg::ReplaceChatHistoryForStripAndAck {
-                messages,
-                respond_to,
-            } => {
-                return self.submit(LocalJob::V1(Box::new(
-                    V1Io::ReplaceChatHistoryForStripAndAck {
-                        messages,
-                        respond_to,
-                    },
-                )));
-            }
             PersistenceMsg::SetRemoteAgentId(agent_id) => {
                 return self.submit(LocalJob::Forward(Box::new(
                     ExternalEffect::SetRemoteAgentId(agent_id),
@@ -524,10 +466,7 @@ impl LocalIoPort {
             }
             #[cfg(test)]
             PersistenceMsg::HoldForTest { entered, release } => {
-                return self.submit(LocalJob::V1(Box::new(V1Io::HoldForTest {
-                    entered,
-                    release,
-                })));
+                return self.submit(LocalJob::HoldForTest { entered, release });
             }
             #[cfg(test)]
             PersistenceMsg::WorkerForTest(_) => unreachable!("handled by the session owner"),
@@ -549,13 +488,8 @@ impl LocalIoPort {
     }
 }
 
-#[async_trait::async_trait]
-trait V1Extension {
-    async fn legacy(&mut self, request: V1Io);
-}
-
 async fn run_io(
-    mut backend: impl SessionStorageBackend + V1Extension,
+    mut backend: impl SessionStorageBackend,
     mut jobs: mpsc::UnboundedReceiver<(u64, LocalJob)>,
     effects: mpsc::UnboundedSender<ExternalEffect>,
     _lease: Option<WriterLease>,
@@ -603,6 +537,9 @@ async fn run_io(
                 }
             }
             LocalJob::Snapshot(request) => match request {
+                Snapshot::Pin(reply) => {
+                    let _ = reply.send(backend.pin().await);
+                }
                 Snapshot::Export(reply) => {
                     let _ = reply.send(backend.best_effort_export().await);
                 }
@@ -618,7 +555,11 @@ async fn run_io(
                     let _ = reply.send(backend.usage().await);
                 }
             },
-            LocalJob::V1(request) => backend.legacy(*request).await,
+            #[cfg(test)]
+            LocalJob::HoldForTest { entered, release } => {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
             LocalJob::Forward(effect) => {
                 let _ = effects.send(*effect);
             }
@@ -663,7 +604,6 @@ impl SessionStoreActor {
             sampling,
             pruning,
             events,
-            pin,
             ready,
         } = init;
         if self.chat.is_some() {
@@ -676,22 +616,31 @@ impl SessionStoreActor {
         if ready.is_closed() {
             return;
         }
+        // A fork can supply a transformed image. The initial guarded write
+        // must compare against the journal before that transformation.
+        let conversation = if let Some(port) = &self.io {
+            match port
+                .read(Snapshot::Pin)
+                .await
+                .and_then(|view| view.chat_history())
+            {
+                Ok(items) => items,
+                Err(e) => {
+                    let _ = ready.send(Err(e));
+                    return;
+                }
+            }
+        } else {
+            conversation
+        };
         let persistence: Box<dyn xai_chat_state::ChatPersistence> = match &self.io {
-            Some(port) => Box::new(ChannelChatPersistence::local(
-                port.clone(),
-                pin.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone(),
-            )),
+            Some(port) => Box::new(ChannelChatPersistence::local(port.clone())),
             None => Box::new(xai_chat_state::NullChatPersistence),
         };
-        let (mut chat, key) =
-            ChatStateActor::embedded(conversation, sampling, pruning, persistence, events);
-        chat.bootstrap_embedded().await;
+        let chat = ChatStateActor::embedded(conversation, sampling, pruning, persistence, events);
         if self.io.as_ref().is_some_and(|io| io.jobs.is_closed()) {
             let _ = ready.send(Err(closed()));
-        } else if ready.send(Ok(key)).is_ok() {
-            pin.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        } else if ready.send(Ok(())).is_ok() {
             self.chat = Some(chat);
         }
     }
@@ -715,7 +664,6 @@ impl SessionStoreActor {
                                 .await;
                             if let Ok(items) = response.await {
                                 view.chat_history = items;
-                                view.chat_pin = None;
                             }
                         }
                         let _ = respond_to.send(data);
@@ -795,14 +743,13 @@ impl SessionStoreActor {
         };
         let mut had_remote = manager.remote_sync.is_some();
         tokio::spawn(manager.run(outbox));
-        let storage = V1StorageAdapter {
+        let storage = LocalJsonlCasStore {
             info: info.clone(),
             storage: input.storage,
             pending_notification: input.pending_notification,
             dirty_files: input.dirty_files,
             pending_write_error: input.pending_write_error,
             persisted_search_route: input.persisted_search_route,
-            unpersisted_native_form_latch: input.unpersisted_native_form_latch,
             disk_full_tx: input.disk_full_tx,
             disk_full_notified: input.disk_full_notified,
             effects: effects.clone(),
@@ -895,7 +842,6 @@ static SLOTS: std::sync::LazyLock<std::sync::Mutex<Slots>> =
 struct Resident {
     tx: mpsc::WeakUnboundedSender<PersistenceMsg>,
     disk_full_rx: watch::Receiver<bool>,
-    loaded_pin: Arc<std::sync::Mutex<Option<native::LoadedHistoryPin>>>,
     finished: watch::Receiver<()>,
 }
 
@@ -951,7 +897,6 @@ impl Opening {
             tx,
             noop: false,
             disk_full_rx: entry.disk_full_rx.clone(),
-            loaded_pin: entry.loaded_pin.clone(),
         })
     }
 
@@ -970,7 +915,6 @@ impl Opening {
         *self.0 = Some(Resident {
             tx: handle.tx.downgrade(),
             disk_full_rx: handle.disk_full_rx.clone(),
-            loaded_pin: handle.loaded_pin.clone(),
             finished,
         });
         WriterLease {
@@ -1104,11 +1048,6 @@ impl EffectManager {
                         sync.set_model_id(model);
                     }
                 }
-                ExternalEffect::Latch(latch) => {
-                    if let Some(sync) = &self.remote_sync {
-                        sync.set_native_form_latch(latch);
-                    }
-                }
                 ExternalEffect::Flush => {
                     if let Some(sync) = &self.remote_sync {
                         sync.flush();
@@ -1208,11 +1147,10 @@ impl EffectManager {
     }
 }
 
-struct V1StorageAdapter {
+struct LocalJsonlCasStore {
     info: Info,
     storage: Arc<dyn StorageAdapter>,
     pending_notification: Option<acp::SessionNotification>,
-    unpersisted_native_form_latch: Option<NativeFormLatch>,
     persisted_search_route: Option<PersistedSearchRoute>,
     disk_full_tx: watch::Sender<bool>,
     disk_full_notified: bool,
@@ -1220,34 +1158,7 @@ struct V1StorageAdapter {
     pending_write_error: Option<io::Error>,
     effects: mpsc::UnboundedSender<ExternalEffect>,
 }
-impl V1StorageAdapter {
-    fn overlay_pending_latch(&self, summary: &mut Summary) {
-        // D1: the disk summary misses a latch whose write failed; the sync must start from the in-memory one.
-        if let Some(latch) = self.unpersisted_native_form_latch {
-            summary.native_form_latch = Some(latch);
-            summary.native_form_latch_raw = None;
-        }
-    }
-
-    async fn acknowledge_then_retire<T: Send>(
-        &mut self,
-        respond_to: NativeReply<T>,
-        result: Result<T, NativeUnavailable>,
-        recovery: Option<native::NativePendingProtection>,
-    ) {
-        let committed = result.is_ok();
-        let _ = respond_to.send(result);
-        if committed
-            && let Some(recovery) = recovery
-            && let Err(reason) = self
-                .storage
-                .retire_native_projection_recovery(&self.info, recovery)
-                .await
-        {
-            tracing::warn!(?reason, "native recovery retirement remains charged");
-        }
-    }
-
+impl LocalJsonlCasStore {
     fn session_dir(&self) -> PathBuf {
         self.storage
             .updates_file_path(&self.info)
@@ -1439,29 +1350,14 @@ impl V1StorageAdapter {
                 )
             })?;
         tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&dir)?;
-            let probe = dir.join(".disk_ok");
-            std::fs::write(&probe, b"ok")?;
-            let _ = std::fs::remove_file(&probe);
+            use xai_grok_config::session_io;
+            let probe = dir.join(format!(".disk-{}", uuid::Uuid::new_v4()));
+            session_io::publish(&probe, b"ok", false)?;
+            session_io::remove(&probe)?;
             io::Result::Ok(())
         })
         .await
         .map_err(io::Error::other)?
-    }
-
-    /// D1: retry a native form latch disk write that failed earlier (best-effort; stays pending on failure).
-    async fn retry_native_form_latch_write(&mut self) {
-        let Some(latch) = self.unpersisted_native_form_latch else {
-            return;
-        };
-        match self
-            .storage
-            .update_native_form_latch(&self.info, latch)
-            .await
-        {
-            Ok(()) => self.unpersisted_native_form_latch = None,
-            Err(e) => tracing::warn!(?e, "native form latch disk write retry failed"),
-        }
     }
 
     /// Restore uncommitted failures; sync committed records before returning errors.
@@ -1537,7 +1433,6 @@ impl V1StorageAdapter {
     /// Flush any pending merged ACP notification to disk and remote sync.
     /// A no-op drain must not clear the disk-full latch.
     async fn flush_pending(&mut self) -> io::Result<()> {
-        self.retry_native_form_latch_write().await;
         let result = match self.drain_pending().await {
             Ok(()) => Ok(()),
             // JSONL reached the page cache; `write_update` already dirtied updates so the barrier sync retries fsync
@@ -1602,14 +1497,9 @@ impl V1StorageAdapter {
     }
 }
 #[async_trait::async_trait]
-impl SessionStorageBackend for V1StorageAdapter {
+impl SessionStorageBackend for LocalJsonlCasStore {
     async fn recover(&mut self) -> io::Result<PersistedDataLight> {
-        let mut view = self
-            .storage
-            .load_session_without_updates(&self.info)
-            .await?;
-        self.overlay_pending_latch(&mut view.summary);
-        Ok(view)
+        self.storage.load_session_without_updates(&self.info).await
     }
 
     async fn commit(&mut self, change: SessionChange) -> io::Result<()> {
@@ -1660,15 +1550,20 @@ impl SessionStorageBackend for V1StorageAdapter {
                     }
                 }
             }
-            SessionChange::GuardedLegacyReplace(messages) => {
-                let result = self
+            SessionChange::CheckedReplace {
+                expected,
+                items,
+                target,
+            } => {
+                self.flush_and_sync().await?;
+                return self
                     .storage
-                    .guarded_legacy_replace(&self.info, &messages)
+                    .checked_replace(&self.info, expected, items, target)
                     .await;
-                self.observe_io(&result);
-                if let Err(error) = result {
-                    tracing::warn!(?error, "guarded legacy snapshot failed");
-                }
+            }
+            SessionChange::RecordToolIntent(items) => {
+                self.flush_and_sync().await?;
+                return self.storage.record_attempt(&self.info, items).await;
             }
             SessionChange::ReplaceChatHistory(messages) => {
                 tracing::info!(
@@ -1719,23 +1614,6 @@ impl SessionStorageBackend for V1StorageAdapter {
                 if let Err(e) = self.storage.write_plan_mode_state(&self.info, &state).await {
                     tracing::warn!(?e, "failed to write plan mode state");
                 }
-            }
-            SessionChange::NativeFormLatch(latch) => {
-                match self
-                    .storage
-                    .update_native_form_latch(&self.info, latch)
-                    .await
-                {
-                    Ok(()) => self.unpersisted_native_form_latch = None,
-                    Err(e) => {
-                        tracing::warn!(
-                            ?e,
-                            "failed to write native form latch; retrying on the next flush"
-                        );
-                        self.unpersisted_native_form_latch = Some(latch);
-                    }
-                }
-                self.emit(ExternalEffect::Latch(latch));
             }
             SessionChange::SearchRoute(route) => {
                 if self.persisted_search_route != Some(route) {
@@ -2021,144 +1899,47 @@ impl SessionStorageBackend for V1StorageAdapter {
     }
 
     async fn backfill(&mut self) -> io::Result<Backfill> {
-        let mut persisted = self.storage.load_session(&self.info).await?;
-        self.overlay_pending_latch(&mut persisted.summary);
+        let persisted = self.storage.load_session(&self.info).await?;
 
         Ok((persisted.summary, persisted.updates))
     }
 
     async fn close(&mut self) -> io::Result<()> {
         let result = self.flush_pending().await;
-        // R-lrs-d1: a latch whose disk write still fails at exit is lost on restart (documented residual).
-        if let Some(latch) = self.unpersisted_native_form_latch {
-            tracing::warn!(
-                session_id = %self.info.id,
-                ?latch,
-                "native form latch never reached disk before the persistence actor exited; it is lost on restart"
-            );
-        }
-
-        result
+        let close = self.storage.close_writer(&self.info).await;
+        result.and(close)
     }
-
+    async fn pin(&mut self) -> io::Result<SessionTranscriptReader> {
+        self.flush_and_sync().await?;
+        self.storage.sync_and_pin(&self.info).await
+    }
     async fn snapshot(&mut self) -> anyhow::Result<SessionStateCopy> {
-        let session_dir = self.session_dir();
-        tokio::task::spawn_blocking(move || {
-            let mut files = Vec::new();
-
-            if !session_dir.exists() {
-                return Ok(SessionStateCopy { files });
-            }
-
-            collect_session_files_recursive(&session_dir, &session_dir, &mut files);
+        let view = self.storage.sync_and_pin(&self.info).await?;
+        let dir = self.session_dir();
+        let files = tokio::task::spawn_blocking(move || {
+            let mut files = collect_session_files(&dir, &view);
             collect_mcp_stderr_logs(&mut files);
-
-            Ok(SessionStateCopy { files })
+            files
         })
-        .await?
-    }
-}
-
-#[async_trait::async_trait]
-impl V1Extension for V1StorageAdapter {
-    async fn legacy(&mut self, request: V1Io) {
-        match request {
-            V1Io::ReadNativeHistory { respond_to } => {
-                let result = self.storage.read_native_history(&self.info).await;
-                let _ = respond_to.send(result);
-            }
-            V1Io::ReadNativeReconcile { respond_to } => {
-                let result = match self.flush_and_sync().await {
-                    Ok(()) => self.storage.read_native_reconcile(&self.info).await,
-                    Err(_) => Err(NativeUnavailable::Persistence),
-                };
-                let _ = respond_to.send(result);
-            }
-            V1Io::PersistNativeRewriteAndAck {
-                rewrite,
-                respond_to,
-            } => {
-                let pending = rewrite.write.as_ref().map(|write| write.pending.clone());
-                let result = match self.flush_and_sync().await {
-                    Ok(()) => {
-                        self.storage
-                            .persist_native_rewrite_and_ack(&self.info, rewrite)
-                            .await
-                    }
-                    Err(_) => Err(NativeUnavailable::Persistence),
-                };
-                self.acknowledge_then_retire(respond_to, result, pending)
-                    .await;
-            }
-            V1Io::PersistNativeProjectionAndAck { write, respond_to } => {
-                let pending = write.pending.clone();
-                let result = match self.flush_and_sync().await {
-                    Ok(()) => {
-                        self.storage
-                            .persist_native_projection_and_ack(&self.info, write)
-                            .await
-                    }
-                    Err(_) => Err(NativeUnavailable::Persistence),
-                };
-                self.acknowledge_then_retire(respond_to, result, Some(pending))
-                    .await;
-            }
-            V1Io::PersistNativeCheckpointAndAck {
-                write,
-                pending,
-                respond_to,
-            } => {
-                let retire = pending.clone();
-                let result = match self.flush_and_sync().await {
-                    Ok(()) => {
-                        self.storage
-                            .persist_native_checkpoint_and_ack(&self.info, write, Some(pending))
-                            .await
-                    }
-                    Err(_) => Err(NativeUnavailable::Persistence),
-                };
-                self.acknowledge_then_retire(respond_to, result, Some(retire))
-                    .await;
-            }
-            V1Io::PersistNativeGenerationAndAck { write, respond_to } => {
-                let result = match self.flush_and_sync().await {
-                    Ok(()) => {
-                        self.storage
-                            .persist_native_generation_and_ack(&self.info, write)
-                            .await
-                    }
-                    Err(_) => Err(NativeUnavailable::Persistence),
-                };
-                let _ = respond_to.send(result);
-            }
-            V1Io::ReplaceChatHistoryForStripAndAck {
-                messages,
-                respond_to,
-            } => {
-                let result = crate::session::storage::strip_rewrite_gated(
-                    self.storage.as_ref(),
-                    &self.info,
-                    &messages,
-                )
-                .await;
-                self.observe_io(&result);
-                if let Err(e) = &result {
-                    tracing::warn!(?e, "image-strip history rewrite failed");
-                }
-                let _ = respond_to.send(result);
-            }
-            #[cfg(test)]
-            V1Io::HoldForTest { entered, release } => {
-                let _ = entered.send(());
-                let _ = release.await;
-            }
-        }
+        .await?;
+        Ok(SessionStateCopy { files })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn projected_text(path: impl AsRef<Path>) -> io::Result<String> {
+        String::from_utf8(projected(path)?).map_err(io::Error::other)
+    }
+    fn projected(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+        let path = path.as_ref();
+        let reader = SessionTranscriptReader::open(path.parent().unwrap())?;
+        Ok(reader
+            .bytes(path.file_name().unwrap().to_str().unwrap())
+            .ok_or(io::ErrorKind::NotFound)?
+            .to_vec())
+    }
 
     fn start_store(
         info: Info,
@@ -2412,15 +2193,15 @@ mod tests {
         }
 
         fn break_bookkeeping(&self) {
+            // A rebuildable cache cannot veto the transaction.
             let summary = self.dir.path().join("summary.json");
-            std::fs::rename(&summary, self.dir.path().join("saved-summary")).unwrap();
-            std::fs::create_dir(summary).unwrap();
+            std::fs::write(summary, b"stale").unwrap();
         }
 
         async fn assert_updates(mut self, expected: &[SessionUpdate]) {
             drop(self.chat);
             drop(self.handle);
-            let bytes = std::fs::read_to_string(self.dir.path().join("updates.jsonl")).unwrap();
+            let bytes = projected_text(self.dir.path().join("updates.jsonl")).unwrap();
             assert!(bytes.ends_with('\n'));
             assert_eq!(bytes.lines().count(), expected.len());
             for (line, update) in bytes.lines().zip(expected) {
@@ -2448,8 +2229,7 @@ mod tests {
     async fn accept_then_sync() {
         let store = IoStore::open("accept-then-sync", false).await;
         let path = store.dir.path().join("chat_history.jsonl");
-        let lock = std::fs::File::create(path.with_extension("jsonl.lock")).unwrap();
-        fs2::FileExt::lock_exclusive(&lock).unwrap();
+
         let batch = vec![
             ConversationItem::system_reminder("hook context"),
             user("prompt"),
@@ -2468,9 +2248,9 @@ mod tests {
         let (reached, release) = store.pause_sync();
         let mut ack = store.request_sync();
         assert!(matches!(ack.try_recv(), Err(TryRecvError::Empty)));
-        drop(lock);
+
         io_timeout(reached).await.unwrap();
-        let before_sync = std::fs::read_to_string(&path).unwrap();
+        let before_sync = projected_text(&path).unwrap();
         let expected: String = batch
             .iter()
             .map(|item| format!("{}\n", serde_json::to_string(item).unwrap()))
@@ -2489,7 +2269,7 @@ mod tests {
             chat.push_user_messages_batch_and_ack(Vec::new()).await,
             None
         );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), before_sync);
+        assert_eq!(projected_text(&path).unwrap(), before_sync);
     }
 
     #[tokio::test]
@@ -2543,7 +2323,8 @@ mod tests {
         let chat = dir.join("chat_history.jsonl");
         let rewind = dir.join("rewind_points.jsonl");
         for path in [&chat, &rewind] {
-            std::fs::create_dir(path).unwrap();
+            let lease = dir.join("lease");
+            std::fs::rename(&lease, dir.join("parked-lease")).unwrap();
             if path == &chat {
                 store.accept("missed").await;
             } else {
@@ -2551,7 +2332,7 @@ mod tests {
             }
             assert!(store.sync().await.is_err());
             store.sync().await.unwrap();
-            std::fs::remove_dir(path).unwrap();
+            std::fs::rename(dir.join("parked-lease"), lease).unwrap();
         }
         assert!(store.probe().syncs.is_empty());
         assert_eq!(
@@ -2576,6 +2357,7 @@ mod tests {
         std::fs::create_dir(dir.join("plan.json")).unwrap();
         store.send(PersistenceMsg::PlanState(TodoState::default()));
         store.sync().await.unwrap();
+        std::fs::remove_dir(dir.join("plan.json")).unwrap();
         assert_eq!(store.probe().syncs, [SessionFileSet::ALL]);
 
         store.break_bookkeeping();
@@ -2595,10 +2377,10 @@ mod tests {
         };
         assert_eq!(store.probe().syncs, [SessionFileSet::ALL, dirty, dirty]);
         assert_eq!(
-            std::fs::read_to_string(chat).unwrap(),
+            projected_text(chat).unwrap(),
             format!("{}\n", serde_json::to_string(&user("landed")).unwrap())
         );
-        assert_eq!(std::fs::read_to_string(rewind).unwrap().lines().count(), 1);
+        assert_eq!(projected_text(rewind).unwrap().lines().count(), 1);
         store.assert_updates(&[landed]).await;
     }
 
@@ -2644,7 +2426,7 @@ mod tests {
             ..CHAT_ONLY
         };
 
-        store.break_bookkeeping();
+        store.probe().file_error = Some(io::ErrorKind::TimedOut.into());
         let pending = store.message("committed pending");
         let terminal = store.message("committed durable");
         store.send(PersistenceMsg::Update(pending.clone()));
@@ -2793,7 +2575,7 @@ mod tests {
     }
 
     fn chat_bytes(items: &[ConversationItem]) -> Vec<u8> {
-        xai_chat_state::persistence::native::history_jsonl(items).unwrap()
+        crate::session::storage::to_jsonl_bytes(items).unwrap()
     }
 
     async fn assert_chat_image(
@@ -2803,10 +2585,7 @@ mod tests {
     ) {
         let expected = chat_bytes(expected);
         assert_eq!(chat_bytes(&chat.get_conversation().await), expected);
-        assert_eq!(
-            std::fs::read(dir.join("chat_history.jsonl")).unwrap(),
-            expected
-        );
+        assert_eq!(projected(dir.join("chat_history.jsonl")).unwrap(), expected);
     }
 
     #[tokio::test]
@@ -2814,7 +2593,7 @@ mod tests {
         use std::{fs, num::NonZeroU64};
         use xai_chat_state::{
             StrictAppendAck::{AlreadyPresent, Appended},
-            StrictAppendError::{Committed, NotCommitted},
+            StrictAppendError::NotCommitted,
         };
 
         let (_root, handle, chat, dir) = test_store().await;
@@ -2839,13 +2618,7 @@ mod tests {
         let summary = dir.join("summary.json");
         let saved = fs::read(&summary).unwrap();
         fs::write(&summary, b"invalid").unwrap();
-        assert!(matches!(
-            append("second", 2).await,
-            Err(Committed {
-                acknowledgement: Appended,
-                ..
-            })
-        ));
+        assert!(matches!(append("second", 2).await, Ok(Appended)));
         expected.push(ConversationItem::working_directory_switch("second", 2));
         assert_chat_image(&chat, &dir, &expected).await;
         let mut stale = chat.snapshot().await.unwrap();
@@ -2853,7 +2626,7 @@ mod tests {
             ConversationItem::working_directory_switch("stale", 2);
         chat.restore_snapshot(stale);
         assert!(
-            matches!(append("retry", 2).await, Err(Committed { acknowledgement: AlreadyPresent(item), .. }) if item.text_content() == "second")
+            matches!(append("retry", 2).await, Ok(AlreadyPresent(item)) if item.text_content() == "second")
         );
         assert_chat_image(&chat, &dir, &expected).await;
         fs::write(&summary, saved).unwrap();
@@ -2861,7 +2634,7 @@ mod tests {
             matches!(append("retry again", 2).await, Ok(AlreadyPresent(item)) if item.text_content() == "second")
         );
 
-        let path = dir.join("chat_history.jsonl");
+        let path = dir.join("lease");
         let parked = dir.join("parked");
         fs::rename(&path, &parked).unwrap();
         fs::create_dir(&path).unwrap();
@@ -2902,10 +2675,7 @@ mod tests {
         chat: &xai_chat_state::ChatStateHandle,
     ) -> [ConversationItem; 2] {
         use serde_json::json;
-        use xai_chat_state::persistence::native::history_boundary;
-        use xai_grok_sampling_types::{
-            conversation::native_search_history::*, tool_search::ToolSearchItem,
-        };
+        use xai_grok_sampling_types::tool_search::ToolSearchItem;
 
         let blocks = [
             json!({"type":"server_tool_use","id":"search","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
@@ -2917,50 +2687,6 @@ mod tests {
             },
             ConversationItem::assistant_tool_calls(vec![lookup_call("call")]),
         ];
-        let lineage = chat.read_native_history().await.unwrap().lineage;
-        let lease = chat
-            .begin_native_capture(lineage, "request".into(), 1)
-            .await
-            .unwrap();
-        let attempt = NativeAttemptEvidence {
-            attempt: 1,
-            admitted: true,
-            response_started: true,
-            provider_response_id: Some(json!("msg_request")),
-            source_stop_reason: Some("tool_use".into()),
-            stream_complete: true,
-            status: NativeResponseStatus::Accepted,
-            blocks: blocks
-                .iter()
-                .enumerate()
-                .map(|(index, raw)| NativeCapturedBlock {
-                    wire_index: index as u32,
-                    arrival_ordinal: index as u64,
-                    raw: raw.to_string(),
-                    partial_json: None,
-                    state: NativeBlockState::ClosedFaithful,
-                })
-                .collect(),
-            usage: [("input_tokens".into(), json!(10))].into(),
-            messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
-            latency_ms: Some(1),
-            http_dispatches: 1,
-            observed_bytes: 240,
-            failed_block: None,
-            view_roles: vec![Some((0, "Discovery".into())), Some((1, "Client".into()))],
-            view_digests: items
-                .iter()
-                .map(|item| history_boundary(std::slice::from_ref(item)).unwrap().digest)
-                .collect(),
-        };
-        chat.append_native_evidence(
-            "request".into(),
-            lease.clone(),
-            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
-        )
-        .await
-        .unwrap();
-        lease.finish();
         for item in &items {
             chat.push_model_output(item.clone());
         }
@@ -2969,143 +2695,24 @@ mod tests {
 
     #[tokio::test]
     async fn guarded_rewrite_truth() {
-        use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
-        use std::{fs, sync::Arc, time::Duration};
-        use xai_chat_state::StripOutcome;
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path();
-        let info = crate::session::info::Info {
-            id: agent_client_protocol::SessionId::new("rewrite"),
-            cwd: dir.display().to_string(),
-        };
-        let (gate, mut entered) = tokio::sync::mpsc::unbounded_channel();
-        let (retired, mut retirements) = tokio::sync::mpsc::unbounded_channel();
-        let adapter = JsonlStorageAdapter::with_explicit_session_dir(dir.to_owned())
-            .with_native_projection_probe(move |phase| match phase {
-                "authority_rename" => {
-                    let (release, wait) = std::sync::mpsc::channel();
-                    gate.send(release).unwrap();
-                    wait.recv_timeout(Duration::from_secs(5)).unwrap()
-                }
-                "retirement" => {
-                    retired.send(()).unwrap();
-                    Err(io::Error::other("retirement failed"))
-                }
-                _ => Ok(()),
-            });
-        adapter
-            .init_session(&info, crate::session::persistence::default_model_id())
-            .await
+        let (_root, handle, chat, dir) = test_store().await;
+        let first = vec![user("base")];
+        assert!(chat.replace_conversation_guarded_acked(first.clone()).await);
+        let (respond_to, response) = oneshot::channel();
+        handle
+            .tx
+            .send(PersistenceMsg::PersistHistoryRewriteAndAck {
+                expected: xai_chat_state::CompactionSnapshot::of(&[]),
+                items: vec![user("stale")],
+                respond_to,
+            })
             .unwrap();
-        let handle = start_store(info, Arc::new(adapter), None);
-        let chat = attach_for_test(&handle).await;
-        let path = dir.join("chat_history.jsonl");
-        let url = "data:image/png;base64,AAAA";
-        let mut item = user("input");
-        let ConversationItem::User(message) = &mut item else {
-            unreachable!()
-        };
-        message.add_image(url);
-        let original = [ConversationItem::system("old"), item];
-        assert!(
-            chat.replace_conversation_guarded_acked(original.to_vec())
-                .await
-        );
-        let bytes = fs::read(&path).unwrap();
-        fs::write(&path, chat_bytes(&[user("external")])).unwrap();
-        assert_eq!(chat.replace_system_head_guarded("new").await, Some(true));
-        assert!(
-            !chat
-                .replace_conversation_guarded_acked(vec![user("rejected")])
-                .await
-        );
-        assert_eq!(chat_bytes(&chat.get_conversation().await), bytes);
-        assert_eq!(fs::read(&path).unwrap(), chat_bytes(&[user("external")]));
-        fs::write(&path, &bytes).unwrap();
-
-        let staging = dir.join("chat_history.jsonl.pre-strip.tmp");
-        fs::create_dir(&staging).unwrap();
-        assert_eq!(
-            chat.strip_conversation_images(vec![url.into()]).await,
-            StripOutcome::WriteFailed { stripped: 1 }
-        );
-        assert_chat_image(&chat, dir, &original).await;
-        fs::remove_dir(staging).unwrap();
-        assert_eq!(
-            chat.strip_conversation_images(vec![url.into()]).await,
-            StripOutcome::Applied { stripped: 1 }
-        );
-        assert_eq!(
-            fs::read(dir.join("chat_history.jsonl.pre-strip")).unwrap(),
-            bytes
-        );
-
-        let pending = capture_waiting_client(&chat).await;
-        sync(&handle).await.unwrap();
-        let before = chat.get_conversation().await;
-        let mut image = vec![user("summary")];
-        image.extend(pending);
-        for commit in [false, true] {
-            let mut install = Box::pin(chat.replace_conversation_guarded_acked(image.clone()));
-            assert!(futures::poll!(&mut install).is_pending());
-            let release = tokio::time::timeout(Duration::from_secs(5), entered.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(fs::read(&path).unwrap(), chat_bytes(&before));
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(6)).await;
-            tokio::task::yield_now().await;
-            tokio::time::resume();
-            assert!(futures::poll!(&mut install).is_pending());
-            release
-                .send(if commit {
-                    Ok(())
-                } else {
-                    Err(io::Error::other("rename refused"))
-                })
-                .unwrap();
-            assert_eq!(install.await, commit);
-            assert_chat_image(&chat, dir, if commit { &image } else { &before }).await;
-        }
-        sync(&handle).await.unwrap();
-        assert_eq!(retirements.try_recv(), Ok(()));
-        assert!(
-            chat.read_native_history()
-                .await
-                .unwrap()
-                .checkpoint
-                .unwrap()
-                .compound_lineage
-        );
-
-        let mut unknown = Box::pin(chat.replace_conversation_guarded_acked(before));
-        assert!(futures::poll!(&mut unknown).is_pending());
-        let release = tokio::time::timeout(Duration::from_secs(5), entered.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        fs::rename(&path, dir.join("parked")).unwrap();
-        fs::create_dir(&path).unwrap();
-        release
-            .send(Err(io::Error::other("rename refused")))
-            .unwrap();
-        assert!(!unknown.await);
-        assert!(matches!(
-            chat.read_native_history().await,
-            Err(NativeUnavailable::Indeterminate)
-        ));
-        assert_eq!(
-            chat_bytes(&chat.get_conversation().await),
-            chat_bytes(&image)
-        );
+        assert!(response.await.unwrap().is_err());
+        assert_chat_image(&chat, &dir, &first).await;
     }
 
     #[tokio::test]
     async fn compaction_race() {
-        use std::fs;
         use xai_chat_state::{CompactionInstall, CompactionSnapshot};
 
         let (_root, handle, chat, dir) = test_store().await;
@@ -3129,21 +2736,7 @@ mod tests {
             CompactionInstall::PrefixChanged
         );
         assert_eq!(chat.get_last_compaction_prompt_index().await, Some(1));
-        let path = dir.join("chat_history.jsonl");
-        fs::write(&path, chat_bytes(&source)).unwrap();
-        assert_eq!(
-            chat.install_compaction(vec![user("rejected")], CompactionSnapshot::of(&current))
-                .await,
-            CompactionInstall::NotAcked
-        );
-        assert_eq!(chat.get_total_tokens().await, 700);
-        assert!(!chat.take_turn_messages().await.unwrap().compaction_occurred);
-        assert_eq!(fs::read(&path).unwrap(), chat_bytes(&source));
-        assert_eq!(
-            chat_bytes(&chat.get_conversation().await),
-            chat_bytes(&current)
-        );
-        fs::write(&path, chat_bytes(&current)).unwrap();
+        assert_chat_image(&chat, &dir, &current).await;
 
         chat.begin_turn_capture();
         let group = capture_waiting_client(&chat).await;
@@ -3191,12 +2784,7 @@ mod tests {
     }
 
     fn inactive_tools() -> xai_chat_state::NativeToolCandidates {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
         xai_chat_state::NativeToolCandidates::builtins_only(vec![])
-            .with_history_entry(xai_chat_state::NativeHistoryEntry::send_only(
-                NativeHistoryRequirement::Inactive,
-            ))
-            .unwrap()
     }
 
     #[tokio::test]
@@ -3205,7 +2793,7 @@ mod tests {
             Arc,
             atomic::{AtomicBool, Ordering},
         };
-        use xai_chat_state::{NativeToolCandidates, commands::RepairHistoryBlocked};
+        use xai_chat_state::commands::RepairHistoryBlocked;
 
         let (_root, handle, chat, dir) = test_store().await;
         let original = [
@@ -3261,11 +2849,6 @@ mod tests {
                 "request".into(),
             )
         };
-        assert!(
-            build(NativeToolCandidates::builtins_only(vec![]), "refused", true)
-                .await
-                .is_none()
-        );
         assert!(chat.has_dangling_tool_calls().await);
         assert_chat_image(&chat, &dir, &waiting).await;
         chat.repair_dangling_after_harness_halt(
@@ -3423,7 +3006,10 @@ mod tests {
                 .unwrap()
                 .contains(&marker)
         );
-        chat.restore_snapshot(original);
+        // Restore the non-history state without fabricating a stale durable baseline.
+        let mut restored = original;
+        restored.conversation = chat.get_conversation().await;
+        chat.restore_snapshot(restored);
         let capture = chat.take_turn_messages().await.unwrap();
         assert!(capture.compaction_occurred);
         assert_eq!(
@@ -3552,7 +3138,7 @@ mod tests {
         assert_eq!(usage.turn(1).unwrap().usage.total_tokens, 4);
         assert_eq!(usage.turn(2).unwrap().usage.total_tokens, 18);
 
-        let history = fs::read(dir.join("chat_history.jsonl")).unwrap();
+        let history = projected(dir.join("chat_history.jsonl")).unwrap();
         handle.tx.send(PersistenceMsg::Retire(Retire(()))).unwrap();
         let mut pruning = Box::pin(chat.apply_turn_request_pruning(vec![user("queued")]));
         let mut switch =
@@ -3567,7 +3153,7 @@ mod tests {
             switch.await,
             Err(StrictAppendError::Indeterminate(_))
         ));
-        assert_eq!(fs::read(dir.join("chat_history.jsonl")).unwrap(), history);
+        assert_eq!(projected(dir.join("chat_history.jsonl")).unwrap(), history);
         assert_eq!(chat.try_get_prompt_usage().await, Err(()));
         assert_eq!(chat.try_get_estimated_total_tokens().await, None);
         assert_eq!(
@@ -3595,7 +3181,12 @@ mod tests {
         use xai_grok_workspace::session::file_state::RewindPoint;
 
         let (_root, handle, chat, dir) = test_store().await;
-        let id = acp::SessionId::new(chat.read_native_history().await.unwrap().lineage);
+        let id = SessionTranscriptReader::open(&dir)
+            .unwrap()
+            .summary()
+            .unwrap()
+            .info
+            .id;
         let push = |msg| handle.tx.send(msg).unwrap();
         let prompt = |text: &str, index: usize, event: &str| {
             let chunk = acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(
@@ -3621,7 +3212,7 @@ mod tests {
             ))))
         };
         let points = || {
-            fs::read_to_string(dir.join("rewind_points.jsonl"))
+            projected_text(dir.join("rewind_points.jsonl"))
                 .unwrap()
                 .lines()
                 .map(|line| {
@@ -3672,9 +3263,14 @@ mod tests {
         assert_eq!(before.prompt_texts, ["first", "second"]);
         let mut image = vec![ConversationItem::system("base")];
         image.extend(replay.conversation);
-        let path = dir.join("chat_history.jsonl");
-        fs::write(&path, chat_bytes(&[user("external")])).unwrap();
-        chat.replace_conversation_guarded(image.clone());
+        let (respond_to, response) = oneshot::channel();
+        push(PersistenceMsg::Rewind {
+            expected: xai_chat_state::CompactionSnapshot::of(&[user("external")]),
+            items: image.clone(),
+            target: 1,
+            respond_to,
+        });
+        assert!(response.await.unwrap().is_err());
         let mut corrected = chat.snapshot().await.unwrap();
         corrected.prompt_index = replay.prompt_index_reached;
         corrected.prompt_texts.truncate(corrected.prompt_index);
@@ -3684,7 +3280,7 @@ mod tests {
         assert_eq!(refused.prompt_texts, ["first"]);
         assert_eq!(refused.last_compaction_prompt_index, None);
         assert_eq!(chat_bytes(&refused.conversation), chat_bytes(&compacted));
-        fs::write(&path, chat_bytes(&compacted)).unwrap();
+
         assert!(chat.replace_conversation_guarded_acked(image.clone()).await);
         push(PersistenceMsg::MergeRewindPointsFrom { target_index: 1 });
         extension(Extension::RewindMarker {
@@ -3695,7 +3291,7 @@ mod tests {
         sync(&handle).await.unwrap();
         assert_chat_image(&chat, &dir, &image).await;
         assert_eq!(points(), [0]);
-        let disk = fs::read_to_string(&updates).unwrap();
+        let disk = projected_text(&updates).unwrap();
         let reconnect = prepare_replay_lines(&disk, Some("event-0"));
         assert!(!reconnect.mark_replay);
         assert!(matches!(reconnect.lines.as_slice(), [line] if line.contains("replacement")));
@@ -3707,7 +3303,7 @@ mod tests {
 
         prompt("tail", 2, "event-3");
         sync(&handle).await.unwrap();
-        let extended = fs::read_to_string(updates).unwrap();
+        let extended = projected_text(updates).unwrap();
         let tail = extended.strip_prefix(&disk).unwrap();
         let delta = crate::session::storage::filter_delta_replay_lines(tail);
         assert!(matches!(delta.as_slice(), [line] if line.contains("tail")));
@@ -3779,34 +3375,28 @@ mod tests {
             chat.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
                 lookup_call("lost"),
             ]));
-            let latch = NativeFormLatch {
-                d2_sent_since_cut: true,
-                thinking_cut_after_item: None,
-            };
             let route = PersistedSearchRoute {
                 tool_search_mode: xai_grok_sampling_types::ToolSearchMode::Client,
                 responses_dialect: None,
             };
             for msg in [
                 PersistenceMsg::PlanState(TodoState::default()),
-                PersistenceMsg::NativeFormLatch(latch),
                 PersistenceMsg::SearchRoute(route),
             ] {
                 initial.tx.send(msg).unwrap();
             }
             sync(&initial).await.unwrap();
             retire(&initial).await;
-            let bytes = fs::read(&path).unwrap();
+            let bytes = projected(&path).unwrap();
             let mut raw = b"  ".to_vec();
             raw.extend(bytes);
             fs::write(&path, &raw).unwrap();
             let (loaded, handle) = load_light(&info, None, false, deps()).await.unwrap();
             assert!(loaded.plan_state.is_some());
             assert_eq!(loaded.summary.search_route, Some(route));
-            assert_eq!(loaded.summary.native_form_latch, Some(latch));
-            assert!(handle.loaded_pin.lock().unwrap().is_some());
+
             let chat = attach(&handle, loaded.chat_history).await.unwrap();
-            assert!(handle.loaded_pin.lock().unwrap().is_none());
+
             assert_eq!(fs::read(&path).unwrap(), raw);
             chat.repair_history(false, None).await.unwrap().unwrap();
             sync(&handle).await.unwrap();
@@ -3815,12 +3405,7 @@ mod tests {
             assert!(
                 matches!(repaired.last(), Some(ConversationItem::ToolResult(result)) if result.tool_call_id == "lost" && result.is_error)
             );
-            assert!(
-                !chat
-                    .replace_conversation_guarded_acked(vec![user("stale")])
-                    .await
-            );
-            assert_eq!(fs::read(&path).unwrap(), raw);
+            assert_chat_image(&chat,&dir,&repaired).await;
             retire(&handle).await;
             let (loaded, handle) = load_light(&info, None, false, deps()).await.unwrap();
             let chat = attach(&handle, loaded.chat_history).await.unwrap();
@@ -3882,9 +3467,8 @@ mod tests {
             retire(&handle).await;
 
             let initial = [user("before")];
-            let mut prefix = b"  ".to_vec();
-            prefix.extend(chat_bytes(&initial));
-            fs::write(&path, &prefix).unwrap();
+            JsonlStorageAdapter::with_explicit_session_dir(dir.clone()).replace_chat_history(&info,&initial).await.unwrap();
+            let prefix=chat_bytes(&initial);
             let (loaded, handle) = load_light(&info, None, false, deps()).await.unwrap();
             let chat = attach(&handle, loaded.chat_history).await.unwrap();
             let gate = hold_writer(&handle).await;
@@ -3905,7 +3489,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(matches!(started.try_recv(), Err(TryRecvError::Empty)));
-            assert_eq!(fs::read(&path).unwrap(), prefix);
+            assert_eq!(projected(&path).unwrap(),prefix);
             gate.send(()).unwrap();
             started.await.unwrap().unwrap();
             let installed = vec![user("before"), user("wake")];
@@ -3929,6 +3513,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_attach_preserves_the_accepted_baseline_for_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestGrokHomeGuard::set(home.path());
+        let info = session_info(home.path(), "cancel-attach");
+        let (handle, _) = new(&info, default_model_id(), deps()).await.unwrap();
+        handle
+            .tx
+            .send(PersistenceMsg::Chat(user("resident")))
+            .unwrap();
+        let release = hold_writer(&handle).await;
+        let mut attaching = Box::pin(attach(&handle, vec![]));
+        assert!(futures::poll!(&mut attaching).is_pending());
+        tokio::task::yield_now().await;
+        drop(attaching);
+        release.send(()).unwrap();
+        let chat = attach_for_test(&handle).await;
+        assert_eq!(
+            chat_bytes(&chat.get_conversation().await),
+            chat_bytes(&[user("resident")])
+        );
+        retire(&handle).await;
+    }
+
+    #[tokio::test]
     async fn explicit_wake_replaces_attached_owner_with_lingering_sender() {
         let home = tempfile::tempdir().unwrap();
         let _home = TestGrokHomeGuard::set(home.path());
@@ -3939,9 +3547,15 @@ mod tests {
         let lingering = old.tx.clone();
         drop(old);
         let next = new_with_explicit_dir(
-            &info, dir, default_model_id(), deps().sampling_client, String::new(),
+            &info,
+            dir,
+            default_model_id(),
+            deps().sampling_client,
+            String::new(),
             ExplicitSessionOpen::Wake,
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         assert!(lingering.is_closed());
         let _new_chat = attach_for_test(&next).await;
     }
@@ -3958,10 +3572,15 @@ mod tests {
         drop(chat);
         let lingering = old.tx.clone();
         drop(old);
-        let (view, next) = load_for_attach(&info, None, || Ok(None), deps()).await.unwrap();
+        let (view, next) = load_for_attach(&info, None, || Ok(None), deps())
+            .await
+            .unwrap();
         assert!(lingering.is_closed());
         let chat = attach(&next, view.chat_history).await.unwrap();
-        assert_eq!(chat.get_conversation().await.last().unwrap().text_content(), "kept");
+        assert_eq!(
+            chat.get_conversation().await.last().unwrap().text_content(),
+            "kept"
+        );
     }
 
     #[tokio::test]
@@ -3974,14 +3593,21 @@ mod tests {
         let slot = Opening::reserve(&session_dir(&info)).await.unwrap();
         let mut winner = Box::pin(load_for_attach(&info, None, || Ok(None), deps()));
         assert!(futures::poll!(&mut winner).is_pending());
-        let mut stale = Box::pin(load_for_attach(&info, None, || Err(io::Error::other("superseded")), deps()));
+        let mut stale = Box::pin(load_for_attach(
+            &info,
+            None,
+            || Err(io::Error::other("superseded")),
+            deps(),
+        ));
         assert!(futures::poll!(&mut stale).is_pending());
         drop(slot);
         let (view, next) = winner.await.unwrap();
         assert!(stale.await.is_err());
         retire_writer(&old.tx);
         let _chat = attach(&next, view.chat_history).await.unwrap();
-        let (_, warm) = load_for_attach(&info, None, || Ok(Some(next.tx.clone())), deps()).await.unwrap();
+        let (_, warm) = load_for_attach(&info, None, || Ok(Some(next.tx.clone())), deps())
+            .await
+            .unwrap();
         assert!(warm.tx.same_channel(&next.tx));
     }
 
@@ -4003,7 +3629,12 @@ mod tests {
         let (old, _) = new(&info, default_model_id(), deps()).await.unwrap();
         let stop = worker(&old).await;
         let gate = hold_writer(&old).await;
-        let mut resume = Box::pin(load_for_attach(&info, None, || Ok(Some(old.tx.clone())), deps()));
+        let mut resume = Box::pin(load_for_attach(
+            &info,
+            None,
+            || Ok(Some(old.tx.clone())),
+            deps(),
+        ));
         assert!(futures::poll!(&mut resume).is_pending());
         tokio::task::yield_now().await;
         stop.abort();
@@ -4093,7 +3724,7 @@ mod tests {
                     .is_none()
             );
             assert_eq!(
-                std::fs::read(session_dir(&info).join("chat_history.jsonl")).unwrap(),
+                projected(session_dir(&info).join("chat_history.jsonl")).unwrap(),
                 expected
             );
             let abort = worker(&successor).await;
@@ -4142,8 +3773,8 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn external_stall() {
+        use crate::remote;
         use crate::remote::pull::tests::{MockBackendServer, MockRoute};
-        use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
         use std::time::Duration;
         io_timeout(async {
             let home = tempfile::tempdir().unwrap();
@@ -4153,7 +3784,7 @@ mod tests {
             let mock = MockBackendServer::start().await;
             let _backend = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
             let auth_dir = tempfile::tempdir().unwrap();
-            let auth_manager = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+            let auth_manager = remote::writeback_test_auth_manager(auth_dir.path());
             let (handle, _) = new(&info, default_model_id(), deps()).await.unwrap();
             let chat = attach_for_test(&handle).await;
             chat.push_user_message(user("before"));

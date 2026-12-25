@@ -694,7 +694,7 @@ pub struct WorkspaceShared {
     /// Maps `session_id` to the last `ToolsChanged` re-emit `Instant`, debouncing re-emits per session.
     /// The initial bind emission does not consult this map.
     pub(crate) tool_defs_last_emit: dashmap::DashMap<String, std::time::Instant>,
-    /// Per-session `events.jsonl` writers, keyed by `session_id`, lazily opened on first use under `workspace_home/sessions/{session_id}/`.
+    /// Per-session `events.jsonl` writers, keyed by `session_id`, lazily opened on first use under `workspace_home/session-data/{session_id}/`.
     /// Held in an `Arc` shared with [`ActivityTracker`](crate::activity::ActivityTracker). That sharing lets `Tool*` events resolve the right writer without a back-reference to `WorkspaceShared`.
     pub(crate) session_event_writers:
         Arc<dashmap::DashMap<String, xai_grok_session_events::EventWriter>>,
@@ -738,7 +738,7 @@ impl WorkspaceShared {
     pub fn sandbox(&self) -> Option<Arc<crate::sandbox::WorkspaceSandbox>> {
         self.sandbox.clone()
     }
-    /// Return the per-session `events.jsonl` writer for `session_id`, opened and cached on first use under `workspace_home/sessions/{session_id}/`.
+    /// Return the per-session `events.jsonl` writer for `session_id`, opened and cached on first use under `workspace_home/session-data/{session_id}/`.
     /// When `events_enabled` is `false` this returns [`EventWriter::noop()`](xai_grok_session_events::EventWriter::noop).
     /// It touches neither the cache nor the filesystem, so the flag-off path stays byte-for-byte identical to the legacy behaviour.
     pub(crate) fn session_event_writer(
@@ -990,6 +990,25 @@ impl WorkspaceShared {
         rebuilt
     }
 }
+/// Keep workspace diagnostics and temporary tool state separate from session history,
+/// even if GROK_WORKSPACE_HOME and GROK_HOME resolve to the same path.
+pub(crate) fn workspace_sidecar_root(home: &Path) -> std::io::Result<std::path::PathBuf> {
+    let grok = xai_grok_config::grok_home();
+    if home.starts_with(grok.join("sessions")) || home.starts_with(grok.join("sessions-v2")) {
+        return Err(std::io::Error::other(
+            "workspace sidecars must be outside session storage",
+        ));
+    }
+    Ok(home.join("session-data"))
+}
+
+fn ensure_workspace_sidecar_dir(home: &Path, name: &str) -> std::io::Result<std::path::PathBuf> {
+    let root = workspace_sidecar_root(home)?;
+    xai_grok_config::session_io::ensure_dir(&root)?;
+    let dir = root.join(name);
+    xai_grok_config::session_io::ensure_dir(&dir)?;
+    Ok(dir)
+}
 /// Core get-or-open logic for a session's `events.jsonl` writer, factored out of [`WorkspaceShared::session_event_writer`].
 /// The split lets the `enabled` gate be unit-tested without touching process environment. - `enabled == false`: returns [`EventWriter::noop()`]; the `writers` map and the filesystem are left untouched (legacy behaviour preserved).
 pub(crate) fn get_or_open_session_writer(
@@ -1005,20 +1024,23 @@ pub(crate) fn get_or_open_session_writer(
     if let Some(existing) = writers.get(session_id) {
         return existing.value().clone();
     }
-    let sessions_root = workspace_home.join("sessions");
-    let dir = sessions_root.join(session_id);
-    let create = xai_grok_config::create_dir_all_owner_only(&dir);
-    xai_grok_config::set_dir_owner_only(&sessions_root);
-    if let Err(e) = create {
-        tracing::warn!(
-            session_id = %session_id,
-            dir = %dir.display(),
-            error = %e,
-            "failed to create session event dir; events.jsonl disabled for this session (will retry on next use)"
-        );
+    if session_id.is_empty()
+        || session_id.len() > 64
+        || !session_id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+    {
         return EventWriter::noop();
     }
-    let writer = EventWriter::open(&dir);
+    let file = ensure_workspace_sidecar_dir(workspace_home, session_id)
+        .and_then(|dir| xai_grok_config::session_io::open_append(&dir.join("events.jsonl")));
+    let writer = match file {
+        Ok(file) => EventWriter::from_append_file(file),
+        Err(error) => {
+            tracing::warn!(%session_id, %error, "session diagnostics unavailable");
+            return EventWriter::noop();
+        }
+    };
     writers
         .entry(session_id.to_owned())
         .or_insert(writer)
@@ -1037,6 +1059,26 @@ mod tests {
             .count()
     }
     #[test]
+    fn session_events_never_enter_legacy_storage_or_escape_their_root() {
+        let home = tempfile::tempdir().unwrap();
+        let writers = DashMap::new();
+        for id in ["../legacy", "X", ".", "", &"x".repeat(65)] {
+            get_or_open_session_writer(true, &writers, home.path(), id);
+        }
+        assert!(writers.is_empty());
+        assert!(!home.path().join("session-data").exists());
+        let legacy = home.path().join("sessions");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let modified = legacy.metadata().unwrap().modified().unwrap();
+        get_or_open_session_writer(true, &writers, home.path(), "active").emit(
+            Event::ToolStarted {
+                tool_name: "ok".into(),
+            },
+        );
+        assert_eq!(modified, legacy.metadata().unwrap().modified().unwrap());
+        assert!(std::fs::read_dir(legacy).unwrap().next().is_none());
+    }
+    #[test]
     fn flag_off_returns_noop_and_creates_nothing() {
         let home = tempfile::tempdir().unwrap();
         let writers: DashMap<String, EventWriter> = DashMap::new();
@@ -1045,7 +1087,7 @@ mod tests {
             tool_name: "read_file".into(),
         });
         assert!(writers.is_empty(), "flag-off must not cache a writer");
-        let sess_dir = home.path().join("sessions").join("sess-a");
+        let sess_dir = home.path().join("session-data").join("sess-a");
         assert!(
             !sess_dir.exists(),
             "flag-off must not create the session dir or events.jsonl"
@@ -1059,7 +1101,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
         let writers: DashMap<String, EventWriter> = DashMap::new();
-        let root = home.path().join("sessions");
+        let root = home.path().join("session-data");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = get_or_open_session_writer(true, &writers, home.path(), "sess-perm");
@@ -1069,7 +1111,12 @@ mod tests {
             0o700,
             "session event dir must be 0700"
         );
-        assert_eq!(mode(&root), 0o700, "loose sessions root must heal to 0700");
+        assert_eq!(
+            mode(&root),
+            0o700,
+            "loose session data root must heal to 0700"
+        );
+        assert_eq!(mode(&root.join("sess-perm/events.jsonl")), 0o600);
     }
     #[test]
     fn flag_on_opens_and_writes_real_content() {
@@ -1080,7 +1127,7 @@ mod tests {
         assert_eq!(writers.len(), 1, "flag-on must cache the opened writer");
         let path = home
             .path()
-            .join("sessions")
+            .join("session-data")
             .join("sess-b")
             .join("events.jsonl");
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1106,7 +1153,7 @@ mod tests {
         assert_eq!(writers.len(), 1, "same session must reuse one cache entry");
         let path = home
             .path()
-            .join("sessions")
+            .join("session-data")
             .join("sess-c")
             .join("events.jsonl");
         assert_eq!(count_lines(&path), 2);
@@ -1132,7 +1179,7 @@ mod tests {
         }
         let path = home
             .path()
-            .join("sessions")
+            .join("session-data")
             .join("sess-d")
             .join("events.jsonl");
         let text = std::fs::read_to_string(&path).unwrap();

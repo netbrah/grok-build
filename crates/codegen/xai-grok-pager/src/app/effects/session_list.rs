@@ -1,7 +1,7 @@
 //! One parser serves the resume picker ([`super::Effect::FetchSessionList`]) and the dashboard's
 //! non-leader idle-session fallback ([`super::Effect::FetchDashboardSessions`]), so both surfaces
 //! label rows identically.
-use super::helpers::extract_first_user_prompt;
+use super::helpers::session_preview;
 use crate::app::app_view::SessionPickerEntry;
 use crate::app::foreign_sessions::is_foreign_picker_source;
 use crate::app::roster::{RosterActivity, RosterEntry, RosterOrigin};
@@ -79,7 +79,7 @@ pub(super) fn parse_session_list_scope(payload: &Value) -> ListScope {
         _ => ListScope::Cwd,
     }
 }
-/// The storage walk and the `chat_history.jsonl` reads belong on the blocking pool.
+/// The storage walk and the transcript reads belong on the blocking pool.
 pub(super) async fn parse_session_picker_entries_blocking(
     payload: Value,
     presence: LocalPresence,
@@ -173,7 +173,7 @@ fn parse_session_picker_entries_with(
                     id: acp::SessionId::new(id.clone()),
                     cwd: info_cwd,
                 };
-                extract_first_user_prompt(&info).unwrap_or_default()
+                session_preview(&info).0.unwrap_or_default()
             };
             let created_at: chrono::DateTime<chrono::Utc> = parsed_created.unwrap_or(updated_at);
             let cwd_str = v

@@ -138,7 +138,6 @@ async fn request_validation_rejects_the_actual_fresh_and_cached_body_before_http
                 MessagesRequestWrapper::new(inner.clone()),
                 None,
                 Some(dispatch.clone()),
-                client.inactive_native_history(),
             )
             .await;
         assert!(matches!(result, Err(SamplingError::RequestValidation(_))));
@@ -400,7 +399,7 @@ fn beta_reprojection_uses_ordinary_search_without_promoting_hidden_tools() {
             .as_bytes(),
     );
     assert!(matches!(
-        client.validate_messages("wire-test", true, &cached, None),
+        client.validate_messages("wire-test", true, &cached),
         Err(SamplingError::RequestValidation(
             RequestValidationError::DemotedBetaRequired { .. }
         ))
@@ -466,7 +465,7 @@ fn context_management_is_typed_opt_in_and_demotes_with_the_sent_beta() {
             .is_none()
     );
     assert!(matches!(
-        no_beta.validate_messages("wire-test", true, &cached, None),
+        no_beta.validate_messages("wire-test", true, &cached),
         Err(SamplingError::RequestValidation(
             RequestValidationError::WirePolicyMismatch {
                 field: "context_management"
@@ -482,12 +481,12 @@ fn context_management_is_typed_opt_in_and_demotes_with_the_sent_beta() {
     let encoded = validate_and_encode_messages_request(&typed).unwrap();
     assert!(
         client
-            .validate_messages("wire-test", false, &encoded, None)
+            .validate_messages("wire-test", false, &encoded)
             .is_ok()
     );
     assert!(
         no_beta
-            .validate_messages("wire-test", false, &encoded, None)
+            .validate_messages("wire-test", false, &encoded)
             .is_err()
     );
 
@@ -502,7 +501,7 @@ fn context_management_is_typed_opt_in_and_demotes_with_the_sent_beta() {
             .as_bytes(),
     );
     assert!(matches!(
-        client.validate_messages("wire-test", true, &cached, None),
+        client.validate_messages("wire-test", true, &cached),
         Err(SamplingError::RequestValidation(
             RequestValidationError::DemotedBetaRequired {
                 beta: AnthropicBeta::ContextManagement

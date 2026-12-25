@@ -438,7 +438,7 @@ impl<'de> Deserialize<'de> for Caller {
         if !valid {
             return Err(serde::de::Error::custom("unsupported or malformed caller"));
         }
-        crate::conversation::native_search_history::native_encoded_len(
+        crate::request_validation::bounded_json_len(
             &value,
             crate::request_validation::MAX_ENCODED_MESSAGES_REQUEST_BYTES,
         )
@@ -524,7 +524,7 @@ impl<'de> Deserialize<'de> for TextCitation {
                 "unsupported or malformed citation",
             ));
         }
-        crate::conversation::native_search_history::native_encoded_len(
+        crate::request_validation::bounded_json_len(
             &value,
             crate::request_validation::MAX_ENCODED_MESSAGES_REQUEST_BYTES,
         )
@@ -542,7 +542,7 @@ impl TextCitation {
             if values.len() > crate::request_validation::MAX_MESSAGES_REQUEST_ITEMS {
                 return Err(serde::de::Error::custom("citations exceed the item limit"));
             }
-            crate::conversation::native_search_history::native_encoded_len(
+            crate::request_validation::bounded_json_len(
                 values,
                 crate::request_validation::MAX_ENCODED_MESSAGES_REQUEST_BYTES,
             )

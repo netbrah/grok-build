@@ -718,26 +718,6 @@ impl ToolSearchItem {
         .filter(|id| !id.is_empty())
     }
 
-    pub(super) fn native_identity_fields(
-        &self,
-    ) -> super::native_search_history::NativeIdentityFields<'_> {
-        let join_field = match self.kind {
-            ToolSearchKind::ServerToolUse => self.raw.get("id"),
-            ToolSearchKind::ToolSearchToolResult => self.raw.get("tool_use_id"),
-            ToolSearchKind::Call
-            | ToolSearchKind::Output
-            | ToolSearchKind::InteractionsCall
-            | ToolSearchKind::InteractionsOutput => self.raw.get("call_id"),
-        };
-        super::native_search_history::NativeIdentityFields {
-            kind: self.kind,
-            item_id: self.raw.get("id"),
-            join_field,
-            join: self.call_id(),
-            execution: self.execution(),
-        }
-    }
-
     /// The `status` field as the closed [`ToolSearchStatus`] view. Lossy in one
     /// direction worth naming: an unknown string, an absent key and a non-string value
     /// all read [`ToolSearchStatus::Unknown`], so the view cannot tell "written by a
@@ -2325,139 +2305,6 @@ pub fn loaded_tool_set<'a>(
     loaded
 }
 
-/// Derive request-local authority only after complete-group qualification.
-pub(super) fn native_loaded_authority(
-    history: &super::projection::NativePureHistory<'_>,
-    input: &super::projection::NativeProjectionInputs<'_>,
-    decision: &super::projection::NativeHistoryDecision,
-) -> Result<
-    super::native_search_history::NativeLoadedAuthority,
-    super::native_search_history::NativeUnavailable,
-> {
-    use super::native_search_history::*;
-    use super::projection::{NativeHistoryAction, native_content_digest, native_policy_blob};
-    let mut result = NativeLoadedAuthority::default();
-    for group in &decision.groups {
-        if group.action != NativeHistoryAction::Keep {
-            continue;
-        }
-        for member in &decision.members {
-            if !group.members.contains(&member.source) || member.duplicate_of.is_some() {
-                continue;
-            }
-            let block = history
-                .source
-                .ordered_blocks
-                .iter()
-                .find(|block| block.coordinates == member.source)
-                .ok_or(NativeUnavailable::InvalidReference)?;
-            let raw: Value =
-                serde_json::from_slice(native_policy_blob(history, &block.block, "raw_block")?)
-                    .map_err(|_| NativeUnavailable::InvalidReference)?;
-            let leaves = native_candidate_references(&raw)?;
-            for (ordinal, leaf) in leaves.iter().enumerate() {
-                let NativeCandidateReference::Tool { declaration, .. } = leaf else {
-                    continue;
-                };
-                let NativeIdentityExtension::Revision2 {
-                    eligible_member_links,
-                    ..
-                } = history.identity
-                else {
-                    return Err(NativeUnavailable::UnknownIdentity);
-                };
-                let mut source = member.source.clone();
-                source.submember =
-                    Some(u64::try_from(ordinal).map_err(|_| NativeUnavailable::Capacity)?);
-                let link = eligible_member_links
-                    .iter()
-                    .find(|link| link.source == source)
-                    .ok_or(NativeUnavailable::InvalidReference)?;
-                if input
-                    .messages_replay_declarations
-                    .is_declaration_only(&raw, leaf, input.tools)
-                {
-                    continue;
-                }
-                let NativeEligibleMemberIdentity::Backed { eligible_ref } = &link.identity else {
-                    return Err(NativeUnavailable::UnknownIdentity);
-                };
-                let snapshot: NativeEligibleSnapshot = serde_json::from_slice(native_policy_blob(
-                    history,
-                    eligible_ref,
-                    "eligible_snapshot",
-                )?)
-                .map_err(|_| NativeUnavailable::InvalidReference)?;
-                let schema = native_policy_blob(history, &snapshot.schema, "eligible_schema")?;
-                let Some(inputs) = input.current else {
-                    continue;
-                };
-                if !inputs.matches_specs(input.tools) {
-                    return Err(NativeUnavailable::UnknownIdentity);
-                }
-                let entries: Vec<_> = inputs
-                    .entries()
-                    .iter()
-                    .filter(|entry| {
-                        entry.namespace_kind() == snapshot.namespace_kind
-                            && entry.qualified_namespace() == snapshot.qualified_namespace
-                            && entry.child_name() == snapshot.child_name
-                            && entry.schema_bytes() == schema
-                            && entry.schema_digest() == snapshot.schema.digest
-                    })
-                    .collect();
-                let &[entry] = entries.as_slice() else {
-                    return Err(NativeUnavailable::UnknownIdentity);
-                };
-                let current = serde_json::to_value(entry.declaration())
-                    .map_err(|_| NativeUnavailable::Fidelity)?;
-                let definition = declaration.map_or_else(
-                    || {
-                        serde_json::json!({
-                            "type": "function", "name": entry.declaration().name,
-                            "description": entry.declaration().description,
-                            "parameters": entry.declaration().parameters,
-                        })
-                    },
-                    |definition| definition.clone(),
-                );
-                result.definitions.push(NativeLoadedDefinition {
-                    namespace_kind: snapshot.namespace_kind,
-                    qualified_namespace: snapshot.qualified_namespace,
-                    child_name: snapshot.child_name,
-                    invocation_name: entry.declaration().name.clone(),
-                    schema_digest: snapshot.schema.digest,
-                    declaration: current,
-                    definition,
-                    source,
-                });
-            }
-        }
-    }
-    let mut keys = Vec::new();
-    for definition in &result.definitions {
-        let name = (
-            definition.child_name.clone(),
-            definition.qualified_namespace.clone(),
-        );
-        if !result.names.contains(&name) {
-            result.names.push(name);
-        }
-        if !result.promotion_names.contains(&definition.invocation_name) {
-            result
-                .promotion_names
-                .push(definition.invocation_name.clone());
-        }
-        keys.push(serde_json::json!({
-            "namespace_kind": definition.namespace_kind, "namespace": definition.qualified_namespace,
-            "child": definition.child_name, "declaration": definition.declaration,
-            "definition": definition.definition, "schema": definition.schema_digest,
-        }));
-    }
-    result.cache_digest = native_content_digest(&encode_native(&keys, NATIVE_SOURCE_BYTES)?);
-    Ok(result)
-}
-
 /// The names the loaded set can be invoked by, as the PAIR of forms.
 ///
 /// The two wires invoke a discovered namespace child DIFFERENTLY: Responses
@@ -2513,6 +2360,36 @@ pub fn discovery_items(items: &[ConversationItem]) -> Vec<(usize, &ToolSearchIte
         .collect()
 }
 
+/// Unanswered search calls on the active turn, in conversation order. An
+/// output closes only its own call instance, in document order when the
+/// provider omits or reuses an ID. A user turn or a synthetic terminal
+/// result ends the pending exchange without granting new tools.
+pub fn pending_discovery_indices(items: &[ConversationItem]) -> Vec<usize> {
+    use std::collections::{HashMap, VecDeque};
+    let mut open = HashMap::<_, VecDeque<usize>>::new();
+    for (index, row) in items.iter().enumerate() {
+        match row {
+            ConversationItem::User(user) if user.synthetic_reason.starts_prompt_turn() => {
+                open.clear()
+            }
+            ConversationItem::ToolResult(result) if result.repair.is_some() => open.clear(),
+            ConversationItem::Discovery { item } => {
+                let key = (item.source(), item.call_id(), item.search_instance());
+                if is_call_half(item.kind()) {
+                    open.entry(key).or_default().push_back(index);
+                } else if item.is_pairable()
+                    && let Some(calls) = open.get_mut(&key)
+                {
+                    calls.pop_front();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut pending: Vec<_> = open.into_values().flatten().collect();
+    pending.sort_unstable();
+    pending
+}
 /// The discovery groups in a history, as conversation indices.
 ///
 /// Grouping is by `call_id` for the keyed quadrant and by ORDER for the
@@ -2809,7 +2686,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn native_history_optional_ids_and_required_joins() {
+    fn optional_ids_and_required_joins() {
         let output = ToolSearchItem::client_answer("call_u4", Vec::new());
         assert_eq!(
             output.call_id(),
@@ -2840,15 +2717,6 @@ mod tests {
                 join.as_ref()
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
-            );
-            let shape = crate::conversation::native_search_history::native_item_shape(
-                &item,
-                crate::conversation::native_search_history::NativeIdAuthorship::ClientOutput,
-            );
-            assert_eq!(
-                shape.is_ok(),
-                item.call_id().is_some(),
-                "required joins never collapse malformed presence into keyless server identity"
             );
         }
         for raw in [
@@ -7555,6 +7423,25 @@ mod tests {
     /// [`ToolSearchItem::from_wire`]; this is the history-shaped constructor.
     fn disc_item(item: ToolSearchItem) -> ConversationItem {
         ConversationItem::Discovery { item }
+    }
+
+    #[test]
+    fn pending_calls_close_in_order_on_their_own_terminal() {
+        let [call, answer] = sol_hosted_server_pair();
+        let mut items = vec![disc(call.clone()), disc(call), disc(answer)];
+        assert_eq!(pending_discovery_indices(&items), vec![1]);
+        items.push(ConversationItem::user("next"));
+        items.push(disc_item(keyed_call("k", None).with_instance(1)));
+        items.push(disc_item(keyed_call("k", None).with_instance(2)));
+        items.push(disc_item(
+            keyed_output("k", Some("in_progress")).with_instance(1),
+        ));
+        items.push(disc_item(
+            keyed_output("k", Some("completed")).with_instance(2),
+        ));
+        assert_eq!(pending_discovery_indices(&items), vec![4]);
+        items.push(disc_item(keyed_output("k", Some("error")).with_instance(1)));
+        assert!(pending_discovery_indices(&items).is_empty());
     }
 
     /// Cut review F-1, at the helper level: the provider mints its hosted pair with

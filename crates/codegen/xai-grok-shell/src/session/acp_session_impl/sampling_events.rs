@@ -160,8 +160,7 @@ impl SessionActor {
         ) {
             self.close_stream_apply_span(event.request_id());
         }
-        let native_evidence = matches!(&event, SamplingEvent::NativeAttemptEvidence { .. });
-        if !request_owned && !closes_visible_card && !resolves_pending_strip && !native_evidence {
+        if !request_owned && !closes_visible_card && !resolves_pending_strip {
             return;
         }
 
@@ -356,10 +355,8 @@ impl SessionActor {
             } => {
                 let request_updates_turn = request_owned;
 
-                // Persist before the drain waiter is released so the next prompt cannot
-                // reread the rejected image, and LocalSet shutdown cannot abort the write.
+                // Deliver request-local notices before waking the turn.
                 self.apply_pending_image_strip(&request_id).await;
-                // XSWITCH-1: same ordering guarantee for the model-bound strip persist.
                 self.apply_pending_model_bound_strip(&request_id).await;
                 // The awaited result is the authoritative source for which doom-loop signals fired
                 // This merge on the event side keeps direct-event tests working, and it is request-bound so a late event cannot enter the next turn
@@ -513,40 +510,9 @@ impl SessionActor {
                 ))
                 .await;
             }
-            SamplingEvent::NativeAttemptEvidence {
-                request_id,
-                lease,
-                evidence,
-            } => {
-                use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-                if !request_owned {
-                    lease.revoke_view();
-                }
-                let result = tokio::time::timeout(
-                    std::time::Duration::from_secs(6),
-                    self.chat_state_handle.append_native_evidence(
-                        request_id.as_str().to_owned(),
-                        lease.clone(),
-                        evidence,
-                    ),
-                )
-                .await;
-                match result {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(reason)) => {
-                        lease.unavailable(reason);
-                        tracing::warn!(?reason, "passive native evidence was not acknowledged");
-                    }
-                    Err(_) => {
-                        lease.unavailable(NativeUnavailable::Indeterminate);
-                        tracing::warn!("passive native evidence acknowledgement timed out");
-                    }
-                }
-            }
             SamplingEvent::Failed { request_id, error } => {
-                // Persist before releasing the drain waiter / waking the turn.
+                // A failed retry also releases its pending notices.
                 self.apply_pending_image_strip(&request_id).await;
-                // XSWITCH-1: same ordering guarantee for the model-bound strip persist.
                 self.apply_pending_model_bound_strip(&request_id).await;
                 if !request_owned {
                     self.turn_stream_drained.lock().remove(&request_id);

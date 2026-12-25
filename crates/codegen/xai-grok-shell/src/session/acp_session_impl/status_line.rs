@@ -147,13 +147,12 @@ impl SessionActor {
 
         let cwd = self.tool_context.cwd.as_path().to_path_buf();
         // Both stats run on the blocking pool, off the actor's thread.
-        let transcript = self.transcript_path();
+        let session_dir = crate::session::persistence::session_dir(&self.session_info);
         let (repo_state, transcript_path, turn_start_ms) = tokio::join!(
             Self::repo_state(cwd.clone()),
             tokio::task::spawn_blocking(move || {
-                transcript
-                    .exists()
-                    .then(|| transcript.to_string_lossy().into_owned())
+                crate::session::SessionTranscriptReader::published_segment(&session_dir)
+                    .map(|path| path.to_string_lossy().into_owned())
             }),
             async {
                 self.chat_state_handle

@@ -1639,7 +1639,7 @@ pub(super) fn write_child_updates_jsonl_under_cwd(
         .join(xai_grok_config::encode_cwd_dirname(cwd))
         .join(child_sid);
     std::fs::create_dir_all(&sessions_dir).unwrap();
-    std::fs::write(sessions_dir.join("summary.json"), "{}").unwrap();
+    crate::test_util::write_replay_summary(&sessions_dir);
     std::fs::write(sessions_dir.join("updates.jsonl"), content).unwrap();
 }
 pub(super) fn child_scrollback_tool_call_count(

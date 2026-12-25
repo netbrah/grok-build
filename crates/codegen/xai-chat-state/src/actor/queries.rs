@@ -2,7 +2,6 @@
 
 use super::ChatStateActor;
 use crate::compaction_utils::extract_last_user_query;
-use crate::events::ChatStateEvent;
 use crate::types::{AutoCompactTrigger, ChatStateSnapshot, ConversationCounts, NotificationMeta};
 
 impl ChatStateActor {
@@ -34,10 +33,10 @@ impl ChatStateActor {
     /// Truncate conversation to a target prompt index (rewind).
     /// Walks to the Nth `User` item, drops everything from there on, and emits `ConversationReset`.
     /// `target_prompt_index = N` keeps items up to but not including the (N+1)th `User` message.
-    pub(super) fn truncate_to_prompt_index(&mut self, target_prompt_index: usize) {
+    pub(super) async fn truncate_to_prompt_index(&mut self, target_prompt_index: usize) -> bool {
         if target_prompt_index >= self.state.prompt_index {
             // Nothing to truncate — already at or before the target.
-            return;
+            return true;
         }
 
         // Find the conversation position of the Nth User item.
@@ -60,25 +59,21 @@ impl ChatStateActor {
         // persists half a pair — the R5-class provider 400 / silent desync this
         // campaign keeps hitting. Snap the cut down to the group's first item so the
         // rewind drops both halves or neither.
-        let truncate_at = xai_grok_sampling_types::conversation::tool_search::snap_index_over_discovery_pairs(
-            &self.state.conversation,
-            truncate_at,
-        );
+        let truncate_at =
+            xai_grok_sampling_types::conversation::tool_search::snap_index_over_discovery_pairs(
+                &self.state.conversation,
+                truncate_at,
+            );
 
-        self.state.conversation.truncate(truncate_at);
+        let mut retained = self.state.conversation.clone();
+        retained.truncate(truncate_at);
+        self.replace_conversation(retained, false);
+        if !self.settle_history_rewrite().await {
+            return false;
+        }
         self.state.prompt_texts.truncate(target_prompt_index);
         self.state.prompt_index = target_prompt_index;
-        let base_estimate = super::state::estimate_conversation_tokens(&self.state.conversation);
-        self.state.total_tokens = self.reseed_total_tokens(base_estimate);
-        self.state.estimated_tokens_since_model = 0;
-        self.state.estimate_at_last_response = base_estimate;
-
-        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
-        self.persistence.replace_history(&self.state.conversation);
-
-        self.send_event(ChatStateEvent::ConversationReset {
-            new_len: self.state.conversation.len(),
-        });
+        true
     }
 
     /// Check if auto-compact is needed based on token utilization.

@@ -106,11 +106,7 @@ async fn stored(actor: &SessionActor) -> Vec<ConversationItem> {
 }
 
 async fn next_send(actor: &SessionActor) -> ConversationRequest {
-    let candidates = xai_chat_state::NativeToolCandidates::builtins_only(Vec::new())
-        .with_history_entry(xai_chat_state::NativeHistoryEntry::send_only(
-            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
-        ))
-        .expect("fresh candidates carry no history entry");
+    let candidates = xai_chat_state::NativeToolCandidates::builtins_only(Vec::new());
     actor
         .build_turn_request_with_binding(candidates, None, false, None, "c".into(), "r".into())
         .await

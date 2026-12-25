@@ -1,6 +1,6 @@
 //! The interface between the index and whatever owns the sessions on disk.
 //!
-//! The index reads four fields per session plus the path of its transcript, and it reads that transcript through a caller-supplied extractor.
+//! The index reads four fields per session and an opaque session directory, and it reads that transcript through a caller-supplied extractor.
 //! That keeps the `updates.jsonl` wire format owned by the session store instead of duplicated here.
 
 use std::io;
@@ -15,8 +15,8 @@ pub struct IndexableSession {
     pub updated_at_unix: i64,
     /// Display title, already resolved by the store (generated title first, falling back to the session summary).
     pub title: String,
-    /// Transcript to extract searchable text from, or `None` when the store does not expose one (such a session is indexed title-only).
-    pub updates_path: Option<PathBuf>,
+    /// Directory identifying a session for the store's extractor. The index must never open its contents directly.
+    pub session_dir: Option<PathBuf>,
 }
 
 /// Read-only enumeration of the local session store.
@@ -37,6 +37,15 @@ pub trait SessionSource: Send + Sync {
 /// Opens the session store rooted at one grok home.
 pub type SessionSourceFactory = fn(PathBuf) -> Box<dyn SessionSource>;
 
-/// Blocking extraction of a transcript's searchable text plus the bytes read.
-/// Always called from a blocking thread.
-pub type ContentExtractor = fn(&Path) -> io::Result<(String, u64)>;
+/// Text and metadata from the same immutable read, including its expanded size.
+/// The store revalidates the cut inside the SQLite write transaction.
+pub struct SessionContent {
+    pub session: IndexableSession,
+    pub text: String,
+    pub logical_bytes: u64,
+    pub is_current: Box<dyn Fn() -> bool + Send>,
+}
+
+/// Runs on a blocking thread. The second argument bounds expanded transcript bytes.
+/// Return title-only metadata for an oversized transcript.
+pub type ContentExtractor = fn(&Path, u64) -> io::Result<SessionContent>;

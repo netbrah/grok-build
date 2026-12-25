@@ -3,7 +3,7 @@
 //!
 //! # Child-transcript replay and eviction
 //!
-//! - **replay**: read a child's persisted `updates.jsonl` and apply it to that child's view.
+//! - **replay**: read a child's persisted updates and apply it to that child's view.
 //!   [`ensure_subagent_child_replayed`] runs on fullscreen open and dashboard attach.
 //!   [`replay_resumed_child_before_live_block`] runs only through its single funnel,
 //!   the [`child_view_for_live_update_mut`](crate::app::agent_view::AgentView::child_view_for_live_update_mut) accessor.
@@ -17,7 +17,7 @@
 //! The child's session stream is the only writer of its task prompt (the shell's `UserMessageChunk` echo, live and persisted); the pager seeds no copy.
 //! A `UserPrompt` in a running child's view therefore means the live stream already reached it, and a fresh child's disk holds nothing newer.
 //!
-//! The spawn path itself never reads the child transcript (the MB-scale `updates.jsonl`), so a burst of spawns cannot block the UI thread.
+//! The spawn path itself never reads the child transcript, so a burst of spawns cannot block the UI thread.
 //! The small `meta.json` enrichment ([`enrich_from_meta`]) is a separate, bounded read.
 
 use std::collections::HashMap;
@@ -149,7 +149,7 @@ pub struct SubagentInfo {
 /// One state feeds both the replay-on-open and the eviction decision, so the two cannot drift apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ChildTranscript {
-    /// No disk copy proven yet: the next fullscreen open replays `updates.jsonl`.
+    /// No disk copy proven yet: the next fullscreen open replays accepted updates.
     /// A failed read stays here, so a lagging persistence flush is retried.
     /// So does an empty read of a finished child, or of a still-running resumed child whose inherited history is expected on disk.
     #[default]
@@ -394,23 +394,41 @@ fn enrich_from_meta_with_home(
     parent_cwd: &std::path::Path,
     parent_session_id: &str,
 ) {
-    let meta_path = grok_home
-        .join("sessions")
-        .join(urlencoding::encode(&parent_cwd.to_string_lossy()).as_ref())
-        .join(parent_session_id)
-        .join("subagents")
-        .join(info.subagent_id.as_ref())
-        .join("meta.json");
-
-    let content = match std::fs::read_to_string(&meta_path) {
-        Ok(c) => c,
+    let encoded =
+        xai_grok_shell::util::grok_home::encode_cwd_dirname(&parent_cwd.to_string_lossy());
+    let child_id: &str = info.subagent_id.as_ref();
+    if [parent_session_id, child_id]
+        .iter()
+        .any(|id| id.is_empty() || matches!(*id, "." | "..") || id.contains(['/', '\\']))
+    {
+        return;
+    }
+    let meta_path = |root: &str| {
+        grok_home
+            .join(root)
+            .join(&encoded)
+            .join(parent_session_id)
+            .join("subagents")
+            .join(child_id)
+            .join("meta.json")
+    };
+    // This enrichment runs synchronously on the UI thread.
+    let read = |root: &str| xai_grok_config::session_io::read(&meta_path(root), 1024 * 1024);
+    let content = match read("sessions-v2") {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let Ok(content) = read("sessions") else {
+                return;
+            };
+            content
+        }
         Err(e) => {
-            tracing::debug!(error = %e, "meta.json not found");
+            tracing::debug!(error = %e, "could not read subagent metadata");
             return;
         }
     };
 
-    let meta: SubagentMetaSlice = match serde_json::from_str(&content) {
+    let meta: SubagentMetaSlice = match serde_json::from_slice(&content) {
         Ok(m) => m,
         Err(e) => {
             tracing::debug!(error = %e, "meta.json parse failed");
@@ -479,7 +497,7 @@ fn replay_inherited_updates(
     Ok(outcome)
 }
 
-/// Counts `updates.jsonl` open attempts (per thread) so a test can assert a path did no disk work.
+/// Counts transcript open attempts (per thread) so a test can assert a path did no disk work.
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::cell::Cell;
@@ -585,7 +603,7 @@ pub(crate) enum ChildReplayOutcome {
     UnknownChild,
 }
 
-/// Replay child `updates.jsonl` on fullscreen open (and dashboard attach) when not yet read.
+/// Replay accepted child updates on fullscreen open (and dashboard attach) when not yet read.
 /// A finished child always rebuilds from disk.
 /// A running view is filled only while it still shows nothing.
 pub(crate) fn ensure_subagent_child_replayed(
@@ -712,7 +730,7 @@ fn is_resumed_child(info: &SubagentInfo) -> bool {
 }
 
 /// A resumed child's source transcript is copied into its session dir, and the live stream never repeats it.
-/// A non-resumed child needs nothing: its `updates.jsonl` only ever holds blocks the live stream already delivered.
+/// A non-resumed child needs nothing: its saved transcript only ever holds blocks the live stream already delivered.
 /// Idempotent and self-gating: only a resumed child still in `NeedsReplay` with an empty view is filled.
 pub(crate) fn replay_resumed_child_before_live_block(
     parent: &mut crate::app::agent_view::AgentView,

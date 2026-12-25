@@ -1,4 +1,4 @@
-use super::{TestHarness, discovery_item, f3_selected_wire};
+use super::{TestHarness, discovery_item};
 use serde_json::{Value, json};
 use xai_grok_sampling_types::{
     ConversationItem, ConversationRequest, SearchAdmission, ToolCall, ToolExposure, ToolSpec,
@@ -276,30 +276,15 @@ async fn unique_deferred_tool_call_stays_declared_with_filtered_search_pair() {
 }
 
 #[tokio::test]
-async fn selected_encoder_raw_replay_keeps_self_reference_pair() {
+async fn replay_does_not_send_raw_search_blocks() {
     let request = appended_request(SONNET_NAMES, "fleet__storage_volume_size").await;
-    let body = serde_json::to_value(f3_selected_wire(&request)).unwrap();
-    let flat = blocks(&body);
-    let calls = flat
-        .iter()
-        .filter(|b| b["type"] == "server_tool_use")
-        .map(|b| b["id"].as_str().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(calls, [FIRST, SECOND]);
-    let results = flat
-        .iter()
-        .filter(|b| b["type"] == "tool_search_tool_result")
-        .map(|b| b["tool_use_id"].as_str().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(results, [FIRST, SECOND]);
-    assert!(flat.iter().any(|b| {
-        b["type"] == "tool_search_tool_result"
-            && b["content"]["tool_references"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|reference| reference["tool_name"] == "tool_search_tool_bm25")
-    }));
+    let body = wire(&request);
+    assert!(
+        blocks(&body)
+            .iter()
+            .all(|block| block["type"] != "server_tool_use"
+                && block["type"] != "tool_search_tool_result")
+    );
 }
 
 #[path = "messages_partial_backing_tests.rs"]

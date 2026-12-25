@@ -1,25 +1,10 @@
-//! Concurrency-safe, field-correct writes to a session's `summary.json`.
-//!
-//! The same `summary.json` is mutated by several writers and, on reconnect, by more than one persistence actor.
-//! A whole-summary read-modify-write with no lock loses updates: a writer holding a stale read overwrites a concurrent writer's field on write-back.
-//! That silently reverted `last_active_at` and `num_messages`, and the active session sank in the `/resume` picker.
-//!
-//! [`SummaryPatch`] expresses *intent* (a partial update) rather than a whole-struct snapshot.
-//! [`apply_patch_locked`] applies it under an exclusive lock on a sidecar `summary.json.lock`.
-//! The lock file is never renamed, so the lock spans the entire read-modify-write.
-//! All writers funnel through it, so the read-modify-writes serialize across actors and processes.
-
-use std::fs::{File, OpenOptions};
-use std::io;
-use std::path::Path;
-
+//! Field-specific changes applied to the writer's current summary in one journal operation.
 use agent_client_protocol as acp;
 use chrono::{DateTime, Utc};
-use fs2::FileExt;
+use std::io;
 use xai_grok_sampling_types::ReasoningEffort;
 
 use crate::session::persistence::{PersistedAgent, Summary};
-use crate::session::worktree::WorktreeIdentity;
 
 /// `Increment` is applied to the in-lock fresh read (never precomputed by the caller, which would re-open the race).
 /// `Set` is an absolute rewrite (compaction / rewind).
@@ -104,8 +89,6 @@ pub(crate) struct SummaryPatch {
     pub session_kind_if_absent: Option<String>,
     /// The session's selected agent, applied as one unit (see [`Summary::set_agent`]).
     pub agent: Option<PersistedAgent>,
-    /// Ruling 8/9/10/14 session form latch (last-writer-wins).
-    pub native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
     /// The send-time tool-search route (last-writer-wins).
     pub search_route: Option<crate::session::persistence::PersistedSearchRoute>,
 }
@@ -197,9 +180,6 @@ impl Summary {
                 self.session_summary.clear();
             }
             self.title_is_manual = false;
-            if let Some(latch) = patch.native_form_latch {
-                self.native_form_latch = Some(latch);
-            }
             if let Some(route) = patch.search_route {
                 self.search_route = Some(route);
             }
@@ -223,9 +203,6 @@ impl Summary {
                 self.title_is_manual = false;
                 absent_title_applied = true;
             }
-        }
-        if let Some(latch) = patch.native_form_latch {
-            self.native_form_latch = Some(latch);
         }
         if let Some(route) = patch.search_route {
             self.search_route = Some(route);
@@ -251,136 +228,8 @@ impl Summary {
     }
 }
 
-/// Both arms carry the lock-fresh on-disk summary, so a caller that adopts it always displays exactly what the file says.
-pub(crate) enum WorktreeIdentityRepair {
-    /// The lock-fresh read was missing identity the file now has.
-    Applied(Summary),
-    /// The lock-fresh read already had a kind and a label; nothing was written.
-    AlreadyKinded(Summary),
-}
-
-impl WorktreeIdentityRepair {
-    /// The lock-fresh on-disk summary, whichever way the repair went.
-    pub(crate) fn into_summary(self) -> Summary {
-        match self {
-            Self::Applied(summary) | Self::AlreadyKinded(summary) => summary,
-        }
-    }
-}
-
-/// A kinded summary that is still missing `worktree_label` gets only the label.
-/// Kind and source stay put, so a legacy fork is not rewritten as `worktree`.
-/// A kinded and labeled summary is never rewritten.
-pub(crate) fn repair_worktree_identity(
-    summary_path: &Path,
-    lock_path: &Path,
-    identity: &WorktreeIdentity,
-) -> io::Result<WorktreeIdentityRepair> {
-    let lock = open_lock_file(lock_path)?;
-    lock.lock_exclusive()?;
-    let result = (|| {
-        let mut summary = read_summary(summary_path)?;
-        if summary.session_kind.is_none() {
-            summary.stamp_worktree_identity(identity);
-        } else if summary.worktree_label.is_none() {
-            // Keep the existing kind: a fork on a worktree path is still a fork
-            // Only the display label was dropped when merge stopped calling lookup_worktree_label
-            summary.worktree_label = Some(identity.label.clone());
-        } else {
-            return Ok(WorktreeIdentityRepair::AlreadyKinded(summary));
-        }
-        // Deliberately not apply_patch: the stamp is metadata repair, not activity, so updated_at stays put.
-        // Bumping it would reshuffle listings (it is the sort key when last_active_at is absent).
-        // Restore the pre-write mtime so the candidate window still matches the unrepaired file A restore failure must not fail the heal: the stamp is already on disk and the caller would otherwise keep an untagged summary.
-        let previous_mtime = std::fs::metadata(summary_path)
-            .ok()
-            .and_then(|meta| meta.modified().ok());
-        write_summary_atomic(summary_path, &summary)?;
-        if let Some(mtime) = previous_mtime
-            && let Err(error) = restore_summary_mtime(summary_path, mtime)
-        {
-            tracing::warn!(
-                "failed to restore summary mtime after worktree identity heal on {}: {error}",
-                summary_path.display()
-            );
-        }
-        Ok(WorktreeIdentityRepair::Applied(summary))
-    })();
-    let _ = lock.unlock();
-    result
-}
-
-/// Read-site repair for a `summary` that is untagged, or kinded but still missing `worktree_label`, when its cwd is inside a grok-managed worktree.
-/// Stamps the missing identity on disk via [`repair_worktree_identity`] and replaces `summary` with the lock-fresh on-disk state.
-/// Memory then mirrors disk whichever way the repair went.
-pub(crate) fn repair_untagged_worktree_summary(
+pub(super) fn update_wake_start(
     summary: &mut Summary,
-    summary_path: &Path,
-    lock_path: &Path,
-) {
-    if summary.session_kind.is_some() && summary.worktree_label.is_some() {
-        return;
-    }
-    let Some(identity) = crate::session::worktree::worktree_identity_for_cwd(&summary.info.cwd)
-    else {
-        return;
-    };
-    match repair_worktree_identity(summary_path, lock_path, &identity) {
-        Ok(repair) => *summary = repair.into_summary(),
-        Err(error) => tracing::warn!(
-            "failed to repair worktree identity onto {}: {error}",
-            summary_path.display()
-        ),
-    }
-}
-
-/// Keep a parseable on-disk agent id and always mint a new attempt for this activation.
-/// A required id rejects a different persisted identity and adopts the id when none is stored.
-/// Synchronous: callers run it on `spawn_blocking` because lock acquisition blocks.
-pub(crate) fn stamp_session_identity_if_absent(
-    summary_path: &Path,
-    lock_path: &Path,
-    required_agent_id: Option<&str>,
-    mint: impl FnOnce(Option<&str>) -> crate::session::persistence::SessionIdentity,
-) -> io::Result<crate::session::persistence::SessionIdentity> {
-    let lock = open_lock_file(lock_path)?;
-    lock.lock_exclusive()?;
-    let result = (|| {
-        let mut summary = read_summary(summary_path)?;
-        let mut live_agent_id = summary
-            .agent_id
-            .as_deref()
-            .and_then(xai_message_delivery_core::AgentId::parse)
-            .map(|id| id.as_str().to_owned());
-        if let Some(required_agent_id) = required_agent_id {
-            match live_agent_id.as_deref() {
-                Some(live) if live != required_agent_id => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "persisted agent id does not match the requested agent",
-                    ));
-                }
-                Some(_) => {}
-                None => live_agent_id = Some(required_agent_id.to_owned()),
-            }
-        }
-        let mut identity = mint(live_agent_id.as_deref());
-        if let Some(agent_id) = live_agent_id {
-            identity.agent_id = agent_id;
-        }
-        summary.agent_id = Some(identity.agent_id.clone());
-        summary.attempt_id = Some(identity.attempt_id.clone());
-        summary.updated_at = chrono::Utc::now();
-        write_summary_atomic(summary_path, &summary)?;
-        Ok(identity)
-    })();
-    let _ = lock.unlock();
-    result
-}
-
-pub(crate) fn update_wake_start_locked(
-    summary_path: &Path,
-    lock_path: &Path,
     start: crate::session::persistence::WakeStart,
     abort: &tokio_util::sync::CancellationToken,
 ) -> io::Result<()> {
@@ -392,173 +241,65 @@ pub(crate) fn update_wake_start_locked(
         agent_name,
         reasoning_effort,
     } = start;
-    let lock = open_lock_file(lock_path)?;
-    lock.lock_exclusive()?;
-    let result = (|| {
-        if abort.is_cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "wake aborted"));
-        }
-        let mut summary = read_summary(summary_path)?;
-        if summary.attempt_id != prior.attempt_id
-            || summary.next_trace_turn != prior.next_trace_turn
-            || summary.current_model_id != prior.current_model_id
-            || summary.agent_name() != prior.agent_name.as_deref()
-            || summary.reasoning_effort != prior.reasoning_effort
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "wake summary changed before start publication",
-            ));
-        }
-        summary.attempt_id = Some(attempt_id);
-        summary.next_trace_turn = next_trace_turn;
-        summary.current_model_id = model_id;
-        if let Some(agent_name) = agent_name {
-            summary.set_agent(PersistedAgent::Named(agent_name));
-        }
-        if let Some(reasoning_effort) = reasoning_effort {
-            summary.reasoning_effort = reasoning_effort;
-        }
-        summary.updated_at = Utc::now();
-        write_summary_atomic(summary_path, &summary)
-    })();
-    let _ = lock.unlock();
-    result
-}
-
-pub(crate) fn restore_wake_summary_locked(
-    summary_path: &Path,
-    lock_path: &Path,
-    prior: crate::session::persistence::WakeSummaryState,
-) -> io::Result<()> {
-    let lock = open_lock_file(lock_path)?;
-    lock.lock_exclusive()?;
-    let result = restore_wake_fields(summary_path, &prior);
-    let _ = lock.unlock();
-    result
-}
-
-/// formal SummaryAgree: the wake's deferred history install rewrites the chat file and patches
-/// the summary's chat bookkeeping (`num_chat_messages`, format version, cwd-switch generation)
-/// in step with it, so an abort restores only the wake-owned fields (what `update_wake_start_locked`
-/// sets, plus the update counter and activity time the wake's own prompt moves) and leaves
-/// everything the install (or anything else) wrote since. When nothing else changed the
-/// result is the prior bytes exactly. A summary that cannot be read or parsed falls back to the
-/// prior bytes.
-/// Non-empty lines of the sibling `updates.jsonl`; `None` when it cannot be read.
-fn count_updates_lines(summary_path: &Path) -> Option<usize> {
-    let updates = summary_path.parent()?.join("updates.jsonl");
-    let text = std::fs::read_to_string(updates).ok()?;
-    Some(text.lines().filter(|line| !line.trim().is_empty()).count())
-}
-
-fn restore_wake_fields(
-    summary_path: &Path,
-    prior: &crate::session::persistence::WakeSummaryState,
-) -> io::Result<()> {
-    let restored = read_summary(summary_path).ok().and_then(|mut current| {
-        let before = serde_json::from_slice::<Summary>(&prior.summary_bytes).ok()?;
-        current.attempt_id = before.attempt_id.clone();
-        current.next_trace_turn = before.next_trace_turn;
-        current.current_model_id = before.current_model_id.clone();
-        current.agent = before.agent.clone();
-        current.reasoning_effort = before.reasoning_effort;
-        current.updated_at = before.updated_at;
-        // The wake's own prompt update bumps last_active_at; the wake test pins the restored bytes.
-        current.last_active_at = before.last_active_at;
-        // Ruling A (formal SummaryAgree): num_messages counts updates.jsonl, recounted here under
-        // the sidecar lock the caller holds. Restoring the prior value (the old unconditional
-        // restore) left it behind the wake's own prompt update that is on disk.
-        current.num_messages = match count_updates_lines(summary_path) {
-            Some(lines) => lines,
-            None => before.num_messages,
-        };
-        current.last_active_at = before.last_active_at;
-        let unchanged = serde_json::to_value(&current).ok()? == serde_json::to_value(&before).ok()?;
-        Some(if unchanged {
-            Ok(prior.summary_bytes.clone())
-        } else {
-            serde_json::to_vec_pretty(&current)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-        })
-    });
-    let bytes = match restored {
-        Some(bytes) => bytes?,
-        None => prior.summary_bytes.clone(),
-    };
-    super::write_bytes_atomic(summary_path, &bytes)
-}
-
-pub(crate) fn apply_patch_locked(
-    summary_path: &Path,
-    lock_path: &Path,
-    patch: &SummaryPatch,
-) -> io::Result<bool> {
-    let lock = open_lock_file(lock_path)?;
-    lock.lock_exclusive()?;
-    let result = read_modify_write(summary_path, patch);
-    let _ = lock.unlock();
-    result
-}
-
-fn read_modify_write(summary_path: &Path, patch: &SummaryPatch) -> io::Result<bool> {
-    let mut summary = read_summary(summary_path)?;
-    let absent_title_applied = summary.apply_patch(patch, Utc::now());
-    write_summary_atomic(summary_path, &summary)?;
-    Ok(absent_title_applied)
-}
-
-fn open_lock_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-}
-
-fn read_summary(path: &Path) -> io::Result<Summary> {
-    let bytes = std::fs::read(path)?;
-    if bytes.is_empty() {
+    if abort.is_cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "wake aborted"));
+    }
+    if summary.attempt_id != prior.attempt_id
+        || summary.next_trace_turn != prior.next_trace_turn
+        || summary.current_model_id != prior.current_model_id
+        || summary.agent_name() != prior.agent_name.as_deref()
+        || summary.reasoning_effort != prior.reasoning_effort
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("summary.json is empty (0 bytes): {}", path.display()),
+            "wake summary changed before start publication",
         ));
     }
-    serde_json::from_slice::<Summary>(&bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-fn write_summary_atomic(summary_path: &Path, summary: &Summary) -> io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(summary)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    crate::session::storage::write_bytes_atomic(summary_path, &bytes)
-}
-
-#[cfg(test)]
-thread_local! {
-    static RESTORE_MTIME_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-pub(crate) fn fail_next_restore_summary_mtime() {
-    RESTORE_MTIME_FAULT.set(true);
-}
-
-fn restore_summary_mtime(path: &Path, mtime: std::time::SystemTime) -> io::Result<()> {
-    #[cfg(test)]
-    if RESTORE_MTIME_FAULT.replace(false) {
-        return Err(io::Error::other("injected mtime restore failure"));
+    summary.attempt_id = Some(attempt_id);
+    summary.next_trace_turn = next_trace_turn;
+    summary.current_model_id = model_id;
+    if let Some(agent_name) = agent_name {
+        summary.set_agent(PersistedAgent::Named(agent_name));
     }
-    OpenOptions::new()
-        .write(true)
-        .open(path)?
-        .set_modified(mtime)
+    if let Some(reasoning_effort) = reasoning_effort {
+        summary.reasoning_effort = reasoning_effort;
+    }
+    summary.updated_at = Utc::now();
+    Ok(())
 }
 
+pub(super) fn restore_wake_fields(
+    current: &mut Summary,
+    updates: Option<&[u8]>,
+    prior: &crate::session::persistence::WakeSummaryState,
+) -> io::Result<()> {
+    let before = serde_json::from_slice::<Summary>(&prior.summary_bytes)?;
+    current.attempt_id = before.attempt_id.clone();
+    current.next_trace_turn = before.next_trace_turn;
+    current.current_model_id = before.current_model_id.clone();
+    current.agent = before.agent.clone();
+    current.reasoning_effort = before.reasoning_effort;
+    current.updated_at = before.updated_at;
+    // The wake's own prompt update bumps last_active_at; the wake test pins the restored bytes.
+    current.last_active_at = before.last_active_at;
+    // Count the prompt persisted during the wake in this same pinned cut.
+    current.num_messages = match updates.and_then(|bytes| std::str::from_utf8(bytes).ok()) {
+        Some(text) => text.lines().filter(|line| !line.trim().is_empty()).count(),
+        None => before.num_messages,
+    };
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_summary(path: &std::path::Path) -> io::Result<Summary> {
+        crate::session::SessionTranscriptReader::open(path.parent().unwrap())?.summary()
+    }
+    fn write_summary_atomic(path: &std::path::Path, summary: &Summary) -> io::Result<()> {
+        JsonlStorageAdapter::with_explicit_session_dir(path.parent().unwrap().into())
+            .write_summary_sync(&summary.info, summary)
+    }
     use crate::session::info::Info;
     use crate::session::storage::StorageAdapter;
     use crate::session::storage::jsonl::JsonlStorageAdapter;
@@ -1152,186 +893,5 @@ mod tests {
             );
             assert_ne!(summary.display_title(), "Manual Title");
         }
-    }
-    fn as_json(summary: &Summary) -> serde_json::Value {
-        serde_json::to_value(summary).unwrap()
-    }
-
-    fn identity(label: &str, source: Option<&str>) -> WorktreeIdentity {
-        WorktreeIdentity {
-            label: label.to_owned(),
-            source_workspace_dir: source.map(str::to_owned),
-        }
-    }
-
-    fn lock_path_for(summary_path: &Path) -> std::path::PathBuf {
-        summary_path.with_file_name(format!("{}.lock", crate::session::storage::SUMMARY_FILE))
-    }
-
-    #[tokio::test]
-    async fn repair_stamps_untagged_summary_on_disk_without_bumping_updated_at() {
-        let dir = TempDir::new().unwrap();
-        let (_adapter, _info, summary_path) = new_session(&dir).await;
-        let mut expected = read_summary(&summary_path).unwrap();
-
-        let repair = repair_worktree_identity(
-            &summary_path,
-            &lock_path_for(&summary_path),
-            &identity("fix-bug", Some("/home/user/repo")),
-        )
-        .unwrap();
-
-        let WorktreeIdentityRepair::Applied(applied) = repair else {
-            panic!("expected Applied for an untagged summary");
-        };
-        expected.session_kind = Some("worktree".to_owned());
-        expected.worktree_label = Some("fix-bug".to_owned());
-        expected.source_workspace_dir = Some("/home/user/repo".to_owned());
-        assert_eq!(as_json(&applied), as_json(&expected));
-        assert_eq!(
-            as_json(&read_summary(&summary_path).unwrap()),
-            as_json(&applied),
-            "returned summary must mirror the file",
-        );
-    }
-
-    #[tokio::test]
-    async fn repair_stamps_untagged_summary_without_refreshing_file_mtime() {
-        let dir = TempDir::new().unwrap();
-        let (_adapter, _info, summary_path) = new_session(&dir).await;
-        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 24 * 3600);
-        std::fs::File::options()
-            .write(true)
-            .open(&summary_path)
-            .unwrap()
-            .set_modified(stale)
-            .unwrap();
-        let mtime_before = std::fs::metadata(&summary_path)
-            .unwrap()
-            .modified()
-            .unwrap();
-
-        let repair = repair_worktree_identity(
-            &summary_path,
-            &lock_path_for(&summary_path),
-            &identity("fix-bug", Some("/home/user/repo")),
-        )
-        .unwrap();
-        assert!(matches!(repair, WorktreeIdentityRepair::Applied(_)));
-
-        let mtime_after = std::fs::metadata(&summary_path)
-            .unwrap()
-            .modified()
-            .unwrap();
-        assert_eq!(
-            mtime_after, mtime_before,
-            "heal rewrite must not refresh mtime; list_sessions_recent uses it"
-        );
-        assert_eq!(
-            read_summary(&summary_path).unwrap().session_kind.as_deref(),
-            Some("worktree")
-        );
-    }
-
-    #[tokio::test]
-    async fn repair_keeps_applied_stamp_when_mtime_restore_fails() {
-        let dir = TempDir::new().unwrap();
-        let (_adapter, _info, summary_path) = new_session(&dir).await;
-        fail_next_restore_summary_mtime();
-
-        let repair = repair_worktree_identity(
-            &summary_path,
-            &lock_path_for(&summary_path),
-            &identity("fix-bug", Some("/home/user/repo")),
-        )
-        .unwrap();
-        let WorktreeIdentityRepair::Applied(applied) = repair else {
-            panic!("mtime restore must not undo a stamp already on disk");
-        };
-        assert_eq!(applied.session_kind.as_deref(), Some("worktree"));
-        assert_eq!(applied.worktree_label.as_deref(), Some("fix-bug"));
-        assert_eq!(
-            read_summary(&summary_path).unwrap().session_kind.as_deref(),
-            Some("worktree")
-        );
-    }
-
-    #[tokio::test]
-    async fn repair_declines_already_kinded_labeled_summary_and_leaves_file_unwritten() {
-        let dir = TempDir::new().unwrap();
-        let (_adapter, _info, summary_path) = new_session(&dir).await;
-        let mut on_disk = read_summary(&summary_path).unwrap();
-        on_disk.session_kind = Some("fork".to_owned());
-        on_disk.worktree_label = Some("existing".to_owned());
-        std::fs::write(&summary_path, serde_json::to_vec_pretty(&on_disk).unwrap()).unwrap();
-        let bytes_before = std::fs::read(&summary_path).unwrap();
-
-        let repair = repair_worktree_identity(
-            &summary_path,
-            &lock_path_for(&summary_path),
-            &identity("fix-bug", Some("/home/user/repo")),
-        )
-        .unwrap();
-
-        let WorktreeIdentityRepair::AlreadyKinded(fresh) = repair else {
-            panic!("expected AlreadyKinded for a kinded labeled summary");
-        };
-        assert_eq!(as_json(&fresh), as_json(&on_disk));
-        assert_eq!(std::fs::read(&summary_path).unwrap(), bytes_before);
-    }
-
-    #[tokio::test]
-    async fn repair_fills_missing_label_on_kinded_summary_without_changing_kind() {
-        let dir = TempDir::new().unwrap();
-        let (_adapter, _info, summary_path) = new_session(&dir).await;
-        let mut on_disk = read_summary(&summary_path).unwrap();
-        on_disk.session_kind = Some("fork".to_owned());
-        on_disk.worktree_label = None;
-        on_disk.source_workspace_dir = Some("/home/user/repo".to_owned());
-        std::fs::write(&summary_path, serde_json::to_vec_pretty(&on_disk).unwrap()).unwrap();
-
-        let repair = repair_worktree_identity(
-            &summary_path,
-            &lock_path_for(&summary_path),
-            &identity("fix-bug", Some("/other/source")),
-        )
-        .unwrap();
-
-        let WorktreeIdentityRepair::Applied(applied) = repair else {
-            panic!("expected Applied for a kinded unlabeled summary");
-        };
-        assert_eq!(applied.session_kind.as_deref(), Some("fork"));
-        assert_eq!(applied.worktree_label.as_deref(), Some("fix-bug"));
-        assert_eq!(
-            applied.source_workspace_dir.as_deref(),
-            Some("/home/user/repo"),
-            "existing source must not be overwritten by the path identity"
-        );
-        let fresh = read_summary(&summary_path).unwrap();
-        assert_eq!(as_json(&fresh), as_json(&applied));
-    }
-
-    #[tokio::test]
-    async fn repair_second_application_declines_and_keeps_first_stamp() {
-        let dir = TempDir::new().unwrap();
-        let (_adapter, _info, summary_path) = new_session(&dir).await;
-        let lock_path = lock_path_for(&summary_path);
-        repair_worktree_identity(
-            &summary_path,
-            &lock_path,
-            &identity("fix-bug", Some("/home/user/repo")),
-        )
-        .unwrap();
-        let bytes_after_first = std::fs::read(&summary_path).unwrap();
-
-        let repair =
-            repair_worktree_identity(&summary_path, &lock_path, &identity("other-label", None))
-                .unwrap();
-
-        let WorktreeIdentityRepair::AlreadyKinded(fresh) = repair else {
-            panic!("expected the second repair to decline");
-        };
-        assert_eq!(fresh.worktree_label.as_deref(), Some("fix-bug"));
-        assert_eq!(std::fs::read(&summary_path).unwrap(), bytes_after_first);
     }
 }

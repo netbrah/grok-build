@@ -6,7 +6,13 @@ use tempfile::TempDir;
 fn write_summary(root: &std::path::Path, cwd_dir: &str, session_id: &str, json: &str) {
     let dir = root.join(cwd_dir).join(session_id);
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("summary.json"), json).unwrap();
+    let mut summary: serde_json::Value = serde_json::from_str(json).unwrap();
+    summary["info"]["id"] = session_id.into();
+    fs::write(
+        dir.join("summary.json"),
+        serde_json::to_vec(&summary).unwrap(),
+    )
+    .unwrap();
 }
 
 fn minimal_summary(head_commit: &str, head_branch: &str) -> String {

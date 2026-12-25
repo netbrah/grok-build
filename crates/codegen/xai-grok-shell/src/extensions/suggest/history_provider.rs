@@ -131,25 +131,25 @@ async fn get_or_refresh_cross_cwd_cache() -> Arc<CrossCwdCache> {
 }
 
 fn scan_cross_cwd_prompts() -> Vec<String> {
-    let sessions_dir = crate::util::grok_home::grok_home().join("sessions");
-    let entries = match std::fs::read_dir(&sessions_dir) {
-        Ok(e) => e,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut dirs: Vec<(std::path::PathBuf, std::time::SystemTime)> = entries
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
-        .filter_map(|e| {
-            let mtime = e.metadata().ok()?.modified().ok()?;
-            Some((e.path(), mtime))
+    let home = crate::util::grok_home::grok_home();
+    let mut dirs: Vec<(std::path::PathBuf, std::time::SystemTime)> = ["sessions-v2", "sessions"]
+        .into_iter()
+        .filter_map(|root| xai_grok_config::session_io::list(&home.join(root)).ok())
+        .flatten()
+        .filter_map(|path| {
+            let metadata = path.symlink_metadata().ok()?;
+            if !metadata.is_dir() {
+                return None;
+            }
+            Some((path, metadata.modified().ok()?))
         })
         .collect();
 
     dirs.sort_by(|a, b| b.1.cmp(&a.1));
 
     let mut prompts = Vec::new();
-    for (dir, _) in dirs.iter().take(MAX_CROSS_CWD_DIRS) {
+    let mut visited = HashSet::new();
+    for (dir, _) in &dirs {
         if prompts.len() >= MAX_CROSS_CWD_ENTRIES {
             break;
         }
@@ -158,7 +158,12 @@ fn scan_cross_cwd_prompts() -> Vec<String> {
             Some(decoded) => decoded,
             None => continue,
         };
-
+        if !visited.insert(cwd.clone()) {
+            continue;
+        }
+        if visited.len() > MAX_CROSS_CWD_DIRS {
+            break;
+        }
         if let Ok(dir_prompts) = prompt_history::load_bash_prompts(&cwd) {
             let remaining = MAX_CROSS_CWD_ENTRIES - prompts.len();
             prompts.extend(dir_prompts.into_iter().take(remaining));

@@ -25,7 +25,7 @@ pub(super) struct WireFacts {
     active_thinking: bool,
     has_temperature: bool,
     forced_tool_choice: bool,
-    hosted: Result<HostedSearch, &'static str>,
+    shape: Result<(), &'static str>,
     deferred_tools: bool,
     effort: bool,
     context_edits: Option<Box<[crate::messages::ContextEdit]>>,
@@ -51,9 +51,11 @@ impl From<&MessagesRequest> for WireFacts {
             active_thinking: thinking_active(request.thinking()),
             has_temperature: request.temperature().is_some(),
             forced_tool_choice,
-            hosted: validate_shape(request),
+            shape: validate_shape(request),
             deferred_tools,
-            context_edits: request.context_management().map(|context| context.edits.clone().into_boxed_slice()),
+            context_edits: request
+                .context_management()
+                .map(|context| context.edits.clone().into_boxed_slice()),
             effort: request
                 .output_config()
                 .is_some_and(|config| !config.effort.is_absent()),
@@ -61,20 +63,7 @@ impl From<&MessagesRequest> for WireFacts {
     }
 }
 
-#[derive(Clone, Copy)]
-enum HostedSearch {
-    Closed,
-    Pending,
-}
-
-impl EncodedMessagesRequest {
-    /// A pending server result may cross the wire only under a live native plan.
-    pub fn needs_live_search_proof(&self) -> bool {
-        matches!(self.facts.hosted, Ok(HostedSearch::Pending))
-    }
-}
-
-fn validate_shape(request: &MessagesRequest) -> Result<HostedSearch, &'static str> {
+fn validate_shape(request: &MessagesRequest) -> Result<(), &'static str> {
     use crate::messages::{MessageRole, ThinkingConfig};
 
     if matches!(
@@ -135,11 +124,12 @@ fn validate_shape(request: &MessagesRequest) -> Result<HostedSearch, &'static st
     if let Some(field) = crate::conversation::outbound_lint::messages_tool_violation(request) {
         return Err(field);
     }
-    Ok(if hosted.is_empty() {
-        HostedSearch::Closed
-    } else {
-        HostedSearch::Pending
-    })
+    // A pending call stays in local history until it has a result. Even a
+    // cached carrier must contain both halves before it can be sent.
+    if !hosted.is_empty() {
+        return Err("server_tool_use.id");
+    }
+    Ok(())
 }
 
 fn has_tool_reference(blocks: &[ContentBlock]) -> bool {
@@ -206,7 +196,7 @@ pub fn validate_wire_request(
             return Err(WirePolicyMismatch { field: "context_management" });
         }
     }
-    if let Err(field) = facts.hosted {
+    if let Err(field) = facts.shape {
         return Err(WirePolicyMismatch { field });
     }
     Ok(())
@@ -379,6 +369,11 @@ mod tests {
     fn cached_proofs_reject_zero_thinking_and_invalid_tool_shapes() {
         let mut zero = request();
         zero.thinking = Some(ThinkingConfig::Enabled { budget_tokens: 0 });
+        let mut pending = request();
+        pending.messages = serde_json::from_value(json!([
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":[{"type":"server_tool_use","id":"call","name":"tool_search_tool_regex","input":{}}]}
+        ])).unwrap();
         let mut deferred = request();
         deferred.tools = Some(
             serde_json::from_value(json!([
@@ -400,6 +395,7 @@ mod tests {
         })).unwrap();
         for (parts, field) in [
             (zero, "thinking.budget_tokens"),
+            (pending, "server_tool_use.id"),
             (deferred, "H-12"),
             (reference, "H-11"),
             (error_media, "tool_result.is_error"),

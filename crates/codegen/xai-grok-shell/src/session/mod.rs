@@ -600,6 +600,7 @@ pub mod usage_file;
 pub use slash_commands::{PAGER_COMMAND_KEYS, builtin_command};
 pub(crate) mod repo_status_prefix;
 pub mod storage;
+pub use storage::journal_v2::SessionTranscriptReader;
 pub(crate) mod streaming_capture;
 pub mod summary;
 pub(crate) mod telemetry;
