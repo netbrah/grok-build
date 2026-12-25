@@ -205,6 +205,30 @@ impl SamplingClient {
         if lite {
             frame_lite(body, &ns)?;
         }
+        match self.provider.profile {
+            RouteProfile::ChatGptPlan => {
+                xai_grok_auth::strip_chatgpt_plan_responses_keys(body);
+            }
+            RouteProfile::CopilotPlan => {
+                if body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_some_and(|model| {
+                        matches!(
+                            xai_grok_auth::copilot_backend_for_model(model),
+                            xai_grok_auth::CopilotWireBackend::Responses {
+                                omit_reasoning_summary: true
+                            }
+                        )
+                    })
+                    && let Some(reasoning) =
+                        body.get_mut("reasoning").and_then(Value::as_object_mut)
+                {
+                    reasoning.remove("summary");
+                }
+            }
+            _ => {}
+        }
         Ok(attempt)
     }
 }
@@ -588,6 +612,18 @@ impl SamplingClient {
                 sent_bearer,
             } = self.post(self.endpoint("responses"));
             let mut builder = headers.apply(self, builder);
+            if self.provider.profile == RouteProfile::ChatGptPlan {
+                let sid = body
+                    .get("prompt_cache_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!headers.session_id.is_empty()).then_some(headers.session_id));
+                if let Some(sid) = sid
+                    && let Ok(val) = HeaderValue::from_str(sid)
+                {
+                    builder = builder.header("session-id", val);
+                }
+            }
             if streaming {
                 builder = builder.header(ACCEPT, HeaderValue::from_static("text/event-stream"));
             }
@@ -1500,5 +1536,158 @@ mod tests {
         assert!(attempt.normalize_event(complete("changed")).is_err());
         assert!(attempt.normalize_event(complete(PATCH)).is_ok());
         assert!(attempt.normalize_event(complete(PATCH)).is_err());
+    }
+
+    #[test]
+    fn chatgpt_plan_strips_16_preview_keys_and_copilot_plan_stamps_integration_id_and_omits_grok_summary()
+    {
+        use xai_grok_shell_base::provider::{ModelBinding, ProviderConfig, ProviderSelection};
+
+        let chatgpt_provider = ProviderConfig::resolve(
+            &ProviderSelection {
+                profile: Some(RouteProfile::ChatGptPlan),
+                ..Default::default()
+            },
+            "https://api.openai.com/v1",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::LeasedCredential,
+            xai_grok_sampling_types::AuthScheme::Bearer,
+        );
+        let cfg = SamplerConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: Some("leased-tok".into()),
+            api_backend: ApiBackend::Responses,
+            route: Some(std::sync::Arc::new(ModelBinding {
+                provider: chatgpt_provider,
+                helper_scope: None,
+                wire_capabilities: xai_grok_sampling_types::WireCapabilities::default(),
+                model_family: Some(ModelFamily::OpenAi),
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ..Default::default()
+        };
+        let client = SamplingClient::new(cfg).unwrap();
+        let mut body = json!({
+            "model": "gpt-5",
+            "input": [{"role": "user", "content": "hi"}],
+            "background": true,
+            "conversation": "c1",
+            "max_output_tokens": 100,
+            "max_tool_calls": 2,
+            "metadata": {"a": "b"},
+            "moderation": "auto",
+            "multi_agent": true,
+            "previous_response_id": "r1",
+            "prompt": {"id": "p1"},
+            "prompt_cache_retention": "24h",
+            "safety_identifier": "s1",
+            "temperature": 0.5,
+            "top_logprobs": 3,
+            "top_p": 0.9,
+            "truncation": "auto",
+            "user": "u1"
+        });
+        client
+            .frame_responses(&mut body, "sess-1", &[], PatchMode::Json)
+            .unwrap();
+        for stripped in xai_grok_auth::CHATGPT_PLAN_STRIPPED_RESPONSES_KEYS {
+            assert!(
+                body.get(stripped).is_none(),
+                "ChatGptPlan must strip {stripped}"
+            );
+        }
+
+        // CopilotPlan overrides user extra_headers Copilot-Integration-Id and omits reasoning.summary on Grok.
+        let copilot_provider = ProviderConfig::resolve(
+            &ProviderSelection {
+                profile: Some(RouteProfile::CopilotPlan),
+                ..Default::default()
+            },
+            "https://api.githubcopilot.com",
+            Some(ModelFamily::Xai),
+            AuthMethod::LeasedCredential,
+            xai_grok_sampling_types::AuthScheme::Bearer,
+        );
+        let extra_headers = [
+            ("Copilot-Integration-Id".to_owned(), "evil-override".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let ccfg = SamplerConfig {
+            base_url: "https://api.githubcopilot.com".into(),
+            api_key: Some("leased-copilot".into()),
+            api_backend: ApiBackend::Responses,
+            extra_headers,
+            route: Some(std::sync::Arc::new(ModelBinding {
+                provider: copilot_provider,
+                helper_scope: None,
+                wire_capabilities: xai_grok_sampling_types::WireCapabilities::default(),
+                model_family: Some(ModelFamily::Xai),
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ..Default::default()
+        };
+        let cclient = SamplingClient::new(ccfg).unwrap();
+        let mut grok_body = json!({
+            "model": "grok-4",
+            "input": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": "high", "summary": "detailed"}
+        });
+        cclient
+            .frame_responses(&mut grok_body, "sess-2", &[], PatchMode::Json)
+            .unwrap();
+        assert!(grok_body["reasoning"].get("summary").is_none());
+        assert_eq!(grok_body["reasoning"]["effort"], "high");
+
+        let mut req = reqwest::Request::new(
+            reqwest::Method::POST,
+            reqwest::Url::parse("https://api.githubcopilot.com/responses").unwrap(),
+        );
+        req.headers_mut().insert(
+            "Copilot-Integration-Id",
+            HeaderValue::from_static("user-spoofed"),
+        );
+        cclient.finalize_headers(&mut req).unwrap();
+        assert_eq!(
+            req.headers()
+                .get(xai_grok_auth::COPILOT_INTEGRATION_ID_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(xai_grok_auth::COPILOT_INTEGRATION_ID_VALUE)
+        );
+
+        // Origin mismatch on finalize_headers fails closed with zero fallback.
+        let mut evil_req = reqwest::Request::new(
+            reqwest::Method::POST,
+            reqwest::Url::parse("https://evil.example.com/responses").unwrap(),
+        );
+        assert!(cclient.finalize_headers(&mut evil_req).is_err());
+
+        // Subscription-sharing codes classify as non-retryable terminal refusals.
+        for code in [
+            "subscription_sharing_usage_limit_exceeded",
+            "subscription_sharing_user_not_eligible",
+            "subscription_sharing_usage_unavailable",
+            "subscription_sharing_unsupported_capability",
+            "subscription_sharing_route_not_supported",
+            "subscription_sharing_invalid_user",
+        ] {
+            let err_body = json!({"error": {"code": code}}).to_string();
+            let err = classify_rejection(
+                ApiBackend::Responses,
+                reqwest::StatusCode::FORBIDDEN,
+                Some(true),
+                err_body.as_bytes(),
+            )
+            .expect("subscription_sharing code must classify as refusal");
+            assert_eq!(err.should_retry_header(), Some(false));
+            assert!(matches!(
+                crate::retry::classify_error(&err, 0, 3, 3),
+                crate::retry::RetryDecision::Fatal(_)
+            ));
+        }
     }
 }

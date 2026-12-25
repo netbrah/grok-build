@@ -2323,6 +2323,20 @@ struct SentRequest {
     sent_bearer: Option<String>,
 }
 
+fn leased_route_kind_for(
+    profile: xai_grok_shell_base::provider::RouteProfile,
+) -> Option<xai_grok_auth::LeasedRouteKind> {
+    match profile {
+        xai_grok_shell_base::provider::RouteProfile::ChatGptPlan => {
+            Some(xai_grok_auth::LeasedRouteKind::ChatGptPlan)
+        }
+        xai_grok_shell_base::provider::RouteProfile::CopilotPlan => {
+            Some(xai_grok_auth::LeasedRouteKind::CopilotPlan)
+        }
+        _ => None,
+    }
+}
+
 /// Read structured provider evidence before assigning an authentication failure.
 fn classify_rejection(
     backend: ApiBackend,
@@ -2330,6 +2344,21 @@ fn classify_rejection(
     should_retry: Option<bool>,
     bytes: &[u8],
 ) -> Option<SamplingError> {
+    if let Some(refusal) = xai_grok_auth::SubscriptionSharingRefusal::parse_from_body(bytes) {
+        return Some(SamplingError::Api {
+            status,
+            message: format!(
+                "Leased route refused request (non-retryable): {}",
+                refusal.as_str()
+            ),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: Some(false),
+            error_code: Some(xai_grok_sampling_types::ApiErrorCode::Other(
+                refusal.as_str().to_owned(),
+            )),
+        });
+    }
     let code = parse_error_code(bytes)
         .filter(|c| c.is_policy_refusal())
         .or_else(|| structured_policy_code(&serde_json::from_slice(bytes).ok()?));
@@ -2629,6 +2658,14 @@ impl SamplingClient {
                 (provider, wire)
             }
         };
+        if let Some(kind) = leased_route_kind_for(provider.profile)
+            && (provider.auth_method != AuthMethod::LeasedCredential
+                || xai_grok_auth::validate_leased_destination(kind, &config.base_url).is_err())
+        {
+            return Err(SamplingError::InvalidConfiguration(
+                "leased route requires a leased credential and exact pinned HTTPS origin",
+            ));
+        }
         if (session || provider.auth_method == AuthMethod::SessionToken)
             && !provider.allows_session(&config.base_url)
         {
@@ -3348,6 +3385,14 @@ impl SamplingClient {
                 "request left the bound origin",
             ));
         }
+        if let Some(kind) = leased_route_kind_for(self.provider.profile)
+            && (self.provider.auth_method != xai_grok_shell_base::provider::AuthMethod::LeasedCredential
+                || xai_grok_auth::validate_leased_destination(kind, url.as_str()).is_err())
+        {
+            return Err(SamplingError::InvalidConfiguration(
+                "leased route destination failed fixed-origin verification",
+            ));
+        }
         if self.provider.auth_method == xai_grok_shell_base::provider::AuthMethod::SessionToken
             && (!self.provider.allows_session(&self.base_url)
                 || !xai_grok_shell_base::util::is_xai_api_bearer_url(url.as_str()))
@@ -3362,6 +3407,12 @@ impl SamplingClient {
             url.as_str(),
             request.headers_mut(),
         );
+        if self.provider.profile == xai_grok_shell_base::provider::RouteProfile::CopilotPlan {
+            request.headers_mut().insert(
+                HeaderName::from_static("copilot-integration-id"),
+                HeaderValue::from_static(xai_grok_auth::COPILOT_INTEGRATION_ID_VALUE),
+            );
+        }
         self.stamp_responses_headers(request)?;
         let headers: Vec<_> = request.headers().iter()
             .map(|(name, value)| (name.as_str(), value.to_str().unwrap_or_default()))

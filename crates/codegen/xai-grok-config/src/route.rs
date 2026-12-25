@@ -11,6 +11,8 @@ pub enum RouteProfile {
     AnthropicFirstParty,
     GoogleGemini,
     Vertex,
+    ChatGptPlan,
+    CopilotPlan,
     #[default]
     Custom,
 }

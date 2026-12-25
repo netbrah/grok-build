@@ -136,7 +136,7 @@ impl SessionEmbeddingResolver {
     async fn authenticate(&self, config: &mut SamplerConfig) -> Option<()> {
         let route = config.route.as_ref()?;
         match route.provider.auth_method {
-            AuthMethod::Anonymous => return None,
+            AuthMethod::Anonymous | AuthMethod::LeasedCredential => return None,
             AuthMethod::ApiKey => {}
             AuthMethod::SessionToken => {
                 if !route.provider.allows_session(&config.base_url) {

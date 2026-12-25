@@ -10,6 +10,7 @@ pub enum AuthMethod {
     SessionToken,
     ApiKey,
     ExecCommand,
+    LeasedCredential,
     Anonymous,
 }
 
@@ -38,6 +39,7 @@ pub struct ProviderQuirks {
     pub rejects_x_search_custom_call: bool,
     pub supports_no_inline_citations: bool,
     pub accepts_client_tool_search: bool,
+    pub supports_websockets: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,19 +110,44 @@ impl ProviderConfig {
                 _ => (Custom, "custom"),
             }
         };
-        let id = selection.provider_id.as_deref().unwrap_or(default_id);
+        let id = selection.provider_id.as_deref().unwrap_or(match selection.profile {
+            Some(ChatGptPlan) => "chatgpt_plan",
+            Some(CopilotPlan) => "copilot_plan",
+            _ => default_id,
+        });
         let profile = match selection.profile {
+            Some(ChatGptPlan) => {
+                if auth_method == AuthMethod::LeasedCredential
+                    && is_pinned_chatgpt_plan_url(endpoint.as_ref())
+                {
+                    ChatGptPlan
+                } else {
+                    Custom
+                }
+            }
+            Some(CopilotPlan) => {
+                if auth_method == AuthMethod::LeasedCredential
+                    && is_pinned_copilot_plan_url(endpoint.as_ref())
+                {
+                    CopilotPlan
+                } else {
+                    Custom
+                }
+            }
             Some(requested) if requested != native => Custom,
             _ => native,
         };
+        let is_leased = matches!(profile, ChatGptPlan | CopilotPlan);
         let deployment = if profile == Custom {
             Deployment::Custom
+        } else if is_leased {
+            Deployment::Direct
         } else if proxy {
             Deployment::ManagedProxy
         } else {
             Deployment::Direct
         };
-        let private = first_party && profile != Custom;
+        let private = !is_leased && first_party && profile != Custom;
         let xai_hosted =
             profile == XaiFirstParty && (!proxy || matches!(family, None | Some(ModelFamily::Xai)));
         let managed_openai = profile == OpenAiProxy && deployment == Deployment::ManagedProxy;
@@ -133,7 +160,13 @@ impl ProviderConfig {
             supports_store_false: !matches!(profile, AnthropicFirstParty | GoogleGemini | Vertex),
             rejects_x_search_custom_call: profile != XaiFirstParty || openai,
             supports_no_inline_citations: private && xai_hosted,
-            accepts_client_tool_search: !xai_hosted,
+            accepts_client_tool_search: !xai_hosted && !is_leased,
+            supports_websockets: !is_leased
+                && ((managed_openai && auth_method == AuthMethod::SessionToken)
+                    || (profile == OpenAiPublicApi
+                        && deployment == Deployment::Direct
+                        && auth_method == AuthMethod::ApiKey
+                        && is_pinned_chatgpt_plan_url(endpoint.as_ref()))),
         };
         Self {
             provider_id: id.to_owned(),
@@ -142,7 +175,8 @@ impl ProviderConfig {
             auth_method,
             auth_scheme,
             endpoint,
-            session_token_allowed: private
+            session_token_allowed: !is_leased
+                && private
                 && auth_scheme == AuthScheme::Bearer
                 && is_xai_api_bearer_url(base_url),
             quirks,
@@ -189,6 +223,14 @@ impl ProviderConfig {
                             && url.port().is_none()
                     })
                 }
+                (RouteProfile::ChatGptPlan, Deployment::Direct) => {
+                    self.auth_method == AuthMethod::LeasedCredential
+                        && is_pinned_chatgpt_plan_url(self.endpoint.as_ref())
+                }
+                (RouteProfile::CopilotPlan, Deployment::Direct) => {
+                    self.auth_method == AuthMethod::LeasedCredential
+                        && is_pinned_copilot_plan_url(self.endpoint.as_ref())
+                }
                 _ => self.admits_lite(base_url),
             }
     }
@@ -220,6 +262,7 @@ impl ProviderConfig {
             | "x-codex-parent-thread-id"
             | "x-codex-window-id"
             | "x-codex-turn-metadata" => false,
+            "copilot-integration-id" if self.profile == RouteProfile::CopilotPlan => false,
             "x-xai-token-auth" | "x-authenticateresponse" => {
                 self.quirks.sends_x_grok_headers
                     && self.quirks.sends_proxy_auth_headers
@@ -248,6 +291,27 @@ fn vertex_host(host: &str) -> bool {
         || host
             .strip_suffix("-aiplatform.googleapis.com")
             .is_some_and(|region| !region.is_empty() && !region.contains('.'))
+}
+
+fn has_clean_https_origin(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+fn is_pinned_chatgpt_plan_url(url: Option<&Url>) -> bool {
+    url.is_some_and(|u| {
+        has_clean_https_origin(u)
+            && u.host_str() == Some("api.openai.com")
+            && (u.path() == "/v1" || u.path().starts_with("/v1/"))
+    })
+}
+
+fn is_pinned_copilot_plan_url(url: Option<&Url>) -> bool {
+    url.is_some_and(|u| has_clean_https_origin(u) && u.host_str() == Some("api.githubcopilot.com"))
 }
 
 #[cfg(test)]
@@ -383,5 +447,89 @@ mod tests {
             AuthScheme::Bearer,
         );
         assert!(!p.session_token_allowed && !p.quirks.sends_x_grok_headers);
+    }
+
+    #[test]
+    fn leased_routes_are_strictly_opt_in_pinned_and_strip_override_headers() {
+        // Without explicit opt-in, api.githubcopilot.com stays Custom.
+        let ambient = ProviderConfig::resolve(
+            &ProviderSelection::default(),
+            "https://api.githubcopilot.com",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::LeasedCredential,
+            AuthScheme::Bearer,
+        );
+        assert_eq!(ambient.profile, RouteProfile::Custom);
+
+        // ChatGptPlan requires LeasedCredential + pinned https://api.openai.com/v1.
+        let chatgpt = ProviderConfig::resolve(
+            &ProviderSelection {
+                profile: Some(RouteProfile::ChatGptPlan),
+                ..Default::default()
+            },
+            "https://api.openai.com/v1",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::LeasedCredential,
+            AuthScheme::Bearer,
+        );
+        assert_eq!(chatgpt.profile, RouteProfile::ChatGptPlan);
+        assert_eq!(chatgpt.deployment, Deployment::Direct);
+        assert!(!chatgpt.session_token_allowed);
+        assert!(!chatgpt.quirks.sends_x_grok_headers);
+        assert!(!chatgpt.quirks.sends_proxy_auth_headers);
+        assert!(!chatgpt.quirks.sends_internal_lite_header);
+        assert!(!chatgpt.quirks.allow_24h_cache_retention);
+        assert!(!chatgpt.quirks.accepts_client_tool_search);
+        assert!(!chatgpt.quirks.supports_websockets);
+        assert!(chatgpt.admits_openai("https://api.openai.com/v1"));
+
+        // Wrong origin or wrong auth method fails closed to Custom.
+        let wrong_origin = ProviderConfig::resolve(
+            &ProviderSelection {
+                profile: Some(RouteProfile::ChatGptPlan),
+                ..Default::default()
+            },
+            "https://evil.example.com/v1",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::LeasedCredential,
+            AuthScheme::Bearer,
+        );
+        assert_eq!(wrong_origin.profile, RouteProfile::Custom);
+
+        let wrong_auth = ProviderConfig::resolve(
+            &ProviderSelection {
+                profile: Some(RouteProfile::ChatGptPlan),
+                ..Default::default()
+            },
+            "https://api.openai.com/v1",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::ApiKey,
+            AuthScheme::Bearer,
+        );
+        assert_eq!(wrong_auth.profile, RouteProfile::Custom);
+
+        // CopilotPlan pins https://api.githubcopilot.com and strips user Copilot-Integration-Id.
+        let copilot = ProviderConfig::resolve(
+            &ProviderSelection {
+                profile: Some(RouteProfile::CopilotPlan),
+                ..Default::default()
+            },
+            "https://api.githubcopilot.com",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::LeasedCredential,
+            AuthScheme::Bearer,
+        );
+        assert_eq!(copilot.profile, RouteProfile::CopilotPlan);
+        assert!(!copilot.session_token_allowed);
+        assert!(!copilot.quirks.sends_x_grok_headers);
+        assert!(!copilot.quirks.sends_proxy_auth_headers);
+        assert!(!copilot.quirks.sends_internal_lite_header);
+        assert!(!copilot.quirks.allow_24h_cache_retention);
+        assert!(!copilot.quirks.accepts_client_tool_search);
+        assert!(!copilot.quirks.supports_websockets);
+        assert!(
+            !copilot.permits_header("Copilot-Integration-Id", "https://api.githubcopilot.com"),
+            "user extra_headers copy of Copilot-Integration-Id must be stripped"
+        );
     }
 }

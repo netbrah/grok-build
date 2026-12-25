@@ -45,7 +45,7 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 <header>
 <h1>config.toml reference</h1>
 <p class="sub">xai-grok-shell · agent <code>Config</code> surface + <code>[model.&lt;id&gt;]</code> override rows · JSON Schema draft-07, rendered from the live types</p>
-<p class="ver">content hash <code>fnv1a-64 c02b5e59d24fe463</code> · 55 root properties · 59 model-row fields · 26 enum definitions · 30 endpoint fields · 131 definitions</p>
+<p class="ver">content hash <code>fnv1a-64 27c5f5be45e63cc3</code> · 55 root properties · 59 model-row fields · 26 enum definitions · 30 endpoint fields · 131 definitions</p>
 <p class="regen">regenerate: <code>cargo run -p xai-grok-shell --bin config-schema-write -- --html</code></p>
 <p class="prov">provenance: bead <code>apex-33z</code> CONFIG-REFERENCE-HTML-1 · donor pattern: codex config-schema golden via apex-hw0 (<code>config_schema.rs</code>)</p>
 </header>
@@ -195,7 +195,7 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 <tr id="def-ReasoningSummary"><th><code><a class="ref" href="#def-ReasoningSummary">ReasoningSummary</a></code></th><td class="desc">The `reasoning.summary` requested on the Responses API.<br>`None` omits the field, for gateways that reject it (AWS Bedrock Mantle returns 400 for it as of 2026-09).</td><td><span class="chip">none</span><span class="chip">auto</span><span class="chip">concise</span><span class="chip">detailed</span></td></tr>
 <tr id="def-RequestCompression"><th><code><a class="ref" href="#def-RequestCompression">RequestCompression</a></code></th><td class="desc"><span class="dash">—</span></td><td><span class="chip">none</span><span class="chip">zstd</span></td></tr>
 <tr id="def-ResponsesFraming"><th><code><a class="ref" href="#def-ResponsesFraming">ResponsesFraming</a></code></th><td class="desc"><span class="dash">—</span></td><td><span class="chip">standard</span><span class="chip">lite</span></td></tr>
-<tr id="def-RouteProfile"><th><code><a class="ref" href="#def-RouteProfile">RouteProfile</a></code></th><td class="desc">The requested deployment profile can restrict an endpoint's native features.</td><td><span class="chip">open_ai_proxy</span><span class="chip">open_ai_public_api</span><span class="chip">xai_first_party</span><span class="chip">anthropic_first_party</span><span class="chip">google_gemini</span><span class="chip">vertex</span><span class="chip">custom</span></td></tr>
+<tr id="def-RouteProfile"><th><code><a class="ref" href="#def-RouteProfile">RouteProfile</a></code></th><td class="desc">The requested deployment profile can restrict an endpoint's native features.</td><td><span class="chip">open_ai_proxy</span><span class="chip">open_ai_public_api</span><span class="chip">xai_first_party</span><span class="chip">anthropic_first_party</span><span class="chip">google_gemini</span><span class="chip">vertex</span><span class="chip">chat_gpt_plan</span><span class="chip">copilot_plan</span><span class="chip">custom</span></td></tr>
 <tr id="def-StatusLineItem"><th><code><a class="ref" href="#def-StatusLineItem">StatusLineItem</a></code></th><td class="desc"><span class="dash">—</span></td><td><span class="chip">cwd</span><span class="chip">model</span><span class="chip">context</span><span class="chip">cost</span><span class="chip">turn-timer</span><span class="chip">session-name</span></td></tr>
 <tr id="def-StatusLineType"><th><code><a class="ref" href="#def-StatusLineType">StatusLineType</a></code></th><td class="desc"><span class="dash">—</span></td><td><span class="chip">builtin</span><span class="chip">command</span><span class="chip">disabled</span></td></tr>
 <tr id="def-StructuredOutput"><th><code><a class="ref" href="#def-StructuredOutput">StructuredOutput</a></code></th><td class="desc"><span class="dash">—</span></td><td><span class="chip">native_json_schema</span><span class="chip">json_object_mode</span><span class="chip">prompt_guided_json</span></td></tr>
@@ -363,7 +363,7 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 </tbody></table></section>
 
 </main>
-<footer>Rendered deterministically from the live schema: sorted traversal, no timestamps, std-only, self-contained (no external assets). Self-identifies via fnv1a-64 content hash <code>c02b5e59d24fe463</code> over the canonicalized, default-stripped schema JSON. Guarded by the golden <code>agent::config_schema_tests::config_reference_html_matches</code>.</footer>
+<footer>Rendered deterministically from the live schema: sorted traversal, no timestamps, std-only, self-contained (no external assets). Self-identifies via fnv1a-64 content hash <code>27c5f5be45e63cc3</code> over the canonicalized, default-stripped schema JSON. Guarded by the golden <code>agent::config_schema_tests::config_reference_html_matches</code>.</footer>
 <script>
 (function () {
   var box = document.getElementById('q');
