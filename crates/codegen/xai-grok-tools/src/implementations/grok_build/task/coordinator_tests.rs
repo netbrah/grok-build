@@ -5085,3 +5085,76 @@ fn group_preview_is_utf8_bounded_and_preserves_the_complete_spill_source() {
     assert!(wake.full_summary().len() > 50_000);
     assert!(groups.settle(&worker, &result, true).is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn abandonment_during_receipt_seal_outranks_late_completion() {
+    use super::active_message::tests::{fixture, insert_child};
+    let (mut coordinator, _sender, admissions, _rx) = fixture();
+    coordinator.config.buffer_completions = true;
+    insert_child(&mut coordinator, admissions, "owned", "parent");
+    coordinator.sealing.insert("owned".to_owned(), Ending::Completed);
+    coordinator.retire(|r| r.id == "owned", true, false, false);
+    tokio::time::advance(TEARDOWN_DRAIN_MAX + std::time::Duration::from_secs(1)).await;
+    coordinator.expire_retirements(tokio::time::Instant::now());
+    coordinator.finish_receipt(
+        "owned",
+        Some(ChildRunOutput {
+            result: SubagentResult {
+                subagent_id: "owned".to_owned(),
+                child_session_id: "owned".to_owned(),
+                success: true,
+                output: "late completed".into(),
+                ..Default::default()
+            },
+            completion_data: (),
+            snapshot_ref: None,
+        }),
+    );
+    let completed = &coordinator.completed["owned"];
+    assert!(completed.result.is_indeterminate());
+    assert!(!completed.resumable);
+    assert!(!completed.wake_eligible);
+    assert!(coordinator.pending_completions.is_empty());
+    assert!(coordinator.spawn_blocked_sessions.contains("parent"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn kill_timeout_quarantines_session_against_open_spawn_admission() {
+    use crate::implementations::grok_build::task::types::WorkerControlOutcome;
+    use xai_tool_types::WaitForAction;
+    let mut harness = harness_with_options(
+        RunnerBehavior {
+            wait_before_start: true,
+            wait_after_cancel: true,
+            ..Default::default()
+        },
+        CoordinatorConfig::default(),
+    );
+    let child = spawn_session_child(&mut harness, "stuck-kill", "parent").await;
+    let _ = harness.start.send(());
+    assert_eq!(harness.started.recv().await.as_deref(), Some("stuck-kill"));
+    let backend = parent_backend(&harness);
+    assert!(matches!(
+        backend
+            .wait_for(worker_action("stuck-kill", WaitForAction::Kill))
+            .await,
+        WorkerControlOutcome::Pending
+    ));
+    tokio::time::advance(TEARDOWN_DRAIN_MAX + std::time::Duration::from_secs(1)).await;
+    assert!(child.await.unwrap().unwrap().is_indeterminate());
+    assert!(backend.open_spawn_admission());
+    let late = harness
+        .backend
+        .spawn(request("after-kill-timeout", false), None)
+        .await
+        .unwrap();
+    assert!(late.cancelled);
+    assert_eq!(
+        backend
+            .teardown_session_and_drain("parent", std::time::Duration::from_secs(1))
+            .await,
+        SubagentDrainOutcome::Abandoned
+    );
+    let _ = harness.finish.send(());
+    harness.actor.abort();
+}

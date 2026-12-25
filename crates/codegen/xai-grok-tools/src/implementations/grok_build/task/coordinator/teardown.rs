@@ -208,7 +208,19 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 .map(|(id, _)| id.clone()),
         );
         for id in overdue {
+            let parent = self
+                .active
+                .get(&id)
+                .map(|c| c.request.parent_session_id.clone())
+                .or_else(|| {
+                    self.pending
+                        .get(&id)
+                        .map(|c| c.request.parent_session_id.clone())
+                });
             self.abandon(&id);
+            if let Some(parent) = parent {
+                self.quarantine_session(&parent);
+            }
         }
         for drain in self
             .teardown_drains

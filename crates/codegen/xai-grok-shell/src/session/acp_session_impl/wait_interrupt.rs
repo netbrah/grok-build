@@ -110,7 +110,7 @@ pub(super) fn apply_interrupted_wait_filter(
 fn is_terminal_wait_status(status: &str) -> bool {
     matches!(
         status,
-        "completed" | "failed" | "cancelled" | "timed_out" | "not_found"
+        "completed" | "failed" | "cancelled" | "timed_out" | "not_found" | "indeterminate"
     )
 }
 

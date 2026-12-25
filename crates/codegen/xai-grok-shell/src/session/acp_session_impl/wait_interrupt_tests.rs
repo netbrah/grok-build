@@ -525,3 +525,17 @@ fn empty_requested_ids_do_not_consume_the_set() {
         Some(ids(&["orig-a"]).as_slice())
     );
 }
+
+#[test]
+fn indeterminate_wait_result_counts_as_terminal() {
+    let result = ToolRunResult {
+        output: ToolOutput::TaskOutput(TaskOutputOutput::Result(TaskOutputResult {
+            task_id: "worker-1".into(),
+            status: "indeterminate".into(),
+            ..Default::default()
+        })),
+        prompt_text: String::new(),
+        effective_tool_name: None,
+    };
+    assert_eq!(finished_wait_ids(&result), ids(&["worker-1"]));
+}

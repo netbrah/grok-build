@@ -121,7 +121,7 @@ impl WorkerLifecycle {
         if self.0.stopped.is_cancelled() {
             return;
         }
-        if state.phase == Phase::Idle {
+        if matches!(state.phase, Phase::Idle | Phase::Draining) {
             state.phase = Phase::Busy;
         }
         state.revision = state.revision.wrapping_add(1);
@@ -487,6 +487,10 @@ mod tests {
             .await;
         assert!(rx.try_recv().is_err());
         let worker = data.worker_lifecycle().unwrap();
+        assert!(worker.revision().is_some());
+        data.worker_draining();
+        assert!(worker.revision().is_none());
+        worker.work();
         assert!(worker.revision().is_some());
         data.worker_draining();
         assert!(worker.revision().is_none());

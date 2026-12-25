@@ -1505,11 +1505,19 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         let Some(ending) = self.sealing.remove(id) else {
             return;
         };
+        let was_abandoned = self
+            .retiring
+            .remove(id)
+            .is_some_and(|state| state.abandoned);
         let mut output = output.unwrap_or_else(|| ChildRunOutput {
             result: SubagentResult::indeterminate(id, id, "The receipt writer panicked."),
             completion_data: Default::default(),
             snapshot_ref: None,
         });
+        if was_abandoned && !output.result.is_indeterminate() {
+            output.result =
+                SubagentResult::indeterminate(id, id, "Worker exit was not confirmed in time.");
+        }
         if Ending::from_result(&output.result) != ending && !output.result.is_indeterminate() {
             output.result = SubagentResult::indeterminate(
                 id,
@@ -1527,7 +1535,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             return;
         };
 
-        self.retiring.remove(id);
         if output.result.is_indeterminate() {
             let parent = &record.request().parent_session_id;
             self.quarantine_session(parent);
