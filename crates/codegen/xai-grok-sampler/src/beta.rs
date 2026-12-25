@@ -166,6 +166,15 @@ fn unsupported_beta(body: &[u8]) -> Option<AnthropicBeta> {
         let message = message.trim().trim_end_matches('.');
         let raw = message
             .strip_prefix("Unsupported beta: ")
+            .or_else(|| {
+                if error.get("type")? != "invalid_request_error" {
+                    return None;
+                }
+                let (token, suffix) = message
+                    .strip_prefix("Unexpected value(s) `")?
+                    .split_once("` for the `anthropic-beta` header")?;
+                (suffix.is_empty() || suffix.starts_with(". ")).then_some(token)
+            })
             .or_else(|| message.strip_prefix("Unsupported beta header: "))
             .or_else(|| message.strip_prefix("Unsupported anthropic-beta: "))
             .or_else(|| {
@@ -192,6 +201,20 @@ fn unsupported_beta(body: &[u8]) -> Option<AnthropicBeta> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn anthropic_beta_header_error_demotes_only_one_recognized_value() {
+        let message = "Unexpected value(s) `effort-2025-11-24` for the `anthropic-beta` header. Please consult our documentation at https://docs.anthropic.com/en/api/beta-headers.";
+        let parse = |kind: &str, text: &str| {
+            let body = json!({"type":"error","error":{"type":kind,"message":text}});
+            unsupported_beta(body.to_string().as_bytes())
+        };
+        assert_eq!(parse("invalid_request_error", message), Some(AnthropicBeta::Effort));
+        assert_eq!(parse("authentication_error", message), None);
+        for list in ["effort-2025-11-24,other", "effort-2025-11-24`, `other"] {
+            assert_eq!(parse("invalid_request_error", &message.replace("effort-2025-11-24", list)), None);
+        }
+    }
 
     #[test]
     fn beta_errors_require_an_explicit_unambiguous_sent_token_and_http_400() {

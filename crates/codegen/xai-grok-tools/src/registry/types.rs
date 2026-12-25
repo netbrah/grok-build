@@ -4037,6 +4037,51 @@ mod tests {
             Ok("ok".into())
         }
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_dispatch_controls_reach_handlers_while_background_shell_holds_writer() {
+        use crate::types::output::ToolOutput;
+        use serde_json::json;
+        let tmp = TempDir::new().unwrap();
+        let tools = vec![
+            ToolConfig::for_tool::<grok_build::BashTool>().with_param("enabled_background", true),
+            ToolConfig::for_tool::<grok_build::GetTerminalCommandOutputTool>(),
+            ToolConfig::for_tool::<grok_build::KillTerminalCommandTool>(),
+            ToolConfig::for_tool::<grok_build::ListAgentsTool>(),
+            ToolConfig::for_tool::<grok_build::WaitAgentTool>(),
+        ];
+        let toolset = Arc::new(ToolRegistryBuilder::new().finalize(
+            ToolServerConfig { tools, behavior_preset: None },
+            test_session_context(&tmp),
+        ).unwrap());
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        let dispatch = async |name: &str, args: serde_json::Value| {
+            let mut ctx = approved_context(&toolset, name, &args, name);
+            ctx.insert(WorkspaceDispatch {
+                lock: lock.clone(),
+                still_bound: Box::new(|| true),
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                toolset.call_with_context(name, args, ctx),
+            ).await.unwrap_or_else(|_| panic!("{name} blocked on the workspace writer"))
+        };
+        let started = dispatch("run_terminal_cmd", json!({
+            "command": "exec sleep 30", "description": "hold writer", "is_background": true
+        })).await.unwrap();
+        let ToolOutput::BackgroundTaskStarted(task) = started.output else {
+            panic!("expected a background shell");
+        };
+        for name in ["wait_agent", "list_agents"] {
+            assert!(lock.try_read().is_err());
+            // No agent backend is installed. Reaching the handler must still be possible.
+            let error = dispatch(name, json!({})).await.unwrap_err();
+            assert!(error.to_string().contains("not enabled"), "{error}");
+        }
+        dispatch("kill_terminal_command", json!({"task_id": task.task_id})).await.unwrap();
+        assert!(lock.try_write().is_ok());
+    }
+
     #[test]
     fn every_builtin_has_a_full_contract_before_enablement() {
         use crate::contract::{Concurrency, ReplayPolicy, SideEffects, SurfacePolicy, TurnScope};

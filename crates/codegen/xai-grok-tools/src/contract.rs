@@ -358,6 +358,9 @@ fn is_process_control(id: TypeId) -> bool {
     use crate::implementations::grok_build::{kill_task, native_agents, task_output};
     [
         TypeId::of::<kill_task::KillTaskTool>(),
+        TypeId::of::<kill_task::KillTerminalCommandTool>(),
+        TypeId::of::<native_agents::WaitAgentTool>(),
+        TypeId::of::<native_agents::ListAgentsTool>(),
         TypeId::of::<task_output::TaskOutputTool>(),
         TypeId::of::<task_output::GetTerminalCommandOutputTool>(),
         TypeId::of::<task_output::WaitTasksTool>(),

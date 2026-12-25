@@ -127,8 +127,14 @@ impl Drop for RunningShell {
         let Some(permit) = self.workspace_permit.take() else {
             return;
         };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            if let Ok(mut child) = self.child.try_lock() {
+                let _ = child.start_kill();
+            }
+            return;
+        };
         let child = self.child.clone();
-        tokio::spawn(async move {
+        runtime.spawn(async move {
             let mut child = child.lock().await;
             if !matches!(child.try_wait(), Ok(Some(_))) {
                 let _ = child.start_kill();
