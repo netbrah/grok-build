@@ -151,6 +151,7 @@ fn spawn_ctx(parent_cwd: PathBuf) -> SubagentSpawnContext {
         parent_permission_capabilities: None,
         parent_pending_interactions: None,
         interaction_routing_session_id: None,
+        team_topology_mode: Default::default(),
     }
 }
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(90);

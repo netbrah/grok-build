@@ -1421,11 +1421,7 @@ pub(crate) async fn run_shell_child(
             .runtime_overrides
             .native_agent
             .as_ref()
-            .map(|_| {
-                xai_grok_tools::implementations::grok_build::task::types::TeamTopologyMode::HubAndSpoke
-                    .as_str()
-                    .to_owned()
-            }),
+            .map(|_| ctx.team_topology_mode.as_str().to_owned()),
     };
     if let Err(error) = completion_data.admit(contract, is_wake).await {
         let msg = format!("Subagent admission was not confirmed: {error}");

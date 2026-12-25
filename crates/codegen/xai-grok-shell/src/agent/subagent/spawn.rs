@@ -84,6 +84,10 @@ struct ShellChildRunner {
     owners: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, AttemptOwner>>>,
     /// Owned: panics are logged, coordinator teardown aborts stragglers.
     presentations: std::cell::RefCell<Vec<tokio_util::task::AbortOnDropHandle<()>>>,
+    /// Per-team single-worker FIFO queues serializing synchronous `save_native_agents`
+    /// calls onto Layer 4A `StateDocUpdated("team:<team_id>")` without revision races.
+    team_state_doc_queues:
+        std::cell::RefCell<std::collections::HashMap<String, crate::agent::teams::TeamStateDocQueue>>,
 }
 /// A `Span` clone holds a registry ref across the `.await`s in `run`; a bare `Id` does not and panics in `Registry::clone_span` once the span closes.
 pub(crate) fn spawn_pipeline_parent(root_span: Option<&tracing::Span>) -> tracing::Span {
@@ -516,19 +520,31 @@ impl coordinator::ChildRunner for ShellChildRunner {
             .get()
             .resident_handle(&acp::SessionId::new(team))
             .ok_or_else(|| "Root session is unavailable".to_owned())?;
-        let bytes = serde_json::to_vec(records).map_err(|error| error.to_string())?;
+        let mut bytes = serde_json::to_vec(records).map_err(|error| error.to_string())?;
         let doc_key = format!("team:{team}");
-        let host =
-            crate::session::script_replay_host::SessionScriptReplayHost::new(handle.persistence_tx.clone());
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                if let Err(error) = host.update_state_doc(doc_key, &bytes).await {
-                    tracing::warn!(%error, "Could not persist Layer 4A team StateDocUpdated");
+        let mut queues = self.team_state_doc_queues.borrow_mut();
+        if let Some(queue) = queues.get(team)
+            && queue.matches_target(&doc_key, &handle.persistence_tx)
+        {
+            match queue.enqueue(bytes) {
+                Ok(()) => return Ok(()),
+                Err(returned) => {
+                    bytes = returned;
                 }
-            });
-            return Ok(());
+            }
         }
-        Err("Layer 4A team persistence requires an active Tokio runtime".to_owned())
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return Err("Layer 4A team persistence requires an active Tokio runtime".to_owned());
+        };
+        let host = crate::session::script_replay_host::SessionScriptReplayHost::new(
+            handle.persistence_tx.clone(),
+        );
+        let queue = crate::agent::teams::TeamStateDocQueue::spawn(doc_key, host, &rt);
+        queue
+            .enqueue(bytes)
+            .map_err(|_| "Layer 4A team persistence queue closed".to_owned())?;
+        queues.insert(team.to_owned(), queue);
+        Ok(())
     }
 
     fn team_topology(
@@ -605,6 +621,7 @@ pub(crate) fn spawn_subagent_coordinator(
         agent_ref,
         presentations: Default::default(),
         owners: Default::default(),
+        team_state_doc_queues: Default::default(),
     };
     let limit_sink: coordinator::SubagentLimitSink = std::sync::Arc::new(log_limit_notice);
     let config = coordinator::CoordinatorConfig {

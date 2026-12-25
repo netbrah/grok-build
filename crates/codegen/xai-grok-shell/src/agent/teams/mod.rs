@@ -141,6 +141,8 @@ pub struct TeamMemberRecord {
     pub state: TeamMemberState,
     pub resident: bool,
     pub active_turns: u32,
+    #[serde(default)]
+    pub park_epoch: u64,
     pub has_pending_approval: bool,
     pub has_running_hook: bool,
     pub muted: bool,
@@ -176,6 +178,10 @@ pub struct TeamStateDoc {
     pub root_session_id: String,
     pub topology_mode: TopologyMode,
     pub max_resident_workers: usize,
+    #[serde(default)]
+    pub residency_order: Vec<String>,
+    #[serde(default)]
+    pub entropy_counter: u128,
     pub members: BTreeMap<String, TeamMemberRecord>,
     pub reserved_names: BTreeSet<String>,
     pub root_draining: bool,
@@ -191,6 +197,10 @@ pub enum TeamError {
     InvalidMemberName(String),
     DuplicateMemberName(String),
     UnknownMember(String),
+    InactiveMember {
+        member_id: String,
+        state: TeamMemberState,
+    },
     ParentDraining(String),
     CapabilityEscalation {
         requested: SubagentCapabilityMode,
@@ -227,6 +237,9 @@ impl std::fmt::Display for TeamError {
             Self::InvalidMemberName(name) => write!(f, "invalid team member name '{name}'"),
             Self::DuplicateMemberName(name) => write!(f, "team member '{name}' already exists"),
             Self::UnknownMember(id) => write!(f, "unknown team member '{id}'"),
+            Self::InactiveMember { member_id, state } => {
+                write!(f, "team member '{member_id}' is not active (state={state:?})")
+            }
             Self::ParentDraining(parent) => {
                 write!(f, "cannot spawn under draining or torn-down parent '{parent}'")
             }
@@ -384,6 +397,84 @@ pub fn authenticated_sender_label(message: &AgentMailboxMessage) -> &str {
         .unwrap_or(message.from_agent_id.as_str())
 }
 
+/// Single-worker FIFO queue serializing synchronous `save_native_agents` calls
+/// onto Layer 4A `StateDocUpdated("team:<team_id>")` so rapid concurrent updates
+/// commit monotonic revisions in strict FIFO order without revision collisions.
+pub(crate) struct TeamStateDocQueue {
+    doc_key: String,
+    persistence_tx: tokio::sync::mpsc::UnboundedSender<crate::session::persistence::PersistenceMsg>,
+    tx: tokio::sync::mpsc::UnboundedSender<TeamStateDocWrite>,
+}
+
+enum TeamStateDocWrite {
+    Update(Vec<u8>),
+    #[cfg(test)]
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+impl TeamStateDocQueue {
+    /// Start a single FIFO worker on `rt` draining writes to `doc_key`.
+    pub(crate) fn spawn(
+        doc_key: String,
+        host: SessionScriptReplayHost,
+        rt: &tokio::runtime::Handle,
+    ) -> Self {
+        let persistence_tx = host.persistence_tx().clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TeamStateDocWrite>();
+        let worker_key = doc_key.clone();
+        rt.spawn(async move {
+            while let Some(job) = rx.recv().await {
+                match job {
+                    TeamStateDocWrite::Update(bytes) => {
+                        if let Err(error) = host.update_state_doc(worker_key.clone(), &bytes).await {
+                            tracing::warn!(
+                                doc_key = %worker_key,
+                                %error,
+                                "Could not persist Layer 4A team StateDocUpdated"
+                            );
+                        }
+                    }
+                    #[cfg(test)]
+                    TeamStateDocWrite::Flush(reply) => {
+                        let _ = reply.send(());
+                    }
+                }
+            }
+        });
+        Self {
+            doc_key,
+            persistence_tx,
+            tx,
+        }
+    }
+
+    pub(crate) fn matches_target(
+        &self,
+        doc_key: &str,
+        persistence_tx: &tokio::sync::mpsc::UnboundedSender<
+            crate::session::persistence::PersistenceMsg,
+        >,
+    ) -> bool {
+        self.doc_key == doc_key && self.persistence_tx.same_channel(persistence_tx)
+    }
+
+    pub(crate) fn enqueue(&self, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
+        self.tx.send(TeamStateDocWrite::Update(bytes)).map_err(|err| match err.0 {
+            TeamStateDocWrite::Update(returned) => returned,
+            #[cfg(test)]
+            TeamStateDocWrite::Flush(_) => Vec::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush(&self) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.tx.send(TeamStateDocWrite::Flush(tx)).is_ok() {
+            let _ = rx.await;
+        }
+    }
+}
+
 /// Single-writer coordinator for one opt-in agent team (`TeamId`), integrating
 /// `V2Residency` LRU disk-park cap 4, deterministic Ambient triage, bounded FIFO
 /// mailboxes via `xai-message-delivery-core`, and optional Layer 4A journal persistence.
@@ -456,6 +547,8 @@ impl TeamCoordinator {
             root_session_id: self.root_session_id.clone(),
             topology_mode: self.topology_mode,
             max_resident_workers: self.residency.max_resident(),
+            residency_order: self.residency.resident_ids().map(str::to_owned).collect(),
+            entropy_counter: self.entropy_counter,
             members: self.members.clone(),
             reserved_names: self.reserved_names.clone(),
             root_draining: self.root_draining,
@@ -474,8 +567,19 @@ impl TeamCoordinator {
         let doc: TeamStateDoc = serde_json::from_slice(&bytes)
             .map_err(|err| TeamError::Journal(format!("corrupt team state doc: {err}")))?;
         let mut residency = V2Residency::new(doc.max_resident_workers);
+        for id in &doc.residency_order {
+            if let Some(member) = doc.members.get(id)
+                && member.resident
+                && member.state == TeamMemberState::Running
+            {
+                residency.admit_or_evict(id.clone(), |_| WorkerEvictionEligibility::default())?;
+            }
+        }
         for (id, member) in &doc.members {
-            if member.resident && member.state == TeamMemberState::Running {
+            if member.resident
+                && member.state == TeamMemberState::Running
+                && !residency.is_resident(id)
+            {
                 residency.admit_or_evict(id.clone(), |_| WorkerEvictionEligibility::default())?;
             }
         }
@@ -488,7 +592,7 @@ impl TeamCoordinator {
             reserved_names: doc.reserved_names,
             root_draining: doc.root_draining,
             root_torn_down: doc.root_torn_down,
-            entropy_counter: 1,
+            entropy_counter: doc.entropy_counter.max(1),
             replay_host: Some(replay_host),
         }))
     }
@@ -577,6 +681,12 @@ impl TeamCoordinator {
             ) {
                 return Err(TeamError::ParentDraining(req.parent_id));
             }
+            if parent.state != TeamMemberState::Running {
+                return Err(TeamError::InactiveMember {
+                    member_id: req.parent_id,
+                    state: parent.state,
+                });
+            }
             (
                 parent.canonical_path.clone(),
                 parent.active_capability_mode,
@@ -639,6 +749,7 @@ impl TeamCoordinator {
             state: TeamMemberState::Running,
             resident: true,
             active_turns: 1,
+            park_epoch: 0,
             has_pending_approval: false,
             has_running_hook: false,
             muted: false,
@@ -648,13 +759,15 @@ impl TeamCoordinator {
 
         if let Some(host) = &self.replay_host {
             let step_id = StepId::new(format!("team_member:{}", req.member_id));
+            let parent_step_id = (record.parent_id != self.root_session_id)
+                .then(|| StepId::new(format!("team_member:{}", record.parent_id)));
             let intent_args = serde_json::to_vec(&record)
                 .map_err(|err| TeamError::Journal(err.to_string()))?;
-            let _ = host
+            if let Err(err) = host
                 .intend_and_start(StepIntentRequest {
                     step_id,
                     turn_id: 1,
-                    parent_step_id: None,
+                    parent_step_id,
                     detached: false,
                     effect: xai_grok_session_kernel::frame::StepEffect::SubagentInvocation {
                         child_session_id: req.member_id.clone(),
@@ -665,7 +778,11 @@ impl TeamCoordinator {
                     args_bytes: intent_args,
                     budget_lease: None,
                 })
-                .await?;
+                .await
+            {
+                self.residency.remove(&req.member_id);
+                return Err(err.into());
+            }
         }
 
         self.reserved_names.insert(canonical_path);
@@ -680,21 +797,23 @@ impl TeamCoordinator {
         };
         // ZeroTokenIdlePark: never park with active turn, pending approval, or running hook.
         debug_assert!(member.eviction_eligibility().is_evictable());
+        let next_epoch = member.park_epoch.saturating_add(1);
+        if let Some(host) = &self.replay_host {
+            let step_id = StepId::new(format!("team_member:{member_id}"));
+            let wake_key = SignalKey::new(format!("team_wake:{member_id}:{next_epoch}"));
+            host.park_step(
+                step_id,
+                xai_grok_session_kernel::frame::ParkReason::ExternalSignal,
+                None,
+                vec![wake_key],
+                None,
+            )
+            .await?;
+        }
+        member.park_epoch = next_epoch;
         member.state = TeamMemberState::IdleParked;
         member.resident = false;
         member.active_turns = 0;
-        if let Some(host) = &self.replay_host {
-            let step_id = StepId::new(format!("team_member:{member_id}"));
-            let _ = host
-                .park_step(
-                    step_id,
-                    xai_grok_session_kernel::frame::ParkReason::ExternalSignal,
-                    None,
-                    vec![SignalKey::new(format!("team_wake:{member_id}"))],
-                    None,
-                )
-                .await;
-        }
         Ok(())
     }
 
@@ -705,7 +824,10 @@ impl TeamCoordinator {
         member_id: &str,
         requested_capability: Option<SubagentCapabilityMode>,
     ) -> Result<Option<String>, TeamError> {
-        let (ceiling, initial_depth) = {
+        if self.root_draining || self.root_torn_down {
+            return Err(TeamError::ParentDraining(self.root_session_id.clone()));
+        }
+        let (ceiling, initial_depth, park_epoch) = {
             let member = self
                 .members
                 .get(member_id)
@@ -713,7 +835,7 @@ impl TeamCoordinator {
             if member.state != TeamMemberState::IdleParked {
                 return Ok(None);
             }
-            (member.capability_ceiling, member.initial_depth)
+            (member.capability_ceiling, member.initial_depth, member.park_epoch)
         };
 
         let effective_cap = if let Some(req_cap) = requested_capability {
@@ -744,24 +866,40 @@ impl TeamCoordinator {
             self.park_evicted_member(evicted_id).await?;
         }
 
+        if let Some(host) = &self.replay_host {
+            let step_id = StepId::new(format!("team_member:{member_id}"));
+            let wake_key = SignalKey::new(format!("team_wake:{member_id}:{park_epoch}"));
+            let delivery_id = format!("wake_{}", uuid::Uuid::now_v7());
+            // Layer 4A SignalSingleUsePerStepKey: deliver signal slot before consuming via StepResumed.
+            if let Err(err) = async {
+                host.deliver_signal(step_id.clone(), wake_key.clone(), delivery_id.clone(), None)
+                    .await?;
+                host.resume_step(
+                    step_id,
+                    WakeReason::Signal {
+                        key: wake_key,
+                        delivery_id,
+                    },
+                )
+                .await
+            }
+            .await
+            {
+                self.residency.remove(member_id);
+                return Err(err.into());
+            }
+        }
         if let Some(member) = self.members.get_mut(member_id) {
             member.state = TeamMemberState::Running;
             member.resident = true;
             member.active_turns = 1;
             member.depth = initial_depth;
             member.active_capability_mode = effective_cap;
-        }
-        if let Some(host) = &self.replay_host {
-            let step_id = StepId::new(format!("team_member:{member_id}"));
-            let _ = host
-                .resume_step(
-                    step_id,
-                    WakeReason::Signal {
-                        key: SignalKey::new(format!("team_wake:{member_id}")),
-                        delivery_id: format!("wake_{}", uuid::Uuid::now_v7()),
-                    },
-                )
-                .await;
+            for queued in &mut member.mailbox {
+                if queued.status == TeamMailStatus::PendingDelivery {
+                    queued.status = TeamMailStatus::Delivered;
+                }
+            }
         }
         self.persist_state_doc().await?;
         Ok(evicted)
@@ -809,6 +947,15 @@ impl TeamCoordinator {
         }
 
         let author_path = self.authenticated_path(sender_id)?;
+        if sender_id != self.root_session_id
+            && let Some(sender) = self.members.get(sender_id)
+            && sender.state != TeamMemberState::Running
+        {
+            return Err(TeamError::InactiveMember {
+                member_id: sender_id.to_owned(),
+                state: sender.state,
+            });
+        }
         let recipient_path = self.authenticated_path(recipient_id)?;
 
         // Enforce TopologyReachability / HubAndSpokeReachabilityAndResidencyBound.
@@ -1010,14 +1157,13 @@ impl TeamCoordinator {
             let step_id = StepId::new(format!("team_member:{recipient_id}"));
             let payload_bytes = serde_json::to_vec(&entry)
                 .map_err(|err| TeamError::Journal(err.to_string()))?;
-            let _ = host
-                .deliver_signal(
-                    step_id,
-                    SignalKey::new(format!("mail:{}", entry.message_id)),
-                    entry.message_id.clone(),
-                    Some(&payload_bytes),
-                )
-                .await;
+            host.deliver_signal(
+                step_id,
+                SignalKey::new(format!("mail:{}", entry.message_id)),
+                entry.message_id.clone(),
+                Some(&payload_bytes),
+            )
+            .await?;
         }
 
         if let Some(member) = self.members.get_mut(recipient_id) {
@@ -1044,6 +1190,12 @@ impl TeamCoordinator {
             .members
             .get_mut(member_id)
             .ok_or_else(|| TeamError::UnknownMember(member_id.to_owned()))?;
+        if member.state != TeamMemberState::Running || !member.resident {
+            return Err(TeamError::InactiveMember {
+                member_id: member_id.to_owned(),
+                state: member.state,
+            });
+        }
         let Some(mut entry) = member.mailbox.pop_front() else {
             return Ok(None);
         };
@@ -1092,7 +1244,7 @@ impl TeamCoordinator {
             self.residency.remove(&member_id);
             if let Some(host) = &self.replay_host {
                 let step_id = StepId::new(format!("team_member:{member_id}"));
-                let _ = host.settle_or_drain(step_id, StepOutcome::Cancelled).await;
+                host.settle_or_drain(step_id, StepOutcome::Cancelled).await?;
             }
             teardown_order.push(member_id);
         }
@@ -1393,16 +1545,64 @@ mod tests {
         assert_eq!(second.body, "wake up");
 
         // Reload full coordinator from Layer 4A StateDocUpdated("team:team-lru") journal!
+        let expected_lru: Vec<String> = coord
+            .residency
+            .resident_ids()
+            .map(str::to_owned)
+            .collect();
         let rehydrated = TeamCoordinator::load_from_journal(team, host.clone())
             .await
             .unwrap()
             .expect("team state doc persisted in Layer 4A journal");
         assert_eq!(rehydrated.members.len(), 5);
         assert!(rehydrated.resident_count() <= 4);
+        assert_eq!(
+            rehydrated
+                .residency
+                .resident_ids()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+            expected_lru,
+            "load_from_journal must preserve V2Residency LRU order"
+        );
+        assert_eq!(rehydrated.entropy_counter, coord.entropy_counter);
 
-        // Verify StateDocUpdated("team:team-lru") exists in folded Layer 4A state.
+        // Verify Layer 4A StepFoldState actually resumed w1 back to Running (not stuck Parked!).
         let folded = host.fold_state().await.unwrap();
         assert!(folded.state_docs.contains_key("team:team-lru"));
+        assert_eq!(
+            folded.steps[&StepId::new("team_member:w1")].phase,
+            xai_grok_session_kernel::step_fold::StepPhase::Running
+        );
+        assert_eq!(
+            folded.steps[&StepId::new("team_member:w2")].phase,
+            xai_grok_session_kernel::step_fold::StepPhase::Parked
+        );
+
+        // Second park + reload cycle on w1 must succeed without SignalSingleUsePerStepKey collision.
+        coord.finish_member_turn("w1").unwrap();
+        coord.residency.touch("w3");
+        coord.residency.touch("w4");
+        coord.residency.touch("w5");
+        let evicted2 = coord.reload_parked_member("w2", None).await.unwrap();
+        assert_eq!(evicted2.as_deref(), Some("w1"));
+        assert_eq!(coord.member("w1").unwrap().park_epoch, 2);
+        let folded2 = host.fold_state().await.unwrap();
+        assert_eq!(
+            folded2.steps[&StepId::new("team_member:w1")].phase,
+            xai_grok_session_kernel::step_fold::StepPhase::Parked
+        );
+        assert_eq!(
+            folded2.steps[&StepId::new("team_member:w2")].phase,
+            xai_grok_session_kernel::step_fold::StepPhase::Running
+        );
+        coord.finish_member_turn("w2").unwrap();
+        let _ = coord.reload_parked_member("w1", None).await.unwrap();
+        let folded3 = host.fold_state().await.unwrap();
+        assert_eq!(
+            folded3.steps[&StepId::new("team_member:w1")].phase,
+            xai_grok_session_kernel::step_fold::StepPhase::Running
+        );
     }
 
     #[tokio::test]
@@ -1413,7 +1613,7 @@ mod tests {
             "root-session",
             TopologyMode::HubAndSpoke,
             DEFAULT_MAX_RESIDENT_WORKERS,
-            Some(host),
+            Some(host.clone()),
         );
         coord
             .spawn_member(SpawnTeamMemberRequest {
@@ -1477,6 +1677,20 @@ mod tests {
         assert_eq!(
             coord.member("lead").unwrap().state,
             TeamMemberState::TornDown
+        );
+        // Verify Layer 4A recorded parent_step_id linkage and settled both steps bottom-up.
+        let folded = host.fold_state().await.unwrap();
+        assert_eq!(
+            folded.steps[&StepId::new("team_member:leaf")].parent_step_id,
+            Some(StepId::new("team_member:lead"))
+        );
+        assert_eq!(
+            folded.steps[&StepId::new("team_member:leaf")].phase,
+            xai_grok_session_kernel::step_fold::StepPhase::Settled
+        );
+        assert_eq!(
+            folded.steps[&StepId::new("team_member:lead")].phase,
+            xai_grok_session_kernel::step_fold::StepPhase::Settled
         );
 
         // Post-teardown send is ExplicitlyRejected with zero silent loss.
@@ -1569,5 +1783,111 @@ mod tests {
                 limit: MAX_TEAM_MAILBOX_DEPTH,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn inactive_parked_or_draining_guards_prevent_illegal_send_spawn_consume_and_reload() {
+        let (_dir, _handle, host) = test_replay_host().await;
+        let mut coord = TeamCoordinator::new(
+            TeamId::new("team-guards").unwrap(),
+            "root",
+            TopologyMode::HubAndSpoke,
+            1,
+            Some(host),
+        );
+        coord
+            .spawn_member(SpawnTeamMemberRequest {
+                member_id: "w1".into(),
+                task_name: "w1".into(),
+                parent_id: "root".into(),
+                role: "worker".into(),
+                capability_mode: SubagentCapabilityMode::All,
+            })
+            .await
+            .unwrap();
+        coord.finish_member_turn("w1").unwrap();
+        // Spawning w2 evicts w1 to IdleParked.
+        let evicted = coord
+            .spawn_member(SpawnTeamMemberRequest {
+                member_id: "w2".into(),
+                task_name: "w2".into(),
+                parent_id: "root".into(),
+                role: "worker".into(),
+                capability_mode: SubagentCapabilityMode::All,
+            })
+            .await
+            .unwrap();
+        assert_eq!(evicted.as_deref(), Some("w1"));
+
+        // IdleParked worker cannot send messages, spawn children, or consume mail before reload.
+        assert!(matches!(
+            coord
+                .send_message(
+                    "w1",
+                    "root",
+                    "team-guards",
+                    "from parked",
+                    AgentMailboxMessageKind::NativeMessage,
+                    AmbientDeliveryMode::Notify,
+                    1,
+                )
+                .await,
+            Err(TeamError::InactiveMember {
+                state: TeamMemberState::IdleParked,
+                ..
+            })
+        ));
+        assert!(matches!(
+            coord
+                .spawn_member(SpawnTeamMemberRequest {
+                    member_id: "child".into(),
+                    task_name: "child".into(),
+                    parent_id: "w1".into(),
+                    role: "worker".into(),
+                    capability_mode: SubagentCapabilityMode::ReadOnly,
+                })
+                .await,
+            Err(TeamError::InactiveMember {
+                state: TeamMemberState::IdleParked,
+                ..
+            })
+        ));
+        assert!(matches!(
+            coord.consume_next_message("w1").await,
+            Err(TeamError::InactiveMember {
+                state: TeamMemberState::IdleParked,
+                ..
+            })
+        ));
+
+        // Root draining rejects cold-reloading a parked worker.
+        coord.finish_member_turn("w2").unwrap();
+        coord.start_drain("root").unwrap();
+        assert!(matches!(
+            coord.reload_parked_member("w1", None).await,
+            Err(TeamError::ParentDraining(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn team_state_doc_queue_serializes_rapid_saves_into_monotonic_fifo_revisions() {
+        let (_dir, _handle, host) = test_replay_host().await;
+        let queue = TeamStateDocQueue::spawn(
+            "team:rapid-test".to_owned(),
+            host.clone(),
+            &tokio::runtime::Handle::current(),
+        );
+        for rev in 1u64..=12 {
+            let payload = format!(r#"{{"version":{rev}}}"#).into_bytes();
+            queue.enqueue(payload).expect("queue open");
+        }
+        queue.flush().await;
+        let (final_rev, final_bytes) = host
+            .read_state_doc("team:rapid-test")
+            .await
+            .unwrap()
+            .expect("state doc persisted");
+        assert_eq!(final_rev, 12);
+        assert_eq!(final_bytes, br#"{"version":12}"#);
     }
 }
