@@ -642,7 +642,9 @@ impl Journal {
                 let prior = xai_grok_sampling_types::ReplayPlan::capture(&source).watermark();
                 let current =
                     xai_grok_sampling_types::ReplayPlan::capture(&commit.items).watermark();
-                if prior.checked_add(1) != Some(overlay.prefix_binding)
+                // System and memory rewrites advance the live prefix without
+                // rewriting canonical rows. Shake must advance past both.
+                if overlay.prefix_binding <= prior
                     || overlay.prefix_binding != current
                     || source.len() != commit.items.len()
                 {

@@ -1123,12 +1123,35 @@ impl SessionActor {
             xai_chat_state::estimate_tool_specs_tokens(&tool_surface.tools);
         let tokens_after = xai_chat_state::estimate_conversation_tokens(&pin.items)
             .saturating_add(compaction_tool_tokens);
-        if shaken
-            && tokens_after < context_window
+        #[cfg(test)]
+        let sampling_config = self.reconstruct_full_config_from_binding(&binding).await;
+        #[cfg(test)]
+        binding_tests::record_reconstruction(&sampling_config);
+        let sampling_client = self
+            .prepare_chat_completion_from_binding(&mut binding, false)
+            .await?;
+        let below_target = |tokens| {
+            tokens < context_window
+                && !xai_token_estimation::exceeds_threshold(
+                    tokens,
+                    context_window,
+                    self.compaction.threshold_percent.get(),
+                )
+        };
+        if auto_trigger
+            && shaken
+            && below_target(tokens_after)
+            && below_target(self.chat_state_handle.get_estimated_total_tokens().await)
             && self
-                .check_compacted_prefix(&pin.items, &binding.config, &tool_surface, None)
+                .check_compacted_prefix(
+                    &pin.items,
+                    &binding.config,
+                    &tool_surface,
+                    Some(&sampling_client),
+                )
                 .is_ok()
         {
+            pin.check(self).await?;
             compaction.complete(
                 xai_grok_telemetry::events::CompactionCompleteStats {
                     tokens_after,
@@ -1186,13 +1209,6 @@ impl SessionActor {
         };
 
         let pre_compaction_ms = assembly_start.elapsed().as_millis() as u64;
-        #[cfg(test)]
-        let sampling_config = self.reconstruct_full_config_from_binding(&binding).await;
-        #[cfg(test)]
-        binding_tests::record_reconstruction(&sampling_config);
-        let sampling_client = self
-            .prepare_chat_completion_from_binding(&mut binding, false)
-            .await?;
         #[cfg(test)]
         let compaction_token_input = serde_json::to_value(&tool_surface.tools).unwrap();
         #[cfg(test)]

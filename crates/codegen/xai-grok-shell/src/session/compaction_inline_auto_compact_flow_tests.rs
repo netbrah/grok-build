@@ -3063,7 +3063,10 @@ async fn shake_commits_with_no_request_and_keeps_canonical_bytes_on_replay() {
                     .await
             );
             let previous = crate::session::SessionTranscriptReader::open(&dir).unwrap();
-            actor.run_compact().await.unwrap();
+            actor
+                .run_prefire_pinned(actor.pin_compaction().await)
+                .await
+                .unwrap();
             assert!(server.requests().is_empty());
             let reader = crate::session::SessionTranscriptReader::open(&dir).unwrap();
             assert_ne!(previous.accepted_cut(), reader.accepted_cut());
@@ -3080,5 +3083,110 @@ async fn shake_commits_with_no_request_and_keeps_canonical_bytes_on_replay() {
                     .any(|(name, _)| name.starts_with("compaction_checkpoints/"))
             );
         })
+        .await;
+}
+
+async fn compact_after_shake(rewrites: u64, auto: bool, over_threshold: bool) {
+    use xai_grok_sampling_types::ReplayPlan;
+    let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+    let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+    let mut actor = create_test_actor(0, 200_000, 85, gateway_tx, persistence_tx).await;
+    let (_root, _store, chat, dir) =
+        crate::session::persistence::store_actor::tests::test_store().await;
+    chat.update_sampling_config(actor.chat_state_handle.get_sampling_config().await.unwrap());
+    actor.chat_state_handle = chat;
+    let actor = Arc::new(actor);
+    let server =
+        route_compaction_to_mock_server(&actor, "Summary of prior work. ".repeat(30)).await;
+    let mut call = ConversationItem::assistant("read");
+    if let ConversationItem::Assistant(a) = &mut call {
+        a.tool_calls.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "old", "name": "read", "arguments": "{}"
+            }))
+            .unwrap(),
+        );
+    }
+    let mut items = vec![
+        ConversationItem::system("original"),
+        ConversationItem::user("inspect"),
+        call,
+        ConversationItem::tool_result("old", "x".repeat(2048)),
+    ];
+    for i in 0..8 {
+        items.push(ConversationItem::user(format!("request {i}")));
+        items.push(ConversationItem::assistant("details ".repeat(2000)));
+    }
+    items.push(ConversationItem::user("last turn"));
+    let chat = &actor.chat_state_handle;
+    assert!(chat.replace_conversation_guarded_acked(items).await);
+    for i in 0..rewrites {
+        assert_eq!(
+            chat.replace_system_head_guarded(&format!("replacement {i}"))
+                .await,
+            Some(true)
+        );
+    }
+    let disk = crate::session::SessionTranscriptReader::open(&dir).unwrap();
+    assert_eq!(
+        ReplayPlan::capture(&disk.chat_history().unwrap()).watermark(),
+        0
+    );
+    let (_, history) = actor.capture_turn_history().await.unwrap();
+    assert_eq!(ReplayPlan::capture(&history).watermark(), rewrites);
+    if over_threshold {
+        let mut config = chat.get_sampling_config().await.unwrap();
+        let tokens = xai_chat_state::estimate_conversation_tokens(&history);
+        config.context_window = std::num::NonZeroU64::new(tokens * 100 / 90).unwrap();
+        chat.update_sampling_config(config);
+    }
+    if auto {
+        actor
+            .run_prefire_pinned(actor.pin_compaction().await)
+            .await
+            .unwrap();
+    } else {
+        actor.run_compact().await.unwrap();
+    }
+    let reader = crate::session::SessionTranscriptReader::open(&dir).unwrap();
+    let replay = reader.chat_history().unwrap();
+    if auto && !over_threshold {
+        assert!(server.requests().is_empty());
+        assert_eq!(ReplayPlan::capture(&replay).watermark(), rewrites + 1);
+        assert_eq!(at(&replay, 3).text_content().len(), 2048);
+    } else {
+        assert!(!server.requests().is_empty(), "shake skipped summarization");
+        assert_eq!(actor.compaction.count.load(Relaxed), 1);
+        assert!(
+            replay
+                .iter()
+                .any(|item| item.text_content().contains("Summary of prior work."))
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shake_after_one_and_two_system_rewrites_on_manual_and_auto_compaction() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for rewrites in [1, 2] {
+                compact_after_shake(rewrites, false, false).await;
+                compact_after_shake(rewrites, true, false).await;
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn manual_compaction_summarizes_even_when_shake_fits() {
+    tokio::task::LocalSet::new()
+        .run_until(compact_after_shake(0, false, false))
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auto_compaction_summarizes_when_shake_stays_above_85_percent() {
+    tokio::task::LocalSet::new()
+        .run_until(compact_after_shake(0, true, true))
         .await;
 }
