@@ -215,33 +215,241 @@ impl TxBatch {
 
 pub type Blake3Hash = [u8; 32];
 
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StepId(pub String);
+
+impl StepId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<&str> for StepId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl From<String> for StepId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl AsRef<str> for StepId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for StepId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AttemptId(pub u64);
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SignalKey(pub String);
+
+impl SignalKey {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<&str> for SignalKey {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl From<String> for SignalKey {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl AsRef<str> for SignalKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SignalKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayPolicy {
+    #[default]
+    Never,
+    Safe,
+}
+
+/// Double-keyed replayability: a step is replay-safe only when both the tool contract
+/// and the caller explicitly agree.
+pub const fn resolve_replay_policy(
+    tool_allows_safe: bool,
+    caller_requests_safe: bool,
+) -> ReplayPolicy {
+    if tool_allows_safe && caller_requests_safe {
+        ReplayPolicy::Safe
+    } else {
+        ReplayPolicy::Never
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetLease {
+    pub lease_id: String,
+    pub agent_spawn_grant: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitPolicy {
+    AllSettled,
+    FailFast,
+    Any,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitInterruptCause {
+    HumanInterjection,
+    ParentInterject,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum WakeReason {
+    TimerElapsed,
+    Signal {
+        key: SignalKey,
+        delivery_id: String,
+    },
+    HumanResponse {
+        interaction_id: String,
+    },
+    ChildSettled {
+        child_step_id: StepId,
+    },
+    Interrupted {
+        cause: WaitInterruptCause,
+    },
+    QuotaRestored,
+    WorkflowResumed,
+}
+
+/// Domain-separated root lane key for a workflow run.
+pub fn workflow_root_lane_key(workflow_run_id: &str) -> Blake3Hash {
+    blake3::derive_key("session-v2 workflow-root", workflow_run_id.as_bytes())
+}
+
+/// Domain-separated chained lane key for a `WorkflowHostCall` step.
+pub fn workflow_lane_key(
+    previous_lane_key: Blake3Hash,
+    workflow_seq: u64,
+    call_kind: &str,
+    request_hash: Blake3Hash,
+) -> Blake3Hash {
+    let mut hasher = blake3::Hasher::new_derive_key("session-v2 WorkflowHostCall");
+    hasher.update(&previous_lane_key);
+    hasher.update(&workflow_seq.to_le_bytes());
+    hasher.update(&request_hash);
+    hasher.update(call_kind.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum StepEffect {
+    HostTool {
+        call_id: String,
+        tool_name: String,
+    },
+    CustomCodeModeTool {
+        call_id: String,
+        tool_name: String,
+    },
+    NestedToolCall {
+        parent_step: StepId,
+        key: String,
+        tool_name: String,
+    },
+    SubagentInvocation {
+        child_session_id: String,
+        detached: bool,
+    },
     WorkflowHostCall {
+        workflow_run_id: String,
         workflow_seq: u64,
         call_kind: String,
+        request_hash: Blake3Hash,
         lane_key: Blake3Hash,
+    },
+    CompactionJob {
+        compaction_id: String,
     },
 }
 
 impl StepEffect {
     /// Seed each lane with its own root, then pass its preceding key on each call.
     pub fn workflow_host_call(
+        workflow_run_id: String,
         previous_lane_key: Blake3Hash,
         workflow_seq: u64,
         call_kind: String,
         request_hash: Blake3Hash,
     ) -> Self {
-        let mut hasher = blake3::Hasher::new_derive_key("session-v2 WorkflowHostCall");
-        hasher.update(&previous_lane_key);
-        hasher.update(&workflow_seq.to_le_bytes());
-        hasher.update(&request_hash);
-        hasher.update(call_kind.as_bytes());
+        let lane_key = workflow_lane_key(previous_lane_key, workflow_seq, &call_kind, request_hash);
         Self::WorkflowHostCall {
+            workflow_run_id,
             workflow_seq,
             call_kind,
-            lane_key: *hasher.finalize().as_bytes(),
+            request_hash,
+            lane_key,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            Self::HostTool { call_id, tool_name }
+            | Self::CustomCodeModeTool { call_id, tool_name } => {
+                !call_id.is_empty() && !tool_name.is_empty()
+            }
+            Self::NestedToolCall {
+                parent_step,
+                key,
+                tool_name,
+            } => !parent_step.is_empty() && !key.is_empty() && !tool_name.is_empty(),
+            Self::SubagentInvocation {
+                child_session_id, ..
+            } => !child_session_id.is_empty(),
+            Self::WorkflowHostCall {
+                workflow_run_id,
+                call_kind,
+                ..
+            } => !workflow_run_id.is_empty() && !call_kind.is_empty(),
+            Self::CompactionJob { compaction_id } => !compaction_id.is_empty(),
         }
     }
 }
@@ -249,8 +457,13 @@ impl StepEffect {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum StepOutcome {
-    Succeeded,
+    Succeeded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Payload>,
+    },
     Failed {
+        code: String,
+        message: String,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -258,7 +471,29 @@ pub enum StepOutcome {
         )]
         structured_error: Option<serde_json::Value>,
     },
+    Interrupted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial_blob: Option<Blake3Hash>,
+        attempts: u8,
+    },
+    RestartLimitExceeded {
+        crash_restarts: u8,
+    },
+    Denied {
+        reason: String,
+    },
     Cancelled,
+}
+
+impl StepOutcome {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Succeeded { result } => result.as_ref().is_none_or(Payload::valid),
+            Self::Failed { code, .. } => !code.is_empty(),
+            Self::Denied { reason } => !reason.is_empty(),
+            Self::Interrupted { .. } | Self::RestartLimitExceeded { .. } | Self::Cancelled => true,
+        }
+    }
 }
 
 // A missing error and a recorded JSON null must round-trip separately.
@@ -282,8 +517,47 @@ pub enum PendingKind {
 pub enum ParkReason {
     HumanInteraction {
         kind: PendingKind,
+        interaction_id: String,
+        call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook_name: Option<String>,
         prompt_payload_blob: Blake3Hash,
     },
+    ClientTool {
+        call_id: String,
+        tool_name: String,
+    },
+    SubagentWait {
+        child_session_id: String,
+    },
+    ChildSteps {
+        wait_on: Vec<StepId>,
+        policy: WaitPolicy,
+    },
+    Timer,
+    QuotaReset,
+    ExternalSignal,
+    WorkflowPause {
+        pause_kind: String,
+        message: String,
+    },
+}
+
+impl ParkReason {
+    fn valid(&self) -> bool {
+        match self {
+            Self::HumanInteraction {
+                interaction_id,
+                call_id,
+                ..
+            } => !interaction_id.is_empty() && !call_id.is_empty(),
+            Self::ClientTool { call_id, tool_name } => !call_id.is_empty() && !tool_name.is_empty(),
+            Self::SubagentWait { child_session_id } => !child_session_id.is_empty(),
+            Self::ChildSteps { wait_on, .. } => wait_on.iter().all(|id| !id.is_empty()),
+            Self::WorkflowPause { pause_kind, .. } => !pause_kind.is_empty(),
+            Self::Timer | Self::QuotaReset | Self::ExternalSignal => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -304,18 +578,80 @@ pub enum JournalEntryKind {
     ShakeOverlayCommitted(ShakeOverlayCommitted),
     ReplayOverlayCommitted(ReplayOverlay),
     RejectedSignature(RejectedSignature),
-    // Reserved Layer 4A tags.
-    StepIntended { effect: StepEffect },
-    StepAttemptStarted,
-    StepProgressCheckpointed,
-    StepOutputRecorded,
-    StepParked { reason: ParkReason },
-    SignalDelivered,
-    StepResumed,
-    StepCancelRequested,
-    StepDraining,
-    StepSettled { outcome: StepOutcome },
-    StateDocUpdated,
+    // Layer 4A durable step execution records.
+    StepIntended {
+        step_id: StepId,
+        turn_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_step_id: Option<StepId>,
+        detached: bool,
+        effect: StepEffect,
+        replay: ReplayPolicy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget_lease: Option<BudgetLease>,
+        args: Payload,
+    },
+    StepAttemptStarted {
+        step_id: StepId,
+        attempt_id: AttemptId,
+        attempt_no: u32,
+    },
+    StepProgressCheckpointed {
+        step_id: StepId,
+        attempt_id: AttemptId,
+        checkpoint_blob: Blake3Hash,
+    },
+    StepOutputRecorded {
+        step_id: StepId,
+        ordinal: u32,
+        output: Payload,
+    },
+    StepParked {
+        step_id: StepId,
+        reason: ParkReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_at_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        signal_keys: Vec<SignalKey>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_blob: Option<Blake3Hash>,
+    },
+    SignalDelivered {
+        target_step_id: StepId,
+        key: SignalKey,
+        delivery_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<Payload>,
+    },
+    StepResumed {
+        step_id: StepId,
+        wake: WakeReason,
+    },
+    StepCancelRequested {
+        step_id: StepId,
+        reason: String,
+    },
+    StepDraining {
+        step_id: StepId,
+        pending_outcome: StepOutcome,
+    },
+    StepSettled {
+        step_id: StepId,
+        outcome: StepOutcome,
+    },
+    StateDocUpdated {
+        doc_key: String,
+        revision: u64,
+        payload: Payload,
+    },
+}
+
+/// Only signals and cancel requests may bypass strict in-band ordering.
+pub const fn entry_allows_out_of_band(entry: &JournalEntryKind) -> bool {
+    matches!(
+        entry,
+        JournalEntryKind::SignalDelivered { .. } | JournalEntryKind::StepCancelRequested { .. }
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -395,12 +731,7 @@ impl Frame {
         if body.r#gen == 0 || body.seq == 0 {
             return Err(FrameError::CorruptFrame);
         }
-        if body.class == FrameClass::OutOfBand
-            && !matches!(
-                body.entry,
-                JournalEntryKind::SignalDelivered | JournalEntryKind::StepCancelRequested
-            )
-        {
+        if body.class == FrameClass::OutOfBand && !entry_allows_out_of_band(&body.entry) {
             return Err(FrameError::CorruptFrame);
         }
         let standalone = matches!(body.entry, JournalEntryKind::Standalone);
@@ -433,6 +764,100 @@ impl Frame {
             }
             JournalEntryKind::CompactionCommitted(c) => {
                 c.validate_shape().map_err(|_| FrameError::CorruptFrame)?
+            }
+            JournalEntryKind::StepIntended {
+                step_id,
+                parent_step_id,
+                detached,
+                effect,
+                budget_lease,
+                args,
+                ..
+            } if step_id.is_empty()
+                || parent_step_id.as_ref().is_some_and(StepId::is_empty)
+                || (*detached && parent_step_id.is_none())
+                || !effect.valid()
+                || budget_lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.lease_id.is_empty())
+                || !args.valid() =>
+            {
+                return Err(FrameError::CorruptFrame);
+            }
+            JournalEntryKind::StepAttemptStarted {
+                step_id,
+                attempt_no,
+                ..
+            } if step_id.is_empty() || *attempt_no == 0 => {
+                return Err(FrameError::CorruptFrame);
+            }
+            JournalEntryKind::StepProgressCheckpointed { step_id, .. } if step_id.is_empty() => {
+                return Err(FrameError::CorruptFrame);
+            }
+            JournalEntryKind::StepOutputRecorded {
+                step_id, output, ..
+            } if step_id.is_empty() || !output.valid() => {
+                return Err(FrameError::CorruptFrame);
+            }
+            JournalEntryKind::StepParked {
+                step_id,
+                reason,
+                signal_keys,
+                ..
+            } if step_id.is_empty()
+                || !reason.valid()
+                || signal_keys.iter().any(SignalKey::is_empty) =>
+            {
+                return Err(FrameError::CorruptFrame);
+            }
+            JournalEntryKind::SignalDelivered {
+                target_step_id,
+                key,
+                delivery_id,
+                payload,
+            } if target_step_id.is_empty()
+                || key.is_empty()
+                || delivery_id.is_empty()
+                || payload.as_ref().is_some_and(|p| !p.valid()) =>
+            {
+                return Err(FrameError::CorruptFrame);
+            }
+            JournalEntryKind::StepResumed { step_id, wake }
+                if step_id.is_empty()
+                    || match wake {
+                        WakeReason::Signal { key, delivery_id } => {
+                            key.is_empty() || delivery_id.is_empty()
+                        }
+                        WakeReason::HumanResponse { interaction_id } => interaction_id.is_empty(),
+                        WakeReason::ChildSettled { child_step_id } => child_step_id.is_empty(),
+                        WakeReason::TimerElapsed
+                        | WakeReason::Interrupted { .. }
+                        | WakeReason::QuotaRestored
+                        | WakeReason::WorkflowResumed => false,
+                    } =>
+            {
+                return Err(FrameError::CorruptFrame);
+            }
+            JournalEntryKind::StepCancelRequested { step_id, .. } if step_id.is_empty() => {
+                return Err(FrameError::CorruptFrame);
+            }
+            JournalEntryKind::StepDraining {
+                step_id,
+                pending_outcome,
+            } if step_id.is_empty() || !pending_outcome.valid() => {
+                return Err(FrameError::CorruptFrame);
+            }
+            JournalEntryKind::StepSettled { step_id, outcome }
+                if step_id.is_empty() || !outcome.valid() =>
+            {
+                return Err(FrameError::CorruptFrame);
+            }
+            JournalEntryKind::StateDocUpdated {
+                doc_key,
+                revision,
+                payload,
+            } if doc_key.is_empty() || *revision == 0 || !payload.valid() => {
+                return Err(FrameError::CorruptFrame);
             }
             _ => {}
         }
@@ -626,10 +1051,12 @@ mod tests {
     #[test]
     fn workflow_keys_bind_the_previous_lane_call_and_request() {
         let call = |previous, seq, kind: &str, request| {
-            StepEffect::workflow_host_call(previous, seq, kind.into(), request)
+            StepEffect::workflow_host_call("wf-1".into(), previous, seq, kind.into(), request)
         };
         let first = call([1; 32], 0, "read", [2; 32]);
-        let StepEffect::WorkflowHostCall { lane_key, .. } = first;
+        let StepEffect::WorkflowHostCall { lane_key, .. } = first else {
+            panic!("expected WorkflowHostCall");
+        };
         assert_eq!(first, call([1; 32], 0, "read", [2; 32]));
         for other in [
             call(lane_key, 0, "read", [2; 32]),
@@ -637,17 +1064,36 @@ mod tests {
             call([1; 32], 0, "write", [2; 32]),
             call([1; 32], 0, "read", [3; 32]),
         ] {
-            let StepEffect::WorkflowHostCall { lane_key: key, .. } = other;
+            let StepEffect::WorkflowHostCall { lane_key: key, .. } = other else {
+                panic!("expected WorkflowHostCall");
+            };
             assert_ne!(key, lane_key);
         }
-        round_trip(StepIntended { effect: first });
+        round_trip(StepIntended {
+            step_id: StepId::from("s1"),
+            turn_id: 1,
+            parent_step_id: None,
+            detached: false,
+            effect: first,
+            replay: resolve_replay_policy(false, true),
+            budget_lease: Some(BudgetLease {
+                lease_id: "l1".into(),
+                agent_spawn_grant: 1,
+            }),
+            args: Payload::new(b"{}"),
+        });
         for structured_error in [
             None,
             Some(serde_json::Value::Null),
             Some(serde_json::json!({"__xai_workflow_host_error": "quota exceeded"})),
         ] {
             round_trip(StepSettled {
-                outcome: StepOutcome::Failed { structured_error },
+                step_id: StepId::from("s1"),
+                outcome: StepOutcome::Failed {
+                    code: "host_error".into(),
+                    message: "failed".into(),
+                    structured_error,
+                },
             });
         }
     }
@@ -658,10 +1104,19 @@ mod tests {
         for kind in [Permission, Question, PlanApproval, McpElicitation] {
             let reason = ParkReason::HumanInteraction {
                 kind,
+                interaction_id: "i-1".into(),
+                call_id: "c-1".into(),
+                hook_name: None,
                 prompt_payload_blob: *blake3::hash(b"prompt").as_bytes(),
             };
             let mut value = serde_json::to_value(&reason).unwrap();
-            round_trip(StepParked { reason });
+            round_trip(StepParked {
+                step_id: StepId::from("s1"),
+                reason,
+                wake_at_ms: None,
+                signal_keys: Vec::new(),
+                checkpoint_blob: None,
+            });
             let fields = value["HumanInteraction"].as_object_mut().unwrap();
             fields.remove("prompt_payload_blob");
             assert!(serde_json::from_value::<ParkReason>(value.clone()).is_err());
@@ -674,20 +1129,74 @@ mod tests {
 
     #[test]
     fn only_signals_and_cancel_requests_may_bypass_in_band_ordering() {
-        for event in [SignalDelivered, StepCancelRequested] {
+        for event in [
+            SignalDelivered {
+                target_step_id: StepId::from("s1"),
+                key: SignalKey::from("k1"),
+                delivery_id: "d1".into(),
+                payload: None,
+            },
+            StepCancelRequested {
+                step_id: StepId::from("s1"),
+                reason: "user".into(),
+            },
+        ] {
             let frame = Frame::with_class(1, 2, FrameClass::OutOfBand, event).unwrap();
             assert_eq!(Frame::decode(frame.encode()).unwrap(), frame);
         }
         for driver in [
-            StepAttemptStarted,
-            StepProgressCheckpointed,
-            StepOutputRecorded,
-            StepResumed,
-            StepDraining,
-            StepSettled {
-                outcome: StepOutcome::Succeeded,
+            StepIntended {
+                step_id: StepId::from("s1"),
+                turn_id: 1,
+                parent_step_id: None,
+                detached: false,
+                effect: StepEffect::HostTool {
+                    call_id: "c1".into(),
+                    tool_name: "read".into(),
+                },
+                replay: ReplayPolicy::Never,
+                budget_lease: None,
+                args: Payload::new(b"{}"),
             },
-            StateDocUpdated,
+            StepAttemptStarted {
+                step_id: StepId::from("s1"),
+                attempt_id: AttemptId(1),
+                attempt_no: 1,
+            },
+            StepProgressCheckpointed {
+                step_id: StepId::from("s1"),
+                attempt_id: AttemptId(1),
+                checkpoint_blob: [1; 32],
+            },
+            StepOutputRecorded {
+                step_id: StepId::from("s1"),
+                ordinal: 0,
+                output: Payload::new(b"out"),
+            },
+            StepParked {
+                step_id: StepId::from("s1"),
+                reason: ParkReason::Timer,
+                wake_at_ms: Some(1000),
+                signal_keys: Vec::new(),
+                checkpoint_blob: None,
+            },
+            StepResumed {
+                step_id: StepId::from("s1"),
+                wake: WakeReason::TimerElapsed,
+            },
+            StepDraining {
+                step_id: StepId::from("s1"),
+                pending_outcome: StepOutcome::Cancelled,
+            },
+            StepSettled {
+                step_id: StepId::from("s1"),
+                outcome: StepOutcome::Succeeded { result: None },
+            },
+            StateDocUpdated {
+                doc_key: "plan".into(),
+                revision: 1,
+                payload: Payload::new(b"{}"),
+            },
         ] {
             let mut body = Frame::new(1, 2, driver.clone()).unwrap().body;
             body.class = FrameClass::OutOfBand;
@@ -828,7 +1337,12 @@ mod tests {
         );
         let mut body = disk[4].body.clone();
         body.class = FrameClass::OutOfBand;
-        body.entry = SignalDelivered;
+        body.entry = SignalDelivered {
+            target_step_id: StepId::from("s1"),
+            key: SignalKey::from("k1"),
+            delivery_id: "d1".into(),
+            payload: None,
+        };
         assert_eq!(Frame::build(body), Err(FrameError::CorruptFrame));
     }
 

@@ -56,7 +56,12 @@ fn check_handovers(steps: &[u8]) {
                     generation,
                     seq,
                     FrameClass::OutOfBand,
-                    JournalEntryKind::SignalDelivered,
+                    JournalEntryKind::SignalDelivered {
+                        target_step_id: xai_grok_session_kernel::frame::StepId::from("s1"),
+                        key: xai_grok_session_kernel::frame::SignalKey::from("k1"),
+                        delivery_id: "d1".into(),
+                        payload: None,
+                    },
                 )
                 .unwrap(),
             );

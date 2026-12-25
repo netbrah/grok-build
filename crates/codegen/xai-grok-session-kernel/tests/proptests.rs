@@ -10,11 +10,17 @@ use xai_grok_session_kernel::{
         CanonicalBlock, NativeKind, ReplayOverlay, RetryContext, RetryTerminal,
         SKIP_THOUGHT_SIGNATURE_VALIDATOR, begin_retry, project,
     },
-    frame::{Frame, FrameError, INLINE_LIMIT, JournalEntryKind, Payload, TurnBinding, TxBatch},
+    frame::{
+        AttemptId, BudgetLease, Frame, FrameClass, FrameError, INLINE_LIMIT, JournalEntryKind,
+        LeaseAcquired, ParkReason, Payload, PendingKind, ReplayPolicy, SignalKey, StepEffect,
+        StepId, StepOutcome, TurnBinding, TxBatch, WakeReason, resolve_replay_policy,
+        workflow_root_lane_key,
+    },
     pairing::{
         CompletedPair, DeferredToolsLoaded, FileEditToolProfile, PatchMode, ToolCallIdFormat,
         project_pairs,
     },
+    step_fold::{LeaseStatus, StepFoldError, StepFoldState, StepPhase, apply_step_frame},
 };
 
 proptest! {
@@ -224,6 +230,341 @@ proptest! {
             history.push(CanonicalBlock::Text(suffix.clone()));
             let extended = project(&history, &target, &edits, &overlay);
             prop_assert_eq!(&extended[..prefix.len()], &prefix[..]);
+        }
+    }
+
+    #[test]
+    fn step_fold_invariants_proptest(
+        tool_safe in any::<bool>(),
+        caller_safe in any::<bool>(),
+        has_lease in any::<bool>(),
+        detached_child in any::<bool>(),
+        max_crash_restarts in 0u8..=3u8,
+        ops in prop::collection::vec(0u8..12u8, 1..24),
+    ) {
+        let mut state = StepFoldState::default();
+        let mut generation = 1u64;
+        let mut seq = 1u64;
+        let mut next_seq = || {
+            let s = seq;
+            seq += 1;
+            s
+        };
+        let lease = Frame::new(
+            generation,
+            next_seq(),
+            JournalEntryKind::LeaseAcquired(LeaseAcquired {
+                writer_uuid: [1; 16],
+                prev_cut: None,
+            }),
+        )
+        .unwrap();
+        apply_step_frame(&mut state, &lease, max_crash_restarts).unwrap();
+
+        let replay = resolve_replay_policy(tool_safe, caller_safe);
+        prop_assert_eq!(replay == ReplayPolicy::Safe, tool_safe && caller_safe);
+
+        let root_key = workflow_root_lane_key("wf-prop");
+        let req0 = *blake3::hash(b"prop-req-0").as_bytes();
+        let parent_intend = Frame::new(
+            generation,
+            next_seq(),
+            JournalEntryKind::StepIntended {
+                step_id: StepId::from("p"),
+                turn_id: 1,
+                parent_step_id: None,
+                detached: false,
+                effect: StepEffect::workflow_host_call(
+                    "wf-prop".into(),
+                    root_key,
+                    0,
+                    "ask".into(),
+                    req0,
+                ),
+                replay,
+                budget_lease: has_lease.then(|| BudgetLease {
+                    lease_id: "l-prop".into(),
+                    agent_spawn_grant: 1,
+                }),
+                args: Payload::new(b"{}"),
+            },
+        )
+        .unwrap();
+        apply_step_frame(&mut state, &parent_intend, max_crash_restarts).unwrap();
+
+        let mut first_parent_outcome: Option<StepOutcome> = None;
+        let mut signal_consumes = 0u32;
+        let mut doc_rev = 0u64;
+
+        for op in ops {
+            let p_id = StepId::from("p");
+            let c_id = StepId::from("c");
+            let p_phase = state.steps[&p_id].phase;
+            let p_attempts = state.steps[&p_id].attempts;
+            match op {
+                0 => {
+                    // Attempt start on parent.
+                    let attempt_no = p_attempts + 1;
+                    let f = Frame::new(
+                        generation,
+                        next_seq(),
+                        JournalEntryKind::StepAttemptStarted {
+                            step_id: p_id.clone(),
+                            attempt_id: AttemptId(u64::from(attempt_no)),
+                            attempt_no,
+                        },
+                    )
+                    .unwrap();
+                    let res = apply_step_frame(&mut state, &f, max_crash_restarts);
+                    if replay == ReplayPolicy::Never && p_attempts >= 1 {
+                        prop_assert!(res.is_err());
+                    }
+                }
+                1 => {
+                    // Checkpoint progress on parent.
+                    if let Some(aid) = state.steps[&p_id].active_attempt {
+                        let f = Frame::new(
+                            generation,
+                            next_seq(),
+                            JournalEntryKind::StepProgressCheckpointed {
+                                step_id: p_id.clone(),
+                                attempt_id: aid,
+                                checkpoint_blob: [9; 32],
+                            },
+                        )
+                        .unwrap();
+                        if apply_step_frame(&mut state, &f, max_crash_restarts).is_ok() {
+                            prop_assert_eq!(state.steps[&p_id].crash_restarts, 0);
+                        }
+                    }
+                }
+                2 => {
+                    // Park parent on HumanInteraction (valid digest).
+                    let f = Frame::new(
+                        generation,
+                        next_seq(),
+                        JournalEntryKind::StepParked {
+                            step_id: p_id.clone(),
+                            reason: ParkReason::HumanInteraction {
+                                kind: PendingKind::Permission,
+                                interaction_id: "i".into(),
+                                call_id: "c".into(),
+                                hook_name: None,
+                                prompt_payload_blob: *blake3::hash(b"ok").as_bytes(),
+                            },
+                            wake_at_ms: None,
+                            signal_keys: vec![SignalKey::from("k1")],
+                            checkpoint_blob: None,
+                        },
+                    )
+                    .unwrap();
+                    let _ = apply_step_frame(&mut state, &f, max_crash_restarts);
+                }
+                3 => {
+                    // Deliver signal out-of-band.
+                    let s = next_seq();
+                    let f = Frame::with_class(
+                        generation,
+                        s,
+                        FrameClass::OutOfBand,
+                        JournalEntryKind::SignalDelivered {
+                            target_step_id: p_id.clone(),
+                            key: SignalKey::from("k1"),
+                            delivery_id: format!("d-{s}"),
+                            payload: None,
+                        },
+                    )
+                    .unwrap();
+                    let _ = apply_step_frame(&mut state, &f, max_crash_restarts);
+                }
+                4 => {
+                    // Resume parent with signal.
+                    let f = Frame::new(
+                        generation,
+                        next_seq(),
+                        JournalEntryKind::StepResumed {
+                            step_id: p_id.clone(),
+                            wake: WakeReason::Signal {
+                                key: SignalKey::from("k1"),
+                                delivery_id: "d".into(),
+                            },
+                        },
+                    )
+                    .unwrap();
+                    if apply_step_frame(&mut state, &f, max_crash_restarts).is_ok() {
+                        signal_consumes += 1;
+                    }
+                }
+                5 => {
+                    // Spawn child under parent.
+                    let f = Frame::new(
+                        generation,
+                        next_seq(),
+                        JournalEntryKind::StepIntended {
+                            step_id: c_id.clone(),
+                            turn_id: 1,
+                            parent_step_id: Some(p_id.clone()),
+                            detached: detached_child,
+                            effect: StepEffect::HostTool {
+                                call_id: "cc".into(),
+                                tool_name: "sub".into(),
+                            },
+                            replay: ReplayPolicy::Never,
+                            budget_lease: None,
+                            args: Payload::new(b"{}"),
+                        },
+                    )
+                    .unwrap();
+                    let res = apply_step_frame(&mut state, &f, max_crash_restarts);
+                    if matches!(p_phase, StepPhase::Completing | StepPhase::Settled)
+                        || state.steps[&p_id].cancel_requested
+                    {
+                        prop_assert!(matches!(
+                            res,
+                            Err(StepFoldError::ParentDrainingOrSettled | StepFoldError::DuplicateStepId)
+                        ));
+                    }
+                }
+                6 => {
+                    // Cancel parent out-of-band.
+                    let f = Frame::with_class(
+                        generation,
+                        next_seq(),
+                        FrameClass::OutOfBand,
+                        JournalEntryKind::StepCancelRequested {
+                            step_id: p_id.clone(),
+                            reason: "stop".into(),
+                        },
+                    )
+                    .unwrap();
+                    let _ = apply_step_frame(&mut state, &f, max_crash_restarts);
+                }
+                7 => {
+                    // Settle child if present.
+                    if state.steps.contains_key(&c_id) {
+                        let f = Frame::new(
+                            generation,
+                            next_seq(),
+                            JournalEntryKind::StepSettled {
+                                step_id: c_id.clone(),
+                                outcome: StepOutcome::Succeeded { result: None },
+                            },
+                        )
+                        .unwrap();
+                        let _ = apply_step_frame(&mut state, &f, max_crash_restarts);
+                    }
+                }
+                8 => {
+                    // Attempt to settle parent.
+                    let live_child = state.has_live_non_detached_children(&p_id);
+                    let f = Frame::new(
+                        generation,
+                        next_seq(),
+                        JournalEntryKind::StepSettled {
+                            step_id: p_id.clone(),
+                            outcome: StepOutcome::Succeeded { result: None },
+                        },
+                    )
+                    .unwrap();
+                    let res = apply_step_frame(&mut state, &f, max_crash_restarts);
+                    if live_child && p_phase != StepPhase::Settled {
+                        prop_assert_eq!(res, Err(StepFoldError::UnsettledChildren));
+                    }
+                }
+                9 => {
+                    // Crash and recover to next generation.
+                    let was_parked = state.steps[&p_id].phase == StepPhase::Parked;
+                    let was_running_leased = state.steps[&p_id].phase == StepPhase::Running
+                        && state.steps[&p_id].lease_status == LeaseStatus::Active;
+                    generation += 1;
+                    let f = Frame::new(
+                        generation,
+                        next_seq(),
+                        JournalEntryKind::LeaseAcquired(LeaseAcquired {
+                            writer_uuid: [generation as u8; 16],
+                            prev_cut: None,
+                        }),
+                    )
+                    .unwrap();
+                    apply_step_frame(&mut state, &f, max_crash_restarts).unwrap();
+                    if was_parked {
+                        prop_assert_eq!(state.steps[&p_id].phase, StepPhase::Parked);
+                    }
+                    if was_running_leased {
+                        prop_assert_eq!(state.steps[&p_id].lease_status, LeaseStatus::Charged);
+                    }
+                }
+                10 => {
+                    // Monotonic StateDocUpdated.
+                    doc_rev += 1;
+                    let f = Frame::new(
+                        generation,
+                        next_seq(),
+                        JournalEntryKind::StateDocUpdated {
+                            doc_key: "plan".into(),
+                            revision: doc_rev,
+                            payload: Payload::new(b"v"),
+                        },
+                    )
+                    .unwrap();
+                    apply_step_frame(&mut state, &f, max_crash_restarts).unwrap();
+                    let bad = Frame::new(
+                        generation,
+                        next_seq(),
+                        JournalEntryKind::StateDocUpdated {
+                            doc_key: "plan".into(),
+                            revision: doc_rev,
+                            payload: Payload::new(b"dup"),
+                        },
+                    )
+                    .unwrap();
+                    prop_assert_eq!(
+                        apply_step_frame(&mut state, &bad, max_crash_restarts),
+                        Err(StepFoldError::StateDocRevisionRegression)
+                    );
+                }
+                _ => {
+                    // HumanInteraction park with zero blob is always rejected.
+                    let bad = Frame::new(
+                        generation,
+                        next_seq(),
+                        JournalEntryKind::StepParked {
+                            step_id: p_id.clone(),
+                            reason: ParkReason::HumanInteraction {
+                                kind: PendingKind::Question,
+                                interaction_id: "i".into(),
+                                call_id: "c".into(),
+                                hook_name: None,
+                                prompt_payload_blob: [0; 32],
+                            },
+                            wake_at_ms: None,
+                            signal_keys: Vec::new(),
+                            checkpoint_blob: None,
+                        },
+                    )
+                    .unwrap();
+                    prop_assert_eq!(
+                        apply_step_frame(&mut state, &bad, max_crash_restarts),
+                        Err(StepFoldError::MissingHumanInteractionPayload)
+                    );
+                }
+            }
+
+            // Global invariants after every step.
+            let p = &state.steps[&p_id];
+            if replay == ReplayPolicy::Never {
+                prop_assert!(p.attempts <= 1);
+            }
+            prop_assert!(p.crash_restarts <= max_crash_restarts);
+            prop_assert!(signal_consumes <= 1);
+            if p.phase == StepPhase::Settled {
+                prop_assert_ne!(p.lease_status, LeaseStatus::Active);
+                prop_assert!(!state.has_live_non_detached_children(&p_id));
+                match &first_parent_outcome {
+                    None => first_parent_outcome = p.outcome.clone(),
+                    Some(prev) => prop_assert_eq!(p.outcome.as_ref(), Some(prev)),
+                }
+            }
         }
     }
 }

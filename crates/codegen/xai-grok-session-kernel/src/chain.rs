@@ -559,7 +559,20 @@ mod tests {
             decode_segment(2, b"bad header"),
             Err(FrameError::CorruptFrame)
         );
-        for orphan in [second, Frame::new(2, 2, Entry::SignalDelivered).unwrap()] {
+        for orphan in [
+            second,
+            Frame::new(
+                2,
+                2,
+                Entry::SignalDelivered {
+                    target_step_id: crate::frame::StepId::from("s1"),
+                    key: crate::frame::SignalKey::from("k1"),
+                    delivery_id: "d1".into(),
+                    payload: None,
+                },
+            )
+            .unwrap(),
+        ] {
             assert_eq!(
                 fold(&[first.clone(), orphan, third.clone()]),
                 Err(ChainError::InvalidSeal)
@@ -569,8 +582,20 @@ mod tests {
 
     #[test]
     fn physical_cut_keeps_out_of_band_tail_and_discards_both_delayed_classes() {
-        let signal =
-            |seq| Frame::with_class(1, seq, FrameClass::OutOfBand, Entry::SignalDelivered).unwrap();
+        let signal = |seq| {
+            Frame::with_class(
+                1,
+                seq,
+                FrameClass::OutOfBand,
+                Entry::SignalDelivered {
+                    target_step_id: crate::frame::StepId::from("s1"),
+                    key: crate::frame::SignalKey::from("k1"),
+                    delivery_id: format!("d{seq}"),
+                    payload: None,
+                },
+            )
+            .unwrap()
+        };
         let mut disk = vec![lease(1, 1, None), batch(2, 1, 0), signal(3)];
         let cut = fold(&disk).unwrap().tail.unwrap();
         assert_eq!(

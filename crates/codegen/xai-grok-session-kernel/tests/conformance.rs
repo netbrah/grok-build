@@ -13,14 +13,17 @@ use xai_grok_session_kernel::{
     chain::fold,
     compaction::{self, Attempt, CompactionCommitted, Response, Snapshot, carry_cut},
     frame::{
-        BranchHeadMoved, CallRef, CasBlobRef, FactKind, Frame, FrameClass,
-        JournalEntryKind as Entry, LeaseAcquired, Operation, OperationFact, Payload, ToolCall,
-        ToolResult, TurnBinding, TxBatch, decode_segment,
+        AttemptId, BranchHeadMoved, BudgetLease, CallRef, CasBlobRef, FactKind, Frame, FrameClass,
+        JournalEntryKind as Entry, LeaseAcquired, Operation, OperationFact, ParkReason, Payload,
+        PendingKind, SignalKey, StepEffect, StepId, StepOutcome, ToolCall, ToolResult, TurnBinding,
+        TxBatch, WaitInterruptCause, WaitPolicy, WakeReason, decode_segment,
+        resolve_replay_policy, workflow_lane_key, workflow_root_lane_key,
     },
     pairing::{
         CompletedPair, DeferredToolsLoaded, FileEditToolProfile, PatchMode, ToolCallIdFormat,
         ToolCallIdNormalizer, project_pairs,
     },
+    step_fold::{LeaseStatus, StepFoldState, StepPhase, apply_step_frame},
 };
 
 fn check_trace(model: &str, events: &[Value], violation: Option<&str>) {
@@ -104,6 +107,8 @@ fn frame_body(entry: &Entry) -> Value {
         Entry::BranchHeadMoved(moved) => {
             json!({"kind":"BranchHeadMoved","leaf_entry_id":moved.entry_id})
         }
+        Entry::SignalDelivered { .. } => json!({"kind": "SignalDelivered"}),
+        Entry::StepCancelRequested { .. } => json!({"kind": "StepCancelRequested"}),
         _ => json!(entry),
     }
 }
@@ -186,7 +191,18 @@ fn journal_frames() -> Vec<Frame> {
             },
         )
         .unwrap(),
-        Frame::with_class(1, 3, FrameClass::OutOfBand, Entry::SignalDelivered).unwrap(),
+        Frame::with_class(
+            1,
+            3,
+            FrameClass::OutOfBand,
+            Entry::SignalDelivered {
+                target_step_id: StepId::from("s1"),
+                key: SignalKey::from("k1"),
+                delivery_id: "d1".into(),
+                payload: None,
+            },
+        )
+        .unwrap(),
     ];
     let torn = acquire(2, &disk);
     disk.extend(decode_segment(2, torn.encode().strip_suffix(b"\n").unwrap()).unwrap());
@@ -207,11 +223,35 @@ fn journal_frames() -> Vec<Frame> {
     );
     disk.push(Frame::new(4, 9, turn(2, "m2", "low", &[0])).unwrap());
     disk.push(Frame::new(4, 10, result(2, 0, false)).unwrap());
-    disk.push(Frame::with_class(4, 11, FrameClass::OutOfBand, Entry::StepCancelRequested).unwrap());
+    disk.push(
+        Frame::with_class(
+            4,
+            11,
+            FrameClass::OutOfBand,
+            Entry::StepCancelRequested {
+                step_id: StepId::from("s1"),
+                reason: "cancel".into(),
+            },
+        )
+        .unwrap(),
+    );
     disk.push(acquire(5, &disk));
     disk.push(acquire(6, &disk));
     disk.push(Frame::new(1, 4, turn(2, "late", "low", &[0])).unwrap());
-    disk.push(Frame::with_class(1, 5, FrameClass::OutOfBand, Entry::SignalDelivered).unwrap());
+    disk.push(
+        Frame::with_class(
+            1,
+            5,
+            FrameClass::OutOfBand,
+            Entry::SignalDelivered {
+                target_step_id: StepId::from("s1"),
+                key: SignalKey::from("k1"),
+                delivery_id: "d2".into(),
+                payload: None,
+            },
+        )
+        .unwrap(),
+    );
     disk
 }
 
@@ -661,4 +701,450 @@ fn tool_schema_pairing() {
         &events,
         Some("HistoricalForeignToolProfileReplaysCleanly"),
     );
+}
+
+fn phase_name(phase: StepPhase) -> &'static str {
+    match phase {
+        StepPhase::Intended => "Intended",
+        StepPhase::Running => "Running",
+        StepPhase::Parked => "Parked",
+        StepPhase::Completing => "Completing",
+        StepPhase::Settled => "Settled",
+    }
+}
+
+fn lease_name(status: LeaseStatus) -> &'static str {
+    match status {
+        LeaseStatus::None => "None",
+        LeaseStatus::Active => "Active",
+        LeaseStatus::Released => "Released",
+        LeaseStatus::Charged => "Charged",
+    }
+}
+
+fn outcome_name(outcome: Option<&StepOutcome>) -> Option<&'static str> {
+    outcome.map(|o| match o {
+        StepOutcome::Succeeded { .. } => "Succeeded",
+        StepOutcome::Failed { .. } => "Failed",
+        StepOutcome::Interrupted { .. } => "Interrupted",
+        StepOutcome::RestartLimitExceeded { .. } => "RestartLimitExceeded",
+        StepOutcome::Denied { .. } => "Denied",
+        StepOutcome::Cancelled => "Cancelled",
+    })
+}
+
+fn parse_outcome(name: &str) -> StepOutcome {
+    match name {
+        "Succeeded" => StepOutcome::Succeeded { result: None },
+        "Failed" => StepOutcome::Failed {
+            code: "err".into(),
+            message: "failed".into(),
+            structured_error: None,
+        },
+        "Interrupted" => StepOutcome::Interrupted {
+            partial_blob: None,
+            attempts: 1,
+        },
+        "RestartLimitExceeded" => StepOutcome::RestartLimitExceeded { crash_restarts: 2 },
+        "Denied" => StepOutcome::Denied {
+            reason: "denied".into(),
+        },
+        "Cancelled" => StepOutcome::Cancelled,
+        other => panic!("unknown outcome {other}"),
+    }
+}
+
+/// Replay a StepExecution JSON trace through the live Rust `step_fold` engine.
+/// Returns `Ok(())` iff Rust accepts every transition and matches every `recover` observation.
+fn replay_step_trace_in_rust(events: &[Value]) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    let mut state = StepFoldState::default();
+    let mut max_crash_restarts: u8 = 2;
+    let mut seq: u64 = 0;
+    let mut next_seq = || {
+        seq += 1;
+        seq
+    };
+    let mut side_effects: BTreeMap<String, u32> = BTreeMap::new();
+    // Map symbolic trace lane keys (e.g. "root", "lane-0") to real BLAKE3 digests per workflow run.
+    let mut sym_lane_keys: BTreeMap<(String, String), [u8; 32]> = BTreeMap::new();
+
+    for event in events {
+        let op = event["op"].as_str().unwrap();
+        match op {
+            "config" => {
+                let generation = event["gen"].as_u64().unwrap();
+                max_crash_restarts = event["max_crash_restarts"].as_u64().unwrap() as u8;
+                let frame = Frame::new(
+                    generation,
+                    next_seq(),
+                    Entry::LeaseAcquired(LeaseAcquired {
+                        writer_uuid: [generation as u8; 16],
+                        prev_cut: None,
+                    }),
+                )
+                .unwrap();
+                apply_step_frame(&mut state, &frame, max_crash_restarts)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            "intend" => {
+                let generation = event["gen"].as_u64().unwrap();
+                let step_id = event["step_id"].as_str().unwrap().to_owned();
+                let parent = event["parent"].as_str().map(StepId::from);
+                let detached = event["detached"].as_bool().unwrap();
+                let replay = resolve_replay_policy(
+                    event["tool_safe"].as_bool().unwrap(),
+                    event["caller_safe"].as_bool().unwrap(),
+                );
+                let budget_lease = event["lease_id"].as_str().map(|id| BudgetLease {
+                    lease_id: id.into(),
+                    agent_spawn_grant: 1,
+                });
+                let effect = if let Some(wf) = event["workflow"].as_object() {
+                    let run_id = wf["run_id"].as_str().unwrap().to_owned();
+                    let wf_seq = wf["seq"].as_u64().unwrap();
+                    let call_kind = wf["call_kind"].as_str().unwrap().to_owned();
+                    let req_hash = *blake3::hash(wf["request_hash"].as_str().unwrap().as_bytes())
+                        .as_bytes();
+                    let prev_sym = wf["prev_lane_key"].as_str().unwrap().to_owned();
+                    let lane_sym = wf["lane_key"].as_str().unwrap().to_owned();
+                    let prev_key = *sym_lane_keys
+                        .entry((run_id.clone(), "root".into()))
+                        .or_insert_with(|| workflow_root_lane_key(&run_id));
+                    let actual_prev = if prev_sym == "root" {
+                        prev_key
+                    } else {
+                        sym_lane_keys
+                            .get(&(run_id.clone(), prev_sym.clone()))
+                            .copied()
+                            .unwrap_or_else(|| *blake3::hash(prev_sym.as_bytes()).as_bytes())
+                    };
+                    let eff = StepEffect::workflow_host_call(
+                        run_id.clone(),
+                        actual_prev,
+                        wf_seq,
+                        call_kind,
+                        req_hash,
+                    );
+                    if let StepEffect::WorkflowHostCall { lane_key, .. } = &eff {
+                        sym_lane_keys.insert((run_id, lane_sym), *lane_key);
+                    }
+                    eff
+                } else {
+                    StepEffect::HostTool {
+                        call_id: format!("call-{step_id}"),
+                        tool_name: "tool".into(),
+                    }
+                };
+                let frame = Frame::new(
+                    generation,
+                    next_seq(),
+                    Entry::StepIntended {
+                        step_id: StepId::from(step_id),
+                        turn_id: 1,
+                        parent_step_id: parent,
+                        detached,
+                        effect,
+                        replay,
+                        budget_lease,
+                        args: Payload::new(b"{}"),
+                    },
+                )
+                .unwrap();
+                apply_step_frame(&mut state, &frame, max_crash_restarts)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            "attempt" => {
+                let generation = event["gen"].as_u64().unwrap();
+                let step_id = event["step_id"].as_str().unwrap();
+                let attempt_no = event["attempt_no"].as_u64().unwrap() as u32;
+                let frame = Frame::new(
+                    generation,
+                    next_seq(),
+                    Entry::StepAttemptStarted {
+                        step_id: StepId::from(step_id),
+                        attempt_id: AttemptId(u64::from(attempt_no)),
+                        attempt_no,
+                    },
+                )
+                .unwrap();
+                apply_step_frame(&mut state, &frame, max_crash_restarts)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            "effect" => {
+                let step_id = event["step_id"].as_str().unwrap();
+                let Some(step) = state.steps.get(&StepId::from(step_id)) else {
+                    return Err("IntentAndAttemptBeforeEffect: missing step".into());
+                };
+                let executed = side_effects.entry(step_id.to_owned()).or_insert(0);
+                if step.phase != StepPhase::Running || step.attempts < 1 || *executed >= step.attempts
+                {
+                    return Err("IntentAndAttemptBeforeEffect: missing attempt".into());
+                }
+                *executed += 1;
+            }
+            "checkpoint" => {
+                let generation = event["gen"].as_u64().unwrap();
+                let step_id = event["step_id"].as_str().unwrap();
+                let attempt_id = state
+                    .steps
+                    .get(&StepId::from(step_id))
+                    .and_then(|s| s.active_attempt)
+                    .unwrap_or(AttemptId(1));
+                let frame = Frame::new(
+                    generation,
+                    next_seq(),
+                    Entry::StepProgressCheckpointed {
+                        step_id: StepId::from(step_id),
+                        attempt_id,
+                        checkpoint_blob: *blake3::hash(b"ckpt").as_bytes(),
+                    },
+                )
+                .unwrap();
+                apply_step_frame(&mut state, &frame, max_crash_restarts)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            "park" => {
+                let generation = event["gen"].as_u64().unwrap();
+                let step_id = event["step_id"].as_str().unwrap();
+                let reason = match event["reason"].as_str().unwrap() {
+                    "HumanInteraction" => {
+                        let blob = match event["prompt_payload_blob"].as_str() {
+                            Some(s) if !s.is_empty() && !s.bytes().all(|b| b == b'0') => {
+                                *blake3::hash(s.as_bytes()).as_bytes()
+                            }
+                            _ => [0u8; 32],
+                        };
+                        ParkReason::HumanInteraction {
+                            kind: PendingKind::Permission,
+                            interaction_id: "i1".into(),
+                            call_id: "c1".into(),
+                            hook_name: None,
+                            prompt_payload_blob: blob,
+                        }
+                    }
+                    "Signal" => ParkReason::ExternalSignal,
+                    "ChildSteps" => ParkReason::ChildSteps {
+                        wait_on: Vec::new(),
+                        policy: WaitPolicy::AllSettled,
+                    },
+                    "Timer" => ParkReason::Timer,
+                    "WorkflowPause" => ParkReason::WorkflowPause {
+                        pause_kind: "pause".into(),
+                        message: "paused".into(),
+                    },
+                    other => panic!("unknown park reason {other}"),
+                };
+                let frame = Frame::new(
+                    generation,
+                    next_seq(),
+                    Entry::StepParked {
+                        step_id: StepId::from(step_id),
+                        reason,
+                        wake_at_ms: None,
+                        signal_keys: Vec::new(),
+                        checkpoint_blob: None,
+                    },
+                )
+                .unwrap();
+                apply_step_frame(&mut state, &frame, max_crash_restarts)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            "signal" => {
+                let generation = event["gen"].as_u64().unwrap();
+                let step_id = event["step_id"].as_str().unwrap();
+                let key = event["key"].as_str().unwrap();
+                let delivery_id = event["delivery_id"].as_str().unwrap();
+                let class = if event["out_of_band"].as_bool().unwrap() {
+                    FrameClass::OutOfBand
+                } else {
+                    FrameClass::InBand
+                };
+                let frame = Frame::with_class(
+                    generation,
+                    next_seq(),
+                    class,
+                    Entry::SignalDelivered {
+                        target_step_id: StepId::from(step_id),
+                        key: SignalKey::from(key),
+                        delivery_id: delivery_id.into(),
+                        payload: None,
+                    },
+                )
+                .unwrap();
+                apply_step_frame(&mut state, &frame, max_crash_restarts)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            "resume" => {
+                let generation = event["gen"].as_u64().unwrap();
+                let step_id = event["step_id"].as_str().unwrap();
+                let wake = match event["wake"].as_str().unwrap() {
+                    "Signal" => WakeReason::Signal {
+                        key: SignalKey::from(event["signal_key"].as_str().unwrap()),
+                        delivery_id: "d".into(),
+                    },
+                    "HumanResponse" => WakeReason::HumanResponse {
+                        interaction_id: "i1".into(),
+                    },
+                    "ChildSettled" => WakeReason::ChildSettled {
+                        child_step_id: StepId::from("child"),
+                    },
+                    "Interrupted" => WakeReason::Interrupted {
+                        cause: WaitInterruptCause::HumanInterjection,
+                    },
+                    "Timer" => WakeReason::TimerElapsed,
+                    other => panic!("unknown wake {other}"),
+                };
+                let frame = Frame::new(
+                    generation,
+                    next_seq(),
+                    Entry::StepResumed {
+                        step_id: StepId::from(step_id),
+                        wake,
+                    },
+                )
+                .unwrap();
+                apply_step_frame(&mut state, &frame, max_crash_restarts)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            "cancel" => {
+                let generation = event["gen"].as_u64().unwrap();
+                let step_id = event["step_id"].as_str().unwrap();
+                let class = if event["out_of_band"].as_bool().unwrap() {
+                    FrameClass::OutOfBand
+                } else {
+                    FrameClass::InBand
+                };
+                let frame = Frame::with_class(
+                    generation,
+                    next_seq(),
+                    class,
+                    Entry::StepCancelRequested {
+                        step_id: StepId::from(step_id),
+                        reason: "cancel".into(),
+                    },
+                )
+                .unwrap();
+                apply_step_frame(&mut state, &frame, max_crash_restarts)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            "drain" => {
+                let generation = event["gen"].as_u64().unwrap();
+                let step_id = event["step_id"].as_str().unwrap();
+                let frame = Frame::new(
+                    generation,
+                    next_seq(),
+                    Entry::StepDraining {
+                        step_id: StepId::from(step_id),
+                        pending_outcome: StepOutcome::Cancelled,
+                    },
+                )
+                .unwrap();
+                apply_step_frame(&mut state, &frame, max_crash_restarts)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            "settle" => {
+                let generation = event["gen"].as_u64().unwrap();
+                let step_id = event["step_id"].as_str().unwrap();
+                let outcome = parse_outcome(event["outcome"].as_str().unwrap());
+                let frame = Frame::new(
+                    generation,
+                    next_seq(),
+                    Entry::StepSettled {
+                        step_id: StepId::from(step_id),
+                        outcome,
+                    },
+                )
+                .unwrap();
+                apply_step_frame(&mut state, &frame, max_crash_restarts)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            "recover" => {
+                let generation = event["gen"].as_u64().unwrap();
+                let frame = Frame::new(
+                    generation,
+                    next_seq(),
+                    Entry::LeaseAcquired(LeaseAcquired {
+                        writer_uuid: [generation as u8; 16],
+                        prev_cut: None,
+                    }),
+                )
+                .unwrap();
+                apply_step_frame(&mut state, &frame, max_crash_restarts)
+                    .map_err(|e| format!("{e:?}"))?;
+                let observed = event["observed"].as_object().unwrap();
+                for (sid, obs) in observed {
+                    let step = state
+                        .steps
+                        .get(&StepId::from(sid.as_str()))
+                        .ok_or_else(|| format!("missing step {sid}"))?;
+                    let want_state = obs["state"].as_str().unwrap();
+                    let want_outcome = obs["outcome"].as_str();
+                    let want_lease = obs["lease"].as_str().unwrap();
+                    let want_restarts = obs["crash_restarts"].as_u64().unwrap() as u8;
+                    if phase_name(step.phase) != want_state
+                        || outcome_name(step.outcome.as_ref()) != want_outcome
+                        || lease_name(step.lease_status) != want_lease
+                        || step.crash_restarts != want_restarts
+                    {
+                        return Err(format!(
+                            "recovery mismatch for {sid}: rust=({},{:?},{},{}) trace=({want_state},{want_outcome:?},{want_lease},{want_restarts})",
+                            phase_name(step.phase),
+                            outcome_name(step.outcome.as_ref()),
+                            lease_name(step.lease_status),
+                            step.crash_restarts,
+                        ));
+                    }
+                }
+            }
+            "replay_workflow" => {
+                let run_id = event["run_id"].as_str().unwrap();
+                let wf_seq = event["seq"].as_u64().unwrap();
+                let call_kind = event["call_kind"].as_str().unwrap();
+                let req_hash =
+                    *blake3::hash(event["request_hash"].as_str().unwrap().as_bytes()).as_bytes();
+                let lane_sym = event["lane_key"].as_str().unwrap();
+                let lane_key = sym_lane_keys
+                    .get(&(run_id.to_owned(), lane_sym.to_owned()))
+                    .copied()
+                    .unwrap_or_else(|| workflow_lane_key([0; 32], wf_seq, call_kind, req_hash));
+                state
+                    .verify_workflow_replay(run_id, wf_seq, call_kind, req_hash, lane_key)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            other => panic!("unexpected op {other}"),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn step_execution_conformance_matches_all_matrix_traces() {
+    let verdicts = fs::read_to_string("../../../formal/session-v2/checker/verdicts.tsv").unwrap();
+    let mut checked = 0usize;
+    for line in verdicts.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols[0] != "StepExecution" || !cols[1].ends_with(".json") {
+            continue;
+        }
+        let case = cols[1];
+        let expect_pass = cols[2] == "PASS";
+        let violation = (!expect_pass).then_some(cols[3]);
+        let trace_path = Path::new("../../../formal/session-v2/checker/traces").join(case);
+        let trace: Value = serde_json::from_slice(&fs::read(&trace_path).unwrap()).unwrap();
+        let events = trace["events"].as_array().unwrap();
+
+        // 1. Live Python checker verdict matches verdicts.tsv.
+        check_trace("StepExecution", events, violation);
+        // 2. Live Rust step_fold engine agrees 100% with the trace verdict.
+        let rust_result = replay_step_trace_in_rust(events);
+        assert_eq!(
+            rust_result.is_ok(),
+            expect_pass,
+            "Rust/Python divergence on {case}: rust={rust_result:?}, expected_pass={expect_pass}"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 15, "expected at least 15 StepExecution traces, got {checked}");
 }
