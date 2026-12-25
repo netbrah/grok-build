@@ -1127,3 +1127,16 @@ async fn teardown_session_wakes_and_clears_native_waiters_without_dropping_chann
     );
     harness.actor.abort();
 }
+
+#[test]
+fn native_wait_timeout_clamp_enforces_10s_floor_3600s_ceiling_and_zero_poll() {
+    use crate::implementations::grok_build::task::types::{
+        MAX_WAIT_TIMEOUT_MS, MIN_WAIT_TIMEOUT_MS, clamp_native_wait_timeout_ms,
+    };
+    assert_eq!(clamp_native_wait_timeout_ms(0), 0);
+    assert_eq!(clamp_native_wait_timeout_ms(1), MIN_WAIT_TIMEOUT_MS);
+    assert_eq!(clamp_native_wait_timeout_ms(9_999), MIN_WAIT_TIMEOUT_MS);
+    assert_eq!(clamp_native_wait_timeout_ms(10_000), 10_000);
+    assert_eq!(clamp_native_wait_timeout_ms(60_000), 60_000);
+    assert_eq!(clamp_native_wait_timeout_ms(3_600_001), MAX_WAIT_TIMEOUT_MS);
+}

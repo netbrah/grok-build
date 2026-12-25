@@ -49,6 +49,15 @@ pub(super) struct SubagentContract {
     pub group: Option<String>,
     pub time_limit_ms: Option<u64>,
     pub spawning_turn: Option<String>,
+    /// Explicit team membership scope persisted on first lease for cold-revive contract preservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    /// Team member role persisted on first lease (`ColdReviveContractPreserved`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_role: Option<String>,
+    /// Team topology mode (`"hub_and_spoke"` or `"peer_mesh"`) persisted on first lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_mode: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -392,6 +401,9 @@ fn subset(new: &SubagentContract, old: &SubagentContract) -> bool {
             .allowed_tools
             .iter()
             .all(|id| old.allowed_tools.contains(id))
+        && new.team_id == old.team_id
+        && new.team_role == old.team_role
+        && new.topology_mode == old.topology_mode
 }
 
 impl ShellCompletionData {

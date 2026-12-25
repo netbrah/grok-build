@@ -9,9 +9,9 @@
 //! carries the WT-specific `registered_tx` (left `None` here).
 
 use super::super::types::{
-    AgentMailboxIdentity, AgentMailboxMessage, AgentMessageDeliveryStatus, NativeAgentOperation,
-    NativeAgentRecord, NativeAgentRequest, NativeAgentSpawn, SubagentOwner,
-    SubagentRuntimeOverrides, SubagentSpawnRequest,
+    AgentMailboxIdentity, AgentMailboxMessage, AgentMessageDeliveryStatus, MAX_TEAM_MAILBOX_DEPTH,
+    NativeAgentOperation, NativeAgentRecord, NativeAgentRequest, NativeAgentSpawn, SubagentOwner,
+    SubagentRuntimeOverrides, SubagentSpawnRequest, TeamTopologyMode, clamp_native_wait_timeout_ms,
 };
 use super::*;
 use serde_json::{Value, json};
@@ -68,7 +68,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                         && message.to_agent_id == record.agent_id
                         && message.native.is_some()
                 })
-                .take(128)
+                .take(MAX_TEAM_MAILBOX_DEPTH)
                 .cloned()
                 .collect();
             self.mailboxes.insert(mailbox_key, messages);
@@ -388,12 +388,13 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 } else if timeout_ms == 0 {
                     Ok(json!({"updates": [], "timed_out": true}))
                 } else {
-                    // Silent clamp to the constant cap; no config surface (spec D-10).
+                    // Enforce [10_000, 3_600_000] ms clamp on non-zero waits (DIN-79 / spec.md).
+                    let clamped_ms = clamp_native_wait_timeout_ms(timeout_ms);
                     if let Some(previous) = self.native_waiters.insert(
                         key,
                         NativeWaiter {
                             deadline: tokio::time::Instant::now()
-                                + std::time::Duration::from_millis(timeout_ms.min(600_000)),
+                                + std::time::Duration::from_millis(clamped_ms),
                             respond_to,
                         },
                     ) {
@@ -431,6 +432,18 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             );
         }
         let mut target = self.native_target(identity, target)?;
+        if target == identity.agent_id {
+            return Err("Agents cannot send messages to themselves".to_owned());
+        }
+        if self.runner.team_topology(&identity.team_scope_id)
+            == Some(TeamTopologyMode::HubAndSpoke)
+            && identity.agent_id != identity.team_scope_id
+            && target != identity.team_scope_id
+        {
+            return Err(
+                "HubAndSpoke topology only permits messages to or from /root".to_owned(),
+            );
+        }
         if target == identity.team_scope_id && message.kind.triggers_turn() {
             return Err("Follow-up tasks cannot target the root agent".to_owned());
         }

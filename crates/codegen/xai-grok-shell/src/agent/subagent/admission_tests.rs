@@ -29,6 +29,9 @@ fn contract(runtime: &str, tier: u8) -> SubagentContract {
         group: None,
         time_limit_ms: Some(1_000),
         spawning_turn: Some("turn".into()),
+        team_id: None,
+        team_role: None,
+        topology_mode: None,
     }
 }
 
@@ -366,4 +369,27 @@ async fn abandoned_outranks_sealed_terminal_in_reconcile_and_gates_settle() {
         parent_cmd_rx.try_recv().is_err(),
         "abandoned settle must not fold usage or fire TaskCompleted(rank=0)"
     );
+}
+
+#[test]
+fn cold_revive_subset_rejects_mutated_team_contract_scope_role_or_topology() {
+    let mut original = contract("native", 2);
+    original.team_id = Some("team-alpha".into());
+    original.team_role = Some("reviewer".into());
+    original.topology_mode = Some("hub_and_spoke".into());
+
+    let same = original.clone();
+    assert!(subset(&same, &original));
+
+    let mut wrong_team = original.clone();
+    wrong_team.team_id = Some("team-beta".into());
+    assert!(!subset(&wrong_team, &original));
+
+    let mut wrong_role = original.clone();
+    wrong_role.team_role = Some("lead".into());
+    assert!(!subset(&wrong_role, &original));
+
+    let mut wrong_topology = original.clone();
+    wrong_topology.topology_mode = Some("peer_mesh".into());
+    assert!(!subset(&wrong_topology, &original));
 }

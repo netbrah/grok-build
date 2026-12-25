@@ -939,8 +939,10 @@ pub(super) async fn run_session(
                                     continue;
                                 }
                             }
-                            let sender = serde_json::to_string(&message.from_agent_id)
-                                .unwrap_or_else(|_| "\"unknown\"".to_string());
+                            let sender = serde_json::to_string(
+                                crate::agent::teams::authenticated_sender_label(&message),
+                            )
+                            .unwrap_or_else(|_| "\"unknown\"".to_string());
                             let message_id = serde_json::to_string(&message.message_id)
                                 .unwrap_or_else(|_| "\"unknown\"".to_string());
                             let text = if message.native.is_some() {

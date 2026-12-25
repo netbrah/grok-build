@@ -298,6 +298,11 @@ pub trait ChildRunner: 'static {
         Ok(())
     }
 
+    /// Optional topology mode (`HubAndSpoke` or `PeerMesh`) enforced for `team`.
+    fn team_topology(&self, _team: &str) -> Option<super::types::TeamTopologyMode> {
+        None
+    }
+
     /// Deliver a follow-up to the root session of this host. `false` when the
     /// root cannot receive it.
     fn deliver_root_followup(

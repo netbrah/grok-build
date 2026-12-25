@@ -476,9 +476,28 @@ impl coordinator::ChildRunner for ShellChildRunner {
             .get()
             .resident_handle(&acp::SessionId::new(team))
             .ok_or_else(|| "Root session is unavailable".to_owned())?;
-        let path = crate::session::persistence::ensure_owner_only_session_dir(&handle.info)
-            .map_err(|error| error.to_string())?
-            .join("native_agents.json");
+        let directory = crate::session::persistence::ensure_owner_only_session_dir(&handle.info)
+            .map_err(|error| error.to_string())?;
+        let doc_key = format!("team:{team}");
+        if let Ok(folded) = crate::session::storage::journal_v2::read_step_state(
+            &directory,
+            crate::session::storage::journal_v2::DEFAULT_MAX_CRASH_RESTARTS,
+        ) && let Some(head) = folded.state_docs.get(&doc_key)
+        {
+            let bytes = match &head.payload {
+                xai_grok_session_kernel::frame::Payload::Inline(raw) => raw.clone(),
+                xai_grok_session_kernel::frame::Payload::Cas(cas_ref) => {
+                    let hash = blake3::Hash::from_hex(&cas_ref.blake3)
+                        .map_err(|error| format!("Invalid Layer 4A team blob hash: {error}"))?;
+                    crate::session::storage::journal_v2::read_cas_blob(&directory, hash.as_bytes())
+                        .map_err(|error| format!("Invalid Layer 4A team state blob: {error}"))?
+                }
+            };
+            return serde_json::from_slice(&bytes)
+                .map_err(|error| format!("Invalid Layer 4A team registry: {error}"));
+        }
+        // Read-only fallback for pre-Wave-4B sessions that have not yet migrated into StateDocUpdated.
+        let path = directory.join("native_agents.json");
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| format!("Invalid native agent registry: {error}")),
@@ -497,17 +516,36 @@ impl coordinator::ChildRunner for ShellChildRunner {
             .get()
             .resident_handle(&acp::SessionId::new(team))
             .ok_or_else(|| "Root session is unavailable".to_owned())?;
-        let directory = crate::session::persistence::ensure_owner_only_session_dir(&handle.info)
-            .map_err(|error| error.to_string())?;
-        let temporary = directory.join(format!(".native-agents-{}.tmp", uuid::Uuid::now_v7()));
         let bytes = serde_json::to_vec(records).map_err(|error| error.to_string())?;
-        crate::util::secure_file::write_secure_file(&temporary, &bytes)
-            .map_err(|error| error.to_string())?;
-        if let Err(error) = std::fs::rename(&temporary, directory.join("native_agents.json")) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error.to_string());
+        let doc_key = format!("team:{team}");
+        let host =
+            crate::session::script_replay_host::SessionScriptReplayHost::new(handle.persistence_tx.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if let Err(error) = host.update_state_doc(doc_key, &bytes).await {
+                    tracing::warn!(%error, "Could not persist Layer 4A team StateDocUpdated");
+                }
+            });
+            return Ok(());
         }
-        Ok(())
+        Err("Layer 4A team persistence requires an active Tokio runtime".to_owned())
+    }
+
+    fn team_topology(
+        &self,
+        _team: &str,
+    ) -> Option<xai_grok_tools::implementations::grok_build::task::types::TeamTopologyMode> {
+        use xai_grok_tools::implementations::grok_build::task::types::TeamTopologyMode;
+        let configured = self
+            .agent_ref
+            .get()
+            .cfg
+            .borrow()
+            .agent_teams
+            .topology_mode
+            .as_deref()
+            .and_then(TeamTopologyMode::parse);
+        Some(configured.unwrap_or(TeamTopologyMode::HubAndSpoke))
     }
 
     fn deliver_root_followup(
