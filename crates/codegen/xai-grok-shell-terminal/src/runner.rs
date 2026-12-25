@@ -14,6 +14,7 @@ pub enum TerminalError {
 }
 
 pub struct TerminalRunRequest {
+    pub workspace_permit: Option<std::sync::Arc<xai_grok_tools::contract::WorkspacePermit>>,
     pub tool_call_id: acp::ToolCallId,
     pub command: String,
     pub cwd: AbsPathBuf,

@@ -1,10 +1,12 @@
 //! Awaits `wait_for_exit` on an ACP background terminal while polling `terminal/output` into the [`OutputRecorder`].
 //! On exit it completes the task and releases the terminal.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use agent_client_protocol as acp;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
+use xai_grok_tools::contract::WorkspacePermit;
 use xai_grok_tools::notification::types::ToolNotificationHandle;
 
 use super::adapter::{SnapshotOutput, TaskMap, parse_exit};
@@ -80,6 +82,7 @@ pub(super) async fn watch_for_exit(
     tasks: TaskMap,
     notification_handle: ToolNotificationHandle,
     mut recorder: OutputRecorder,
+    workspace_permit: Option<Arc<WorkspacePermit>>,
 ) {
     let wait = gateway.send(acp::WaitForTerminalExitRequest::new(
         session_id.clone(),
@@ -116,8 +119,9 @@ pub(super) async fn watch_for_exit(
                     wait_pending = false;
                 }
             },
-            _ = tokio::time::sleep(RECORDER_POLL) => {
-                match poll_terminal_output(
+            step = async {
+                tokio::time::sleep(RECORDER_POLL).await;
+                poll_terminal_output(
                     &gateway,
                     &session_id,
                     &terminal_id,
@@ -125,7 +129,8 @@ pub(super) async fn watch_for_exit(
                     poll_error_budget,
                 )
                 .await
-                {
+            } => {
+                match step {
                     PollStep::Output(output) => {
                         if let Err(e) = recorder.append(&output.output).await {
                             tracing::debug!(task_id, error = %e, "output recorder append failed; retrying next poll");
@@ -141,6 +146,9 @@ pub(super) async fn watch_for_exit(
         }
     };
 
+    if matches!(exit, Exit::WithOutput(_) | Exit::NeedFetch) {
+        drop(workspace_permit);
+    }
     let output = match exit {
         Exit::Lost | Exit::MaxRuntime => {
             let signal = if matches!(exit, Exit::Lost) {

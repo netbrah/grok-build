@@ -433,7 +433,7 @@ mod tests {
         assert!(!json.contains("remember_tool_approvals"));
     }
     #[test]
-    fn write_scoped_and_dynamic_inputs_map_to_edit_not_read() {
+    fn write_and_unclassified_inputs_never_get_implicit_read_access() {
         use xai_grok_tools::implementations::opencode::edit::EditInput;
         use xai_grok_tools::types::ToolInput;
         use xai_tool_types::TaskToolInput;
@@ -467,7 +467,7 @@ mod tests {
                 workspace: None,
                 task_id: None,
             })),
-            AccessKind::Edit(p) if p == "task:general-purpose"
+            AccessKind::Tool(name) if name == "task"
         ));
         assert!(matches!(
             AccessKind::from(&ToolInput::Dynamic(serde_json::json!({
@@ -481,7 +481,7 @@ mod tests {
             AccessKind::from(&ToolInput::Dynamic(serde_json::json!({
                 "filePath": "src/main.rs"
             }))),
-            AccessKind::Read(Some(p)) if p == "src/main.rs"
+            AccessKind::Tool(name) if name == "unclassified_tool"
         ));
         assert!(matches!(
             AccessKind::from(&ToolInput::Dynamic(serde_json::json!({

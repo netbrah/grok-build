@@ -1,30 +1,17 @@
-//! Resolve the per-path lock key a tool call targets.
-//!
-//! Used by the Grok CLI's `execute_tool_calls`, which buckets a whole batch of parallel calls
-//! by the first present arg among [`PROD_LOCK_PATH_KEYS`] and serializes writers of one file.
-//! Relative vs absolute, `./`/`..` aliases, and symlinked ancestors all collapse to one string,
-//! or two writers of one file would miss each other. The tool server itself does not lock; it
-//! advertises each writer's [`ToolMetadata::lock_path_param`] (see
-//! [`LOCK_PATH_PARAM_CAPABILITY_PREFIX`]) so the client issuing the batch can do the same.
-//!
-//! [`ToolMetadata::lock_path_param`]: crate::types::tool_metadata::ToolMetadata::lock_path_param
+//! Normalize a single target for workflow checks and external client capabilities.
+//! Workspace exclusion is determined by the registered tool contract, even
+//! for calls without a path or with multiple targets.
 
 use std::path::{Path, PathBuf};
 
-/// The argument names the production Grok CLI dispatcher keys its per-path lock on, in
-/// priority order. `file_path`: grok_build (`search_replace`), opencode (`edit`, `write`,
-/// `read`), codex (`read_file`); `path`: tools that take a bare `path`; `target_file`: grok_build
-/// `read_file`.
-/// `target_directory` is deliberately omitted: a directory listing isn't an edit and must not
-/// share a file lock.
+/// Canonical argument keys used by workflow write checks, in priority order.
 pub const PROD_LOCK_PATH_KEYS: &[&str] = &["file_path", "path", "target_file"];
 
 /// Prefix of the `ToolCapabilities.custom_capabilities` entry a tool server emits for every
 /// non-read-only tool that declares a `lock_path_param`: `lock_path_param:<name>`, where
 /// `<name>` is the *client-facing* argument name (after any per-session renaming), so the
 /// client can find the path in the arguments it is about to send without knowing the
-/// canonical schema. The client owns serialization: calls whose named argument resolves to
-/// the same path must not run concurrently. Absence means the tool has no single path to key
+/// canonical schema. Absence means the tool has no single path to key
 /// on (a shell, a multi-file patch), not that concurrent calls are safe.
 pub const LOCK_PATH_PARAM_CAPABILITY_PREFIX: &str = "lock_path_param:";
 

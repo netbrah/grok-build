@@ -101,6 +101,7 @@ pub trait AsyncFileSystem: Send + Sync {
 // ============================================================================
 
 pub struct TerminalRunRequest {
+    pub workspace_permit: Option<Arc<crate::contract::WorkspacePermit>>,
     pub command: String,
     pub working_directory: PathBuf,
     pub env: HashMap<String, String>,

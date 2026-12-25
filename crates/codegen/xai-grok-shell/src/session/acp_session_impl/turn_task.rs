@@ -248,6 +248,7 @@ pub(crate) struct AgentTask {
     pub(super) epoch: TurnEpoch,
     pub(super) identity: TaskIdentity,
     pub(crate) handle: tokio::task::AbortHandle,
+    pub(super) cancellation: tokio_util::sync::CancellationToken,
     /// Monotonic start of this running turn; complete and cancel both read it.
     pub(crate) started_at: std::time::Instant,
 }
@@ -372,6 +373,7 @@ impl AgentTask {
             epoch,
             identity: TaskIdentity::new(()),
             handle,
+            cancellation: tokio_util::sync::CancellationToken::new(),
             started_at: std::time::Instant::now(),
         }
     }
@@ -394,6 +396,7 @@ impl AgentTask {
             prompt_id: request.prompt_id.clone(),
             epoch,
             identity: identity.clone(),
+            cancellation: tokio_util::sync::CancellationToken::new(),
             handle: xai_grok_telemetry::session_ctx::spawn_local_in_session_ctx(run_task(
                 session,
                 request,
@@ -408,6 +411,8 @@ impl AgentTask {
     }
 
     pub(super) fn abort(&self) {
+        // Dispatch drains on a separate task. Stop queued calls before scheduling the turn abort.
+        self.cancellation.cancel();
         if !self.handle.is_finished() {
             self.handle.abort();
         }

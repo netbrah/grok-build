@@ -139,6 +139,7 @@ fn foreground_request(
     auto_background_on_timeout: bool,
 ) -> TerminalRunRequest {
     TerminalRunRequest {
+        workspace_permit: None,
         command: "cargo build".into(),
         working_directory: PathBuf::from("/tmp"),
         env: HashMap::new(),
@@ -178,8 +179,15 @@ async fn run_auto_backgrounds_when_the_block_expires() {
     let (handle, mut notifications) = ToolNotificationHandle::channel();
     let mut request = foreground_request(output_file.clone(), true);
     request.notification_handle = handle;
+    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    request.workspace_permit = Some(
+        xai_grok_tools::contract::WorkspacePermit::write(lock.clone(), None)
+            .await
+            .unwrap(),
+    );
 
     let result = adapter.run(request).await.unwrap();
+    assert!(lock.try_read().is_err());
     assert_eq!(result.signal.as_deref(), Some("auto_backgrounded"));
     assert!(!result.timed_out);
     assert_eq!(result.exit_code, None);
@@ -203,6 +211,7 @@ async fn run_auto_backgrounds_when_the_block_expires() {
         }
     };
     assert_eq!(completed.task_id, "call-1");
+    assert!(lock.try_write().is_ok());
     assert_eq!(completed.exit_code, Some(0));
     assert_eq!(
         std::fs::read_to_string(&output_file).unwrap(),
@@ -378,6 +387,7 @@ fn auto_background_wait_is_the_shorter_of_deadline_and_budget() {
 
 fn background_request(output_file: PathBuf) -> TerminalRunRequest {
     TerminalRunRequest {
+        workspace_permit: None,
         command: "watch-something".into(),
         working_directory: PathBuf::from("/tmp"),
         env: HashMap::new(),
@@ -393,6 +403,44 @@ fn background_request(output_file: PathBuf) -> TerminalRunRequest {
         owner_session_id: Some("owner-1".into()),
         description: None,
     }
+}
+
+#[tokio::test]
+async fn tool_dispatch_cancel_during_terminal_creation_waits_for_release() {
+    use xai_acp_lib::AcpClientMessage;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let adapter = AcpTerminalAdapter::new(GatewaySender::new(tx), acp::SessionId::new("session"));
+    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    let tmp = tempfile::tempdir().unwrap();
+    let mut request = background_request(tmp.path().join("output.log"));
+    request.workspace_permit = Some(
+        xai_grok_tools::contract::WorkspacePermit::write(lock.clone(), None)
+            .await
+            .unwrap(),
+    );
+    let run = tokio::spawn(async move { adapter.run_background(request).await });
+    let Some(AcpClientMessage::CreateTerminal(create)) = rx.recv().await else {
+        panic!("expected terminal creation");
+    };
+    run.abort();
+    assert!(run.await.is_err());
+    assert!(lock.try_read().is_err());
+    create
+        .response_tx
+        .send(Ok(acp::CreateTerminalResponse::new("terminal")))
+        .unwrap();
+    let Some(AcpClientMessage::ReleaseTerminal(release)) = rx.recv().await else {
+        panic!("expected terminal release");
+    };
+    assert!(lock.try_read().is_err());
+    release
+        .response_tx
+        .send(Ok(acp::ReleaseTerminalResponse::new()))
+        .unwrap();
+    let _writer = tokio::time::timeout(Duration::from_secs(5), lock.write())
+        .await
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -415,8 +463,15 @@ async fn run_background_records_snapshots_and_threads_task_kind() {
     let (handle, mut notifications) = ToolNotificationHandle::channel();
     let mut request = background_request(output_file.clone());
     request.notification_handle = handle;
+    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    request.workspace_permit = Some(
+        xai_grok_tools::contract::WorkspacePermit::write(lock.clone(), None)
+            .await
+            .unwrap(),
+    );
 
     let bg = adapter.run_background(request).await.unwrap();
+    assert!(lock.try_read().is_err());
     assert_eq!(bg.task_id, "term-1");
     assert!(output_file.exists());
 
@@ -431,6 +486,7 @@ async fn run_background_records_snapshots_and_threads_task_kind() {
         }
     };
     assert_eq!(completed.kind, TaskKind::Monitor);
+    assert!(lock.try_write().is_ok());
     assert_eq!(completed.owner_session_id.as_deref(), Some("owner-1"));
     assert_eq!(completed.exit_code, Some(0));
 

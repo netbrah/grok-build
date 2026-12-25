@@ -1,6 +1,40 @@
 use super::{build_minimal_agent_for_tests, make_test_handle};
 use agent_client_protocol as acp;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
+
+#[tokio::test]
+async fn subagent_tool_dispatch_uses_parent_workspace_for_direct_mcp() {
+    let agent = build_minimal_agent_for_tests();
+    let sid = acp::SessionId::new("parent-workspace");
+    let parent = make_test_handle("test-model", false, None);
+    let lock = parent
+        .workspace_ops
+        .workspace_handle()
+        .unwrap()
+        .tool_dispatch_lock();
+    agent.insert_resident(&sid, parent);
+    let child = agent.build_subagent_spawn_context(sid.0.as_ref());
+    let child_lock = child
+        .workspace_ops
+        .workspace_handle()
+        .unwrap()
+        .tool_dispatch_lock();
+    assert!(std::sync::Arc::ptr_eq(&lock, &child_lock));
+
+    let held = lock.read().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let queued = crate::extensions::mcp::direct_mcp_permit(&child.workspace_ops, Some(&cancel));
+    tokio::pin!(queued);
+    assert!(futures::poll!(&mut queued).is_pending());
+    cancel.cancel();
+    assert!(matches!(
+        futures::poll!(&mut queued),
+        std::task::Poll::Ready(Err(_))
+    ));
+    drop(held);
+    assert!(lock.try_write().is_ok());
+}
+
 #[tokio::test]
 async fn subagent_spawn_context_inherits_parent_permission_handle() {
     use xai_grok_workspace::permission::types::{

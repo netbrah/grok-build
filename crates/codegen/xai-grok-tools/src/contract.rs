@@ -2,7 +2,10 @@
 //! A finalized inventory owns the lazy, model-facing projections.
 
 use std::any::TypeId;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use serde_json::Value;
 use xai_tool_runtime::ToolError;
@@ -44,6 +47,74 @@ pub enum TurnScope {
 pub enum Concurrency {
     ReadShared,
     WriteExclusive,
+}
+
+/// Attached by the workspace that owns execution, never serialized over RPC.
+pub struct WorkspaceDispatch {
+    pub lock: Arc<RwLock<()>>,
+    pub still_bound: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+#[derive(Debug)]
+enum Guard {
+    Read { _guard: OwnedRwLockReadGuard<()> },
+    Write { _guard: OwnedRwLockWriteGuard<()> },
+}
+
+/// Held through the terminal stream item, or through process teardown if
+/// a terminal supervisor keeps a copy. Only built-in handlers can release it.
+#[derive(Debug)]
+pub struct WorkspacePermit(parking_lot::Mutex<Option<Guard>>);
+
+impl WorkspacePermit {
+    pub async fn write(
+        lock: Arc<RwLock<()>>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<Self>, ToolError> {
+        Self::acquire(lock, Concurrency::WriteExclusive, cancellation).await
+    }
+
+    pub(crate) async fn acquire(
+        lock: Arc<RwLock<()>>,
+        access: Concurrency,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Arc<Self>, ToolError> {
+        let acquire = async {
+            match access {
+                Concurrency::ReadShared => Guard::Read {
+                    _guard: lock.read_owned().await,
+                },
+                Concurrency::WriteExclusive => Guard::Write {
+                    _guard: lock.write_owned().await,
+                },
+            }
+        };
+        let guard = match cancellation {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(cancelled()),
+                guard = acquire => guard,
+            },
+            None => acquire.await,
+        };
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(cancelled());
+        }
+        Ok(Arc::new(Self(parking_lot::Mutex::new(Some(guard)))))
+    }
+
+    pub(crate) fn release_for_wait(ctx: &xai_tool_runtime::ToolCallContext) {
+        if let Some(permit) = ctx.get::<Self>() {
+            permit.0.lock().take();
+        }
+    }
+}
+
+pub(crate) fn cancelled() -> ToolError {
+    ToolError::new(
+        xai_tool_runtime::ToolErrorKind::Cancelled,
+        "Tool dispatch cancelled",
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +285,10 @@ impl ContractDeclaration {
             ));
         }
         let dynamic = matches!(registration, Registration::Dynamic(_));
+        let control = match &registration {
+            Registration::BuiltIn(id) => is_process_control(*id),
+            Registration::Dynamic(_) => false,
+        };
         let input_schema = match registration {
             Registration::Dynamic(schema) => {
                 self.llm_input_schema = SchemaProjection::Remote;
@@ -227,12 +302,12 @@ impl ContractDeclaration {
                     None => (self.input_schema.generate)(),
                 }
             }
-            Registration::BuiltIn if self.input_schema.args == TypeId::of::<Value>() => {
+            Registration::BuiltIn(_) if self.input_schema.args == TypeId::of::<Value>() => {
                 return Err(ToolError::invalid_arguments(
                     "untyped tools require a registered input schema",
                 ));
             }
-            Registration::BuiltIn => (self.input_schema.generate)(),
+            Registration::BuiltIn(_) => (self.input_schema.generate)(),
         };
         if dynamic
             || namespace == ToolNamespace::MCP
@@ -246,6 +321,7 @@ impl ContractDeclaration {
             self.concurrency = Concurrency::WriteExclusive;
         }
         let contract = ToolContract {
+            control: control && self.side_effects != SideEffects::Unknown,
             declaration: self,
             input_schema,
             validator: OnceLock::new(),
@@ -260,7 +336,7 @@ impl ContractDeclaration {
 }
 
 pub(crate) enum Registration {
-    BuiltIn,
+    BuiltIn(TypeId),
     Dynamic(Option<Value>),
 }
 
@@ -276,7 +352,22 @@ impl jsonschema::Retrieve for LocalReferencesOnly {
     }
 }
 
+// These handlers only observe or stop work. Queuing them behind the
+// process they control would make it impossible to terminate a writer.
+fn is_process_control(id: TypeId) -> bool {
+    use crate::implementations::grok_build::{kill_task, native_agents, task_output};
+    [
+        TypeId::of::<kill_task::KillTaskTool>(),
+        TypeId::of::<task_output::TaskOutputTool>(),
+        TypeId::of::<task_output::GetTerminalCommandOutputTool>(),
+        TypeId::of::<task_output::WaitTasksTool>(),
+        TypeId::of::<native_agents::InterruptAgentTool>(),
+    ]
+    .contains(&id)
+}
+
 pub struct ToolContract {
+    control: bool,
     declaration: ContractDeclaration,
     input_schema: Value,
     validator: OnceLock<Result<jsonschema::Validator, String>>,
@@ -307,6 +398,10 @@ impl ToolContract {
 
     pub fn surface_policy(&self) -> SurfacePolicy {
         self.declaration.surface_policy
+    }
+
+    pub(crate) fn workspace_access(&self) -> Option<Concurrency> {
+        (!self.control).then(|| self.concurrency())
     }
 
     pub fn requires_prompt(&self) -> bool {

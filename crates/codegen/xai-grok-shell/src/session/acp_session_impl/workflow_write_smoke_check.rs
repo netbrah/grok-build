@@ -85,19 +85,37 @@ pub(super) fn authored_workflow_arg_path<'a>(
     is_project_workflow_rhai_path(Path::new(input)).then_some(input)
 }
 
-/// Last model-emitted write or edit per workflow path.
-/// Earlier edits in the same batch are not smoke-checked; only the final file state matters.
-pub(super) fn last_smoke_check_indices<I>(targets: I) -> HashSet<usize>
-where
-    I: IntoIterator<Item = (usize, Option<String>)>,
-{
-    let mut last = HashMap::new();
-    for (idx, path) in targets {
-        if let Some(path) = path {
-            last.insert(path, idx);
-        }
+/// Validate only the final write to each workflow, including writes through path aliases.
+pub(super) async fn last_smoke_check_indices(
+    targets: Vec<(usize, PathBuf)>,
+    cwd: &Path,
+) -> HashSet<usize> {
+    if targets.len() <= 1 {
+        return targets.into_iter().map(|(idx, _)| idx).collect();
     }
-    last.into_values().collect()
+    let cwd = cwd.to_owned();
+    let paths = Arc::new(targets);
+    let worker_paths = Arc::clone(&paths);
+    tokio::task::spawn_blocking(move || {
+        let mut last = HashMap::new();
+        for (idx, path) in worker_paths.iter() {
+            last.insert(
+                xai_grok_tools::util::lock_path::lock_path_for_path(path, &cwd),
+                *idx,
+            );
+        }
+        last.into_values().collect()
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "workflow path normalization failed");
+        paths
+            .iter()
+            .map(|(idx, path)| (path, *idx))
+            .collect::<HashMap<_, _>>()
+            .into_values()
+            .collect()
+    })
 }
 
 pub(super) async fn snapshot_authored_workflow(

@@ -3,15 +3,31 @@ use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 
 use super::runner::{AsyncTerminalRunner, TerminalError, TerminalRunRequest, TerminalRunResult};
 
+#[derive(Clone)]
 pub struct AcpTerminalRunner {
     pub gateway: GatewaySender,
     pub session_id: acp::SessionId,
 }
 
 #[async_trait::async_trait]
-// Terminal release on cancel is handled by kill_and_release_all_for_session() in cancel_running_task() (see acp_session.rs)
 impl AsyncTerminalRunner for AcpTerminalRunner {
     async fn run(&self, request: TerminalRunRequest) -> Result<TerminalRunResult, TerminalError> {
+        let (caller, _lifetime) = tokio::sync::oneshot::channel();
+        tokio::spawn(self.clone().run_command(request, caller))
+            .await
+            .map_err(|error| TerminalError::Other(error.to_string()))?
+    }
+}
+
+impl AcpTerminalRunner {
+    async fn run_command(
+        self,
+        request: TerminalRunRequest,
+        mut caller: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<TerminalRunResult, TerminalError> {
+        if caller.is_closed() {
+            return Err(TerminalError::Other("terminal call cancelled".into()));
+        }
         let session_id = self.session_id.clone();
         // On Windows the ACP client spawns with its own shell; sending the raw command avoids the /bin/bash dependency
         #[cfg(unix)]
@@ -54,18 +70,33 @@ impl AsyncTerminalRunner for AcpTerminalRunner {
         );
         let _ = self.gateway.send(notification).await;
 
-        let result = tokio::time::timeout(
+        let exit = tokio::time::timeout(
             request.timeout,
             self.gateway.send(acp::WaitForTerminalExitRequest::new(
                 session_id.clone(),
                 create_res.terminal_id.clone(),
             )),
-        )
-        .await;
+        );
+        let result = tokio::select! {
+            biased;
+            _ = caller.closed() => {
+                super::exit_watcher::release_terminal(&self.gateway, &session_id, &create_res.terminal_id).await;
+                return Err(TerminalError::Other("terminal call cancelled".into()));
+            }
+            result = exit => result,
+        };
 
         let timed_out = match result {
             Ok(Ok(_)) => false,
-            Ok(Err(e)) => return Err(TerminalError::Other(e.to_string())),
+            Ok(Err(e)) => {
+                super::exit_watcher::release_terminal(
+                    &self.gateway,
+                    &session_id,
+                    &create_res.terminal_id,
+                )
+                .await;
+                return Err(TerminalError::Other(e.to_string()));
+            }
             Err(_) => {
                 // The wait timed out, so kill the command
                 let _ = self

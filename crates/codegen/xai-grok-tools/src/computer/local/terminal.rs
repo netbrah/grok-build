@@ -306,6 +306,7 @@ impl BackgroundReason {
 
 struct ProcessState {
     child: tokio::process::Child,
+    workspace_permit: Option<Arc<crate::contract::WorkspacePermit>>,
     /// Unix: dropped to `None` at reap — kept through the completed-task TTL,
     /// `kill_all` could `killpg` a recycled pid. Windows JobObjects have no such hazard.
     process_group: Option<std::sync::Arc<crate::util::ProcessGroup>>,
@@ -448,6 +449,9 @@ impl ProcessState {
 
     fn finish_output(&mut self, collection: Collection) {
         self.lifecycle.finish_output(collection);
+        if self.lifecycle.is_settled() {
+            self.workspace_permit = None;
+        }
     }
 
     async fn to_task_snapshot(&self, task_id: &str) -> TaskSnapshot {
@@ -1043,12 +1047,13 @@ impl LocalTerminalActor {
                     self.evict_if_foreground(&task_id);
                 }
             }
-            TerminalCommand::Run { request, reply } => {
+            TerminalCommand::Run { request, reply } if !reply.is_closed() => {
                 self.handle_run(request, reply).await;
             }
-            TerminalCommand::RunBackground { request, reply } => {
+            TerminalCommand::RunBackground { request, reply } if !reply.is_closed() => {
                 self.handle_run_background(request, reply).await;
             }
+            TerminalCommand::Run { .. } | TerminalCommand::RunBackground { .. } => {}
             TerminalCommand::GetTask { task_id, reply } => {
                 let snapshot = match self.processes.get(&task_id) {
                     Some(p) => Some(p.to_task_snapshot(&task_id).await),
@@ -1233,6 +1238,7 @@ impl LocalTerminalActor {
 
         let process_state = ProcessState {
             child,
+            workspace_permit: request.workspace_permit,
             process_group: Some(self.enroll_spawned(process_group)),
             output_buffer: Vec::new(),
             front_buffer: None,
@@ -1385,6 +1391,7 @@ impl LocalTerminalActor {
 
         let process_state = ProcessState {
             child,
+            workspace_permit: request.workspace_permit,
             process_group: Some(self.enroll_spawned(process_group)),
             output_buffer: Vec::new(),
             front_buffer: None,
@@ -1756,7 +1763,7 @@ impl LocalTerminalActor {
         if self
             .processes
             .get(task_id)
-            .is_some_and(|p| !p.bg_status.is_backgrounded())
+            .is_some_and(|p| !p.bg_status.is_backgrounded() && p.workspace_permit.is_none())
         {
             self.processes.remove(task_id);
         }
@@ -1768,7 +1775,7 @@ impl LocalTerminalActor {
             .iter()
             .filter(|(_, p)| {
                 // A mid-drain entry stays: its DrainedOutput resolves by this key.
-                if p.draining || !p.lifecycle.has_exited() {
+                if p.draining || !p.lifecycle.has_exited() || p.workspace_permit.is_some() {
                     return false;
                 }
                 if !p.bg_status.is_backgrounded() {
@@ -2041,6 +2048,11 @@ impl LocalTerminalActor {
                 );
             }
         }
+        for process in self.processes.values_mut() {
+            if process.workspace_permit.is_some() {
+                let _ = process.child.wait().await;
+            }
+        }
         self.processes.clear();
     }
 
@@ -2185,7 +2197,7 @@ impl LocalTerminalActor {
         }
 
         for id in &fg_ids {
-            self.processes.remove(id);
+            self.evict_if_foreground(id);
         }
     }
 
@@ -2222,7 +2234,7 @@ impl LocalTerminalActor {
         }
 
         for id in &fg_ids {
-            self.processes.remove(id);
+            self.evict_if_foreground(id);
         }
     }
 
@@ -3498,6 +3510,7 @@ mod tests {
         ));
 
         TerminalRunRequest {
+            workspace_permit: None,
             command: command.to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -3656,6 +3669,7 @@ mod tests {
             std::env::temp_dir().join(format!("terminal-test-timeout-{}.out", std::process::id()));
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "sleep 60".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -3687,6 +3701,7 @@ mod tests {
         let tool_call_id = "test-auto-bg";
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "sleep 60".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -3742,6 +3757,7 @@ mod tests {
         let tool_call_id = "test-bg-all";
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "sleep 60".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -3816,6 +3832,7 @@ mod tests {
         let tool_call_id = "test-fg-budget";
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "sleep 60".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -3878,6 +3895,7 @@ mod tests {
         ));
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "sleep 60".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -3920,6 +3938,7 @@ mod tests {
         let tool_call_id = "test-per-req-budget";
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "sleep 60".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -3969,6 +3988,7 @@ mod tests {
         let tool_call_id = "test-max-budget";
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "sleep 60".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -4016,6 +4036,7 @@ mod tests {
             std::env::temp_dir().join(format!("terminal-test-size-{}.out", std::process::id()));
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "yes".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -4062,6 +4083,7 @@ mod tests {
             std::env::temp_dir().join(format!("terminal-test-bg-{}.out", std::process::id()));
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "echo background_test && sleep 0.1".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -4100,6 +4122,7 @@ mod tests {
             std::env::temp_dir().join(format!("terminal-test-kill-{}.out", std::process::id()));
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "sleep 60".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -4133,6 +4156,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "for i in 1 2 3; do echo chunk_$i; sleep 0.15; done".to_string(),
             working_directory: tmp.path().to_path_buf(),
             env: HashMap::new(),
@@ -4200,6 +4224,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             // ~1.8 KB against a 200-char limit: truncation fires early and keeps firing.
             command: "for i in $(seq 1 60); do printf 'LINE%03d-XXXXXXXXXXXXXXXXXXXX\\n' \"$i\"; sleep 0.03; done".to_string(),
             working_directory: tmp.path().to_path_buf(),
@@ -4264,6 +4289,7 @@ mod tests {
         let output_file = tmp.path().join("output.log");
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: format!("head -c {output_amount} /dev/zero | tr '\\0' 'x'"),
             working_directory: tmp.path().to_path_buf(),
             env: HashMap::new(),
@@ -4298,6 +4324,7 @@ mod tests {
         let output_file = tmp.path().join("output.log");
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "head -c 200000 /dev/zero | tr '\\0' 'x'".to_string(),
             working_directory: tmp.path().to_path_buf(),
             env: HashMap::new(),
@@ -4331,6 +4358,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "echo hello".to_string(),
             working_directory: tmp.path().to_path_buf(),
             env: HashMap::new(),
@@ -4361,6 +4389,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "echo test; sleep 0.15; echo done".to_string(),
             working_directory: tmp.path().to_path_buf(),
             env: HashMap::new(),
@@ -4400,6 +4429,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "echo once; sleep 0.5".to_string(),
             working_directory: tmp.path().to_path_buf(),
             env: HashMap::new(),
@@ -4440,6 +4470,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "sleep 60".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -4469,6 +4500,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
 
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "echo before_timeout; sleep 60".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),
@@ -4499,6 +4531,7 @@ mod tests {
         // `sleep 300 &` inherits the pipe — without drain timeout this blocks forever.
         let backend = LocalTerminalBackend::new();
         let request = TerminalRunRequest {
+            workspace_permit: None,
             command: "sleep 300 &\nsleep 1\necho done".to_string(),
             working_directory: PathBuf::from("/tmp"),
             env: HashMap::new(),

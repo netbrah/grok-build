@@ -1,7 +1,10 @@
 use crate::types::resources::{ManagedGatewayToolClient, ManagedGatewayToolSource};
 use crate::{
     computer::types::{AsyncFileSystem, TerminalBackend},
-    contract::{Registration, SchemaProjection, ToolContract},
+    contract::{
+        Concurrency, Registration, SchemaProjection, ToolContract, WorkspaceDispatch,
+        WorkspacePermit,
+    },
     implementations::{
         codex, grok_build, grok_build_concise, grok_build_hashline, opencode,
         skills::types::SkillInfo,
@@ -325,6 +328,7 @@ type OutputConverter =
 /// Produced by [`FinalizedToolset::prepare_dispatch`] after the tools read guard has been dropped,
 /// so none of this is held across `.await`.
 struct DispatchParts {
+    workspace_access: Option<Concurrency>,
     /// Resolved `LocalRegistry` handle to dispatch through.
     lr_handle: Arc<dyn xai_computer_hub_core::ToolHandle>,
     /// Runtime context built for the call (resources, renderer, cwd,
@@ -849,7 +853,10 @@ impl ToolRegistryBuilder {
         let tool = Arc::new(T::default());
         let contract = tool
             .contract()
-            .bind::<T::Args>(tool.tool_namespace(), Registration::BuiltIn)
+            .bind::<T::Args>(
+                tool.tool_namespace(),
+                Registration::BuiltIn(std::any::TypeId::of::<T>()),
+            )
             .expect("built-in contract must match its registered argument type");
         let name = format!(
             "{}:{}",
@@ -2110,36 +2117,75 @@ impl FinalizedToolset {
                 }
             };
             let DispatchParts {
+                workspace_access,
                 lr_handle,
-                ctx,
+                mut ctx,
                 canonical_params,
                 output_converter,
                 effective_tool_name,
             } = parts;
 
+            let permit = match this.acquire_workspace(&inventory, workspace_access, &mut ctx).await {
+                Ok(permit) => permit,
+                Err(e) => {
+                    yield xai_tool_runtime::ToolStreamItem::Terminal(Err(e));
+                    return;
+                }
+            };
             let mut inner = lr_handle.execute(ctx, canonical_params).await;
             while let Some(item) = inner.next().await {
                 match item {
                     xai_tool_runtime::ToolStreamItem::Progress(p) => {
                         yield xai_tool_runtime::ToolStreamItem::Progress(p);
                     }
-                    xai_tool_runtime::ToolStreamItem::Terminal(Err(e)) => {
-                        yield xai_tool_runtime::ToolStreamItem::Terminal(Err(e));
-                        return;
-                    }
-                    xai_tool_runtime::ToolStreamItem::Terminal(Ok(typed)) => {
-                        let run_result = this
-                            .finalize_output(typed.value, &output_converter, effective_tool_name)
-                            .await;
+                    xai_tool_runtime::ToolStreamItem::Terminal(result) => {
+                        drop(inner);
+                        drop(permit);
+                        let run_result = match result {
+                            Ok(typed) => this
+                                .finalize_output(typed.value, &output_converter, effective_tool_name)
+                                .await,
+                            Err(e) => Err(e),
+                        };
                         yield xai_tool_runtime::ToolStreamItem::Terminal(run_result);
                         return;
                     }
                 }
             }
+            drop(inner);
+            drop(permit);
             yield xai_tool_runtime::ToolStreamItem::Terminal(Err(stream_no_terminal_error()));
         })
     }
-    /// Verify the pinned generation immediately before invoking its handle.
+    async fn acquire_workspace(
+        &self,
+        inventory: &Arc<ToolInventory>,
+        access: Option<Concurrency>,
+        ctx: &mut xai_tool_runtime::ToolCallContext,
+    ) -> Result<Option<Arc<WorkspacePermit>>, xai_tool_runtime::ToolError> {
+        let Some(workspace) = ctx.extensions.remove::<WorkspaceDispatch>() else {
+            return Ok(None);
+        };
+        let cancellation = ctx.get::<xai_tool_runtime::Cancellation>();
+        let token = cancellation.as_ref().map(|c| &c.0);
+        let permit = if let Some(access) = access {
+            let permit = WorkspacePermit::acquire(workspace.lock.clone(), access, token).await?;
+            ctx.extensions.insert_arc(permit.clone());
+            Some(permit)
+        } else {
+            None
+        };
+        // The session binding and the registration can both change while queued.
+        if !(workspace.still_bound)() || !Arc::ptr_eq(inventory, &self.inventory()) {
+            return Err(stale_approval());
+        }
+        if token.is_some_and(|token| token.is_cancelled()) {
+            return Err(crate::contract::cancelled());
+        }
+        Ok(permit)
+    }
+
+    /// Verify the pinned generation before queuing an approved call.
     fn prepare_dispatch(
         self: &Arc<Self>,
         inventory: &Arc<ToolInventory>,
@@ -2199,6 +2245,7 @@ impl FinalizedToolset {
                 .remove::<xai_tool_runtime::WorkspaceViewerContext>();
         }
         Ok(DispatchParts {
+            workspace_access: entry.contract.workspace_access(),
             lr_handle: entry.handle.clone(),
             ctx,
             canonical_params,
@@ -2331,9 +2378,12 @@ impl FinalizedToolset {
         T: xai_tool_runtime::Tool + ToolMetadata + std::fmt::Debug + 'static,
         T::Args: Into<ToolInput>,
     {
-        self.install_runtime_tool(tool.id().to_string(), tool, Registration::BuiltIn, |json| {
-            Ok(serde_json::from_value::<T::Args>(json)?.into())
-        })
+        self.install_runtime_tool(
+            tool.id().to_string(),
+            tool,
+            Registration::BuiltIn(std::any::TypeId::of::<T>()),
+            |json| Ok(serde_json::from_value::<T::Args>(json)?.into()),
+        )
     }
 
     /// External registrations always require approval, even for typed arguments.
@@ -4486,7 +4536,12 @@ mod tests {
             )
             .unwrap();
         let args = serde_json::json!({});
-        let ctx = approved_context(&toolset, "streamer", &args, "call-b");
+        let mut ctx = approved_context(&toolset, "streamer", &args, "call-b");
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        ctx.insert(WorkspaceDispatch {
+            lock: lock.clone(),
+            still_bound: Box::new(|| true),
+        });
         let mut stream = toolset.call_streaming_with_context("streamer", args, ctx);
         let mut progress_count = 0;
         let mut terminal: Option<ToolRunResult> = None;
@@ -4497,10 +4552,15 @@ mod tests {
                         terminal.is_none(),
                         "progress must arrive before the terminal"
                     );
+                    assert!(lock.try_read().is_err(), "still exclusive during progress");
                     assert!(matches!(p, xai_tool_runtime::ToolProgress::Text { .. }));
                     progress_count += 1;
                 }
                 xai_tool_runtime::ToolStreamItem::Terminal(result) => {
+                    assert!(
+                        lock.try_write().is_ok(),
+                        "released before terminal delivery"
+                    );
                     assert!(terminal.is_none(), "exactly one terminal");
                     terminal = Some(result.expect("terminal should be Ok"));
                 }

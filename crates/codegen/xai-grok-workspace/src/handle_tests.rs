@@ -940,6 +940,182 @@ async fn update_tool_config_identical_reapply_repairs_stale_resolve() {
         "the stored fingerprint must be unchanged by the identical recovery"
     );
 }
+#[tokio::test]
+async fn tool_dispatch_reads_overlap_and_writes_exclude_across_sessions_and_paths() {
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let handle = make_handle();
+    let parent = handle.session("main").unwrap().toolset();
+    let child = handle.create_session("child").unwrap().toolset();
+    let ops = crate::WorkspaceOps::Local {
+        handle: handle.clone(),
+    };
+    let lock = handle.tool_dispatch_lock();
+    assert!(Arc::ptr_eq(
+        &lock,
+        &ops.clone().workspace_handle().unwrap().tool_dispatch_lock()
+    ));
+    assert!(!Arc::ptr_eq(&lock, &make_handle().tool_dispatch_lock()));
+    assert!(!Arc::ptr_eq(&parent, &child));
+
+    let a = handle.root_cwd().unwrap().join("a");
+    let b = handle.root_cwd().unwrap().join("b");
+    for path in [&a, &b] {
+        std::fs::write(path, "before").unwrap();
+    }
+    let edit = |file: &std::path::Path| {
+        json!({
+            "file_path": file, "old_string": "before", "new_string": "after"
+        })
+    };
+
+    // Pause the parent inside its handler, after acquisition.
+    let pause = parent.resources.lock().await;
+    let mut reader = Box::pin(ops.call_tool(
+        "read_file",
+        json!({"target_file": a}),
+        "read-a",
+        Some("main"),
+    ));
+    assert!(futures::poll!(&mut reader).is_pending());
+    assert!(lock.try_write().is_err());
+    timeout(
+        Duration::from_secs(2),
+        ops.call_tool(
+            "read_file",
+            json!({"target_file": b}),
+            "read-b",
+            Some("child"),
+        ),
+    )
+    .await
+    .expect("a second reader must enter")
+    .unwrap();
+    let mut writer = Box::pin(ops.call_tool("search_replace", edit(&b), "write-b", Some("child")));
+    assert!(futures::poll!(&mut writer).is_pending());
+    assert!(
+        lock.try_read().is_err(),
+        "a writer queued behind the reader"
+    );
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "before");
+    drop(pause);
+    reader.await.unwrap();
+    writer.await.unwrap();
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "after");
+
+    let pause = parent.resources.lock().await;
+    let mut writer = Box::pin(ops.call_tool("search_replace", edit(&a), "write-a", Some("main")));
+    assert!(futures::poll!(&mut writer).is_pending());
+    assert!(lock.try_read().is_err());
+    let mut reader = Box::pin(ops.call_tool(
+        "read_file",
+        json!({"target_file": b}),
+        "again",
+        Some("child"),
+    ));
+    let mut second = Box::pin(ops.call_tool("search_replace", edit(&b), "again-b", Some("child")));
+    assert!(futures::poll!(&mut reader).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(second);
+    drop(pause);
+    writer.await.unwrap();
+    reader.await.unwrap();
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "after");
+}
+
+#[tokio::test]
+async fn tool_dispatch_pathless_writers_queue_only_after_approval_and_cancel_without_effects() {
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    let handle = make_handle();
+    let mut config = background_capable_cfg();
+    config.tools.extend([
+        tc("Codex:apply_patch", None),
+        tc("GrokBuild:todo_write", None),
+    ]);
+    let session = handle
+        .create_session_with_config(
+            "child",
+            None,
+            Some(config),
+            CapabilityMode::All,
+            None,
+            false,
+        )
+        .unwrap();
+    register_bash_cco_stub_on(&handle, "child");
+    let ops = crate::WorkspaceOps::Local {
+        handle: handle.clone(),
+    };
+    let lock = handle.tool_dispatch_lock();
+    let inventory = session.toolset().inventory();
+    let path = handle.root_cwd().unwrap().join("never-written");
+    for (name, args) in [
+        (
+            "run_terminal_cmd",
+            json!({"command": "true", "description":"check"}),
+        ),
+        (
+            "apply_patch",
+            json!({"patch": format!("*** Begin Patch\n*** Add File: {}\n+bad\n*** End Patch", path.display())}),
+        ),
+        ("todo_write", json!({"todos": []})),
+        (BASH_CCO_STUB_NAME, json!({})),
+    ] {
+        let reader = lock.read().await;
+        let token = CancellationToken::new();
+        let mut ctx = ToolCallContext::default();
+        ctx.insert(
+            inventory
+                .validate_call(name, &args)
+                .unwrap()
+                .approve(true)
+                .unwrap(),
+        );
+        ctx.insert(xai_tool_runtime::Cancellation(token.clone()));
+        let mut call = Box::pin(ops.call_tool_with_context(name, args, Some("child"), ctx));
+        assert!(futures::poll!(&mut call).is_pending(), "{name}");
+        // Tokio's fair lock stops admitting readers only once a writer is queued.
+        assert!(lock.try_read().is_err(), "{name} did not queue as a writer");
+        token.cancel();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), call)
+            .await
+            .expect("must cancel before the reader exits")
+            .unwrap_err();
+        assert!(matches!(
+            err.kind,
+            xai_tool_runtime::ToolErrorKind::Cancelled
+        ));
+        drop(reader);
+        assert!(lock.try_write().is_ok());
+    }
+    assert!(!path.exists());
+
+    let writer = lock.write().await;
+    let mut call =
+        Box::pin(ops.call_tool(BASH_CCO_STUB_NAME, json!({}), "unapproved", Some("child")));
+    assert!(matches!(
+        futures::poll!(&mut call),
+        std::task::Poll::Ready(Err(_))
+    ));
+    let mut queued = Box::pin(ops.call_tool(
+        "read_file",
+        json!({"target_file":path}),
+        "old",
+        Some("child"),
+    ));
+    assert!(futures::poll!(&mut queued).is_pending());
+    assert!(
+        handle
+            .replace_session_toolset_if_mapped("child", handle.session("main").unwrap().toolset())
+    );
+    drop(writer);
+    assert!(queued.await.unwrap_err().detail.contains("changed"));
+}
+
 /// The `Terminal` resource of a session's current toolset.
 async fn toolset_terminal(
     toolset: &Arc<xai_grok_tools::registry::types::FinalizedToolset>,
@@ -986,6 +1162,7 @@ pub(crate) fn terminal_run_request(
     tool_call_id: &str,
 ) -> xai_grok_tools::computer::types::TerminalRunRequest {
     xai_grok_tools::computer::types::TerminalRunRequest {
+        workspace_permit: None,
         command: command.to_string(),
         working_directory: out_dir.to_path_buf(),
         env: std::collections::HashMap::new(),

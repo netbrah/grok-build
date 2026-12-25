@@ -663,8 +663,6 @@ pub(crate) struct PreparedToolCall {
     /// Resolved target for meta-dispatch tools (`use_tool`, `CallMcpTool`); `None` for ordinary tools.
     /// See [`ToolInput::dispatch_target_name`].
     dispatch_target_name: Option<String>,
-    /// Read-only per `ToolKind`; decides whether the call takes the per-file lock.
-    is_read_only: bool,
     rewriting_hook: Option<String>,
     additional_context: Vec<xai_grok_hooks::dispatcher::AdditionalContext>,
 }

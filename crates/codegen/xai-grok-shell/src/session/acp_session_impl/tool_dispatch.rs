@@ -1,5 +1,5 @@
 //! Tool dispatch helpers for `SessionActor`.
-//! Covers `dispatch_tool` and its lock and display helpers, direct bash-mode execution, and tool argument parse-error formatting.
+//! Covers tool execution and display, direct bash mode, and tool argument parse errors.
 
 use super::*;
 use xai_grok_sampling_types::conversation::tool_search::{
@@ -41,6 +41,7 @@ pub(super) async fn dispatch_tool(
         session_id,
         origin,
         xai_grok_tools::types::source_summary::SourceSummarySlot::new(),
+        tokio_util::sync::CancellationToken::new(),
     )
     .await
 }
@@ -51,6 +52,7 @@ pub(super) async fn dispatch_observed(
     session_id: &str,
     origin: xai_grok_tools::types::tool_call_origin::ToolCallOrigin,
     slot: xai_grok_tools::types::source_summary::SourceSummarySlot,
+    cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
     let mut ctx = xai_tool_runtime::ToolCallContext::new(
         xai_tool_protocol::ToolCallId::new(prepared.tool_call_id.0.as_ref())
@@ -61,6 +63,7 @@ pub(super) async fn dispatch_observed(
     }
     ctx.insert(origin);
     ctx.insert(slot);
+    ctx.insert(xai_tool_runtime::Cancellation(cancellation));
     workspace_ops
         .call_tool_with_context(
             &prepared.tool_name,
@@ -74,12 +77,6 @@ pub(super) async fn dispatch_observed(
 /// First string-valued argument among `keys`, in priority order.
 fn str_arg<'a>(args: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| args.get(*k)?.as_str())
-}
-
-/// Extract the workspace path that a tool call targets, to serialize concurrent same-file edits inside `execute_tool_calls`.
-/// Shared with `FinalizedToolset`'s per-call write lock (`xai_grok_tools::util::lock_path`) so both dispatchers key one file identically.
-pub(super) fn lock_path_for_args(args: &serde_json::Value, cwd: &Path) -> Option<String> {
-    xai_grok_tools::util::lock_path::lock_path_for_args(args, cwd)
 }
 
 /// Pull the path a read/list tool targets and classify it against the store.
@@ -348,7 +345,40 @@ impl SessionActor {
         )
         .await;
 
+        let lock = self
+            .workspace_ops
+            .workspace_handle()
+            .ok_or_else(|| {
+                acp::Error::internal_error().data("Direct bash requires a local workspace")
+            })?
+            .tool_dispatch_lock();
+        let cancellation = self
+            .state
+            .lock()
+            .await
+            .running_task
+            .as_ref()
+            .map(|task| task.cancellation.clone());
+        let permit =
+            match xai_grok_tools::contract::WorkspacePermit::write(lock, cancellation.as_ref())
+                .await
+            {
+                Ok(permit) => permit,
+                Err(err) if err.kind == xai_tool_runtime::ToolErrorKind::Cancelled => {
+                    return Ok(PromptTurnOk {
+                        stop_reason: acp::StopReason::Cancelled,
+                        total_tokens: self.chat_state_handle.get_total_tokens().await,
+                        turn_snapshot: None,
+                        completion_kind: PromptCompletionKind::mid_turn_abort(None),
+                        structured_output: None,
+                        usage: None,
+                        tool_overrides: self.effective_tool_overrides(),
+                    });
+                }
+                Err(err) => return Err(acp::Error::internal_error().data(err.to_string())),
+            };
         let request = TerminalRunRequest {
+            workspace_permit: Some(Arc::clone(&permit)),
             tool_call_id: tool_call_id.clone(),
             command: command.clone(),
             cwd: self.tool_context.cwd.clone(),
@@ -360,6 +390,7 @@ impl SessionActor {
         };
 
         let result = self.tool_context.terminal.run(request).await;
+        drop(permit);
 
         // Format the output
         let (output, exit_code, timed_out, signal) = match result {

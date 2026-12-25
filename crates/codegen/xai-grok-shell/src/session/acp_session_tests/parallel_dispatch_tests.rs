@@ -1,8 +1,4 @@
-//! These tests verify the parallel dispatch path (GROK_PARALLEL_TOOL_DISPATCH):
-//! - Phase 1: prepare_tool_call for each tool
-//! - Phase 2: permission prompts (if any)
-//! - Phase 3: parallel dispatch via dispatch_tool
-//! - Post-tool hooks and followups
+//! Session dispatch, permission decisions, and incremental result delivery.
 
 use super::*;
 
@@ -22,6 +18,7 @@ use xai_grok_tools::implementations::grok_build::task::types::{
 
 struct FixedActiveMessageBackend {
     outcome: ActiveAgentMessageOutcome,
+    wait_for_reply: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
 }
 
 #[async_trait::async_trait]
@@ -42,6 +39,11 @@ impl SubagentBackend for FixedActiveMessageBackend {
     }
 
     async fn send_active_message(&self, _: ActiveAgentMessageRequest) -> ActiveAgentMessageOutcome {
+        if let Some(wait) = &self.wait_for_reply {
+            let (reply, received) = oneshot::channel();
+            wait.send(reply).unwrap();
+            received.await.unwrap();
+        }
         self.outcome.clone()
     }
 
@@ -190,16 +192,7 @@ async fn generic_tool_completion_chokepoint_has_exact_active_message_cardinality
             let actor =
                 super::support::create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
             *actor.agent.borrow_mut() = super::support::test_agent_with_active_message_tool().await;
-            actor
-                .workspace_ops
-                .bind_local_session(
-                    &actor.session_id_string(),
-                    actor.tool_context.cwd.as_path().to_path_buf(),
-                    actor.tool_context.hunk_tracker_handle.clone(),
-                    actor.agent.borrow().tool_bridge().toolset(),
-                    None,
-                )
-                .expect("bind_local_session must succeed");
+            bind_tools(&actor);
             actor
                 .agent
                 .borrow()
@@ -255,7 +248,10 @@ async fn generic_tool_completion_chokepoint_has_exact_active_message_cardinality
                     .borrow()
                     .tool_bridge()
                     .update_resource(SubagentBackendResource(std::sync::Arc::new(
-                        FixedActiveMessageBackend { outcome },
+                        FixedActiveMessageBackend {
+                            outcome,
+                            wait_for_reply: None,
+                        },
                     )))
                     .await;
                 let events = execute_with_captured_active_message_events(
@@ -306,313 +302,223 @@ async fn generic_tool_completion_chokepoint_has_exact_active_message_cardinality
         .await;
 }
 
-#[tokio::test]
-async fn test_parallel_dispatch_basic() {
-    // Ordering correctness: verify that futures::future::join_all preserves the order of results matching the order of input futures.
-    // In Phase 2, dispatch_futures is built by mapping approved.iter() to dispatch_tool calls Phase 3 zips approved.into_iter() with dispatch_results, so result[i] must correspond to approved[i].
-
-    use futures::future::join_all;
-
-    // Simulate 3 tools with different latencies
-    let futures = vec![
-        Box::pin(async { (0, "tool_a") })
-            as std::pin::Pin<Box<dyn futures::Future<Output = (i32, &'static str)>>>,
-        Box::pin(async {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            (1, "tool_b")
-        }),
-        Box::pin(async { (2, "tool_c") }),
-    ];
-
-    let results = join_all(futures).await;
-
-    // Results must be in input order, not completion order
-    assert_eq!(*at(&results, 0), (0, "tool_a"));
-    assert_eq!(*at(&results, 1), (1, "tool_b"));
-    assert_eq!(*at(&results, 2), (2, "tool_c"));
+fn bind_tools(actor: &SessionActor) {
+    assert!(
+        actor
+            .workspace_ops
+            .bind_local_session(
+                &actor.session_id_string(),
+                actor.tool_context.cwd.as_path().to_path_buf(),
+                actor.tool_context.hunk_tracker_handle.clone(),
+                actor.agent.borrow().tool_bridge().toolset(),
+                None,
+            )
+            .unwrap()
+    );
 }
 
-#[test]
-fn test_parallel_dispatch_permission_reject() {
-    // Permission rejection abort: when prepare_tool_call returns Err(ToolLoop::PermissionReject), subsequent tools should not be dispatched
-    //
-    // Verify the logic: once final_result is set, remaining tools are skipped.
-    let mut final_result: Option<ToolLoop> = None;
-    let tool_calls = ["tool_0", "tool_1", "tool_2"];
-    let mut approved_count = 0;
-
-    for (idx, _call) in tool_calls.iter().enumerate() {
-        if final_result.is_some() {
-            // Would skip this tool in real code
-            continue;
-        }
-        // Simulate: tool_1 gets permission rejected
-        if idx == 1 {
-            final_result = Some(ToolLoop::PermissionReject {
-                tool_name: "tool_1".to_string(),
-                reason: "rejected".to_string(),
+#[tokio::test]
+async fn tool_calls_only_execute_resolved_permissions() {
+    use xai_grok_workspace::permission::{PermissionCommand, PermissionResolution};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut actor = support::plain_actor().await;
+            *actor.agent.borrow_mut() =
+                support::test_agent_with_tools(support::read_and_edit_toolset()).await;
+            bind_tools(&actor);
+            let gateway = GatewaySender::new(mpsc::unbounded_channel().0);
+            support::install_permission_manager(&mut actor, false, gateway);
+            let PermissionHandle::Actor { cmd_tx, .. } = &mut actor.permissions else {
+                panic!("expected a permission actor");
+            };
+            let (tx, mut commands) = mpsc::unbounded_channel();
+            *cmd_tx = tx;
+            let root = tempfile::tempdir().unwrap();
+            let calls = ["unresolved", "allowed", "rejected", "skipped"].map(|id| {
+                let path = root.path().join(id);
+                std::fs::write(&path, "a\n").unwrap();
+                support::search_replace_call_at(id, path.to_str().unwrap())
             });
-            continue;
-        }
-        approved_count += 1;
-    }
-
-    // Only tool_0 should be approved; tool_1 triggers rejection; tool_2 is skipped
-    assert_eq!(approved_count, 1);
-    assert!(final_result.is_some());
-    assert!(matches!(
-        final_result,
-        Some(ToolLoop::PermissionReject { .. })
-    ));
-}
-#[test]
-fn test_parallel_dispatch_followups() {
-    // Deferred followups placement: handle_bridge_tool_success returns Vec<ConversationItem> followups that get extended into deferred_followups.
-    // In Phase 3: let followups = handle_bridge_tool_success(...).await?; deferred_followups.extend(followups);.
-    let mut deferred_followups: Vec<&str> = Vec::new();
-
-    // Simulate followups from 2 tools
-    let followups_tool_0 = vec!["followup_a", "followup_b"];
-    let followups_tool_1 = vec!["followup_c"];
-
-    deferred_followups.extend(followups_tool_0);
-    deferred_followups.extend(followups_tool_1);
-
-    assert_eq!(deferred_followups.len(), 3);
-    assert_eq!(*at(&deferred_followups, 0), "followup_a");
-    assert_eq!(*at(&deferred_followups, 1), "followup_b");
-    assert_eq!(*at(&deferred_followups, 2), "followup_c");
-}
-
-#[test]
-fn test_parallel_dispatch_hooks() {
-    // Dispatching a single tool should behave identically to the serial path.
-    // The parallel dispatch infrastructure (prepare_tool_call, then dispatch_tool, then post-flight) should work for N=1 without special casing.
-    let approved_count = 1;
-    let dispatch_futures_count = approved_count; // 1:1 mapping
-    let results_count = 1; // incremental stream yields same count
-
-    assert_eq!(approved_count, dispatch_futures_count);
-    assert_eq!(dispatch_futures_count, results_count);
-
-    // Also verify the Phase 3 indexed slot works for single element
-    let approved = ["single_tool"];
-    let ok_val: Result<&str, ()> = Ok("success");
-    let results = [ok_val];
-    let pairs: Vec<_> = approved.iter().zip(results.iter()).collect();
-    assert_eq!(pairs.len(), 1);
-}
-
-/// Incremental completion ordering: fast tool results must reach the client before slow siblings finish.
-/// Regression for the batch barrier where `join_all` deferred every `ToolCallUpdate(status=Completed)` until the slowest tool in the round finished.
-#[tokio::test]
-async fn incremental_dispatch_surfaces_fast_tool_before_slow_sibling() {
-    use futures::future::BoxFuture;
-    use futures::stream::{FuturesUnordered, StreamExt};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
-    let fast_done = Arc::new(AtomicBool::new(false));
-    let slow_done = Arc::new(AtomicBool::new(false));
-    let fast_flag = Arc::clone(&fast_done);
-    let slow_flag = Arc::clone(&slow_done);
-
-    let mut stream: FuturesUnordered<BoxFuture<'static, (usize, &'static str)>> =
-        FuturesUnordered::new();
-    stream.push(Box::pin(async move {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        fast_flag.store(true, Ordering::SeqCst);
-        (0usize, "grep")
-    }));
-    stream.push(Box::pin(async move {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        slow_flag.store(true, Ordering::SeqCst);
-        (1usize, "wait_tasks")
-    }));
-
-    let mut completion_order = Vec::new();
-    while let Some((idx, name)) = stream.next().await {
-        completion_order.push((idx, name));
-        // Fast tool must finish first; incremental post-flight depends on this to stream grep results before the wait tool returns
-        if idx == 0 {
-            assert!(
-                !slow_done.load(Ordering::SeqCst),
-                "fast tool must complete before slow sibling; incremental UI streaming depends on this ordering"
+            let respond = async {
+                for decision in [
+                    Decision::Ask,
+                    Decision::Allow,
+                    Decision::Reject("stop".to_owned()),
+                ] {
+                    let Some(PermissionCommand::Request { respond_to, .. }) = commands.recv().await
+                    else {
+                        panic!("expected a permission request");
+                    };
+                    respond_to
+                        .send(PermissionResolution {
+                            decision,
+                            event: None,
+                        })
+                        .unwrap();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(actor.execute_tool_calls(calls.to_vec(), None), respond)
+            })
+            .await
+            .expect("permission decisions must settle the whole batch");
+            assert!(matches!(result, Ok(ToolLoop::PermissionReject { .. })));
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("allowed")).unwrap(),
+                "b\n"
             );
-            assert!(fast_done.load(Ordering::SeqCst));
-        }
+            for id in ["unresolved", "rejected", "skipped"] {
+                assert_eq!(
+                    std::fs::read_to_string(root.path().join(id)).unwrap(),
+                    "a\n",
+                    "{id}"
+                );
+            }
+            assert!(
+                support::tool_result_text(&actor, "unresolved")
+                    .await
+                    .contains("not executed")
+            );
+        })
+        .await;
+}
+
+async fn abort_when_writer_queues(actor: &SessionActor, lock: &tokio::sync::RwLock<()>) {
+    // The test holds a reader. Tokio stops admitting readers once a writer queues.
+    while lock.try_read().is_ok() {
+        tokio::task::yield_now().await;
     }
-
-    assert_eq!(completion_order.len(), 2);
-    assert_eq!(*at(&completion_order, 0), (0, "grep"));
-    assert_eq!(*at(&completion_order, 1), (1, "wait_tasks"));
-    assert!(fast_done.load(Ordering::SeqCst));
-    assert!(slow_done.load(Ordering::SeqCst));
+    actor
+        .state
+        .lock()
+        .await
+        .running_task
+        .as_ref()
+        .unwrap()
+        .abort();
 }
 
-/// Regression for the race where two toolsets edited the same file concurrently.
-/// `lock_path_for_args` is the per-call key `execute_tool_calls` Phase 2 uses to bucket concurrent calls into per-file `tokio::sync::Mutex` groups.
-/// The compat toolset input types use `path`, and grok_build's `read_file` uses `target_file`.
-#[test]
-fn lock_path_for_args_matches_grok_build_file_path() {
-    // grok_build search_replace / opencode EditTool / WriteTool / etc.
-    let args = serde_json::json!({
-        "file_path": "/repo/src/main.rs",
-        "old_string": "foo",
-        "new_string": "bar",
-    });
-    assert_eq!(
-        lock_path_for_args(&args, Path::new("/cwd")),
-        Some("/repo/src/main.rs".to_owned())
-    );
+#[tokio::test]
+async fn tool_dispatch_turn_abort_cancels_approved_edit_before_workspace_release() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let actor = support::plain_actor().await;
+            *actor.agent.borrow_mut() =
+                support::test_agent_with_tools(support::read_and_edit_toolset()).await;
+            bind_tools(&actor);
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("edit.txt");
+            std::fs::write(&path, "a\n").unwrap();
+            let call = |id| support::search_replace_call_at(id, path.to_str().unwrap());
+            let lock = actor
+                .workspace_ops
+                .workspace_handle()
+                .unwrap()
+                .tool_dispatch_lock();
+            let held = lock.read().await;
+            actor.state.lock().await.running_task = Some(support::running_task_stub("first"));
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    actor.execute_tool_calls(vec![call("blocked")], None),
+                    abort_when_writer_queues(&actor, &lock),
+                )
+            })
+            .await
+            .expect("a cancelled call must finish while the lock is held");
+            assert!(matches!(result, Ok(ToolLoop::Cancelled)));
+            drop(held);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\n");
+            actor.state.lock().await.running_task = Some(support::running_task_stub("next"));
+            let next = tokio::time::timeout(
+                Duration::from_secs(5),
+                actor.execute_tool_calls(vec![call("next")], None),
+            )
+            .await
+            .expect("the cancelled writer must leave the queue")
+            .unwrap();
+            assert!(matches!(next, ToolLoop::Continue));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\n");
+        })
+        .await;
 }
 
-#[test]
-fn lock_path_for_args_normalizes_relative_aliases() {
-    let cwd = Path::new("/repo");
-    let direct = serde_json::json!({ "file_path": "src/main.rs" });
-    let dotted = serde_json::json!({ "file_path": "./src/main.rs" });
-    let parent = serde_json::json!({ "file_path": "src/tmp/../main.rs" });
-    let absolute = serde_json::json!({ "file_path": "/repo/src/main.rs" });
-
-    let expected = Some("/repo/src/main.rs".to_owned());
-    assert_eq!(lock_path_for_args(&direct, cwd), expected);
-    assert_eq!(lock_path_for_args(&dotted, cwd), expected);
-    assert_eq!(lock_path_for_args(&parent, cwd), expected);
-    assert_eq!(lock_path_for_args(&absolute, cwd), expected);
+#[tokio::test]
+async fn tool_dispatch_direct_bash_wait_is_cancellable() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (actor, _gateway) = support::build_actor().await;
+            actor.state.lock().await.running_task = Some(support::running_task_stub("bash"));
+            let lock = actor
+                .workspace_ops
+                .workspace_handle()
+                .unwrap()
+                .tool_dispatch_lock();
+            let _held = lock.read().await;
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    actor.handle_direct_bash_command("bash", "echo queued".to_owned(), &[]),
+                    abort_when_writer_queues(&actor, &lock),
+                )
+            })
+            .await
+            .expect("direct bash must stop while queued");
+            assert_eq!(result.unwrap().stop_reason, acp::StopReason::Cancelled);
+        })
+        .await;
 }
 
-#[cfg(unix)]
-#[test]
-fn lock_path_for_args_canonicalizes_symlink_aliases() {
-    use std::os::unix::fs::symlink;
+#[tokio::test]
+async fn tool_dispatch_publishes_sibling_write_while_subagent_reply_is_pending() {
+    use xai_grok_tools::implementations::grok_build::task::backend::SubagentBackendResource;
+    use xai_grok_tools::implementations::grok_build::task::types::SubagentDepthCounter;
 
-    let directory = tempfile::tempdir().unwrap();
-    let real = directory.path().join("real");
-    let alias = directory.path().join("alias");
-    std::fs::create_dir(&real).unwrap();
-    std::fs::write(real.join("main.rs"), "fn main() {}").unwrap();
-    symlink(&real, &alias).unwrap();
-
-    for filename in ["main.rs", "not-created-yet.rs"] {
-        let real_args = serde_json::json!({ "file_path": real.join(filename) });
-        let alias_args = serde_json::json!({ "file_path": alias.join(filename) });
-        assert_eq!(
-            lock_path_for_args(&real_args, directory.path()),
-            lock_path_for_args(&alias_args, directory.path()),
-            "{filename}"
-        );
-    }
-}
-
-#[test]
-fn lock_path_for_args_matches_path_arg() {
-    // StrReplace / Write / Read / Delete all serialize under `path`.
-    let args = serde_json::json!({
-        "path": "/repo/src/main.rs",
-        "old_string": "foo",
-        "new_string": "bar",
-    });
-    assert_eq!(
-        lock_path_for_args(&args, Path::new("/cwd")),
-        Some("/repo/src/main.rs".to_owned())
-    );
-}
-
-#[test]
-fn lock_path_for_args_matches_grok_build_target_file() {
-    // grok_build read_file uses #[serde(rename = "target_file")].
-    let args = serde_json::json!({
-        "target_file": "/repo/src/main.rs",
-    });
-    assert_eq!(
-        lock_path_for_args(&args, Path::new("/cwd")),
-        Some("/repo/src/main.rs".to_owned())
-    );
-}
-
-#[test]
-fn lock_path_for_args_returns_none_for_pathless_tools() {
-    // Tools like run_terminal_cmd or web_search have no workspace path; they must not be bucketed into a file lock and must run fully concurrently
-    let args = serde_json::json!({
-        "command": "ls -la",
-        "description": "list",
-    });
-    assert_eq!(lock_path_for_args(&args, Path::new("/cwd")), None);
-    assert_eq!(
-        lock_path_for_args(&serde_json::json!({}), Path::new("/cwd")),
-        None
-    );
-    assert_eq!(
-        lock_path_for_args(&serde_json::json!(null), Path::new("/cwd")),
-        None
-    );
-}
-
-#[test]
-fn lock_path_for_args_ignores_non_string_path_values() {
-    // Defensive: if a model emits a non-string, treat it as no lock rather than panicking or coercing; the tool layer will reject it
-    let args = serde_json::json!({"file_path": 42});
-    assert_eq!(lock_path_for_args(&args, Path::new("/cwd")), None);
-    let args = serde_json::json!({"path": ["/a", "/b"]});
-    assert_eq!(lock_path_for_args(&args, Path::new("/cwd")), None);
-}
-
-#[test]
-fn lock_path_for_args_buckets_parallel_compat_strreplace_to_same_lock() {
-    // The exact symptom of the bug: two compat StrReplace calls in one batch targeting the same file both returned None here and raced on the file
-    // Both must hash to the same bucket so the dispatcher serializes them via a per-file Mutex
-    let call_a = serde_json::json!({
-        "path": "/repo/src/main.rs",
-        "old_string": "foo",
-        "new_string": "bar",
-    });
-    let call_b = serde_json::json!({
-        "path": "/repo/src/main.rs",
-        "old_string": "baz",
-        "new_string": "qux",
-    });
-    assert_eq!(
-        lock_path_for_args(&call_a, Path::new("/cwd")),
-        lock_path_for_args(&call_b, Path::new("/cwd"))
-    );
-    assert_eq!(
-        lock_path_for_args(&call_a, Path::new("/cwd")),
-        Some("/repo/src/main.rs".to_owned())
-    );
-
-    // Cross-file calls must bucket independently so they keep running concurrently; otherwise we'd serialize unrelated edits and tank batch latency
-    let call_c = serde_json::json!({
-        "path": "/repo/src/lib.rs",
-        "old_string": "x",
-        "new_string": "y",
-    });
-    assert_ne!(
-        lock_path_for_args(&call_a, Path::new("/cwd")),
-        lock_path_for_args(&call_c, Path::new("/cwd"))
-    );
-}
-
-#[test]
-fn lock_path_for_args_buckets_grok_build_and_compat_to_same_lock_for_same_file() {
-    // A mixed batch of grok_build search_replace and compat.
-    // StrReplace in the same turn must still serialize on the shared file path.
-    // That mix is possible if the harness ever exposes both toolsets, or during a toolset migration file_path takes precedence over path when both are present, but neither tool emits both keys today.
-    let grok = serde_json::json!({
-        "file_path": "/repo/src/main.rs",
-        "old_string": "a",
-        "new_string": "b",
-    });
-    let compat = serde_json::json!({
-        "path": "/repo/src/main.rs",
-        "old_string": "c",
-        "new_string": "d",
-    });
-    assert_eq!(
-        lock_path_for_args(&grok, Path::new("/cwd")),
-        lock_path_for_args(&compat, Path::new("/cwd"))
-    );
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let actor = support::plain_actor().await;
+            *actor.agent.borrow_mut() = support::test_agent_with_active_message_tool().await;
+            bind_tools(&actor);
+            let (requests, mut pending) = mpsc::unbounded_channel();
+            let bridge = actor.tool_bridge_handle();
+            bridge.update_resource(SubagentDepthCounter(0)).await;
+            bridge
+                .update_resource(SubagentBackendResource(Arc::new(
+                    FixedActiveMessageBackend {
+                        outcome: ActiveAgentMessageOutcome::Accepted {
+                            message_id: "reply".into(),
+                        },
+                        wait_for_reply: Some(requests),
+                    },
+                )))
+                .await;
+            let calls = vec![
+                active_message_call("parked", "hello"),
+                unrelated_tool_call("todo"),
+            ];
+            let reply = async {
+                let release = pending.recv().await.unwrap();
+                loop {
+                    let conversation = actor.chat_state_handle.get_conversation().await;
+                    if let Some(result) = conversation.iter().find_map(|item| match item {
+                        ConversationItem::ToolResult(result) => Some(result),
+                        _ => None,
+                    }) {
+                        assert_eq!(result.tool_call_id, "todo");
+                        assert!(result.content.to_string().contains("[completed] t1: do"));
+                        release.send(()).unwrap();
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(actor.execute_tool_calls(calls, None), reply)
+            })
+            .await
+            .expect("a pending subagent reply must not block a writer or its postflight");
+            assert!(matches!(result, Ok(ToolLoop::Continue)));
+            assert!(!support::tool_result_text(&actor, "parked").await.is_empty());
+        })
+        .await;
 }
 
 /// Regression: skill-discovery reminders must land after all tool results, not mid-batch.

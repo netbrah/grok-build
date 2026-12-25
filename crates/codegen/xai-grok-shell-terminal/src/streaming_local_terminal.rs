@@ -109,6 +109,36 @@ impl SessionNotificationSender for GatedNotifier {
 
 type ChildHandle = Arc<Mutex<Box<dyn process_wrap::tokio::ChildWrapper>>>;
 
+struct RunningShell {
+    child: ChildHandle,
+    workspace_permit: Option<Arc<xai_grok_tools::contract::WorkspacePermit>>,
+}
+
+impl RunningShell {
+    async fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        let status = try_get_exit_status(&self.child).await?;
+        self.workspace_permit = None;
+        Some(status)
+    }
+}
+
+impl Drop for RunningShell {
+    fn drop(&mut self) {
+        let Some(permit) = self.workspace_permit.take() else {
+            return;
+        };
+        let child = self.child.clone();
+        tokio::spawn(async move {
+            let mut child = child.lock().await;
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+            drop(permit);
+        });
+    }
+}
+
 #[derive(Debug, Default)]
 struct OutputState {
     output: Vec<u8>,
@@ -415,7 +445,10 @@ pub struct StreamingLocalTerminalRunner {
 
 #[async_trait::async_trait]
 impl AsyncTerminalRunner for StreamingLocalTerminalRunner {
-    async fn run(&self, request: TerminalRunRequest) -> Result<TerminalRunResult, TerminalError> {
+    async fn run(
+        &self,
+        mut request: TerminalRunRequest,
+    ) -> Result<TerminalRunResult, TerminalError> {
         let child = spawn_shell_command(&request.command, &request.cwd, &request.env)
             .map_err(|e| TerminalError::Other(format!("failed to start shell: {e}")))?;
 
@@ -424,12 +457,15 @@ impl AsyncTerminalRunner for StreamingLocalTerminalRunner {
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let child_handle = Arc::new(Mutex::new(child));
+        let mut shell = RunningShell {
+            child: Arc::new(Mutex::new(child)),
+            workspace_permit: request.workspace_permit.take(),
+        };
         let output_state = Arc::new(Mutex::new(OutputState::default()));
         let exit_notify = Arc::new(tokio::sync::Notify::new());
 
         let entry = Arc::new(TerminalEntry {
-            child: child_handle.clone(),
+            child: shell.child.clone(),
             output_state: output_state.clone(),
             exit_notify: exit_notify.clone(),
             cwd: request.cwd.to_string(),
@@ -444,7 +480,7 @@ impl AsyncTerminalRunner for StreamingLocalTerminalRunner {
         let result = self
             .run_streaming_loop(
                 &request,
-                child_handle.clone(),
+                &mut shell,
                 output_state.clone(),
                 exit_notify.clone(),
                 request.output_file.clone(),
@@ -470,7 +506,7 @@ impl AsyncTerminalRunner for StreamingLocalTerminalRunner {
 
             tokio::task::spawn_local(async move {
                 wait_background_completion(
-                    child_handle,
+                    shell,
                     output_state,
                     exit_notify,
                     notifier,
@@ -492,12 +528,12 @@ impl StreamingLocalTerminalRunner {
     async fn run_streaming_loop(
         &self,
         request: &TerminalRunRequest,
-        child_handle: ChildHandle,
+        shell: &mut RunningShell,
         output_state: Arc<Mutex<OutputState>>,
         exit_notify: Arc<tokio::sync::Notify>,
         output_file: Option<PathBuf>,
     ) -> Result<TerminalRunResult, TerminalError> {
-        let (mut stdout, mut stderr) = take_child_io(&child_handle).await?;
+        let (mut stdout, mut stderr) = take_child_io(&shell.child).await?;
 
         let mut output_buf = Vec::new();
         let mut stdout_tmp = [0u8; READ_BUFFER_SIZE];
@@ -566,7 +602,7 @@ impl StreamingLocalTerminalRunner {
 
             if stdout.is_none()
                 && stderr.is_none()
-                && let Some(process_status) = try_get_exit_status(&child_handle).await
+                && let Some(process_status) = shell.try_wait().await
             {
                 // Flush file before returning
                 if let Some(ref mut file) = file_handle {
@@ -664,7 +700,7 @@ impl StreamingLocalTerminalRunner {
                     return self
                         .finish_timeout(
                             request,
-                            &child_handle,
+                            &shell.child,
                             &output_buf,
                             truncated,
                             &output_state,
@@ -975,7 +1011,7 @@ async fn finalize_output_state(
 /// Waits for a backgrounded process to complete and sends the final notification.
 /// The main run() has already returned; this task keeps running to clean up.
 async fn wait_background_completion(
-    child_handle: ChildHandle,
+    mut shell: RunningShell,
     output_state: Arc<Mutex<OutputState>>,
     exit_notify: Arc<tokio::sync::Notify>,
     notifier: Arc<dyn SessionNotificationSender>,
@@ -988,7 +1024,7 @@ async fn wait_background_completion(
 
     // Wait for the process to exit
     loop {
-        if let Some(process_status) = try_get_exit_status(&child_handle).await {
+        if let Some(process_status) = shell.try_wait().await {
             let exit_status = extract_exit_status(process_status);
 
             let (output_buf, truncated) = {
@@ -1149,6 +1185,7 @@ mod tests {
 
     fn make_request(tool_call_id: &str, command: &str) -> TerminalRunRequest {
         TerminalRunRequest {
+            workspace_permit: None,
             tool_call_id: acp::ToolCallId::new(tool_call_id),
             command: command.to_string(),
             cwd: AbsPathBuf::new(std::env::current_dir().unwrap()).unwrap(),
@@ -1189,6 +1226,49 @@ mod tests {
         let statuses = extract_statuses(&notifier.notifications.lock().await);
         assert!(statuses.contains(&acp::ToolCallStatus::InProgress));
         assert!(statuses.contains(&acp::ToolCallStatus::Completed));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_dispatch_backgrounded_direct_command_keeps_writer_until_exit() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let session_id = "direct-workspace-session";
+                let tool_id = "direct-workspace-call";
+                let runner = StreamingLocalTerminalRunner {
+                    notifier: Arc::new(TestNotifier {
+                        notifications: Mutex::new(vec![]),
+                    }),
+                    session_id: acp::SessionId::new(session_id),
+                };
+                let lock = Arc::new(tokio::sync::RwLock::new(()));
+                let mut request = make_request(tool_id, "exec sleep 60");
+                request.workspace_permit = Some(
+                    xai_grok_tools::contract::WorkspacePermit::write(lock.clone(), None)
+                        .await
+                        .unwrap(),
+                );
+                let run = tokio::task::spawn_local(async move { runner.run(request).await });
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while get_terminal_output(session_id, tool_id).await.is_none() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                background_terminal(session_id, tool_id).await;
+                let result = run.await.unwrap().unwrap();
+                assert_eq!(result.signal.as_deref(), Some("backgrounded"));
+                assert!(lock.try_read().is_err());
+                assert_eq!(
+                    kill_terminal(session_id, tool_id).await,
+                    Ok(Some(KillOutcome::Killed))
+                );
+                let _writer = tokio::time::timeout(Duration::from_secs(5), lock.write())
+                    .await
+                    .unwrap();
+            })
+            .await;
     }
 
     #[tokio::test]

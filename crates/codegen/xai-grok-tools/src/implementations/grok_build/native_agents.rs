@@ -160,6 +160,7 @@ async fn operate(
     operation: NativeAgentOperation,
 ) -> Result<ToolOutput, ToolError> {
     let (backend, identity) = resources(ctx).await?;
+    crate::contract::WorkspacePermit::release_for_wait(ctx);
     backend
         .backend()
         .native_agent(identity, operation)

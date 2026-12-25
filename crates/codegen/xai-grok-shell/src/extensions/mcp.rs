@@ -851,14 +851,29 @@ async fn finish_pool_init(
     drop(init_claim);
 }
 
+/// Direct client calls and mod bridges bypass the tool registry.
+pub(crate) async fn direct_mcp_permit(
+    workspace_ops: &xai_grok_workspace::WorkspaceOps,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Arc<xai_grok_tools::contract::WorkspacePermit>, String> {
+    let handle = workspace_ops
+        .workspace_handle()
+        .ok_or("Direct MCP calls require a local workspace")?;
+    xai_grok_tools::contract::WorkspacePermit::write(handle.tool_dispatch_lock(), cancellation)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// Call an MCP tool directly (outside the LLM tool-use loop).
 #[tracing::instrument(name = "mcp.call_tool", skip_all, fields(server_name, tool_name))]
 pub async fn call_mcp_tool(
     mcp_state: &Arc<TokioMutex<McpState>>,
+    workspace_ops: &xai_grok_workspace::WorkspaceOps,
     server_name: &str,
     server_url: Option<&str>,
     tool_name: &str,
     arguments: serde_json::Value,
+    client_closed: impl std::future::Future<Output = ()>,
 ) -> Result<McpCallResponse, String> {
     let span = tracing::Span::current();
     span.record("tool_name", tool_name);
@@ -899,10 +914,22 @@ pub async fn call_mcp_tool(
 
     let tool_timeout_sec = client.tool_timeout_for(tool_name);
     let timeout = std::time::Duration::from_secs(tool_timeout_sec);
+    // A disconnect may withdraw a queued call. An in-flight call owns the permit until it finishes.
+    let permit = tokio::select! {
+        biased;
+        () = client_closed => return Err("MCP request cancelled".to_owned()),
+        permit = direct_mcp_permit(workspace_ops, None) => permit?,
+    };
+    if !mcp_state.lock().await.has_client(&target, &client) {
+        return Err(format!(
+            "server '{target}' changed while waiting for the workspace"
+        ));
+    }
     let result = tokio::time::timeout(timeout, client.call_tool(tool_name, arguments, inbox))
         .await
         .map_err(|_| format!("tool '{}' timed out after {}s", tool_name, tool_timeout_sec))?
         .map_err(|e| format!("tool call failed: {}", e))?;
+    drop(permit);
 
     let content = result
         .content
@@ -1287,10 +1314,12 @@ async fn handle_call(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
             ensure_agent_pool_initialized(&mcp_state).await;
             call_mcp_tool(
                 &mcp_state,
+                &agent.resolve_workspace_ops()?,
                 &req.server,
                 req.server_url.as_deref(),
                 &req.tool,
                 req.arguments,
+                std::future::pending(),
             )
             .await
         }
@@ -2755,6 +2784,40 @@ async fn handle_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tool_dispatch_direct_mcp_rejects_a_server_replaced_while_queued() {
+        let workspace = xai_grok_workspace::WorkspaceOps::for_test();
+        let lock = workspace.workspace_handle().unwrap().tool_dispatch_lock();
+        let held = lock.read().await;
+        let state = Arc::new(TokioMutex::new(McpState::new(Vec::new())));
+        state
+            .lock()
+            .await
+            .owned_clients
+            .insert("server".into(), Arc::new(McpClient::stub("server")));
+        let call = call_mcp_tool(
+            &state,
+            &workspace,
+            "server",
+            None,
+            "edit",
+            serde_json::json!({}),
+            std::future::pending(),
+        );
+        tokio::pin!(call);
+        assert!(futures::poll!(&mut call).is_pending());
+        assert!(lock.try_read().is_err(), "MCP must be queued as a writer");
+        state
+            .try_lock()
+            .expect("queueing must release MCP state")
+            .owned_clients
+            .insert("server".into(), Arc::new(McpClient::stub("server")));
+        drop(held);
+        let error = call.await.expect_err("the original server was removed");
+        assert!(error.contains("changed while waiting"));
+        assert!(lock.try_write().is_ok());
+    }
 
     /// The emit-only reverse method (`x.ai/mcp/sdk_call`) shares the `x.ai/mcp/` prefix. `mvp_agent`'s dispatcher therefore routes an inbound copy of it to this module's `handle`.
     /// It must NOT collide with any forward route, so it has no `McpRoute`. `handle` then returns `method_not_found` instead of misrouting a stray inbound reverse call to `handle_call`.

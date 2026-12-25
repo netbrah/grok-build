@@ -30,14 +30,18 @@ fn path_param_names_come_from_kind_template_map() {
     );
 }
 
-#[test]
-fn last_smoke_check_keeps_final_edit_per_path() {
-    let indices = last_smoke_check_indices([
-        (0, Some(".grok/workflows/a.rhai".to_owned())),
-        (1, Some(".grok/workflows/b.rhai".to_owned())),
-        (2, Some(".grok/workflows/a.rhai".to_owned())),
-        (3, None),
-    ]);
+#[tokio::test]
+async fn tool_calls_last_smoke_check_keeps_final_edit_per_workflow_path() {
+    let cwd = tempfile::tempdir().unwrap();
+    let indices = last_smoke_check_indices(
+        vec![
+            (0, PathBuf::from(".grok/workflows/a.rhai")),
+            (1, PathBuf::from(".grok/workflows/b.rhai")),
+            (2, cwd.path().join(".grok/workflows/dir/../a.rhai")),
+        ],
+        cwd.path(),
+    )
+    .await;
     assert_eq!(indices, std::collections::HashSet::from([1, 2]));
 }
 

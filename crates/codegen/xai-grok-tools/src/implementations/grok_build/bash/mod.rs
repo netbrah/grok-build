@@ -2014,6 +2014,7 @@ impl xai_tool_runtime::Tool for BashTool {
         let output_file = session_folder
             .join("terminal")
             .join(format!("{}.log", tool_call_id.as_str()));
+        let workspace_permit = ctx.get::<crate::contract::WorkspacePermit>();
 
         if input.is_background {
             // ─── Background execution ───
@@ -2031,6 +2032,7 @@ impl xai_tool_runtime::Tool for BashTool {
                 &params,
             );
             let request = TerminalRunRequest {
+                workspace_permit,
                 command: command.clone(),
                 working_directory: cwd.clone(),
                 env,
@@ -2116,6 +2118,7 @@ impl xai_tool_runtime::Tool for BashTool {
             };
 
             let request = TerminalRunRequest {
+                workspace_permit,
                 command: command.clone(),
                 working_directory: cwd.clone(),
                 env,
@@ -3235,6 +3238,69 @@ mod tests {
             }
             BashToolOutput::Foreground(_) => panic!("Expected background output"),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_dispatch_background_shell_holds_writer_until_exit() {
+        let (resources, tmp) = make_real_resources(None);
+        let terminal = resources.require::<Terminal>().unwrap().0.clone();
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        let mut ctx = test_ctx(resources.into_shared());
+        ctx.extensions.insert_arc(
+            crate::contract::WorkspacePermit::write(lock.clone(), None)
+                .await
+                .unwrap(),
+        );
+        let input = make_bg_input("while [ ! -e done ]; do sleep 0.05; done");
+        let BashToolOutput::Background(bg) = xai_tool_runtime::Tool::run(&BashTool, ctx, input)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a background task");
+        };
+        assert!(lock.try_read().is_err());
+
+        tokio::fs::write(tmp.path().join("done"), b"")
+            .await
+            .unwrap();
+        let snapshot = terminal
+            .wait_for_completion(&bg.task_id, Some(Duration::from_secs(5)))
+            .await
+            .unwrap();
+        assert_eq!(snapshot.exit_code, Some(0));
+        assert!(lock.try_write().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_dispatch_persistent_monitor_holds_writer_until_killed() {
+        use crate::implementations::grok_build::monitor::{tool::MonitorTool, types::MonitorInput};
+
+        let (resources, _tmp) = make_real_resources(None);
+        let terminal = resources.require::<Terminal>().unwrap().0.clone();
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        let mut ctx = test_ctx(resources.into_shared());
+        ctx.extensions.insert_arc(
+            crate::contract::WorkspacePermit::write(lock.clone(), None)
+                .await
+                .unwrap(),
+        );
+        let input = MonitorInput {
+            command: "exec sleep 60".into(),
+            description: "wait for cancellation".into(),
+            persistent: true,
+            timeout_ms: None,
+        };
+        let monitor = xai_tool_runtime::Tool::run(&MonitorTool, ctx, input)
+            .await
+            .unwrap();
+        assert!(lock.try_read().is_err());
+        assert_eq!(
+            terminal.kill_task(&monitor.task_id).await,
+            KillOutcome::Killed
+        );
+        assert!(lock.try_write().is_ok());
     }
 
     /// Under `current` a legacy `timeout: 0` starts the command in the background at once.

@@ -174,6 +174,7 @@ pub(super) fn parse_exit(
 }
 
 /// Wraps xai-grok-shell's ACP gateway to satisfy xai-grok-tools' TerminalBackend.
+#[derive(Clone)]
 pub struct AcpTerminalAdapter {
     gateway: GatewaySender,
     session_id: acp::SessionId,
@@ -193,7 +194,11 @@ impl AcpTerminalAdapter {
         &self,
         command: String,
         request: &TerminalRunRequest,
+        caller: &tokio::sync::oneshot::Sender<()>,
     ) -> Result<acp::CreateTerminalResponse, ComputerError> {
+        if caller.is_closed() {
+            return Err(ComputerError::io("terminal call cancelled"));
+        }
         self.gateway
             .send(
                 acp::CreateTerminalRequest::new(self.session_id.clone(), command)
@@ -305,6 +310,7 @@ impl AcpTerminalAdapter {
             Arc::clone(&self.tasks),
             request.notification_handle.clone(),
             recorder,
+            request.workspace_permit,
         ));
 
         let total_bytes = partial.output.len();
@@ -340,27 +346,37 @@ impl AcpTerminalAdapter {
 /// get their own live attempt with a fresh budget.
 const TERMINAL_OUTPUT_RPC_BUDGET: Duration = Duration::from_secs(2);
 
-#[async_trait::async_trait]
-impl TerminalBackend for AcpTerminalAdapter {
-    async fn run(&self, request: TerminalRunRequest) -> Result<TerminalRunResult, ComputerError> {
+impl AcpTerminalAdapter {
+    async fn run_foreground(
+        self,
+        request: TerminalRunRequest,
+        mut caller: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<TerminalRunResult, ComputerError> {
         let command = wrap_command(&request.command)?;
         let started_at = std::time::SystemTime::now();
-        let create_res = self.create_terminal(command, &request).await?;
+        let create_res = self.create_terminal(command, &request, &caller).await?;
 
         let wait = if request.auto_background_on_timeout {
             Self::auto_background_wait(&request)
         } else {
             request.timeout
         };
-        let timed_out = match tokio::time::timeout(
+        let exit = tokio::time::timeout(
             wait,
             self.gateway.send(acp::WaitForTerminalExitRequest::new(
                 self.session_id.clone(),
                 create_res.terminal_id.clone(),
             )),
-        )
-        .await
-        {
+        );
+        let result = tokio::select! {
+            biased;
+            _ = caller.closed() => {
+                release_terminal(&self.gateway, &self.session_id, &create_res.terminal_id).await;
+                return Err(ComputerError::io("terminal call cancelled"));
+            }
+            result = exit => result,
+        };
+        let timed_out = match result {
             Ok(Ok(_)) => false,
             Ok(Err(e)) => {
                 release_terminal(&self.gateway, &self.session_id, &create_res.terminal_id).await;
@@ -422,9 +438,10 @@ impl TerminalBackend for AcpTerminalAdapter {
         })
     }
 
-    async fn run_background(
-        &self,
+    async fn start_background(
+        self,
         request: TerminalRunRequest,
+        caller: tokio::sync::oneshot::Sender<()>,
     ) -> Result<BackgroundHandle, ComputerError> {
         let command = wrap_command(&request.command)?;
         let notification_handle = request.notification_handle.clone();
@@ -432,7 +449,13 @@ impl TerminalBackend for AcpTerminalAdapter {
         let cwd = request.working_directory.to_string_lossy().to_string();
         let output_file = request.output_file.clone();
 
-        let create_res = self.create_terminal(command.clone(), &request).await?;
+        let create_res = self
+            .create_terminal(command.clone(), &request, &caller)
+            .await?;
+        if caller.is_closed() {
+            release_terminal(&self.gateway, &self.session_id, &create_res.terminal_id).await;
+            return Err(ComputerError::io("terminal call cancelled"));
+        }
         let task_id = create_res.terminal_id.0.to_string();
         let description = request.description;
 
@@ -464,6 +487,7 @@ impl TerminalBackend for AcpTerminalAdapter {
             Arc::clone(&self.tasks),
             notification_handle,
             recorder,
+            request.workspace_permit,
         ));
 
         Ok(BackgroundHandle {
@@ -471,6 +495,26 @@ impl TerminalBackend for AcpTerminalAdapter {
             output_file,
             pid: None,
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl TerminalBackend for AcpTerminalAdapter {
+    async fn run(&self, request: TerminalRunRequest) -> Result<TerminalRunResult, ComputerError> {
+        let (caller, _lifetime) = tokio::sync::oneshot::channel();
+        tokio::spawn(self.clone().run_foreground(request, caller))
+            .await
+            .map_err(|error| ComputerError::io(error.to_string()))?
+    }
+
+    async fn run_background(
+        &self,
+        request: TerminalRunRequest,
+    ) -> Result<BackgroundHandle, ComputerError> {
+        let (caller, _lifetime) = tokio::sync::oneshot::channel();
+        tokio::spawn(self.clone().start_background(request, caller))
+            .await
+            .map_err(|error| ComputerError::io(error.to_string()))?
     }
 
     async fn get_task(&self, task_id: &str) -> Option<TaskSnapshot> {

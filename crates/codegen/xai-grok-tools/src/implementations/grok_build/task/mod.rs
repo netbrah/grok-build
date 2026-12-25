@@ -553,6 +553,7 @@ impl xai_tool_runtime::Tool for TaskTool {
             }
         }
 
+        crate::contract::WorkspacePermit::release_for_wait(&ctx);
         // The wait window must cover eager validation too: a user prompt
         // should interject if the coordinator stalls.
         let foreground_wait = foreground_wait.map(|wait| wait.enter());
@@ -1458,6 +1459,38 @@ mod tests {
         resources
     }
 
+    #[tokio::test]
+    async fn foreground_task_releases_workspace_before_child_write() {
+        use crate::contract::WorkspacePermit;
+        let (backend, mut rx) = make_backend();
+        let mut ctx = test_ctx(resources_for_task(backend).into_shared());
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        let permit = WorkspacePermit::write(lock.clone(), None).await.unwrap();
+        ctx.extensions.insert_arc(permit.clone());
+
+        let parent = xai_tool_runtime::Tool::run(&TaskTool, ctx, task_input("explore", false));
+        let child = async {
+            let request = unwrap_spawn(rx.recv().await.unwrap());
+            let _writer = lock.write().await;
+            request
+                .respond_with(|request| SubagentResult {
+                    success: true,
+                    output: Arc::from("child wrote"),
+                    subagent_id: request.id.clone(),
+                    child_session_id: request.id.clone(),
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(parent, child)
+        })
+        .await
+        .expect("parent kept the writer during foreground wait");
+        result.unwrap();
+        drop(permit);
+    }
+
     /// Seed `chat_history.jsonl` so leftover-parent detection can fire.
     fn resources_with_parent_exec(
         backend: SubagentBackendResource,
@@ -1944,7 +1977,8 @@ mod tests {
         });
 
         let result =
-            xai_tool_runtime::Tool::run(&TaskTool, test_ctx(resources.into_shared()), input).await
+            xai_tool_runtime::Tool::run(&TaskTool, test_ctx(resources.into_shared()), input)
+                .await
                 .expect("spawn with a valid effort should succeed");
         let overrides = captured_rx.await.expect("spawn event delivered");
         assert_eq!(
@@ -1975,7 +2009,8 @@ mod tests {
         });
 
         let _result =
-            xai_tool_runtime::Tool::run(&TaskTool, test_ctx(resources.into_shared()), input).await
+            xai_tool_runtime::Tool::run(&TaskTool, test_ctx(resources.into_shared()), input)
+                .await
                 .expect("sentinel effort must be treated as absent, not an error");
         let overrides = captured_rx.await.expect("spawn event delivered");
         assert!(
@@ -3921,18 +3956,13 @@ mod tests {
         });
         // Answer the coordinator op with a controlled error so the tool
         // result is deterministic — it must be THAT error, not a depth one.
-        let event = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            rx.recv(),
-        )
-        .await
-        .expect("coordinator op must arrive")
-        .expect("channel open");
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("coordinator op must arrive")
+            .expect("channel open");
         match event {
             SubagentEvent::NativeAgent(req) => {
-                let _ = req
-                    .respond_to
-                    .send(Err("no such agent: worker".to_owned()));
+                let _ = req.respond_to.send(Err("no such agent: worker".to_owned()));
             }
             _ => panic!("expected NativeAgent op on the coordinator channel"),
         }

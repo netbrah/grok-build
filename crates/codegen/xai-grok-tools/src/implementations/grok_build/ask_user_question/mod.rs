@@ -388,6 +388,7 @@ impl xai_tool_runtime::Tool for AskUserQuestionTool {
             }
         };
 
+        crate::contract::WorkspacePermit::release_for_wait(&ctx);
         // ── Step 3: Create oneshot ──────────────────────────────────────
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
 
