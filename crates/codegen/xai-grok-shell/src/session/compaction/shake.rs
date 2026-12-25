@@ -1,5 +1,5 @@
 //! One-based coordinates are local to one immutable branch. Provider IDs can be reused.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use xai_grok_sampling_types::{ConversationItem as Item, HistoryProjector, ReplayPlan};
 use xai_grok_session_kernel::compaction::{
     self, CompactionError, ShakeOverlayCommitted, carry_cut, validate_cut,
@@ -16,6 +16,7 @@ impl Branch {
     pub(super) fn capture(items: &[Item], base: u64) -> Result<Self, CompactionError> {
         let mut pending = BTreeMap::new();
         let mut searches = BTreeMap::new();
+        let mut hosted = VecDeque::new();
         let mut completed = Vec::new();
         let mut pairs = Vec::new();
         let mut ids = Vec::with_capacity(items.len());
@@ -43,7 +44,19 @@ impl Branch {
                 }
                 Item::Discovery { item } => {
                     use xai_grok_sampling_types::tool_search::ToolSearchKind::*;
-                    if let Some(id) = item.call_id().or_else(|| item.id()) {
+                    // Server-executed searches can omit the join key. Their
+                    // generated item IDs are distinct. Pair in protocol order.
+                    if item.call_id().is_none() && item.is_server_executed() {
+                        match item.kind() {
+                            Call => hosted.push_back(position),
+                            Output => {
+                                if let Some(call) = hosted.pop_front() {
+                                    pairs.push((call, position));
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if let Some(id) = item.call_id().or_else(|| item.id()) {
                         match item.kind() {
                             Call | ServerToolUse | InteractionsCall => {
                                 if searches.insert(id, position).is_some() {
@@ -65,7 +78,11 @@ impl Branch {
             return Err(CompactionError::InvalidPair);
         }
         let len = ids.len() as u64;
-        validate_cut(len, len, &pairs)?;
+        // Preserve an empty snapshot for the common operation's explicit
+        // empty-history diagnostic. It has no legal checkpoint cursor.
+        if len != 0 {
+            validate_cut(len, len, &pairs)?;
+        }
         Ok(Self {
             ids,
             pairs,
@@ -148,6 +165,37 @@ mod tests {
 
     fn call(id: &str) -> ToolCall {
         serde_json::from_value(serde_json::json!({"id":id,"name":"read","arguments":"{}"})).unwrap()
+    }
+
+    #[test]
+    fn overlapping_hosted_searches_move_a_proposed_cut_but_never_a_receipt() {
+        use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
+        let discovery = |raw| Item::Discovery {
+            item: ToolSearchItem::from_wire(raw).unwrap(),
+        };
+        let search = discovery(serde_json::json!({
+            "type":"tool_search_call", "execution":"server", "call_id":null,
+            "arguments":{"query":"files"}, "status":"completed"
+        }));
+        let answer = discovery(serde_json::json!({
+            "type":"tool_search_output", "execution":"server", "call_id":null,
+            "tools":[], "status":"completed"
+        }));
+        let source = [
+            Item::user("find"),
+            search.clone(),
+            search,
+            answer.clone(),
+            answer,
+            Item::user("tail"),
+        ];
+        let branch = Branch::capture(&source, 17).unwrap();
+        assert_eq!(branch.pairs, [(2, 4), (3, 5)]);
+        assert_eq!(carry_cut(6, 2, &branch.pairs), Ok(5));
+        assert_eq!(
+            validate_cut(6, 4, &branch.pairs),
+            Err(CompactionError::SplitPair)
+        );
     }
 
     #[test]

@@ -914,18 +914,32 @@ impl SessionActor {
         history: &[ConversationItem],
     ) -> Result<(), RequestValidationError> {
         let config = self.chat_state_handle.get_sampling_config().await.unwrap();
-        Self::check_compacted_prefix(history, &config)
+        self.check_compacted_prefix(history, &config, &CompactionToolSurface::default(), None)
     }
 
     fn check_compacted_prefix(
+        &self,
         history: &[ConversationItem],
         config: &xai_grok_sampling_types::SamplingConfig,
+        surface: &CompactionToolSurface,
+        client: Option<&xai_grok_sampler::SamplingClient>,
     ) -> Result<(), RequestValidationError> {
         let request = xai_grok_sampling_types::HistoryProjector::compile_prefix(
             config,
-            ConversationRequest::from_items(history.to_vec()),
+            ConversationRequest {
+                items: history.to_vec(),
+                tools: surface.tools.clone(),
+                hosted_tools: surface.hosted_tools.clone(),
+                search_admission: surface.search_admission,
+                x_grok_conv_id: Some(self.session_info.id.to_string()),
+                x_grok_session_id: Some(self.session_info.id.to_string()),
+                ..Default::default()
+            },
             xai_grok_sampling_types::PrefixPurpose::Main,
         );
+        if let Some(client) = client {
+            return client.check_compacted_messages_caps(request);
+        }
         let projected = build_messages_request(&request);
         xai_grok_sampling_types::request_validation::check_messages_request_caps(&projected)
     }
@@ -1011,6 +1025,11 @@ impl SessionActor {
     ) -> Result<(), acp::Error> {
         let mut pin = pin.ok_or_else(Self::unacked_compaction_error)?;
         pin.check(self).await?;
+        if pin.items.is_empty() {
+            return Err(acp::Error::internal_error().data(format!(
+                "{COMPACTION_FAILED_GUARD_PREFIX}conversation is empty"
+            )));
+        }
         let cancel = pin.stop.token();
         let auto_trigger = matches!(trigger, xai_grok_telemetry::events::CompactionTrigger::Auto);
         if auto_trigger
@@ -1099,13 +1118,16 @@ impl SessionActor {
             return Err(Self::prefix_changed_compaction_error());
         }
         let tool_surface = self.prepare_compaction_tool_surface(&binding).await?;
+        pin.check(self).await?;
         let compaction_tool_tokens =
             xai_chat_state::estimate_tool_specs_tokens(&tool_surface.tools);
         let tokens_after = xai_chat_state::estimate_conversation_tokens(&pin.items)
             .saturating_add(compaction_tool_tokens);
         if shaken
             && tokens_after < context_window
-            && Self::check_compacted_prefix(&pin.items, &binding.config).is_ok()
+            && self
+                .check_compacted_prefix(&pin.items, &binding.config, &tool_surface, None)
+                .is_ok()
         {
             compaction.complete(
                 xai_grok_telemetry::events::CompactionCompleteStats {
@@ -1739,7 +1761,12 @@ impl SessionActor {
         // replace — an over-cap install bricks every subsequent turn with
         // a local pre-HTTP rejection. Fail loud; nothing is persisted,
         // nothing replaced.
-        if let Err(e) = Self::check_compacted_prefix(&compacted_history, &binding.config) {
+        if let Err(e) = self.check_compacted_prefix(
+            &compacted_history,
+            &binding.config,
+            &passes.tools,
+            Some(&passes.client),
+        ) {
             return Err(self.reject_over_cap_install(&e, auto_trigger).await);
         }
         let post_compaction_ms = apply_start.elapsed().as_millis() as u64;
@@ -1776,7 +1803,12 @@ impl SessionActor {
                 xai_chat_state::conversation_util::remove_memory_context(&mut compacted_history);
             }
         }
-        if let Err(e) = Self::check_compacted_prefix(&compacted_history, &binding.config) {
+        if let Err(e) = self.check_compacted_prefix(
+            &compacted_history,
+            &binding.config,
+            &passes.tools,
+            Some(&passes.client),
+        ) {
             return Err(self.reject_over_cap_install(&e, auto_trigger).await);
         }
 
@@ -3325,6 +3357,67 @@ mod binding_tests {
         );
         assert!(fixture.server_a.requests().is_empty());
         assert!(fixture.server_b.requests().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compaction_cold_anchor_preserves_tags_and_whitespace_after_reopen() {
+        const NAME: &str = "session::acp_session::compaction::binding_tests::compaction_cold_anchor_preserves_tags_and_whitespace_after_reopen";
+        if isolated(NAME) {
+            return;
+        }
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                use xai_grok_test_support::sse;
+                let mut fixture = fixture(&Case {
+                    backend: ApiBackend::Responses,
+                    admitted: true,
+                    session_token: false,
+                    remote: false,
+                    family: None,
+                    expected_engine: ExpectedEngine::Local,
+                })
+                .await;
+                let (_root, _owner, chat, dir) =
+                    crate::session::persistence::store_actor::tests::test_store().await;
+                chat.install_transport_binding(fixture.a.clone())
+                    .await
+                    .unwrap();
+                assert!(
+                    chat.replace_conversation_guarded_acked(fixture.history)
+                        .await
+                );
+                Arc::get_mut(&mut fixture.actor).unwrap().chat_state_handle = chat;
+                let recent = "  <summary>keep this text</summary>\n\n\n  μ\t  \r\n";
+                for text in [
+                    "prior task",
+                    recent,
+                    "<analysis>discard this scratchpad</analysis><summary>older note</summary>",
+                ] {
+                    fixture.server_a.enqueue_response(
+                        "/v1/responses",
+                        ScriptedResponse::sse(sse::responses_api_script_exact(text, "u7-source-a")),
+                    );
+                }
+                fixture.actor.run_compact().await.unwrap();
+                let expected =
+                    format!("older note\n<recent-state-anchor>\n{recent}\n</recent-state-anchor>");
+                let reader = crate::session::SessionTranscriptReader::open(&dir).unwrap();
+                for rows in [
+                    fixture.actor.chat_state_handle.get_conversation().await,
+                    reader.chat_history().unwrap(),
+                ] {
+                    let texts = rows
+                        .iter()
+                        .map(ConversationItem::text_content)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert_eq!(texts.matches(&expected).count(), 1);
+                    assert!(!texts.contains("discard this scratchpad"));
+                }
+                assert_eq!(reader.updates().unwrap().len(), 1);
+                assert_eq!(fixture.server_a.requests().len(), 3);
+            })
+            .await;
     }
 
     #[tokio::test(flavor = "current_thread")]

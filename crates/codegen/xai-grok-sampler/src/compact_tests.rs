@@ -68,6 +68,24 @@ fn client_config(url: &str, api_backend: ApiBackend) -> SamplerConfig {
 }
 
 #[tokio::test]
+async fn compaction_install_limit_includes_the_complete_tool_declarations() {
+    use xai_grok_sampling_types::request_validation::{
+        MAX_ENCODED_MESSAGES_REQUEST_BYTES, RequestValidationError,
+    };
+    let client =
+        SamplingClient::new(client_config("http://127.0.0.1:1", ApiBackend::Messages)).unwrap();
+    let mut request = compiled(ApiBackend::Messages, PrefixPurpose::Main);
+    client
+        .check_compacted_messages_caps(request.clone())
+        .unwrap();
+    request.tools[0].description = Some("x".repeat(MAX_ENCODED_MESSAGES_REQUEST_BYTES as usize));
+    assert!(matches!(
+        client.check_compacted_messages_caps(request),
+        Err(RequestValidationError::EncodedBodyTooLarge { .. })
+    ));
+}
+
+#[tokio::test]
 async fn codex_compact_unary_path_body_and_no_second_request() {
     for status in [
         StatusCode::OK,

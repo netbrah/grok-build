@@ -13,6 +13,20 @@ impl SamplingClient {
         );
     }
 
+    /// Check the next primary's Messages size limits without requiring a
+    /// complete user turn or performing any network or authentication work.
+    pub fn check_compacted_messages_caps(
+        &self,
+        mut request: ConversationRequest,
+    ) -> std::result::Result<(), xai_grok_sampling_types::request_validation::RequestValidationError>
+    {
+        self.apply_defaults_for(&mut request, &ApiBackend::Messages);
+        let mut projected = self.project_messages(&request);
+        self.apply_message_defaults(&mut projected);
+        projected.set_stream(Some(true));
+        xai_grok_sampling_types::request_validation::check_messages_request_caps(&projected)
+    }
+
     pub fn supports_codex_compaction(&self) -> bool {
         self.wire.supports_remote_compaction
             && self.defaults.api_backend == ApiBackend::Responses
