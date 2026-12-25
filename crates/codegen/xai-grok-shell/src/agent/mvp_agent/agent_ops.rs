@@ -2244,8 +2244,10 @@ impl MvpAgent {
     fn media_tool_credentials(
         &self,
     ) -> crate::agent::media_tool_config::MediaToolCredentials {
+        let credential = self.auth_manager.side_call_credential().ok();
         crate::agent::media_tool_config::MediaToolCredentials {
-            static_bearer: self.auth_manager.side_call_bearer().ok(),
+            uses_session_token: credential.as_ref().is_some_and(|(_, mode)| *mode != xai_grok_login::AuthMode::ApiKey),
+            static_bearer: credential.map(|(key, _)| key),
             tier_restricted: self.is_tier_restricted_capability(),
         }
     }

@@ -307,6 +307,7 @@ pub(crate) fn validate_route_inputs(raw: &toml::Value) -> Result<(), String> {
                         | "auth_provider"
                         | "model_provider"
                         | "auth_scheme"
+                        | "api_backend"
                         | "base_url"
                         | "api_base_url"
                         | "mtls_cert_dir"
@@ -1280,7 +1281,7 @@ mod tests {
     fn bound_provider_preserves_id_and_effective_transport() {
         let raw: toml::Value = toml::from_str(
             r#"
-            [model_providers.openai]
+            [model_providers.production]
             route_profile = "open_ai_public_api"
             base_url = "https://api.openai.com/v1"
             api_backend = "responses"
@@ -1291,7 +1292,7 @@ mod tests {
             inference_idle_timeout_secs = 35
             subagent_rate_limit_max_attempts = 4
             [model.test]
-            model_provider = "openai"
+            model_provider = "production"
             model_family = "openai"
             max_retries = 2
             "#,
@@ -1303,7 +1304,7 @@ mod tests {
         let creds = resolve_credentials(entry, Some("account"));
         let sampler = sampling_config_for_model(entry, creds, None, None, None, None);
         let binding = sampler.route.unwrap();
-        assert_eq!(binding.provider.provider_id, "openai");
+        assert_eq!(binding.provider.provider_id, "production");
         assert_eq!(
             binding.provider.profile,
             xai_grok_config::RouteProfile::OpenAiPublicApi
@@ -1328,6 +1329,10 @@ mod tests {
         for body in [
             "[model.test]
 model_provider=42",
+            "[model.test]
+api_backend='unknown_wire'",
+            "[model_providers.named]
+api_backend=17",
             "[model.test]
 auth_scheme='typo'",
             "[model.test]

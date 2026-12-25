@@ -5,6 +5,18 @@
 use serde::{Deserialize, Serialize};
 use xai_grok_env::{PROD_CLI_CHAT_PROXY_BASE_URL, env_bool, env_string};
 pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = PROD_CLI_CHAT_PROXY_BASE_URL;
+
+// The catalog resolver and executable bindings must agree before either
+// considers environment overrides or prefetched models.
+#[cfg(feature = "apex-deploy")]
+pub const MODEL_PROXY_BASE_URL_DEFAULT: &str = "https://api.example.invalid/v1";
+#[cfg(not(feature = "apex-deploy"))]
+pub const MODEL_PROXY_BASE_URL_DEFAULT: &str = CLI_CHAT_PROXY_BASE_URL_DEFAULT;
+#[cfg(feature = "apex-deploy")]
+pub const MODEL_API_BASE_URL_DEFAULT: &str = MODEL_PROXY_BASE_URL_DEFAULT;
+#[cfg(not(feature = "apex-deploy"))]
+pub const MODEL_API_BASE_URL_DEFAULT: &str = XAI_API_BASE_URL_DEFAULT;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EndpointsConfig {

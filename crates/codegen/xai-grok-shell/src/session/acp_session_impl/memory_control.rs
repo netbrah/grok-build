@@ -265,7 +265,7 @@ impl SessionActor {
             Arc::new(backend);
         let bridge = self.agent.borrow().tool_bridge().clone();
         bridge.update_resource(backend.clone()).await;
-        if let Err(e) = self.register_memory_tools(&bridge).await {
+        if let Err(e) = bridge.toolset().register_memory_tools() {
             tracing::warn!(error = %e, "memory tool registration failed during toggle");
         }
         *self.memory.storage.borrow_mut() = Some(storage);

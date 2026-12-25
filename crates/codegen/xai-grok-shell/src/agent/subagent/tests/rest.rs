@@ -2509,7 +2509,7 @@ async fn read_parent_sampling_config_live_never_strips_a_fallback_key() {
     chat.update_credentials(xai_chat_state::Credentials {
         route: None,
         api_key: Some("xai-env-fallback".to_string()),
-        auth_type: xai_chat_state::AuthType::SessionToken,
+        auth_type: xai_chat_state::AuthType::ApiKey,
         alpha_test_key: None,
         client_version: None,
     });
@@ -2522,7 +2522,7 @@ async fn read_parent_sampling_config_live_never_strips_a_fallback_key() {
     assert_eq!(config.api_key.as_deref(), Some("xai-env-fallback"));
 }
 /// `would_strip_fallback_key` on the inherit-fallback path.
-/// The baseline keeps the env `XAI_API_KEY` even while `auth_type` flips to `SessionToken`, and no resolver may displace it.
+/// A session login must preserve a fallback API key without installing a resolver.
 #[tokio::test]
 async fn read_parent_sampling_config_fallback_never_strips_a_fallback_key() {
     let mut ctx = ctx_with_toggle(HashMap::new());
@@ -2579,9 +2579,10 @@ fn resolve_model_override_wires_resolver_for_fresh_and_hard_expired_session_keys
     }
 }
 /// `would_strip_fallback_key` on the override path.
-/// `XAI_API_KEY`'s presence varies by environment, so assert the rule itself rather than one branch of it.
 #[test]
+#[serial_test::serial]
 fn resolve_model_override_to_config_never_strips_a_fallback_key() {
+    let _key = xai_grok_test_support::EnvGuard::set("XAI_API_KEY", "test-fallback");
     let mut ctx = ctx_with_toggle(HashMap::new());
     ctx.auth_method_id = acp::AuthMethodId::new(
         crate::agent::auth_method::CACHED_TOKEN_AUTH_METHOD_ID,
@@ -2589,11 +2590,9 @@ fn resolve_model_override_to_config_never_strips_a_fallback_key() {
     ctx.auth = None;
     ctx.available_models.insert("grok-4.5".to_string(), test_model_entry("grok-4.5"));
     let (config, _) = resolve_model_override_to_config("grok-4.5", &ctx).unwrap();
-    assert_eq!(
-            config.bearer_resolver.is_some(),
-            config.api_key.is_none(),
-            "with no session, a resolver is installed only when it displaces nothing"
-        );
+    assert_eq!(config.api_key.as_deref(), Some("test-fallback"));
+    assert!(!config.uses_session_token);
+    assert!(config.bearer_resolver.is_none());
 }
 /// A wired resolver is the sampler's sole auth source, so it must never displace a per-model key.
 #[test]

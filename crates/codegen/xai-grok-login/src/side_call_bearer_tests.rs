@@ -175,6 +175,7 @@ fn static_key_still_serves_a_foreign_login() {
     mgr.set_process_static_api_key(Some("xai-static-key".to_owned()));
 
     assert_eq!(Ok("xai-static-key".to_owned()), mgr.side_call_bearer());
+    assert_eq!(mgr.side_call_credential().unwrap().1, AuthMode::ApiKey);
 }
 
 #[test]
@@ -217,6 +218,7 @@ fn xai_principals_are_returned() {
         Some(XAI_OAUTH2_ISSUER),
     ));
     assert_eq!(Ok("xai-session".to_owned()), mgr.side_call_bearer());
+    assert_eq!(mgr.side_call_credential().unwrap().1, AuthMode::Oidc);
 }
 
 #[test]

@@ -13786,6 +13786,7 @@ dependencies = [
  "windows 0.61.3",
  "xai-dirs",
  "xai-grok-env",
+ "xai-grok-models",
  "xai-grok-version",
  "xai-tty-utils",
 ]

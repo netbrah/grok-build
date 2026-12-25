@@ -30,6 +30,7 @@ urlencoding = { workspace = true }
 which = { workspace = true }
 xai-dirs = { workspace = true }
 xai-grok-env = { workspace = true }
+xai-grok-models = { workspace = true }
 xai-tty-utils = { workspace = true }
 xai-grok-version = { workspace = true }
 
@@ -49,6 +50,7 @@ serial_test = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
+apex-deploy = []
 default-bazel = []
 # TS bindings for the announcement types only; see xai-grok-announcements/generate.sh.
 ts = ["dep:ts-rs"]

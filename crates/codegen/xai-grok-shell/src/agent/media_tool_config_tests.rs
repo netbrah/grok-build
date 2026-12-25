@@ -12,6 +12,7 @@ fn credentials(static_bearer: Option<&str>) -> MediaToolCredentials {
     MediaToolCredentials {
         static_bearer: static_bearer.map(str::to_owned),
         tier_restricted: false,
+        uses_session_token: false,
     }
 }
 
@@ -52,6 +53,21 @@ fn a_zdr_config_without_a_bucket_restricts_video_on_every_host() {
     };
     assert!(zdr_restricted);
     assert!(zdr_video_output_s3.is_none());
+}
+
+#[test]
+fn media_headers_only_use_token_auth_on_the_trusted_session_proxy() {
+    let cfg = config("");
+    let proxy = xai_grok_shell_base::env::PROD_CLI_CHAT_PROXY_BASE_URL;
+    for (url, session, expected) in [
+        (proxy, true, true),
+        (proxy, false, false),
+        ("https://api.x.ai/v1", true, false),
+        ("https://example.org", true, false),
+    ] {
+        let headers = super::media_headers(&cfg, url, session);
+        assert_eq!(headers.contains_key("X-XAI-Token-Auth"), expected);
+    }
 }
 
 #[test]

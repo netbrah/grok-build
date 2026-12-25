@@ -89,27 +89,26 @@ impl ProviderConfig {
         let proxy = is_trusted_cli_chat_proxy_url(base_url);
         let first_party = is_trusted_xai_https_url(base_url);
         let openai = matches!(family, Some(ModelFamily::OpenAi | ModelFamily::Codex));
-        let id = selection
-            .provider_id
-            .as_deref()
-            .unwrap_or_else(|| match host {
-                "api.openai.com" => "openai",
-                "api.anthropic.com" => "anthropic",
-                "generativelanguage.googleapis.com" => "google",
-                _ if proxy && openai => "openai",
-                _ if first_party => "xai",
-                _ if vertex_host(host) => "vertex",
-                _ => "custom",
-            });
-        let native = match (id, host) {
-            ("openai" | "codex", _) if proxy && openai => OpenAiProxy,
-            ("openai" | "codex", "api.openai.com") => OpenAiPublicApi,
-            ("xai" | "grok", _) if first_party => XaiFirstParty,
-            ("anthropic", "api.anthropic.com") => AnthropicFirstParty,
-            ("google" | "gemini", "generativelanguage.googleapis.com") => GoogleGemini,
-            ("google" | "vertex", _) if vertex_host(host) => Vertex,
-            _ => Custom,
+        // The table key is provenance. Only the destination and, on the
+        // managed proxy, the selected model family determine route behavior.
+        let (native, default_id) = if proxy {
+            match family {
+                Some(ModelFamily::OpenAi | ModelFamily::Codex) => (OpenAiProxy, "openai"),
+                Some(ModelFamily::Google) => (GoogleGemini, "google"),
+                Some(ModelFamily::Anthropic) => (AnthropicFirstParty, "anthropic"),
+                _ => (XaiFirstParty, "xai"),
+            }
+        } else {
+            match host {
+                "api.openai.com" => (OpenAiPublicApi, "openai"),
+                "api.anthropic.com" => (AnthropicFirstParty, "anthropic"),
+                "generativelanguage.googleapis.com" => (GoogleGemini, "google"),
+                _ if vertex_host(host) => (Vertex, "vertex"),
+                _ if first_party => (XaiFirstParty, "xai"),
+                _ => (Custom, "custom"),
+            }
         };
+        let id = selection.provider_id.as_deref().unwrap_or(default_id);
         let profile = match selection.profile {
             Some(requested) if requested != native => Custom,
             _ => native,
@@ -121,7 +120,9 @@ impl ProviderConfig {
         } else {
             Deployment::Direct
         };
-        let private = matches!(profile, XaiFirstParty | OpenAiProxy) && first_party;
+        let private = first_party && profile != Custom;
+        let xai_hosted =
+            profile == XaiFirstParty && (!proxy || matches!(family, None | Some(ModelFamily::Xai)));
         let managed_openai = profile == OpenAiProxy && deployment == Deployment::ManagedProxy;
         let quirks = ProviderQuirks {
             sends_x_grok_headers: private,
@@ -131,8 +132,8 @@ impl ProviderConfig {
             requires_prompt_cache_key: managed_openai,
             supports_store_false: !matches!(profile, AnthropicFirstParty | GoogleGemini | Vertex),
             rejects_x_search_custom_call: profile != XaiFirstParty || openai,
-            supports_no_inline_citations: private && profile == XaiFirstParty,
-            accepts_client_tool_search: profile != XaiFirstParty,
+            supports_no_inline_citations: private && xai_hosted,
+            accepts_client_tool_search: !xai_hosted,
         };
         Self {
             provider_id: id.to_owned(),
@@ -237,6 +238,83 @@ mod tests {
         }
     }
     #[test]
+    fn named_providers_keep_their_identity_and_native_profile() {
+        for (id, url, profile) in [
+            (
+                "personal",
+                "https://api.x.ai/v1",
+                RouteProfile::XaiFirstParty,
+            ),
+            (
+                "us",
+                "https://us-east1-aiplatform.googleapis.com/v1",
+                RouteProfile::Vertex,
+            ),
+            (
+                "messages",
+                "https://api.anthropic.com",
+                RouteProfile::AnthropicFirstParty,
+            ),
+            (
+                "primary",
+                "https://api.openai.com/v1",
+                RouteProfile::OpenAiPublicApi,
+            ),
+        ] {
+            for requested in [None, Some(profile)] {
+                let route = ProviderConfig::resolve(
+                    &ProviderSelection {
+                        provider_id: Some(id.to_owned()),
+                        profile: requested,
+                        ..Default::default()
+                    },
+                    url,
+                    None,
+                    AuthMethod::SessionToken,
+                    AuthScheme::Bearer,
+                );
+                assert_eq!(route.provider_id, id);
+                assert_eq!(route.profile, profile);
+                assert_eq!(
+                    route.allows_session(url),
+                    profile == RouteProfile::XaiFirstParty
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn managed_proxy_separates_model_quirks_from_destination_trust() {
+        let url = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
+        for (family, profile) in [
+            (ModelFamily::Google, RouteProfile::GoogleGemini),
+            (ModelFamily::Anthropic, RouteProfile::AnthropicFirstParty),
+            (ModelFamily::Codex, RouteProfile::OpenAiProxy),
+            (ModelFamily::Xai, RouteProfile::XaiFirstParty),
+        ] {
+            let route = ProviderConfig::resolve(
+                &ProviderSelection::default(),
+                url,
+                Some(family),
+                AuthMethod::SessionToken,
+                AuthScheme::Bearer,
+            );
+            assert_eq!(route.profile, profile);
+            assert_eq!(route.deployment, Deployment::ManagedProxy);
+            assert!(route.allows_session(url));
+            assert!(route.permits_header("x-xai-token-auth", url));
+            assert_eq!(
+                route.quirks.supports_no_inline_citations,
+                family == ModelFamily::Xai
+            );
+            assert_eq!(
+                route.quirks.accepts_client_tool_search,
+                family != ModelFamily::Xai
+            );
+        }
+    }
+
+    #[test]
     fn flags_cannot_override_origin_or_provider() {
         let mut p = ProviderConfig::utility("https://api.x.ai/v1", true);
         p.quirks.sends_proxy_auth_headers = true;
@@ -257,7 +335,8 @@ mod tests {
             }
         }
         let selection = ProviderSelection {
-            provider_id: Some("unknown".into()),
+            provider_id: Some("named".into()),
+            profile: Some(RouteProfile::OpenAiPublicApi),
             ..Default::default()
         };
         let p = ProviderConfig::resolve(

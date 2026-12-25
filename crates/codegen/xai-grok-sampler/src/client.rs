@@ -3956,7 +3956,10 @@ impl SamplingClient {
         inner.instructions = (!instructions.is_empty()).then(|| instructions.to_owned());
         inner.parallel_tool_calls = Some(true);
         if inner.prompt_cache_key.is_none() {
-            inner.prompt_cache_key = request.x_grok_session_id.clone();
+            inner.prompt_cache_key = request
+                .x_grok_conv_id
+                .clone()
+                .or_else(|| request.x_grok_session_id.clone());
         }
         inner.store = Some(false);
         inner.stream = Some(true);
@@ -14360,6 +14363,23 @@ mod tests {
             input.iter().any(|item| item["role"] == "user"),
             "the user input must survive the strip: {input:?}"
         );
+    }
+
+    #[test]
+    fn codex_compaction_falls_back_to_conversation_before_session() {
+        let client = codex_compaction_body_test_client();
+        let mut request =
+            ConversationRequest::from_items(vec![xai_grok_sampling_types::ConversationItem::user(
+                "compact me",
+            )]);
+        request.x_grok_conv_id = Some("conversation".into());
+        for session in [None, Some("session".into())] {
+            request.x_grok_session_id = session;
+            let body = client
+                .codex_compaction_request_body(&request, "", true, &mut DAnchorState::default())
+                .unwrap();
+            assert_eq!(body["prompt_cache_key"], "conversation");
+        }
     }
 
     /// COMPACT-BOUNDARM-1 (apex-ayl.82): the incident shape — the proxy

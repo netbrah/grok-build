@@ -1079,12 +1079,33 @@ mod tests {
                 >(),
             ),
         ];
-        bridge
-            .register_mcp_tools("memory_search".into(), search, None)
-            .unwrap();
-        bridge
-            .register_mcp_tools("memory_get".into(), get, None)
-            .unwrap();
+        toolset.register_memory_tools().unwrap();
+        let inventory = toolset.inventory();
+        for (name, args) in [
+            ("memory_search", serde_json::json!({"query": "prior work"})),
+            ("memory_get", serde_json::json!({"path": "MEMORY.md"})),
+        ] {
+            let contract = inventory.contract(name).unwrap();
+            assert_eq!(
+                contract.concurrency(),
+                crate::contract::Concurrency::ReadShared
+            );
+            assert!(!contract.requires_prompt());
+            inventory
+                .validate_call(name, &args)
+                .unwrap()
+                .approve(false)
+                .unwrap();
+            let input = inventory.try_parse(name, &args).unwrap();
+            assert!(matches!(
+                &input,
+                crate::types::ToolInput::MemorySearch(_) | crate::types::ToolInput::MemoryGet(_)
+            ));
+            assert!(matches!(
+                xai_grok_permission_rules::types::AccessKind::from(&input),
+                xai_grok_permission_rules::types::AccessKind::Read(_)
+            ));
+        }
         for (name, kind) in [
             ("memory_search", ToolKind::MemorySearch),
             ("memory_get", ToolKind::MemoryGet),

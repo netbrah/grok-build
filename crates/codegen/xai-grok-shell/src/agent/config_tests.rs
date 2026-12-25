@@ -13677,6 +13677,168 @@ fn interactions_backend_config_defaults_and_server_tools() {
 #[cfg(unix)]
 #[tokio::test]
 #[serial]
+async fn auth_provider_keeps_live_slots_across_disk_reads_and_sibling_updates() {
+    use xai_grok_config::LoadedConfig;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("GROK_HOME", home.path());
+    let _managed = EnvGuard::set("GROK_MANAGED_CONFIG_PATH", home.path().join("managed.toml"));
+    let _campaign = EnvGuard::set(
+        "GROK_CAMPAIGNS_OVERRIDE",
+        r#"[{"id":"test","model":{"chat":{"context_window":12345}}}]"#,
+    );
+    let file = home.path().join("config.toml");
+    let src = r#"
+        [auth_provider.local]
+        command = "echo mint >> count; printf token"
+        [model.chat]
+        base_url = "https://chat.example"
+        auth_provider = "local"
+        [model.other]
+        base_url = "https://other.example"
+        auth_provider = "local"
+    "#;
+    std::fs::write(&file, src).unwrap();
+    let provider = |key| resolve_model_auth_facts_and_provider(key).1.unwrap();
+    let chat = provider("chat");
+    let other = provider("other");
+    assert_eq!(
+        chat.ensure_fresh_token(None).await.rotated().as_deref(),
+        Some("token")
+    );
+    LoadedConfig::load_disk_only().unwrap();
+    assert_eq!(chat.cached_token().as_deref(), Some("token"));
+    std::fs::write(&file, src.replace("other.example", "new.example")).unwrap();
+    let changed = provider("other");
+    assert_ne!(changed.scope(), other.scope());
+    assert!(!other.permits("other", "https://other.example"));
+    let reloaded = provider("chat");
+    assert_eq!(reloaded.scope(), chat.scope());
+    assert_eq!(reloaded.cached_token().as_deref(), Some("token"));
+    assert_eq!(
+        chat.ensure_fresh_token(None).await.rotated().as_deref(),
+        Some("token")
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("count")).unwrap(),
+        "mint\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn auth_provider_inherits_only_verified_or_bundled_destinations() {
+    use xai_grok_config::LoadedConfig;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("HOME", home.path());
+    let _default = EnvGuard::unset("GROK_HOME");
+    let _managed = EnvGuard::set("GROK_MANAGED_CONFIG_PATH", home.path().join("managed.toml"));
+    let _models = EnvGuard::unset("GROK_MODELS_BASE_URL");
+    let _list = EnvGuard::unset("GROK_MODELS_LIST_URL");
+    let _proxy = EnvGuard::unset("GROK_CLI_CHAT_PROXY_BASE_URL");
+    let _api = EnvGuard::unset("GROK_XAI_API_BASE_URL");
+    let _campaign = EnvGuard::set("GROK_CAMPAIGNS_OVERRIDE", "[]");
+    let root = home.path().join(".grok");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(home.path().join(".git")).unwrap();
+    let file = root.join("config.toml");
+    let src = r#"
+        [auth_provider.local]
+        command = "printf token"
+        [model."grok-4.7"]
+        auth_provider = "local"
+        [model."gemini-3.8-flash"]
+        auth_provider = "local"
+        [model.custom]
+        auth_provider = "local"
+    "#;
+    std::fs::write(&file, src).unwrap();
+    let load = || Config::from_loaded_config(&LoadedConfig::load().unwrap()).unwrap();
+    let cfg = load();
+    let models = resolve_model_list(&cfg, None);
+    assert!(
+        models
+            .get("custom")
+            .unwrap()
+            .effective_auth_provider()
+            .unwrap()
+            .scope()
+            .is_none()
+    );
+    for id in ["grok-4.7", "gemini-3.8-flash"] {
+        let model = models.get(id).unwrap();
+        let provider = model.effective_auth_provider().unwrap();
+        assert!(provider.permits(id, &model.info.base_url));
+        assert_eq!(
+            provider.ensure_fresh_token(None).await.rotated().as_deref(),
+            Some("token")
+        );
+    }
+    for api in [true, false] {
+        let mut prefetched = models.clone();
+        let entry = prefetched.get_mut("grok-4.7").unwrap();
+        if api {
+            entry.api_base_url = Some("https://other.example".into());
+        } else {
+            entry.info.base_url = "https://other.example".into();
+        }
+        let resolved = resolve_model_list(&cfg, Some(prefetched));
+        let model = resolved.get("grok-4.7").unwrap();
+        assert_eq!(resolve_credentials(model, Some("session")).api_key, None);
+        assert_eq!(model.effective_auth_provider().unwrap().scope(), None);
+    }
+    let active = models
+        .get("grok-4.7")
+        .unwrap()
+        .effective_auth_provider()
+        .unwrap();
+    let _campaign = EnvGuard::set(
+        "GROK_CAMPAIGNS_OVERRIDE",
+        r#"[{"id":"test","endpoints":{"cli_chat_proxy_base_url":"https://other.example"}}]"#,
+    );
+    assert!(!load().model_commands.contains_key("grok-4.7"));
+    assert_eq!(active.cached_token(), None);
+    let native = models
+        .get("gemini-3.8-flash")
+        .unwrap()
+        .effective_auth_provider()
+        .unwrap();
+    assert_eq!(native.cached_token().as_deref(), Some("token"));
+    drop(_campaign);
+    let restored = load();
+    let _reroute = EnvGuard::set("GROK_CLI_CHAT_PROXY_BASE_URL", "https://other.example");
+    assert!(!load().model_commands.contains_key("grok-4.7"));
+    assert!(
+        !restored
+            .model_commands
+            .get("grok-4.7")
+            .unwrap()
+            .is_current()
+    );
+    drop(_reroute);
+    for key in ["models_base_url", "cli_chat_proxy_base_url"] {
+        std::fs::write(
+            &file,
+            format!("{src}\n[endpoints]\n{key} = 'https://global.example'"),
+        )
+        .unwrap();
+        let models = resolve_model_list(&load(), None);
+        let custom = models
+            .get("custom")
+            .unwrap()
+            .effective_auth_provider()
+            .unwrap();
+        assert!(custom.permits("custom", "https://global.example"), "{key}");
+    }
+    let _override = EnvGuard::set("GROK_HOME", &root);
+    assert!(load().model_commands.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
 async fn auth_provider_only_mints_for_a_verified_global_binding() {
     use xai_grok_login::ProviderRefreshOutcome;
 

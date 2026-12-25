@@ -213,11 +213,10 @@ impl ContractDeclaration {
                 "contract schema does not match tool arguments",
             ));
         }
+        let dynamic = matches!(registration, Registration::Dynamic(_));
         let input_schema = match registration {
             Registration::Dynamic(schema) => {
                 self.llm_input_schema = SchemaProjection::Remote;
-                self.surface_policy = SurfacePolicy::Dynamic;
-                self.side_effects = SideEffects::Unknown;
                 match schema {
                     Some(schema) => schema,
                     None if self.input_schema.args == TypeId::of::<Value>() => {
@@ -235,7 +234,8 @@ impl ContractDeclaration {
             }
             Registration::BuiltIn => (self.input_schema.generate)(),
         };
-        if namespace == ToolNamespace::MCP
+        if dynamic
+            || namespace == ToolNamespace::MCP
             || self.surface_policy == SurfacePolicy::Dynamic
             || self.input_schema.args == TypeId::of::<Value>()
         {

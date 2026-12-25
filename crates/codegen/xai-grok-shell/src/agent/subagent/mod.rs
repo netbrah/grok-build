@@ -1034,7 +1034,10 @@ fn resolve_model_override_to_config(
     let session_key = ctx.auth.as_ref().map(|a| a.key.as_str());
     let has_session_key = session_key.is_some();
     let mut credentials = resolve_credentials(&entry, session_key);
-    credentials.auth_type = subagent_auth_type(Some(&entry), &ctx.auth_method_id);
+    // An ambient key retains the API-key binding even during a session login.
+    if credentials.api_key.is_none() {
+        credentials.auth_type = subagent_auth_type(Some(&entry), &ctx.auth_method_id);
+    }
     let resolved_auth_type = credentials.auth_type;
     let mut config = sampling_config_for_model(
         &entry,

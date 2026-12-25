@@ -1630,7 +1630,11 @@ pub(crate) async fn run_shell_child(
         effective_model_id.0.as_ref(),
     );
     let model_has_own_creds = model_entry.is_some_and(|entry| entry.has_own_credentials());
-    let inherited_auth_type = subagent_auth_type(model_entry, &ctx.auth_method_id);
+    let inherited_auth_type = if effective_sampling_config.uses_session_token {
+        xai_chat_state::AuthType::SessionToken
+    } else {
+        xai_chat_state::AuthType::ApiKey
+    };
     let credentials = xai_chat_state::Credentials {
         route: effective_sampling_config.route.clone(),
         api_key: effective_sampling_config.api_key.clone(),

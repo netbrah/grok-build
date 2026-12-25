@@ -33,13 +33,20 @@ impl AuthManager {
     /// authority and no static key is configured; [`SideCallBearerError::Missing`] when there is
     /// no wire-valid credential and no static key.
     pub fn side_call_bearer(&self) -> Result<String, SideCallBearerError> {
+        self.side_call_credential().map(|(key, _)| key)
+    }
+
+    /// Keep the authentication mode of the selected bearer, including any
+    /// fallback to a static key when the active login has a foreign issuer.
+    pub fn side_call_credential(&self) -> Result<(String, AuthMode), SideCallBearerError> {
+        let static_key = || resolve_static_api_key(self).map(|key| (key, AuthMode::ApiKey));
         if prefers_static_api_key(self) {
-            return resolve_static_api_key(self).ok_or(SideCallBearerError::Missing);
+            return static_key().ok_or(SideCallBearerError::Missing);
         }
         match self.current_wire_valid() {
-            Some(auth) if is_xai_side_call_principal(&auth) => Ok(auth.key),
-            Some(_) => resolve_static_api_key(self).ok_or(SideCallBearerError::ForeignSession),
-            None => resolve_static_api_key(self).ok_or(SideCallBearerError::Missing),
+            Some(auth) if is_xai_side_call_principal(&auth) => Ok((auth.key, auth.auth_mode)),
+            Some(_) => static_key().ok_or(SideCallBearerError::ForeignSession),
+            None => static_key().ok_or(SideCallBearerError::Missing),
         }
     }
 

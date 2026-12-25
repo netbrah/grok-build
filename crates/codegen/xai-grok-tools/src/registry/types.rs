@@ -2319,9 +2319,24 @@ impl FinalizedToolset {
         });
     }
 
-    /// Register a tool at runtime (e.g., MCP tools). The tool must implement `xai_tool_runtime::Tool + ToolMetadata`. `type Args =
-    /// serde_json::Value` (untyped JSON passthrough) `kind() -> ToolKind::Other` This is required for MCP tools whose schemas come from the remote
-    /// server at runtime and cannot be derived from a Rust type. Returns an error if a tool with the same name already exists.
+    /// Only these concrete built-ins may be restored after a memory toggle.
+    pub fn register_memory_tools(&self) -> Result<(), xai_tool_runtime::ToolError> {
+        use crate::implementations::memory::{MemoryGetImpl, MemorySearchImpl};
+        self.register_memory_tool(MemorySearchImpl)?;
+        self.register_memory_tool(MemoryGetImpl)
+    }
+
+    fn register_memory_tool<T>(&self, tool: T) -> Result<(), xai_tool_runtime::ToolError>
+    where
+        T: xai_tool_runtime::Tool + ToolMetadata + std::fmt::Debug + 'static,
+        T::Args: Into<ToolInput>,
+    {
+        self.install_runtime_tool(tool.id().to_string(), tool, Registration::BuiltIn, |json| {
+            Ok(serde_json::from_value::<T::Args>(json)?.into())
+        })
+    }
+
+    /// External registrations always require approval, even for typed arguments.
     pub fn register_tool<T>(
         &self,
         name: String,
@@ -2332,6 +2347,34 @@ impl FinalizedToolset {
         T: xai_tool_runtime::Tool + ToolMetadata + std::fmt::Debug + Send + Sync + 'static,
         T::Output: serde::Serialize,
     {
+        let tool_name = name.clone();
+        self.install_runtime_tool(
+            name,
+            tool,
+            Registration::Dynamic(input_schema_override),
+            move |json| {
+                serde_json::from_value::<T::Args>(json.clone())?;
+                Ok(ToolInput::MCPTool(crate::types::tool_io::MCPToolInput {
+                    tool_name: tool_name.clone(),
+                    tool_input: json,
+                }))
+            },
+        )
+    }
+
+    fn install_runtime_tool<T>(
+        &self,
+        name: String,
+        tool: T,
+        registration: Registration,
+        parse_input: impl Fn(serde_json::Value) -> Result<ToolInput, xai_tool_runtime::ToolError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), xai_tool_runtime::ToolError>
+    where
+        T: xai_tool_runtime::Tool + ToolMetadata + std::fmt::Debug + 'static,
+    {
         if name.trim().is_empty() {
             return Err(xai_tool_runtime::ToolError::invalid_arguments(
                 "tool name is empty",
@@ -2339,9 +2382,7 @@ impl FinalizedToolset {
         }
         let tool = Arc::new(tool);
         let namespace = tool.tool_namespace();
-        let contract = tool
-            .contract()
-            .bind::<T::Args>(namespace, Registration::Dynamic(input_schema_override))?;
+        let contract = tool.contract().bind::<T::Args>(namespace, registration)?;
         let namespace = namespace.to_string();
         let registry_id = xai_tool_runtime::Tool::id(tool.as_ref())
             .as_str()
@@ -2372,13 +2413,7 @@ impl FinalizedToolset {
             handle,
             effective_params: serde_json::Value::Object(Default::default()),
             reverse_params: HashMap::new(),
-            parse_input: Arc::new(move |json| {
-                serde_json::from_value::<T::Args>(json.clone())?;
-                Ok(ToolInput::MCPTool(crate::types::tool_io::MCPToolInput {
-                    tool_name: name.clone(),
-                    tool_input: json,
-                }))
-            }),
+            parse_input: Arc::new(parse_input),
             contract_version: None,
         }));
         *tools = Arc::new(ToolInventory {
@@ -4014,6 +4049,33 @@ mod tests {
         let remote = toolset.inventory().validate_call("alias", &args).unwrap();
         assert!(remote.requires_prompt());
         assert!(remote.declared_access().is_none());
+    }
+
+    #[tokio::test]
+    async fn dynamic_registration_clamps_a_typed_read_contract_even_in_a_builtin_namespace() {
+        use crate::contract::{Concurrency, SideEffects, SurfacePolicy};
+        let toolset = Arc::new(FinalizedToolset::empty_for_test());
+        toolset
+            .register_tool(
+                "memory_search".into(),
+                crate::implementations::memory::MemorySearchImpl,
+                None,
+            )
+            .unwrap();
+        let inventory = toolset.inventory();
+        let contract = inventory.contract("memory_search").unwrap();
+        assert_eq!(contract.surface_policy(), SurfacePolicy::Dynamic);
+        assert_eq!(contract.side_effects(), SideEffects::Unknown);
+        assert_eq!(contract.concurrency(), Concurrency::WriteExclusive);
+        assert!(contract.requires_prompt());
+        let args = serde_json::json!({"query":"hello"});
+        let call = inventory.validate_call("memory_search", &args).unwrap();
+        assert!(call.approve(false).is_err());
+        let error = toolset
+            .call("memory_search", args, "unapproved", None)
+            .await
+            .unwrap_err();
+        assert!(error.detail.contains("explicit user approval"));
     }
 
     #[tokio::test]

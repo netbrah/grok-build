@@ -213,7 +213,7 @@ static AUTH_PROVIDER_SLOTS: std::sync::OnceLock<
 fn slot_for(generation: u64, model: &str, name: &str) -> ProviderSlot {
     let map = AUTH_PROVIDER_SLOTS.get_or_init(Default::default);
     let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|(id, _, _), _| *id == 0 || *id >= generation);
+    map.retain(|(id, key, _), _| *id == 0 || VerifiedModelCommand::is_current_generation(key, *id));
     map.entry((generation, model.to_owned(), name.to_owned()))
         .or_default()
         .clone()

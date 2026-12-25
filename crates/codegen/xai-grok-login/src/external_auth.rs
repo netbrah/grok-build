@@ -138,6 +138,48 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
+    async fn auth_provider_login_survives_disk_reads_and_unrelated_campaigns() {
+        use xai_grok_config::LoadedConfig;
+        use xai_grok_test_support::EnvGuard;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvGuard::set("GROK_HOME", home.path());
+        let _managed = EnvGuard::set("GROK_MANAGED_CONFIG_PATH", home.path().join("managed.toml"));
+        let _campaign = EnvGuard::set(
+            "GROK_CAMPAIGNS_OVERRIDE",
+            r#"[{"id":"test","model":{"other":{"context_window":12345}}}]"#,
+        );
+        let path = home.path().join("config.toml");
+        let src = "[auth]\nauth_provider_command = 'printf login'\n";
+        std::fs::write(&path, src).unwrap();
+        let login = |config: &LoadedConfig| {
+            crate::GrokComConfig::from_loaded_config(config)
+                .unwrap()
+                .auth_provider_command
+                .unwrap()
+        };
+        let effective = LoadedConfig::load().unwrap();
+        let active = login(&effective);
+        let disk = LoadedConfig::load_disk_only().unwrap();
+        assert_ne!(effective.get("model"), disk.get("model"));
+        assert_eq!(run_external_refresh(&active).await.unwrap().key, "login");
+        let startup = login(&disk);
+        std::fs::write(&path, format!("{src}[model.chat]\nauth_provider = 'other'")).unwrap();
+        assert_eq!(run_external_refresh(&startup).await.unwrap().key, "login");
+        assert_eq!(run_external_refresh(&active).await.unwrap().key, "login");
+        std::fs::write(
+            &path,
+            format!("{src}[endpoints]\nmodels_base_url = 'https://other.example'"),
+        )
+        .unwrap();
+        assert!(run_external_refresh(&active).await.is_err());
+        std::fs::write(&path, src).unwrap();
+        assert!(run_external_refresh(&startup).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
     async fn auth_provider_command_requires_current_global_authority() {
         use crate::GrokComConfig;
         use xai_grok_test_support::EnvGuard;

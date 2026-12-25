@@ -54,10 +54,7 @@ pub(crate) fn default_agent_type() -> String {
 /// the baked catalog rows (and every proxy-defaulted auxiliary endpoint)
 /// target the proxy with no config at all. Stock builds keep the public
 /// endpoint.
-#[cfg(feature = "apex-deploy")]
-pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://api.example.invalid/v1";
-#[cfg(not(feature = "apex-deploy"))]
-pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://cli-chat-proxy.grok.com/v1";
+pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = xai_grok_config::MODEL_PROXY_BASE_URL_DEFAULT;
 /// ZC-APEX-FEATURE-1 (apex-ayl.127, checkpoint 5 / DISAGREE-1): the
 /// first-party inference base is repointed the same way. Bundled rows
 /// (including the PRE_BAKE_SEED_KEYS rows exempt from the row-aware
@@ -65,10 +62,7 @@ pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://cli-chat-proxy.grok.c
 /// no-config credential fall-through (`read_xai_api_key_env` arm 3)
 /// rides it — without this gate the APEX key would be sent to `api.x.ai`
 /// in the deploy build (S-a `creds.base_url` assertion pins it).
-#[cfg(feature = "apex-deploy")]
-pub const XAI_API_BASE_URL_DEFAULT: &str = CLI_CHAT_PROXY_BASE_URL_DEFAULT;
-#[cfg(not(feature = "apex-deploy"))]
-pub const XAI_API_BASE_URL_DEFAULT: &str = "https://api.x.ai/v1";
+pub const XAI_API_BASE_URL_DEFAULT: &str = xai_grok_config::MODEL_API_BASE_URL_DEFAULT;
 const NO_INLINE_CITATIONS_RESPONSE_INCLUDE: &str = "no_inline_citations";
 /// One or more environment variable names that may hold a model API key.
 /// Serde `untagged`: accepts a string or an array in TOML/JSON.
