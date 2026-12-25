@@ -1490,13 +1490,6 @@ impl AgentDefinition {
         &mut self,
         profile: xai_grok_sampling_types::FileEditToolProfile,
     ) -> Result<bool, &'static str> {
-        if !(self.supports_file_edit_switch()
-            || (self.builtin_name == Some(BuiltinAgentName::GeneralPurpose)
-                && self.inject_default_tools))
-            || !self.child_permission_ceiling().allow_mutations
-        {
-            return Err("the active agent cannot switch edit tools");
-        }
         let mut slots = self.tool_config.tools.iter().enumerate().filter(|(_, t)| {
             matches!(
                 t.id.as_str(),
@@ -1506,19 +1499,29 @@ impl AgentDefinition {
             )
         });
         let Some((index, current)) = slots.next() else {
-            return Err("the active agent has no file edit tool");
+            return match (self.name.as_str(), profile.uses_apply_patch()) {
+                ("grok-build", false) | ("codex", true) => Ok(false),
+                _ => Err("the active agent has no file edit tool"),
+            };
         };
-        if slots.next().is_some()
-            || current.name_override.is_some()
-            || current.params_name_overrides.is_some()
+        if slots.next().is_some() {
+            return Err("the configured edit tool cannot be represented on the target model");
+        }
+        if (current.id == "Codex:apply_patch") == profile.uses_apply_patch() {
+            return Ok(false);
+        }
+        if !(self.supports_file_edit_switch()
+            || (self.builtin_name == Some(BuiltinAgentName::GeneralPurpose)
+                && self.inject_default_tools))
+            || !self.child_permission_ceiling().allow_mutations
         {
+            return Err("the active agent cannot switch edit tools");
+        }
+        if current.name_override.is_some() || current.params_name_overrides.is_some() {
             return Err("the configured edit tool cannot be represented on the target model");
         }
         if !self.hosted_tool_allowed(&current.id) {
             return Err("the active file edit tool is restricted");
-        }
-        if (current.id == "Codex:apply_patch") == profile.uses_apply_patch() {
-            return Ok(false);
         }
         let replacement = if profile.uses_apply_patch() {
             ToolConfig::for_tool::<codex::ApplyPatchTool>()
@@ -1840,6 +1843,54 @@ mod tests {
         assert_eq!(def.tool_config.tools.first().unwrap().name_override.as_deref(), Some("my_shell"));
         assert!(def.select_file_edit_profile(StockEdit).unwrap());
         assert_eq!(def.to_json_value(), original);
+    }
+
+    #[test]
+    fn review_2b_file_edit_profile_restrictions_apply_only_to_real_swaps() {
+        use xai_grok_sampling_types::FileEditToolProfile::*;
+        for (base, current, target, edit_id) in [
+            (
+                AgentDefinition::default_grok_build(),
+                StockEdit,
+                ApplyPatchJson,
+                "GrokBuild:search_replace",
+            ),
+            (
+                AgentDefinition::codex(),
+                ApplyPatchFreeform,
+                StockEdit,
+                "Codex:apply_patch",
+            ),
+        ] {
+            let mut plan = base.clone();
+            plan.permission_mode = PermissionMode::Plan;
+            let mut subset = base.clone();
+            subset.session_tools_allowlist = Some(vec!["read_file".into(), "bash".into()]);
+            let mut denied = base.clone();
+            denied.disallowed_tools.push(edit_id.into());
+            let mut shadow = base.clone();
+            shadow.builtin_name = None;
+            let mut removed = base.clone();
+            removed.remove_file_edit_tools();
+            let mut renamed = base.clone();
+            let mut remapped = base;
+            let slot = renamed
+                .tool_config
+                .tools
+                .iter()
+                .position(|tool| tool.id == edit_id)
+                .unwrap();
+            renamed.tool_config.tools[slot].name_override = Some("custom_edit".into());
+            remapped.tool_config.tools[slot].params_name_overrides =
+                Some([("input".into(), "custom_input".into())].into());
+            for mut def in [plan, subset, denied, shadow, removed, renamed, remapped] {
+                let before = def.to_json_value();
+                assert_eq!(def.select_file_edit_profile(current), Ok(false));
+                assert_eq!(def.to_json_value(), before);
+                assert!(def.select_file_edit_profile(target).is_err());
+                assert_eq!(def.to_json_value(), before);
+            }
+        }
     }
 
     #[test]

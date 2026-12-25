@@ -21,39 +21,51 @@ const MAX_DISCOVERY_FOLLOWUPS_WITHOUT_PROGRESS: u32 = 4;
 /// constant cap the number of tool definitions the answer carries.
 pub(crate) const DISCOVERY_ANSWER_TOOL_CEILING: u64 = 8;
 
-/// A cancelled Messages exchange can leave an unanswered hosted search next
-/// to completed client calls. After a fresh user prompt it is history, never
-/// a tool load. Only the send copy is lowered. Live continuations, ambiguous
-/// IDs and orphan results still go through the local guard.
-pub(super) fn project_interrupted_messages_search(
-    items: &mut [ConversationItem],
-    previous_len: usize,
-) {
-    use xai_grok_sampling_types::conversation::{
-        lone_server_tool_use_indices, tool_search::ToolSearchKind,
+/// After a fresh human prompt, an interrupted search in earlier history
+/// has no executor. Lower it only on the send copy. Keep closed pairs,
+/// duplicate IDs, orphan results and live calls intact for the guard.
+pub(super) fn project_interrupted_search(items: &mut [ConversationItem], previous_len: usize) {
+    use xai_grok_sampling_types::conversation::tool_search::{
+        ToolSearchKind, unpaired_discovery_indices,
     };
-    let Some(last_user) = items
-        .iter()
-        .rposition(|row| matches!(row, ConversationItem::User(_)))
-    else {
+
+    let Some(last_user) = items.iter().rposition(ConversationItem::is_human_user_turn) else {
         return;
     };
+    let boundary = previous_len.min(last_user);
+    let unpaired = unpaired_discovery_indices(items);
+    if !unpaired.iter().any(|&index| index < boundary) {
+        return;
+    }
     let mut counts = std::collections::HashMap::new();
-    for item in items.iter().filter_map(ConversationItem::discovery) {
-        if item.kind() == ToolSearchKind::ServerToolUse
-            && let Some(id) = item.call_id()
-        {
-            *counts.entry(id.to_owned()).or_insert(0usize) += 1;
+    for row in items.iter() {
+        match row {
+            ConversationItem::Assistant(assistant) => {
+                for call in &assistant.tool_calls {
+                    *counts.entry(call.id.to_string()).or_insert(0usize) += 1;
+                }
+            }
+            ConversationItem::Discovery { item } => {
+                if let Some(id) = item.call_id() {
+                    *counts.entry(id.to_owned()).or_insert(0usize) += 1;
+                }
+            }
+            _ => {}
         }
     }
-    if counts.is_empty() {
-        return;
-    }
-    for i in lone_server_tool_use_indices(items, false) {
-        if i < previous_len.min(last_user)
-            && let Some(row) = items.get_mut(i)
+    for index in unpaired {
+        if index < boundary
+            && let Some(row) = items.get_mut(index)
             && let Some(item) = row.discovery()
-            && item.call_id().is_some_and(|id| counts.get(id) == Some(&1))
+            && matches!(
+                item.kind(),
+                ToolSearchKind::ServerToolUse
+                    | ToolSearchKind::Call
+                    | ToolSearchKind::InteractionsCall
+            )
+            && item
+                .call_id()
+                .is_some_and(|id| !id.is_empty() && counts.get(id) == Some(&1))
         {
             *row = ConversationItem::assistant(item.text_summary());
         }
@@ -3528,26 +3540,7 @@ impl SessionActor {
             #[cfg(test)]
             super::native_messages_replay_tests::k2_u5_observe_bound(&request, &binding);
             if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive {
-                use xai_grok_sampling_types::conversation::{
-                    projection::discovery_kind_belongs_on_target,
-                    tool_search::{ToolSearchKind, unpaired_discovery_indices},
-                };
-                if backend == xai_grok_sampling_types::ApiBackend::Messages
-                    && request.tool_search == xai_grok_sampling_types::ToolSearchMode::Server
-                {
-                    project_interrupted_messages_search(&mut request.items, turn.snapshot.head.item_count);
-                }
-                // A foreign client search has no executor here. Preserve closed
-                // groups for normal lowering and leave live calls to the guard.
-                for index in unpaired_discovery_indices(&request.items) {
-                    if let Some(row) = request.items.get_mut(index)
-                        && let Some(item) = row.discovery()
-                        && matches!(item.kind(), ToolSearchKind::Call | ToolSearchKind::InteractionsCall)
-                        && !discovery_kind_belongs_on_target(item.kind(), &binding.config.api_backend)
-                    {
-                        *row = ConversationItem::assistant("[Historical tool search without a result]");
-                    }
-                }
+                project_interrupted_search(&mut request.items, turn.snapshot.head.item_count);
                 self.publish_bound_projection(&request, &binding, selected_functions).await;
             }
             // ANTHROPIC-WIRE-2 (cut 4): once the escalation fired, every

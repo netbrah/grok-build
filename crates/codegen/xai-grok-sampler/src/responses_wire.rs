@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 use xai_grok_sampling_types::{
     CustomTools, PatchMode, PromptProfile, ResponsesFraming, gpt_at_least,
-    patch_parser::{ApplyPatchInput, FREEFORM_PATCH_EXAMPLE, JSON_PATCH_EXAMPLE, V4A_GRAMMAR},
+    patch_parser::{
+        ApplyPatchInput, FREEFORM_PATCH_EXAMPLE, JSON_PATCH_EXAMPLE, V4A_GRAMMAR, parse_patch,
+    },
 };
 use xai_grok_shell_base::provider::{AuthMethod, Deployment, RouteProfile};
 
@@ -413,26 +415,28 @@ impl Attempt {
                         set_field(item, "namespace", "functions".into())?;
                     }
                     if item.get("name").and_then(Value::as_str) == Some("apply_patch") {
-                        let custom = self.patch == Some(PatchMode::Freeform);
-                        if let Some(id) = item.get("call_id").and_then(Value::as_str) {
-                            patch_outputs.insert(id.to_owned(), custom);
-                        }
+                        let freeform = self.patch == Some(PatchMode::Freeform);
                         let obj = item.as_object_mut().expect("call is an object");
-                        if custom && let Some(Value::String(args)) = obj.remove("arguments") {
-                            let patch =
-                                serde_json::from_str::<ApplyPatchInput>(&args).map_err(|_| {
-                                    SamplingError::InvalidConfiguration(
-                                        "invalid historical patch envelope",
-                                    )
-                                })?;
+                        if freeform
+                            && let Some(args) = obj.get("arguments").and_then(Value::as_str)
+                            && let Ok(patch) = serde_json::from_str::<ApplyPatchInput>(args)
+                            && parse_patch(&patch.patch).is_ok()
+                        {
+                            obj.remove("arguments");
                             obj.insert("type".into(), "custom_tool_call".into());
                             obj.insert("input".into(), patch.patch.into());
-                        } else if !custom && let Some(Value::String(patch)) = obj.remove("input") {
+                        } else if !freeform && let Some(Value::String(patch)) = obj.remove("input")
+                        {
                             obj.insert("type".into(), "function_call".into());
                             obj.insert(
                                 "arguments".into(),
                                 json!({"patch":patch}).to_string().into(),
                             );
+                        }
+                        if let Some(id) = obj.get("call_id").and_then(Value::as_str) {
+                            let custom =
+                                obj.get("type").and_then(Value::as_str) == Some("custom_tool_call");
+                            patch_outputs.insert(id.to_owned(), custom);
                         }
                     }
                 }
@@ -533,6 +537,12 @@ fn grammar_rejection(bytes: &[u8], sent: &Value) -> bool {
         })
 }
 
+pub(super) enum ResponsesTransport<'a> {
+    Unary,
+    Stream(&'a mut StreamSpanTiming),
+    Compaction,
+}
+
 impl SamplingClient {
     /// Keep the post-restore, pre-framing request for exactly one grammar
     /// downgrade. No output or tool can have been accepted at this boundary.
@@ -542,7 +552,7 @@ impl SamplingClient {
         headers: &GrokRequestHeaders<'_>,
         native: &mut Option<NativeHistoryRequest>,
         seeds: &[Value],
-        mut timing: Option<&mut StreamSpanTiming>,
+        mut transport: ResponsesTransport<'_>,
         mut mode: PatchMode,
     ) -> Result<(reqwest::Response, Option<String>, Attempt, Value)> {
         if mode == PatchMode::Freeform
@@ -572,29 +582,51 @@ impl SamplingClient {
             };
             let attempt = self.frame_responses(&mut body, thread, seeds, mode)?;
             self.guard_native_responses(native, &body)?;
-            self.outbound_lint_gate(headers.model_id, &body, timing.is_some())?;
+            let streaming = !matches!(transport, ResponsesTransport::Unary);
+            self.outbound_lint_gate(headers.model_id, &body, streaming)?;
             self.prepare_bearer().await;
             let SentRequest {
                 builder,
                 sent_bearer,
             } = self.post(self.endpoint("responses"));
             let mut builder = headers.apply(builder);
-            if timing.is_some() {
+            if streaming {
                 builder = builder.header(ACCEPT, HeaderValue::from_static("text/event-stream"));
-                if let Some(policy) = self.defaults.doom_loop_recovery {
-                    builder = builder
-                        .header(DOOM_LOOP_CHECK_HEADER, policy.window_tokens.to_string())
-                        .header(
-                            EXACT_REPETITION_CHECK_HEADER,
-                            DEFAULT_EXACT_REPETITION_MIN_TOKENS.to_string(),
-                        );
-                }
             }
-            let request = self.build_json_request(builder, &body).await?;
+            if matches!(transport, ResponsesTransport::Stream(_))
+                && let Some(policy) = self.defaults.doom_loop_recovery
+            {
+                builder = builder
+                    .header(DOOM_LOOP_CHECK_HEADER, policy.window_tokens.to_string())
+                    .header(
+                        EXACT_REPETITION_CHECK_HEADER,
+                        DEFAULT_EXACT_REPETITION_MIN_TOKENS.to_string(),
+                    );
+            }
+            let request = if matches!(transport, ResponsesTransport::Compaction) {
+                let mut beta_headers = HeaderMap::new();
+                beta_headers.insert(
+                    HeaderName::from_static(X_CODEX_BETA_FEATURES_HEADER),
+                    self.codex_remote_compaction_v2_beta_header()?,
+                );
+                builder
+                    .headers(beta_headers)
+                    .timeout(std::time::Duration::from_secs(
+                        CODEX_REMOTE_COMPACTION_V2_TIMEOUT_SECS,
+                    ))
+                    .json(&body)
+                    .build()?
+            } else {
+                self.build_json_request(builder, &body).await?
+            };
             Self::log_request_headers(&request, "responses");
-            let response = match timing.as_deref_mut() {
-                Some(timing) => self.execute_stream_request(request, timing).await?,
-                None => self.send(request).await?,
+            let response = match &mut transport {
+                ResponsesTransport::Stream(timing) => {
+                    self.execute_stream_request(request, timing).await?
+                }
+                ResponsesTransport::Unary | ResponsesTransport::Compaction => {
+                    self.send(request).await?
+                }
             };
             let status = response.status();
             if status.as_u16() != 422 || attempt.patch.is_none() {
@@ -633,17 +665,17 @@ impl Attempt {
     fn normalize_item(&self, item: &mut rs::OutputItem) -> Result<()> {
         match item {
             rs::OutputItem::FunctionCall(call) => {
-                if self.lite && call.namespace.as_deref() == Some("functions") {
-                    call.namespace = None;
+                match call.namespace.as_deref() {
+                    Some(ns) if ns.is_empty() || ns == call.name => return Err(bad_call()),
+                    Some("functions") if self.lite => call.namespace = None,
+                    Some(_) => return Ok(()),
+                    None if self.lite => return Err(bad_call()),
+                    None => {}
                 }
                 if let Some(original) = self.aliases.get(&call.name) {
-                    if call.namespace.is_some() {
-                        return Err(bad_call());
-                    }
                     call.name = original.clone();
-                } else if call.namespace.is_none()
-                    && (RESERVED.contains(&call.name.as_str())
-                        || call.name == "apply_patch" && self.patch == Some(PatchMode::Freeform))
+                } else if RESERVED.contains(&call.name.as_str())
+                    || call.name == "apply_patch" && self.patch == Some(PatchMode::Freeform)
                 {
                     return Err(bad_call());
                 }
@@ -842,6 +874,75 @@ mod tests {
             "input":[{"type":"message","role":"system","content":JSON_PATCH_EXAMPLE},
                 {"type":"function_call","arguments":json!({"patch":PATCH}).to_string(),"call_id":"c","name":"apply_patch"},
                 {"type":"function_call_output","call_id":"c","output":"ok"}]})
+    }
+
+    #[test]
+    fn freeform_preserves_invalid_historical_patch_pairs_individually() {
+        let client = client("https://api.openai.com/v1");
+        let mut body = patch_request();
+        let input = body["input"].as_array_mut().unwrap();
+        for (index, arguments) in [
+            "{}".to_owned(),
+            "{".to_owned(),
+            json!({"patch":PATCH,"extra":true}).to_string(),
+            json!({"patch":"not a V4A patch"}).to_string(),
+            json!({"patch":42}).to_string(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("failed-{index}");
+            input.push(json!({"type":"function_call","call_id":id,"name":"apply_patch","arguments":arguments}));
+            input.push(json!({"type":"function_call_output","call_id":id,"output":"parse error"}));
+        }
+        let failed = input[3..].to_vec();
+        client
+            .frame_responses(&mut body, "thread", &[], PatchMode::Freeform)
+            .unwrap();
+        assert_eq!(body["tools"][0]["type"], "custom");
+        assert_eq!(body["input"][1]["type"], "custom_tool_call");
+        assert_eq!(body["input"][1]["input"], PATCH);
+        assert_eq!(body["input"][2]["type"], "custom_tool_call_output");
+        assert_eq!(&body["input"].as_array().unwrap()[3..], failed.as_slice());
+    }
+
+    #[test]
+    fn function_namespaces_are_validated_before_alias_and_patch_checks() {
+        let call = |name: &str, namespace: Option<&str>| -> rs::OutputItem {
+            serde_json::from_value(json!({"type":"function_call","name":name,
+                "namespace":namespace,"call_id":"c","arguments":"{}"}))
+            .unwrap()
+        };
+        for lite in [false, true] {
+            let attempt = Attempt {
+                lite,
+                patch: Some(PatchMode::Freeform),
+                aliases: BTreeMap::from([("client_web_search".into(), "web_search".into())]),
+                ..Default::default()
+            };
+            let flat = lite.then_some("functions");
+            for name in RESERVED.into_iter().chain(["apply_patch"]) {
+                for namespace in [flat, Some(""), Some(name)] {
+                    assert!(
+                        attempt.normalize_item(&mut call(name, namespace)).is_err(),
+                        "{name}: {namespace:?}"
+                    );
+                }
+            }
+            if lite {
+                for name in ["client_web_search", "ordinary"] {
+                    assert!(attempt.normalize_item(&mut call(name, None)).is_err());
+                }
+            }
+            let mut alias = call("client_web_search", flat);
+            attempt.normalize_item(&mut alias).unwrap();
+            assert!(matches!(alias, rs::OutputItem::FunctionCall(c)
+                if c.name == "web_search" && c.namespace.is_none()));
+            let mut mcp = call("client_web_search", Some("mcp__foo"));
+            attempt.normalize_item(&mut mcp).unwrap();
+            assert!(matches!(mcp, rs::OutputItem::FunctionCall(c)
+                if c.name == "client_web_search" && c.namespace.as_deref() == Some("mcp__foo")));
+        }
     }
 
     #[test]
@@ -1110,6 +1211,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_grammar_422_reframes_once_and_latches_json() {
+        use xai_grok_sampling_types::{ConversationItem, ToolSpec};
+
+        let seen = Arc::new(Mutex::new(Vec::<(HeaderMap, Value)>::new()));
+        let requests = seen.clone();
+        let app = Router::new().route(
+            "/responses",
+            post(move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let requests = requests.clone();
+                async move {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push((headers, body));
+                    if requests.len() == 1 {
+                        (
+                            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+                            [(CONTENT_TYPE, "application/json")],
+                            r#"{"error":{"message":"unsupported custom tool grammar","param":"tools[0].format"}}"#,
+                        )
+                    } else {
+                        (
+                            reqwest::StatusCode::OK,
+                            [(CONTENT_TYPE, "text/event-stream")],
+                            concat!(
+                                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}}\n\n",
+                                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-compact\"}}\n\n",
+                            ),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = client(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut request =
+            ConversationRequest::from_items(vec![ConversationItem::user("compact me")]);
+        request.max_output_tokens = Some(20_000);
+        request.tools.push(ToolSpec {
+            name: "apply_patch".into(),
+            description: None,
+            parameters: json!({"type":"object"}),
+            exposure: Default::default(),
+            namespace: None,
+        });
+        let result = client
+            .compact_codex_conversation_v2_with_mode(
+                request,
+                "summarize",
+                true,
+                PatchMode::Freeform,
+            )
+            .await;
+        server.abort();
+        assert_eq!(result.unwrap().response_id, "resp-compact");
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        for (headers, body) in captured.iter() {
+            assert_eq!(
+                headers[X_CODEX_BETA_FEATURES_HEADER],
+                REMOTE_COMPACTION_V2_FEATURE
+            );
+            assert_eq!(headers[ACCEPT], "text/event-stream");
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["instructions"], "summarize");
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(input.last().unwrap()["type"], "compaction_trigger");
+            assert_eq!(
+                input
+                    .iter()
+                    .filter(|item| item["type"] == "compaction_trigger")
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(captured[0].1["input"], captured[1].1["input"]);
+        assert_eq!(captured[0].1["tools"][0]["type"], "custom");
+        assert_eq!(
+            captured[0].1["tools"][0]["format"]["definition"],
+            V4A_GRAMMAR
+        );
+        assert_eq!(captured[1].1["tools"][0]["type"], "function");
+        assert_eq!(
+            captured[1].1["tools"][0]["parameters"]["required"],
+            json!(["patch"])
+        );
+        assert_eq!(client.betas.patch_mode(), PatchMode::Json);
+    }
+
+    #[tokio::test]
     async fn apply_patch_http_422_retries_once_in_json_only_for_the_custom_grammar() {
         for (failure, second, expected) in [
             (
@@ -1173,7 +1363,14 @@ mod tests {
             body["max_output_tokens"] = json!(1024);
             body["store"] = false.into();
             let result = client
-                .post_responses(body, &headers, &mut None, &[], None, PatchMode::Freeform)
+                .post_responses(
+                    body,
+                    &headers,
+                    &mut None,
+                    &[],
+                    ResponsesTransport::Unary,
+                    PatchMode::Freeform,
+                )
                 .await;
             server.abort();
             let captured = seen.lock().unwrap();

@@ -645,9 +645,29 @@ impl ConversationRequest {
                 .entry(index)
                 .or_insert_with(|| Item::assistant(item.text_summary()));
         }
-        for (index, replacement) in changes {
-            if let Some(item) = self.items.get_mut(index) {
-                *item = replacement;
+        if wire == ReplayWire::Chat && !changes.is_empty() {
+            let mut projected = Vec::with_capacity(self.items.len());
+            for (index, row) in std::mem::take(&mut self.items).into_iter().enumerate() {
+                let Some(mut replacement) = changes.remove(&index) else {
+                    projected.push(row);
+                    continue;
+                };
+                if let Item::Assistant(search) = &mut replacement
+                    && !search.tool_calls.is_empty()
+                    && let Some(Item::Assistant(sibling)) = projected.last_mut()
+                    && (!sibling.tool_calls.is_empty() || sibling.content.is_empty())
+                {
+                    sibling.tool_calls.append(&mut search.tool_calls);
+                } else {
+                    projected.push(replacement);
+                }
+            }
+            self.items = projected;
+        } else {
+            for (index, replacement) in changes {
+                if let Some(item) = self.items.get_mut(index) {
+                    *item = replacement;
+                }
             }
         }
 
@@ -719,6 +739,9 @@ impl ConversationRequest {
     /// response. Only the local executor can author a client result. A stale
     /// or ambiguous response cannot promote tools by echoing a payload.
     pub fn normalize_client_search_calls(&self, items: &mut Vec<Item>, start: usize) {
+        if self.tool_search == ToolSearchMode::Server {
+            return;
+        }
         let enabled = self
             .tools
             .iter()
@@ -810,6 +833,8 @@ impl ConversationRequest {
                         item.instance = (start + offset + 1) as u64;
                         item.record_source = Some(SearchSource::Client);
                     }
+                } else {
+                    *row = Item::assistant("[Ignored unexpected server tool search]");
                 }
             }
         }
@@ -1302,5 +1327,155 @@ mod tests {
         ])];
         req.normalize_client_search_calls(&mut duplicate, 0);
         assert!(duplicate.iter().all(|row| row.discovery().is_none()));
+    }
+
+    #[test]
+    fn provider_search_pairs_are_inert_on_client_and_off_routes_after_reload() {
+        let mut hosted = pair("hosted", &["b"]);
+        for row in &mut hosted {
+            let Item::Discovery { item } = row else {
+                unreachable!()
+            };
+            item.raw["execution"] = json!("server");
+        }
+        let messages = [
+            json!({"type":"server_tool_use", "id":"srvtoolu_1", "name":"tool_search_tool_regex",
+                "input":{"query":"lookup"}}),
+            json!({"type":"tool_search_tool_result", "tool_use_id":"srvtoolu_1",
+                "content":{"type":"tool_search_tool_search_result","tool_references":[
+                    {"type":"tool_reference","tool_name":"b"}]}}),
+        ]
+        .map(|raw| Item::Discovery {
+            item: ToolSearchItem::from_wire(raw).unwrap(),
+        });
+
+        for incoming in [hosted, messages] {
+            for mode in [
+                ToolSearchMode::Client,
+                ToolSearchMode::Off,
+                ToolSearchMode::Server,
+            ] {
+                let mut req = request();
+                req.tool_search = mode;
+                req.items.extend(pair("local", &["a"]));
+                let mut response = incoming.to_vec();
+                req.normalize_client_search_calls(&mut response, req.items.len());
+                let server = mode == ToolSearchMode::Server;
+                assert!(
+                    response
+                        .iter()
+                        .all(|row| row.discovery().is_some() == server)
+                );
+                req.items.extend(response);
+                assert!(req.visible_deferred_tools().contains("a"));
+                assert_eq!(req.visible_deferred_tools().contains("b"), server);
+                req.items =
+                    serde_json::from_slice(&serde_json::to_vec(&req.items).unwrap()).unwrap();
+                assert!(req.visible_deferred_tools().contains("a"));
+                assert_eq!(req.visible_deferred_tools().contains("b"), server);
+                if !server {
+                    req.project_deferred_tools(&ApiBackend::ChatCompletions, false, false, false);
+                    assert!(req.tools.iter().any(|tool| tool.name == "a"));
+                    assert!(!req.tools.iter().any(|tool| tool.name == "b"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_search_replays_as_one_chat_turn_and_one_signed_interactions_group() {
+        use crate::conversation::{
+            HistoryProjector, ReasoningItemStore, build_interactions_request,
+            conversation_to_chat_messages,
+        };
+        use crate::interactions::Step;
+
+        let call = |id: &str, name: &str| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            namespace: None,
+            arguments: r#"{"query":"lookup"}"#.into(),
+        };
+        let mut req = request();
+        req.model = Some("gemini-helium".into());
+        req.items.push(Item::Reasoning(ReasoningItemStore {
+            item: crate::rs::ReasoningItem {
+                id: None,
+                summary: Vec::new(),
+                content: None,
+                encrypted_content: Some("signed_thought".into()),
+                status: None,
+            },
+            mint_tag: None,
+            source_backend: Some(ApiBackend::Interactions),
+        }));
+        let mut response = vec![Item::assistant_tool_calls(vec![
+            call("search_1", TOOL_SEARCH_CARRIER_NAME),
+            call("read", "read_file"),
+            call("search_2", TOOL_SEARCH_CARRIER_NAME),
+        ])];
+        HistoryProjector::bind_calls(&req.items, &mut response);
+        let Item::Assistant(assistant) = &mut response[0] else {
+            unreachable!()
+        };
+        assistant.model_id = req.model.clone();
+        let replay = assistant.replay.as_mut().unwrap();
+        replay.item_ids.insert(1, "item_read".into());
+        replay.custom_calls.insert(1);
+        req.normalize_client_search_calls(&mut response, req.items.len());
+        let answers = response
+            .iter()
+            .filter_map(Item::discovery)
+            .map(|call| Item::Discovery {
+                item: req.deferred_answer(call, ["a"]),
+            })
+            .collect::<Vec<_>>();
+        req.items.extend(response);
+        req.items.extend(answers);
+        req.items.push(Item::tool_result("read", "ok"));
+        req.items = serde_json::from_slice(&serde_json::to_vec(&req.items).unwrap()).unwrap();
+        let original = serde_json::to_vec(&req.items).unwrap();
+
+        let interactions = build_interactions_request(&req);
+        assert!(
+            matches!(&interactions.input[..], [
+            Step::UserInput { .. },
+            Step::Thought { signature: Some(signature), .. },
+            Step::FunctionCall { name: read, .. },
+            Step::FunctionCall { name: first, .. },
+            Step::FunctionCall { name: second, .. },
+            Step::FunctionResult { .. },
+            Step::FunctionResult { .. },
+            Step::FunctionResult { .. },
+        ] if signature == "signed_thought" && read == "read_file"
+            && first == TOOL_SEARCH_CARRIER_NAME && second == TOOL_SEARCH_CARRIER_NAME),
+            "{:?}",
+            interactions.input
+        );
+        assert_eq!(serde_json::to_vec(&req.items).unwrap(), original);
+        req.project_deferred_tools(&ApiBackend::ChatCompletions, false, false, false);
+        let Item::Assistant(assistant) = &req.items[2] else {
+            unreachable!()
+        };
+        let replay = assistant.replay.as_ref().unwrap();
+        assert_eq!(replay.item_ids.len(), 1);
+        assert_eq!(replay.item_ids[&0], "item_read");
+        assert_eq!(replay.calls.len(), 1);
+        assert_eq!(replay.calls[&0].provider_id, "read");
+        assert_eq!(replay.custom_calls.iter().copied().collect::<Vec<_>>(), [0]);
+        let chat = serde_json::to_value(conversation_to_chat_messages(req.items)).unwrap();
+        let messages = chat.as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[1]["role"], "assistant");
+        let calls = messages[1]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 3);
+        for (index, id) in ["read", "search_1", "search_2"].iter().enumerate() {
+            assert_eq!(calls[index]["id"], *id);
+            assert!(
+                messages[2..]
+                    .iter()
+                    .any(|row| row["role"] == "tool" && row["tool_call_id"] == *id)
+            );
+        }
     }
 }

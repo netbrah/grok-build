@@ -314,7 +314,7 @@ impl SessionActor {
                 };
                 let definition = if let Some(profile) = switch.file_edit_profile {
                     let mut live = self.agent.borrow().definition().clone();
-                    if definition.is_some() || !live.supports_file_edit_switch() {
+                    if definition.is_some() {
                         return Err(
                             acp::Error::invalid_params().data("incompatible file edit profile")
                         );
@@ -323,7 +323,8 @@ impl SessionActor {
                         .select_file_edit_profile(profile)
                         .map_err(|reason| acp::Error::invalid_params().data(reason))?
                     {
-                        if !switch.apply_prompt_override
+                        if !live.supports_file_edit_switch()
+                            || !switch.apply_prompt_override
                             || self.edit_switch_restricted()
                             || live_edit_slot(&candidate.inventory).is_none_or(|name| {
                                 (name == "apply_patch") == profile.uses_apply_patch()
@@ -1276,6 +1277,77 @@ mod tests {
                         );
                     }
                 }
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_2b_file_edit_profile_shadow_keeps_its_tools_on_same_family_switch() {
+        use xai_grok_agent::AgentDefinition;
+        use xai_grok_sampling_types::{ApiBackend, FileEditToolProfile};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _updates) = super::super::support::build_actor().await;
+                let mut shadow = AgentDefinition::builtin_defaults("grok-build", "shadow");
+                shadow.session_tools_allowlist = Some(vec!["read_file".into()]);
+                actor
+                    .handle_rebuild_agent_for_definition(shadow, "Original".into())
+                    .await
+                    .unwrap();
+                let inventory = actor.turn_inventory();
+                assert!(live_edit_slot(&inventory).is_none());
+                actor.plan_mode.lock().arm_active();
+                let mut same = test_model_switch(row_config("stock-next", ApiBackend::Messages));
+                same.file_edit_profile = Some(FileEditToolProfile::StockEdit);
+                same.apply_prompt_override = true;
+                actor.handle_set_session_model(same).await.unwrap();
+                assert_eq!(actor.current_model_id().await, "stock-next");
+                let mut cross = test_model_switch(row_config("patch-next", ApiBackend::Responses));
+                cross.file_edit_profile = Some(FileEditToolProfile::ApplyPatchJson);
+                cross.apply_prompt_override = true;
+                assert!(actor.handle_set_session_model(cross).await.is_err());
+                assert_eq!(actor.current_model_id().await, "stock-next");
+                assert!(Arc::ptr_eq(&inventory, &actor.turn_inventory()));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_2b_file_edit_profile_return_checks_the_swapped_slot_in_plan_mode() {
+        use xai_grok_sampling_types::{ApiBackend, FileEditToolProfile};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _updates) = super::super::support::build_actor().await;
+                actor
+                    .handle_rebuild_agent_for_definition(
+                        xai_grok_agent::AgentDefinition::default_grok_build(),
+                        "Original".into(),
+                    )
+                    .await
+                    .unwrap();
+                let patch = |name| {
+                    let mut target = test_model_switch(row_config(name, ApiBackend::Responses));
+                    target.apply_prompt_override = true;
+                    target.file_edit_profile = Some(FileEditToolProfile::ApplyPatchJson);
+                    target
+                };
+                actor
+                    .handle_set_session_model(patch("patch-first"))
+                    .await
+                    .unwrap();
+                let inventory = actor.turn_inventory();
+                assert_eq!(live_edit_slot(&inventory), Some("apply_patch"));
+                actor.plan_mode.lock().arm_active();
+                actor
+                    .handle_set_session_model(patch("patch-next"))
+                    .await
+                    .unwrap();
+                let mut stock = test_model_switch(row_config("stock-return", ApiBackend::Messages));
+                stock.apply_prompt_override = true;
+                stock.file_edit_profile = Some(FileEditToolProfile::StockEdit);
+                assert!(actor.handle_set_session_model(stock).await.is_err());
+                assert_eq!(actor.current_model_id().await, "patch-next");
+                assert!(Arc::ptr_eq(&inventory, &actor.turn_inventory()));
             })
             .await;
     }

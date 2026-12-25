@@ -3763,9 +3763,16 @@ impl SamplingClient {
             &mut request_body,
             self.defaults.strict_responses_input,
         );
-        let (response, sent_bearer, attempt, request_body) = self.post_responses(
-            request_body, &grok_headers, &mut request.native_history, &request.deferred_seeds, None, self.patch_mode(),
-        ).await?;
+        let (response, sent_bearer, attempt, request_body) = self
+            .post_responses(
+                request_body,
+                &grok_headers,
+                &mut request.native_history,
+                &request.deferred_seeds,
+                responses_wire::ResponsesTransport::Unary,
+                self.patch_mode(),
+            )
+            .await?;
         let status = response.status();
         request_region
             .span()
@@ -3945,9 +3952,16 @@ impl SamplingClient {
             self.defaults.strict_responses_input,
         );
         let doom_loop = self.defaults.doom_loop_recovery.map(crate::doom_loop::DoomLoopSignalCollector::new);
-        let (response, sent_bearer, mut attempt, request_body) = self.post_responses(
-            request_body, &grok_headers, &mut request.native_history, &request.deferred_seeds, Some(&mut span_timing), self.patch_mode(),
-        ).await?;
+        let (response, sent_bearer, mut attempt, request_body) = self
+            .post_responses(
+                request_body,
+                &grok_headers,
+                &mut request.native_history,
+                &request.deferred_seeds,
+                responses_wire::ResponsesTransport::Stream(&mut span_timing),
+                self.patch_mode(),
+            )
+            .await?;
         let status = response.status();
         if let Some(received) = &self.attempt_status {
             received.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
@@ -4117,7 +4131,7 @@ impl SamplingClient {
     /// prompt input item is stripped so the model cannot see two conflicting
     /// system contexts. (Adaptation of open-grok's provider-adapter role
     /// patch, which is out of scope for the worktree.)
-    fn codex_compaction_request_body(
+    fn codex_compaction_source(
         &self,
         request: &ConversationRequest,
         instructions: &str,
@@ -4213,12 +4227,6 @@ impl SamplingClient {
             );
         }
         retain_codex_remote_compaction_v2_request_fields(&mut request_body)?;
-        self.frame_responses(
-            &mut request_body,
-            request.x_grok_conv_id.as_deref().or(request.x_grok_session_id.as_deref()).unwrap_or_default(),
-            &request.deferred_seed_entries(),
-            self.patch_mode(),
-        )?;
         let input = request_body
             .get_mut("input")
             .and_then(serde_json::Value::as_array_mut)
@@ -4238,6 +4246,34 @@ impl SamplingClient {
         Ok(request_body)
     }
 
+    #[cfg(test)]
+    fn codex_compaction_request_body(
+        &self,
+        request: &ConversationRequest,
+        instructions: &str,
+        include_compaction_trigger: bool,
+        d_anchor: &mut DAnchorState,
+    ) -> Result<serde_json::Value> {
+        let mut request_body = self.codex_compaction_source(
+            request,
+            instructions,
+            include_compaction_trigger,
+            d_anchor,
+        )?;
+        self.frame_responses(
+            &mut request_body,
+            request
+                .x_grok_conv_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .or(request.x_grok_session_id.as_deref())
+                .unwrap_or_default(),
+            &request.deferred_seed_entries(),
+            self.patch_mode(),
+        )?;
+        Ok(request_body)
+    }
+
     /// Replace a Codex conversation history through remote compaction v2: a
     /// normal streaming `POST /responses` advertising
     /// `x-codex-beta-features: remote_compaction_v2`, ending with exactly one
@@ -4248,9 +4284,25 @@ impl SamplingClient {
     /// stream items into assistant history.
     pub async fn compact_codex_conversation_v2(
         &self,
+        request: ConversationRequest,
+        instructions: &str,
+        include_compaction_trigger: bool,
+    ) -> Result<CodexRemoteCompactionV2Result> {
+        self.compact_codex_conversation_v2_with_mode(
+            request,
+            instructions,
+            include_compaction_trigger,
+            self.patch_mode(),
+        )
+        .await
+    }
+
+    async fn compact_codex_conversation_v2_with_mode(
+        &self,
         mut request: ConversationRequest,
         instructions: &str,
         include_compaction_trigger: bool,
+        mode: xai_grok_sampling_types::PatchMode,
     ) -> Result<CodexRemoteCompactionV2Result> {
         if responses_wire_dialect_for_model_family(self.defaults.model_family)
             != ResponsesWireDialect::Codex
@@ -4290,18 +4342,13 @@ impl SamplingClient {
                 "affinity gate: stripped mismatched reasoning ciphertext at the send seam"
             );
         }
-        let request_body = self.codex_compaction_request_body(
+        let request_body = self.codex_compaction_source(
             &request,
             instructions,
             include_compaction_trigger,
             &mut DAnchorState::default(),
         )?;
         let endpoint = self.endpoint("responses");
-        let mut beta_headers = HeaderMap::new();
-        beta_headers.insert(
-            HeaderName::from_static(X_CODEX_BETA_FEATURES_HEADER),
-            self.codex_remote_compaction_v2_beta_header()?,
-        );
         tracing::debug!(%endpoint, "sending Codex remote compaction v2 request");
 
         let grok_headers = GrokRequestHeaders {
@@ -4315,23 +4362,16 @@ impl SamplingClient {
             deployment_id: request.x_grok_deployment_id.as_deref(),
             user_id: request.x_grok_user_id.as_deref(),
         };
-        let model_id = request.model.as_deref().unwrap_or_default();
-        self.outbound_lint_gate(model_id, &request_body, true)?;
-        self.prepare_bearer().await;
-        let SentRequest {
-            builder,
-            sent_bearer,
-        } = self.post(&endpoint);
-        let http_request = grok_headers
-            .apply(builder)
-            .headers(beta_headers)
-            .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
-            .timeout(std::time::Duration::from_secs(
-                CODEX_REMOTE_COMPACTION_V2_TIMEOUT_SECS,
-            ))
-            .json(&request_body);
-        let built_request = http_request.build().map_err(SamplingError::Http)?;
-        let response = self.send(built_request).await?;
+        let (response, sent_bearer, _, request_body) = self
+            .post_responses(
+                request_body,
+                &grok_headers,
+                &mut None,
+                &request.deferred_seed_entries(),
+                responses_wire::ResponsesTransport::Compaction,
+                mode,
+            )
+            .await?;
 
         let status = response.status();
         let model_metadata = extract_model_metadata(response.headers());

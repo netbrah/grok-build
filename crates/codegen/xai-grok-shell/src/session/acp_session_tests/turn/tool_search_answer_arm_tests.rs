@@ -2666,7 +2666,7 @@ fn interactions_turn_loop_replays_client_search_as_an_ordinary_function() {
 
 #[test]
 fn interrupted_hosted_search_is_inert_only_in_a_later_messages_turn() {
-    use super::turn::project_interrupted_messages_search;
+    use super::turn::project_interrupted_search;
     use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
 
     let call = ConversationItem::Discovery {
@@ -2686,7 +2686,7 @@ fn interrupted_hosted_search_is_inert_only_in_a_later_messages_turn() {
     let user = ConversationItem::user("new prompt");
     let history = [call.clone(), user.clone()];
     let mut sent = history.clone();
-    project_interrupted_messages_search(&mut sent, 1);
+    project_interrupted_search(&mut sent, 1);
     assert!(matches!(sent[0], ConversationItem::Assistant(_)));
     assert!(history[0].discovery().is_some());
     assert_eq!(sent[1].text_content(), user.text_content());
@@ -2702,7 +2702,72 @@ fn interrupted_hosted_search_is_inert_only_in_a_later_messages_turn() {
         (vec![call, answer, user], 2),
     ] {
         let original = serde_json::to_vec(&items).unwrap();
-        project_interrupted_messages_search(&mut items, prior);
+        project_interrupted_search(&mut items, prior);
         assert_eq!(serde_json::to_vec(&items).unwrap(), original);
     }
+}
+
+#[test]
+fn responses_server_guard_lowers_only_interrupted_searches_before_a_new_prompt() {
+    use super::turn::project_interrupted_search;
+    use xai_grok_sampling_types::conversation::{
+        ConversationRequest, ToolCall,
+        local_tool_search_guard::{LocalBlock, local_tool_search_guard_with_live_pending},
+        tool_search::ToolSearchItem,
+    };
+
+    let mut server = lone_client_call_item("server");
+    server["execution"] = serde_json::json!("server");
+    let hosted = serde_json::json!({
+        "type": "server_tool_use", "name": "tool_search_tool_regex",
+        "id": "srvtoolu_pending", "input": {"query":"abc"}
+    });
+    let guard = |request: &ConversationRequest, pending: &[String]| {
+        local_tool_search_guard_with_live_pending(&request.deferred_guard_view(), false, pending)
+    };
+    for raw in [hosted.clone(), lone_client_call_item("client"), server] {
+        let call = ConversationItem::Discovery {
+            item: ToolSearchItem::from_wire(raw).unwrap(),
+        };
+        let mut request = ConversationRequest::from_items(vec![
+            ConversationItem::user("find a tool"),
+            call.clone(),
+        ]);
+        request.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+        project_interrupted_search(&mut request.items, 2);
+        assert_eq!(guard(&request, &[]), Err(LocalBlock::UnansweredCall));
+        request.items.push(ConversationItem::user_meta("continue"));
+        project_interrupted_search(&mut request.items, 2);
+        assert_eq!(guard(&request, &[]), Err(LocalBlock::UnansweredCall));
+
+        request.items.push(ConversationItem::user("new prompt"));
+        let mut send = request.clone();
+        project_interrupted_search(&mut send.items, 2);
+        assert_eq!(guard(&send, &[]), Ok(()));
+        assert!(request.items[1].discovery().is_some());
+        assert!(send.items[1].discovery().is_none());
+        assert!(send.visible_deferred_tools().is_empty());
+
+        send.items.push(call);
+        project_interrupted_search(&mut send.items, 2);
+        assert_eq!(guard(&send, &[]), Err(LocalBlock::UnansweredCall));
+    }
+
+    let mut pending = ConversationRequest::from_items(vec![
+        ConversationItem::user("still running"),
+        ConversationItem::Discovery {
+            item: ToolSearchItem::from_wire(hosted).unwrap(),
+        },
+        ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "read".into(),
+            name: "read_file".into(),
+            namespace: None,
+            arguments: "{}".into(),
+        }]),
+        ConversationItem::tool_result("read", "ok"),
+    ]);
+    pending.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+    project_interrupted_search(&mut pending.items, 4);
+    assert_eq!(guard(&pending, &[]), Err(LocalBlock::UnansweredCall));
+    assert_eq!(guard(&pending, &["srvtoolu_pending".into()]), Ok(()));
 }
