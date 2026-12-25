@@ -3,7 +3,6 @@ use xai_grok_hooks::dispatcher::{
     AdditionalContext, OutputReplacement, PostToolUseBlock, PostToolUseResult, RejectedReplacement,
     ReplacementChoice, ReplacementKind, SelectedReplacement,
 };
-use xai_grok_hooks::event::{MAX_HOOK_OUTPUT_REPLACEMENT_CHARS, clip_text};
 use xai_grok_hooks::result::HookRunResult;
 
 #[derive(Debug, Default, PartialEq)]
@@ -92,7 +91,7 @@ fn post_tool_use_model_output(
             }
             (
                 Some(super::reminders::escape_reminder_tags(
-                    &rendered,
+                    &xai_grok_tools::util::spill::scrub(&rendered),
                     reminder_tag,
                 )),
                 None,
@@ -118,26 +117,28 @@ fn post_tool_use_rendered_replacement(
     replacement: OutputReplacement,
     output: &ToolsToolOutput,
 ) -> RenderedReplacement {
+    let mut value = replacement.value;
+    xai_grok_secrets::walk_json_strings(&mut value, &mut |s| {
+        *s = xai_grok_tools::util::spill::scrub(s);
+    });
     match replacement_kind(output) {
-        ReplacementKind::Mcp => RenderedReplacement::Replace(replacement.mcp_output_text()),
-        ReplacementKind::Builtin => {
-            match serde_json::from_value::<ToolsToolOutput>(replacement.value) {
-                Ok(candidate)
-                    if std::mem::discriminant(&candidate) == std::mem::discriminant(output) =>
-                {
-                    RenderedReplacement::Replace(clip_text(
-                        &candidate.to_prompt_format(),
-                        MAX_HOOK_OUTPUT_REPLACEMENT_CHARS,
-                    ))
-                }
-                Ok(_) => RenderedReplacement::Rejected(
-                    "updatedToolOutput does not match the tool's output shape".to_string(),
-                ),
-                Err(err) => RenderedReplacement::Rejected(format!(
-                    "updatedToolOutput failed to parse: {err}"
-                )),
+        ReplacementKind::Mcp => RenderedReplacement::Replace(match value {
+            serde_json::Value::String(text) => text,
+            structured => structured.to_string(),
+        }),
+        ReplacementKind::Builtin => match serde_json::from_value::<ToolsToolOutput>(value) {
+            Ok(candidate)
+                if std::mem::discriminant(&candidate) == std::mem::discriminant(output) =>
+            {
+                RenderedReplacement::Replace(candidate.to_prompt_format())
             }
-        }
+            Ok(_) => RenderedReplacement::Rejected(
+                "updatedToolOutput does not match the tool's output shape".to_string(),
+            ),
+            Err(_) => {
+                RenderedReplacement::Rejected("updatedToolOutput failed to parse".to_string())
+            }
+        },
     }
 }
 

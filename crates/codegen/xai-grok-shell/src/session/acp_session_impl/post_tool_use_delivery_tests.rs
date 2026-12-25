@@ -86,17 +86,19 @@ fn mcp(value: serde_json::Value) -> PostToolUseResult {
 }
 
 #[test]
-fn large_builtin_replacement_is_clipped_not_dropped() {
+fn spill_gets_the_full_scrubbed_hook_replacement_before_preview() {
     let original = bash("ls", "original listing");
-    let big = "x".repeat(MAX_HOOK_OUTPUT_REPLACEMENT_CHARS + 10);
+    let big = format!(
+        "{} Bearer {} end",
+        "x".repeat(MAX_HOOK_OUTPUT_REPLACEMENT_CHARS + 10),
+        "z".repeat(40)
+    );
     let model_output = plan(builtin(bash_output_json("ls", &big)), &original)
         .model_output
         .expect("a large but valid echo-back must be applied, not dropped");
     assert!(model_output.starts_with(&"x".repeat(MAX_HOOK_OUTPUT_REPLACEMENT_CHARS)));
-    assert!(
-        model_output.contains("… [+"),
-        "the model-facing text is clipped at the cap, not dropped"
-    );
+    assert!(model_output.ends_with("Bearer [REDACTED_SECRET] end"));
+    assert!(!model_output.contains(&"z".repeat(20)));
 }
 
 #[test]

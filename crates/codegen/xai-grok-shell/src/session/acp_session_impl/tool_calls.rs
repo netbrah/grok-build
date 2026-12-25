@@ -7,7 +7,10 @@ use tracing::Instrument;
 use xai_grok_hooks::result::HookDecision;
 use xai_grok_tools::implementations::codex::apply_patch::{ApplyPatchInput, PatchPlan};
 
+use xai_grok_tools::util::spill::{SpillContext, scrub};
 use xai_grok_workspace::permission::types::patch_preview;
+#[path = "spill.rs"]
+mod spill;
 #[path = "wait_interrupt.rs"]
 mod wait_interrupt;
 use wait_interrupt::{
@@ -585,7 +588,7 @@ impl SessionActor {
                 self.chat_state_handle
                     .push_tool_result(ConversationItem::tool_result_error(
                         call.id.clone(),
-                        message,
+                        scrub(&message),
                     ));
                 continue;
             }
@@ -756,10 +759,15 @@ impl SessionActor {
         let session_cwd = self.session_info.cwd.clone();
         let turn = i64::try_from(self.current_turn_number.get()).ok();
         let display_cwd = self.display_cwd.get().cloned();
+        if approved.len() > 1 {
+            self.mark_parallel_tool_calls(approved.iter().map(|call| call.call_id.as_str()));
+        }
+        let store = self.spill_store();
         let dispatch_futures: Vec<_> = approved
             .iter()
             .enumerate()
             .map(|(idx, prepared)| {
+                let store = Arc::clone(&store);
                 let am = self.auth_manager.clone();
                 let shared_recovery = Arc::clone(&shared_recovery);
                 let workspace_ops = workspace_ops.clone();
@@ -828,9 +836,10 @@ impl SessionActor {
                         &prepared.tool_id,
                         prepared.tool_version.as_deref(),
                     );
-                    let latest_slot = std::sync::Arc::new(parking_lot::Mutex::new(
+                    let latest_slot = Arc::new(parking_lot::Mutex::new((
                         xai_grok_tools::types::source_summary::SourceSummarySlot::new(),
-                    ));
+                        SpillContext::new(store.clone()),
+                    )));
                     let run_tool = || {
                         let prepared = Arc::clone(&prepared);
                         let workspace_ops = workspace_ops.clone();
@@ -849,16 +858,18 @@ impl SessionActor {
                         let workflow_validate_only_param = workflow_validate_only_param.clone();
                         let latest_slot = std::sync::Arc::clone(&latest_slot);
                         let origin = origin.clone();
+                        let spill = SpillContext::new(store.clone());
                         async move {
                             let slot =
                                 xai_grok_tools::types::source_summary::SourceSummarySlot::new();
-                            *latest_slot.lock() = slot.clone();
+                            *latest_slot.lock() = (slot.clone(), spill.clone());
                             let mut result = dispatch_observed(
                                 &workspace_ops,
                                 &prepared,
                                 &session_id,
                                 origin,
                                 slot,
+                                spill,
                                 cancellation,
                             )
                             .await;
@@ -895,12 +906,13 @@ impl SessionActor {
                                     &workflow_validate_only_param,
                                 );
                             }
+                            spill::protect(&mut result);
                             result
                         }
                     };
                     let wait_guard = interruptible
                         .then(|| BlockingWaitGuard::enter(blocking_wait_depth.clone()));
-                    let (result, wait_aborted) = if interruptible {
+                    let (mut result, wait_aborted) = if interruptible {
                         async {
                             tokio::select! {
                                 biased;
@@ -951,6 +963,9 @@ impl SessionActor {
                             false,
                         )
                     };
+                    if wait_aborted || result.is_err() {
+                        spill::protect(&mut result);
+                    }
                     if let Some(guard) = wait_guard.as_ref() {
                         let waited = wait_task_ids_from_args(prepared.authored_arguments());
                         let finished = if wait_aborted {
@@ -969,7 +984,8 @@ impl SessionActor {
                     let duration_ms = exec_start.elapsed().as_millis() as u64;
                     let outcome = tool_output_span_outcome(&result);
                     let display_path = display_cwd.as_deref().map(std::path::Path::new);
-                    let summary = latest_slot.lock().snapshot();
+                    let (slot, spill) = latest_slot.lock().clone();
+                    let summary = slot.snapshot();
                     let (projection, success) = crate::session::telemetry::record_tool_execution(
                         tool_span_for_record,
                         crate::session::telemetry::ToolExecutionInput {
@@ -1011,7 +1027,7 @@ impl SessionActor {
                             ),
                         })),
                     );
-                    (idx, result, duration_ms, wait_aborted, projection)
+                    (idx, result, duration_ms, wait_aborted, projection, spill)
                 }
             })
             .collect();
@@ -1028,19 +1044,23 @@ impl SessionActor {
             u64,
             bool,
             crate::session::telemetry::ToolCallProjection,
+            SpillContext,
         )>();
+        let worker = self.compaction.cancel.worker();
         let drainer = tokio::spawn(
-            async move {
-                while let Some(item) = dispatch_stream.next().await {
-                    if dispatch_tx.send(item).is_err() {
-                        break;
+            worker.scope(
+                async move {
+                    while let Some(item) = dispatch_stream.next().await {
+                        if dispatch_tx.send(item).is_err() {
+                            break;
+                        }
                     }
                 }
-            }
-            .in_current_span(),
+                .in_current_span(),
+            ),
         );
         let _drainer_guard = crate::util::AbortOnDrop(drainer);
-        while let Some((idx, result, duration_ms, wait_aborted, projection)) =
+        while let Some((idx, result, duration_ms, wait_aborted, projection, spill)) =
             dispatch_rx.recv().await
         {
             let Some(prepared) = approved_slots.get_mut(idx).and_then(Option::take) else {
@@ -1123,19 +1143,22 @@ impl SessionActor {
                         (model_output_override, deferred_hook_scrollback)
                     };
                     let bridge_result = self
-                        .handle_bridge_tool_success(BridgeToolSuccess {
-                            tool_call_id: &prepared.tool_call_id,
-                            call_id: &prepared.call_id,
-                            requested_tool_name: &prepared.tool_name,
-                            effective_tool_name: &effective_tool_name,
-                            drained,
-                            concatenated_json_count: prepared.concatenated_json_count,
-                            coercion_note: prepared.coercion_note.as_deref(),
-                            model_id: prepared.model_id.as_deref().unwrap_or(""),
-                            tool_parsed_args: prepared.authored_arguments(),
-                            model_output_override,
-                            wait_aborted,
-                        })
+                        .handle_scoped_tool_success(
+                            BridgeToolSuccess {
+                                tool_call_id: &prepared.tool_call_id,
+                                call_id: &prepared.call_id,
+                                requested_tool_name: &prepared.tool_name,
+                                effective_tool_name: &effective_tool_name,
+                                drained,
+                                concatenated_json_count: prepared.concatenated_json_count,
+                                coercion_note: prepared.coercion_note.as_deref(),
+                                model_id: prepared.model_id.as_deref().unwrap_or(""),
+                                tool_parsed_args: prepared.authored_arguments(),
+                                model_output_override,
+                                wait_aborted,
+                            },
+                            spill,
+                        )
                         .await;
                     if let Some(scrollback) = deferred_hook_scrollback {
                         self.emit_post_tool_use_scrollback(scrollback).await;
@@ -1176,7 +1199,7 @@ impl SessionActor {
                         .await;
                     deferred_followups.extend(err_followups);
                     post_tool_use_failure_contexts = self
-                        .dispatch_tool_failure(&prepared, format!("{err:#}"), duration_ms)
+                        .dispatch_tool_failure(&prepared, scrub(&err.to_string()), duration_ms)
                         .await;
                     ToolLoop::Continue
                 }
@@ -1198,7 +1221,7 @@ impl SessionActor {
                     xai_grok_hooks::event::HookEventName::PreToolUse,
                     HookNoteKind::Context,
                     &context.hook_name,
-                    &context.text,
+                    &scrub(&context.text),
                 ));
             }
             if let Some(delivery) = post_tool_use_delivery {
@@ -1207,7 +1230,7 @@ impl SessionActor {
                         xai_grok_hooks::event::HookEventName::PostToolUse,
                         HookNoteKind::Context,
                         &context.hook_name,
-                        &context.text,
+                        &scrub(&context.text),
                     ));
                 }
                 for block in &delivery.blocks {
@@ -1215,7 +1238,7 @@ impl SessionActor {
                         xai_grok_hooks::event::HookEventName::PostToolUse,
                         HookNoteKind::Feedback,
                         &block.hook_name,
-                        &block.reason,
+                        &scrub(&block.reason),
                     ));
                 }
             }
@@ -1224,7 +1247,7 @@ impl SessionActor {
                     xai_grok_hooks::event::HookEventName::PostToolUseFailure,
                     HookNoteKind::Context,
                     &context.hook_name,
-                    &context.text,
+                    &scrub(&context.text),
                 ));
             }
             self.events.tool_finished();
@@ -1270,8 +1293,11 @@ impl SessionActor {
                 )
                 .await;
             let (ext_file_path, ext_parameters) = if xai_grok_telemetry::external::is_active() {
-                let parsed: Option<serde_json::Value> =
+                let mut parsed: Option<serde_json::Value> =
                     serde_json::from_str(&prepared.raw_arguments).ok();
+                if let Some(value) = &mut parsed {
+                    spill::scrub_json(value);
+                }
                 let file_path = parsed.as_ref().and_then(|v| {
                     ["file_path", "target_file", "filePath", "path"]
                         .iter()
@@ -2184,6 +2210,8 @@ impl SessionActor {
                             "The user chose to abandon the plan entirely (via the Abandon option in the plan approval dialog). Plan mode has been disabled. Do not call {} again unless the user explicitly asks to re-enter plan mode.",
                             call.function.name
                         );
+                        let (message, digest) =
+                            spill::failure(self.spill_store(), "plan-rejected", &message).await;
                         let tool_update = acp::ToolCallUpdate::new(
                             tool_call_id.clone(),
                             acp::ToolCallUpdateFields::new()
@@ -2194,8 +2222,15 @@ impl SessionActor {
                         );
                         self.send_update(acp::SessionUpdate::ToolCallUpdate(tool_update), None)
                             .await;
-                        let tool_chat = ConversationItem::tool_result_error(call.id.clone(), message);
-                        self.chat_state_handle.push_tool_result(tool_chat);
+                        let tool_chat =
+                            ConversationItem::tool_result_error(call.id.clone(), message);
+                        self.accept_tool_result(
+                            &call.id,
+                            Some(&call.function.name),
+                            digest,
+                            tool_chat,
+                        )
+                        .await;
                         return Ok(Err(ToolLoop::Continue));
                     }
                     PlanApprovalOutcome::Cancelled => {
@@ -2206,6 +2241,8 @@ impl SessionActor {
                              Continue planning and ask the user what they would like to do."
                                 .to_string()
                         };
+                        let (message, digest) =
+                            spill::failure(self.spill_store(), "plan-rejected", &message).await;
                         let tool_update = acp::ToolCallUpdate::new(
                             tool_call_id.clone(),
                             acp::ToolCallUpdateFields::new()
@@ -2216,8 +2253,15 @@ impl SessionActor {
                         );
                         self.send_update(acp::SessionUpdate::ToolCallUpdate(tool_update), None)
                             .await;
-                        let tool_chat = ConversationItem::tool_result_error(call.id.clone(), message);
-                        self.chat_state_handle.push_tool_result(tool_chat);
+                        let tool_chat =
+                            ConversationItem::tool_result_error(call.id.clone(), message);
+                        self.accept_tool_result(
+                            &call.id,
+                            Some(&call.function.name),
+                            digest,
+                            tool_chat,
+                        )
+                        .await;
                         return Ok(Err(ToolLoop::Continue));
                     }
                     PlanApprovalOutcome::Approved => {
@@ -3002,11 +3046,11 @@ impl SessionActor {
             tool_name = function_name,
             model_id = model_id,
             error_kind = "parse_failure",
-            error_message = %err,
             "tool_error: parse_failure"
         );
         self.signals_handle().record_tool_failure(function_name);
-        let message = build_tool_parse_error_message(function_name, &err, raw_arguments);
+        let message = build_tool_parse_error_message(function_name, &err, &scrub(raw_arguments));
+        let (message, digest) = spill::failure(self.spill_store(), "parse", &message).await;
         let title = (err.kind == xai_tool_runtime::ToolErrorKind::NotFound)
             .then(|| format!("Agent tried calling a tool that doesn't exist: {function_name}"));
         self.send_update(
@@ -3023,7 +3067,8 @@ impl SessionActor {
         )
         .await;
         let tool_chat = ConversationItem::tool_result_error(call_id.to_string(), message);
-        self.chat_state_handle.push_tool_result(tool_chat);
+        self.accept_tool_result(call_id, Some(function_name), digest, tool_chat)
+            .await;
         Ok(())
     }
     /// Queued auto-wake synthetic prompts for a task/subagent the model already learned about are dropped before they get flushed to chat history.
@@ -3138,9 +3183,19 @@ impl SessionActor {
                 had_commit_in_session: false,
             });
     }
+    #[cfg(test)]
     pub(super) async fn handle_bridge_tool_success(
         &self,
         args: BridgeToolSuccess<'_>,
+    ) -> Result<Vec<ConversationItem>, acp::Error> {
+        self.handle_scoped_tool_success(args, SpillContext::new(self.spill_store()))
+            .await
+    }
+
+    async fn handle_scoped_tool_success(
+        &self,
+        args: BridgeToolSuccess<'_>,
+        spill: SpillContext,
     ) -> Result<Vec<ConversationItem>, acp::Error> {
         use crate::session::acp_conversion::{acp_plan_update, acp_tool_update, maybe_rewrite};
         let BridgeToolSuccess {
@@ -3234,10 +3289,24 @@ impl SessionActor {
                 .await;
         }
         let output_replaced = model_output_override.is_some();
-        if let Some(replacement) = model_output_override {
+        let failed_execution = wait_aborted || result.output.is_error();
+        let captured = spill.captured();
+        let digest = if let Some(replacement) = model_output_override {
+            let clean = scrub(&replacement);
+            let class = if failed_execution {
+                "hook-error"
+            } else {
+                "hook-success"
+            };
+            let replacement = spill
+                .render(&clean, xai_grok_tools::DEFAULT_TOOL_OUTPUT_BYTES)
+                .await;
             result.prompt_text =
                 substitute_rendered_output(&result.prompt_text, &result.output, replacement);
-        }
+            spill::text_digest(class, &clean)
+        } else {
+            spill::digest(&result.output, &spill, &tool_layer_images, failed_execution)
+        };
         let prompt_text = if concatenated_json_count > 0 && !self.is_cursor_harness() {
             let remaining = concatenated_json_count - 1;
             format!(
@@ -3279,7 +3348,13 @@ impl SessionActor {
         // Provenance: fresh — spec L3898-3902 (GAP-B4): ordinary/fatal
         // output errors and interrupted waits are failure outcomes; the
         // pairing item carries the flag so the wire emits "is_error": true.
-        let failed_execution = wait_aborted || result.output.is_error();
+        let prompt_text = if output_replaced || captured.is_some() {
+            scrub(&prompt_text)
+        } else {
+            spill
+                .render(&prompt_text, xai_grok_tools::DEFAULT_TOOL_OUTPUT_BYTES)
+                .await
+        };
         let tool_chat = if failed_execution {
             if inline_images.is_empty() {
                 ConversationItem::tool_result_error(call_id.to_string(), prompt_text)
@@ -3299,7 +3374,8 @@ impl SessionActor {
                 inline_images,
             )
         };
-        self.chat_state_handle.push_tool_result(tool_chat);
+        self.accept_tool_result(call_id, Some(effective_tool_name), digest, tool_chat)
+            .await;
         let mut deferred_followups = Vec::new();
         if !extracted_images.is_empty() {
             let count = extracted_images.len();
@@ -3437,8 +3513,6 @@ impl SessionActor {
         (prompt_text, inline_images, extracted_images)
     }
     /// Handle a hard tool execution error (dispatch/validation failure).
-    /// Tool failures are not fed to the doom-loop detector (error-count streaks were removed).
-    /// This therefore never warns/terminates and returns no deferred follow-ups today.
     pub(super) async fn handle_tool_error(
         &self,
         tool_call_id: &acp::ToolCallId,
@@ -3455,15 +3529,15 @@ impl SessionActor {
             effective_tool_name = effective_tool_name,
             model_id = model_id,
             error_kind = "execution_failure",
-            error_message = %err,
             "tool_error: execution_failure"
         );
         self.signals_handle()
             .record_tool_failure(requested_tool_name);
         let rewriter = self.path_rewriter();
+        let err_str = scrub(&err.to_string());
         let err_str = match rewriter.as_ref() {
-            Some(rw) => rw.rewrite(&err.to_string()),
-            None => err.to_string(),
+            Some(rw) => rw.rewrite(&err_str),
+            None => err_str,
         };
         let message = match effective_tool_name {
             Some(effective) if effective != requested_tool_name => {
@@ -3472,6 +3546,10 @@ impl SessionActor {
             _ => format!("Tool `{requested_tool_name}` failed: {err_str}"),
         };
         let message = mcp_argument_coercion::append_coercion_reminder(message, coercion_note);
+        let class = err
+            .downcast_ref::<xai_tool_runtime::ToolError>()
+            .map_or("execution", |e| e.variant_name());
+        let (message, digest) = spill::failure(self.spill_store(), class, &message).await;
         self.send_update(
             acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
                 tool_call_id.clone(),
@@ -3489,7 +3567,13 @@ impl SessionActor {
         )
         .await;
         let tool_chat = ConversationItem::tool_result_error(call_id.to_string(), message);
-        self.chat_state_handle.push_tool_result(tool_chat);
+        self.accept_tool_result(
+            call_id,
+            effective_tool_name.or(Some(requested_tool_name)),
+            digest,
+            tool_chat,
+        )
+        .await;
         vec![]
     }
     /// Model-facing rejection for a non-plan-file edit while plan mode is active.
@@ -3516,6 +3600,7 @@ impl SessionActor {
         tool_call_id: &acp::ToolCallId,
         reason: String,
     ) -> Result<(), acp::Error> {
+        let (reason, digest) = spill::failure(self.spill_store(), "skipped", &reason).await;
         let tool_update = acp::ToolCallUpdate::new(
             tool_call_id.clone(),
             acp::ToolCallUpdateFields::new()
@@ -3527,7 +3612,8 @@ impl SessionActor {
         self.send_update(acp::SessionUpdate::ToolCallUpdate(tool_update), None)
             .await;
         let tool_chat = ConversationItem::tool_result_error(model_call_id.to_owned(), reason);
-        self.chat_state_handle.push_tool_result(tool_chat);
+        self.accept_tool_result(model_call_id, None, digest, tool_chat)
+            .await;
         Ok(())
     }
 }

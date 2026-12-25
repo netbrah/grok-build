@@ -1,4 +1,5 @@
 //! Turn execution for `SessionActor`: `handle_prompt`, the sampling loop, and turn-end handling.
+use super::loop_guard::{LoopGuard, PendingStep, StepKind};
 use super::*;
 use crate::sampling::ToolExposure;
 use crate::session::{InputAuthority, SlashAuthority};
@@ -321,6 +322,7 @@ pub(super) struct TurnSampling {
     pub(super) output_tokens: u64,
     pub(super) cache_read_tokens: u64,
     native_mcp_recovery: NativeMcpRecoveryOpportunity,
+    loop_guard: LoopGuard,
 }
 
 #[derive(Default)]
@@ -2617,11 +2619,11 @@ impl SessionActor {
                 .iter()
                 .filter(|tc| tc.name == STRUCTURED_OUTPUT_TOOL)
             {
-                self.chat_state_handle
-                    .push_tool_result(ConversationItem::tool_result_error(
-                        tc.id.as_ref().to_owned(),
-                        "Call StructuredOutput alone, exactly once, after all other tools finish.",
-                    ));
+                self.accept_structured_output(ConversationItem::tool_result_error(
+                    tc.id.as_ref().to_owned(),
+                    "Call StructuredOutput alone, exactly once, after all other tools finish.",
+                ))
+                .await;
             }
             tool_calls.retain(|tc| tc.name != STRUCTURED_OUTPUT_TOOL);
             return StructuredOutputStep::Proceed;
@@ -2635,17 +2637,18 @@ impl SessionActor {
             && *retries < STRUCTURED_OUTPUT_MAX_RETRIES
         {
             *retries += 1;
-            self.chat_state_handle
-                .push_tool_result(ConversationItem::tool_result_error(
-                    call_id,
-                    format!("{err}\nFix the arguments and call StructuredOutput again."),
-                ));
+            self.accept_structured_output(ConversationItem::tool_result_error(
+                call_id,
+                format!("{err}\nFix the arguments and call StructuredOutput again."),
+            ))
+            .await;
             return StructuredOutputStep::Retry;
         }
-        self.chat_state_handle.push_tool_result(match &validated {
+        self.accept_structured_output(match &validated {
             Ok(_) => ConversationItem::tool_result(call_id, "Structured output accepted."),
             Err(err) => ConversationItem::tool_result_error(call_id, err.clone()),
-        });
+        })
+        .await;
         StructuredOutputStep::Complete(validated)
     }
     /// Single shell tool call whose parsed command is `true` (via ToolBridge).
@@ -2659,7 +2662,8 @@ impl SessionActor {
         let Ok(args) = serde_json::from_str::<serde_json::Value>(tc.arguments.as_ref()) else {
             return false;
         };
-        let Ok(input) = self.tool_bridge_handle().try_parse(&tc.name, args).await else {
+        let name = execution_tool_name(tc.namespace.as_deref(), &tc.name);
+        let Ok(input) = self.tool_bridge_handle().try_parse(&name, args).await else {
             return false;
         };
         match input {
@@ -2984,7 +2988,9 @@ impl SessionActor {
         let mut turn_tools_called: Vec<String> = Vec::new();
         let mut tool_turn_count: usize = 1;
         let mut loop_index: u32 = 0;
-        let mut identical_tool_calls = IdenticalToolCallRun::default();
+        turn_sampling
+            .loop_guard
+            .select_branch(turn.snapshot.head.branch);
         let mut todo_gate_fires: u32 = 0;
         let mut discovery_searches_without_progress: u32 = 0;
         let mut discovery_followups_without_progress: u32 = 0;
@@ -3021,23 +3027,25 @@ impl SessionActor {
         loop {
             self.emit_event(crate::session::events::Event::LoopStarted { loop_index });
             loop_index += 1;
-            if identical_tool_calls.run_len >= identical_tool_calls.hard_stop_threshold() {
-                let run_len = identical_tool_calls.run_len;
-                let tool_name = identical_tool_calls.tool_name.clone();
-                let true_noop = identical_tool_calls.is_true_noop_run;
-                let problematically_repeating = identical_tool_calls.is_problematically_repeating();
+            let guard = &mut turn_sampling.loop_guard;
+            if guard.run_len >= guard.hard_stop_threshold() {
+                let run_len = guard.run_len;
+                let tool_name = guard.tool_name.clone();
+                let true_noop = guard.is_true_noop();
+                let problematically_repeating = guard.is_problematically_repeating();
                 tracing::warn!(
                     session_id = %self.session_info.id,
                     tool_name = %tool_name,
                     run_len,
                     true_noop,
-                    "action stationarity: ending turn after repeated identical tool calls"
+                    "action stationarity: ending turn after repeated tool cycles"
                 );
                 xai_grok_telemetry::unified_log::warn(
                     "shell.turn.action_stationarity_stop",
                     Some(self.session_info.id.0.as_ref()),
                     Some(serde_json::json!({
                         "loop_index": loop_index,
+                        "period": guard.period,
                         "tool_name": tool_name,
                         "run_len": run_len,
                         "true_noop": true_noop,
@@ -3063,21 +3071,22 @@ impl SessionActor {
             // A retry must rebuild against the exact head of the failed attempt.
             // Keep new input queued until the next fresh sample.
             let fresh_attempt = retry_head.is_none();
-            if fresh_attempt && identical_tool_calls.take_nudge() {
-                let run_len = identical_tool_calls.run_len;
-                let tool_name = identical_tool_calls.tool_name.clone();
-                let problematically_repeating = identical_tool_calls.is_problematically_repeating();
+            if fresh_attempt && guard.take_nudge() {
+                let run_len = guard.run_len;
+                let tool_name = guard.tool_name.clone();
+                let problematically_repeating = guard.is_problematically_repeating();
                 tracing::warn!(
                     session_id = %self.session_info.id,
                     tool_name = %tool_name,
                     run_len,
-                    "action stationarity: nudging model to break repeated identical tool calls"
+                    "action stationarity: nudging model to break a tool cycle"
                 );
                 xai_grok_telemetry::unified_log::warn(
                     "shell.turn.action_stationarity_nudge",
                     Some(self.session_info.id.0.as_ref()),
                     Some(serde_json::json!({
                         "loop_index": loop_index,
+                        "period": guard.period,
                         "tool_name": tool_name,
                         "run_len": run_len,
                         "problematically_repeating": problematically_repeating,
@@ -3096,6 +3105,7 @@ impl SessionActor {
                         ACTION_STATIONARITY_NUDGE_TEMPLATE,
                         &serde_json::json!({
                             "tool_name": tool_name,
+                            "period": guard.period,
                             "run_len": run_len,
                         }),
                     )
@@ -4050,10 +4060,20 @@ impl SessionActor {
             let record_response_span = xai_grok_telemetry::region::Region::from_span(
                 tracing::info_span!("turn.record_response", item_count = response_item_count),
             );
-            self.record_attempt_response(
-                response.items, usage_reported, turn.epoch, attempt_head,
-            ).await?;
+            let pending_step = PendingStep::new(attempt_head, &response.items);
+            self.record_attempt_response(response.items, usage_reported, turn.epoch, attempt_head)
+                .await?;
             record_response_span.close();
+            let pending_step = if tool_calls.is_empty() {
+                turn_sampling.loop_guard.finish(
+                    pending_step,
+                    "tool_search".into(),
+                    StepKind::Ordinary,
+                )?;
+                None
+            } else {
+                Some(pending_step)
+            };
             if inject_length_reminder {
                 // Flush after tool results so the reminder cannot split their pairing run.
                 if self.native_inputs_held().await {
@@ -4338,17 +4358,38 @@ impl SessionActor {
                 });
             }
             salvage.step_boundary();
+            let Some(pending_step) = pending_step else {
+                continue;
+            };
+            let step_kind = if self.is_run_true_step(&tool_calls).await {
+                StepKind::TrueNoop
+            } else {
+                let bridge = self.tool_bridge_handle();
+                if tool_calls.iter().all(|call| {
+                    let name = execution_tool_name(call.namespace.as_deref(), &call.name);
+                    is_problematically_repeating_kind(bridge.tool_kind(&name))
+                }) {
+                    StepKind::ReadOrPlan
+                } else {
+                    StepKind::Ordinary
+                }
+            };
             if structured_output_tool && let Some(validator) = structured_output_validator.as_ref()
             {
-                match self
-                    .handle_structured_output_tool_call(
+                match pending_step
+                    .scope(self.handle_structured_output_tool_call(
                         &mut tool_calls,
                         validator,
                         &mut structured_output_retries,
-                    )
+                    ))
                     .await
                 {
                     StructuredOutputStep::Complete(validated) => {
+                        turn_sampling.loop_guard.finish(
+                            pending_step,
+                            STRUCTURED_OUTPUT_TOOL.into(),
+                            step_kind,
+                        )?;
                         turn_tools_called.push(STRUCTURED_OUTPUT_TOOL.to_string());
                         self.finalize_turn_bookkeeping(
                             req_id,
@@ -4366,7 +4407,14 @@ impl SessionActor {
                             },
                         });
                     }
-                    StructuredOutputStep::Retry => continue,
+                    StructuredOutputStep::Retry => {
+                        turn_sampling.loop_guard.finish(
+                            pending_step,
+                            STRUCTURED_OUTPUT_TOOL.into(),
+                            step_kind,
+                        )?;
+                        continue;
+                    }
                     StructuredOutputStep::Proceed => {}
                 }
             }
@@ -4380,32 +4428,6 @@ impl SessionActor {
                 }
                 turn_tools_called.push(tc.name.clone());
             }
-            let step_signature = step_signature(&tool_calls);
-            let step_tool_name = tool_calls
-                .iter()
-                .map(|tc| tc.name.clone())
-                .min()
-                .unwrap_or_default();
-            let tool_bridge = self.tool_bridge_handle();
-            let step_tool_kinds = tool_calls
-                .iter()
-                .map(|tc| tool_bridge.tool_kind(&tc.name))
-                .collect::<Vec<_>>();
-            let step_problematic = step_is_problematically_repeating(&step_tool_kinds);
-            let is_true_noop = self.is_run_true_step(&tool_calls).await;
-            identical_tool_calls.observe(
-                &step_signature,
-                &step_tool_name,
-                step_problematic,
-                is_true_noop,
-            );
-            if is_true_noop {
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::ShellTrueNoop {
-                        tool_name: step_tool_name.clone(),
-                    },
-                );
-            }
             let tool_call_responses: Vec<ToolCallResponse> = tool_calls
                 .into_iter()
                 .map(|tc| ToolCallResponse {
@@ -4417,6 +4439,12 @@ impl SessionActor {
                     },
                 })
                 .collect();
+            let step_tool_name = tool_call_responses
+                .iter()
+                .map(|call| &call.function.name)
+                .min()
+                .cloned()
+                .unwrap_or_default();
             self.emit_event(crate::session::events::Event::PhaseChanged {
                 phase: crate::session::events::Phase::ToolExecution,
             });
@@ -4429,14 +4457,26 @@ impl SessionActor {
                 .await;
             let execute_tool_calls_result = {
                 let _tool_phase = turn_phases.begin_tool_blocking();
-                self.execute_tool_calls_with_native_recovery(
-                    tool_call_responses,
-                    requested_model,
-                    (recovery_policy == NativeMcpRecoveryPolicy::Responses)
-                        .then_some(&mut turn_sampling.native_mcp_recovery),
-                )
-                .await
+                pending_step
+                    .scope(
+                        self.execute_tool_calls_with_native_recovery(
+                            tool_call_responses,
+                            requested_model,
+                            (recovery_policy == NativeMcpRecoveryPolicy::Responses)
+                                .then_some(&mut turn_sampling.native_mcp_recovery),
+                        ),
+                    )
+                    .await
             };
+            if !matches!(
+                &execute_tool_calls_result,
+                Err(_) | Ok(ToolLoop::Cancelled | ToolLoop::PermissionReject { .. })
+            ) && self.compaction.cancel.ticket().is_current()
+            {
+                turn_sampling
+                    .loop_guard
+                    .finish(pending_step, step_tool_name, step_kind)?;
+            }
             match execute_tool_calls_result {
                 Ok(ToolLoop::PermissionReject { tool_name, reason }) => {
                     return Ok(TurnOutcome::Cancelled {
@@ -4504,327 +4544,33 @@ const MAX_MEDIA_GEN_OVER_CAP_RESAMPLES: u32 = 1;
 fn is_problematically_repeating_kind(kind: Option<ToolKind>) -> bool {
     matches!(kind, Some(ToolKind::Read | ToolKind::Plan))
 }
-/// Whether a whole sampling step belongs in the tight tier: every call in it must be a problematically repeating kind.
-/// Order-insensitive, like [`step_signature`]: a reordered step is the same step, so it must not flip tiers.
-/// Requiring *every* call, rather than any, keeps a mixed step in the looser tier.
-fn step_is_problematically_repeating(kinds: &[Option<ToolKind>]) -> bool {
-    !kinds.is_empty()
-        && kinds
-            .iter()
-            .all(|kind| is_problematically_repeating_kind(*kind))
-}
 pub(super) const NUDGE_AFTER_IDENTICAL_PROBLEMATIC_TOOL_CALLS: u32 = 4;
 pub(super) const NUDGE_AFTER_IDENTICAL_TOOL_CALLS: u32 = 8;
 pub(super) const MAX_CONSECUTIVE_IDENTICAL_PROBLEMATIC_TOOL_CALLS: u32 = 8;
 pub(super) const MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS: u32 = 12;
-const MAX_CONSECUTIVE_TRUE_NOOPS: u32 = 4;
+pub(super) const MAX_CONSECUTIVE_TRUE_NOOPS: u32 = 4;
 const _: () = assert!(
     NUDGE_AFTER_IDENTICAL_PROBLEMATIC_TOOL_CALLS < MAX_CONSECUTIVE_IDENTICAL_PROBLEMATIC_TOOL_CALLS
 );
 const _: () = assert!(NUDGE_AFTER_IDENTICAL_TOOL_CALLS < MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS);
-const ACTION_STATIONARITY_NUDGE_TEMPLATE: &str = "You have called the same tool \
-     (`${{ tool_name }}`) with the exact same arguments ${{ run_len }} times in a row — \
-     you appear to be stuck in a polling loop. Stop repeating this call. If you are \
-     waiting on a long-running job or command, use a background task${%- if tools.by_kind.monitor %} \
-     or the `${{ tools.by_kind.monitor }}` tool${%- endif %}, or run a single `sleep` and \
-     then check once — do not poll in a tight loop. If you cannot make progress, stop and \
-     tell the user what you are waiting for. This turn will be halted automatically if the \
-     identical call keeps repeating.";
-fn hash_step_signature(signature: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    signature.hash(&mut hasher);
-    hasher.finish()
-}
+const ACTION_STATIONARITY_NUDGE_TEMPLATE: &str = "You have repeated a ${{ period }}-step tool cycle \
+     involving `${{ tool_name }}` ${{ run_len }} times with unchanged results. You appear to be \
+     stuck in a polling loop. If you are waiting on a long-running job or command, use a \
+     background task${%- if tools.by_kind.monitor %} or the `${{ tools.by_kind.monitor }}` \
+     tool${%- endif %}, or run a single `sleep` and then check once. If you cannot make \
+     progress, stop and tell the user what you are waiting for. This turn will be halted \
+     automatically if the cycle keeps repeating.";
 fn command_is_true(cmd: &str) -> bool {
     cmd.trim().eq_ignore_ascii_case("true")
 }
-/// Recursively sort object keys so the same arguments compare equal however the model happened to serialize them.
-/// `{"path":"x","limit":10}` and `{"limit":10,"path":"x"}` are the same call.
-/// `serde_json` is built with `preserve_order` here, so a `Map` keeps insertion order and re-inserting in sorted order is what makes this canonical.
-fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<_> = map.into_iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-            serde_json::Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(k, v)| (k, canonicalize_json(v)))
-                    .collect(),
-            )
-        }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.into_iter().map(canonicalize_json).collect())
-        }
-        other => other,
-    }
+#[test]
+fn command_is_true_trim_and_case() {
+    assert!(command_is_true("true"));
+    assert!(command_is_true(" TRUE "));
+    assert!(!command_is_true("true && echo hi"));
+    assert!(!command_is_true("lisa status"));
 }
-/// Signature of one sampling step: every tool call it emitted, each canonicalized, then sorted.
-/// Re-emitting the same set of parallel calls in a different order thus does not read as progress.
-/// Arguments that do not parse as JSON fall back to their trimmed raw text, which is the pre-canonicalization behaviour.
-fn step_signature(tool_calls: &[xai_grok_sampling_types::conversation::ToolCall]) -> String {
-    let mut parts: Vec<String> = tool_calls
-        .iter()
-        .map(|tc| {
-            let args = serde_json::from_str::<serde_json::Value>(tc.arguments.as_ref())
-                .map(|v| canonicalize_json(v).to_string())
-                .unwrap_or_else(|_| tc.arguments.trim().to_string());
-            format!("{}\u{1f}{}", tc.name, args)
-        })
-        .collect();
-    parts.sort();
-    parts.join("\u{1e}")
-}
-#[derive(Default)]
-struct IdenticalToolCallRun {
-    last_signature_hash: Option<u64>,
-    tool_name: String,
-    /// Whether the repeated step is in the tight threshold tier.
-    /// Decided by the registered kinds of every call in it (see [`step_is_problematically_repeating`]).
-    problematically_repeating_step: bool,
-    run_len: u32,
-    is_true_noop_run: bool,
-    nudged: bool,
-}
-impl IdenticalToolCallRun {
-    fn observe(
-        &mut self,
-        signature: &str,
-        tool_name: &str,
-        problematically_repeating_step: bool,
-        is_true_noop: bool,
-    ) -> u32 {
-        let hash = hash_step_signature(if is_true_noop {
-            "\0true_noop"
-        } else {
-            signature
-        });
-        if self.last_signature_hash == Some(hash) {
-            self.run_len += 1;
-        } else {
-            self.run_len = 1;
-            self.last_signature_hash = Some(hash);
-            self.is_true_noop_run = is_true_noop;
-            self.nudged = false;
-        }
-        self.tool_name = tool_name.to_string();
-        self.problematically_repeating_step = problematically_repeating_step;
-        self.run_len
-    }
-    /// Whether this run gets the tighter nudge and hard-stop thresholds (see [`step_is_problematically_repeating`]).
-    fn is_problematically_repeating(&self) -> bool {
-        !self.is_true_noop_run && self.problematically_repeating_step
-    }
-    fn nudge_threshold(&self) -> u32 {
-        if self.is_problematically_repeating() {
-            NUDGE_AFTER_IDENTICAL_PROBLEMATIC_TOOL_CALLS
-        } else {
-            NUDGE_AFTER_IDENTICAL_TOOL_CALLS
-        }
-    }
-    /// Once per identical run at/after the nudge threshold. Call only after results are committed.
-    ///
-    /// `true` keepalive runs are exempt: they end the turn silently at [`MAX_CONSECUTIVE_TRUE_NOOPS`] rather than being told to stop polling.
-    fn take_nudge(&mut self) -> bool {
-        let fire = !self.is_true_noop_run && self.run_len >= self.nudge_threshold() && !self.nudged;
-        self.nudged |= fire;
-        fire
-    }
-    fn hard_stop_threshold(&self) -> u32 {
-        if self.is_true_noop_run {
-            MAX_CONSECUTIVE_TRUE_NOOPS
-        } else if self.is_problematically_repeating() {
-            MAX_CONSECUTIVE_IDENTICAL_PROBLEMATIC_TOOL_CALLS
-        } else {
-            MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS
-        }
-    }
-}
-#[cfg(test)]
-mod identical_tool_call_run_tests {
-    use super::{
-        IdenticalToolCallRun, MAX_CONSECUTIVE_IDENTICAL_PROBLEMATIC_TOOL_CALLS,
-        MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS, MAX_CONSECUTIVE_TRUE_NOOPS,
-        NUDGE_AFTER_IDENTICAL_PROBLEMATIC_TOOL_CALLS, NUDGE_AFTER_IDENTICAL_TOOL_CALLS, ToolKind,
-        command_is_true, step_is_problematically_repeating, step_signature,
-    };
-    #[test]
-    fn identical_non_true_resets_and_caps_at_the_hard_limit() {
-        let mut run = IdenticalToolCallRun::default();
-        assert_eq!(run.observe("a", "a", false, false), 1);
-        assert_eq!(run.observe("a", "a", false, false), 2);
-        assert_eq!(run.observe("b", "b", false, false), 1);
-        let mut last = 0;
-        for _ in 0..MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS {
-            last = run.observe("same", "same", false, false);
-        }
-        assert_eq!(last, MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS);
-        assert_eq!(
-            run.hard_stop_threshold(),
-            MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS
-        );
-    }
-    #[test]
-    fn true_noops_chain_across_args_and_stop_at_4() {
-        let mut run = IdenticalToolCallRun::default();
-        for i in 1..=4 {
-            assert_eq!(run.observe(&format!("sig{i}"), "bash", false, true), i);
-        }
-        assert!(run.is_true_noop_run);
-        assert_eq!(run.hard_stop_threshold(), MAX_CONSECUTIVE_TRUE_NOOPS);
-        assert_eq!(run.observe("squeue", "bash", false, false), 1);
-        assert!(!run.is_true_noop_run);
-    }
-    /// Reordering argument keys, or reordering the calls within one step, is the same step.
-    /// Otherwise a loop could evade the counter by shuffling either one.
-    #[test]
-    fn step_signature_ignores_key_order_and_call_order() {
-        let call = |name: &str, args: &str| xai_grok_sampling_types::conversation::ToolCall {
-            namespace: None,
-            id: "id".into(),
-            name: name.to_string(),
-            arguments: args.into(),
-        };
-        assert_eq!(
-            step_signature(&[call("read_file", r#"{"path":"a","limit":10}"#)]),
-            step_signature(&[call("read_file", r#"{"limit":10,"path":"a"}"#)]),
-            "key order must not matter"
-        );
-        assert_eq!(
-            step_signature(&[call("read_file", r#"{"a":{"x":1,"y":2}}"#)]),
-            step_signature(&[call("read_file", r#"{"a":{"y":2,"x":1}}"#)]),
-            "nested key order must not matter"
-        );
-        let a = call("read_file", r#"{"path":"a"}"#);
-        let b = call("read_file", r#"{"path":"b"}"#);
-        assert_eq!(
-            step_signature(&[a.clone(), b.clone()]),
-            step_signature(&[b, a]),
-            "order of parallel calls must not matter"
-        );
-        assert_ne!(
-            step_signature(&[call("read_file", r#"{"path":"a"}"#)]),
-            step_signature(&[call("read_file", r#"{"path":"b"}"#)])
-        );
-        assert_ne!(
-            step_signature(&[call("todo_write", r#"{"todos":[1,2]}"#)]),
-            step_signature(&[call("todo_write", r#"{"todos":[2,1]}"#)])
-        );
-        assert_ne!(
-            step_signature(&[call("x", "not json a")]),
-            step_signature(&[call("x", "not json b")])
-        );
-    }
-    #[test]
-    fn command_is_true_trim_and_case() {
-        assert!(command_is_true("true"));
-        assert!(command_is_true(" TRUE "));
-        assert!(!command_is_true("true && echo hi"));
-        assert!(!command_is_true("lisa status"));
-    }
-    #[test]
-    fn nudge_latch_fires_once_per_run_after_threshold() {
-        let mut run = IdenticalToolCallRun::default();
-        for i in 1..NUDGE_AFTER_IDENTICAL_TOOL_CALLS {
-            assert_eq!(run.observe("poll", "get_task_output", false, false), i);
-            assert!(
-                !run.take_nudge(),
-                "must not nudge before threshold; run_len={i}"
-            );
-        }
-        assert_eq!(
-            run.observe("poll", "get_task_output", false, false),
-            NUDGE_AFTER_IDENTICAL_TOOL_CALLS
-        );
-        assert!(run.take_nudge());
-        assert!(!run.take_nudge());
-        assert_eq!(
-            run.observe("poll", "get_task_output", false, false),
-            NUDGE_AFTER_IDENTICAL_TOOL_CALLS + 1
-        );
-        assert!(!run.take_nudge());
-        assert_eq!(run.observe("other", "bash", false, false), 1);
-        assert!(!run.nudged);
-        assert!(!run.take_nudge());
-    }
-    /// `ToolKind::Read` / `ToolKind::Plan` (`read_file` / `todo_write`) nudge and stop earlier than everything else.
-    /// Everything else includes tools with no registered kind.
-    #[test]
-    fn problematically_repeating_tools_use_the_tighter_thresholds() {
-        for tool in ["read_file", "todo_write"] {
-            let mut run = IdenticalToolCallRun::default();
-            for i in 1..NUDGE_AFTER_IDENTICAL_PROBLEMATIC_TOOL_CALLS {
-                assert_eq!(run.observe("same", tool, true, false), i);
-                assert!(!run.take_nudge(), "{tool} must not nudge at run_len={i}");
-            }
-            assert_eq!(
-                run.observe("same", tool, true, false),
-                NUDGE_AFTER_IDENTICAL_PROBLEMATIC_TOOL_CALLS
-            );
-            assert!(run.take_nudge(), "{tool} must nudge at its own threshold");
-            assert!(run.is_problematically_repeating());
-            assert_eq!(
-                run.hard_stop_threshold(),
-                MAX_CONSECUTIVE_IDENTICAL_PROBLEMATIC_TOOL_CALLS
-            );
-        }
-        let mut run = IdenticalToolCallRun::default();
-        for i in 1..NUDGE_AFTER_IDENTICAL_TOOL_CALLS {
-            assert_eq!(run.observe("same", "run_terminal_command", false, false), i);
-            assert!(
-                !run.take_nudge(),
-                "loose tier must not nudge at run_len={i}"
-            );
-        }
-        assert_eq!(
-            run.observe("same", "run_terminal_command", false, false),
-            NUDGE_AFTER_IDENTICAL_TOOL_CALLS
-        );
-        assert!(run.take_nudge());
-        assert!(!run.is_problematically_repeating());
-        assert_eq!(
-            run.hard_stop_threshold(),
-            MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS
-        );
-    }
-    /// A step is in the tight tier only when every call in it is `Read`/`Plan`.
-    /// The answer must not depend on the order the model emitted them in.
-    #[test]
-    fn step_tier_needs_every_call_and_ignores_order() {
-        let read = Some(ToolKind::Read);
-        let plan = Some(ToolKind::Plan);
-        let exec = Some(ToolKind::Execute);
-        assert!(step_is_problematically_repeating(&[read]));
-        assert!(step_is_problematically_repeating(&[plan]));
-        assert!(step_is_problematically_repeating(&[read, plan]));
-        assert!(!step_is_problematically_repeating(&[exec]));
-        assert!(!step_is_problematically_repeating(&[None]));
-        assert!(!step_is_problematically_repeating(&[]));
-        assert!(!step_is_problematically_repeating(&[read, exec]));
-        assert!(!step_is_problematically_repeating(&[exec, read]));
-    }
-    /// A `true` keepalive run must end the turn silently at MAX_CONSECUTIVE_TRUE_NOOPS instead of being told to stop polling.
-    /// This holds even though it passes the nudge threshold.
-    #[test]
-    fn true_noop_runs_are_never_nudged() {
-        let mut run = IdenticalToolCallRun::default();
-        for i in 1..=MAX_CONSECUTIVE_TRUE_NOOPS {
-            assert_eq!(run.observe(&format!("sig{i}"), "bash", false, true), i);
-            assert!(
-                !run.take_nudge(),
-                "keepalive run must not nudge; run_len={i}"
-            );
-        }
-        assert_eq!(run.hard_stop_threshold(), MAX_CONSECUTIVE_TRUE_NOOPS);
-        let mut last = 0;
-        for _ in 0..NUDGE_AFTER_IDENTICAL_TOOL_CALLS {
-            last = run.observe("poll", "get_task_output", false, false);
-        }
-        assert_eq!(last, NUDGE_AFTER_IDENTICAL_TOOL_CALLS);
-        assert!(run.take_nudge());
-    }
-}
+
 #[cfg(test)]
 mod user_echo_broadcast_tests {
     use super::{InputOrigin, PromptOrigin, UserEchoMode, user_echo_mode};
