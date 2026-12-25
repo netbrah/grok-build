@@ -2647,3 +2647,20 @@ fn chat_history_parse_counts_dropped_discovery_lines() {
     assert_eq!(healthy.dropped_discovery_lines, 0);
     assert_eq!(healthy.skipped_lines, 0);
 }
+
+#[tokio::test]
+async fn journal_v2_delete_mixed_case_legacy_only_keeps_legacy_bytes() {
+    let home = TempDir::new().unwrap();
+    let mut info = create_test_info();
+    info.id = acp::SessionId::new("Earlier-Session");
+    let old = legacy_dir(home.path(), &info);
+    let summary = old.join("summary.json");
+    let before = std::fs::read(&summary).unwrap();
+    let adapter = JsonlStorageAdapter::with_root(home.path().to_owned());
+    assert!(!adapter.session_dir(&info).exists());
+    adapter.delete_session(&info).await.unwrap();
+    assert_eq!(std::fs::read(&summary).unwrap(), before);
+    let guarded = JsonlStorageAdapter::with_explicit_session_dir(old);
+    assert!(guarded.delete_session(&info).await.is_err());
+    assert_eq!(std::fs::read(summary).unwrap(), before);
+}

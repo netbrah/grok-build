@@ -25,12 +25,27 @@ use xai_grok_session_kernel::{
 };
 
 type Writer = Arc<Mutex<Journal>>;
-type Writers = BTreeMap<PathBuf, Arc<Mutex<Weak<Mutex<Journal>>>>>;
+#[derive(Default)]
+struct WriterSlot {
+    writer: Mutex<Weak<Mutex<Journal>>>,
+    published: Mutex<Publication>,
+}
+
+#[derive(Default)]
+enum Publication {
+    #[default]
+    Offline,
+    Active(PathBuf),
+    Unavailable,
+}
+
+type Writers = BTreeMap<PathBuf, Arc<WriterSlot>>;
 static WRITERS: LazyLock<Mutex<Writers>> = LazyLock::new(Default::default);
 
 /// All handles for a physical session share one writer. A dormant edit can
 /// briefly own it, but cannot create a competing generation during a live turn.
 pub(crate) struct Journal {
+    slot: Arc<WriterSlot>,
     root: PathBuf,
     segment: Segment,
     files: Files,
@@ -49,15 +64,13 @@ impl SessionTranscriptReader {
     /// transcript, or waiting on the writer's fsync, for a resident session.
     pub(crate) fn published_segment(dir: &Path) -> Option<PathBuf> {
         let key = dunce::canonicalize(dir).ok()?;
-        let slot = WRITERS.try_lock().ok()?.get(&key).cloned();
-        if let Some(slot) = slot
-            && let Some(writer) = slot.try_lock().ok()?.upgrade()
-        {
-            let w = writer.try_lock().ok()?;
-            if !w.closed && !w.segment.frozen && w.files.contains_key(SUMMARY_FILE) {
-                return w.segment.verify(dir).ok();
+        let slot = WRITERS.lock().ok()?.get(&key).cloned();
+        if let Some(slot) = slot {
+            match &*slot.published.lock().ok()? {
+                Publication::Active(path) => return Some(path.clone()),
+                Publication::Unavailable => return None,
+                Publication::Offline => {}
             }
-            return None;
         }
         Self::open(dir).ok()?.active
     }
@@ -91,12 +104,11 @@ impl Journal {
         let mut slots = WRITERS
             .lock()
             .map_err(|_| invalid("session registry poisoned"))?;
-        slots.retain(|_, slot| {
-            Arc::strong_count(slot) > 1 || slot.try_lock().map_or(true, |w| w.strong_count() > 0)
-        });
+        slots.retain(|_, slot| Arc::strong_count(slot) > 1);
         let slot = slots.entry(key).or_default().clone();
         drop(slots);
         let mut guard = slot
+            .writer
             .lock()
             .map_err(|_| invalid("writer election poisoned"))?;
         if let Some(writer) = guard.upgrade()
@@ -107,14 +119,14 @@ impl Journal {
         {
             return Ok(writer);
         }
-        let mut session = Self::takeover(root)?;
+        let mut session = Self::takeover(root, slot.clone())?;
         while session.interrupt_next()? {}
         let writer = Arc::new(Mutex::new(session));
         *guard = Arc::downgrade(&writer);
         Ok(writer)
     }
 
-    fn takeover(root: &Path) -> io::Result<Self> {
+    fn takeover(root: &Path, slot: Arc<WriterSlot>) -> io::Result<Self> {
         for name in ["lease", "journal", "blobs"] {
             fs::ensure_dir(&root.join(name))?;
         }
@@ -184,6 +196,7 @@ impl Journal {
         }
         let last = disk.leases.last().map_or(0, |l| l.generation);
         let mut writer = Self {
+            slot,
             root: root.to_owned(),
             segment: Segment::acquire(root, last, folded.tail)?,
             files,
@@ -200,7 +213,36 @@ impl Journal {
         {
             writer.import_files(snapshot, Some((&source, inventory)))?;
         }
+        writer.refresh_publication();
         Ok(writer)
+    }
+
+    fn refresh_publication(&self) {
+        let path = if self.closed {
+            Publication::Offline
+        } else if self.segment.frozen || !self.files.contains_key(SUMMARY_FILE) {
+            Publication::Unavailable
+        } else {
+            Publication::Active(super::segment::path(
+                &self.root,
+                &self.segment.lease,
+                self.segment.index,
+            ))
+        };
+        if let Ok(mut published) = self.slot.published.lock() {
+            *published = path;
+        }
+    }
+
+    fn append_frame(&mut self, frame: Frame) -> io::Result<()> {
+        // append verifies the new file and lease after syncing both data and directory.
+        let result = self.segment.append(&self.root, frame);
+        if result.is_err()
+            && let Ok(mut published) = self.slot.published.lock()
+        {
+            *published = Publication::Unavailable;
+        }
+        result
     }
 
     // Recovery never dispatches tools. Settle one call per synced frame so
@@ -275,7 +317,7 @@ impl Journal {
             },
         )
         .map_err(invalid)?;
-        self.segment.append(&self.root, frame)?;
+        self.append_frame(frame)?;
         self.operations.insert(id);
         for (kind, bytes) in changes {
             let cache = match kind {
@@ -290,6 +332,7 @@ impl Journal {
             }
             install(&mut self.files, kind, bytes);
         }
+        self.refresh_publication();
         Ok(())
     }
 
@@ -702,8 +745,9 @@ impl Journal {
             .ok_or_else(|| invalid("sequence overflow"))?;
         let frame = Frame::new(self.segment.lease.generation, seq, Entry::LeaseReleased)
             .map_err(invalid)?;
-        self.segment.append(&self.root, frame)?;
+        self.append_frame(frame)?;
         self.closed = true;
+        self.refresh_publication();
         Ok(())
     }
 }
@@ -772,6 +816,55 @@ mod tests {
     }
 
     #[test]
+    fn staged_lease_crash_does_not_hide_the_prior_cut_or_prevent_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let writer = seed(root);
+        writer.lock().unwrap().close().unwrap();
+        let initial = SessionTranscriptReader::open(root).unwrap().accepted_cut();
+        fs::create_exclusive(&root.join("lease/.tmp-123-1")).unwrap();
+        assert_eq!(
+            SessionTranscriptReader::open(root).unwrap().accepted_cut(),
+            initial
+        );
+        let next = Journal::acquire(root).unwrap();
+        assert_eq!(next.lock().unwrap().segment.lease.generation, 2);
+        assert_eq!(
+            SessionTranscriptReader::open(root)
+                .unwrap()
+                .summary()
+                .unwrap()
+                .info
+                .id,
+            info().id
+        );
+    }
+
+    #[test]
+    fn published_segment_during_io_and_after_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let writer = seed(root);
+        let mut locked = writer.lock().unwrap();
+        let active = locked.segment.verify(root).unwrap();
+        assert_eq!(
+            SessionTranscriptReader::published_segment(root),
+            Some(active.clone())
+        );
+        locked.close().unwrap();
+        assert_eq!(
+            SessionTranscriptReader::published_segment(root),
+            Some(active)
+        );
+        drop(locked);
+        let next = Journal::acquire(root).unwrap();
+        let mut locked = next.lock().unwrap();
+        locked.segment.frozen = true;
+        assert!(locked.write(Kind::Receipt, vec![0]).is_err());
+        assert!(SessionTranscriptReader::published_segment(root).is_none());
+    }
+
+    #[test]
     fn canonical_identity_and_live_lease_are_enforced() {
         for bad in ["", "../path", "a/b", "UPPER", "a.b", "é", &"a".repeat(65)] {
             assert!(validate_id(bad).is_err(), "{bad}");
@@ -782,7 +875,9 @@ mod tests {
         let writer = seed(root);
         assert!(Arc::ptr_eq(&writer, &Journal::acquire(root).unwrap()));
         assert!(!super::super::eligible_for_expiration(root).unwrap());
-        assert!(matches!(Journal::takeover(root), Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        assert!(
+            matches!(Journal::takeover(root, Arc::default()), Err(e) if e.kind()==io::ErrorKind::WouldBlock)
+        );
         let path = writer
             .lock()
             .unwrap()
@@ -1042,7 +1137,7 @@ mod tests {
                 }
                 std::process::exit(0)
             }
-            let mut w = Journal::takeover(root).unwrap();
+            let mut w = Journal::takeover(root, Arc::default()).unwrap();
             assert!(w.interrupt_next().unwrap());
             assert_eq!(w.pending.len(), 1);
             std::process::exit(0)

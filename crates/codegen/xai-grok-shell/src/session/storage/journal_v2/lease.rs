@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -159,7 +159,7 @@ impl Lease {
             predecessor,
         };
         let file = path(root, generation);
-        let out = match fs::create_exclusive(&file) {
+        match fs::publish(&file, &serde_json::to_vec(&lease)?, false) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 read(root, generation)?.require_quiescent()?;
                 return Err(io::Error::new(
@@ -167,25 +167,39 @@ impl Lease {
                     "lease changed during open",
                 ));
             }
-            result => result?,
-        };
-        lease
-            .publish(root, out)
-            .inspect_err(|_| lease.retire_local())?;
+            result => result.inspect_err(|_| lease.retire_local())?,
+        }
+        lease.fence(root).inspect_err(|_| lease.retire_local())?;
         Ok(lease)
-    }
-
-    fn publish(&self, root: &Path, mut out: std::fs::File) -> io::Result<()> {
-        out.write_all(&serde_json::to_vec(self)?)?;
-        out.sync_all()?;
-        fs::sync_dir(&root.join("lease"))?;
-        self.fence(root)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_v2_racing_reservations_see_a_complete_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::ensure_dir(&dir.path().join("lease")).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let reserve = || {
+            start.wait();
+            Lease::reserve(dir.path(), 0, None)
+        };
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(reserve);
+            let first = reserve();
+            let second = peer.join().unwrap();
+            let (winner, loser) = if first.is_ok() {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            assert_eq!(loser.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(reservations(dir.path()).unwrap(), vec![winner.unwrap()]);
+        });
+    }
 
     #[test]
     fn foreign_and_unknown_owners_require_their_exact_external_fence() {

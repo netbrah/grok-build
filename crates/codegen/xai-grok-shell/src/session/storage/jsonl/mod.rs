@@ -1065,7 +1065,7 @@ impl StorageAdapter for JsonlStorageAdapter {
     async fn delete_session(&self, info: &Info) -> io::Result<()> {
         let dir = self.session_dir(info);
 
-        journal_v2::validate_id(&info.id.to_string())?;
+        journal_v2::validate_lookup_id(&info.id.to_string())?;
         reject_legacy(&dir)?;
         if let Err(e) = fs::sync_dir(&dir) {
             return if e.kind() == io::ErrorKind::NotFound {

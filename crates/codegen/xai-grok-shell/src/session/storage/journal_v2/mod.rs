@@ -29,6 +29,16 @@ fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
+fn retry_cut<T>(mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..2 {
+        match read() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            result => return result,
+        }
+    }
+    read()
+}
+
 fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -199,7 +209,14 @@ impl SessionTranscriptReader {
     /// true only when the journal contains a publication, not just a lease.
     pub(crate) fn published_summary(dir: &Path) -> io::Result<(Summary, bool)> {
         Self::check_marker(dir)?;
-        let disk = recovery::scan(dir)?;
+        Self::summary_with_scan(dir, recovery::scan)
+    }
+
+    fn summary_with_scan(
+        dir: &Path,
+        mut scan: impl FnMut(&Path) -> io::Result<recovery::Disk>,
+    ) -> io::Result<(Summary, bool)> {
+        let disk = retry_cut(|| scan(dir))?;
         let metadata = disk.frames.iter().rev().find_map(|frame| {
             let Operation::V1 { facts, .. } = frame.operation()?;
             facts
@@ -218,20 +235,9 @@ impl SessionTranscriptReader {
     }
 
     pub(crate) fn open_for_delete(dir: &Path) -> io::Result<Self> {
-        for _ in 0..3 {
-            match Self::read(dir) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Ok(reader) => {
-                    Self::check_identity(dir, &reader.summary()?, reader.cut.is_some())?;
-                    return Ok(reader);
-                }
-                result => return result,
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "unstable session cut",
-        ))
+        let reader = retry_cut(|| Self::read(dir))?;
+        Self::check_identity(dir, &reader.summary()?, reader.cut.is_some())?;
+        Ok(reader)
     }
 
     fn read(dir: &Path) -> io::Result<Self> {
@@ -303,4 +309,35 @@ pub(super) fn decode_lines<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::
         .filter(|line| !line.trim_ascii().is_empty())
         .map(|line| serde_json::from_slice(line).map_err(invalid))
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn published_summary_retries_only_unstable_cuts() {
+    let root = tempfile::tempdir().unwrap();
+    for (error, expected) in [
+        (io::ErrorKind::WouldBlock, 3),
+        (io::ErrorKind::InvalidData, 1),
+    ] {
+        let mut calls = 0;
+        let result = SessionTranscriptReader::summary_with_scan(root.path(), |_| {
+            calls += 1;
+            Err(error.into())
+        });
+        assert_eq!(calls, expected);
+        assert_eq!(result.err().unwrap().kind(), error);
+    }
+    let mut calls = 0;
+    assert_eq!(
+        retry_cut(|| {
+            calls += 1;
+            if calls == 3 {
+                Ok(42)
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        })
+        .unwrap(),
+        42
+    );
 }
