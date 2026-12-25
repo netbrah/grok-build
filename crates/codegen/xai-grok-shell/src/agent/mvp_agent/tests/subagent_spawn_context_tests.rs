@@ -547,7 +547,12 @@ fn subagent_child_is_never_resident_so_upgrade_skips_it() {
     let explicit_body = &persistence_src[explicit_at..];
     let explicit_end = explicit_body.find("\n}\n").expect("fn end");
     assert!(
-        explicit_body[..explicit_end].contains("remote_sync: None"),
+        explicit_body[..explicit_end].contains("SessionPersistence::local(")
+            && !explicit_body[..explicit_end].contains("remote_sync =")
+            && persistence_src.split_once("impl SessionPersistence {")
+                .and_then(|(_, body)| body.split_once("fn local("))
+                .and_then(|(_, body)| body.split_once("\n    }"))
+                .is_some_and(|(constructor, _)| constructor.contains("remote_sync: None")),
         "explicit-dir (child) persistence must start without remote sync"
     );
 }

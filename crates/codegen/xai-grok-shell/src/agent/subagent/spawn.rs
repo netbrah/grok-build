@@ -6,7 +6,7 @@
 //!    That is the parent-to-child snapshot, built by the owner in `mvp_agent`.
 //!    It then runs the spawn work on the worker pool (`worker_runtime()`, built on first use).
 //! 3. `run_shell_child` (worker pool, in `handle_request.rs`) prepares the child (toolset, optional worktree, context).
-//!    It starts the child on its own thread via `spawn_session_on_thread`.
+//!    The shared local executor constructs and drives native actors.
 //! 4. `on_completed` then `present_child_completion` (worker pool): reports the child finished, persists the result, and may wake the parent.
 //!
 //! Stage timings are recorded in `subagent_spawn::SubagentSpawnPhase`.
@@ -24,7 +24,7 @@ use xai_grok_tools::implementations::grok_build::task::types::{
 };
 /// Floor keeps the pool responsive when `available_parallelism` is tiny.
 const MIN_WORKER_THREADS: usize = 2;
-/// Four suffice for 32 children (each runs on its own OS thread); `GROK_SUBAGENT_WORKER_THREADS` overrides.
+/// Concurrent preparation is bounded separately from the actor executor. `GROK_SUBAGENT_WORKER_THREADS` overrides.
 const MAX_WORKER_THREADS: usize = 4;
 /// Pool for the per-child pipeline: a dedicated multi-thread runtime so concurrent subagents run in parallel.
 /// It sits off the user-facing session's `LocalSet`.
@@ -60,8 +60,22 @@ fn build_worker_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .thread_name("subagent-worker");
     xai_tty_utils::runtime::apply_blocking_pool(builder.enable_all()).build()
 }
+/// Complete the callback even when the presentation task is dropped before its first poll.
+struct TerminalPublication(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for TerminalPublication {
+    fn drop(&mut self) {
+        if let Some(published) = self.0.take()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(published)).is_err()
+        {
+            tracing::error!("worker terminal callback panicked");
+        }
+    }
+}
+
 struct ShellChildRunner {
     agent_ref: LocalRef<MvpAgent>,
+    owners: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, super::admission::ParentStore>>>,
     /// Owned: panics are logged, coordinator teardown aborts stragglers.
     presentations: std::cell::RefCell<Vec<tokio_util::task::AbortOnDropHandle<()>>>,
 }
@@ -117,6 +131,7 @@ impl coordinator::ChildRunner for ShellChildRunner {
     }
     fn run(&self, mut run: coordinator::ChildRunRequest<Self::Control>) -> Self::RunFuture {
         let agent_ref = self.agent_ref.clone();
+        let owners = self.owners.clone();
         Box::pin(async move {
             let this = agent_ref.get();
             let parent_sid = run.request.parent_session_id.clone();
@@ -156,6 +171,13 @@ impl coordinator::ChildRunner for ShellChildRunner {
                 };
             };
             let parent_handle = this.resident_handle(&acp::SessionId::new(parent_sid.clone()));
+            let parent_store = parent_handle.as_ref().map(|handle| super::admission::ParentStore {
+                tx: handle.persistence_tx.clone(),
+                dir: crate::session::persistence::session_dir(&handle.info),
+            });
+            if let Some(store) = &parent_store {
+                owners.borrow_mut().insert(run.attempt_id.to_string(), store.clone());
+            }
             if let Some(handle) = parent_handle {
                 let _region = Region::from_span(tracing::info_span!(
                     parent: &root_parent,
@@ -213,8 +235,9 @@ impl coordinator::ChildRunner for ShellChildRunner {
             } else {
                 Some(this.allocate_turn_number(&child_session_id))
             };
-            let completion_data =
+            let mut completion_data =
                 ShellCompletionData::from_context(&ctx, run.attempt_id.clone(), turn_number);
+            completion_data.parent_store = parent_store;
             let panic_completion_data = completion_data.clone();
             let task = {
                 let _region = Region::from_span(tracing::info_span!(
@@ -235,7 +258,7 @@ impl coordinator::ChildRunner for ShellChildRunner {
             join_worker_task(
                 task,
                 coordinator::ChildRunOutput {
-                    result: SubagentResult::failed(
+                    result: SubagentResult::indeterminate(
                         panic_request.id.clone(),
                         panic_request.id,
                         "Subagent runtime panicked",
@@ -291,11 +314,81 @@ impl coordinator::ChildRunner for ShellChildRunner {
     fn supports_agent_message_sender(&self) -> bool {
         true
     }
+    #[allow(clippy::result_large_err)]
+    fn settle(
+        &self,
+        request: SubagentRequest,
+        attempt_id: xai_message_delivery_core::AttemptId,
+        ending: coordinator::Ending,
+        mut output: coordinator::ChildRunOutput<Self::CompletionData>,
+    ) -> Result<Self::RunFuture, coordinator::ChildRunOutput<Self::CompletionData>> {
+        let owners = self.owners.clone();
+        Ok(Box::pin(async move {
+            if let Err(error) = output.completion_data.settle(&request, ending, &mut output.result).await {
+                tracing::warn!(%error, child = %request.id, "worker receipt unconfirmed");
+                output.result = SubagentResult::indeterminate(
+                    request.id.clone(), request.id,
+                    "Worker settlement is indeterminate. Check status before retrying.",
+                );
+            }
+            owners.borrow_mut().remove(&attempt_id.to_string());
+            output
+        }))
+    }
+
+    fn on_abandoned(&self, request: &SubagentRequest, attempt_id: &xai_message_delivery_core::AttemptId) {
+        let attempt = attempt_id.to_string();
+        if let Some(owner) = self.owners.borrow_mut().remove(&attempt) {
+            let key = super::admission::key(&request.id, &attempt, "abandoned");
+            if crate::session::persistence::store_actor::enqueue_receipt(&owner.tx, &key, b"3".to_vec()).is_err() {
+                tracing::warn!(%attempt, "owner closed before abandonment, reconcile from intent");
+            }
+        }
+    }
+
+    fn can_wake(&self, data: &ShellCompletionData) -> bool {
+        let state = data.state.lock();
+        state.sealed && state.resumable
+    }
+
+    fn admitted(&self, data: &ShellCompletionData) -> bool {
+        data.state.lock().sealed
+    }
+
+    fn on_group_wake(&self, parent_session_id: &str, wake: coordinator::GroupWake) {
+        let agent = self.agent_ref.get();
+        let Some(ctx) = agent.try_build_subagent_spawn_context(parent_session_id) else { return };
+        if !ctx.auto_wake_enabled || ctx.goal_loop_active.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Some(handle) = agent.resident_handle(&acp::SessionId::new(parent_session_id)) else { return };
+        let owner = super::admission::ParentStore {
+            tx: handle.persistence_tx.clone(),
+            dir: crate::session::persistence::session_dir(&handle.info),
+        };
+        let tx = handle.cmd_tx.clone();
+        let parent = parent_session_id.to_owned();
+        tokio::task::spawn_local(async move {
+            let id = format!("group/{}", wake.cohort_id);
+            match crate::session::storage::journal_v2::child::receipt(&owner.dir, &id).await {
+                Ok(None) => {}
+                Ok(Some(_)) | Err(_) => return,
+            }
+            let Ok(members) = serde_json::to_vec(&wake.member_ids) else { return };
+            let wrapped = xai_grok_tools::reminders::wrap_reminder(wake.full_summary());
+            let Ok(message) = owner.render_group(&wrapped).await else { return };
+            if owner.write(&id, members).await.is_ok() {
+                inject_parent_prompt(&tx, &parent, format!("worker-group-{}", wake.cohort_id), message, &None);
+            }
+        });
+    }
+
     fn on_completed(
         &self,
         completion: coordinator::ChildCompletion<Self::CompletionData>,
         terminal_published: Box<dyn FnOnce() + Send>,
     ) {
+        let publication = TerminalPublication(Some(terminal_published));
         let child_session_id = acp::SessionId::new(completion.request.id.clone());
         self.agent_ref
             .get()
@@ -303,15 +396,25 @@ impl coordinator::ChildRunner for ShellChildRunner {
         let gateway = self.agent_ref.get().gateway.clone();
         let will_wake = will_wake_for(&completion);
         let subagent_id = completion.request.id.clone();
+        if completion.result.is_indeterminate() || !completion.completion_data.state.lock().sealed {
+            return;
+        }
+        let store = completion.completion_data.parent_store.clone();
+        let receipt = completion.completion_data.attempt_id.as_ref()
+            .map(|id| super::admission::key(&subagent_id, id.as_ref(), "presented"));
         let present = move || {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                present_child_completion(completion, &gateway, will_wake)
+                let delivered = completion.completion_data.parent_cmd_tx.as_ref().is_some_and(|tx| !tx.is_closed());
+                present_child_completion(completion, &gateway, will_wake);
+                if delivered && let (Some(store), Some(id)) = (store, receipt) {
+                    let _ = crate::session::persistence::store_actor::enqueue_receipt(&store.tx, &id, b"1".to_vec());
+                }
             }))
             .is_err()
             {
                 tracing::error!(subagent_id, "subagent completion presentation panicked");
             }
-            terminal_published();
+            drop(publication);
         };
         match worker_runtime() {
             Ok(handle) => {
@@ -331,13 +434,10 @@ impl coordinator::ChildRunner for ShellChildRunner {
             .store(running, std::sync::atomic::Ordering::Relaxed);
     }
     fn persisted_output_ref(&self, completion_data: &Self::CompletionData) -> Option<String> {
-        completion_data
-            .persisted_output_dir()
-            .map(|path| path.to_string_lossy().into_owned())
+        completion_data.state.lock().output_ref.clone()
     }
     fn load_persisted_output(&self, reference: &str) -> Option<std::sync::Arc<str>> {
-        crate::agent::subagent::read_subagent_output(std::path::Path::new(reference))
-            .map(std::sync::Arc::from)
+        super::admission::load_output(reference)
     }
     // Provenance: re-expressed from open-grok@240c99c9
     // `agent/mvp_agent/subagent_coordinator.rs` (registry load/save + root
@@ -446,6 +546,7 @@ pub(crate) fn spawn_subagent_coordinator(
     let runner = ShellChildRunner {
         agent_ref,
         presentations: Default::default(),
+        owners: Default::default(),
     };
     let limit_sink: coordinator::SubagentLimitSink = std::sync::Arc::new(log_limit_notice);
     let config = coordinator::CoordinatorConfig {
@@ -460,7 +561,9 @@ pub(crate) fn spawn_subagent_coordinator(
         buffered_completion_output_cap: None,
     };
     tokio::task::spawn_local(
-        coordinator::SubagentCoordinator::from_channel(rx, runner, config).run(),
+        super::teardown_guard::AgentTreeTeardownGuard::arm(
+            coordinator::SubagentCoordinator::from_channel(rx, runner, config),
+        ).run(),
     );
 }
 /// Whether this completion will inject an auto-wake prompt; decided on the coordinator thread in `on_completed`.
@@ -603,6 +706,16 @@ pub(crate) fn inject_subagent_completed_prompt(params: InjectParams) {
     );
     let wrapped = xai_grok_tools::reminders::wrap_reminder(&message);
     let prompt_id = format!("subagent-completed-{subagent_id}");
+    inject_parent_prompt(cmd_tx, &request.parent_session_id, prompt_id, wrapped, synthetic_trace_tx);
+}
+
+fn inject_parent_prompt(
+    cmd_tx: &mpsc::UnboundedSender<SessionCommand>,
+    parent_session_id: &str,
+    prompt_id: String,
+    wrapped: String,
+    synthetic_trace_tx: &Option<mpsc::UnboundedSender<crate::upload::turn::SyntheticTurnTraceRequest>>,
+) {
     let before_rx = if synthetic_trace_tx.is_some() {
         let (before_tx, before_rx) = tokio::sync::oneshot::channel();
         let _ = cmd_tx.send(SessionCommand::CopyFile {
@@ -639,7 +752,7 @@ pub(crate) fn inject_subagent_completed_prompt(params: InjectParams) {
     }
     if let Some(trace_tx) = synthetic_trace_tx {
         let _ = trace_tx.send(crate::upload::turn::SyntheticTurnTraceRequest {
-            session_id: acp::SessionId::new(request.parent_session_id.clone()),
+            session_id: acp::SessionId::new(parent_session_id),
             prompt_id,
             completion_rx,
             before_session_copy_rx: before_rx
@@ -655,6 +768,11 @@ pub(crate) fn emit_subagent_notification(
 ) -> bool {
     let mut meta = None;
     crate::util::event_id::ensure_event_id_meta(parent_session_id, &mut meta);
+    if let SessionUpdate::SubagentFinished { subagent_id, attempt_id: Some(attempt), .. } = &update
+        && let Some(fields) = meta.as_mut()
+    {
+        fields.insert("deliveryId".into(), super::admission::key(subagent_id, attempt, "terminal").into());
+    }
     let notification = SessionNotification {
         session_id: acp::SessionId::new(parent_session_id),
         update,
@@ -686,6 +804,16 @@ mod address_tests {
     use crate::session::SessionCommand;
     use crate::test_support::lsp_runtime::test_gateway_with_receiver;
     use tokio::sync::mpsc;
+    #[test]
+    fn dropping_an_unpolled_presentation_publishes_once() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let publication = super::TerminalPublication(Some(Box::new(move || tx.send(()).unwrap())));
+        let task = async move { drop(publication) };
+        drop(task);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+    }
+
     fn spawned(agent_address: Option<String>) -> SessionUpdate {
         SessionUpdate::SubagentSpawned {
             attempt_id: None,

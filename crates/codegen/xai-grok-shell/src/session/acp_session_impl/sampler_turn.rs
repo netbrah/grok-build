@@ -2648,7 +2648,13 @@ impl SessionActor {
         let request_id_str = request_id.as_str().to_string();
         let collected = {
             let gate_span = region!("turn.sampling_gate", Parent::Inherit);
-            let _permit = acquire_subagent_sampling_permit(&self.sampling_gate).await;
+            let _permit = {
+                let _queued = self
+                    .sampling_gate
+                    .as_ref()
+                    .map(|_| self.signals_handle().sampling_queued());
+                acquire_subagent_sampling_permit(&self.sampling_gate).await
+            };
             gate_span.close();
             let sampling_span = region!("turn.sampling", Parent::Inherit);
             // The sampler task has no tracing ancestor; this parents its HTTP span under the region

@@ -157,6 +157,18 @@ pub(crate) fn count_complete_turns(items: &[&ConversationItem]) -> Vec<usize> {
     turn_ends
 }
 
+/// A fresh worker keeps policy, attribution and explicit user instructions.
+pub fn strip_worker_noise(text: &str) -> String {
+    let layout = strip_xml_block(text, "project_layout");
+    strip_xml_block(&layout, "git_status").into_owned()
+}
+
+#[test]
+fn fresh_subagent_keeps_policy_and_attribution() {
+    let text = "<policy>keep</policy><git_status>diff</git_status><project_layout>tree</project_layout><user_info>who</user_info>";
+    assert_eq!(strip_worker_noise(text), "<policy>keep</policy><user_info>who</user_info>");
+}
+
 /// Strip content from user message text that is redundant in a forked child context. The child session gets its own
 /// system reminders, user info, git status, and project layout via the system prompt builder. Also strips the skill body
 /// that follows a `</command-args>` tag; those instructions drove the parent's skill run and mean nothing to the child.

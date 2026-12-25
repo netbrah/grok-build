@@ -776,7 +776,7 @@ fn should_auto_wake_subagent_truth_table() {
         assert!(!should_auto_wake_subagent(inputs), "suppressed case {i}");
     }
 }
-fn auto_wake_test_request(id: &str) -> SubagentRequest {
+pub(super) fn auto_wake_test_request(id: &str) -> SubagentRequest {
     SubagentRequest {
         id: id.into(),
         prompt: String::new(),
@@ -1706,6 +1706,183 @@ fn bootstrap_test_request(fork_context: bool) -> SubagentRequest {
     }
 }
 #[tokio::test]
+async fn bootstrap_native_pin_selects_complete_recent_turn_and_survives_rewind() {
+    use crate::session::persistence::{TestGrokHomeGuard, session_dir};
+    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+
+    let home = tempfile::tempdir().unwrap();
+    let _guard = TestGrokHomeGuard::set(home.path());
+    let mut ctx = ctx_with_toggle(HashMap::new());
+    let chat = spawn_test_parent_chat_state("model-a");
+    let mut config = live_native_fork_config(&mut ctx, chat, "model-a").await;
+    config.context_window = 128_000;
+    let parent = SessionInfo {
+        id: acp::SessionId::new("parent"),
+        cwd: "/work".into(),
+    };
+    ctx.parent_session_info = Some(parent.clone());
+    let child = SessionInfo {
+        id: acp::SessionId::new("bootstrap-test"),
+        cwd: "/work".into(),
+    };
+    let request = native_v2_request(Some(1));
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(session_dir(&parent));
+    adapter
+        .init_session(&parent, acp::ModelId::new("model-a"))
+        .await
+        .unwrap();
+    let rows = [
+        ConversationItem::system("parent prompt"),
+        ConversationItem::user("old turn"),
+        ConversationItem::assistant("old reply"),
+        ConversationItem::user("latest turn"),
+        ConversationItem::assistant("latest reply"),
+        ConversationItem::user("pending prompt"),
+    ];
+    adapter.replace_chat_history(&parent, &rows).await.unwrap();
+    let fork = prepare_fork(&request, None, &ctx, &child, &config)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((fork.start, fork.boundary), (3, 5));
+    adapter.replace_chat_history(&parent, &[]).await.unwrap();
+    let dir = session_dir(&child);
+    child_journal::create(&dir, b"contract".to_vec(), Some(fork))
+        .await
+        .unwrap();
+    let out = bootstrap_initial_context(
+        &request,
+        None,
+        &ctx,
+        &child,
+        &dir,
+        "model-a",
+        &config,
+        super::resume_window::ResumeWindowPolicy {
+            context_window: 128_000,
+            auto_compact_threshold_percent: 85,
+        },
+    )
+    .await;
+    let BootstrapInitialContext::Ready(initial) = out else {
+        panic!("fork aborted")
+    };
+    assert_eq!(initial.source, InitialContextSource::Forked);
+    let reader = session::SessionTranscriptReader::open(&dir).unwrap();
+    assert!(reader.updates().unwrap().is_empty());
+    let history = conversation_joined_text(&reader.chat_history().unwrap());
+    assert_eq!(history, conversation_joined_text(&initial.conversation));
+    assert!(history.contains("latest turn") && history.contains("latest reply"));
+    assert!(!history.contains("old turn") && !history.contains("pending prompt"));
+}
+
+#[tokio::test]
+async fn bootstrap_resume_pins_peer_before_parent_fork_and_skips_wake_fork() {
+    use crate::session::persistence::{TestGrokHomeGuard, session_dir};
+    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+
+    let home = tempfile::tempdir().unwrap();
+    let _guard = TestGrokHomeGuard::set(home.path());
+    let ctx = ctx_with_toggle(HashMap::new());
+    let child = SessionInfo {
+        id: acp::SessionId::new("bootstrap-test"),
+        cwd: "/work".into(),
+    };
+    let peer = SessionInfo {
+        id: acp::SessionId::new("peer"),
+        cwd: child.cwd.clone(),
+    };
+    let source = ResumeSourceData {
+        subagent_id: "peer".into(),
+        child_session_id: "peer".into(),
+        child_cwd: peer.cwd.clone(),
+        worktree_path: None,
+        snapshot_ref: None,
+        subagent_type: "general-purpose".into(),
+        persona: None,
+        model_id: Some("test-model".into()),
+    };
+    let mut request = bootstrap_test_request(true);
+    request.resume_from = Some("peer".into());
+    let config = xai_grok_sampler::SamplerConfig {
+        model: "test-model".into(),
+        context_window: 128_000,
+        ..Default::default()
+    };
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(session_dir(&peer));
+    adapter
+        .init_session(&peer, acp::ModelId::new("test-model"))
+        .await
+        .unwrap();
+    let rows = [
+        ConversationItem::system("peer prompt"),
+        ConversationItem::user("earlier job"),
+        ConversationItem::assistant("peer result"),
+    ];
+    adapter.replace_chat_history(&peer, &rows).await.unwrap();
+    let peer_state = session_dir(&peer).join("tool_state.json");
+    std::fs::write(&peer_state, br#"{"todo":"prior"}"#).unwrap();
+    adapter
+        .write_usage(&peer, &session::usage_file::SessionUsageFile::new("peer"))
+        .await
+        .unwrap();
+    assert!(
+        prepare_fork(&request, Some(&source), &ctx, &peer, &config)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let fork = prepare_fork(&request, Some(&source), &ctx, &child, &config)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fork.source_session_id, "peer");
+    assert!(matches!(fork.projection, Projection::Resume { .. }));
+    adapter.replace_chat_history(&peer, &[]).await.unwrap();
+    std::fs::write(peer_state, br#"{"todo":"later"}"#).unwrap();
+    let dir = session_dir(&child);
+    let owner = JsonlStorageAdapter::with_explicit_session_dir(dir.clone());
+    owner.open_writer(&child).await.unwrap();
+    child_journal::create(&dir, b"contract".to_vec(), Some(fork))
+        .await
+        .unwrap();
+    let out = bootstrap_initial_context(
+        &request,
+        Some(&source),
+        &ctx,
+        &child,
+        &dir,
+        "test-model",
+        &config,
+        super::resume_window::ResumeWindowPolicy {
+            context_window: 128_000,
+            auto_compact_threshold_percent: 85,
+        },
+    )
+    .await;
+    let BootstrapInitialContext::Ready(initial) = out else {
+        panic!("resume aborted")
+    };
+    assert_eq!(initial.source, InitialContextSource::Resumed);
+    assert_eq!(initial.prefix_len, Some(1));
+    assert_eq!(initial.conversation[2].text_content(), "peer result");
+    let reader = session::SessionTranscriptReader::open(&dir).unwrap();
+    assert_eq!(
+        reader.bytes("tool_state.json").unwrap(),
+        br#"{"todo":"prior"}"#
+    );
+    assert_eq!(
+        owner.read_usage(&child).await.unwrap().unwrap().session_id,
+        child.id.to_string()
+    );
+    assert!(reader.updates().unwrap().is_empty());
+    assert_eq!(reader.summary().unwrap().num_chat_messages, rows.len());
+    assert_eq!(
+        reader.chat_history().unwrap()[1].text_content(),
+        "earlier job"
+    );
+}
+#[tokio::test]
 async fn bootstrap_in_place_resume_reads_existing_transcript() {
     use crate::session::storage::StorageAdapter;
     use crate::session::storage::jsonl::JsonlStorageAdapter;
@@ -1802,6 +1979,58 @@ async fn bootstrap_no_fork_is_new() {
         BootstrapInitialContext::ResumeAbort(m) => panic!("unexpected abort: {m}"),
     }
 }
+/// Seed the live fixture's journal and exercise the actual admitted fork path,
+/// including cold projection after the bootstrap owner exits.
+async fn bootstrap_pinned_context(
+    request: &SubagentRequest,
+    ctx: &mut SubagentSpawnContext,
+    child: &SessionInfo,
+    model: &str,
+    config: &xai_grok_sampler::SamplerConfig,
+    window: super::resume_window::ResumeWindowPolicy,
+) -> BootstrapInitialContext {
+    use crate::session::persistence::{TestGrokHomeGuard, session_dir};
+    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter, to_jsonl_bytes};
+
+    let home = tempfile::tempdir().unwrap();
+    let _guard = TestGrokHomeGuard::set(home.path());
+    if let Some(chat) = &ctx.parent_chat_state {
+        let parent = SessionInfo {
+            id: acp::SessionId::new("parent"),
+            cwd: child.cwd.clone(),
+        };
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(session_dir(&parent));
+        adapter
+            .init_session(&parent, ctx.model_id.clone())
+            .await
+            .unwrap();
+        let items = chat.get_conversation().await;
+        adapter.replace_chat_history(&parent, &items).await.unwrap();
+        ctx.parent_session_info = Some(parent);
+    }
+    let mut config = config.clone();
+    config.context_window = window.context_window;
+    let fork = prepare_fork(request, None, ctx, child, &config)
+        .await
+        .unwrap();
+    let dir = session_dir(child);
+    child_journal::create(&dir, b"contract".to_vec(), fork)
+        .await
+        .unwrap();
+    let context =
+        bootstrap_initial_context(request, None, ctx, child, &dir, model, &config, window).await;
+    if let BootstrapInitialContext::Ready(initial) = &context
+        && initial.source == InitialContextSource::Forked
+    {
+        let reader = session::SessionTranscriptReader::open(&dir).unwrap();
+        assert_eq!(
+            to_jsonl_bytes(&initial.conversation).unwrap(),
+            to_jsonl_bytes(&reader.chat_history().unwrap()).unwrap(),
+        );
+        assert!(reader.updates().unwrap().is_empty());
+    }
+    context
+}
 #[tokio::test]
 async fn bootstrap_fork_without_parent_fails_open() {
     let req = bootstrap_test_request(true);
@@ -1812,12 +2041,10 @@ async fn bootstrap_fork_without_parent_fails_open() {
         id: acp::SessionId::new("child-boot2"),
         cwd: "/tmp".into(),
     };
-    let out = bootstrap_initial_context(
+    let out = bootstrap_pinned_context(
             &req,
-            None,
-            &ctx,
+            &mut ctx,
             &child,
-            Path::new("/tmp"),
             "m",
             &xai_grok_sampler::SamplerConfig {
                 model: "m".into(),
@@ -1861,12 +2088,10 @@ async fn bootstrap_fork_live_parent_chat_state_is_forked_with_marker() {
         id: acp::SessionId::new("child-boot-live"),
         cwd: "/tmp".into(),
     };
-    let out = bootstrap_initial_context(
+    let out = bootstrap_pinned_context(
             &req,
-            None,
-            &ctx,
+            &mut ctx,
             &child,
-            Path::new("/tmp"),
             "m",
             &xai_grok_sampler::SamplerConfig {
                 model: "m".into(),
@@ -1975,12 +2200,10 @@ async fn bootstrap_fork_cross_model_child_gets_digest_not_raw_items() {
         id: acp::SessionId::new("child-boot-xmodel"),
         cwd: "/tmp".into(),
     };
-    let out = bootstrap_initial_context(
+    let out = bootstrap_pinned_context(
             &req,
-            None,
-            &ctx,
+            &mut ctx,
             &child,
-            Path::new("/tmp"),
             "model-b",
             &xai_grok_sampler::SamplerConfig {
                 model: "model-b".into(),
@@ -2061,12 +2284,10 @@ async fn bootstrap_fork_same_model_child_gets_verbatim_mirror() {
         id: acp::SessionId::new("child-boot-samemodel"),
         cwd: "/tmp".into(),
     };
-    let out = bootstrap_initial_context(
+    let out = bootstrap_pinned_context(
             &req,
-            None,
-            &ctx,
+            &mut ctx,
             &child,
-            Path::new("/tmp"),
             "model-x",
             &xai_grok_sampler::SamplerConfig {
                 model: "model-x".into(),
@@ -2472,6 +2693,7 @@ async fn cancel_pending_shell_child_presents_one_cancelled_finish() {
             UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT,
             UnpromotedChildDisposition::Cancelled,
             true,
+            &ShellCompletionData::default(),
         )
         .await;
     assert!(matches!(child_cmd_rx.try_recv(), Ok(SessionCommand::Cancel(_))));
@@ -2550,6 +2772,7 @@ async fn run_promote_cancel_with_worktree(
             UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT,
             UnpromotedChildDisposition::Cancelled,
             true,
+            &ShellCompletionData::default(),
         )
         .await;
     assert!(matches!(child_cmd_rx.try_recv(), Ok(SessionCommand::Cancel(_))));
@@ -2641,6 +2864,7 @@ async fn unproven_thread_exit_preserves_fresh_worktree() {
             std::time::Duration::ZERO,
             UnpromotedChildDisposition::Cancelled,
             true,
+            &ShellCompletionData::default(),
         )
         .await;
     assert!(matches!(child_cmd_rx.try_recv(), Ok(SessionCommand::Cancel(_))));
@@ -2648,7 +2872,7 @@ async fn unproven_thread_exit_preserves_fresh_worktree() {
             child_cmd_rx.try_recv(),
             Ok(SessionCommand::Shutdown(_))
         ));
-    assert!(result.cancelled);
+    assert!(result.is_indeterminate());
     assert!(
             worktree.path().exists(),
             "worktree must stay when actor exit is not proven"
@@ -2658,9 +2882,8 @@ async fn unproven_thread_exit_preserves_fresh_worktree() {
                 .expect("read meta"),
         )
         .expect("parse meta");
-    assert_eq!(meta.status, "cancelled");
-    assert!(meta.completed_at.is_some());
-    assert_eq!(meta.error.as_deref(), Some("Subagent was cancelled"));
+    assert_eq!(meta.status, "running");
+    assert!(meta.completed_at.is_none());
     drop(hold_tx);
 }
 #[tokio::test]
@@ -2688,6 +2911,7 @@ async fn startup_admission_timeout_is_failed_not_cancelled() {
             UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT,
             UnpromotedChildDisposition::AdmissionTimedOut,
             true,
+            &ShellCompletionData::default(),
         )
         .await;
     assert!(matches!(child_cmd_rx.try_recv(), Ok(SessionCommand::Cancel(_))));
@@ -3170,12 +3394,10 @@ async fn bootstrap_native_v2_cross_model_fork_gets_digest_not_raw_items() {
         id: acp::SessionId::new("child-v2-xmodel"),
         cwd: "/tmp".into(),
     };
-    let out = bootstrap_initial_context(
+    let out = bootstrap_pinned_context(
             &req,
-            None,
-            &ctx,
+            &mut ctx,
             &child,
-            Path::new("/tmp"),
             "model-b",
             &xai_grok_sampler::SamplerConfig {
                 model: "model-b".into(),
@@ -3270,12 +3492,10 @@ async fn review_2a_native_v2_fork_matches_live_parent_after_switch() {
         id: acp::SessionId::new("child-v2-switched"),
         cwd: "/tmp".into(),
     };
-    let out = bootstrap_initial_context(
+    let out = bootstrap_pinned_context(
         &native_v2_request(None),
-        None,
-        &ctx,
+        &mut ctx,
         &child,
-        Path::new("/tmp"),
         "switched",
         &child_config,
         super::resume_window::ResumeWindowPolicy {
@@ -3312,12 +3532,10 @@ async fn bootstrap_native_v2_same_model_fork_gets_verbatim_mirror() {
         id: acp::SessionId::new("child-v2-samemodel"),
         cwd: "/tmp".into(),
     };
-    let out = bootstrap_initial_context(
+    let out = bootstrap_pinned_context(
             &req,
-            None,
-            &ctx,
+            &mut ctx,
             &child,
-            Path::new("/tmp"),
             "model-a",
             &child_config,
             super::resume_window::ResumeWindowPolicy {
@@ -3371,12 +3589,10 @@ async fn bootstrap_native_v2_fork_turns_truncates_to_recent_user_turns() {
         id: acp::SessionId::new("child-v2-truncated"),
         cwd: "/tmp".into(),
     };
-    let out = bootstrap_initial_context(
+    let out = bootstrap_pinned_context(
             &req,
-            None,
-            &ctx,
+            &mut ctx,
             &child,
-            Path::new("/tmp"),
             "model-a",
             &child_config,
             super::resume_window::ResumeWindowPolicy {
@@ -3569,12 +3785,10 @@ async fn native_v2_digest_falls_back_to_metadata_summary_when_llm_compaction_fai
         id: acp::SessionId::new("child-v2-failopen"),
         cwd: "/tmp".into(),
     };
-    let out = bootstrap_initial_context(
+    let out = bootstrap_pinned_context(
             &req,
-            None,
-            &ctx,
+            &mut ctx,
             &child,
-            Path::new("/tmp"),
             "model-b",
             &xai_grok_sampler::SamplerConfig {
                 model: "model-b".into(),

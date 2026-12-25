@@ -5,6 +5,8 @@
 //! Uses a channel-based actor pattern to avoid locks.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -574,9 +576,42 @@ pub enum SignalEvent {
 #[derive(Clone)]
 pub struct SessionSignalsHandle {
     tx: mpsc::UnboundedSender<SignalEvent>,
+    activity: Arc<WorkerActivity>,
+}
+
+/// Process-local activity for the worker watchdog. Reading a snapshot or
+/// publishing a heartbeat never advances this counter.
+#[derive(Default)]
+struct WorkerActivity {
+    revision: AtomicU64,
+    context_tokens: AtomicU64,
+    queued: AtomicUsize,
+}
+
+pub(crate) struct SamplingQueueGuard(Arc<WorkerActivity>);
+
+impl Drop for SamplingQueueGuard {
+    fn drop(&mut self) {
+        self.0.revision.fetch_add(1, Ordering::Relaxed);
+        self.0.queued.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl SessionSignalsHandle {
+    pub(crate) fn sampling_queued(&self) -> SamplingQueueGuard {
+        self.activity.queued.fetch_add(1, Ordering::AcqRel);
+        SamplingQueueGuard(self.activity.clone())
+    }
+
+    pub(crate) fn worker_activity(&self) -> (u64, bool) {
+        let queued = self.activity.queued.load(Ordering::Acquire) != 0;
+        (self.activity.revision.load(Ordering::Relaxed), queued)
+    }
+
+    pub(crate) fn record_worker_activity(&self) {
+        self.activity.revision.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Create a new standalone signals handle with its own background actor.
     pub fn new() -> Self {
         let (handle, actor) = SessionSignalsActor::new();
@@ -597,11 +632,13 @@ impl SessionSignalsHandle {
     /// Increment the turn count (called when user submits a prompt).
     /// This also increments user_message_count.
     pub fn increment_turn(&self) {
+        self.record_worker_activity();
         let _ = self.tx.send(SignalEvent::IncrementTurn);
     }
 
     /// Record an assistant message (response completed).
     pub fn record_assistant_message(&self) {
+        self.record_worker_activity();
         let _ = self.tx.send(SignalEvent::RecordAssistantMessage);
     }
 
@@ -613,16 +650,19 @@ impl SessionSignalsHandle {
     // === Tool Methods ===
 
     pub fn record_tool_call(&self, tool_name: impl Into<String>) {
+        self.record_worker_activity();
         let _ = self.tx.send(SignalEvent::RecordToolCall(tool_name.into()));
     }
 
     pub(crate) fn record_tool_success(&self, tool_name: impl Into<String>) {
+        self.record_worker_activity();
         let _ = self
             .tx
             .send(SignalEvent::RecordToolSuccess(tool_name.into()));
     }
 
     pub fn record_tool_failure(&self, tool_name: impl Into<String>) {
+        self.record_worker_activity();
         let _ = self
             .tx
             .send(SignalEvent::RecordToolFailure(tool_name.into()));
@@ -769,6 +809,14 @@ impl SessionSignalsHandle {
     }
 
     pub fn update_context_usage(&self, tokens_used: u64, context_window: u64) {
+        if self
+            .activity
+            .context_tokens
+            .swap(tokens_used, Ordering::Relaxed)
+            != tokens_used
+        {
+            self.record_worker_activity();
+        }
         let _ = self.tx.send(SignalEvent::UpdateContextUsage {
             tokens_used,
             context_window,
@@ -853,6 +901,9 @@ impl SessionSignalsHandle {
     /// `reasoning_tokens`: thinking/reasoning tokens (subset of completion_tokens).
     #[tracing::instrument(skip_all, fields(completion_tokens, reasoning_tokens))]
     pub(crate) fn record_token_usage(&self, completion_tokens: u32, reasoning_tokens: u32) {
+        if completion_tokens > 0 || reasoning_tokens > 0 {
+            self.record_worker_activity();
+        }
         let span = tracing::Span::current();
         span.record("completion_tokens", i64::from(completion_tokens));
         span.record("reasoning_tokens", i64::from(reasoning_tokens));
@@ -1034,7 +1085,10 @@ impl SessionSignalsActor {
 
     pub(crate) fn with_sync_interval(sync_interval: Duration) -> (SessionSignalsHandle, Self) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let handle = SessionSignalsHandle { tx };
+        let handle = SessionSignalsHandle {
+            tx,
+            activity: Default::default(),
+        };
         let actor = Self {
             rx,
             signals: SessionSignals::default(),

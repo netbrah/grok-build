@@ -87,6 +87,11 @@ impl MvpAgent {
         if let Some(handle) = self.resident_handle(id) {
             handle.persist_resume_status().await;
         }
+        // Keep the parent writer alive while the retiring cohort drains.
+        self.drain_child_tree(id, deadline).await;
+        if self.resident_handle(id).is_some_and(|current| !current.cmd_tx.same_channel(&target.cmd_tx)) {
+            return CloseOutcome::Superseded;
+        }
         if !self.hard_stop_resident(id, CancelTrigger::SessionClose) {
             return CloseOutcome::NotResident;
         }
@@ -115,24 +120,27 @@ impl MvpAgent {
             .send(SessionCommand::Shutdown(ShutdownKind::CancelRunningTurn));
         true
     }
-    /// Hard-stop before wiping history so delete cannot race live writers. Order matches [`Self::close_active_session`]: drop residency before any await.
-    /// The supervisor treats a finished still-resident actor as a crash, so awaiting the subagent drain while resident races that sweep.
-    /// Every wait spends from a shared [`DELETE_TOTAL_BUDGET`] so the two drains cannot stack into a toast twice as long as close's.
-    pub(crate) async fn teardown_live_session_before_delete(&self, id: &acp::SessionId) {
+    async fn drain_child_tree(&self, id: &acp::SessionId, deadline: tokio::time::Instant) -> bool {
+        use xai_grok_tools::implementations::grok_build::task::{
+            backend::ChannelBackend, types::SubagentDrainOutcome,
+        };
+        ChannelBackend::new(self.subagent_event_tx.event_sender().0)
+            .teardown_session_and_drain(&id.0, stage_budget(deadline, DRAIN_SUBAGENTS_WAIT))
+            .await == SubagentDrainOutcome::Drained
+    }
+
+    /// Do not delete a store or an isolated workspace while its owner might still run.
+    pub(crate) async fn teardown_live_session_before_delete(&self, id: &acp::SessionId) -> bool {
         let deadline = tokio::time::Instant::now() + DELETE_TOTAL_BUDGET;
-        let resident = self.hard_stop_resident(id, CancelTrigger::SessionDelete);
-        if resident {
+        if !self.drain_child_tree(id, deadline).await {
+            return false;
+        }
+        if self.hard_stop_resident(id, CancelTrigger::SessionDelete) {
             self.remove_session_terminal(id, SessionLiveState::Completed);
         }
-        xai_grok_tools::implementations::grok_build::task::backend::ChannelBackend::new(
-            self.subagent_event_tx.event_sender().0,
-        )
-        .teardown_session_and_drain(&id.0, stage_budget(deadline, DRAIN_SUBAGENTS_WAIT))
-        .await;
-        if resident {
-            self.drain_old_session_thread_within(id, stage_budget(deadline, DRAIN_OLD_THREAD_WAIT))
-                .await;
-        }
+        self.drain_old_session_thread_within(id, stage_budget(deadline, DRAIN_OLD_THREAD_WAIT))
+            .await;
+        !self.is_resident(id) && self.session_registry.thread_is_finished(id) != Some(false)
     }
     /// Move the replica from `active` to `completed`.
     /// A hosting signal, not a conversation ending: only an explicit close sends it.

@@ -1,4 +1,4 @@
-//! Session bring-up for `acp_session`: `spawn_session_actor` and the per-session OS thread (`SessionThread` / `spawn_session_on_thread`).
+//! Root sessions own a thread. Child actors share a local Tokio executor.
 //! Also holds the MCP auto-restart wiring (`SessionRestartActions`).
 //!
 //! The chat+local `own` supervisor lives on `MvpAgent` (started in `session/new`), not `SessionActor`; crash-restart reaches it through the bridge slot seeded here.
@@ -990,8 +990,11 @@ pub(crate) async fn spawn_session_actor(
         }),
         || crate::session::file_acceleration::gate(file_acceleration, &session_info.id.0),
     );
-    let bridge_state_path =
-        crate::session::persistence::session_dir(&session_info).join("tool_state.json");
+    let bridge_state_path = if startup_hints.stateless_child {
+        std::path::PathBuf::new()
+    } else {
+        crate::session::persistence::session_dir(&session_info).join("tool_state.json")
+    };
     let initial_agent_name = agent_definition.name.clone();
     let initial_agent_type = Some(initial_agent_name.clone());
     let compaction_policy = xai_grok_agent::CompactionPolicy {
@@ -1630,7 +1633,9 @@ pub(crate) async fn spawn_session_actor(
     let system_prompt = agent.system_prompt().to_string();
     let mut prompt_context = agent.prompt_context().clone();
     prompt_context.normalize_for_persistence();
-    save_prompt_context(&session_info, &prompt_context);
+    if !startup_hints.stateless_child {
+        save_prompt_context(&session_info, &prompt_context);
+    }
     let is_subagent_spawn = startup_hints.is_subagent;
     let session_non_interactive = startup_hints.non_interactive;
     install_system_prompt(
@@ -1672,10 +1677,12 @@ pub(crate) async fn spawn_session_actor(
             permissions.set_project_instructions(Some(body));
         }
     }
-    if let Some(ConversationItem::System(sys)) = conversation.first() {
-        save_system_prompt(&session_info, &sys.content);
-    } else {
-        save_system_prompt(&session_info, &system_prompt);
+    if !startup_hints.stateless_child {
+        if let Some(ConversationItem::System(sys)) = conversation.first() {
+            save_system_prompt(&session_info, &sys.content);
+        } else {
+            save_system_prompt(&session_info, &system_prompt);
+        }
     }
     let initial_prefix_carries_fallback_date = resumed_prefix_carries_fallback_date(
         agent
@@ -2019,7 +2026,7 @@ pub(crate) async fn spawn_session_actor(
             title_refresh_enabled,
             title_refresh_turns_at_spawn,
         );
-    if title_refresh_watermark.is_none() && initial_title_refresh_idx == 0 {
+    if !startup_hints.stateless_child && title_refresh_watermark.is_none() && initial_title_refresh_idx == 0 {
         crate::session::helpers::session_summary::save_title_refresh_watermark(
             &title_session_dir,
             0,
@@ -2687,19 +2694,105 @@ pub(crate) async fn spawn_session_actor(
         session_done_rx,
     ))
 }
-/// Stored separately from `SessionHandle` (which derives `Clone`) because `JoinHandle` is not `Clone`.
-pub struct SessionThread {
-    join_handle: std::thread::JoinHandle<()>,
+/// The exit fence outlives the command handle. Dropping it never blocks the coordinator.
+pub struct SessionThread(SessionExit);
+
+enum SessionExit {
+    Root(std::thread::JoinHandle<()>),
+    Child(tokio::sync::oneshot::Sender<()>),
 }
+
 impl SessionThread {
     pub fn is_finished(&self) -> bool {
-        self.join_handle.is_finished()
+        match &self.0 {
+            SessionExit::Root(thread) => thread.is_finished(),
+            SessionExit::Child(exit) => exit.is_closed(),
+        }
     }
+
     #[cfg(test)]
     pub fn from_handle(handle: std::thread::JoinHandle<()>) -> Self {
-        Self {
-            join_handle: handle,
+        Self(SessionExit::Root(handle))
+    }
+}
+
+type StartChild = Box<dyn FnOnce() + Send>;
+
+/// Only the factory crosses threads. The actor, its LocalBoxFutures and all
+/// spawn_local calls stay on this executor from construction through teardown.
+fn spawn_local_child<F, Fut>(start: F) -> std::io::Result<SessionThread>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    static EXECUTOR: std::sync::OnceLock<std::io::Result<mpsc::UnboundedSender<StartChild>>> =
+        std::sync::OnceLock::new();
+    let starts = EXECUTOR
+        .get_or_init(|| {
+            let rt = build_session_runtime()?;
+            let (tx, mut rx) = mpsc::unbounded_channel::<StartChild>();
+            std::thread::Builder::new()
+                .name("subagent-local".into())
+                .stack_size(session_thread_stack_size())
+                .spawn(move || {
+                    tokio::task::LocalSet::new().block_on(&rt, async move {
+                        while let Some(launch) = rx.recv().await {
+                            launch();
+                        }
+                    });
+                })?;
+            Ok(tx)
+        })
+        .as_ref()
+        .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))?;
+    let (exit, running) = tokio::sync::oneshot::channel();
+    starts
+        .send(Box::new(move || {
+            tokio::task::spawn_local(async move {
+                let _running = running;
+                start().await;
+            });
+        }))
+        .map_err(|_| std::io::Error::other("child executor stopped"))?;
+    Ok(SessionThread(SessionExit::Child(exit)))
+}
+
+#[cfg(test)]
+mod subagent_executor_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_children_share_one_thread_and_own_local_state_until_exit() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut children = Vec::new();
+        let release = tokio_util::sync::CancellationToken::new();
+        for _ in 0..8 {
+            let tx = tx.clone();
+            let release = release.clone();
+            children.push(
+                spawn_local_child(move || async move {
+                    let local = std::rc::Rc::new(std::thread::current().id());
+                    tx.send(*local).unwrap();
+                    release.cancelled().await;
+                    assert_eq!(*local, std::thread::current().id());
+                })
+                .unwrap(),
+            );
         }
+        drop(tx);
+        let id = rx.recv().await.unwrap();
+        for _ in 1..children.len() {
+            assert_eq!(rx.recv().await.unwrap(), id);
+        }
+        assert!(children.iter().all(|c| !c.is_finished()));
+        release.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while children.iter().any(|c| !c.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }
 /// What a spawned actor hands back to the caller that installs it.
@@ -2885,228 +2978,219 @@ pub(crate) async fn spawn_session_on_thread(
         Some(ctx) => tracing::info_span!(parent: &ctx.parent, "spawn.history_load"),
         None => tracing::info_span!("spawn.history_load"),
     };
-    let session_thread_body = move || {
-            let (initial_last_compaction, initial_prompt_texts) = {
-                let _history_load_span = history_load_span.entered();
-                let session_dir = crate::session::persistence::session_dir(
-                    &session_info,
+    let child = startup_hints.is_subagent;
+    let start_actor = move || async move {
+        let (initial_last_compaction, initial_prompt_texts) = if startup_hints.stateless_child {
+            (None, Default::default())
+        } else {
+            let _history_load_span = history_load_span.entered();
+            let session_dir = crate::session::persistence::session_dir(&session_info);
+            let updates_path = session_dir.join("updates.jsonl");
+            let initial_last_compaction = {
+                let _timer = xai_grok_telemetry::startup_step_timer_grouped!(
+                    "spawn_actor",
+                    "find_compaction_checkpoint"
                 );
-                let updates_path = session_dir.join("updates.jsonl");
-                let initial_last_compaction = {
-                    let _timer = xai_grok_telemetry::startup_step_timer_grouped!(
-                        "spawn_actor",
-                        "find_compaction_checkpoint"
-                    );
-                    crate::session::helpers::replay::find_latest_compaction_checkpoint(
-                            &updates_path,
-                        )
-                        .ok()
-                        .flatten()
-                        .map(|cp| cp.prompt_index_at_compaction)
-                };
-                let initial_prompt_texts = {
-                    let _timer = xai_grok_telemetry::startup_step_timer_grouped!(
-                        "spawn_actor",
-                        "load_user_prompts"
-                    );
-                    SessionActor::load_user_prompts_from_updates(&updates_path)
-                        .unwrap_or_default()
-                };
-                (initial_last_compaction, initial_prompt_texts)
+                crate::session::helpers::replay::find_latest_compaction_checkpoint(&updates_path)
+                    .ok()
+                    .flatten()
+                    .map(|cp| cp.prompt_index_at_compaction)
             };
-            let rt = match build_session_runtime() {
-                Ok(rt) => rt,
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        "failed to build session runtime (resource exhaustion?)"
-                    );
-                    let _ = init_tx
-                        .send(Err(xai_grok_agent::AgentBuildError::RuntimeBuild(e)));
-                    return;
-                }
-            };
-            let local = tokio::task::LocalSet::new();
-            let actor_main = async move {
-                let _trace_span = parent_traceparent
-                    .as_ref()
-                    .map(|tp| {
-                        let meta = serde_json::json!({ "traceparent": tp })
-                            .as_object()
-                            .cloned()
-                            .unwrap_or_default();
-                        let span = xai_grok_otel::span_from_meta_traceparent(&meta);
-                        span.entered()
-                    });
-                let session_spawn_span = match spawn_trace {
-                    Some(ctx) => {
-                        tracing::info_span!(
-                        parent: &ctx.parent,
-                        "session.spawn",
-                        session_id = %session_info.id.0,
-                        client_type = ?client_type,
-                        start_type = if initial_prompt_texts.is_empty() { "new" } else { "resumed" },
-                    )
-                    }
-                    None => {
-                        tracing::info_span!(
-                        "session.spawn",
-                        session_id = %session_info.id.0,
-                        client_type = ?client_type,
-                        start_type = if initial_prompt_texts.is_empty() { "new" } else { "resumed" },
-                    )
-                    }
-                };
-                let actor_fut = spawn_session_actor(
-                    session_info,
-                    gateway,
-                    sampling_config,
-                    credentials,
-                    auth_method_id,
-                    auth_manager,
-                    attribution_callback,
-                    tool_context,
-                    mcp_servers,
-                    initial_client_mcp_servers,
-                    mcp_meta_config_map,
-                    parent_mcp_pool,
-                    acp_mcp_servers,
-                    support_permission,
-                    telemetry_enabled,
-                    auto_update,
-                    persistence,
-                    conversation,
-                    rewind_points_path,
-                    initial_last_compaction,
-                    initial_prompt_texts,
-                    fs_notify_config,
-                    initial_total_tokens,
-                    startup_hints,
-                    client_type,
-                    auto_compact_threshold_percent,
-                    system_prompt_label,
-                    compaction_mode,
-                    compaction_verbatim_input,
-                    long_reasoning_reminder,
-                    compaction_tool_choice,
-                    two_pass_enabled,
-                    remote_compaction_v2_enabled,
-                    buffering_settings,
-                    origin_client,
-                    codebase_indexes,
-                    code_nav_enabled,
-                    fs_watch_caps,
-                    client_caps,
-                    feedback_proxy_url,
-                    feedback_user_token,
-                    feedback_alpha_test_key,
-                    deployment_key,
-                    client_terminal_capable,
-                    client_fs_capable,
-                    file_acceleration,
-                    gateway_enabled,
-                    agent_definition,
-                    session_default_agent_profile,
-                    skills_config,
-                    preloaded_skills,
-                    compat,
-                    paths_config,
-                    incremental_bash_output,
-                    persisted_signals,
-                    persisted_plan_mode,
-                    persisted_goal_mode,
-                    persisted_workflow_runs,
-                    persisted_announcement_state,
-                    memory_config,
-                    loc_tracking_enabled,
-                    feedback_flags,
-                    managed_mcp_handle,
-                    managed_mcp_proxy_base_url,
-                    session_model_id,
-                    session_yolo_mode,
-                    session_auto_mode,
-                    session_client_identifier,
-                    inference_idle_timeout_secs,
-                    max_retries,
-                    subagent_rate_limit_max_attempts,
-                    web_search_sampling_config,
-                    web_fetch_config,
-                    image_gen_config,
-                    video_gen_config,
-                    app_builder_deployer_config,
-                    write_file_enabled,
-                    active_agent_messages_enabled,
-                    agent_message_sender,
-                    goal_enabled,
-                    background_workflows_enabled,
-                    subagents_enabled,
-                    subagents_max_depth,
-                    workflow_max_concurrent_agents,
-                    media_gen_batch_limits,
-                    ask_user_question_enabled,
-                    client_hooks,
-                    prompt_display_cwd,
-                    subagent_toggle,
-                    persona_summaries,
-                    prompt_audience,
-                    role_instructions,
-                    persona_instructions,
-                    disable_web_search,
-                    backend_tools_enabled,
-                    respect_gitignore,
-                    path_not_found_hints,
-                    tool_params_json,
-                    prefetch,
-                    plugin_registry_handle,
-                    models_manager,
-                    inherited_permission_handle,
-                    api_key_provider,
-                    image_description_model,
-                    hook_registry_override,
-                    workspace_ops,
-                    cli_permission_rules,
-                    todo_gate,
-                    remote_settings,
-                    laziness_debug_log,
-                    parent_terminal_backend,
-                    parent_scheduler_handle,
-                    max_turns,
-                    forked_tool_override,
-                    subagent_model_inheritance,
-                    is_chat_kind,
-                    spawn_ctx,
-                    sampling_gate,
+            let initial_prompt_texts = {
+                let _timer = xai_grok_telemetry::startup_step_timer_grouped!(
+                    "spawn_actor",
+                    "load_user_prompts"
                 );
-                let actor_result = actor_fut.instrument(session_spawn_span).await;
-                let (init, session_done_rx) = match actor_result {
-                    Ok(result) => result,
-                    Err(e) => {
-                        let _ = init_tx.send(Err(e));
+                SessionActor::load_user_prompts_from_updates(&updates_path).unwrap_or_default()
+            };
+            (initial_last_compaction, initial_prompt_texts)
+        };
+        let trace_span = parent_traceparent.as_ref().map(|tp| {
+            let meta = serde_json::json!({ "traceparent": tp })
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            xai_grok_otel::span_from_meta_traceparent(&meta)
+        });
+        let session_spawn_span = match spawn_trace {
+            Some(ctx) => {
+                tracing::info_span!(
+                    parent: &ctx.parent,
+                    "session.spawn",
+                    session_id = %session_info.id.0,
+                    client_type = ?client_type,
+                    start_type = if initial_prompt_texts.is_empty() { "new" } else { "resumed" },
+                )
+            }
+            None => {
+                tracing::info_span!(
+                    "session.spawn",
+                    session_id = %session_info.id.0,
+                    client_type = ?client_type,
+                    start_type = if initial_prompt_texts.is_empty() { "new" } else { "resumed" },
+                )
+            }
+        };
+        let actor_fut = spawn_session_actor(
+            session_info,
+            gateway,
+            sampling_config,
+            credentials,
+            auth_method_id,
+            auth_manager,
+            attribution_callback,
+            tool_context,
+            mcp_servers,
+            initial_client_mcp_servers,
+            mcp_meta_config_map,
+            parent_mcp_pool,
+            acp_mcp_servers,
+            support_permission,
+            telemetry_enabled,
+            auto_update,
+            persistence,
+            conversation,
+            rewind_points_path,
+            initial_last_compaction,
+            initial_prompt_texts,
+            fs_notify_config,
+            initial_total_tokens,
+            startup_hints,
+            client_type,
+            auto_compact_threshold_percent,
+            system_prompt_label,
+            compaction_mode,
+            compaction_verbatim_input,
+            long_reasoning_reminder,
+            compaction_tool_choice,
+            two_pass_enabled,
+            remote_compaction_v2_enabled,
+            buffering_settings,
+            origin_client,
+            codebase_indexes,
+            code_nav_enabled,
+            fs_watch_caps,
+            client_caps,
+            feedback_proxy_url,
+            feedback_user_token,
+            feedback_alpha_test_key,
+            deployment_key,
+            client_terminal_capable,
+            client_fs_capable,
+            file_acceleration,
+            gateway_enabled,
+            agent_definition,
+            session_default_agent_profile,
+            skills_config,
+            preloaded_skills,
+            compat,
+            paths_config,
+            incremental_bash_output,
+            persisted_signals,
+            persisted_plan_mode,
+            persisted_goal_mode,
+            persisted_workflow_runs,
+            persisted_announcement_state,
+            memory_config,
+            loc_tracking_enabled,
+            feedback_flags,
+            managed_mcp_handle,
+            managed_mcp_proxy_base_url,
+            session_model_id,
+            session_yolo_mode,
+            session_auto_mode,
+            session_client_identifier,
+            inference_idle_timeout_secs,
+            max_retries,
+            subagent_rate_limit_max_attempts,
+            web_search_sampling_config,
+            web_fetch_config,
+            image_gen_config,
+            video_gen_config,
+            app_builder_deployer_config,
+            write_file_enabled,
+            active_agent_messages_enabled,
+            agent_message_sender,
+            goal_enabled,
+            background_workflows_enabled,
+            subagents_enabled,
+            subagents_max_depth,
+            workflow_max_concurrent_agents,
+            media_gen_batch_limits,
+            ask_user_question_enabled,
+            client_hooks,
+            prompt_display_cwd,
+            subagent_toggle,
+            persona_summaries,
+            prompt_audience,
+            role_instructions,
+            persona_instructions,
+            disable_web_search,
+            backend_tools_enabled,
+            respect_gitignore,
+            path_not_found_hints,
+            tool_params_json,
+            prefetch,
+            plugin_registry_handle,
+            models_manager,
+            inherited_permission_handle,
+            api_key_provider,
+            image_description_model,
+            hook_registry_override,
+            workspace_ops,
+            cli_permission_rules,
+            todo_gate,
+            remote_settings,
+            laziness_debug_log,
+            parent_terminal_backend,
+            parent_scheduler_handle,
+            max_turns,
+            forked_tool_override,
+            subagent_model_inheritance,
+            is_chat_kind,
+            spawn_ctx,
+            sampling_gate,
+        );
+        let actor_result = actor_fut
+            .instrument(session_spawn_span)
+            .instrument(trace_span.unwrap_or_else(tracing::Span::none))
+            .await;
+        let (init, session_done_rx) = match actor_result {
+            Ok(result) => result,
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
+        };
+        if let Err(Ok(orphan)) = init_tx.send(Ok(init)) {
+            let _ = orphan.handle.cmd_tx.send(SessionCommand::Shutdown(
+                crate::session::ShutdownKind::Graceful,
+            ));
+        }
+        let _ = session_done_rx.await;
+    };
+    let exit = if child {
+        spawn_local_child(start_actor)
+    } else {
+        std::thread::Builder::new()
+            .name(thread_name)
+            .stack_size(session_thread_stack_size())
+            .spawn(move || {
+                let rt = match build_session_runtime() {
+                    Ok(rt) => rt,
+                    Err(error) => {
+                        tracing::error!(%error, "failed to build session runtime");
                         return;
                     }
                 };
-                let _ = init_tx.send(Ok(init));
-                let _ = session_done_rx.await;
-            };
-            local.block_on(&rt, actor_main);
-            rt.block_on(xai_grok_telemetry::session_ctx::drain_at_session_exit());
-    };
-    let join_handle = std::thread::Builder::new()
-        .name(thread_name)
-        .stack_size(session_thread_stack_size())
-        .spawn(session_thread_body);
-    let join_handle = match join_handle {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                "failed to spawn session thread (thread/PID limit or memory pressure?)"
-            );
-            return Err(
-                acp::Error::internal_error().data(format!("failed to spawn session thread: {e}"))
-            );
-        }
-    };
+                tokio::task::LocalSet::new().block_on(&rt, start_actor());
+                rt.block_on(xai_grok_telemetry::session_ctx::drain_at_session_exit());
+            })
+            .map(|handle| SessionThread(SessionExit::Root(handle)))
+    }
+    .map_err(|error| {
+        acp::Error::internal_error().data(format!("session executor failed: {error}"))
+    })?;
     let init = init_rx
         .await
         .map_err(|_| {
@@ -3116,7 +3200,7 @@ pub(crate) async fn spawn_session_on_thread(
         .map_err(|e| {
             acp::Error::internal_error().data(format!("session initialization failed: {e}"))
         })?;
-    Ok((init, SessionThread { join_handle }))
+    Ok((init, exit))
 }
 /// Production [`crate::session::mcp_restart::RestartActions`] impl, captured by the dispatcher task when `mcp.auto_restart=true`.
 pub(crate) struct SessionRestartActions {

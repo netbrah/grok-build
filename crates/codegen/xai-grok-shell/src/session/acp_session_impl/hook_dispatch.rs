@@ -287,6 +287,14 @@ impl SessionActor {
         }
         // Fires observe-only client hooks before (and independent of) the on-disk registry guard below.
         let envelope = self.fire_hook(event, prompt_id.map(|s| s.to_string()), payload);
+        self.dispatch_observer_envelope(envelope).await;
+    }
+
+    pub(super) async fn dispatch_observer_envelope(
+        &self,
+        envelope: xai_grok_hooks::event::HookEventEnvelope,
+    ) {
+        let event = envelope.hook_event_name;
         let Some(registry) = self.hook_registry.borrow().clone() else {
             return;
         };

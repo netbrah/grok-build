@@ -587,7 +587,11 @@ impl SessionActor {
             .set(chrono::Local::now().date_naive());
         self.prefix_carries_fallback_date
             .set(prefix_carries_fallback_date);
-        out
+        if self.startup_hints.stateless_child {
+            xai_grok_subagent_resolution::context::strip_worker_noise(&out)
+        } else {
+            out
+        }
     }
     fn gather_partitioned_rules(
         &self,

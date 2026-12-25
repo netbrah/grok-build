@@ -79,6 +79,8 @@ struct ShellModHost {
     mcp_pool: Option<crate::session::mcp_servers::SharedMcpPool>,
     workspace_ops: xai_grok_workspace::WorkspaceOps,
     cancellation: tokio_util::sync::CancellationToken,
+    inference_idle_timeout_secs: u64,
+    monitor: Mutex<Option<tokio_util::task::AbortOnDropHandle<()>>>,
 }
 
 struct StartedChildTemplate {
@@ -108,27 +110,31 @@ impl ModHost for ShellModHost {
                 worktree_path: t.worktree_path,
                 effective_model_id: t.effective_model_id,
                 definition_background: t.definition_background,
-                control: ShellChildRuntime::Mod(control),
+                control: ShellChildRuntime::Mod(control.clone()),
             };
             let promoted = self
                 .reporter
                 .started_with_ceiling(child, self.ceiling, self.is_wake)
                 .await;
-            if !promoted || !self.is_wake {
-                return promoted;
+            if !promoted {
+                return false;
             }
-            if !self.reporter.settle_deferred_start(true).await {
+            if self.is_wake && !self.reporter.settle_deferred_start(true).await {
                 let _ = self.reporter.settle_deferred_start(false).await;
                 self.start_artifacts.lock().forbid_terminal_persistence();
                 return false;
             }
-            if self
-                .start_artifacts
-                .lock()
-                .publish_at(PublicationBoundary::Started)
+            if self.is_wake
+                && self
+                    .start_artifacts
+                    .lock()
+                    .publish_at(PublicationBoundary::Started)
             {
                 self.completion_data.mark_spawned_notification_emitted();
             }
+            *self.monitor.lock() = self
+                .completion_data
+                .monitor_mod(control, self.inference_idle_timeout_secs);
             true
         })
     }
@@ -156,7 +162,18 @@ impl ModHost for ShellModHost {
         );
     }
 
+    fn on_work(&self) {
+        if let Some(worker) = self.completion_data.worker_lifecycle() {
+            worker.work();
+        }
+    }
+
+    fn on_idle(&self) {
+        self.completion_data.worker_idle();
+    }
+
     fn finalizing<'a>(&'a self) -> BorrowedSendFuture<'a, bool> {
+        self.completion_data.worker_draining();
         Box::pin(async move { self.reporter.finalizing().await })
     }
 
@@ -193,6 +210,40 @@ impl ModHost for ShellModHost {
             serde_json::to_value(out).map_err(|e| e.to_string())
         })
     }
+}
+
+pub(super) fn read_only(ceiling: SubagentInheritedCeiling) -> Option<bool> {
+    match (ceiling.permission_ceiling, ceiling.capability_mode) {
+        (Some(caps), _) if caps == PermissionCapabilities::plan_only() => Some(true),
+        (Some(caps), None | Some(SubagentCapabilityMode::All))
+            if caps == PermissionCapabilities::default_ask() =>
+        {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn allowed_tools(
+    ctx: &SubagentSpawnContext,
+    def: &AgentDefinition,
+    validated: &ValidatedMod,
+    ceiling: SubagentInheritedCeiling,
+) -> Vec<String> {
+    if !validated.config.capabilities.mcp_bridge || read_only(ceiling) != Some(false) {
+        return Vec::new();
+    }
+    let pool = resolve_inherited_mcp_pool(ctx.parent_mcp_pool.clone(), &def.mcp_inheritance);
+    bridged_tools(
+        pool.as_ref(),
+        ctx.parent_tool_definitions
+            .as_ref()
+            .map(|d| d.bundle.specs.as_slice()),
+        &validated.config.mcp_bridge.deny_servers,
+    )
+    .into_iter()
+    .map(|tool| tool.name)
+    .collect()
 }
 
 /// Spec §6.7: `<server>__<tool>` from the parent snapshot, restricted to inherited, non-denied servers.
@@ -266,24 +317,16 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
 
     // Protocol v1 carries one read_only bit. It cannot express a prompt ban
     // or a tool filter that permits only edits or only command execution.
-    let read_only = match (d.ceiling.permission_ceiling, d.ceiling.capability_mode) {
-        (Some(caps), _) if caps == PermissionCapabilities::plan_only() => true,
-        (Some(caps), None | Some(SubagentCapabilityMode::All))
-            if caps == PermissionCapabilities::default_ask() =>
-        {
-            false
-        }
-        _ => {
-            remove_unpromoted_worktree(&d).await;
-            return child_run_output(
-                failure_result(
-                    &d.request,
-                    "mod protocol cannot enforce this permission ceiling",
-                ),
-                d.completion_data,
-                None,
-            );
-        }
+    let Some(read_only) = read_only(d.ceiling) else {
+        remove_unpromoted_worktree(&d).await;
+        return child_run_output(
+            failure_result(
+                &d.request,
+                "mod protocol cannot enforce this permission ceiling",
+            ),
+            d.completion_data,
+            None,
+        );
     };
 
     // §5.4 step 3
@@ -318,17 +361,6 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
             .as_ref()
             .and_then(|n| n.message.as_ref())
     {
-        if msg.native.as_ref().is_some_and(|n| n.encrypted) {
-            remove_unpromoted_worktree(&d).await;
-            return child_run_output(
-                failure_result(
-                    &d.request,
-                    "encrypted native messages are not supported by mod subagents",
-                ),
-                d.completion_data,
-                None,
-            );
-        }
         prompt = format!("{prompt}\n\n{}", msg.body);
     }
 
@@ -509,6 +541,8 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
         mcp_pool: pool,
         workspace_ops: d.ctx.workspace_ops.clone(),
         cancellation: d.cancel_token.clone(),
+        inference_idle_timeout_secs: d.ctx.inference_idle_timeout_secs,
+        monitor: Mutex::new(None),
     });
     let outcome = xai_grok_mods::run_mod_child(
         ModRunInput {
@@ -531,11 +565,13 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
     )
     .await;
 
+    d.completion_data.worker_finished();
     if !outcome.promoted {
         remove_unpromoted_worktree(&d).await;
     }
     warnings.extend(outcome.warnings.iter().cloned());
     if outcome.admission_uncertain {
+        d.completion_data.state.lock().abandoned = true;
         warnings.push("active-message admission did not settle before finalize; a late message may be dropped".to_owned());
     }
 
@@ -545,6 +581,7 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
         output: Arc::from(outcome.final_text.as_str()),
         error: outcome.error.clone(),
         cancelled: outcome.cancelled,
+        indeterminate: false,
         subagent_id: d.request.id.clone(),
         child_session_id: d.request.id.clone(),
         tool_calls: outcome.tool_calls,
@@ -584,12 +621,12 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
     let terminal_persistence_allowed = start_artifacts.lock().terminal_persistence_allowed();
     if terminal_persistence_allowed {
         d.completion_data
-            .set_persisted_output_dir(persist_subagent_output(&meta_dir, &result));
-        persist_subagent_completion(&meta_dir, &result, &gcs_upload_ctx);
+            .defer_metadata(meta_dir.clone(), gcs_upload_ctx, &result);
     }
     d.completion_data.set_telemetry_tokens(result.tokens_used);
     let mut disposed = None;
     if outcome.promoted
+        && !outcome.admission_uncertain
         && terminal_persistence_allowed
         && d.ctx.resolve_subagent_worktree_snapshot_enabled()
         && let Some(wt) = d.worktree_path.as_deref()

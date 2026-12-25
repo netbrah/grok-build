@@ -62,7 +62,13 @@ pub(crate) use worktree_guard::{
 pub(crate) use xai_grok_tools::implementations::grok_build::task::coordinator::{
     ChildRunOutput, StartedChild,
 };
+mod admission;
+pub(crate) use admission::recover as recover_worker_receipts;
 mod attempt_store;
+mod lifecycle;
+mod stall_watchdog;
+mod teardown_guard;
+mod time_limit;
 pub(crate) mod wait_for;
 mod child_runtime;
 mod handle_request;
@@ -591,10 +597,19 @@ impl SubagentSpawnContext {
 struct ShellCompletionState {
     telemetry_tokens: u64,
     spawned_notification_emitted: bool,
-    persisted_output_dir: Option<PathBuf>,
+    lifecycle: Option<lifecycle::WorkerLifecycle>,
+    admission: Option<admission::Admitted>,
+    metadata: Option<(PathBuf, GcsUploadContext)>,
+    usage: Option<attempt_runner::ChildUsage>,
+    output_ref: Option<String>,
+    sealed: bool,
+    resumable: bool,
+    abandoned: bool,
 }
 #[derive(Clone, Default)]
 pub(crate) struct ShellCompletionData {
+    parent_store: Option<admission::ParentStore>,
+    event_tx: Option<mpsc::UnboundedSender<SubagentEvent>>,
     auto_wake_enabled: bool,
     parent_cmd_tx: Option<mpsc::UnboundedSender<SessionCommand>>,
     task_output_tool_name: String,
@@ -614,6 +629,8 @@ impl ShellCompletionData {
         turn_number: Option<u64>,
     ) -> Self {
         ShellCompletionData {
+            parent_store: None,
+            event_tx: Some(ctx.subagent_event_tx.clone()),
             auto_wake_enabled: ctx.auto_wake_enabled,
             parent_cmd_tx: ctx.parent_cmd_tx.clone(),
             task_output_tool_name: ctx.task_output_tool_name.clone(),
@@ -626,12 +643,16 @@ impl ShellCompletionData {
             state: Default::default(),
         }
     }
-    pub(crate) fn persisted_output_dir(&self) -> Option<PathBuf> {
-        self.state.lock().persisted_output_dir.clone()
+    fn defer_metadata(&self, dir: PathBuf, context: GcsUploadContext, _result: &SubagentResult) {
+        #[cfg(test)]
+        if self.parent_store.is_none() {
+            let _ = persist_subagent_output(&dir, _result);
+            persist_subagent_completion(&dir, _result, &context);
+            return;
+        }
+        self.state.lock().metadata = Some((dir, context));
     }
-    fn set_persisted_output_dir(&self, path: Option<PathBuf>) {
-        self.state.lock().persisted_output_dir = path;
-    }
+
     fn telemetry_tokens(&self) -> u64 {
         self.state.lock().telemetry_tokens
     }
@@ -1283,9 +1304,10 @@ fn select_native_fork_turns(
     }
     selected
 }
-/// Decide the live-fork context. Verbatim mirror (the cache-preserving path): keep the items BYTE-FOR-BYTE. It applies when the parent fits the fork's 80% guard and ends at a clean turn boundary.
-/// We deliberately do NOT run `fork_filter_chat` here. At planner spawn the conversation is between turns (the `/goal` user message is not yet pushed). (This is the ONLY path that filters; the verbatim path never does.)
-/// Input that is empty or only `System` item(s), before OR after filtering, inherited nothing, so it fails open to `New` rather than a hollow fork.
+fn fits_fork_window(items: &[ConversationItem], window: u64) -> bool {
+    xai_chat_state::estimate_conversation_tokens(items) <= window.saturating_mul(80) / 100
+}
+
 fn verbatim_or_normalize_fork(
     items: Vec<xai_grok_sampling_types::conversation::ConversationItem>,
     child_context_window: u64,
@@ -1303,10 +1325,7 @@ fn verbatim_or_normalize_fork(
             verbatim_fork: false,
         };
     }
-    let estimated_tokens = xai_chat_state::estimate_conversation_tokens(&items);
-    const SAFE_FORK_PERCENT: u64 = 80;
-    let threshold = child_context_window * SAFE_FORK_PERCENT / 100;
-    if estimated_tokens <= threshold && conversation_tail_is_complete(&items) {
+    if fits_fork_window(&items, child_context_window) && conversation_tail_is_complete(&items) {
         let prefix_len = items.len();
         return InitialContext {
             source: InitialContextSource::Forked,
@@ -1348,50 +1367,6 @@ fn verbatim_or_normalize_fork(
 fn fork_context_normalized(source: &InitialContextSource, verbatim_fork: bool) -> bool {
     matches!(source, InitialContextSource::Forked) && !verbatim_fork
 }
-/// Stamp `subagent_fork` / `forked` on the child summary (live path; disk copy already stamps).
-fn stamp_live_fork_session_metadata(
-    child_session_info: &SessionInfo,
-    parent_session_id: &str,
-    parent_prompt_id: Option<String>,
-    model_id: &str,
-    inherited_prefix_len: Option<usize>,
-    fork_context_source: &str,
-) {
-    let dir = match session::persistence::ensure_owner_only_session_dir(child_session_info) {
-        Ok(dir) => dir,
-        Err(e) => {
-            tracing::warn!(error = %e, "live fork: could not create child session dir for metadata stamp");
-            return;
-        }
-    };
-    let mut summary = match session::SessionTranscriptReader::open(&dir)
-        .and_then(|view| view.summary())
-        .or_else(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                session::persistence::Summary::new(child_session_info, acp::ModelId::new(model_id))
-            } else {
-                Err(error)
-            }
-        }) {
-        Ok(summary) => summary,
-        Err(error) => {
-            tracing::warn!(%error, "live fork: could not load or create child summary");
-            return;
-        }
-    };
-    summary.session_kind = Some("subagent_fork".to_string());
-    summary.source_workspace_dir = None;
-    summary.fork_context_source = Some(fork_context_source.to_string());
-    summary.parent_session_id = Some(parent_session_id.to_string());
-    summary.fork_parent_prompt_id = parent_prompt_id;
-    summary.inherited_prefix_len = inherited_prefix_len;
-    summary.forked_at = Some(chrono::Utc::now());
-    let storage = session::storage::jsonl::JsonlStorageAdapter::with_explicit_session_dir(dir);
-    if let Err(e) = storage.write_summary_sync(child_session_info, &summary) {
-        tracing::warn!(error = %e, "live fork: failed to write forked session summary");
-    }
-}
-
 /// Fraction of the child's context window budgeted for the cross-model fork
 /// digest (in tokens; converted to characters at ~4 chars/token).
 const DIGEST_BUDGET_PERCENT: u64 = 35;
@@ -1409,28 +1384,9 @@ const DIGEST_LLM_SOURCE_CAP_CHARS: usize = 240_000;
 async fn digest_fork_initial_context(
     request: &SubagentRequest,
     ctx: &SubagentSpawnContext,
-    child_session_info: &SessionInfo,
-    effective_model_id: &str,
     items: Vec<ConversationItem>,
-    child_context_window: u64,
-) -> InitialContext {
-    let fresh = |copy_error: String| InitialContext {
-        source: InitialContextSource::New,
-        copy_error: Some(copy_error),
-        prefix_len: None,
-        conversation: vec![],
-        force_compact: false,
-        verbatim_fork: false,
-    };
-    if !items
-        .iter()
-        .any(|i| !matches!(i, ConversationItem::System(_)))
-    {
-        return fresh("parent conversation unavailable".to_string());
-    }
-    let budget_chars = ((child_context_window * DIGEST_BUDGET_PERCENT / 100) as usize)
-        .saturating_mul(4)
-        .max(DIGEST_MIN_BUDGET_CHARS);
+    budget_chars: usize,
+) -> (InitialContext, Option<String>) {
     let plan =
         xai_grok_subagent_resolution::digest::plan_forked_context_digest(&items, budget_chars);
     let earlier_summary = if !plan.fits && plan.earlier_items > 0 {
@@ -1458,7 +1414,7 @@ async fn digest_fork_initial_context(
         llm_compacted = earlier_summary.is_some(),
         "Seeded cross-model forked child with context digest"
     );
-    InitialContext {
+    let context = InitialContext {
         source: InitialContextSource::Forked,
         copy_error: None,
         prefix_len: Some(2),
@@ -1468,7 +1424,8 @@ async fn digest_fork_initial_context(
         ],
         force_compact: false,
         verbatim_fork: false,
-    }
+    };
+    (context, earlier_summary)
 }
 /// One-shot LLM compaction of the digest's earlier portion, routed on the
 /// parent's own model and credentials (`ctx.sampling_config`). Fails open:
@@ -1525,9 +1482,165 @@ enum BootstrapInitialContext {
     /// Explicit resume_from failed: abort spawn (fail closed).
     ResumeAbort(String),
 }
-/// Phase 3: resume (fail-closed on copy error) > fork (live then disk, fail-open) > New.
-/// Unresolved non-empty resume is aborted by the caller before this runs.
-#[expect(clippy::too_many_arguments, reason = "keep the resume and fork inputs explicit")]
+use crate::session::storage::journal_v2::child::{self as child_journal, ForkRef, Projection};
+use xai_grok_subagent_resolution::fork::{ForkDirective, fork_crosses_model};
+
+fn digest_budget(window: u64) -> usize {
+    ((window.saturating_mul(DIGEST_BUDGET_PERCENT) / 100) as usize)
+        .saturating_mul(4)
+        .max(DIGEST_MIN_BUDGET_CHARS)
+}
+
+async fn requested_fork(
+    request: &SubagentRequest,
+    ctx: &SubagentSpawnContext,
+    child_config: &xai_grok_sampler::SamplerConfig,
+) -> ForkDirective {
+    if request.runtime_overrides.native_agent.is_some() {
+        let (mut parent, _) = read_parent_sampling_config(ctx).await;
+        parent.inherit_session_betas(&ctx.sampling_config);
+        ForkDirective::resolve(
+            request.context,
+            None,
+            &child_config.replay_affinity(&Default::default()),
+            &parent.replay_affinity(&Default::default()),
+        )
+    } else if request.fork_context {
+        ForkDirective::Verbatim
+    } else {
+        ForkDirective::None
+    }
+}
+
+/// Capture one durable branch before the intent. A same-session wake continues
+/// at its own local head. A resume fork always wins over a parent context fork.
+async fn prepare_fork(
+    request: &SubagentRequest,
+    resume_source: Option<&ResumeSourceData>,
+    ctx: &SubagentSpawnContext,
+    child_session_info: &SessionInfo,
+    child_config: &xai_grok_sampler::SamplerConfig,
+) -> std::io::Result<Option<ForkRef>> {
+    if let Some(source) = resume_source {
+        if source.child_session_id == child_session_info.id.0.as_ref() {
+            if source.child_cwd != child_session_info.cwd {
+                return Err(std::io::Error::other("wake source workspace changed"));
+            }
+            return Ok(None);
+        }
+        let dir = session::persistence::session_dir(&SessionInfo {
+            id: acp::SessionId::new(source.child_session_id.clone()),
+            cwd: source.child_cwd.clone(),
+        });
+        let (mut fork, items) = child_journal::pin(
+            &dir,
+            &source.child_session_id,
+            Some(&child_session_info.cwd),
+        )
+        .await?;
+        fork.boundary = clean_fork_prefix_len(&items);
+        return Ok(Some(fork));
+    }
+    let directive = requested_fork(request, ctx, child_config).await;
+    if directive == ForkDirective::None {
+        return Ok(None);
+    }
+    let Some(parent_info) = &ctx.parent_session_info else {
+        return Ok(None);
+    };
+    let dir = session::persistence::session_dir(parent_info);
+    let (mut fork, mut items) = child_journal::pin(&dir, &parent_info.id.0, None).await?;
+    let native = request.runtime_overrides.native_agent.as_ref();
+    let complete = conversation_tail_is_complete(&items);
+    let mut boundary = clean_fork_prefix_len(&items);
+    while boundary > 0 && matches!(items.get(boundary - 1), Some(ConversationItem::User(_))) {
+        items.truncate(boundary - 1);
+        boundary = clean_fork_prefix_len(&items);
+    }
+    items.truncate(boundary);
+    let has_system = usize::from(matches!(items.first(), Some(ConversationItem::System(_))));
+    let items = select_native_fork_turns(items, native.and_then(|n| n.fork_turns));
+    if !items
+        .iter()
+        .any(|i| !matches!(i, ConversationItem::System(_)))
+    {
+        return Ok(None);
+    }
+    fork.boundary = boundary;
+    if items.len() < boundary {
+        fork.start = boundary - items.len() + has_system;
+    }
+    let child = child_config.replay_affinity(&Default::default());
+    fork.projection = if directive == ForkDirective::Digest || fork_crosses_model(&items, &child) {
+        Projection::Digest {
+            budget_chars: digest_budget(child_config.context_window),
+        }
+    } else {
+        let selected = if complete && (native.is_some() || ctx.parent_chat_state.is_some()) {
+            verbatim_or_normalize_fork(items, child_config.context_window)
+        } else {
+            forked_initial_context(items)
+        };
+        if selected.source != InitialContextSource::Forked {
+            return Ok(None);
+        }
+        if selected.verbatim_fork {
+            Projection::Verbatim
+        } else {
+            Projection::Normalized
+        }
+    };
+    Ok(Some(fork))
+}
+
+fn fresh_context(copy_error: Option<String>) -> BootstrapInitialContext {
+    BootstrapInitialContext::Ready(InitialContext {
+        source: InitialContextSource::New,
+        copy_error,
+        prefix_len: None,
+        conversation: vec![],
+        force_compact: false,
+        verbatim_fork: false,
+    })
+}
+
+async fn init_fork_summary(
+    child: &SessionInfo,
+    dir: &Path,
+    model: &str,
+    prompt: Option<String>,
+    fork: &ForkRef,
+    initial: &InitialContext,
+    earlier: Option<String>,
+) -> std::io::Result<()> {
+    let mut summary = session::persistence::Summary::new(child, acp::ModelId::new(model))?;
+    let (kind, marker) = match fork.projection {
+        Projection::Resume { .. } => ("subagent_resume", "resumed"),
+        Projection::Verbatim => ("subagent_fork", "forked_verbatim"),
+        Projection::Normalized => ("subagent_fork", "forked_summarized"),
+        Projection::Digest { .. } => ("subagent_fork", "forked_digest"),
+    };
+    summary.session_kind = Some(kind.to_owned());
+    summary.source_workspace_dir = None;
+    summary.fork_context_source = Some(marker.to_owned());
+    summary.parent_session_id = Some(fork.source_session_id.clone());
+    summary.fork_parent_prompt_id = prompt;
+    summary.inherited_prefix_len = initial.prefix_len;
+    summary.forked_at = Some(chrono::Utc::now());
+    summary.num_chat_messages = initial.conversation.len();
+    summary.cwd_switch_bookkeeping_generation = initial
+        .conversation
+        .iter()
+        .filter_map(ConversationItem::working_directory_switch_generation)
+        .max()
+        .unwrap_or(0);
+    child_journal::init_fork(dir, summary, earlier).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep the resume and fork inputs explicit"
+)]
 #[tracing::instrument(skip_all)]
 async fn bootstrap_initial_context(
     request: &SubagentRequest,
@@ -1539,71 +1652,47 @@ async fn bootstrap_initial_context(
     child_config: &xai_grok_sampler::SamplerConfig,
     window: resume_window::ResumeWindowPolicy,
 ) -> BootstrapInitialContext {
-    let child = child_config.replay_affinity(&Default::default());
-    if request.fork_context && request.resume_from.is_some() {
-        tracing::info!(
-            subagent_id = %request.id,
-            resume_from = ?request.resume_from,
-            resume_resolved = resume_source.is_some(),
-            "resume_from and fork_context both set; resolved resume wins (fail-closed on copy error, never forks)"
-        );
-    }
+    let abort = |error: std::io::Error| {
+        BootstrapInitialContext::ResumeAbort(format!("Cannot load subagent context: {error}"))
+    };
     if let Some(source) = resume_source {
-        let source_session_info = SessionInfo {
-            id: acp::SessionId::new(source.child_session_id.clone()),
-            cwd: source.child_cwd.clone(),
-        };
-        let storage = crate::session::storage::jsonl::JsonlStorageAdapter::with_root(
-            crate::util::grok_home::grok_home(),
-        );
-        let copy_options = crate::session::storage::CopySessionOptions {
-            parent_session_id: Some(source.child_session_id.clone()),
-            new_model_id: Some(effective_model_id.to_string()),
-            session_kind: Some("subagent_resume".to_string()),
-            fork_context_source: Some("resumed".to_string()),
-            fork_parent_prompt_id: request.parent_prompt_id.clone(),
-            copy_plan_state: false,
-            copy_plan_mode_state: false,
-            copy_signals: false,
-            copy_usage: true,
-            copy_tool_state: true,
-            fork_filter: false,
-            ..Default::default()
-        };
-        use crate::session::storage::StorageAdapter as _;
-        let is_same_session = source.child_session_id == child_session_info.id.0.as_ref()
+        let same_session = source.child_session_id == child_session_info.id.0.as_ref()
             && source.child_cwd == child_session_info.cwd;
-        let copy_result = if is_same_session {
-            None
+        let (fork, conversation) = if same_session {
+            let dir = child_session_dir.to_owned();
+            let result = tokio::task::spawn_blocking(move || {
+                session::SessionTranscriptReader::open(&dir)?.chat_history()
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|result| result);
+            match result {
+                Ok(items) => (None, items),
+                Err(error) => return abort(error),
+            }
         } else {
-            match storage
-                .copy_session_data(&source_session_info, child_session_info, copy_options)
-                .await
-            {
-                Ok(result) => Some(result),
-                Err(e) => {
-                    return BootstrapInitialContext::ResumeAbort(format!(
-                        "Cannot resume from subagent '{}': failed to copy source session data: {e}",
-                        source.subagent_id,
-                    ));
+            let fork = match child_journal::fork(child_session_dir).await {
+                Ok(Some(fork))
+                    if fork.source_session_id == source.child_session_id
+                        && matches!(&fork.projection, Projection::Resume { target_cwd, .. }
+                        if target_cwd == &child_session_info.cwd) =>
+                {
+                    fork
                 }
+                Ok(_) => return abort(std::io::Error::other("resume lineage mismatch")),
+                Err(error) => return abort(error),
+            };
+            match fork.input(child_session_dir).await {
+                Ok(items) => (Some(fork), items),
+                Err(error) => return abort(error),
             }
         };
-        let conversation = match storage.load_chat_history_from_dir(child_session_dir) {
-            Ok(items) if !items.is_empty() => items,
-            Ok(_) => {
-                return BootstrapInitialContext::ResumeAbort(format!(
-                    "Cannot resume from subagent '{}': transcript is empty",
-                    source.subagent_id,
-                ));
-            }
-            Err(e) => {
-                return BootstrapInitialContext::ResumeAbort(format!(
-                    "Cannot resume from subagent '{}': failed to load transcript: {e}",
-                    source.subagent_id,
-                ));
-            }
-        };
+        if conversation.is_empty() {
+            return BootstrapInitialContext::ResumeAbort(format!(
+                "Cannot resume from subagent '{}': transcript is empty",
+                source.subagent_id,
+            ));
+        }
         let estimated_tokens = xai_chat_state::estimate_conversation_tokens(&conversation);
         let context_window = window.context_window;
         if !window.fits(estimated_tokens) {
@@ -1635,313 +1724,87 @@ async fn bootstrap_initial_context(
             resume_window::ResumeForceCompact::Arm => true,
             resume_window::ResumeForceCompact::NotNeeded => false,
         };
-        let (chat_messages, tool_state) = copy_result.as_ref().map_or(
-            (
-                conversation.len(),
-                child_session_dir.join("tool_state.json").is_file(),
-            ),
-            |result| (result.chat_messages_copied, result.tool_state_copied),
-        );
-        tracing::info!(
-            subagent_id = %request.id,
-            source_subagent = %source.subagent_id,
-            chat_messages,
-            tool_state,
-            estimated_tokens,
-            "Loaded source child session data for resume"
-        );
-        return BootstrapInitialContext::Ready(resume_initial_context(conversation, force_compact));
-    }
-    // v2 native spawn (item 9, MA-2, F7/G6): the fork directive comes from
-    // the resolved context request plus the child-vs-parent model
-    // comparison — same model keeps the raw verbatim copy, a different
-    // model gets the plaintext digest (raw items never cross). The v1
-    // `fork_context` path below is untouched.
-    if let Some(native) = request.runtime_overrides.native_agent.as_ref() {
-        let (mut parent, _) = read_parent_sampling_config(ctx).await;
-        // This comparison represents the active parent, including its negotiated
-        // betas and local account scopes. The child negotiates independently.
-        parent.inherit_session_betas(&ctx.sampling_config);
-        let directive = xai_grok_subagent_resolution::fork::ForkDirective::resolve(
-            request.context,
-            None,
-            &child,
-            &parent.replay_affinity(&Default::default()),
-        );
-        if matches!(
-            directive,
-            xai_grok_subagent_resolution::fork::ForkDirective::None
-        ) {
-            return BootstrapInitialContext::Ready(InitialContext {
-                source: InitialContextSource::New,
-                copy_error: None,
-                prefix_len: None,
-                conversation: vec![],
-                force_compact: false,
-                verbatim_fork: false,
-            });
-        }
-        let live_items = match ctx.parent_chat_state.as_ref() {
-            Some(chat_state) => {
-                let items = chat_state.get_conversation().await;
-                if items.is_empty() { None } else { Some(items) }
-            }
-            None => None,
-        };
-        let items = match live_items {
-            Some(items) => items,
-            // Live state gone (spawn from a rehydrated session): fall back
-            // to the parent's persisted history (source parity,
-            // open-grok@240c99c9 mod.rs).
-            None => match ctx.parent_session_info.as_ref() {
-                Some(parent_info) => {
-                    let storage = crate::session::storage::jsonl::JsonlStorageAdapter::with_root(
-                        crate::util::grok_home::grok_home(),
-                    );
-                    storage
-                        .load_chat_history_from_dir(&crate::session::persistence::session_dir(
-                            parent_info,
-                        ))
-                        .unwrap_or_default()
-                }
-                None => {
-                    return BootstrapInitialContext::Ready(InitialContext {
-                        source: InitialContextSource::New,
-                        copy_error: None,
-                        prefix_len: None,
-                        conversation: vec![],
-                        force_compact: false,
-                        verbatim_fork: false,
-                    });
-                }
-            },
-        };
-        let items = select_native_fork_turns(items, native.fork_turns);
-        if directive == xai_grok_subagent_resolution::fork::ForkDirective::Digest
-            || xai_grok_subagent_resolution::fork::fork_crosses_model(&items, &child)
-        {
-            let ctx_out = digest_fork_initial_context(
-                request,
-                ctx,
+        let initial = resume_initial_context(conversation, force_compact);
+        if let Some(fork) = fork
+            && let Err(error) = init_fork_summary(
                 child_session_info,
+                child_session_dir,
                 effective_model_id,
-                items,
-                window.context_window,
+                request.parent_prompt_id.clone(),
+                &fork,
+                &initial,
+                None,
             )
-            .await;
-            tracing::info!(
-                subagent_id = %request.id,
-                subagent_type = %request.subagent_type,
-                loaded_items = ctx_out.conversation.len(),
-                "Native v2 fork resolved to a cross-model digest"
-            );
-            if matches!(ctx_out.source, InitialContextSource::Forked) {
-                stamp_live_fork_session_metadata(
-                    child_session_info,
-                    &ctx.parent_session_id,
-                    request.parent_prompt_id.clone(),
-                    effective_model_id,
-                    Some(2),
-                    "forked_digest",
-                );
-            }
-            return BootstrapInitialContext::Ready(ctx_out);
-        }
-        let ctx_out = verbatim_or_normalize_fork(items, window.context_window);
-        tracing::info!(
-            subagent_id = %request.id,
-            subagent_type = %request.subagent_type,
-            loaded_items = ctx_out.conversation.len(),
-            verbatim = ctx_out.verbatim_fork,
-            "Native v2 fork resolved to a same-model copy"
-        );
-        if matches!(ctx_out.source, InitialContextSource::Forked) {
-            let marker = if ctx_out.verbatim_fork {
-                "forked_verbatim"
-            } else {
-                "forked_summarized"
-            };
-            stamp_live_fork_session_metadata(
-                child_session_info,
-                &ctx.parent_session_id,
-                request.parent_prompt_id.clone(),
-                effective_model_id,
-                ctx_out.prefix_len,
-                marker,
-            );
-        }
-        return BootstrapInitialContext::Ready(ctx_out);
-    }
-    if !request.fork_context {
-        return BootstrapInitialContext::Ready(InitialContext {
-            source: InitialContextSource::New,
-            copy_error: None,
-            prefix_len: None,
-            conversation: vec![],
-            force_compact: false,
-            verbatim_fork: false,
-        });
-    }
-    let live_items = match ctx.parent_chat_state.as_ref() {
-        Some(chat_state) => {
-            let items = chat_state.get_conversation().await;
-            if items.is_empty() { None } else { Some(items) }
-        }
-        None => None,
-    };
-    if let Some(items) = live_items {
-        let directive = xai_grok_subagent_resolution::fork::fork_directive_for_items(
-            &items,
-            &child,
-        );
-        let ctx_out = match directive {
-            xai_grok_subagent_resolution::fork::ForkDirective::Digest => {
-                digest_fork_initial_context(
-                    request,
-                    ctx,
-                    child_session_info,
-                    effective_model_id,
-                    items,
-                    window.context_window,
-                )
-                .await
-            }
-            _ => verbatim_or_normalize_fork(items, window.context_window),
-        };
-        tracing::info!(
-            subagent_id = %request.id,
-            subagent_type = %request.subagent_type,
-            directive = ?directive,
-            loaded_items = ctx_out.conversation.len(),
-            source = ?ctx_out.source,
-            verbatim = ctx_out.verbatim_fork,
-            "Forked context from live parent_chat_state"
-        );
-        if matches!(ctx_out.source, InitialContextSource::Forked) {
-            let marker = if directive == xai_grok_subagent_resolution::fork::ForkDirective::Digest {
-                "forked_digest"
-            } else if ctx_out.verbatim_fork {
-                "forked_verbatim"
-            } else {
-                "forked_summarized"
-            };
-            stamp_live_fork_session_metadata(
-                child_session_info,
-                &ctx.parent_session_id,
-                request.parent_prompt_id.clone(),
-                effective_model_id,
-                ctx_out.prefix_len,
-                marker,
-            );
-        }
-        return BootstrapInitialContext::Ready(ctx_out);
-    }
-    if let Some(ref parent_info) = ctx.parent_session_info {
-        let storage = crate::session::storage::jsonl::JsonlStorageAdapter::with_root(
-            crate::util::grok_home::grok_home(),
-        );
-        let copy_options = crate::session::storage::CopySessionOptions {
-            parent_session_id: Some(ctx.parent_session_id.clone()),
-            new_model_id: Some(effective_model_id.to_string()),
-            session_kind: Some("subagent_fork".to_string()),
-            fork_context_source: Some("forked".to_string()),
-            fork_parent_prompt_id: request.parent_prompt_id.clone(),
-            copy_plan_state: false,
-            copy_plan_mode_state: false,
-            copy_signals: false,
-            copy_usage: false,
-            copy_tool_state: false,
-            fork_filter: true,
-            ..Default::default()
-        };
-        use crate::session::storage::StorageAdapter as _;
-        return match storage
-            .copy_session_data(parent_info, child_session_info, copy_options)
             .await
         {
-            Ok(result) => {
-                tracing::info!(
-                    subagent_id = %request.id,
-                    subagent_type = %request.subagent_type,
-                    chat_messages = result.chat_messages_copied,
-                    tool_state = result.tool_state_copied,
-                    "Fork-copied parent session data into child (disk fallback)"
-                );
-                let items = storage
-                    .load_chat_history_from_dir(child_session_dir)
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(
-                            error = %e,
-                            "Failed to load forked chat history, starting with empty context"
-                        );
-                        vec![]
-                    });
-                let directive = xai_grok_subagent_resolution::fork::fork_directive_for_items(
-                    &items,
-                    &child,
-                );
-                let ctx_out = match directive {
-                    xai_grok_subagent_resolution::fork::ForkDirective::Digest => {
-                        digest_fork_initial_context(
-                            request,
-                            ctx,
-                            child_session_info,
-                            effective_model_id,
-                            items,
-                            window.context_window,
-                        )
-                        .await
-                    }
-                    _ => forked_initial_context(items),
-                };
-                if directive == xai_grok_subagent_resolution::fork::ForkDirective::Digest
-                    && matches!(ctx_out.source, InitialContextSource::Forked)
-                {
-                    // The disk copy stamped "forked"; correct the marker so the
-                    // digest fork is distinguishable in the child summary.
-                    stamp_live_fork_session_metadata(
-                        child_session_info,
-                        &ctx.parent_session_id,
-                        request.parent_prompt_id.clone(),
-                        effective_model_id,
-                        Some(2),
-                        "forked_digest",
-                    );
-                }
-                BootstrapInitialContext::Ready(ctx_out)
-            }
-            Err(e) => {
-                let err_msg = format!("{e}");
-                tracing::warn!(
-                    subagent_id = %request.id,
-                    subagent_type = %request.subagent_type,
-                    error = %e,
-                    "Failed to fork-copy parent session, falling back to fresh"
-                );
-                BootstrapInitialContext::Ready(InitialContext {
-                    source: InitialContextSource::New,
-                    copy_error: Some(err_msg),
-                    prefix_len: None,
-                    conversation: vec![],
-                    force_compact: false,
-                    verbatim_fork: false,
-                })
-            }
-        };
+            return abort(error);
+        }
+        return BootstrapInitialContext::Ready(initial);
     }
-    tracing::warn!(
-        subagent_id = %request.id,
-        subagent_type = %request.subagent_type,
-        "fork_context=true but no live parent conversation or parent_session_info; falling back to fresh"
-    );
-    BootstrapInitialContext::Ready(InitialContext {
-        source: InitialContextSource::New,
-        copy_error: Some("parent conversation unavailable".to_string()),
-        prefix_len: None,
-        conversation: vec![],
-        force_compact: false,
-        verbatim_fork: false,
-    })
+    let requested = match &request.runtime_overrides.native_agent {
+        Some(_) => request.context.resolve(None) == xai_tool_types::SubagentContextMode::Fork,
+        None => request.fork_context,
+    };
+    if !requested {
+        return fresh_context(None);
+    }
+    let fork = match child_journal::fork(child_session_dir).await {
+        Ok(Some(fork)) => fork,
+        Ok(None) => return fresh_context(Some("parent conversation unavailable".to_owned())),
+        Err(error) => return abort(error),
+    };
+    let items = match fork.input(child_session_dir).await {
+        Ok(items) => items,
+        Err(error) => return abort(error),
+    };
+    if ctx
+        .parent_session_info
+        .as_ref()
+        .is_none_or(|info| info.id.0.as_ref() != fork.source_session_id)
+        || (!matches!(fork.projection, Projection::Digest { .. })
+            && fork_crosses_model(&items, &child_config.replay_affinity(&Default::default())))
+    {
+        return abort(std::io::Error::other(
+            "fork source or replay binding changed",
+        ));
+    }
+    let (initial, earlier) = match fork.projection {
+        Projection::Resume { .. } => {
+            return abort(std::io::Error::other("unexpected resume lineage"));
+        }
+        Projection::Verbatim => {
+            let len = items.len();
+            (
+                InitialContext {
+                    source: InitialContextSource::Forked,
+                    copy_error: None,
+                    prefix_len: Some(len),
+                    conversation: items,
+                    force_compact: false,
+                    verbatim_fork: true,
+                },
+                None,
+            )
+        }
+        Projection::Normalized => (forked_initial_context(items), None),
+        Projection::Digest { budget_chars } => {
+            digest_fork_initial_context(request, ctx, items, budget_chars).await
+        }
+    };
+    if let Err(error) = init_fork_summary(
+        child_session_info,
+        child_session_dir,
+        effective_model_id,
+        request.parent_prompt_id.clone(),
+        &fork,
+        &initial,
+        earlier,
+    )
+    .await
+    {
+        return abort(error);
+    }
+    BootstrapInitialContext::Ready(initial)
 }
 /// Resolve the effective working directory for a child session.
 /// Precedence: worktree path > `override_cwd` (non-empty) > parent cwd.
@@ -1990,6 +1853,7 @@ fn durable_resume_meta_for(
     parent_session_id: &str,
     parent_cwd: &Path,
 ) -> Option<SubagentMeta> {
+    if !is_safe_task_id(id) { return None; }
     let parent_info = SessionInfo {
         id: acp::SessionId::new(parent_session_id),
         cwd: parent_cwd.to_string_lossy().into_owned(),
@@ -2435,6 +2299,7 @@ fn setup_failure_output(
             subagent_meta_dir,
             0,
             gcs_ctx,
+            &completion_data,
         )
     } else {
         failure_result(request, error)
@@ -2448,12 +2313,13 @@ fn fail_subagent(
     subagent_meta_dir: &Path,
     duration_ms: u64,
     gcs_ctx: &GcsUploadContext,
+    completion_data: &ShellCompletionData,
 ) -> SubagentResult {
     let result = SubagentResult {
         duration_ms,
         ..SubagentResult::failed(subagent_id, &*child_session_id.0, error)
     };
-    persist_subagent_completion(subagent_meta_dir, &result, gcs_ctx);
+    completion_data.defer_metadata(subagent_meta_dir.to_owned(), gcs_ctx.clone(), &result);
     result
 }
 /// Why an unpromoted child is being torn down.
@@ -2497,6 +2363,7 @@ async fn cancel_pending_shell_child(
     thread_exit_timeout: std::time::Duration,
     disposition: UnpromotedChildDisposition,
     may_persist_terminal: bool,
+    completion_data: &ShellCompletionData,
 ) -> SubagentResult {
     prompt_turn_receipt::cancel_shell_child_turn(child_cmd_tx);
     let _ = child_cmd_tx.send(SessionCommand::Shutdown(
@@ -2505,16 +2372,17 @@ async fn cancel_pending_shell_child(
     let thread_exited = await_session_thread_exit(&child_thread, thread_exit_timeout).await;
     let fate = UnpromotedResourceFate::from_thread_exit(thread_exited);
     let result = disposition.result(subagent_id, child_session_id.0.as_ref(), duration_ms);
-    if may_persist_terminal {
-        persist_subagent_completion(subagent_meta_dir, &result, gcs_ctx);
-    }
     if !fate.should_release() {
         tracing::warn!(
             subagent_id,
             child_session_id = %child_session_id.0,
             "unpromoted child actor did not exit before the teardown bound; preserving worktree and workspace binding"
         );
-        return result;
+        completion_data.state.lock().abandoned = true;
+        return SubagentResult::indeterminate(subagent_id, child_session_id.0.as_ref(), "Worker exit was not confirmed");
+    }
+    if may_persist_terminal {
+        completion_data.defer_metadata(subagent_meta_dir.to_owned(), gcs_ctx.clone(), &result);
     }
     workspace_ops.end_local_session(child_session_id.0.as_ref());
     if worktree_freshly_created
@@ -2847,13 +2715,16 @@ pub(super) fn write_subagent_meta(dir: &Path, meta: &SubagentMeta) -> bool {
     }
     true
 }
+#[cfg(test)]
 /// Borrowed output schema so persistence does not copy the text.
 #[derive(serde::Serialize)]
 struct SubagentOutputFileRef<'a> {
     schema_version: u32,
     output: &'a str,
 }
+#[cfg(test)]
 const SUBAGENT_OUTPUT_SCHEMA_VERSION: u32 = 1;
+#[cfg(test)]
 fn write_subagent_output(dir: &Path, output: &str) -> bool {
     let file = SubagentOutputFileRef {
         schema_version: SUBAGENT_OUTPUT_SCHEMA_VERSION,
@@ -2872,6 +2743,7 @@ fn write_subagent_output(dir: &Path, output: &str) -> bool {
     }
     true
 }
+#[cfg(test)]
 pub(crate) fn read_subagent_output(dir: &Path) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct OutputFile {
@@ -2920,6 +2792,7 @@ fn update_subagent_meta_snapshot_ref(dir: &Path, snapshot_ref: &str, status: &st
     meta.status = status.to_string();
     write_subagent_meta(dir, &meta)
 }
+#[cfg(test)]
 #[must_use]
 fn persist_subagent_output(dir: &Path, result: &SubagentResult) -> Option<PathBuf> {
     (result.success && !result.output.is_empty() && write_subagent_output(dir, &result.output))
@@ -3277,6 +3150,7 @@ mod pair_capture_tests {
             let handle = xai_chat_state::ChatStateActor::spawn(vec![], config, Box::new(persistence), events, tokio_util::sync::CancellationToken::new());
             let mut a = handle.capture_transport_binding().await.unwrap();
             a.config.model = "inherit-a".into(); a.config.base_url = "https://inherit-a.example/v1".into(); a.config.api_backend = xai_grok_sampling_types::ApiBackend::Responses; a.credentials.api_key = Some("inherit-a-key".into());
+            a.credentials.auth_type = xai_chat_state::AuthType::ApiKey;
             handle.install_transport_binding(a.clone()).await.unwrap();
             let mut b = a.clone(); b.config.model = "inherit-b".into(); b.config.base_url = "https://inherit-b.example/v1".into(); b.config.api_backend = xai_grok_sampling_types::ApiBackend::Messages; b.credentials.api_key = Some("inherit-b-key".into());
             let mut ctx = crate::test_support::lsp_runtime::ctx_with_toggle(Default::default());

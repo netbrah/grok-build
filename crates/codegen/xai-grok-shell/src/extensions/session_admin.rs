@@ -466,7 +466,9 @@ async fn handle_session_delete(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtR
 
     // Always drain: even a non-resident session can still have coordinator children finishing after an earlier fire-and-forget TeardownSession
     // That happens on e.g. idle unload. hard_stop / kill_all no-op when not resident.
-    agent.teardown_live_session_before_delete(&session_id).await;
+    if !agent.teardown_live_session_before_delete(&session_id).await {
+        return Err(acp::Error::internal_error().data("Session teardown pending. History preserved."));
+    }
 
     // Shared delete: remote-first, then local disk and FTS eviction
     // Mirrored by the `grok sessions delete <id>` CLI path.
