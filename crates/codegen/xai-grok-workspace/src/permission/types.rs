@@ -157,6 +157,19 @@ impl HookAsk {
     }
 }
 
+/// `_meta` key stamping non-empty subagent attribution on `RequestPermissionRequest`.
+pub const SUBAGENT_ATTRIBUTION_META_KEY: &str = "x.ai/subagent";
+
+/// Attribution metadata carried from a subagent child through `PermissionManager` into the
+/// parent-keyed permission prompt so clients can identify which child triggered the dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentAttribution {
+    pub session_id: String,
+    pub subagent_type: String,
+    pub subagent_description: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct PermissionRequest {
     pub access: AccessKind,
@@ -166,6 +179,9 @@ pub struct PermissionRequest {
     pub subagent_type: Option<String>,
     pub subagent_description: Option<String>,
     pub hook_ask: Option<HookAsk>,
+    /// Optional per-request capability ceiling (used by subagent handles sharing a parent
+    /// `PermissionManager` so parent yolo/auto/edit-allow never widen child authority).
+    pub capability_ceiling: Option<PermissionCapabilities>,
 }
 
 impl PermissionRequest {
@@ -178,6 +194,7 @@ impl PermissionRequest {
             subagent_type: None,
             subagent_description: None,
             hook_ask: None,
+            capability_ceiling: None,
         }
     }
 }

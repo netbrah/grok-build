@@ -539,12 +539,14 @@ impl AcpPrompter {
     }
 
     /// Request `_meta`: the bash selection scope or the protected-edit description (never both).
-    /// The hook ask is merged in when one forced this prompt, so a client that writes its own title still sees it.
+    /// The hook ask and subagent attribution are merged in when present so clients always see
+    /// which hook or subagent triggered the prompt.
     fn permission_request_meta(
         &self,
         access: &AccessKind,
         protected_edit: Option<crate::permission::ProtectedEditReason>,
         hook_ask: Option<&HookAsk>,
+        subagent: Option<&crate::permission::types::SubagentAttribution>,
     ) -> Option<acp::Meta> {
         let mut meta = self
             .bash_selection_meta(access)
@@ -552,6 +554,12 @@ impl AcpPrompter {
             .unwrap_or_default();
         if let Some(value) = hook_ask.and_then(|ask| serde_json::to_value(ask).ok()) {
             meta.insert(HOOK_ASK_META_KEY.to_owned(), value);
+        }
+        if let Some(value) = subagent.and_then(|attr| serde_json::to_value(attr).ok()) {
+            meta.insert(
+                crate::permission::types::SUBAGENT_ATTRIBUTION_META_KEY.to_owned(),
+                value,
+            );
         }
         (!meta.is_empty()).then_some(meta)
     }
@@ -733,12 +741,14 @@ impl AcpPrompter {
 
     /// Prompt the user.
     /// `hook_ask` is set when a `PreToolUse` hook forced this prompt; it is prepended to the request title so the user sees which hook asked and why.
+    /// `subagent` stamps non-empty subagent attribution into request `_meta` when a child session triggered the prompt.
     pub async fn request(
         &self,
         access: &AccessKind,
         tool_call_update: &acp::ToolCallUpdate,
         protected_edit: Option<crate::permission::ProtectedEditReason>,
         hook_ask: Option<&HookAsk>,
+        subagent: Option<&crate::permission::types::SubagentAttribution>,
     ) -> PromptOutcome {
         let tool_name = tool_name_for_access(access);
         // events.jsonl: `PermissionRequested` at prompt-start
@@ -777,6 +787,7 @@ impl AcpPrompter {
                     access,
                     protected_edit,
                     hook_ask,
+                    subagent,
                 ));
                 match self.gateway.request_permission(req).await {
                     Ok(resp) => match resp.outcome {
@@ -1077,7 +1088,7 @@ mod tests {
         let access = AccessKind::Edit("a.rs".to_owned());
 
         let meta = prompter
-            .permission_request_meta(&access, /*protected_edit=*/ None, Some(&ask))
+            .permission_request_meta(&access, /*protected_edit=*/ None, Some(&ask), None)
             .expect("a hook ask always produces meta");
         assert_eq!(
             serde_json::Value::Object(meta),
@@ -1090,6 +1101,7 @@ mod tests {
                 &access,
                 Some(crate::permission::ProtectedEditReason::Sensitive),
                 Some(&ask),
+                None,
             )
             .expect("an ask plus a protected edit always produces meta");
         assert_eq!(
@@ -1103,10 +1115,11 @@ mod tests {
         assert!(
             prompter
                 .permission_request_meta(
-                    &access, /*protected_edit=*/ None, /*hook_ask=*/ None
+                    &access, /*protected_edit=*/ None, /*hook_ask=*/ None,
+                    /*subagent=*/ None,
                 )
                 .is_none(),
-            "no ask and no protected edit leaves the meta absent"
+            "no ask, no protected edit, and no subagent leaves the meta absent"
         );
 
         let untitled = acp::ToolCallUpdate::new(
@@ -2106,6 +2119,7 @@ mod tests {
                 &tool_call_update,
                 /*protected_edit=*/ None,
                 /*hook_ask=*/ None,
+                /*subagent=*/ None,
             )
             .await;
         assert!(
@@ -2176,8 +2190,38 @@ mod tests {
                 &tool_call_update,
                 /*protected_edit=*/ None,
                 /*hook_ask=*/ None,
+                /*subagent=*/ None,
             )
             .await;
         assert!(matches!(outcome, PromptOutcome::Error(_)));
+    }
+
+    #[test]
+    fn subagent_attribution_is_stamped_into_permission_request_meta() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let prompter = AcpPrompter::new(
+            acp::SessionId::new(Arc::from("parent-sess")),
+            GatewaySender::new(tx),
+            ClientType::GrokPager,
+        );
+        let access = AccessKind::Read(Some("/tmp/mcp_input.json".to_owned()));
+        let attr = crate::permission::types::SubagentAttribution {
+            session_id: "child-sess-1".to_owned(),
+            subagent_type: "general-purpose".to_owned(),
+            subagent_description: "Inspect MCP payload".to_owned(),
+        };
+        let meta = prompter
+            .permission_request_meta(&access, None, None, Some(&attr))
+            .expect("subagent attribution produces request meta");
+        assert_eq!(
+            serde_json::Value::Object(meta),
+            serde_json::json!({
+                "x.ai/subagent": {
+                    "sessionId": "child-sess-1",
+                    "subagentType": "general-purpose",
+                    "subagentDescription": "Inspect MCP payload",
+                }
+            })
+        );
     }
 }

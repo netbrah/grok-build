@@ -494,23 +494,20 @@ pub(super) async fn run_session(
             None,
         )
     };
-    let _elicitation_coordinator = if !session.startup_hints.is_subagent {
+    // Wire the MCP elicitation coordinator for both root sessions and subagents (which route
+    // child-owned MCP elicitations to the parent via `pending_interaction_target`).
+    let _elicitation_coordinator = {
         let elicit_inbox = xai_grok_mcp::elicitation::ElicitationInbox::new();
         {
             let mut mcp_state = session.mcp_state.lock().await;
             mcp_state.set_elicitation_tx(Some(elicit_inbox.clone()));
         }
-        Some(
-            crate::session::mcp_elicitation::spawn_elicitation_coordinator(
-                elicit_inbox,
-                session.notifications.gateway.clone(),
-                session.session_info.id.clone(),
-                session.pending_interactions.clone(),
-                std::rc::Rc::clone(&session.attach_non_interactive),
-            ),
+        crate::session::mcp_elicitation::spawn_elicitation_coordinator(
+            elicit_inbox,
+            session.notifications.gateway.clone(),
+            session.pending_interaction_target(),
+            std::rc::Rc::clone(&session.attach_non_interactive),
         )
-    } else {
-        None
     };
     if !session.startup_hints.is_subagent {
         let (event_tx, event_rx) =

@@ -678,6 +678,26 @@ pub struct StartupHints {
     /// It matches the `SubagentStart`/`SubagentStop` events the parent emits, which also key off the task type, not the resolved agent name.
     #[serde(default)]
     pub subagent_type: Option<String>,
+    /// Short human-readable task description for a subagent child, threaded into permission prompts
+    /// and telemetry so clients can attribute child prompts cleanly.
+    #[serde(default)]
+    pub subagent_description: Option<String>,
+    /// Effective capability ceiling intersected from parent live capabilities and child definition
+    /// before spawn. Applied to the child's inherited `PermissionHandle` and `PlanModeTracker`.
+    #[serde(skip)]
+    pub permission_ceiling: Option<xai_grok_workspace::permission::types::PermissionCapabilities>,
+    /// Parent session's pending-interaction map when this session is a subagent child, so every
+    /// reverse-request dialog (`Permission`, `Question`, `PlanApproval`, `McpElicitation`) registers
+    /// on the parent under a collision-free child-correlated key.
+    #[serde(skip)]
+    pub parent_pending_interactions: Option<crate::session::pending_interaction::PendingInteractions>,
+    /// Parent session id used to route child reverse-request dialogs (`AcpPrompter` and `ExtRequest`),
+    /// ensuring `PendingInteractionGuard` and dialog RPCs always share ONE session id.
+    #[serde(skip)]
+    pub interaction_routing_session_id: Option<agent_client_protocol::SessionId>,
+    /// Per-session monotonic call-instance counter for parent-keyed child interaction correlation.
+    #[serde(skip)]
+    pub interaction_call_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Set on a fork spawn so `install_system_prompt` does NOT overwrite the inherited System at `conversation[0]`.
     /// The verbatim parent copy already holds the parent's System, and overwriting it would bust the cache prefix.
     #[serde(default)]

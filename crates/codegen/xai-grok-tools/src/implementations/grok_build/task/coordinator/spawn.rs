@@ -216,6 +216,21 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             let spawner_depth = spawner.request.runtime_overrides.spawn_depth.unwrap_or(1);
             request.runtime_overrides.spawn_depth = Some(spawner_depth.saturating_add(1));
         }
+        // T13: Intersect capability_mode and permission_ceiling from the immediate spawner so
+        // nested spawns reparented to root can never escape their spawner's ceiling.
+        request.runtime_overrides.capability_mode =
+            super::super::types::intersect_capability_modes(
+                request.runtime_overrides.capability_mode,
+                spawner.request.runtime_overrides.capability_mode,
+            );
+        request.runtime_overrides.permission_ceiling = match (
+            request.runtime_overrides.permission_ceiling,
+            spawner.request.runtime_overrides.permission_ceiling,
+        ) {
+            (Some(a), Some(b)) => Some(a.intersect(b)),
+            (Some(c), None) | (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
         Ok(Some(NestedSpawner {
             child_id: spawner.request.id.clone(),
             session_id: spawner_session_id,

@@ -178,25 +178,66 @@ fn laziness_detector_include_reasoning_serde_states() {
 }
 #[test]
 fn subagent_permission_mode_precedence() {
-    let own = PermissionMode::Plan;
-    let cases = [
+    // Child Plan is NEVER widened by parent BypassPermissions, AcceptEdits, or Auto.
+    let plan_cases = [
+        (PermissionMode::BypassPermissions, PermissionMode::Plan),
+        (PermissionMode::AcceptEdits, PermissionMode::Plan),
+        (PermissionMode::Auto, PermissionMode::Plan),
+        (PermissionMode::Default, PermissionMode::Plan),
+        (PermissionMode::DontAsk, PermissionMode::Plan),
+        (PermissionMode::Plan, PermissionMode::Plan),
+    ];
+    for (parent, expected) in plan_cases {
+        assert_eq!(
+            resolve_subagent_permission_mode(PermissionMode::Plan, &parent),
+            expected,
+            "own=Plan parent={parent:?}"
+        );
+    }
+
+    // Child DontAsk is NEVER widened by parent BypassPermissions, AcceptEdits, or Auto.
+    for parent in [
+        PermissionMode::BypassPermissions,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Auto,
+        PermissionMode::Default,
+        PermissionMode::DontAsk,
+    ] {
+        assert_eq!(
+            resolve_subagent_permission_mode(PermissionMode::DontAsk, &parent),
+            PermissionMode::DontAsk,
+            "own=DontAsk parent={parent:?}"
+        );
+    }
+
+    // Child BypassPermissions under a stricter parent NEVER widens via OR.
+    for (parent, expected) in [
+        (PermissionMode::Default, PermissionMode::Default),
+        (PermissionMode::AcceptEdits, PermissionMode::AcceptEdits),
+        (PermissionMode::Auto, PermissionMode::Auto),
+        (PermissionMode::DontAsk, PermissionMode::DontAsk),
+        (PermissionMode::Plan, PermissionMode::Plan),
         (
             PermissionMode::BypassPermissions,
             PermissionMode::BypassPermissions,
         ),
-        (PermissionMode::AcceptEdits, PermissionMode::AcceptEdits),
-        (PermissionMode::Auto, PermissionMode::Auto),
-        (PermissionMode::Default, own.clone()),
-        (PermissionMode::DontAsk, own.clone()),
-        (PermissionMode::Plan, own.clone()),
-    ];
-    for (parent, expected) in cases {
+    ] {
         assert_eq!(
-            resolve_subagent_permission_mode(own.clone(), &parent),
+            resolve_subagent_permission_mode(PermissionMode::BypassPermissions, &parent),
             expected,
-            "parent={parent:?}"
+            "own=BypassPermissions parent={parent:?}"
         );
     }
+
+    // Incomparable Auto ∩ AcceptEdits intersects to Default (neither auto classifier nor edit auto-approve).
+    assert_eq!(
+        resolve_subagent_permission_mode(PermissionMode::AcceptEdits, &PermissionMode::Auto),
+        PermissionMode::Default
+    );
+    assert_eq!(
+        resolve_subagent_permission_mode(PermissionMode::Auto, &PermissionMode::AcceptEdits),
+        PermissionMode::Default
+    );
 }
 #[test]
 fn inject_url_derived_headers_adds_proxy_headers_for_cli_chat_proxy_url() {
@@ -2303,7 +2344,6 @@ fn config_override_applies_show_model_fingerprint() {
         "Some(false) override should disable show_model_fingerprint over a true base"
     );
 }
-#[test]
 
 #[test]
 fn config_override_applies_normalize_content_types() {

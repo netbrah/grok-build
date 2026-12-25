@@ -1574,32 +1574,68 @@ pub(crate) async fn run_shell_child(
     let agent_name_for_memory = definition.name.clone();
     let is_plugin_agent = definition.plugin_name.is_some();
     let yolo_policy_block = xai_grok_workspace::permission::resolution::yolo_disabled_by_policy();
-    let mut agent_permission_mode = resolve_subagent_permission_mode(
-        definition.permission_mode.clone(),
-        is_plugin_agent,
-        yolo_policy_block,
-    );
+    // T13: Compute explicit parent ∩ spawner_ceiling ∩ child capability intersection BEFORE spawn.
+    // Neither parent overrides nor child frontmatter may widen authority (never OR bypass), and
+    // nested spawns (`depth >= 2`) intersect the immediate spawner's ceiling even after reparenting.
+    let mut parent_caps = ctx.parent_permission_capabilities.unwrap_or_else(|| {
+        if ctx.yolo_mode {
+            xai_grok_workspace::permission::types::PermissionCapabilities::bypass()
+        } else if let Some(mode) = ctx
+            .agent_config
+            .as_ref()
+            .and_then(|c| c.cli_agent_overrides.permission_mode.as_ref())
+        {
+            mode.capabilities()
+        } else {
+            xai_grok_workspace::permission::types::PermissionCapabilities::default_ask()
+        }
+    });
+    if let Some(spawner_ceiling) = request.runtime_overrides.permission_ceiling {
+        parent_caps = parent_caps.intersect(spawner_ceiling);
+    }
+    let mut child_caps = definition.child_permission_ceiling();
+    if is_plugin_agent {
+        child_caps = child_caps.intersect(
+            xai_grok_agent::config::PermissionMode::Default.capabilities(),
+        );
+    }
     // Read-only subagents (`explore`, `plan`, or `capability_mode = ReadOnly`) are clamped to
     // Low (read-only / Plan) autonomy regardless of parent yolo or frontmatter overrides.
     let read_only_autonomy_clamp =
         effective_runtime.capability_mode == Some(xai_tool_types::SubagentCapabilityMode::ReadOnly);
     if read_only_autonomy_clamp {
-        agent_permission_mode = xai_grok_agent::config::PermissionMode::Plan;
+        child_caps = child_caps.intersect(
+            xai_grok_workspace::permission::types::PermissionCapabilities::plan_only(),
+        );
     }
+    let mut effective_permission_caps = parent_caps.intersect(child_caps);
+    if yolo_policy_block.is_some() {
+        effective_permission_caps = effective_permission_caps.without_bypass();
+    }
+    let agent_permission_mode = resolve_subagent_permission_mode(
+        xai_grok_agent::config::PermissionMode::from_capabilities(effective_permission_caps),
+        is_plugin_agent,
+        yolo_policy_block,
+    );
     if agent_permission_mode != definition.permission_mode {
         if is_plugin_agent {
             tracing::warn!(
                 agent = %definition.name,
                 plugin = ?definition.plugin_name,
-                "ignoring permissionMode on plugin agent (not supported for security)"
+                "ignoring escalating permissionMode on plugin agent (not supported for security)"
             );
-        } else {
+        } else if yolo_policy_block.is_some()
+            && definition.permission_mode
+                == xai_grok_agent::config::PermissionMode::BypassPermissions
+        {
             tracing::warn!(
                 agent = %definition.name,
                 "ignoring subagent permissionMode=bypassPermissions: always-approve disabled by managed policy"
             );
         }
     }
+    definition.permission_mode = agent_permission_mode.clone();
+    definition.permission_capabilities_ceiling = Some(effective_permission_caps);
     if let Some(scope) = agent_memory_scope {
         let memory_tools: Vec<xai_grok_tools::registry::types::ToolConfig> = vec![
             (&grok_build::ReadFileTool).into(),
@@ -1811,7 +1847,32 @@ pub(crate) async fn run_shell_child(
             is_native_agent_child: request.runtime_overrides.native_agent.is_some(),
             non_interactive: ctx.parent_non_interactive,
             parent_session_id: Some(ctx.parent_session_id.clone()),
-            subagent_type: Some(request.subagent_type.clone()),
+            subagent_type: Some(
+                if !request.subagent_type.trim().is_empty() {
+                    request.subagent_type.clone()
+                } else {
+                    definition.name.clone()
+                },
+            ),
+            subagent_description: Some(
+                if !request.description.trim().is_empty() {
+                    request.description.clone()
+                } else if !definition.description.trim().is_empty() {
+                    definition.description.clone()
+                } else if !request.subagent_type.trim().is_empty() {
+                    request.subagent_type.clone()
+                } else {
+                    definition.name.clone()
+                },
+            ),
+            permission_ceiling: Some(effective_permission_caps),
+            parent_pending_interactions: ctx.parent_pending_interactions.clone(),
+            interaction_routing_session_id: ctx.interaction_routing_session_id.clone().or_else(
+                || {
+                    (!ctx.parent_session_id.is_empty())
+                        .then(|| acp::SessionId::new(ctx.parent_session_id.clone()))
+                },
+            ),
             preserve_inherited_system: verbatim_mirror_fork,
             parent_cwd: Some(ctx.parent_cwd.clone()),
             defer_history_install: is_wake,
@@ -1887,12 +1948,7 @@ pub(crate) async fn run_shell_child(
         ctx.managed_mcp_state.clone(),
         ctx.managed_mcp_proxy_base_url.clone(),
         effective_model_id,
-        !read_only_autonomy_clamp
-            && (ctx.yolo_mode
-                || matches!(
-                    agent_permission_mode,
-                    xai_grok_agent::config::PermissionMode::BypassPermissions
-                )),
+        effective_permission_caps.allow_bypass,
         false,
         None,
         ctx.inference_idle_timeout_secs,

@@ -375,6 +375,7 @@ impl xai_tool_runtime::Tool for TaskTool {
             parent_session_id,
             parent_prompt_id,
             foreground_wait,
+            inherited_ceiling,
         ) = {
             let res = resources.lock().await;
 
@@ -413,6 +414,10 @@ impl xai_tool_runtime::Tool for TaskTool {
                 .map(|p| p.0.clone())
                 .filter(|prompt_id| !prompt_id.is_empty());
             let foreground_wait = res.get::<SubagentForegroundWait>().cloned();
+            let inherited_ceiling = res
+                .get::<SubagentInheritedCeiling>()
+                .copied()
+                .unwrap_or_default();
 
             (
                 depth,
@@ -426,6 +431,7 @@ impl xai_tool_runtime::Tool for TaskTool {
                 parent_session_id,
                 parent_prompt_id,
                 foreground_wait,
+                inherited_ceiling,
             )
         };
 
@@ -659,8 +665,13 @@ impl xai_tool_runtime::Tool for TaskTool {
                 reasoning_effort: effort,
                 persona: None,
                 // JSON cannot set this field. Compat-harness adapters still
-                // populate it in-process; model-facing spawns stay `None`.
-                capability_mode: input.capability_mode,
+                // populate it in-process; intersect with any inherited spawner ceiling so nested
+                // spawns cannot widen beyond their immediate spawner.
+                capability_mode: intersect_capability_modes(
+                    input.capability_mode,
+                    inherited_ceiling.capability_mode,
+                ),
+                permission_ceiling: inherited_ceiling.permission_ceiling,
                 isolation: input.isolation,
                 // Model-issued `task` spawns never override the harness; the
                 // parent agent decides the flavor (the `/goal` harness override

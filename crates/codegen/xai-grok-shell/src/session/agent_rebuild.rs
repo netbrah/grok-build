@@ -154,6 +154,9 @@ pub(crate) struct AgentRebuildSpec {
     pub subagents_max_depth: u32,
     /// True only when this child session was spawned as a native v2 named agent.
     pub native_agent_child: bool,
+    /// Effective permission capability ceiling for this session (propagated to nested spawns via
+    /// `SubagentInheritedCeiling` so depth-2+ grandchildren cannot widen back to root authority).
+    pub permission_ceiling: Option<xai_grok_workspace::permission::types::PermissionCapabilities>,
     /// MA-3 (spec Q1.3): the session's resolved `multi_agent_v2` feature
     /// tier (registry row; pin > env > config > default ladder), resolved
     /// once at spawn like the sibling feature booleans. The per-model row
@@ -301,6 +304,7 @@ impl AgentRebuildSpec {
             subagent_depth,
             subagents_max_depth,
             native_agent_child,
+            permission_ceiling,
             session_id_str,
             team_scope_id,
             blocking_wait_depth,
@@ -382,6 +386,7 @@ impl AgentRebuildSpec {
                 "model_row": model_row,
             })),
         );
+        let definition_capability_mode = definition.capability_mode;
         let presentation = latch_task_model_presentation(models_manager, task_model_policy).await;
         let mut builder = AgentBuilder::new(
             working_directory.clone(),
@@ -546,6 +551,17 @@ impl AgentRebuildSpec {
                         );
                     resources.insert(SubagentDepthCounter(*subagent_depth));
                     resources.insert(MaxSubagentDepth(*subagents_max_depth));
+                    if *subagent_depth > 0
+                        || permission_ceiling.is_some()
+                        || definition_capability_mode.is_some()
+                    {
+                        resources.insert(
+                            xai_grok_tools::implementations::grok_build::task::types::SubagentInheritedCeiling {
+                                capability_mode: definition_capability_mode,
+                                permission_ceiling: *permission_ceiling,
+                            },
+                        );
+                    }
                     resources.insert(SessionIdResource(session_id_str.clone()));
                     // v2 multi-agent mailbox identity: a session addresses its
                     // peers within the team scope (spec MA-2 / recon 1.4).
@@ -663,6 +679,7 @@ pub(crate) fn test_rebuild_spec_default() -> Arc<AgentRebuildSpec> {
         user_question_tx: uq_tx,
         subagent_depth: 0,
         native_agent_child: false,
+        permission_ceiling: None,
         multi_agent_v2_feature: false,
         session_model_id: Arc::new(std::sync::RwLock::new(agent_client_protocol::ModelId::new(
             "test-session-model",

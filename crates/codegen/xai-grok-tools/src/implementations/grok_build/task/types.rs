@@ -246,6 +246,40 @@ pub struct NativeAgentsEnabled(pub bool);
 
 register_resource!("grok_build", "NativeAgentsEnabled", NativeAgentsEnabled);
 
+/// Intersect two optional capability modes so a nested spawn can never widen past its spawner's
+/// capability ceiling.
+pub fn intersect_capability_modes(
+    requested: Option<SubagentCapabilityMode>,
+    ceiling: Option<SubagentCapabilityMode>,
+) -> Option<SubagentCapabilityMode> {
+    use SubagentCapabilityMode as Mode;
+    match (requested, ceiling) {
+        (None, None) => None,
+        (Some(mode), None) | (None, Some(mode)) => Some(mode),
+        (Some(Mode::All), Some(mode)) | (Some(mode), Some(Mode::All)) => Some(mode),
+        (Some(Mode::ReadOnly), Some(_)) | (Some(_), Some(Mode::ReadOnly)) => Some(Mode::ReadOnly),
+        (Some(Mode::ReadWrite), Some(Mode::ReadWrite)) => Some(Mode::ReadWrite),
+        (Some(Mode::Execute), Some(Mode::Execute)) => Some(Mode::Execute),
+        (Some(Mode::ReadWrite), Some(Mode::Execute))
+        | (Some(Mode::Execute), Some(Mode::ReadWrite)) => Some(Mode::ReadOnly),
+    }
+}
+
+/// Inherited capability and permission ceiling seeded into a child session's `ToolBridge` resources
+/// so nested spawns (`depth >= 2`) cannot escape their immediate spawner's ceiling after
+/// `reparent_nested_spawn` re-keys `parent_session_id` to the root session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubagentInheritedCeiling {
+    pub capability_mode: Option<SubagentCapabilityMode>,
+    pub permission_ceiling: Option<xai_grok_permission_rules::types::PermissionCapabilities>,
+}
+
+register_resource!(
+    "grok_build",
+    "SubagentInheritedCeiling",
+    SubagentInheritedCeiling
+);
+
 /// `Message` is the steering channel: it is pushed into the recipient session
 /// live (a running turn consumes it at an interjection boundary; an idle
 /// recipient starts an agent-message turn). `FollowupTask` is the passive
@@ -440,6 +474,9 @@ pub struct SubagentRuntimeOverrides {
     pub persona: Option<String>,
     /// Capability mode controlling tool access.
     pub capability_mode: Option<SubagentCapabilityMode>,
+    /// Inherited permission capability ceiling propagated from the immediate spawner across
+    /// nested spawns (`depth >= 2`) so grandchildren cannot widen back to root authority.
+    pub permission_ceiling: Option<xai_grok_permission_rules::types::PermissionCapabilities>,
     /// Isolation mode for child execution environment.
     /// `None` means "use role/persona default" (which itself defaults to `None`/shared workspace).
     pub isolation: Option<SubagentIsolationMode>,

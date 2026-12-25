@@ -543,7 +543,7 @@ impl SessionActor {
         path: &std::path::Path,
         context: &xai_grok_workspace::permission::types::RequestPathContext,
     ) -> Result<Option<ToolLoop>, acp::Error> {
-        let update = acp::ToolCallUpdate::new(
+        let mut update = acp::ToolCallUpdate::new(
             id.clone(),
             acp::ToolCallUpdateFields::new()
                 .title(Some(format!("Read MCP source: {}", path.display())))
@@ -552,25 +552,30 @@ impl SessionActor {
         );
         self.send_update(acp::SessionUpdate::ToolCallUpdate(update.clone()), None)
             .await;
-        let resolution = {
-            let _pending = crate::session::pending_interaction::PendingInteractionGuard::new(
-                self.pending_interactions.clone(),
-                self.notifications.gateway.clone(),
-                self.session_info.id.clone(),
-                id.to_string(),
+        let resolution = Box::pin(async {
+            let subagent_attr = self.subagent_permission_attribution();
+            let reservation = self.pending_interaction_target().prepare(
+                id.0.as_ref(),
                 crate::session::pending_interaction::PendingKind::Permission,
             );
+            update.tool_call_id = acp::ToolCallId::new(reservation.key().to_owned());
+            let _pending = reservation.arm(self.notifications.gateway.clone());
             self.permissions
                 .request(PermissionRequest {
                     path_context: Some(context.clone()),
                     session_id: Some(self.session_info.id.0.to_string()),
+                    subagent_type: subagent_attr.as_ref().map(|a| a.subagent_type.clone()),
+                    subagent_description: subagent_attr
+                        .as_ref()
+                        .map(|a| a.subagent_description.clone()),
                     ..PermissionRequest::new(
                         AccessKind::Read(Some(path.to_string_lossy().into_owned())),
                         update,
                     )
                 })
                 .await
-        };
+        })
+        .await;
         let message = match &resolution.decision {
             Decision::PolicyDeny(reason) | Decision::Reject(reason) => {
                 format!("MCP source Read denied: {reason}")

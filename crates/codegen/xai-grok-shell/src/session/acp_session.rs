@@ -1252,6 +1252,72 @@ impl SessionActor {
     fn session_id_string(&self) -> String {
         self.session_info.id.0.to_string()
     }
+    /// Target registry + routing session id for reverse-request dialogs (`Permission`, `Question`,
+    /// `PlanApproval`, `McpElicitation`). Subagents correlate every dialog onto their parent
+    /// session under a collision-free key incorporating `(child_session_id, call_instance, kind)`.
+    pub(super) fn pending_interaction_target(
+        &self,
+    ) -> crate::session::pending_interaction::PendingInteractionTarget {
+        if self.startup_hints.is_subagent {
+            let parent_pending = self
+                .startup_hints
+                .parent_pending_interactions
+                .clone()
+                .unwrap_or_else(|| self.pending_interactions.clone());
+            let routing_session_id = self
+                .startup_hints
+                .interaction_routing_session_id
+                .clone()
+                .or_else(|| {
+                    self.startup_hints
+                        .parent_session_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(acp::SessionId::new)
+                })
+                .unwrap_or_else(|| self.session_info.id.clone());
+            crate::session::pending_interaction::PendingInteractionTarget::for_child_with_seq(
+                parent_pending,
+                routing_session_id,
+                self.session_id_string(),
+                self.startup_hints.interaction_call_seq.clone(),
+            )
+        } else {
+            crate::session::pending_interaction::PendingInteractionTarget::root(
+                self.pending_interactions.clone(),
+                self.session_info.id.clone(),
+            )
+        }
+    }
+    /// Non-empty subagent attribution for permission prompts and telemetry; `None` on root sessions.
+    pub(super) fn subagent_permission_attribution(
+        &self,
+    ) -> Option<xai_grok_workspace::permission::types::SubagentAttribution> {
+        if !self.startup_hints.is_subagent {
+            return None;
+        }
+        let subagent_type = self
+            .startup_hints
+            .subagent_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("subagent")
+            .to_owned();
+        let subagent_description = self
+            .startup_hints
+            .subagent_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| subagent_type.clone());
+        Some(xai_grok_workspace::permission::types::SubagentAttribution {
+            session_id: self.session_id_string(),
+            subagent_type,
+            subagent_description,
+        })
+    }
     /// Send a before-turn hook via the local workspace channel.
     /// Fire-and-forget; failures are logged but do not interrupt the turn.
     async fn send_before_turn_event(
@@ -1898,6 +1964,9 @@ mod tool_meta_stamp_tests {
                     deny_read_globs: Arc::new(vec![]),
                     in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     user_prompt_notify: Arc::new(parking_lot::Mutex::new(None)),
+                    edit_auto_approve_state: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    prompt_policy: xai_grok_workspace::permission::types::PromptPolicy::Ask,
+                    ceiling: None,
                 };
                 let captured: Arc<tokio::sync::Mutex<Option<acp::ToolCallUpdate>>> =
                     Arc::new(tokio::sync::Mutex::new(None));

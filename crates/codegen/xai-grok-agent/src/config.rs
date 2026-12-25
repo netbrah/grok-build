@@ -712,6 +712,14 @@ pub struct AgentDefinition {
     pub capability_mode: Option<xai_tool_types::SubagentCapabilityMode>,
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    /// True when `permissionMode` was explicitly declared in frontmatter, JSON, or built-in policy
+    /// (distinguishing explicit `permissionMode: default` from an unconstrained default).
+    #[serde(skip)]
+    pub permission_mode_explicit: bool,
+    /// Optional pre-intersected capability ceiling layered by parent session overrides.
+    #[serde(skip)]
+    pub permission_capabilities_ceiling:
+        Option<xai_grok_permission_rules::types::PermissionCapabilities>,
     #[serde(default)]
     pub skills: Vec<String>,
     /// When true (the default), the AgentBuilder discovers skills from CWD at build time and seeds mid-session skill discovery.
@@ -915,7 +923,9 @@ impl<'de> Deserialize<'de> for McpInheritance {
         deserializer.deserialize_any(McpInheritanceVisitor)
     }
 }
-/// Only `BypassPermissions` is wired at spawn; others are forward-compat.
+/// Permission mode declared by an agent definition or CLI override.
+/// Mapped into the 5-axis [`xai_grok_permission_rules::types::PermissionCapabilities`] lattice
+/// for parent-child authority intersection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize, strum::EnumCount)]
 #[serde(rename_all = "camelCase")]
 pub enum PermissionMode {
@@ -938,6 +948,40 @@ impl PermissionMode {
         "bypassPermissions",
         "plan",
     ];
+
+    /// Project this mode into its explicit 5-axis capability ceiling.
+    pub const fn capabilities(&self) -> xai_grok_permission_rules::types::PermissionCapabilities {
+        use xai_grok_permission_rules::types::PermissionCapabilities;
+        match self {
+            Self::Default => PermissionCapabilities::default_ask(),
+            Self::AcceptEdits => PermissionCapabilities::accept_edits(),
+            Self::Auto => PermissionCapabilities::auto_mode(),
+            Self::DontAsk => PermissionCapabilities::dont_ask(),
+            Self::BypassPermissions => PermissionCapabilities::bypass(),
+            Self::Plan => PermissionCapabilities::plan_only(),
+        }
+    }
+
+    /// Best-fit coarse `PermissionMode` summary for a capability lattice point.
+    /// Callers enforcing runtime permissions MUST retain the full `PermissionCapabilities`
+    /// so incomparable meets (such as `Plan ∩ DontAsk`) never lose a restriction.
+    pub const fn from_capabilities(
+        caps: xai_grok_permission_rules::types::PermissionCapabilities,
+    ) -> Self {
+        if !caps.allow_mutations {
+            Self::Plan
+        } else if !caps.allow_prompt {
+            Self::DontAsk
+        } else if caps.allow_bypass {
+            Self::BypassPermissions
+        } else if caps.allow_auto_classifier {
+            Self::Auto
+        } else if caps.auto_approve_edits {
+            Self::AcceptEdits
+        } else {
+            Self::Default
+        }
+    }
 }
 const _: () =
     assert!(PermissionMode::VALID_VALUES.len() == <PermissionMode as strum::EnumCount>::COUNT);
@@ -1253,6 +1297,7 @@ impl AgentDefinition {
         })?;
         let mut def: AgentDefinition = serde_yaml::from_str(yaml_content)
             .map_err(|e| AgentBuildError::ParseError(e.to_string()))?;
+        def.permission_mode_explicit = yaml_declares_permission_mode(yaml_content);
         def.prompt_body = None;
         def.system_prompt = TemplateOverride::None;
         def.source_path = Some(path.to_path_buf());
@@ -1289,6 +1334,7 @@ impl AgentDefinition {
         };
         let mut def: AgentDefinition = serde_yaml::from_str(yaml_content)
             .map_err(|e| AgentBuildError::ParseError(e.to_string()))?;
+        def.permission_mode_explicit = yaml_declares_permission_mode(yaml_content);
         def.prompt_body = prompt_body;
         def.plugin_name = None;
         Ok(def)
@@ -1314,6 +1360,36 @@ impl AgentDefinition {
     }
 }
 impl AgentDefinition {
+    /// Capability ceiling declared by this subagent definition BEFORE intersecting with parent state.
+    ///
+    /// - `ReadOnly` capability mode always clamps to `Plan` (`allow_mutations = false`).
+    /// - Any explicit `permissionMode` (frontmatter/JSON/built-in) or non-`Default`
+    ///   `permission_mode` enforces that mode's capability ceiling.
+    /// - An unconstrained default definition (`general-purpose`, no `permissionMode`, not
+    ///   `ReadOnly`) imposes no restriction of its own (`unrestricted()`), inheriting the
+    ///   parent's live capability ceiling verbatim.
+    /// - Any pre-intersected `permission_capabilities_ceiling` (from parent session overrides)
+    ///   is intersected as well so neither layer can widen the other.
+    pub fn child_permission_ceiling(
+        &self,
+    ) -> xai_grok_permission_rules::types::PermissionCapabilities {
+        use xai_grok_permission_rules::types::PermissionCapabilities;
+        let mut caps = if self.permission_mode_explicit
+            || self.permission_mode != PermissionMode::Default
+        {
+            self.permission_mode.capabilities()
+        } else {
+            PermissionCapabilities::unrestricted()
+        };
+        if self.capability_mode == Some(xai_tool_types::SubagentCapabilityMode::ReadOnly) {
+            caps = caps.intersect(PermissionCapabilities::plan_only());
+        }
+        if let Some(ceiling) = self.permission_capabilities_ceiling {
+            caps = caps.intersect(ceiling);
+        }
+        caps
+    }
+
     /// Whether `id` passes the session-operator clamp: denylist wins, then an unset allowlist allows all.
     pub(crate) fn session_tools_allowed(&self, id: &str) -> bool {
         if self
@@ -1417,6 +1493,8 @@ impl AgentDefinition {
             tool_config: default_agent_toolset(),
             capability_mode: None,
             permission_mode: PermissionMode::Default,
+            permission_mode_explicit: false,
+            permission_capabilities_ceiling: None,
             skills: vec![],
             agents_md: true,
             discover_skills: true,
@@ -1527,6 +1605,7 @@ impl AgentDefinition {
             description: xai_tool_types::EXPLORE_SUBAGENT.description.to_string(),
             tool_config: explore_toolset(),
             permission_mode: PermissionMode::Plan,
+            permission_mode_explicit: true,
             capability_mode: Some(xai_tool_types::SubagentCapabilityMode::ReadOnly),
             prompt_body: Some(subagent_prompts::EXPLORE_PROMPT.to_string()),
             inherit_skills: false,
@@ -1539,6 +1618,7 @@ impl AgentDefinition {
             description: xai_tool_types::PLAN_SUBAGENT.description.to_string(),
             tool_config: plan_toolset(),
             permission_mode: PermissionMode::Plan,
+            permission_mode_explicit: true,
             capability_mode: Some(xai_tool_types::SubagentCapabilityMode::ReadOnly),
             prompt_body: Some(subagent_prompts::PLAN_PROMPT.to_string()),
             inherit_skills: false,
@@ -1579,6 +1659,9 @@ impl AgentDefinition {
     pub fn from_json(value: &serde_json::Value) -> Result<Self, AgentBuildError> {
         let mut def: AgentDefinition = serde_json::from_value(value.clone())
             .map_err(|e| AgentBuildError::ParseError(e.to_string()))?;
+        def.permission_mode_explicit = value
+            .get("permissionMode")
+            .is_some_and(|v| !v.is_null());
         if let Some(body) = value.get("promptBody").and_then(|v| v.as_str()) {
             let trimmed = body.trim();
             if !trimmed.is_empty() {
@@ -1595,17 +1678,31 @@ impl AgentDefinition {
     /// Handles `prompt_body` which is `#[serde(skip)]` on the struct.
     pub fn to_json_value(&self) -> serde_json::Value {
         let mut value = serde_json::to_value(self).expect("AgentDefinition is always serializable");
-        if let Some(body) = &self.prompt_body
-            && let Some(obj) = value.as_object_mut()
-        {
-            obj.insert(
-                "promptBody".to_owned(),
-                serde_json::Value::String(body.clone()),
-            );
+        if let Some(obj) = value.as_object_mut() {
+            if !self.permission_mode_explicit && self.permission_mode == PermissionMode::Default {
+                obj.remove("permissionMode");
+            }
+            if let Some(body) = &self.prompt_body {
+                obj.insert(
+                    "promptBody".to_owned(),
+                    serde_json::Value::String(body.clone()),
+                );
+            }
         }
         value
     }
 }
+
+fn yaml_declares_permission_mode(yaml_content: &str) -> bool {
+    serde_yaml::from_str::<serde_yaml::Value>(yaml_content)
+        .ok()
+        .and_then(|value| value.as_mapping().cloned())
+        .is_some_and(|map| {
+            map.get(serde_yaml::Value::String("permissionMode".to_owned()))
+                .is_some_and(|v| !v.is_null())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2663,5 +2760,62 @@ description: Test default tool config
                 );
             }
         }
+    }
+
+    #[test]
+    fn child_permission_ceiling_distinguishes_explicit_modes_from_unconstrained_default() {
+        use xai_grok_permission_rules::types::PermissionCapabilities;
+
+        let gp = AgentDefinition::general_purpose();
+        assert!(!gp.permission_mode_explicit);
+        assert_eq!(gp.child_permission_ceiling(), PermissionCapabilities::unrestricted());
+
+        let explore = AgentDefinition::explore();
+        assert_eq!(explore.child_permission_ceiling(), PermissionCapabilities::plan_only());
+
+        let plan = AgentDefinition::plan();
+        assert_eq!(plan.child_permission_ceiling(), PermissionCapabilities::plan_only());
+
+        let explicit_default = AgentDefinition::parse(
+            "---\nname: explicit-default\ndescription: Test\npermissionMode: default\n---\n",
+        )
+        .unwrap();
+        assert!(explicit_default.permission_mode_explicit);
+        assert_eq!(
+            explicit_default.child_permission_ceiling(),
+            PermissionCapabilities::default_ask()
+        );
+
+        let implicit_default = AgentDefinition::parse(
+            "---\nname: implicit-default\ndescription: Test\n---\n",
+        )
+        .unwrap();
+        assert!(!implicit_default.permission_mode_explicit);
+        assert_eq!(
+            implicit_default.child_permission_ceiling(),
+            PermissionCapabilities::unrestricted()
+        );
+
+        let dont_ask = AgentDefinition::parse(
+            "---\nname: quiet\ndescription: Test\npermissionMode: dontAsk\n---\n",
+        )
+        .unwrap();
+        assert_eq!(dont_ask.child_permission_ceiling(), PermissionCapabilities::dont_ask());
+
+        // Round-tripping through to_json_value -> from_json must preserve whether permissionMode
+        // was explicitly declared vs unconstrained default.
+        let gp_roundtrip = AgentDefinition::from_json(&gp.to_json_value()).unwrap();
+        assert!(!gp_roundtrip.permission_mode_explicit);
+        assert_eq!(
+            gp_roundtrip.child_permission_ceiling(),
+            PermissionCapabilities::unrestricted()
+        );
+        let explicit_roundtrip =
+            AgentDefinition::from_json(&explicit_default.to_json_value()).unwrap();
+        assert!(explicit_roundtrip.permission_mode_explicit);
+        assert_eq!(
+            explicit_roundtrip.child_permission_ceiling(),
+            PermissionCapabilities::default_ask()
+        );
     }
 }

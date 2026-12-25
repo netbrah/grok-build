@@ -581,7 +581,17 @@ async fn subagent_inherits_session_cli_overrides() {
             Some(["web_search".into(), "write".into()].as_slice())
         );
     assert_eq!(def.disallowed_tools, vec!["write"]);
-    assert_eq!(def.permission_mode, PermissionMode::AcceptEdits);
+    // T13: parent AcceptEdits override MUST NOT erase the child's Plan ceiling.
+    assert_eq!(def.permission_mode, PermissionMode::Plan);
+    assert_eq!(
+        def.permission_capabilities_ceiling,
+        Some(xai_grok_workspace::permission::types::PermissionCapabilities::plan_only())
+    );
+
+    // An unconstrained general-purpose subagent still inherits the parent session's AcceptEdits override.
+    let gp = resolve_agent_definition("general-purpose", &ctx)
+        .expect("general-purpose resolves");
+    assert_eq!(gp.permission_mode, PermissionMode::AcceptEdits);
 }
 #[test]
 fn subagent_bypass_permission_mode_gated_by_policy_pin() {

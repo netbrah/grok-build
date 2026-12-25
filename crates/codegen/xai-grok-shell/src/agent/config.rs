@@ -1482,6 +1482,8 @@ impl CliAgentOverrides {
     }
     /// Subagent variant of [`Self::apply_to_definition`].
     /// Records the flags as session-clamp state instead of overwriting the agent author's own fields.
+    /// Intersects child permission capabilities BEFORE layering parent session overrides so parent
+    /// overrides can never widen a child past its declared ceiling (e.g. `Plan` or `DontAsk`).
     /// See [`AgentDefinition::session_tools_allowlist`].
     pub(crate) fn apply_to_subagent_definition(
         &self,
@@ -1489,28 +1491,30 @@ impl CliAgentOverrides {
     ) {
         def.session_tools_allowlist = self.tools.clone();
         def.session_tools_denylist = self.disallowed_tools.clone();
-        if let Some(ref parent_mode) = self.permission_mode
-            && def.plugin_name.is_none()
-        {
-            def.permission_mode =
-                resolve_subagent_permission_mode(def.permission_mode.clone(), parent_mode);
+        if let Some(ref parent_mode) = self.permission_mode {
+            let mut child_caps = def.child_permission_ceiling();
+            if def.plugin_name.is_some() {
+                child_caps = child_caps.intersect(PermissionMode::Default.capabilities());
+            }
+            let intersected = parent_mode.capabilities().intersect(child_caps);
+            def.permission_capabilities_ceiling = Some(intersected);
+            def.permission_mode = PermissionMode::from_capabilities(intersected);
+            def.permission_mode_explicit = true;
         }
     }
     pub(crate) fn has_definition_overrides(&self) -> bool {
         self.tools.is_some() || self.disallowed_tools.is_some() || self.permission_mode.is_some()
     }
 }
-/// Parent bypassPermissions/acceptEdits/auto override the subagent's own mode; any other parent mode keeps it.
+/// Intersect parent and child permission capabilities explicitly.
+/// Neither parent overrides (`BypassPermissions`/`AcceptEdits`/`Auto`) nor child frontmatter may
+/// widen authority past the greatest lower bound (`Auto`, `DontAsk`, and `Plan` are incomparable).
 fn resolve_subagent_permission_mode(
     own: PermissionMode,
     parent: &PermissionMode,
 ) -> PermissionMode {
-    match parent {
-        PermissionMode::BypassPermissions | PermissionMode::AcceptEdits | PermissionMode::Auto => {
-            parent.clone()
-        }
-        _ => own,
-    }
+    let intersected = parent.capabilities().intersect(own.capabilities());
+    PermissionMode::from_capabilities(intersected)
 }
 pub use xai_grok_agent::config::AgentDefinition;
 pub use xai_grok_agent::config::Effort;

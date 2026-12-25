@@ -51,6 +51,8 @@ pub(super) fn child_safe_tool_specs(
             .filter(|spec| match kind_for_name(&spec.name) {
                 Some(ToolKind::ActiveAgentMessage) => messaging_grant.allows_active_agent_message(),
                 Some(ToolKind::TeamCoordination) => messaging_grant.allows_team_coordination(),
+                // Subagents never expose interactive ask-user tools on their wire.
+                Some(ToolKind::AskUser) => false,
                 Some(_) => true,
                 None => false,
             })

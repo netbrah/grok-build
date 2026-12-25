@@ -23,17 +23,9 @@ pub fn intersect_capability_modes(
     requested: Option<SubagentCapabilityMode>,
     ceiling: Option<SubagentCapabilityMode>,
 ) -> Option<SubagentCapabilityMode> {
-    use SubagentCapabilityMode as Mode;
-    match (requested, ceiling) {
-        (None, None) => None,
-        (Some(mode), None) | (None, Some(mode)) => Some(mode),
-        (Some(Mode::All), Some(mode)) | (Some(mode), Some(Mode::All)) => Some(mode),
-        (Some(Mode::ReadOnly), Some(_)) | (Some(_), Some(Mode::ReadOnly)) => Some(Mode::ReadOnly),
-        (Some(Mode::ReadWrite), Some(Mode::ReadWrite)) => Some(Mode::ReadWrite),
-        (Some(Mode::Execute), Some(Mode::Execute)) => Some(Mode::Execute),
-        (Some(Mode::ReadWrite), Some(Mode::Execute))
-        | (Some(Mode::Execute), Some(Mode::ReadWrite)) => Some(Mode::ReadOnly),
-    }
+    xai_grok_tools::implementations::grok_build::task::types::intersect_capability_modes(
+        requested, ceiling,
+    )
 }
 
 /// Precedence for each field: If the file cannot be read, a fatal `persona_error` is set and the function returns early
@@ -215,6 +207,7 @@ mod tests {
             reasoning_effort: reasoning_effort.map(String::from),
             persona: persona.map(String::from),
             capability_mode,
+            permission_ceiling: None,
             isolation,
             harness_agent_type: None,
             completion_output_cap: None,

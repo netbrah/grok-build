@@ -413,6 +413,17 @@ pub(crate) struct SubagentSpawnContext {
     /// The process tree's shared subagent turn-sampling semaphore.
     /// See [`crate::config::SubagentsConfig::resolve_sampling_limit`].
     pub subagent_sampling_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Live parent permission capabilities snapshotted at spawn (`plan_mode`, `yolo`, `auto`,
+    /// `allow_edits_for_session`, `prompt_policy`, and any parent ceiling) for strict parent ∩ child
+    /// authority intersection. `None` only in synthetic tests without a live parent `SessionHandle`.
+    pub parent_permission_capabilities:
+        Option<xai_grok_workspace::permission::types::PermissionCapabilities>,
+    /// Parent session's live pending-interaction map so every child reverse-request dialog
+    /// (`Permission`, `Question`, `PlanApproval`, `McpElicitation`) registers on the parent.
+    pub parent_pending_interactions: Option<crate::session::pending_interaction::PendingInteractions>,
+    /// Parent session id used to route child dialogs (`AcpPrompter` and `ExtRequest`), guaranteeing
+    /// `PendingInteractionGuard` and dialog RPCs share one parent session key.
+    pub interaction_routing_session_id: Option<acp::SessionId>,
 }
 const _: () = {
     const fn assert_send<T: Send>() {}
@@ -2292,20 +2303,23 @@ fn parent_source_cwd(ctx: &SubagentSpawnContext) -> std::path::PathBuf {
         .map(|i| std::path::PathBuf::from(&i.cwd))
         .unwrap_or_else(|| std::path::PathBuf::from(&ctx.parent_cwd))
 }
-/// Effective permission mode for a spawned subagent. Plugin agents never honor a non-default mode. Under the pin, `bypassPermissions` downgrades to `Default` so a repo/profile/`--agents` def can't restore auto-approve.
-/// Caller logs it.
+/// Effective permission mode for a spawned subagent. Plugin agents never escalate above `Default`
+/// (while retaining tighter modes such as `Plan`/`DontAsk`). Under the managed policy pin,
+/// `bypassPermissions` downgrades to `Default` so a repo/profile/`--agents` def can't restore
+/// auto-approve. Caller logs it.
 fn resolve_subagent_permission_mode(
     requested: xai_grok_agent::config::PermissionMode,
     is_plugin: bool,
     policy_block: Option<&'static str>,
 ) -> xai_grok_agent::config::PermissionMode {
+    let mut caps = requested.capabilities();
     if is_plugin {
-        return PermissionMode::Default;
+        caps = caps.intersect(PermissionMode::Default.capabilities());
     }
-    if policy_block.is_some() && requested == PermissionMode::BypassPermissions {
-        return PermissionMode::Default;
+    if policy_block.is_some() && caps.allow_bypass {
+        caps = caps.intersect(PermissionMode::Default.capabilities());
     }
-    requested
+    PermissionMode::from_capabilities(caps)
 }
 /// Main repo root for a subagent's source: the durable repo a completion snapshot is transferred into and the repo a resume rehydrates from.
 /// Both arms MUST resolve this identically.

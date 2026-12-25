@@ -551,6 +551,39 @@ async fn nested_native_spawn_propagates_depth_and_routes_completion_to_spawner()
 }
 
 #[tokio::test]
+async fn reparented_nested_spawn_intersects_spawner_permission_and_capability_ceilings() {
+    use xai_grok_permission_rules::types::PermissionCapabilities;
+    use xai_tool_types::SubagentCapabilityMode;
+
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    let mut lead = named_request("lead-worker", "lead");
+    lead.runtime_overrides.capability_mode = Some(SubagentCapabilityMode::ReadWrite);
+    lead.runtime_overrides.permission_ceiling = Some(PermissionCapabilities::dont_ask());
+    harness.backend.spawn(lead, None).await.unwrap();
+    let _ = harness.requests.recv().await.unwrap();
+    harness.started.recv().await.unwrap();
+
+    // Depth-1 child tries to spawn a grandchild requesting Execute + BypassPermissions.
+    let mut grandchild = named_request("sub-worker", "sub");
+    grandchild.parent_session_id = "lead-worker".into();
+    grandchild.runtime_overrides.capability_mode = Some(SubagentCapabilityMode::Execute);
+    grandchild.runtime_overrides.permission_ceiling = Some(PermissionCapabilities::bypass());
+    harness.backend.spawn(grandchild, None).await.unwrap();
+    let depth2 = harness.requests.recv().await.unwrap();
+    assert_eq!(
+        depth2.runtime_overrides.capability_mode,
+        Some(SubagentCapabilityMode::ReadOnly),
+        "ReadWrite ∩ Execute must clamp grandchild capability_mode to ReadOnly"
+    );
+    assert_eq!(
+        depth2.runtime_overrides.permission_ceiling,
+        Some(PermissionCapabilities::dont_ask()),
+        "DontAsk ∩ Bypass must keep grandchild clamped at DontAsk"
+    );
+    harness.actor.abort();
+}
+
+#[tokio::test]
 async fn non_native_v1_child_is_rejected_by_native_agent_operations() {
     let mut harness = harness(false, std::time::Duration::from_secs(60));
     let backend = harness.backend.clone();

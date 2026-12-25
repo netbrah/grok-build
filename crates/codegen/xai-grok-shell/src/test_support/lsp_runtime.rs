@@ -130,5 +130,8 @@ pub(crate) fn ctx_with_toggle(toggle: HashMap<String, bool>) -> SubagentSpawnCon
         subagent_sampling_semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(
             xai_grok_tools::implementations::grok_build::task::admission::DEFAULT_MAX_CONCURRENT,
         )),
+        parent_permission_capabilities: None,
+        parent_pending_interactions: None,
+        interaction_routing_session_id: None,
     }
 }

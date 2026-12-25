@@ -514,6 +514,19 @@ pub(crate) struct BashEvaluation {
     pub(crate) recovered_eligible: bool,
 }
 
+impl BashEvaluation {
+    /// True when the evaluated Bash command writes to a real file target
+    /// (redirect write, unextractable redirect, unparseable/ineligible shell,
+    /// or any word/creation write path outside safe sinks like `/dev/null`).
+    pub(crate) fn has_write_target(&self) -> bool {
+        self.redirect_write
+            || self
+                .protected_paths
+                .iter()
+                .any(|path| !is_safe_write_sink(path))
+    }
+}
+
 fn unparseable_exec_risk(cmd: &str) -> bool {
     // WHY: word-only decomposition failed; ambient git never ran
     // Fail closed when the script may still invoke git so sandbox/Auto cannot auto-allow

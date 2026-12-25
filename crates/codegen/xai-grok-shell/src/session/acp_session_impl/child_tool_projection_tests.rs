@@ -217,7 +217,7 @@ fn v2_collaboration_tools_survive_child_projection() {
             parent.clone(),
             projection,
             ChildMessagingGrant::Ungranted,
-            &v2_kind_for_name,
+            v2_kind_for_name,
         );
         assert_eq!(
             ungranted
@@ -233,7 +233,7 @@ fn v2_collaboration_tools_survive_child_projection() {
             parent.clone(),
             projection,
             ChildMessagingGrant::Granted,
-            &v2_kind_for_name,
+            v2_kind_for_name,
         );
         assert_eq!(
             v1_only
@@ -254,7 +254,7 @@ fn v2_collaboration_tools_survive_child_projection() {
             parent.clone(),
             projection,
             ChildMessagingGrant::TeamCoordination,
-            &v2_kind_for_name,
+            v2_kind_for_name,
         );
         assert_eq!(
             v2_only
@@ -309,4 +309,38 @@ fn verbatim_mirror_drops_parent_only_tools_the_child_cannot_resolve() {
         ])
         .unwrap()
     );
+}
+
+#[test]
+fn ask_user_tool_kind_is_always_stripped_even_when_renamed() {
+    let parent = vec![
+        tool("read_file", Some("read"), serde_json::json!({})),
+        tool("prompt_human", Some("renamed ask_user"), serde_json::json!({})),
+        tool("grep", None, serde_json::json!({})),
+    ];
+    let resolve_kind = |name: &str| match name {
+        "prompt_human" => Some(ToolKind::AskUser),
+        other => kind_for_name(other),
+    };
+    for projection in [
+        ChildToolProjection::Rebuilt,
+        ChildToolProjection::VerbatimMirror,
+    ] {
+        for grant in [
+            ChildMessagingGrant::Ungranted,
+            ChildMessagingGrant::Granted,
+            ChildMessagingGrant::TeamCoordination,
+            ChildMessagingGrant::Both,
+        ] {
+            let projected = child_safe_tool_specs(parent.clone(), projection, grant, resolve_kind);
+            assert_eq!(
+                projected
+                    .iter()
+                    .map(|t| t.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["read_file", "grep"],
+                "ToolKind::AskUser must never leak across child projection ({projection:?}, {grant:?})"
+            );
+        }
+    }
 }

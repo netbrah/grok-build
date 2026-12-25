@@ -655,3 +655,65 @@
         assert!(agent.permission_stashed_pane.is_none());
     }
 
+    #[test]
+    fn subagent_permission_meta_blocks_parent_yolo_auto_approve_renders_label_and_dismisses_by_correlated_key() {
+        use std::sync::Arc;
+        let mut app = make_app_with_agent("sess-1");
+        app.agents
+            .get_mut(&AgentId(0))
+            .unwrap()
+            .session
+            .set_yolo_mode_for_test(true);
+
+        let correlated_id = "subagent:child-42:permission:call_1#1";
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            xai_grok_workspace::permission::types::SUBAGENT_ATTRIBUTION_META_KEY.to_owned(),
+            serde_json::json!({
+                "sessionId": "child-42",
+                "subagentType": "code-reviewer",
+                "subagentDescription": "Audit auth flow",
+            }),
+        );
+        let req = acp::RequestPermissionRequest::new(
+            acp::SessionId::new(Arc::from("sess-1")),
+            acp::ToolCallUpdate::new(
+                acp::ToolCallId::new(Arc::from(correlated_id)),
+                acp::ToolCallUpdateFields::new().title(Some("Run bash".into())),
+            ),
+            vec![acp::PermissionOption::new(
+                acp::PermissionOptionId::new(Arc::from("allow-once")),
+                "Allow once".to_owned(),
+                acp::PermissionOptionKind::AllowOnce,
+            )],
+        )
+        .meta(Some(meta));
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let msg = xai_acp_lib::AcpClientMessage::RequestPermission(xai_acp_lib::AcpArgs {
+            request: req,
+            response_tx: tx,
+        });
+        assert!(handle(msg, &mut app));
+
+        // Parent pane YOLO MUST NOT auto-approve a subagent prompt carrying x.ai/subagent meta.
+        assert!(
+            rx.try_recv().is_err(),
+            "parent YOLO must not auto-approve a ceilinged subagent permission request"
+        );
+        let agent = test_agent(&app, AgentId(0));
+        assert_eq!(agent.permission_queue.len(), 1);
+        assert_eq!(
+            agent.permission_queue[0].subagent_label.as_deref(),
+            Some("Subagent \"Audit auth flow\" (code-reviewer):")
+        );
+
+        // InteractionResolved with the exact correlated key dismisses the modal cleanly.
+        assert!(
+            app.agents
+                .get_mut(&AgentId(0))
+                .unwrap()
+                .dismiss_resolved_interaction(correlated_id)
+        );
+        assert!(test_agent(&app, AgentId(0)).permission_queue.is_empty());
+    }
+

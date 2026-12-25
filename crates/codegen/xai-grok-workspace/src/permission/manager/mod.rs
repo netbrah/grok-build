@@ -29,8 +29,8 @@ use crate::permission::prompter::{AcpPrompter, PromptOutcome, PromptOutcomeKind}
 use crate::permission::reasons;
 use crate::permission::state::{PermissionState, persist_state, replace_state_on_disk};
 use crate::permission::types::{
-    AccessKind, ClientType, Decision, EditPolicy, PermissionCommand, PermissionEvent,
-    PermissionRequest, PermissionResolution, PromptPolicy,
+    AccessKind, ClientType, Decision, EditPolicy, PermissionCapabilities, PermissionCommand,
+    PermissionEvent, PermissionRequest, PermissionResolution, PromptPolicy, SubagentAttribution,
 };
 use xai_grok_paths::AbsPathBuf;
 use xai_grok_tools::implementations::grok_build::web_fetch::{
@@ -83,6 +83,13 @@ pub enum PermissionHandle {
         in_flight: Arc<AtomicUsize>,
         /// Prompt-start only; auto-allow paths never send.
         user_prompt_notify: Arc<Mutex<Option<mpsc::UnboundedSender<()>>>>,
+        /// Live session edit auto-approve state (`allow_edits_for_session`), shared for parent capability snapshots.
+        edit_auto_approve_state: Arc<AtomicBool>,
+        /// Session prompt policy configured at spawn, retained for parent capability snapshots.
+        prompt_policy: PromptPolicy,
+        /// Optional capability ceiling layered on inherited child handles so a child sharing
+        /// the parent's `PermissionManager` (and grants) can never widen past its own ceiling.
+        ceiling: Option<PermissionCapabilities>,
     },
     AllowAll,
 }
@@ -92,15 +99,94 @@ impl PermissionHandle {
         PermissionHandle::AllowAll
     }
 
+    /// Return a cloned handle sharing the same underlying `PermissionManager` (and its grants)
+    /// bounded by `ceiling`. Existing ceilings are intersected (never widened).
+    pub fn with_ceiling(&self, ceiling: PermissionCapabilities) -> Self {
+        match self {
+            PermissionHandle::AllowAll => PermissionHandle::AllowAll,
+            PermissionHandle::Actor {
+                cmd_tx,
+                yolo_state,
+                auto_state,
+                side_query_wired,
+                yolo_pin,
+                deny_read_globs,
+                in_flight,
+                user_prompt_notify,
+                edit_auto_approve_state,
+                prompt_policy,
+                ceiling: existing,
+            } => PermissionHandle::Actor {
+                cmd_tx: cmd_tx.clone(),
+                yolo_state: yolo_state.clone(),
+                auto_state: auto_state.clone(),
+                side_query_wired: side_query_wired.clone(),
+                yolo_pin: *yolo_pin,
+                deny_read_globs: deny_read_globs.clone(),
+                in_flight: in_flight.clone(),
+                user_prompt_notify: user_prompt_notify.clone(),
+                edit_auto_approve_state: edit_auto_approve_state.clone(),
+                prompt_policy: *prompt_policy,
+                ceiling: Some(match existing {
+                    Some(prev) => prev.intersect(ceiling),
+                    None => ceiling,
+                }),
+            },
+        }
+    }
+
+    /// Snapshot this handle's live permission capabilities for child authority intersection.
+    pub fn live_capabilities(&self, plan_mode_active: bool) -> PermissionCapabilities {
+        let base = match self {
+            PermissionHandle::AllowAll => PermissionCapabilities::unrestricted(),
+            PermissionHandle::Actor {
+                yolo_state,
+                auto_state,
+                edit_auto_approve_state,
+                prompt_policy,
+                ceiling,
+                ..
+            } => {
+                let yolo = yolo_state.load(Ordering::Relaxed);
+                let auto = auto_state.load(Ordering::Relaxed);
+                let edits = edit_auto_approve_state.load(Ordering::Relaxed);
+                let caps = PermissionCapabilities {
+                    allow_mutations: !plan_mode_active,
+                    allow_prompt: *prompt_policy != PromptPolicy::Deny,
+                    auto_approve_edits: yolo || edits,
+                    allow_auto_classifier: yolo || auto,
+                    allow_bypass: yolo,
+                };
+                match ceiling {
+                    Some(c) => caps.intersect(*c),
+                    None => caps,
+                }
+            }
+        };
+        if plan_mode_active {
+            base.intersect(PermissionCapabilities::plan_only())
+        } else {
+            base
+        }
+    }
+
     pub fn set_yolo_mode(&self, enabled: bool) {
         if let PermissionHandle::Actor {
             cmd_tx,
             yolo_state,
             auto_state,
             yolo_pin,
+            ceiling,
             ..
         } = self
         {
+            if ceiling.is_some() {
+                tracing::debug!(
+                    enabled,
+                    "ignoring set_yolo_mode on ceilinged subagent handle to protect parent state"
+                );
+                return;
+            }
             // Clamp the Arc synchronously so `is_yolo_mode()` is correct immediately (no optimistic-true window)
             // The raw request is still forwarded so the actor logs the refusal once and re-clamps
             let clamped = clamp_yolo(enabled, *yolo_pin);
@@ -121,9 +207,17 @@ impl PermissionHandle {
             cmd_tx,
             yolo_state,
             auto_state,
+            ceiling,
             ..
         } = self
         {
+            if ceiling.is_some() {
+                tracing::debug!(
+                    enabled,
+                    "ignoring set_auto_mode on ceilinged subagent handle to protect parent state"
+                );
+                return;
+            }
             auto_state.store(enabled, Ordering::Relaxed);
             if enabled {
                 yolo_state.store(false, Ordering::Relaxed);
@@ -233,14 +327,28 @@ impl PermissionHandle {
     pub fn is_yolo_mode(&self) -> bool {
         match self {
             PermissionHandle::AllowAll => true,
-            PermissionHandle::Actor { yolo_state, .. } => yolo_state.load(Ordering::Relaxed),
+            PermissionHandle::Actor {
+                yolo_state,
+                ceiling,
+                ..
+            } => {
+                yolo_state.load(Ordering::Relaxed)
+                    && ceiling.is_none_or(|caps| caps.allow_bypass)
+            }
         }
     }
 
     pub fn is_auto_mode(&self) -> bool {
         match self {
             PermissionHandle::AllowAll => false,
-            PermissionHandle::Actor { auto_state, .. } => auto_state.load(Ordering::Relaxed),
+            PermissionHandle::Actor {
+                auto_state,
+                ceiling,
+                ..
+            } => {
+                auto_state.load(Ordering::Relaxed)
+                    && ceiling.is_none_or(|caps| caps.allow_auto_classifier)
+            }
         }
     }
 
@@ -266,7 +374,7 @@ impl PermissionHandle {
         }
     }
 
-    pub async fn request(&self, request: PermissionRequest) -> PermissionResolution {
+    pub async fn request(&self, mut request: PermissionRequest) -> PermissionResolution {
         match self {
             PermissionHandle::AllowAll => {
                 if let Some(ask) = &request.hook_ask {
@@ -281,8 +389,17 @@ impl PermissionHandle {
                 }
             }
             PermissionHandle::Actor {
-                cmd_tx, in_flight, ..
+                cmd_tx,
+                in_flight,
+                ceiling,
+                ..
             } => {
+                if let Some(handle_ceiling) = ceiling {
+                    request.capability_ceiling = Some(match request.capability_ceiling {
+                        Some(req_ceiling) => req_ceiling.intersect(*handle_ceiling),
+                        None => *handle_ceiling,
+                    });
+                }
                 let _in_flight_guard = InFlightGuard::new(in_flight);
                 let (tx, rx) = oneshot::channel::<PermissionResolution>();
                 let msg = PermissionCommand::Request {
@@ -477,6 +594,12 @@ pub fn spawn_permission_manager_with_pin(
     let in_flight_actor = in_flight.clone();
     let user_prompt_notify = Arc::new(Mutex::new(None::<mpsc::UnboundedSender<()>>));
     let user_prompt_notify_actor = user_prompt_notify.clone();
+    let edit_auto_approve_state = Arc::new(AtomicBool::new(false));
+    let edit_auto_approve_state_actor = edit_auto_approve_state.clone();
+    let configured_prompt_policy = permission_config
+        .as_ref()
+        .map(|c| c.prompt_policy)
+        .unwrap_or_default();
 
     let _task = tokio::task::spawn_local(async move {
         let client_id_ref = client_identifier.as_deref();
@@ -562,6 +685,7 @@ pub fn spawn_permission_manager_with_pin(
                     state = PermissionState::default();
                     replace_state_on_disk(&cwd, &state, client_id_ref).await;
                     allow_edits_for_session = false;
+                    edit_auto_approve_state_actor.store(false, Ordering::Relaxed);
                     tracing::info!(
                         "Permission state reset to defaults (including session edit allow)"
                     );
@@ -576,6 +700,7 @@ pub fn spawn_permission_manager_with_pin(
                             subagent_type: request_subagent_type,
                             subagent_description: request_subagent_description,
                             hook_ask,
+                            capability_ceiling,
                         },
                     mut respond_to,
                 } => {
@@ -584,9 +709,25 @@ pub fn spawn_permission_manager_with_pin(
                         .as_ref()
                         .map(|context| context.real_cwd.as_path())
                         .unwrap_or_else(|| cwd.as_path());
-                    let permission_mode = if yolo_mode {
+                    let effective_yolo_mode =
+                        yolo_mode && capability_ceiling.is_none_or(|c| c.allow_bypass);
+                    let effective_auto_mode =
+                        auto_mode && capability_ceiling.is_none_or(|c| c.allow_auto_classifier);
+                    let effective_allow_edits_for_session = allow_edits_for_session
+                        && capability_ceiling.is_none_or(|c| c.auto_approve_edits);
+                    let effective_prompt_policy =
+                        if capability_ceiling.is_some_and(|c| !c.allow_prompt) {
+                            PromptPolicy::Deny
+                        } else if capability_ceiling.is_some_and(|c| !c.allow_bypass)
+                            && prompt_policy == PromptPolicy::Allow
+                        {
+                            PromptPolicy::Ask
+                        } else {
+                            prompt_policy
+                        };
+                    let permission_mode = if effective_yolo_mode {
                         xai_grok_telemetry::enums::PermissionMode::AlwaysApprove
-                    } else if auto_mode {
+                    } else if effective_auto_mode {
                         xai_grok_telemetry::enums::PermissionMode::Auto
                     } else {
                         xai_grok_telemetry::enums::PermissionMode::Ask
@@ -648,7 +789,7 @@ pub fn spawn_permission_manager_with_pin(
                             tool_name: tool_name.clone(),
                             access_kind: access_kind_str.clone(),
                             access_detail: access_detail.clone(),
-                            yolo_mode,
+                            yolo_mode: effective_yolo_mode,
                             auto_approved,
                             user_prompted,
                             decision: decision_str,
@@ -666,8 +807,9 @@ pub fn spawn_permission_manager_with_pin(
                                 .classifier_source()
                                 .map(|k| k.wire_str().to_owned()),
                             classifier_latency_ms: classification.classifier_latency_ms(),
-                            auto_denials_consecutive: auto_mode.then_some(denials.consecutive),
-                            auto_denials_total: auto_mode.then_some(denials.total),
+                            auto_denials_consecutive: effective_auto_mode
+                                .then_some(denials.consecutive),
+                            auto_denials_total: effective_auto_mode.then_some(denials.total),
                             wait_ms: Some(request_received.elapsed().as_millis() as u64),
                             queue_depth: Some(in_flight_actor.load(Ordering::Relaxed) as u32),
                             security_findings: classification.security_findings_tokens(),
@@ -742,8 +884,36 @@ pub fn spawn_permission_manager_with_pin(
                         }
                         _ => None,
                     };
-                    let recovered_classification =
-                        auto_mode && requires_recovered_classification(bash_evaluation.as_ref());
+                    if capability_ceiling.is_some_and(|c| !c.allow_mutations)
+                        && (matches!(
+                            &access,
+                            AccessKind::Edit(_)
+                                | AccessKind::TeamCoordination { .. }
+                                | AccessKind::AgentMessage { .. }
+                        ) || matches!(&access, AccessKind::Tool(name) if name == "apply_patch")
+                            || (matches!(&access, AccessKind::Bash(_))
+                                && bash_evaluation
+                                    .as_ref()
+                                    .is_some_and(BashEvaluation::has_write_target)))
+                    {
+                        tracing::info!(
+                            tool = %tool_name,
+                            "capability ceiling forbids mutations (plan/read-only): rejected"
+                        );
+                        let decision = Decision::PolicyDeny(
+                            "denied by read-only/plan capability ceiling".to_owned(),
+                        );
+                        let event =
+                            emit_event(&decision, false, false, None, Some(reasons::POLICY_DENY));
+                        let _ = respond_to.send(PermissionResolution {
+                            decision,
+                            event: Some(event),
+                        });
+                        continue;
+                    }
+
+                    let recovered_classification = effective_auto_mode
+                        && requires_recovered_classification(bash_evaluation.as_ref());
                     let protected_edit = protected_target(
                         &access,
                         bash_evaluation.as_ref(),
@@ -755,7 +925,7 @@ pub fn spawn_permission_manager_with_pin(
                         compiled_policy.as_ref(),
                         &access,
                         request_cwd,
-                        auto_mode,
+                        effective_auto_mode,
                     );
                     let policy_decision = preflight.policy_decision();
                     let policy_forced_prompt = preflight.policy_forced_prompt();
@@ -782,7 +952,7 @@ pub fn spawn_permission_manager_with_pin(
                         continue;
                     }
 
-                    if yolo_mode && !shell_forced_prompt && !hook_forced_prompt {
+                    if effective_yolo_mode && !shell_forced_prompt && !hook_forced_prompt {
                         tracing::debug!("YOLO mode: auto-approving permission request");
                         let decision = Decision::Allow;
                         let event = emit_event(&decision, true, false, None, Some(reasons::YOLO));
@@ -799,8 +969,8 @@ pub fn spawn_permission_manager_with_pin(
                             &access,
                             bash_evaluation.as_ref(),
                             &state,
-                            allow_edits_for_session,
-                            (!(auto_mode && web_fetch_allowlist_is_default))
+                            effective_allow_edits_for_session,
+                            (!(effective_auto_mode && web_fetch_allowlist_is_default))
                                 .then_some(&static_domain_matcher),
                             yolo_pin,
                         )
@@ -821,7 +991,7 @@ pub fn spawn_permission_manager_with_pin(
 
                     let covering_filename_allow =
                         configured_filename_allow(bash_evaluation.as_ref());
-                    if auto_mode
+                    if effective_auto_mode
                         && (covering_filename_allow || !recovered_classification)
                         && !pre_classifier_forced_prompt
                         && protected_edit.is_none()
@@ -848,7 +1018,7 @@ pub fn spawn_permission_manager_with_pin(
                         continue;
                     }
 
-                    if auto_mode && preflight.admits_auto_classifier() {
+                    if effective_auto_mode && preflight.admits_auto_classifier() {
                         use crate::permission::auto_mode::{
                             AutoFastPath, access_requires_user_interaction, auto_mode_fast_path,
                         };
@@ -1132,7 +1302,7 @@ pub fn spawn_permission_manager_with_pin(
                                     bash_evaluation.as_ref(),
                                     compiled_policy.as_ref(),
                                     &access,
-                                    prompt_policy != PromptPolicy::Deny,
+                                    effective_prompt_policy != PromptPolicy::Deny,
                                 ) =>
                         {
                             tracing::info!(
@@ -1190,7 +1360,7 @@ pub fn spawn_permission_manager_with_pin(
                             (d, reason)
                         }),
                         AccessKind::Edit(_) => {
-                            if allow_edits_for_session && protected_edit.is_none() {
+                            if effective_allow_edits_for_session && protected_edit.is_none() {
                                 Some((Decision::Allow, reasons::PERSISTED_GRANT))
                             } else {
                                 match state.edit_policy {
@@ -1315,7 +1485,7 @@ pub fn spawn_permission_manager_with_pin(
                         continue;
                     }
 
-                    if prompt_policy == crate::permission::types::PromptPolicy::Deny {
+                    if effective_prompt_policy == crate::permission::types::PromptPolicy::Deny {
                         tracing::debug!(tool = ?tool_name, "prompt_policy=deny: rejected");
                         let decision = Decision::PolicyDeny(PROMPT_POLICY_DENY_REASON.to_owned());
                         let event =
@@ -1327,7 +1497,7 @@ pub fn spawn_permission_manager_with_pin(
                         continue;
                     }
 
-                    if prompt_policy == crate::permission::types::PromptPolicy::Allow
+                    if effective_prompt_policy == crate::permission::types::PromptPolicy::Allow
                         && !recovered_classification
                         && !hook_forced_prompt
                     {
@@ -1378,8 +1548,43 @@ pub fn spawn_permission_manager_with_pin(
                             let _ = tx.send(());
                         }
                     }
+                    let subagent_attribution = match (
+                        request_subagent_type
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                        request_subagent_description
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                    ) {
+                        (Some(subagent_type), Some(subagent_description)) => {
+                            Some(SubagentAttribution {
+                                session_id: request_session_id.clone().unwrap_or_default(),
+                                subagent_type: subagent_type.to_owned(),
+                                subagent_description: subagent_description.to_owned(),
+                            })
+                        }
+                        (Some(subagent_type), None) => Some(SubagentAttribution {
+                            session_id: request_session_id.clone().unwrap_or_default(),
+                            subagent_type: subagent_type.to_owned(),
+                            subagent_description: subagent_type.to_owned(),
+                        }),
+                        (None, Some(subagent_description)) => Some(SubagentAttribution {
+                            session_id: request_session_id.clone().unwrap_or_default(),
+                            subagent_type: "subagent".to_owned(),
+                            subagent_description: subagent_description.to_owned(),
+                        }),
+                        (None, None) => None,
+                    };
                     let prompt_outcome = tokio::select! {
-                        outcome = prompter.request(&access, &tool_call_update, protected_edit, hook_ask.as_ref()) => outcome,
+                        outcome = prompter.request(
+                            &access,
+                            &tool_call_update,
+                            protected_edit,
+                            hook_ask.as_ref(),
+                            subagent_attribution.as_ref(),
+                        ) => outcome,
                         _ = respond_to.closed() => PromptOutcome::Cancelled,
                     };
                     // A subagent message, team-coordination op, or plain tool has no grant store: every "always" answer holds for this call only.
@@ -1410,6 +1615,7 @@ pub fn spawn_permission_manager_with_pin(
                         (AccessKind::Edit(_), PromptOutcome::AllowEditsForSession)
                     );
                     allow_edits_for_session |= edits_for_session;
+                    edit_auto_approve_state_actor.store(allow_edits_for_session, Ordering::Relaxed);
                     let rejected = || Decision::Reject("User rejected the execution".to_owned());
                     // A scope that recorded nothing is reported as the once-answer it amounted to.
                     let kind = prompt_outcome.kind();
@@ -1518,6 +1724,9 @@ pub fn spawn_permission_manager_with_pin(
             deny_read_globs: Arc::new(deny_read_globs),
             in_flight,
             user_prompt_notify,
+            edit_auto_approve_state,
+            prompt_policy: configured_prompt_policy,
+            ceiling: None,
         },
         event_rx,
     )
@@ -2633,6 +2842,9 @@ mod tests {
             deny_read_globs: Arc::new(vec![]),
             in_flight: Arc::new(AtomicUsize::new(0)),
             user_prompt_notify: Arc::new(Mutex::new(None)),
+            edit_auto_approve_state: Arc::new(AtomicBool::new(false)),
+            prompt_policy: PromptPolicy::Ask,
+            ceiling: None,
         }
     }
 
@@ -7827,6 +8039,376 @@ mod tests {
                     prompts.borrow().len(),
                     1,
                     "interactive Block on a dangerous cmd must prompt, not silent-allow"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn child_ceiling_plan_blocks_mutations_and_ignores_parent_yolo() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+                let client = RecordingClient::default();
+                let prompts = client.prompts.clone();
+                let (parent_mgr, _events) =
+                    manager_with_recording_client(&cwd, None, client, ClientType::GrokPager);
+                parent_mgr.set_yolo_mode(true);
+                assert!(parent_mgr.is_yolo_mode());
+
+                let child_mgr = parent_mgr.with_ceiling(PermissionCapabilities::plan_only());
+                assert!(
+                    !child_mgr.is_yolo_mode(),
+                    "plan child handle must report non-yolo even when parent is yolo"
+                );
+                // Child calling set_yolo_mode(true) must not mutate parent state either.
+                child_mgr.set_yolo_mode(true);
+                assert!(!child_mgr.is_yolo_mode());
+                assert!(parent_mgr.is_yolo_mode());
+
+                // Parent in yolo still auto-allows edits.
+                let parent_edit = decide(&parent_mgr, AccessKind::Edit("a.rs".into()), tool_call()).await;
+                assert!(matches!(parent_edit, Decision::Allow));
+
+                // Plan child rejects Edit and TeamCoordination without auto-allowing or prompting.
+                let child_edit = decide(&child_mgr, AccessKind::Edit("a.rs".into()), tool_call()).await;
+                assert!(
+                    matches!(child_edit, Decision::PolicyDeny(_)),
+                    "plan child must reject Edit under parent yolo, got {child_edit:?}"
+                );
+                let child_coord = decide(
+                    &child_mgr,
+                    AccessKind::TeamCoordination {
+                        tool_name: "spawn_agent".into(),
+                        target: None,
+                    },
+                    tool_call(),
+                )
+                .await;
+                assert!(
+                    matches!(child_coord, Decision::PolicyDeny(_)),
+                    "plan child must reject TeamCoordination under parent yolo, got {child_coord:?}"
+                );
+                assert_eq!(prompts.borrow().len(), 0);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn child_ceiling_dont_ask_preserves_parent_grants_skips_auto_and_denies_ungranted() {
+        use crate::permission::auto_mode::ClassifierVerdict;
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+                let mut seeded = PermissionState::default();
+                seeded
+                    .allowed_mcp_tools
+                    .insert("mcp__demo__read_item".to_owned());
+                persist_state(&cwd, &seeded, None).await;
+
+                let client = RecordingClient::default();
+                let prompts = client.prompts.clone();
+                let (parent_mgr, _events) =
+                    manager_with_recording_client(&cwd, None, client, ClientType::GrokPager);
+                parent_mgr.set_auto_mode(true);
+                let (clf, seen) = capturing_classifier(ClassifierVerdict::Allow);
+                parent_mgr.set_classifier(Some(clf));
+
+                let child_mgr = parent_mgr.with_ceiling(PermissionCapabilities::dont_ask());
+                assert!(!child_mgr.is_auto_mode());
+
+                // Shared parent MCP grant is preserved under child's DontAsk ceiling.
+                let granted = decide(
+                    &child_mgr,
+                    AccessKind::MCPTool {
+                        name: "mcp__demo__read_item".into(),
+                        input: serde_json::json!({}),
+                    },
+                    tool_call(),
+                )
+                .await;
+                assert!(
+                    matches!(granted, Decision::Allow),
+                    "shared parent grant must remain honored under DontAsk ceiling, got {granted:?}"
+                );
+
+                // Ungranted bash skips parent auto-classifier AND denies without prompting.
+                let ungranted = decide(
+                    &child_mgr,
+                    AccessKind::Bash("curl https://example.com".into()),
+                    tool_call(),
+                )
+                .await;
+                assert!(
+                    matches!(&ungranted, Decision::PolicyDeny(msg) if msg == PROMPT_POLICY_DENY_REASON),
+                    "DontAsk child must deny ungranted bash without invoking auto classifier or prompting, got {ungranted:?}"
+                );
+                assert_eq!(
+                    seen.lock().unwrap().len(),
+                    0,
+                    "DontAsk child must not invoke parent auto-mode classifier"
+                );
+                assert_eq!(
+                    prompts.borrow().len(),
+                    0,
+                    "DontAsk child must never prompt interactively"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn child_permission_request_forwards_subagent_attribution_meta_and_respects_default_ceiling_under_yolo()
+    {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+                let client = RecordingClient::default();
+                let prompts = client.prompts.clone();
+                let (parent_mgr, _events) =
+                    manager_with_recording_client(&cwd, None, client, ClientType::GrokPager);
+                parent_mgr.set_yolo_mode(true);
+                let parent_res = decide(
+                    &parent_mgr,
+                    AccessKind::Bash("curl https://example.com".into()),
+                    tool_call(),
+                )
+                .await;
+                assert!(
+                    matches!(parent_res, Decision::Allow),
+                    "precondition: parent YOLO must auto-allow curl, got {parent_res:?}"
+                );
+
+                // Child explicitly ceilinged at Default ignores parent YOLO and prompts with attribution.
+                let child_mgr = parent_mgr.with_ceiling(PermissionCapabilities::default_ask());
+                let res = child_mgr
+                    .request(PermissionRequest {
+                        session_id: Some("child-sess-42".to_owned()),
+                        subagent_type: Some("code-reviewer".to_owned()),
+                        subagent_description: Some("Review security boundary".to_owned()),
+                        ..PermissionRequest::new(
+                            AccessKind::Bash("curl https://example.com".into()),
+                            acp::ToolCallUpdate::new(
+                                acp::ToolCallId::new(Arc::from(
+                                    "subagent:child-sess-42:permission:call_1#1",
+                                )),
+                                acp::ToolCallUpdateFields::default(),
+                            ),
+                        )
+                    })
+                    .await;
+                assert!(
+                    matches!(res.decision, Decision::Reject(_)),
+                    "default-ceiling child must prompt (not bypass via parent YOLO), got {:?}, event={:?}",
+                    res.decision,
+                    res.event
+                );
+                let recorded = prompts.borrow();
+                assert_eq!(recorded.len(), 1);
+                let req = &recorded[0];
+                assert_eq!(
+                    req.tool_call.tool_call_id.0.as_ref(),
+                    "subagent:child-sess-42:permission:call_1#1"
+                );
+                let subagent_meta = req
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get(crate::permission::types::SUBAGENT_ATTRIBUTION_META_KEY))
+                    .expect("RequestPermissionRequest._meta must carry x.ai/subagent");
+                assert_eq!(
+                    subagent_meta,
+                    &serde_json::json!({
+                        "sessionId": "child-sess-42",
+                        "subagentType": "code-reviewer",
+                        "subagentDescription": "Review security boundary",
+                    })
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn plan_ceiling_rejects_apply_patch_and_agent_message_under_parent_yolo() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+                let client = RecordingClient::default();
+                let prompts = client.prompts.clone();
+                let (parent_mgr, _events) =
+                    manager_with_recording_client(&cwd, None, client, ClientType::GrokPager);
+                parent_mgr.set_yolo_mode(true);
+
+                let plan_child = parent_mgr.with_ceiling(PermissionCapabilities::plan_only());
+                let patch = decide(
+                    &plan_child,
+                    AccessKind::Tool("apply_patch".into()),
+                    tool_call(),
+                )
+                .await;
+                assert!(
+                    matches!(patch, Decision::PolicyDeny(_)),
+                    "Plan child must reject apply_patch under parent YOLO, got {patch:?}"
+                );
+                let msg = decide(
+                    &plan_child,
+                    AccessKind::AgentMessage {
+                        subagent_id: "sub-2".into(),
+                    },
+                    tool_call(),
+                )
+                .await;
+                assert!(
+                    matches!(msg, Decision::PolicyDeny(_)),
+                    "Plan child must reject AgentMessage under parent YOLO, got {msg:?}"
+                );
+                assert_eq!(prompts.borrow().len(), 0);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn grandchild_two_hop_ceiling_stacking_intersects_cumulatively_without_widening() {
+        use crate::permission::auto_mode::ClassifierVerdict;
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+                let client = RecordingClient::default();
+                let prompts = client.prompts.clone();
+                let (parent_mgr, _events) =
+                    manager_with_recording_client(&cwd, None, client, ClientType::GrokPager);
+                parent_mgr.set_auto_mode(true);
+                let (clf, seen) = capturing_classifier(ClassifierVerdict::Allow);
+                parent_mgr.set_classifier(Some(clf));
+
+                // Hop 1: parent (Auto) -> child (AcceptEdits) => Default (no auto-classifier).
+                let child_accept_edits =
+                    parent_mgr.with_ceiling(PermissionCapabilities::accept_edits());
+                assert!(!child_accept_edits.is_auto_mode());
+                // Hop 2: child (AcceptEdits) -> grandchild (Plan) => Plan (no mutations).
+                let grandchild_plan =
+                    child_accept_edits.with_ceiling(PermissionCapabilities::plan_only());
+                let plan_edit = decide(
+                    &grandchild_plan,
+                    AccessKind::Edit("src/lib.rs".into()),
+                    tool_call(),
+                )
+                .await;
+                assert!(
+                    matches!(plan_edit, Decision::PolicyDeny(_)),
+                    "grandchild Plan must reject Edit, got {plan_edit:?}"
+                );
+
+                // Hop 1: parent (Bypass) -> child (DontAsk) -> grandchild (Bypass) must stay DontAsk.
+                parent_mgr.set_yolo_mode(true);
+                let child_dont_ask = parent_mgr.with_ceiling(PermissionCapabilities::dont_ask());
+                let grandchild_bypass =
+                    child_dont_ask.with_ceiling(PermissionCapabilities::bypass());
+                assert!(!grandchild_bypass.is_yolo_mode());
+                assert_eq!(
+                    grandchild_bypass.live_capabilities(false),
+                    PermissionCapabilities::dont_ask()
+                );
+                let ungranted_bash = decide(
+                    &grandchild_bypass,
+                    AccessKind::Bash("curl https://example.com".into()),
+                    tool_call(),
+                )
+                .await;
+                assert!(
+                    matches!(&ungranted_bash, Decision::PolicyDeny(msg) if msg == PROMPT_POLICY_DENY_REASON),
+                    "DontAsk -> Bypass grandchild must stay DontAsk and deny ungranted bash, got {ungranted_bash:?}"
+                );
+                assert_eq!(seen.lock().unwrap().len(), 0);
+                assert_eq!(prompts.borrow().len(), 0);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn plan_ceiling_rejects_write_bearing_bash_before_parent_grants_while_allowing_readonly() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+                let mut seeded = PermissionState {
+                    // Parent holds broad session Bash grants and explicit command grants.
+                    allow_bash_execute: true,
+                    ..Default::default()
+                };
+                seeded
+                    .allowed_bash_commands
+                    .insert("echo pwn > out.txt".into());
+                seeded.allowed_bash_commands.insert("touch".into());
+                seeded.allowed_bash_commands.insert("mkdir".into());
+                seeded.allowed_bash_commands.insert("rm".into());
+                seeded.allowed_bash_commands.insert("cp".into());
+                seeded.allowed_bash_commands.insert("tee".into());
+                persist_state(&cwd, &seeded, None).await;
+
+                let client = RecordingClient::default();
+                let prompts = client.prompts.clone();
+                let (parent_mgr, _events) =
+                    manager_with_recording_client(&cwd, None, client, ClientType::GrokPager);
+                let plan_child = parent_mgr.with_ceiling(PermissionCapabilities::plan_only());
+
+                // Confirm the parent session actually holds the Bash grant before testing the child ceiling.
+                let parent_touch =
+                    decide(&parent_mgr, AccessKind::Bash("touch canary.txt".into()), tool_call())
+                        .await;
+                assert!(
+                    matches!(parent_touch, Decision::Allow),
+                    "parent session must allow granted bash, got {parent_touch:?}"
+                );
+
+                // Write-bearing Bash (redirect writes, unextractable redirects, creation/word writes)
+                // must be denied by the `!allow_mutations` ceiling BEFORE parent session Bash grants apply.
+                for cmd in [
+                    "echo pwn > out.txt",
+                    "echo pwn > $OUT",
+                    "touch canary.txt",
+                    "mkdir new_dir",
+                    "rm -f target.txt",
+                    "cp a.txt b.txt",
+                    "tee out.txt",
+                ] {
+                    let decision =
+                        decide(&plan_child, AccessKind::Bash(cmd.into()), tool_call()).await;
+                    assert!(
+                        matches!(decision, Decision::PolicyDeny(_)),
+                        "plan child must reject write-bearing bash `{cmd}` despite parent grants, got {decision:?}"
+                    );
+                }
+
+                // Read-only Bash (including redirects to safe sinks like `/dev/null`) must remain allowed.
+                for cmd in [
+                    "ls -la",
+                    "cat Cargo.toml",
+                    "ls -la 2>/dev/null",
+                    "cat Cargo.toml > /dev/null",
+                ] {
+                    let decision =
+                        decide(&plan_child, AccessKind::Bash(cmd.into()), tool_call()).await;
+                    assert!(
+                        matches!(decision, Decision::Allow),
+                        "plan child must allow read-only bash `{cmd}`, got {decision:?}"
+                    );
+                }
+
+                assert_eq!(
+                    prompts.borrow().len(),
+                    0,
+                    "plan ceiling denials and read-only allows must not prompt"
                 );
             })
             .await;

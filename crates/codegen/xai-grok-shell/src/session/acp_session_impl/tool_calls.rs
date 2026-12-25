@@ -722,8 +722,7 @@ impl SessionActor {
                 )
                 .await;
             let call_name = call.function.name.clone();
-            match self
-                .prepare_tool_call(call, deferred_followups, requested_model)
+            match Box::pin(self.prepare_tool_call(call, deferred_followups, requested_model))
                 .await?
             {
                 Ok(prepared) => {
@@ -1997,11 +1996,8 @@ impl SessionActor {
             };
             let canonical_permission_tool_name =
                 crate::session::telemetry::canonical_permission_tool_name(&access_kind);
-            let subagent_session_id = if self.startup_hints.is_subagent {
-                Some(self.session_id_string())
-            } else {
-                None
-            };
+            let subagent_attr = self.subagent_permission_attribution();
+            let subagent_session_id = subagent_attr.as_ref().map(|a| a.session_id.clone());
             let perm_mode = if self.permissions.is_yolo_mode() {
                 xai_grok_telemetry::enums::PermissionMode::AlwaysApprove
             } else if self.permissions.is_auto_mode() {
@@ -2015,7 +2011,7 @@ impl SessionActor {
                     access_kind: telemetry_access_kind,
                     permission_mode: perm_mode,
                     subagent_session_id: subagent_session_id.clone(),
-                    subagent_type: None,
+                    subagent_type: subagent_attr.as_ref().map(|a| a.subagent_type.clone()),
                 },
             );
             let perm_start = self.events.permission_requested(&call.function.name);
@@ -2034,24 +2030,30 @@ impl SessionActor {
             let perm_wait_span = xai_grok_telemetry::region::Region::from_span(
                 tracing::info_span!("permission.wait", wait_ms = tracing::field::Empty),
             );
-            let resolution = {
+            let resolution = Box::pin(async {
+                let pending_reservation = self.pending_interaction_target().prepare(
+                    tool_call_id.0.as_ref(),
+                    crate::session::pending_interaction::PendingKind::Permission,
+                );
+                let mut tool_call_update = tool_call_update;
+                tool_call_update.tool_call_id =
+                    acp::ToolCallId::new(pending_reservation.key().to_owned());
                 let _pending_guard =
-                    crate::session::pending_interaction::PendingInteractionGuard::new(
-                        self.pending_interactions.clone(),
-                        self.notifications.gateway.clone(),
-                        self.session_info.id.clone(),
-                        tool_call_id.to_string(),
-                        crate::session::pending_interaction::PendingKind::Permission,
-                    );
+                    pending_reservation.arm(self.notifications.gateway.clone());
                 self.permissions
                     .request(PermissionRequest {
                         path_context,
                         session_id: Some(self.session_info.id.0.to_string()),
+                        subagent_type: subagent_attr.as_ref().map(|a| a.subagent_type.clone()),
+                        subagent_description: subagent_attr
+                            .as_ref()
+                            .map(|a| a.subagent_description.clone()),
                         hook_ask,
                         ..PermissionRequest::new(access_kind.clone(), tool_call_update)
                     })
                     .await
-            };
+            })
+            .await;
             perm_wait_span
                 .span()
                 .record("wait_ms", perm_wait_start.elapsed().as_millis() as i64);
@@ -2370,9 +2372,13 @@ impl SessionActor {
         use xai_grok_tools::implementations::grok_build::exit_plan_mode::{
             ExitPlanModeExtRequest, ExitPlanModeExtResponse,
         };
+        let pending_reservation = self.pending_interaction_target().prepare(
+            tool_call_id.0.as_ref(),
+            crate::session::pending_interaction::PendingKind::PlanApproval,
+        );
         let ext_req = ExitPlanModeExtRequest {
-            session_id: self.session_id_string(),
-            tool_call_id: tool_call_id.to_string(),
+            session_id: pending_reservation.session_id().0.to_string(),
+            tool_call_id: pending_reservation.key().to_owned(),
             plan_content,
         };
         debug_assert!(
@@ -2390,16 +2396,11 @@ impl SessionActor {
         self.plan_mode.lock().set_awaiting_plan_approval(true);
         self.persist_plan_mode_state();
         let clear_awaiting = AwaitingApprovalGuard(self);
-        let resp = {
-            let _pending_guard = crate::session::pending_interaction::PendingInteractionGuard::new(
-                self.pending_interactions.clone(),
-                self.notifications.gateway.clone(),
-                self.session_info.id.clone(),
-                tool_call_id.to_string(),
-                crate::session::pending_interaction::PendingKind::PlanApproval,
-            );
+        let resp = Box::pin(async {
+            let _pending_guard = pending_reservation.arm(self.notifications.gateway.clone());
             self.notifications.gateway.ext_method(ext_request).await
-        };
+        })
+        .await;
         let raw = match resp {
             Ok(raw) => raw,
             Err(err) => {
@@ -4156,5 +4157,161 @@ mod wait_interrupt_tests {
         );
         drop(new);
         assert_eq!(depth.depth(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_plan_approval_correlates_to_parent_session_and_cleans_up_on_drop() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                use std::collections::HashMap;
+                use std::sync::{Arc, Mutex};
+                use xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtRequest;
+
+                let (gw_tx, mut gw_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (pers_tx, _pers_rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut actor = crate::session::acp_session::support::create_test_actor(
+                    0,
+                    256_000,
+                    85,
+                    gw_tx,
+                    pers_tx,
+                )
+                .await;
+                let parent_sid = agent_client_protocol::SessionId::new("parent-root");
+                let parent_pending = Arc::new(Mutex::new(HashMap::new()));
+                let child_sid = actor.session_info.id.0.to_string();
+
+                actor.startup_hints.is_subagent = true;
+                actor.startup_hints.parent_session_id = Some(parent_sid.0.to_string());
+                actor.startup_hints.interaction_routing_session_id = Some(parent_sid.clone());
+                actor.startup_hints.parent_pending_interactions = Some(parent_pending.clone());
+
+                let actor = Arc::new(actor);
+                let actor_in_task = actor.clone();
+                let call_fut = tokio::task::spawn_local(async move {
+                    actor_in_task
+                        .request_plan_approval(
+                            &agent_client_protocol::ToolCallId::new("call_plan"),
+                            Some("# Plan".to_owned()),
+                        )
+                        .await
+                });
+
+                let mut seen_req = None;
+                let mut seen_pending_notif = None;
+                let mut held_tx = None;
+                while seen_req.is_none() || seen_pending_notif.is_none() {
+                    let msg = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        gw_rx.recv(),
+                    )
+                    .await
+                    .expect("expected gateway message")
+                    .expect("gateway open");
+                    match msg {
+                        xai_acp_lib::AcpClientMessage::ExtMethod(args)
+                            if args.request.method.as_ref() == "x.ai/exit_plan_mode" =>
+                        {
+                            let parsed: ExitPlanModeExtRequest =
+                                serde_json::from_str(args.request.params.get()).unwrap();
+                            seen_req = Some(parsed);
+                            held_tx = Some(args.response_tx);
+                        }
+                        xai_acp_lib::AcpClientMessage::ExtNotification(notif)
+                            if notif.method.as_ref() == "x.ai/session_notification" =>
+                        {
+                            let parsed: crate::extensions::notification::SessionNotification =
+                                serde_json::from_str(notif.params.get()).unwrap();
+                            if matches!(
+                                parsed.update,
+                                crate::extensions::notification::SessionUpdate::PendingInteraction { .. }
+                            ) {
+                                seen_pending_notif = Some(parsed);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let ext_req = seen_req.unwrap();
+                assert_eq!(ext_req.session_id, "parent-root");
+                assert_eq!(
+                    ext_req.tool_call_id,
+                    format!("subagent:{child_sid}:plan_approval:call_plan#1")
+                );
+                let notif = seen_pending_notif.unwrap();
+                assert_eq!(notif.session_id, parent_sid);
+                assert_eq!(
+                    parent_pending
+                        .lock()
+                        .unwrap()
+                        .get(&ext_req.tool_call_id)
+                        .copied(),
+                    Some(crate::session::pending_interaction::PendingKind::PlanApproval)
+                );
+
+                // Cancelling the child's parked plan-approval future must remove the parent entry.
+                call_fut.abort();
+                let _ = call_fut.await;
+                drop(held_tx);
+                assert!(
+                    parent_pending.lock().unwrap().is_empty(),
+                    "aborting child plan approval must clean up parent pending_interactions"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn plan_ceiling_child_arms_plan_mode_and_cannot_be_disarmed_by_agent_prompt() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (gw_tx, _gw_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (pers_tx, _pers_rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut actor = crate::session::acp_session::support::create_test_actor(
+                    0,
+                    256_000,
+                    85,
+                    gw_tx,
+                    pers_tx,
+                )
+                .await;
+                actor.startup_hints.is_subagent = true;
+                actor.startup_hints.permission_ceiling = Some(
+                    xai_grok_workspace::permission::types::PermissionCapabilities::plan_only(),
+                );
+                actor.plan_mode.lock().arm_active_locked();
+                assert!(actor.plan_mode.lock().is_active());
+
+                // Neither Agent prompt reconciliation nor exit_plan_mode abandonment may disarm
+                // a Plan-ceiling child's PlanModeTracker.
+                actor.reconcile_plan_mode_with_prompt(crate::session::plan_mode::PromptMode::Agent);
+                actor.leave_plan_mode_to_default();
+                assert!(
+                    actor.plan_mode.lock().is_active(),
+                    "Agent prompt / leave_plan_mode_to_default must not disarm PlanModeTracker on a Plan-ceiling child"
+                );
+                assert_eq!(
+                    *actor.current_prompt_mode.lock(),
+                    crate::session::plan_mode::PromptMode::Plan
+                );
+                let edit = xai_grok_tools::types::tool_io::ToolInput::SearchReplace(
+                    xai_grok_tools::implementations::grok_build::search_replace::SearchReplaceInput {
+                        file_path: "/workspace/src/main.rs".into(),
+                        old_string: "a".into(),
+                        new_string: "b".into(),
+                        replace_all: false,
+                    },
+                );
+                assert_eq!(
+                    super::plan_mode_edit_gate(
+                        &actor.plan_mode.lock(),
+                        &edit,
+                        &super::AccessKind::from(&edit),
+                    ),
+                    super::PlanEditGate::RejectNonPlanFile
+                );
+            })
+            .await;
     }
 }
