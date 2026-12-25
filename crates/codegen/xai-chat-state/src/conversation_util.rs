@@ -6,6 +6,97 @@ use std::sync::Arc;
 
 use xai_grok_sampling_types::conversation::ConversationItem;
 
+/// A memory block is a complete suffix of the primary system message. An
+/// example in the prompt or a human message that quotes the tag has no effect.
+pub fn split_memory_context(prompt: &str) -> (&str, Option<&str>) {
+    let Some(start) = prompt.rfind(crate::MEMORY_CONTEXT_OPEN_TAG) else {
+        return (prompt, None);
+    };
+    let (prefix, block) = prompt.split_at(start);
+    if (!prefix.is_empty() && !prefix.ends_with("\n\n"))
+        || !block
+            .trim_end_matches(['\n', '\r'])
+            .ends_with(crate::MEMORY_CONTEXT_CLOSE_TAG)
+    {
+        return (prompt, None);
+    }
+    (prefix.trim_end_matches('\n'), Some(block))
+}
+
+/// Instructions are pinned to the turn. The admitted manifest comes from
+/// current history, including an insertion or privacy revocation after pinning.
+pub fn with_current_memory(prompt: &str, canonical: &str) -> Arc<str> {
+    let (instructions, old) = split_memory_context(prompt);
+    let (_, current) = split_memory_context(canonical);
+    if old == current {
+        return Arc::from(prompt);
+    }
+    match current {
+        Some(block) if !instructions.is_empty() => Arc::from(format!(
+            "{}\n\n{block}",
+            instructions.trim_end_matches('\n')
+        )),
+        Some(block) => Arc::from(block),
+        None => Arc::from(instructions),
+    }
+}
+
+/// A native checkpoint may cover the system item. In that case the runtime
+/// appends the frozen block in one unprivileged reminder instead.
+pub fn appended_memory_context(item: &ConversationItem) -> Option<&str> {
+    use xai_grok_sampling_types::{ContentPart, SyntheticReason};
+    let ConversationItem::User(user) = item else {
+        return None;
+    };
+    if user.synthetic_reason != SyntheticReason::SystemReminder {
+        return None;
+    }
+    let [ContentPart::Text { text }] = user.content.as_slice() else {
+        return None;
+    };
+    let (open, body) = text.split_once('\n')?;
+    let (body, close) = body.rsplit_once('\n')?;
+    let tag = open.strip_prefix('<')?.strip_suffix('>')?;
+    if close.strip_prefix("</")?.strip_suffix('>')? != tag
+        || !body.starts_with(crate::MEMORY_CONTEXT_OPEN_TAG)
+        || !body.ends_with(crate::MEMORY_CONTEXT_CLOSE_TAG)
+    {
+        return None;
+    }
+    Some(body)
+}
+
+pub fn memory_context(items: &[ConversationItem]) -> Option<&str> {
+    if let Some(ConversationItem::System(system)) = items.first()
+        && system.synthetic_reason.is_primary()
+        && let (_, Some(block)) = split_memory_context(&system.content)
+    {
+        return Some(block);
+    }
+    items.iter().find_map(appended_memory_context)
+}
+
+pub fn is_memory_delta(item: &ConversationItem) -> bool {
+    matches!(item, ConversationItem::User(user)
+        if user.synthetic_reason == xai_grok_sampling_types::SyntheticReason::MemoryDelta)
+}
+
+/// Remove only runtime-origin memory data. In particular, a user's literal
+/// XML examples survive both privacy revocation and a history replay.
+pub fn remove_memory_context(items: &mut Vec<ConversationItem>) -> bool {
+    let mut changed = false;
+    if let Some(ConversationItem::System(system)) = items.first_mut()
+        && system.synthetic_reason.is_primary()
+        && let (prefix, Some(_)) = split_memory_context(&system.content)
+    {
+        system.content = Arc::from(prefix);
+        changed = true;
+    }
+    let count = items.len();
+    items.retain(|item| !is_memory_delta(item) && appended_memory_context(item).is_none());
+    changed || items.len() != count
+}
+
 /// Equal after trimming trailing `\n`/`\r` from both sides.
 /// Attach idempotency: a stored head that differs only by a trailing newline is already matching.
 /// Interior and leading whitespace are significant.

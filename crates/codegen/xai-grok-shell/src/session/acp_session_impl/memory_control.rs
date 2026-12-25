@@ -41,6 +41,32 @@ pub(crate) struct V2MemoryInitFailure {
     pub error: String,
 }
 
+/// Report a failed startup exactly once. Keep no active storage handle or
+/// access policy when admission failed, even if the rollout would expose it.
+pub(super) async fn start_v2_memory(
+    storage: &MemoryStorage,
+    carry_over_legacy: bool,
+) -> Option<MemoryV2AccessResource> {
+    if storage.v2_availability() == Some(xai_grok_memory::storage::V2Availability::Unavailable) {
+        return None;
+    }
+    match initialize_v2_memory(storage, carry_over_legacy).await {
+        Ok(access) => Some(access),
+        Err(failure) => {
+            storage.mark_v2_unavailable();
+            tracing::warn!(
+                target: xai_grok_telemetry::memory_log::TARGET,
+                stage = failure.stage,
+                error = %failure.error,
+                "MEMORY_INIT: memory-v2 {} failed. Memory is disabled for this session. \
+                 Choose a local XDG_STATE_HOME and restart to retry.",
+                failure.stage,
+            );
+            None
+        }
+    }
+}
+
 /// Bring memory v2 up for a session: storage layout, tombstone reconciliation, the file-access
 /// policy that ordinary file tools route memory paths through, and (optionally) the one-time
 /// carry-over of curated legacy `MEMORY.md` files.
@@ -51,6 +77,12 @@ pub(crate) async fn initialize_v2_memory(
     storage: &MemoryStorage,
     carry_over_legacy: bool,
 ) -> Result<MemoryV2AccessResource, V2MemoryInitFailure> {
+    if storage.is_read_only_child() {
+        return Err(V2MemoryInitFailure {
+            stage: "read-only child",
+            error: "Child sessions cannot initialize storage".into(),
+        });
+    }
     crate::session::memory_state::initialize_memory_storage(storage.clone())
         .await
         .map_err(|error| V2MemoryInitFailure {
@@ -104,27 +136,42 @@ pub(crate) async fn initialize_v2_memory(
         )
         .await;
     }
-    Ok(MemoryV2AccessResource(policy))
+    Ok(MemoryV2AccessResource(Arc::new(
+        crate::session::memory::V2MemoryAccessPolicy::for_session(storage),
+    )))
 }
 
 impl SessionActor {
     /// Files the `/memory` modal shows plus the enabled/capability flags that drive its notices.
     /// Errors when the store cannot be listed; callers must not render that as an empty store.
     pub(crate) fn memory_listing(&self) -> Result<MemoryListing, String> {
-        let disabled_reason = self.memory.disabled_reason();
         // Disabled sessions list the configured store: the notes still exist on disk, and the
         // modal hides them behind the disabled notice until `t` turns memory back on.
         let live = self.memory.storage.borrow();
-        let files = match live.as_ref().or(self.memory.configured_storage.as_ref()) {
+        let store = live
+            .as_ref()
+            .or(self.memory.configured_storage.as_ref())
+            .filter(|_| !self.memory.v2_unavailable())
+            .filter(|storage| !storage.is_read_only_child() || self.memory.can_expose_v2());
+        let files = match store {
             Some(storage) => {
-                let paths = storage.list_memory_files().map_err(|e| {
-                    tracing::warn!(
-                        session_id = %self.session_info.id.0,
-                        error = %e,
-                        "failed to list memory files",
-                    );
-                    format!("Failed to list memory files: {e}")
-                })?;
+                let paths = storage
+                    .list_memory_files()
+                    .or_else(|error| {
+                        if self.memory.v2_unavailable() {
+                            Ok(Vec::new())
+                        } else {
+                            Err(error)
+                        }
+                    })
+                    .map_err(|e| {
+                        tracing::warn!(
+                            session_id = %self.session_info.id.0,
+                            error = %e,
+                            "failed to list memory files",
+                        );
+                        format!("Failed to list memory files: {e}")
+                    })?;
                 paths
                     .into_iter()
                     .map(|path| {
@@ -159,10 +206,15 @@ impl SessionActor {
             None => vec![],
         };
         drop(live);
+        let disabled_reason = self.memory.disabled_reason();
         // Legacy saves at compaction/session end when `save_on_end`; its `/dream` is always available.
         let v2 = &self.memory.v2_config;
         let (capture_enabled, dream_enabled) = if self.memory.mode() == Some(MemoryMode::V2) {
-            (v2.capture_enabled, v2.manual_dream_enabled)
+            let writable = !self.memory.is_read_only_child() && !self.memory.v2_unavailable();
+            (
+                writable && v2.capture_enabled,
+                writable && v2.manual_dream_enabled,
+            )
         } else {
             (self.memory.save_on_end, true)
         };
@@ -201,6 +253,12 @@ impl SessionActor {
 
     /// Turn memory on or off for this session and return the message for the user.
     pub(crate) async fn memory_toggle(self: &Arc<Self>, enabled: bool) -> String {
+        if self.memory.v2_unavailable() {
+            return "Memory storage is unavailable for this session. Restart with a local storage directory.".to_owned();
+        }
+        if self.memory.is_read_only_child() {
+            return "Child sessions have read-only access to memory.".to_owned();
+        }
         tracing::info!(
             session_id = %self.session_info.id.0,
             enabled,
@@ -284,6 +342,7 @@ impl SessionActor {
         let access = match initialize_v2_memory(&storage, self.memory.v2_legacy_carryover).await {
             Ok(access) => access,
             Err(failure) => {
+                storage.mark_v2_unavailable();
                 tracing::warn!(
                     target: xai_grok_telemetry::memory_log::TARGET,
                     stage = failure.stage,
@@ -318,6 +377,10 @@ impl SessionActor {
                     .await;
                 return "Memory cannot be enabled while a turn is running; try again when it finishes."
                     .to_owned();
+            }
+            storage.set_v2_enabled(true);
+            if self.memory.v2_unavailable() {
+                return "Memory storage is unavailable for this session.".to_owned();
             }
             self.rebuild_spec.memory_v2_access.set(Some(access));
             *self.memory.storage.borrow_mut() = Some(storage);
@@ -358,9 +421,12 @@ impl SessionActor {
         enabled_message.to_owned()
     }
 
-    async fn disable_memory_for_session(self: &Arc<Self>) -> String {
+    pub(super) async fn disable_memory_for_session(self: &Arc<Self>) -> String {
         let is_v2 = self.memory.mode() == Some(MemoryMode::V2);
         if is_v2 {
+            if let Some(storage) = self.memory.storage.borrow().as_ref() {
+                storage.set_v2_enabled(false);
+            }
             self.memory.stop_capture_worker().await;
             self.memory.dream_workers.cancel_and_join().await;
         }
@@ -378,12 +444,17 @@ impl SessionActor {
         *self.memory.storage.borrow_mut() = None;
         *self.memory.search_counter.borrow_mut() = None;
         if is_v2 {
-            self.rebuild_spec.memory_v2_access.set(None);
-            bridge
-                .update_resources_with(|resources| {
-                    resources.remove::<MemoryV2AccessResource>();
-                })
-                .await;
+            // Keep a child's classifier on the bridge even after revocation.
+            // Otherwise its ordinary file tools could bypass the read-only rule.
+            if !self.memory.is_read_only_child() && !self.memory.v2_unavailable() {
+                self.rebuild_spec.memory_v2_access.set(None);
+                bridge
+                    .update_resources_with(|resources| {
+                        resources.remove::<MemoryV2AccessResource>();
+                    })
+                    .await;
+            }
+            self.revoke_v2_memory_prompt().await;
             match self.sync_v2_memory_prompt().await {
                 MemoryPromptSync::Applied => {}
                 MemoryPromptSync::DeferredForTurn => {
@@ -453,7 +524,11 @@ impl SessionActor {
     ///
     /// `state` is held only around the synchronous agent swap, never across an await.
     pub(super) async fn sync_v2_memory_prompt(&self) -> MemoryPromptSync {
-        let access = self.rebuild_spec.memory_v2_access.get();
+        let access = self
+            .rebuild_spec
+            .memory_v2_access
+            .get()
+            .filter(|access| access.0.is_active() && self.memory.can_expose_v2());
         let rendered = match self.render_memory_prompt(access.as_ref()).await {
             MemoryPromptRender::Rendered(rendered) => rendered,
             MemoryPromptRender::Current => {
@@ -511,20 +586,19 @@ impl SessionActor {
         super::save_system_prompt(&self.session_info, &system_prompt);
 
         let conversation = self.chat_state_handle.get_conversation().await;
-        let manifest_block = match conversation.first() {
-            Some(xai_grok_sampling_types::ConversationItem::System(sys)) if memory_v2_enabled => {
-                sys.content
-                    .find(xai_chat_state::MEMORY_CONTEXT_OPEN_TAG)
-                    .and_then(|start| sys.content.get(start..))
-                    .map(str::to_owned)
+        let canonical = match conversation.first() {
+            Some(xai_grok_sampling_types::ConversationItem::System(sys))
+                if memory_v2_enabled && self.memory.can_expose_v2() =>
+            {
+                sys.content.as_ref()
             }
-            _ => None,
+            _ => "",
         };
-        let head = match manifest_block {
-            Some(block) => format!("{}\n\n{block}", system_prompt.trim_end_matches('\n')),
-            None => system_prompt,
-        };
-        self.chat_state_handle.replace_system_head_guarded(&head).await;
+        let head =
+            xai_chat_state::conversation_util::with_current_memory(&system_prompt, canonical);
+        self.chat_state_handle
+            .replace_system_head_guarded(&head)
+            .await;
         tracing::info!(
             session_id = %self.session_info.id.0,
             memory_v2_enabled,
@@ -535,7 +609,7 @@ impl SessionActor {
     /// `x.ai/memory/flush`: capture every finished or stopped turn now and wait for it to land.
     pub(crate) async fn memory_flush_command(self: &Arc<Self>) -> MemoryFlushResponse {
         use crate::session::memory::v2_capture::FlushResult;
-        if !self.memory.is_enabled() {
+        if self.memory.writable_storage().is_none() {
             return MemoryFlushResponse {
                 flushed: false,
                 disposition: MemoryFlushDisposition::Disabled,
@@ -573,7 +647,7 @@ impl SessionActor {
 
     /// `x.ai/memory/dream`: consolidate now, bypassing the automatic Dream gates.
     pub(crate) async fn memory_dream_command(self: &Arc<Self>) -> MemoryDreamResponse {
-        if !self.memory.is_enabled() {
+        if self.memory.writable_storage().is_none() {
             return MemoryDreamResponse::new(MemoryDreamDisposition::Disabled);
         }
         self.run_dream_slash_command().await

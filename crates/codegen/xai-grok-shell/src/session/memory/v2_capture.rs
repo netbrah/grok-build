@@ -95,12 +95,33 @@ struct ModelObservation {
     body: Option<String>,
 }
 
+/// Guided models may wrap a single JSON value in one complete Markdown fence.
+/// The typed decoder still checks for trailing data and validates the payload.
+pub(crate) fn extract_json_payload(text: &str) -> Result<&str, String> {
+    if text.len() > 512 * 1024 {
+        return Err("memory reply exceeds byte limit".to_owned());
+    }
+    let text = text.trim();
+    let Some(fenced) = text.strip_prefix("```") else {
+        return Ok(text);
+    };
+    let (language, rest) = fenced.split_once('\n').ok_or("missing JSON fence body")?;
+    if !matches!(language.trim(), "" | "json") {
+        return Err("unexpected JSON fence language".into());
+    }
+    let value = rest.strip_suffix("```").ok_or("incomplete JSON fence")?;
+    if !value.ends_with('\n') {
+        return Err("invalid JSON fence terminator".into());
+    }
+    Ok(value.trim())
+}
+
 pub(crate) fn parse_model_outcome(
     text: &str,
     model: &str,
     created_at: i64,
 ) -> Result<CaptureOutcomeDraft, String> {
-    let parsed: ModelOutcome = serde_json::from_str(text)
+    let parsed: ModelOutcome = serde_json::from_str(extract_json_payload(text)?)
         .map_err(|error| format!("malformed extraction output: {error}"))?;
     match (parsed.outcome, parsed.observations) {
         (ModelOutcomeKind::Noop, None) => Ok(CaptureOutcomeDraft::Noop),
@@ -212,7 +233,7 @@ pub(crate) fn extraction_schema() -> serde_json::Value {
                     "properties": {
                         "type": { "type": "string", "enum": ["user", "feedback", "project", "reference"] },
                         "topic_hint": { "type": ["string", "null"] },
-                        "statement": { "type": "string", "maxLength": MAX_STATEMENT_BYTES },
+                        "statement": { "type": "string" },
                         "keywords": { "type": "array", "items": { "type": "string" } },
                         "aliases": { "type": "array", "items": { "type": "string" } },
                         "body": { "type": ["string", "null"] }
@@ -226,6 +247,36 @@ pub(crate) fn extraction_schema() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guided_json_accepts_one_complete_object_and_enforces_statement_bytes() {
+        let noop = r#"{"outcome":"noop","observations":[]}"#;
+        for language in ["", "json"] {
+            let fenced = format!("  ```{language}\n{noop}\n``` ");
+            assert_eq!(
+                parse_model_outcome(&fenced, "fixture", 1).unwrap(),
+                CaptureOutcomeDraft::Noop
+            );
+            for invalid in [
+                format!("preamble {fenced}"),
+                format!("{fenced} {fenced}"),
+                format!("{fenced} trailing"),
+                format!("{noop}{noop}"),
+                format!("```json\n{noop}"),
+            ] {
+                assert!(parse_model_outcome(&invalid, "fixture", 1).is_err());
+            }
+        }
+        let boundary = "é".repeat(MAX_STATEMENT_BYTES / 2);
+        let parse = |statement: &str| {
+            parse_model_outcome(&serde_json::json!({
+            "outcome":"observations",
+            "observations":[{"type":"project","statement":statement,"topic_hint":null,"body":null,"keywords":[],"aliases":[]}]
+        }).to_string(),"fixture",1)
+        };
+        assert!(parse(&boundary).is_ok());
+        assert!(parse(&format!("{boundary}a")).is_err());
+    }
 
     #[test]
     fn missing_ranges_coalesce_without_overlap() {

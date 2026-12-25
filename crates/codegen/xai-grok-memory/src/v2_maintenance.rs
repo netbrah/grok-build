@@ -164,6 +164,9 @@ impl V2MaintenanceStore {
         let scope_dir = scope_dir.as_ref().to_path_buf();
         let access = V2MemoryAccessPolicy::new(global_root, workspace_root)
             .map_err(|source| V2MaintenanceError::Access(Box::new(source)))?;
+        access
+            .require_scope(&scope_dir, scope)
+            .map_err(|error| V2MaintenanceError::Access(Box::new(error)))?;
         let store = Self {
             state_path: scope_dir.join("memory_state.sqlite"),
             scope_dir,
@@ -720,12 +723,15 @@ impl V2MaintenanceStore {
                 .remove_topic_file_in_transaction(&absolute, transaction)
                 .map_err(|source| V2MaintenanceError::Access(Box::new(source)))?;
         } else {
+            crate::v2_locality::check_path(&absolute).map_err(V2MaintenanceError::Manifest)?;
             std::fs::remove_file(&absolute)?;
         }
         Ok(TombstoneReconciliation::Removed)
     }
 
     fn drop_from_index<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        crate::v2_locality::check_database(&self.scope_dir.join("index.sqlite"))
+            .map_err(|error| V2MaintenanceError::Access(Box::new(error)))?;
         let storage = MemoryStorage::new_flat(&self.scope_dir, &self.scope_dir);
         let mut index = MemoryIndex::open_or_create(
             &self.scope_dir.join("index.sqlite"),
@@ -743,7 +749,9 @@ impl V2MaintenanceStore {
     }
 
     fn open_state(&self) -> Result<rusqlite::Connection> {
-        JournalMode::for_db_path(&self.state_path)
+        crate::v2_locality::check_database(&self.state_path)
+            .map_err(|error| V2MaintenanceError::Access(Box::new(error)))?;
+        JournalMode::Wal
             .open(&self.state_path)
             .map_err(V2MaintenanceError::Database)
     }
@@ -799,6 +807,12 @@ pub(crate) fn migrate_v2_hardening(connection: &rusqlite::Connection) -> Result<
             source_path TEXT PRIMARY KEY,
             operation_id TEXT NOT NULL,
             evaluated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS memory_v2_terminal_dream_inputs (
+            source_path TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            route TEXT NOT NULL,
+            PRIMARY KEY(source_path, content_hash, route)
         );
         CREATE TABLE IF NOT EXISTS memory_v2_terminal_capture_failures (
             job_id TEXT PRIMARY KEY
@@ -946,7 +960,10 @@ fn remove_retained_file(scope_dir: &Path, relative: &str) -> Result<()> {
     }
     let path = scope_dir.join(relative);
     match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_file() => std::fs::remove_file(path)?,
+        Ok(metadata) if metadata.file_type().is_file() => {
+            crate::v2_locality::check_path(&path).map_err(V2MaintenanceError::Manifest)?;
+            std::fs::remove_file(path)?;
+        }
         Ok(_) => return Err(V2MaintenanceError::Protected),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),

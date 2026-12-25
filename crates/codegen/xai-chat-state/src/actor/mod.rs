@@ -182,21 +182,28 @@ impl ChatStateActor {
 
     fn active_system_prompt(&self) -> Option<std::sync::Arc<str>> {
         let canonical = match self.state.conversation.first() {
-            Some(xai_grok_sampling_types::ConversationItem::System(system)) => &system.content,
-            _ => return self.switch_prompt.clone(),
+            Some(ConversationItem::System(system)) => Some(&system.content),
+            _ => None,
         };
-        let Some(prompt) = &self.switch_prompt else { return Some(canonical.clone()) };
-        if !prompt.contains(crate::MEMORY_CONTEXT_OPEN_TAG)
-            && let Some(start) = canonical.find(crate::MEMORY_CONTEXT_OPEN_TAG)
-            && let Some(block) = canonical.get(start..)
-        {
-            return Some(format!("{}\n\n{block}", prompt.trim_end_matches('\n')).into());
+        let prompt = self.switch_prompt.as_ref().or(canonical)?;
+        if self.switch_prompt.is_none() && !self.state.memory_withheld {
+            return Some(prompt.clone());
         }
-        Some(prompt.clone())
+        let source = if self.state.memory_withheld {
+            ""
+        } else {
+            canonical.map_or("", AsRef::as_ref)
+        };
+        Some(crate::conversation_util::with_current_memory(
+            prompt, source,
+        ))
     }
 
     fn turn_history(&self) -> Vec<xai_grok_sampling_types::ConversationItem> {
         let mut history = self.state.conversation.clone();
+        if self.state.memory_withheld {
+            crate::conversation_util::remove_memory_context(&mut history);
+        }
         if let Some(prompt) = self.active_system_prompt().as_deref() {
             let _ = crate::conversation_util::replace_or_insert_system_head(&mut history, prompt);
         }
@@ -748,6 +755,20 @@ impl ChatStateActor {
             }
             ChatStateCommand::PushUserMessageAndAck { item, reply } => {
                 self.push_user_message(item);
+                let _ = reply.send(());
+            }
+            ChatStateCommand::AcceptMemoryUpdate {
+                expected,
+                item,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let accepted = self.accept_memory_update(expected, item).await;
+                    let _ = reply.send(accepted);
+                }
+            }
+            ChatStateCommand::RevokeMemoryContext { reply } => {
+                self.revoke_memory_context().await;
                 let _ = reply.send(());
             }
             ChatStateCommand::AppendWorkingDirectorySwitchAndAck {

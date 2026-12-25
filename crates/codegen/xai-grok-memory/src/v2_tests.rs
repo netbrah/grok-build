@@ -730,16 +730,11 @@ fn initialization_refuses_network_filesystems_before_creating_state() {
         error,
         V2StorageError::UnsupportedNetworkFilesystem { ref path } if path == &scope
     ));
-    let state_files = std::fs::read_dir(&scope)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("memory_state") || name == "MEMORY.md")
-        .collect::<Vec<_>>();
-    assert!(state_files.is_empty(), "{state_files:?}");
+    assert!(!scope.exists());
 }
 
 #[test]
-fn exclusion_ledger_checks_stat_the_effective_database_path() {
+fn exclusion_ledgers_never_follow_a_per_host_database() {
     let temp = TempDir::new().unwrap();
     let scope = temp.path().join("scope");
     ensure_scope_initialized(temp.path(), &scope, V2MemoryScope::Workspace).unwrap();
@@ -768,14 +763,12 @@ fn exclusion_ledger_checks_stat_the_effective_database_path() {
         is_durably_excluded_with_journal_mode(
             &scope,
             Path::new("topics/forgotten.md"),
-            Some(JournalMode::Truncate),
+            Some(JournalMode::Truncate)
         )
-        .unwrap()
+        .is_err()
     );
     assert!(
-        excluded_manifest_paths_with_journal_mode(&scope, Some(JournalMode::Truncate))
-            .unwrap()
-            .contains("topics/forgotten.md")
+        excluded_manifest_paths_with_journal_mode(&scope, Some(JournalMode::Truncate)).is_err()
     );
     assert!(
         !is_durably_excluded_with_journal_mode(

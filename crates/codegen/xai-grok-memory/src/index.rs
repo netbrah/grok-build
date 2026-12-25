@@ -88,6 +88,22 @@ pub struct MemoryIndex {
 }
 
 impl MemoryIndex {
+    fn check_v2_index(db_path: &Path, storage: &MemoryStorage) -> Result<(), rusqlite::Error> {
+        if storage.mode().is_v2() {
+            let permitted = [storage.global_dir(), storage.workspace_dir()]
+                .into_iter()
+                .any(|root| db_path == root.join("index.sqlite"));
+            if !permitted
+                || storage.v2_availability() != Some(crate::storage::V2Availability::Writable)
+                || storage.preflight_v2().is_err()
+                || crate::v2_locality::check_database(db_path).is_err()
+            {
+                return Err(rusqlite::Error::InvalidPath(db_path.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
     /// Open or create the index database at `db_path`.
     /// `dimensions` sets the embedding vector size for the `chunks_vec` table.
     /// If sqlite-vec failed to load (call `init_sqlite_vec()` first), the index gracefully degrades to FTS-only mode.
@@ -97,6 +113,7 @@ impl MemoryIndex {
         config: MemoryIndexConfig,
         dimensions: usize,
     ) -> Result<Self, rusqlite::Error> {
+        Self::check_v2_index(db_path, &storage)?;
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -113,12 +130,13 @@ impl MemoryIndex {
 
     /// Open an index for lexical-only maintenance without changing the vector
     /// dimension already recorded by the embedding backend.
-    pub(crate) fn open_or_create_preserving_dimensions(
+    pub fn open_or_create_preserving_dimensions(
         db_path: &Path,
         storage: MemoryStorage,
         config: MemoryIndexConfig,
         fallback_dimensions: usize,
     ) -> Result<Self, rusqlite::Error> {
+        Self::check_v2_index(db_path, &storage)?;
         if let Some(parent) = db_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -147,7 +165,7 @@ impl MemoryIndex {
                 .ok()
                 .filter(|dimensions| *dimensions > 0)
                 .ok_or(rusqlite::Error::InvalidQuery)?,
-            None => fallback_dimensions,
+            None => fallback_dimensions.max(1),
         };
         Self::initialize(db, storage, config, dimensions)
     }
@@ -574,6 +592,47 @@ impl MemoryIndex {
     // -----------------------------------------------------------------------
     // Vector operations (no-op if !vec_available)
     // -----------------------------------------------------------------------
+
+    /// A legacy index has only one vector space. Existing unlabelled vectors
+    /// or another route's vectors remain intact and are never compared.
+    pub(crate) fn accepts_embeddings(
+        &self,
+        provider: &dyn super::embedding::EmbeddingProvider,
+    ) -> bool {
+        self.vec_available
+            && provider.dimensions() == self.embedding_dimensions
+            && self
+                .db
+                .query_row(
+                    "SELECT COALESCE(
+                   (SELECT value = ?1 FROM meta WHERE key = 'embedding_scope'),
+                   NOT EXISTS(SELECT 1 FROM chunks_vec_rowids)
+                 )",
+                    params![provider.cache_scope()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+    }
+
+    /// Label the empty cache only on the first successful batch. A concurrent
+    /// writer can win while the request is in flight, so verify after insert.
+    pub(crate) fn bind_embeddings(
+        &self,
+        provider: &dyn super::embedding::EmbeddingProvider,
+    ) -> bool {
+        self.vec_available
+            && provider.dimensions() == self.embedding_dimensions
+            && self
+                .db
+                .execute(
+                    "INSERT OR IGNORE INTO meta(key, value)
+                 SELECT 'embedding_scope', ?1
+                 WHERE NOT EXISTS(SELECT 1 FROM chunks_vec_rowids)",
+                    params![provider.cache_scope()],
+                )
+                .is_ok()
+            && self.accepts_embeddings(provider)
+    }
 
     /// Return chunks that don't have embeddings yet.
     pub fn chunks_without_embeddings(&self) -> Result<Vec<(String, String)>, rusqlite::Error> {

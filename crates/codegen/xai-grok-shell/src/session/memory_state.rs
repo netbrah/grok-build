@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
+use xai_grok_memory::storage::V2Availability;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MemoryInitializationError {
@@ -128,9 +129,15 @@ pub(crate) struct SessionMemory {
     pub configured_mode: Option<crate::config::MemoryMode>,
     /// Rollout and kill switches resolved once at session spawn.
     pub v2_config: crate::config::MemoryV2Config,
+    pub routes: xai_grok_config_types::MemoryRoutes,
+    pub capture_routes: RefCell<
+        std::collections::HashMap<u32, crate::session::acp_session::memory_route::CaptureRoute>,
+    >,
     /// Storage layout resolved at spawn. Retained while disabled so re-enabling
     /// restores the pinned mode and any configured root override.
     pub configured_storage: Option<crate::session::memory::MemoryStorage>,
+    /// Remains observable after a startup failure drops both storage handles.
+    pub v2_status: Option<tokio::sync::watch::Receiver<V2Availability>>,
     /// `--no-memory` / `GROK_MEMORY=0`: memory stays off for the whole process.
     pub process_disabled: bool,
     /// The effective TOML started this session with `[memory] enabled = false`.
@@ -154,6 +161,8 @@ pub(crate) struct SessionMemory {
     /// Per-process latch: the first-turn injection decision already ran in this session segment.
     /// Cross-segment idempotency comes from `conversation_has_memory_context`, not this flag.
     pub context_injected: AtomicBool,
+    pub transcript_reader:
+        Arc<dyn crate::session::memory::transcript_reader::SessionTranscriptReader>,
     pub flush_config: crate::config::MemoryFlushConfig,
     /// When `true`, auto-compact checks are suppressed during the legacy
     /// in-context memory flush. Memory-v2 extraction uses its own worker latch.
@@ -209,8 +218,40 @@ pub(crate) struct MemoryV2TokenTotals {
 }
 
 impl SessionMemory {
+    pub(crate) fn v2_unavailable(&self) -> bool {
+        self.v2_status
+            .as_ref()
+            .is_some_and(|status| *status.borrow() == V2Availability::Unavailable)
+            || self.configured_storage.as_ref().is_some_and(|storage| {
+                storage.v2_availability() == Some(V2Availability::Unavailable)
+            })
+    }
+
+    pub(crate) fn is_read_only_child(&self) -> bool {
+        self.configured_storage
+            .as_ref()
+            .is_some_and(|storage| storage.is_read_only_child())
+    }
+
     pub(crate) fn is_enabled(&self) -> bool {
-        self.storage.borrow().is_some()
+        self.storage.borrow().as_ref().is_some_and(|storage| {
+            !matches!(
+                storage.v2_availability(),
+                Some(V2Availability::Off | V2Availability::Unavailable)
+            )
+        })
+    }
+
+    pub(crate) fn can_write_v2(&self) -> bool {
+        self.storage
+            .borrow()
+            .as_ref()
+            .is_some_and(|storage| storage.v2_availability() == Some(V2Availability::Writable))
+    }
+
+    pub(crate) fn writable_storage(&self) -> Option<crate::session::memory::MemoryStorage> {
+        self.storage()
+            .filter(|storage| !storage.is_read_only_child())
     }
 
     pub(crate) fn mode(&self) -> Option<crate::config::MemoryMode> {
@@ -226,9 +267,7 @@ impl SessionMemory {
     }
 
     pub(crate) fn can_capture_v2(&self) -> bool {
-        self.is_enabled()
-            && self.mode().is_some_and(crate::config::MemoryMode::is_v2)
-            && self.v2_config.can_capture()
+        self.can_write_v2() && self.v2_config.can_capture()
     }
 
     pub(crate) fn can_expose_v2(&self) -> bool {
@@ -251,6 +290,8 @@ impl SessionMemory {
                 || !self.v2_config.file_writes_enabled);
         Some(if self.process_disabled {
             MemoryDisabledReason::ProcessDisabled
+        } else if self.v2_unavailable() {
+            MemoryDisabledReason::StorageUnavailable
         } else if v2_restricted {
             MemoryDisabledReason::RolloutRestricted
         } else if self.configured_storage.is_none() {
@@ -264,7 +305,12 @@ impl SessionMemory {
 
     /// Clone the storage out of the `RefCell`, dropping the borrow immediately.
     pub(crate) fn storage(&self) -> Option<crate::session::memory::MemoryStorage> {
-        self.storage.borrow().clone()
+        self.storage.borrow().clone().filter(|storage| {
+            !matches!(
+                storage.v2_availability(),
+                Some(V2Availability::Off | V2Availability::Unavailable)
+            )
+        })
     }
 
     pub(crate) fn try_acquire_flush_lock(&self) -> bool {
@@ -413,7 +459,7 @@ impl SessionMemory {
             .and_then(|p| p.embed_config.as_ref())
             .map_or(1024, |c| c.dimensions);
         let db_path = storage.workspace_dir().join("index.sqlite");
-        crate::session::memory::MemoryIndex::open_or_create(
+        crate::session::memory::MemoryIndex::open_or_create_preserving_dimensions(
             &db_path,
             storage.clone(),
             Default::default(),

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use xai_grok_tools::types::memory_backend::{MemoryBackend, MemorySearchResult};
 
-use super::embedding::EmbeddingProvider as _;
+use super::embedding::{ApiEmbeddingProvider, EmbeddingProvider as _, EmbeddingRouteResolver};
 use super::observation::{
     MemoryObservationSink, MemoryRetrievalMode, MemorySearchErrorClass, MemorySearchObservation,
     MemorySearchOutcome, MemorySearchSource, MemoryWatcherSyncObservation,
@@ -46,77 +46,6 @@ fn select_search_error_class(
     fts_error_class.or_else(|| is_vector_degraded.then_some(MemorySearchErrorClass::Vector))
 }
 
-/// Embedding-client credentials scoped to a trusted endpoint.
-/// Only [`Self::for_endpoint`] retains a live credential; the empty default fails closed.
-#[derive(Clone, Default)]
-pub struct EndpointScopedCredentials {
-    endpoint: Option<reqwest::Url>,
-    auth_credentials: Option<Arc<dyn xai_grok_auth::AuthCredentialProvider>>,
-    api_key_provider: Option<xai_grok_tools::types::SharedApiKeyProvider>,
-}
-
-// Manual Debug that redacts the credential handles; only their presence shows.
-impl std::fmt::Debug for EndpointScopedCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EndpointScopedCredentials")
-            .field("endpoint", &self.endpoint)
-            .field("has_auth_credentials", &self.auth_credentials.is_some())
-            .field("has_api_key_provider", &self.api_key_provider.is_some())
-            .finish()
-    }
-}
-
-impl EndpointScopedCredentials {
-    pub fn none() -> Self {
-        Self::default()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.auth_credentials.is_none() && self.api_key_provider.is_none()
-    }
-
-    /// Retains the credentials only for a trusted, parsable `endpoint`; otherwise drops them.
-    pub fn for_endpoint(
-        endpoint: &str,
-        is_trusted: impl FnOnce(&str) -> bool,
-        auth_credentials: Option<Arc<dyn xai_grok_auth::AuthCredentialProvider>>,
-        api_key_provider: Option<xai_grok_tools::types::SharedApiKeyProvider>,
-    ) -> Self {
-        if is_trusted(endpoint)
-            && let Ok(url) = reqwest::Url::parse(endpoint)
-        {
-            return Self {
-                endpoint: Some(url),
-                auth_credentials,
-                api_key_provider,
-            };
-        }
-        if auth_credentials.is_some() || api_key_provider.is_some() {
-            tracing::info!(
-                target: crate::MEMORY_LOG_TARGET,
-                endpoint,
-                "memory embeddings: session credentials withheld for non-first-party endpoint; its own key, if any, still applies"
-            );
-        }
-        Self::none()
-    }
-
-    fn auth_credentials(&self) -> Option<&Arc<dyn xai_grok_auth::AuthCredentialProvider>> {
-        self.auth_credentials.as_ref()
-    }
-
-    fn api_key_provider(&self) -> Option<&xai_grok_tools::types::SharedApiKeyProvider> {
-        self.api_key_provider.as_ref()
-    }
-
-    fn approved_for(&self, base_url: &str) -> bool {
-        match &self.endpoint {
-            None => self.is_empty(),
-            Some(endpoint) => reqwest::Url::parse(base_url).is_ok_and(|url| &url == endpoint),
-        }
-    }
-}
-
 /// All configuration needed to build a fully-wired [`MemoryBackendImpl`] for a live session.
 /// Grouping these in one struct makes every call site (ToolBridge, first-turn injection, post-compaction recovery) share identical config.
 /// Separately wired paths used to fall back to FTS-only search and ignore `[memory.search]` config because no one place applied all builder methods.
@@ -125,11 +54,8 @@ pub struct MemoryBackendParams {
     pub session_id: String,
     /// Embedding provider config; `None` forces FTS-only fallback everywhere.
     pub embed_config: Option<xai_grok_config_types::MemoryEmbeddingConfig>,
-    /// Base URL for embedding API calls (CLI proxy).
-    /// It must match the endpoint `embedding_credentials` was scoped to; a mismatch fails closed.
-    pub embed_base_url: String,
-    /// API key for embedding API calls.
-    pub embed_api_key: Option<String>,
+    /// Shared handle to the session's committed binding. No URL or key is cached here.
+    pub embedding_resolver: Option<Arc<dyn EmbeddingRouteResolver>>,
     /// Hybrid search scoring config (weights, thresholds, decay, MMR).
     pub search_config: xai_grok_config_types::MemorySearchConfig,
     /// File watcher for sync-on-search; `None` disables external-edit detection.
@@ -138,63 +64,25 @@ pub struct MemoryBackendParams {
     pub stale_claim_secs: i64,
     pub search_source: MemorySearchSource,
     pub observation_sink: Arc<dyn MemoryObservationSink>,
-    pub embedding_credentials: EndpointScopedCredentials,
 }
 
 impl MemoryBackendParams {
-    /// Async so `current_api_key_async` can drive the AuthManager refresh chain; reindex loops outlive the OIDC TTL.
-    pub async fn make_embedding_provider(&self) -> Option<super::embedding::ApiEmbeddingProvider> {
-        build_embedding_provider(
+    pub async fn make_embedding_provider(&self) -> Option<ApiEmbeddingProvider> {
+        resolve_embedding(
             self.embed_config.as_ref(),
-            &self.embedding_credentials,
-            self.embed_api_key.as_deref(),
-            &self.embed_base_url,
+            self.embedding_resolver.as_deref(),
         )
         .await
     }
 }
 
-async fn build_embedding_provider(
+async fn resolve_embedding(
     config: Option<&xai_grok_config_types::MemoryEmbeddingConfig>,
-    credentials: &EndpointScopedCredentials,
-    static_api_key: Option<&str>,
-    base_url: &str,
-) -> Option<super::embedding::ApiEmbeddingProvider> {
+    resolver: Option<&dyn EmbeddingRouteResolver>,
+) -> Option<ApiEmbeddingProvider> {
     let config = config?;
-    if config.model.as_ref().is_none_or(|m| m.is_empty()) {
-        return None;
-    }
-
-    // Enforce at runtime, in release too: a `debug_assert` compiles out of shipped binaries and lets a scoped credential reach an unapproved URL
-    let credentials_approved = credentials.approved_for(base_url);
-    if !credentials_approved {
-        tracing::error!(
-            target: crate::MEMORY_LOG_TARGET,
-            base_url,
-            approved = ?credentials.endpoint,
-            "memory embeddings: scoped credentials do not match the request URL; dropping them"
-        );
-    }
-
-    if credentials_approved && let Some(creds) = credentials.auth_credentials() {
-        let client = super::embedding::build_middleware_client(creds.clone());
-        return super::embedding::ApiEmbeddingProvider::from_config(
-            config,
-            base_url.to_owned(),
-            client,
-        )
-        .map(|provider| provider.with_session_auth(creds.needs_token_auth_header()));
-    }
-
-    let per_call_key = if credentials_approved && let Some(p) = credentials.api_key_provider() {
-        p.current_api_key_async().await
-    } else {
-        None
-    };
-    let session = per_call_key.is_some();
-    let api_key = per_call_key.or_else(|| static_api_key.map(|s| s.to_owned()))?;
-    super::embedding::ApiEmbeddingProvider::from_session(config, base_url.to_owned(), api_key)
-        .map(|provider| provider.with_session_auth(session))
+    config.enabled_model()?;
+    resolver?.resolve(config).await
 }
 
 /// `MemoryBackend` implementation backed by hybrid search (FTS5 + vector KNN).
@@ -205,10 +93,7 @@ pub struct MemoryBackendImpl {
     storage: MemoryStorage,
     /// Embedding config; `None` disables vector search (FTS-only fallback).
     embed_config: Option<xai_grok_config_types::MemoryEmbeddingConfig>,
-    /// API base URL for embedding requests (cli-chat-proxy).
-    embed_base_url: String,
-    /// API key for embedding requests.
-    embed_api_key: Option<String>,
+    embedding_resolver: Option<Arc<dyn EmbeddingRouteResolver>>,
     /// Search scoring config (weights, min_score, max_results).
     search_config: xai_grok_config_types::MemorySearchConfig,
     /// File watcher for detecting external memory edits.
@@ -221,7 +106,6 @@ pub struct MemoryBackendImpl {
     /// Shared search counter, read by session summary telemetry.
     /// Only the ToolBridge backend's counter is shared back to the session actor; injection and compaction-recovery backends keep local counters.
     pub search_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    embedding_credentials: EndpointScopedCredentials,
 }
 
 impl MemoryBackendImpl {
@@ -231,35 +115,19 @@ impl MemoryBackendImpl {
             db_path,
             storage,
             embed_config: None,
-            embed_base_url: String::new(),
-            embed_api_key: None,
+            embedding_resolver: None,
             search_config: xai_grok_config_types::MemorySearchConfig::default(),
             watcher: None,
             stale_claim_secs: 60,
             session_id: String::new(),
             search_source: MemorySearchSource::Tool,
             observation_sink: noop_memory_observation_sink(),
-            embedding_credentials: EndpointScopedCredentials::none(),
             search_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
     pub fn with_session_id(mut self, session_id: String) -> Self {
         self.session_id = session_id;
-        self
-    }
-
-    /// Configure the embedding provider for hybrid search.
-    /// Without this, `search()` falls back to FTS-only.
-    pub fn with_embedding(
-        mut self,
-        config: xai_grok_config_types::MemoryEmbeddingConfig,
-        base_url: String,
-        api_key: Option<String>,
-    ) -> Self {
-        self.embed_config = Some(config);
-        self.embed_base_url = base_url;
-        self.embed_api_key = api_key;
         self
     }
 
@@ -282,16 +150,6 @@ impl MemoryBackendImpl {
         xai_sqlite_journal::JournalMode::for_db_path(&self.db_path).open_readonly(&self.db_path)
     }
 
-    async fn make_embedding_provider(&self) -> Option<super::embedding::ApiEmbeddingProvider> {
-        build_embedding_provider(
-            self.embed_config.as_ref(),
-            &self.embedding_credentials,
-            self.embed_api_key.as_deref(),
-            &self.embed_base_url,
-        )
-        .await
-    }
-
     /// Build a fully configured backend for a live session.
     pub fn from_session_params(storage: MemoryStorage, params: &MemoryBackendParams) -> Self {
         let db_path = storage.workspace_dir().join("index.sqlite");
@@ -300,17 +158,13 @@ impl MemoryBackendImpl {
             .with_search_config(params.search_config.clone());
         backend.search_source = params.search_source;
         backend.observation_sink = params.observation_sink.clone();
-        if let Some(ec) = &params.embed_config {
-            backend = backend.with_embedding(
-                ec.clone(),
-                params.embed_base_url.clone(),
-                params.embed_api_key.clone(),
-            );
-        }
+        backend.embed_config.clone_from(&params.embed_config);
+        backend
+            .embedding_resolver
+            .clone_from(&params.embedding_resolver);
         if let Some(w) = &params.watcher {
             backend = backend.with_watcher(w.clone(), params.stale_claim_secs);
         }
-        backend.embedding_credentials = params.embedding_credentials.clone();
         backend
     }
 }
@@ -338,7 +192,7 @@ impl MemoryBackend for MemoryBackendImpl {
         let keyword_count = super::query_expansion::extract_keywords(query).len();
 
         let embed_dims = self.embed_config.as_ref().map_or(1024, |ec| ec.dimensions);
-        let mut index = match super::index::MemoryIndex::open_or_create(
+        let mut index = match super::index::MemoryIndex::open_or_create_preserving_dimensions(
             &self.db_path,
             self.storage.clone(),
             xai_grok_config_types::MemoryIndexConfig::default(),
@@ -362,6 +216,18 @@ impl MemoryBackend for MemoryBackendImpl {
                     });
                 return Err(Box::new(std::io::Error::other(error.to_string())));
             }
+        };
+
+        // Bind before claiming work. The query and every watcher batch share this route.
+        let provider = if index.vec_available() {
+            resolve_embedding(
+                self.embed_config.as_ref(),
+                self.embedding_resolver.as_deref(),
+            )
+            .await
+            .filter(|provider| index.accepts_embeddings(provider))
+        } else {
+            None
         };
 
         // ── Sync phase 1: reindex dirty files, collect chunks needing embeddings ──
@@ -395,14 +261,13 @@ impl MemoryBackend for MemoryBackendImpl {
                     }
                 }
             }
-            if dirty_count > 0 {
+            if dirty_count > 0 && provider.is_some() {
                 reindex_chunks = index.chunks_without_embeddings().unwrap_or_default();
             }
             watcher_sync_stats = Some((dirty_count, changed_chunk_count, sync_start));
         }
 
         // ── Async phase: embed missing chunks (no &index borrow) ──
-        let provider = self.make_embedding_provider().await;
         let mut embedded_count: usize = 0;
         if !reindex_chunks.is_empty()
             && let Some(ref provider) = provider
@@ -426,10 +291,13 @@ impl MemoryBackend for MemoryBackendImpl {
                 }
             }
             // Sync: upsert embeddings back (borrows &index, no await)
-            for (chunk_id, emb) in &upserts {
-                let _ = index.upsert_embedding(chunk_id, emb);
+            if !upserts.is_empty() && index.bind_embeddings(provider) {
+                for (chunk_id, emb) in &upserts {
+                    if index.upsert_embedding(chunk_id, emb).is_ok() {
+                        embedded_count += 1;
+                    }
+                }
             }
-            embedded_count = upserts.len();
         }
         if needs_release {
             index.release_claim();
@@ -475,7 +343,11 @@ impl MemoryBackend for MemoryBackendImpl {
         let merged = super::search::hybrid_search_merge(
             &index,
             fts_results,
-            query_embedding.embedding(),
+            query_embedding.embedding().filter(|_| {
+                provider
+                    .as_ref()
+                    .is_some_and(|p| index.accepts_embeddings(p))
+            }),
             &search_config,
         )
         .map_err(|error| {
@@ -600,14 +472,12 @@ mod factory_tests {
         MemoryBackendParams {
             session_id: session_id.to_owned(),
             embed_config: None,
-            embed_base_url: String::new(),
-            embed_api_key: None,
+            embedding_resolver: None,
             search_config: MemorySearchConfig::default(),
             watcher: None,
             stale_claim_secs: 60,
             search_source: MemorySearchSource::Tool,
             observation_sink: noop_memory_observation_sink(),
-            embedding_credentials: EndpointScopedCredentials::none(),
         }
     }
 
@@ -901,8 +771,6 @@ mod factory_tests {
 
         let params = MemoryBackendParams {
             embed_config: Some(MemoryEmbeddingConfig::default()),
-            embed_base_url: "http://localhost".to_string(),
-            embed_api_key: None, // No key, so the provider cannot be created.
             ..make_params_fts_only("test-embed-no-key")
         };
         let backend = MemoryBackendImpl::from_session_params(storage, &params);
@@ -1101,78 +969,38 @@ mod factory_tests {
         );
     }
 
-    /// Regression: provider build must use `current_api_key_async`, never sync.
-    /// This prevents memory_search 401s on rotated tokens.
     #[tokio::test]
-    async fn make_embedding_provider_uses_async_api_key_resolution() {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        use xai_grok_tools::types::ApiKeyProvider;
-
-        struct AsyncProbe {
-            sync_calls: Arc<AtomicU32>,
-            async_calls: Arc<AtomicU32>,
-        }
-        impl ApiKeyProvider for AsyncProbe {
-            fn current_api_key(&self) -> Option<String> {
-                self.sync_calls.fetch_add(1, Ordering::SeqCst);
-                Some("sync-stale".into())
-            }
-            fn current_api_key_async(
-                &self,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>>
-            {
-                let counter = self.async_calls.clone();
-                Box::pin(async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    Some("async-fresh".into())
-                })
+    async fn memory_embedding_resolves_each_operation_and_skips_disabled_configs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Resolver(AtomicUsize);
+        #[async_trait::async_trait]
+        impl EmbeddingRouteResolver for Resolver {
+            async fn resolve(&self, _: &MemoryEmbeddingConfig) -> Option<ApiEmbeddingProvider> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
             }
         }
 
-        let sync_calls = Arc::new(AtomicU32::new(0));
-        let async_calls = Arc::new(AtomicU32::new(0));
-        let probe: xai_grok_tools::types::SharedApiKeyProvider = Arc::new(AsyncProbe {
-            sync_calls: sync_calls.clone(),
-            async_calls: async_calls.clone(),
-        });
-
-        let params = MemoryBackendParams {
-            session_id: "s1".into(),
-            embed_config: Some(MemoryEmbeddingConfig {
-                model: Some("test-embed-model".into()),
+        let resolver = Arc::new(Resolver(AtomicUsize::new(0)));
+        let mut params = make_params_fts_only("bound");
+        params.embedding_resolver = Some(resolver.clone());
+        for (mode, model) in [("local", "encoder"), ("auto", ""), ("none", "encoder")] {
+            params.embed_config = Some(MemoryEmbeddingConfig {
+                provider: mode.into(),
+                model: Some(model.into()),
                 ..Default::default()
-            }),
-            embed_base_url: "http://example/v1".into(),
-            embed_api_key: Some("static-fallback".into()),
-            search_config: MemorySearchConfig::default(),
-            watcher: None,
-            stale_claim_secs: 60,
-            search_source: MemorySearchSource::Tool,
-            observation_sink: noop_memory_observation_sink(),
-            // Trusted endpoint with no auth_credentials exercises the api_key_provider path
-            embedding_credentials: EndpointScopedCredentials::for_endpoint(
-                "http://example/v1",
-                |_| true,
-                None,
-                Some(probe),
-            ),
-        };
-
-        let provider = params.make_embedding_provider().await;
-        assert!(
-            provider.is_some(),
-            "provider must be built when model is set"
-        );
-        assert_eq!(
-            async_calls.load(Ordering::SeqCst),
-            1,
-            "must call current_api_key_async exactly once per provider build"
-        );
-        assert_eq!(
-            sync_calls.load(Ordering::SeqCst),
-            0,
-            "sync current_api_key must NOT be called — the async path is the contract"
-        );
+            });
+            assert!(params.make_embedding_provider().await.is_none());
+        }
+        assert_eq!(resolver.0.load(Ordering::Relaxed), 0);
+        params.embed_config = Some(MemoryEmbeddingConfig {
+            model: Some("encoder".into()),
+            ..Default::default()
+        });
+        let other = params.clone();
+        assert!(params.make_embedding_provider().await.is_none());
+        assert!(other.make_embedding_provider().await.is_none());
+        assert_eq!(resolver.0.load(Ordering::Relaxed), 2);
     }
 }
 
@@ -1182,14 +1010,6 @@ mod tests {
     use crate::index::{MemoryIndex, init_sqlite_vec};
     use tempfile::TempDir;
     use xai_grok_config_types::MemoryIndexConfig;
-
-    /// An api-key provider that fails the test if its key is ever resolved, proving a scoped-away credential is never consulted.
-    struct PanicKey;
-    impl xai_grok_tools::types::ApiKeyProvider for PanicKey {
-        fn current_api_key(&self) -> Option<String> {
-            panic!("scoped-away credential must not be resolved");
-        }
-    }
 
     fn setup_index(tmp: &TempDir) -> (PathBuf, MemoryStorage) {
         init_sqlite_vec();
@@ -1234,123 +1054,6 @@ mod tests {
     fn test_backend_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<MemoryBackendImpl>();
-    }
-
-    /// Credentials approved for one endpoint but used against a different URL (a wiring bug) are dropped at build time instead of being sent.
-    /// The session provider would panic if resolved.
-    #[tokio::test]
-    async fn test_build_drops_credentials_when_request_url_differs() {
-        let session: xai_grok_tools::types::SharedApiKeyProvider = Arc::new(PanicKey);
-
-        let scoped = EndpointScopedCredentials::for_endpoint(
-            "https://api.x.ai/v1",
-            |_| true,
-            None,
-            Some(session),
-        );
-        assert!(!scoped.is_empty(), "trusted endpoint keeps the credential");
-
-        let config = xai_grok_config_types::MemoryEmbeddingConfig {
-            model: Some("test-embedding-model".to_string()),
-            ..Default::default()
-        };
-        let provider = build_embedding_provider(
-            Some(&config),
-            &scoped,
-            Some("byok-static-key"),
-            "https://other.example/v1",
-        )
-        .await;
-        assert!(
-            provider.is_some(),
-            "mismatched request URL must fall back to the static key, not the scoped credential"
-        );
-    }
-
-    /// A trusted, URL-matching endpoint builds the provider from the refresh-capable session credential.
-    /// The per-call api-key provider is never consulted; it panics if resolved.
-    #[tokio::test]
-    async fn test_trusted_endpoint_prefers_session_credential() {
-        struct StubAuth;
-        impl xai_grok_auth::HttpAuth for StubAuth {
-            fn apply(
-                &self,
-                builder: reqwest::RequestBuilder,
-                _base_url: &str,
-            ) -> reqwest::RequestBuilder {
-                builder
-            }
-        }
-        #[async_trait::async_trait]
-        impl xai_grok_auth::AuthCredentialProvider for StubAuth {
-            fn snapshot(&self) -> xai_grok_auth::CredentialSnapshot {
-                xai_grok_auth::CredentialSnapshot::default()
-            }
-            async fn refresh_after_unauthorized(&self) -> bool {
-                false
-            }
-        }
-
-        let auth: Arc<dyn xai_grok_auth::AuthCredentialProvider> = Arc::new(StubAuth);
-        let api_key: xai_grok_tools::types::SharedApiKeyProvider = Arc::new(PanicKey);
-        let scoped = EndpointScopedCredentials::for_endpoint(
-            "https://api.x.ai/v1",
-            |_| true,
-            Some(auth),
-            Some(api_key),
-        );
-        assert!(!scoped.is_empty(), "trusted endpoint keeps the credential");
-
-        let config = xai_grok_config_types::MemoryEmbeddingConfig {
-            model: Some("test-embedding-model".to_string()),
-            ..Default::default()
-        };
-        let provider =
-            build_embedding_provider(Some(&config), &scoped, None, "https://api.x.ai/v1").await;
-        assert!(
-            provider.is_some(),
-            "trusted endpoint must build a provider from the session credential"
-        );
-    }
-
-    #[test]
-    fn endpoint_scoped_credentials_trust_gate_and_url_match() {
-        struct AnyKey;
-        impl xai_grok_tools::types::ApiKeyProvider for AnyKey {
-            fn current_api_key(&self) -> Option<String> {
-                None
-            }
-        }
-        let key = || Arc::new(AnyKey) as xai_grok_tools::types::SharedApiKeyProvider;
-
-        let denied = EndpointScopedCredentials::for_endpoint(
-            "https://byok.example/v1",
-            |_| false,
-            None,
-            Some(key()),
-        );
-        assert!(denied.is_empty(), "untrusted endpoint drops the credential");
-
-        let scoped = EndpointScopedCredentials::for_endpoint(
-            "https://api.x.ai/v1",
-            |_| true,
-            None,
-            Some(key()),
-        );
-        assert!(!scoped.is_empty(), "trusted endpoint keeps the credential");
-        assert!(
-            scoped.approved_for("https://API.x.ai/v1"),
-            "host casing normalizes"
-        );
-        assert!(
-            !scoped.approved_for("https://api.x.ai/v2"),
-            "different path rejected"
-        );
-        assert!(
-            !scoped.approved_for("https://other.example/v1"),
-            "different host rejected"
-        );
-        assert!(!scoped.approved_for("not-a-url"), "unparsable fails closed");
     }
 
     #[tokio::test]

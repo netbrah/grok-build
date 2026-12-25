@@ -184,7 +184,8 @@ impl ProviderConfig {
                 }
                 (RouteProfile::OpenAiPublicApi, Deployment::Direct) => {
                     self.endpoint.as_ref().is_some_and(|url| {
-                        url.scheme() == "https" && url.host_str() == Some("api.openai.com")
+                        url.scheme() == "https"
+                            && url.host_str() == Some("api.openai.com")
                             && url.port().is_none()
                     })
                 }
@@ -213,11 +214,15 @@ impl ProviderConfig {
         };
         let name = name.to_ascii_lowercase();
         match name.as_str() {
-            "anthropic-beta" | "x-openai-internal-codex-responses-lite"
-            | "x-openai-subagent" | "x-codex-parent-thread-id"
-            | "x-codex-window-id" | "x-codex-turn-metadata" => false,
+            "anthropic-beta"
+            | "x-openai-internal-codex-responses-lite"
+            | "x-openai-subagent"
+            | "x-codex-parent-thread-id"
+            | "x-codex-window-id"
+            | "x-codex-turn-metadata" => false,
             "x-xai-token-auth" | "x-authenticateresponse" => {
-                self.quirks.sends_proxy_auth_headers
+                self.quirks.sends_x_grok_headers
+                    && self.quirks.sends_proxy_auth_headers
                     && self.auth_method == AuthMethod::SessionToken
                     && self.session_token_allowed
                     && bound_origin()
@@ -228,7 +233,7 @@ impl ProviderConfig {
                     && bound_origin()
                     && is_trusted_xai_https_url(actual_url)
             }
-            _ if name.starts_with("x-grok-") => {
+            _ if name.starts_with("x-grok-") || name.starts_with("x-xai-") => {
                 self.quirks.sends_x_grok_headers
                     && bound_origin()
                     && is_trusted_xai_https_url(actual_url)
@@ -359,6 +364,7 @@ mod tests {
             for name in [
                 "X-GroK-Session-Id",
                 "x-xai-token-auth",
+                "X-XaI-Experimental",
                 "X-AuthenticateResponse",
             ] {
                 assert!(!p.permits_header(name, url));

@@ -51,6 +51,7 @@ pub(crate) fn ctx_with_toggle(toggle: HashMap<String, bool>) -> SubagentSpawnCon
         )),
         session_env: Arc::new(HashMap::new()),
         memory_config: None,
+        parent_v2_storage: None,
         memory_mode: crate::config::MemoryMode::Legacy,
         web_search_sampling_config: None,
         web_fetch_config: Default::default(),

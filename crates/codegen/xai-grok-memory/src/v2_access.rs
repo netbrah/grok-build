@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use xai_grok_tools::types::memory_v2::{MemoryV2Access, MemoryV2Write};
 
+use crate::storage::{MemoryStorage, V2Availability};
 use crate::v2::{
     V2ManifestBudget, V2MemoryScope, V2StorageError, bump_manifest_revision,
     bump_manifest_revision_in_transaction, is_durably_excluded, regenerate_scope_manifest,
@@ -124,6 +125,7 @@ pub type V2AccessResult<T> = std::result::Result<T, V2AccessError>;
 /// Shared per-session access policy and read-snapshot tracker.
 #[derive(Debug)]
 pub struct V2MemoryAccessPolicy {
+    session: Option<MemoryStorage>,
     global_root: PathBuf,
     global_canonical_root: PathBuf,
     workspace_root: PathBuf,
@@ -145,7 +147,14 @@ impl V2MemoryAccessPolicy {
     ///
     /// Returns [`V2AccessError::Inspect`] if either root cannot be canonicalized.
     pub fn new(global_root: &Path, workspace_root: &Path) -> V2AccessResult<Self> {
+        crate::v2_locality::preflight_pair(global_root, workspace_root).map_err(|source| {
+            V2AccessError::ExclusionState {
+                path: workspace_root.into(),
+                source,
+            }
+        })?;
         Ok(Self {
+            session: None,
             global_root: global_root.to_path_buf(),
             global_canonical_root: canonicalize_root(global_root)?,
             workspace_root: workspace_root.to_path_buf(),
@@ -153,6 +162,57 @@ impl V2MemoryAccessPolicy {
             snapshots: parking_lot::Mutex::new(HashMap::new()),
             write_lock: parking_lot::Mutex::new(()),
         })
+    }
+
+    /// Install the classifier even if the parent is disabled, unavailable,
+    /// or has not created the scopes. No initialization is done here.
+    pub fn for_session(storage: &MemoryStorage) -> Self {
+        let root = |path: &Path| resolve_nearest_existing(path).unwrap_or_else(|_| path.to_owned());
+        Self {
+            session: Some(storage.clone()),
+            global_root: storage.global_dir().to_owned(),
+            global_canonical_root: root(storage.global_dir()),
+            workspace_root: storage.workspace_dir().to_owned(),
+            workspace_canonical_root: root(storage.workspace_dir()),
+            snapshots: parking_lot::Mutex::new(HashMap::new()),
+            write_lock: parking_lot::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn require_scope(&self, dir: &Path, scope: V2MemoryScope) -> V2AccessResult<()> {
+        if dir != self.root_for_scope(scope) {
+            return Err(V2AccessError::EscapesScope(dir.to_owned()));
+        }
+        self.require_write(dir)
+    }
+
+    pub(crate) fn require_carryover_scope(&self, dir: &Path) -> V2AccessResult<()> {
+        if dir != self.global_root && dir != self.workspace_root {
+            return Err(V2AccessError::EscapesScope(dir.to_owned()));
+        }
+        self.require_write(dir)
+    }
+
+    fn require_write(&self, path: &Path) -> V2AccessResult<()> {
+        if let Some(storage) = &self.session {
+            if storage.v2_availability() != Some(V2Availability::Writable) {
+                return Err(V2AccessError::Protected(path.to_owned()));
+            }
+            storage
+                .preflight_v2()
+                .map_err(|source| V2AccessError::Inspect {
+                    path: path.to_owned(),
+                    source,
+                })?;
+        } else {
+            crate::v2_locality::check_path(path).map_err(|source| {
+                V2AccessError::ExclusionState {
+                    path: path.to_owned(),
+                    source,
+                }
+            })?;
+        }
+        Ok(())
     }
 
     /// Classify a path against both configured and resolved scope roots.
@@ -203,6 +263,26 @@ impl V2MemoryAccessPolicy {
             }
             return Ok(resolved_class);
         }
+        if configured_scope.is_some() && configured_class.is_none() {
+            return Err(V2AccessError::EscapesScope(path.to_owned()));
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(MemoryStorage::is_read_only_child)
+            && (self
+                .global_root
+                .parent()
+                .is_some_and(|root| path.starts_with(root))
+                || self
+                    .global_canonical_root
+                    .parent()
+                    .is_some_and(|root| resolved.starts_with(root)))
+        {
+            // A mirror cannot side-step its parent scope by targeting a
+            // different checkout's workspace or the tree root.
+            return Err(V2AccessError::Protected(path.to_path_buf()));
+        }
         Ok(configured_class.unwrap_or(V2PathClass::Outside))
     }
 
@@ -239,6 +319,7 @@ impl V2MemoryAccessPolicy {
         if !matches!(class, V2PathClass::Topic(_)) {
             return Err(V2AccessError::Protected(path.to_path_buf()));
         }
+        self.require_write(path)?;
         if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
             return Err(V2AccessError::NonMarkdown(path.to_path_buf()));
         }
@@ -286,6 +367,7 @@ impl V2MemoryAccessPolicy {
             return Err(V2AccessError::Stale(canonical));
         }
         drop(snapshots);
+        self.require_write(&canonical)?;
         std::fs::remove_file(&canonical).map_err(|source| V2AccessError::Write {
             path: canonical.clone(),
             source,
@@ -386,6 +468,17 @@ impl V2MemoryAccessPolicy {
             return Ok(false);
         }
         let canonical = self.validate_containment(path, class)?;
+        if !self.is_active() {
+            return Err(V2AccessError::Protected(path.to_owned()));
+        }
+        if let Some(storage) = &self.session {
+            storage
+                .preflight_v2()
+                .map_err(|source| V2AccessError::Inspect {
+                    path: path.to_owned(),
+                    source,
+                })?;
+        }
         let scope = class
             .scope()
             .ok_or_else(|| V2AccessError::EscapesScope(path.to_path_buf()))?;
@@ -432,6 +525,9 @@ impl V2MemoryAccessPolicy {
             return;
         };
         let relative = relative.to_string_lossy();
+        if self.require_write(canonical).is_err() {
+            return;
+        }
         if let Err(error) = record_topic_read(self.root_for_scope(scope), &relative) {
             tracing::warn!(path = %canonical.display(), %error, "failed to count memory topic read");
         }
@@ -452,6 +548,7 @@ impl V2MemoryAccessPolicy {
         if !class.is_writable() {
             return Err(V2AccessError::Protected(path.to_path_buf()));
         }
+        self.require_write(path)?;
         if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
             return Err(V2AccessError::NonMarkdown(path.to_path_buf()));
         }
@@ -527,6 +624,7 @@ impl V2MemoryAccessPolicy {
         if !class.is_writable() {
             return self.write_file_inner_with_transaction(path, contents, None);
         }
+        self.require_write(path)?;
         self.validate_containment(path, class)?;
         let state_path = self.root_for_scope(scope).join("memory_state.sqlite");
         reject_symlink_components(self.root_for_scope(scope), &state_path)?;
@@ -538,7 +636,13 @@ impl V2MemoryAccessPolicy {
                 source,
             },
         };
-        let mut connection = xai_sqlite_journal::JournalMode::for_db_path(&state_path)
+        crate::v2_locality::check_database(&state_path).map_err(|source| {
+            V2AccessError::ExclusionState {
+                path: state_path.clone(),
+                source,
+            }
+        })?;
+        let mut connection = xai_sqlite_journal::JournalMode::Wal
             .open(&state_path)
             .map_err(database_error)?;
         let transaction = connection
@@ -575,6 +679,7 @@ impl V2MemoryAccessPolicy {
         // Creating missing parents changes which prefix is canonicalized. Check
         // containment and symlink components again before opening the tempfile.
         canonical = self.validate_containment(path, class)?;
+        self.require_write(&canonical)?;
         persist_atomically(&canonical, contents, previous_content.is_none())?;
 
         let scope = class
@@ -608,6 +713,21 @@ impl V2MemoryAccessPolicy {
 }
 
 impl MemoryV2Access for V2MemoryAccessPolicy {
+    fn is_active(&self) -> bool {
+        self.session.as_ref().is_none_or(|storage| {
+            matches!(
+                storage.v2_availability(),
+                Some(V2Availability::Writable | V2Availability::ReadOnly)
+            )
+        })
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(MemoryStorage::is_read_only_child)
+    }
+
     fn validate_read(&self, path: &Path) -> Result<bool, String> {
         self.validate_read_inner(path)
             .map_err(|error| error.to_string())
@@ -616,6 +736,13 @@ impl MemoryV2Access for V2MemoryAccessPolicy {
     /// The tool-facing read: the only place a topic read is counted for the
     /// compact index ranking.
     fn record_read(&self, path: &Path, contents: &[u8]) -> Result<(), String> {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|storage| storage.v2_availability() != Some(V2Availability::Writable))
+        {
+            return Ok(());
+        }
         self.record_read_classified(path, contents)
             .map(|classified| {
                 if let Some((V2PathClass::Topic(scope), canonical)) = classified {

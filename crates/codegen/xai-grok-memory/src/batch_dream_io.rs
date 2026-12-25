@@ -138,6 +138,7 @@ pub(crate) fn publish_copy(source: &Path, destination: &Path) -> Result<()> {
     let parent = destination
         .parent()
         .ok_or_else(|| BatchDreamError::Invalid("destination has no parent".to_owned()))?;
+    crate::v2_locality::check_path(destination)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     io::copy(&mut File::open(source)?, temporary.as_file_mut())?;
     temporary.as_file().sync_all()?;

@@ -103,6 +103,41 @@ impl Fixture {
 }
 
 #[test]
+fn terminal_dream_preserves_notes_but_stops_automatic_reclaims_after_restart() {
+    let fixture = Fixture::new();
+    let note = fixture.add_observation("terminal", 1, "Keep this observation", 10);
+    let lease = fixture.claim("dream", 20, 60);
+    fixture
+        .dream
+        .release_fresh(&lease, 21, Some("route-a"))
+        .unwrap();
+    let store = V2ConsolidationStore::open(
+        &fixture.workspace,
+        V2MemoryScope::Workspace,
+        &fixture.global,
+        &fixture.workspace,
+    )
+    .unwrap();
+    let request = DreamClaimRequest {
+        owner: "next".into(),
+        now: 22,
+        duration: Duration::from_secs(60),
+    };
+    assert!(
+        store
+            .claim_for_route(&request, false, Some("route-a"), false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(fixture.workspace.join(note).is_file());
+    let lease = store
+        .claim_for_route(&request, false, Some("route-b"), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.observations.len(), 1);
+}
+
+#[test]
 fn fixed_snapshot_excludes_arrivals_and_capture_remains_concurrent() {
     let fixture = Fixture::new();
     let first = fixture.add_observation("one", 1, "First durable fact", 10);
@@ -735,7 +770,7 @@ fn topic_prompt_rejects_excess_file_count() {
 
     assert!(matches!(
         fixture.dream.consolidation_input(&lease, 21),
-        Err(V2ConsolidationError::Invalid(_))
+        Err(V2ConsolidationError::Capacity)
     ));
 }
 
@@ -778,7 +813,7 @@ fn topic_prompt_rejects_excess_total_bytes() {
 
     assert!(matches!(
         fixture.dream.consolidation_input(&lease, 21),
-        Err(V2ConsolidationError::Invalid(_))
+        Err(V2ConsolidationError::Capacity)
     ));
 }
 

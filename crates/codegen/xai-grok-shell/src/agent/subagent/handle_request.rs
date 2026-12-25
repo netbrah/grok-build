@@ -1896,6 +1896,7 @@ pub(crate) async fn run_shell_child(
             ),
             preserve_inherited_system: verbatim_mirror_fork,
             parent_cwd: Some(ctx.parent_cwd.clone()),
+            parent_v2_storage: ctx.parent_v2_storage.clone(),
             defer_history_install: is_wake,
             inherited_native_form_latch,
             ..Default::default()
@@ -1950,7 +1951,9 @@ pub(crate) async fn run_shell_child(
         None,
         Vec::new(),
         None,
-        if verbatim_mirror_fork {
+        if ctx.parent_v2_storage.is_some() {
+            ctx.memory_config.clone()
+        } else if verbatim_mirror_fork {
             None
         } else if let Some(scope) = agent_memory_scope {
             ctx.memory_config.as_ref().map(|mc| {

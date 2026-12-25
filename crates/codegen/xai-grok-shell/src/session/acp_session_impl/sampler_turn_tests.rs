@@ -4854,6 +4854,7 @@ fn identity_snapshot_handle(
         spawn_snapshot: crate::session::SpawnSnapshot {
             applied_tool_overrides: None,
             memory_mode: None,
+            child_memory: None,
         },
         hunk_tracker_handle: actor.tool_context.hunk_tracker_handle.clone(),
         chat_state_handle: actor.chat_state_handle.clone(),

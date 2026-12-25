@@ -1,17 +1,18 @@
 use std::sync::Arc;
 
-use xai_grok_sampling_types::{ContentPart, ConversationItem};
+use xai_grok_sampling_types::{
+    BackendToolKind, ContentPart, ConversationItem, INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
+    SyntheticReason, refusal_provenance,
+};
 
-/// ~130k tokens of JSON; leaves room for the extractor's output in the context window.
+/// Hard upper bound on the portable transcript, before request framing.
 pub(crate) const BASE_MAX_TRANSCRIPT_BYTES: usize = 512 * 1024;
 pub(crate) const BASE_MAX_TRANSCRIPT_ITEMS: usize = 512;
-const MIN_MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
-const MIN_MAX_TRANSCRIPT_ITEMS: usize = 64;
 
 const TOOL_RESULT_TIERS: [usize; 3] = [4 * 1024, 1024, 256];
 const TOOL_ARGS_TIERS: [usize; 3] = [2 * 1024, 512, 256];
 const KEEP_EDGE_START: usize = 8;
-const USER_TEXT_FLOOR_BYTES: usize = 4 * 1024;
+const USER_TEXT_FLOOR_BYTES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TranscriptBudget {
@@ -20,12 +21,32 @@ pub(crate) struct TranscriptBudget {
 }
 
 impl TranscriptBudget {
-    pub(crate) fn for_attempt(attempt: u32) -> Self {
-        let shift = attempt.saturating_sub(1).min(8);
-        Self {
-            max_bytes: (BASE_MAX_TRANSCRIPT_BYTES >> shift).max(MIN_MAX_TRANSCRIPT_BYTES),
-            max_items: (BASE_MAX_TRANSCRIPT_ITEMS >> shift).max(MIN_MAX_TRANSCRIPT_ITEMS),
-        }
+    /// Preselection only. The caller must still price the complete encoded request.
+    pub(crate) fn for_context_window(
+        context_window: usize,
+        reserved_output_tokens: usize,
+        fixed_input_tokens: usize,
+        remaining_wire_bytes: usize,
+        attempt: u32,
+    ) -> Option<Self> {
+        let tokens = context_window
+            .checked_sub(reserved_output_tokens)?
+            .checked_sub(fixed_input_tokens)?;
+        let shift = attempt.saturating_sub(1);
+        let max_bytes = BASE_MAX_TRANSCRIPT_BYTES
+            .min(tokens.saturating_mul(2))
+            .min(remaining_wire_bytes)
+            .checked_shr(shift)?;
+        let max_items = BASE_MAX_TRANSCRIPT_ITEMS.checked_shr(shift)?;
+        (max_bytes > 0 && max_items > 0).then_some(Self {
+            max_bytes,
+            max_items,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_budget(attempt: u32) -> Self {
+        Self::for_context_window(1_000_000, 16_384, 1024, usize::MAX, attempt).unwrap()
     }
 
     fn fits(self, json: &str, items: usize) -> bool {
@@ -45,7 +66,6 @@ pub(crate) struct CondensationStats {
     pub tool_args_trimmed: usize,
     pub steps_omitted: usize,
     pub user_text_trimmed: usize,
-    pub over_budget: bool,
 }
 
 impl CondensationStats {
@@ -95,24 +115,90 @@ pub(crate) struct CondensedTranscript {
     pub stats: CondensationStats,
 }
 
-/// Stages remove what the extractor does not need before touching what it does:
-/// reasoning and images, then tool bodies, then the middle of the tool loop,
-/// then the user's own words. Never fails on size.
+/// Discard provider-specific and synthetic data before measuring, even for a tiny turn.
+/// This is an owned view of durable history. Never normalize the persisted items in place.
+fn portable_items(items: &mut Vec<ConversationItem>, stats: &mut CondensationStats) {
+    let mut search_calls = std::collections::HashSet::<String>::new();
+    items.retain_mut(|item| {
+        if refusal_provenance(item).is_some() {
+            return false;
+        }
+        match item {
+            ConversationItem::System(_) => return false,
+            ConversationItem::User(user) => {
+                if !matches!(
+                    user.synthetic_reason,
+                    SyntheticReason::Human
+                        | SyntheticReason::Interjection
+                        | SyntheticReason::ParentHumanMessage
+                ) {
+                    return false;
+                }
+            }
+            ConversationItem::Reasoning(reasoning) => {
+                if reasoning.summary.is_empty() {
+                    return false;
+                }
+                reasoning.encrypted_content = None;
+                reasoning.mint_tag = None;
+                reasoning.source_backend = None;
+                reasoning.content = None;
+                reasoning.id = None;
+                reasoning.status = None;
+            }
+            ConversationItem::Discovery { item } => {
+                if let Some(id) = item.call_id() {
+                    search_calls.insert(id.to_owned());
+                }
+                return false;
+            }
+            ConversationItem::BackendToolCall(backend) => {
+                let BackendToolKind::CodexRawInput(raw) = &mut backend.kind else {
+                    return false;
+                };
+                let Some(text) = raw.cross_provider_fallback.take().filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                *item = ConversationItem::assistant(text);
+            }
+            ConversationItem::Assistant(assistant) => {
+                assistant.replay = None;
+                assistant.model_fingerprint = None;
+                assistant.model_id = None;
+                assistant.reasoning_effort = None;
+                assistant.tool_calls.retain(|call| {
+                    if call.name == INTERACTIONS_CLIENT_TOOL_SEARCH_NAME {
+                        search_calls.insert(call.id.to_string());
+                        return false;
+                    }
+                    search_calls.remove(call.id.as_ref());
+                    true
+                });
+                if assistant.content.is_empty() && assistant.tool_calls.is_empty() {
+                    return false;
+                }
+            }
+            ConversationItem::ToolResult(result) => {
+                if search_calls.contains(&result.tool_call_id) {
+                    return false;
+                }
+            }
+        }
+        stats.images_dropped += strip_images(item);
+        true
+    });
+}
+
+/// Reduce summary text, tool bodies, the middle of the tool loop, then the user's words.
+/// Return an error if even the smallest usable transcript cannot fit the route.
 pub(crate) fn condense_turn_transcript(
     mut items: Vec<ConversationItem>,
     budget: TranscriptBudget,
 ) -> Result<CondensedTranscript, String> {
-    let mut stats = CondensationStats {
-        original_items: items.len(),
-        ..CondensationStats::default()
-    };
-    // Encrypted reasoning is an opaque blob only the originating model can read;
-    // the extractor gets the summary text instead.
-    for item in &mut items {
-        if let ConversationItem::Reasoning(reasoning) = item {
-            reasoning.encrypted_content = None;
-        }
-    }
+    let mut stats = CondensationStats::default();
+    portable_items(&mut items, &mut stats);
+    stats.original_items = items.len();
     let mut json = serialize(&items)?;
     stats.original_bytes = json.len();
     if budget.fits(&json, items.len()) {
@@ -120,16 +206,8 @@ pub(crate) fn condense_turn_transcript(
     }
 
     let before = items.len();
-    items.retain(|item| {
-        !matches!(
-            item,
-            ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_)
-        )
-    });
+    items.retain(|item| !matches!(item, ConversationItem::Reasoning(_)));
     stats.reasoning_dropped = before - items.len();
-    for item in &mut items {
-        stats.images_dropped += strip_images(item);
-    }
     json = serialize(&items)?;
     if budget.fits(&json, items.len()) {
         return Ok(finish(json, items.len(), stats));
@@ -218,7 +296,9 @@ pub(crate) fn condense_turn_transcript(
         // JSON escaping and the envelope cost bytes the share did not count.
         share = (share * 9 / 10).max(USER_TEXT_FLOOR_BYTES);
     }
-    stats.over_budget = !budget.fits(&json, items.len());
+    if !budget.fits(&json, items.len()) {
+        return Err("durable transcript exceeds the selected route budget".to_owned());
+    }
     Ok(finish(json, items.len(), stats))
 }
 
@@ -376,8 +456,14 @@ mod tests {
     #[test]
     fn under_budget_turn_is_byte_identical() {
         let items = tool_loop(3, 100);
-        let plain = serde_json::to_string(&items).unwrap();
-        let condensed = condense_turn_transcript(items, TranscriptBudget::for_attempt(1)).unwrap();
+        let mut portable = items.clone();
+        for item in &mut portable {
+            if let ConversationItem::Reasoning(reasoning) = item {
+                reasoning.id = None;
+            }
+        }
+        let plain = serde_json::to_string(&portable).unwrap();
+        let condensed = condense_turn_transcript(items, TranscriptBudget::test_budget(1)).unwrap();
         assert_eq!(condensed.json, plain);
         assert!(!condensed.stats.is_condensed());
         assert!(condensed.stats.prompt_note().is_none());
@@ -403,7 +489,7 @@ mod tests {
                 .into(),
             ),
         );
-        let condensed = condense_turn_transcript(items, TranscriptBudget::for_attempt(1)).unwrap();
+        let condensed = condense_turn_transcript(items, TranscriptBudget::test_budget(1)).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&condensed.json).unwrap();
         let reasoning = parsed.get(1).expect("reasoning item survives");
         assert_eq!(
@@ -468,7 +554,7 @@ mod tests {
     #[test]
     fn tool_results_trim_head_and_tail_with_marker() {
         let items = tool_loop(60, 20 * 1024);
-        let budget = TranscriptBudget::for_attempt(1);
+        let budget = TranscriptBudget::test_budget(1);
         let condensed = condense_turn_transcript(items.clone(), budget).unwrap();
         assert!(condensed.json.len() <= budget.max_bytes);
         assert!(condensed.stats.tool_results_trimmed > 0);
@@ -502,18 +588,17 @@ mod tests {
             plain > BASE_MAX_TRANSCRIPT_BYTES,
             "fixture must overflow: {plain}"
         );
-        let condensed = condense_turn_transcript(items, TranscriptBudget::for_attempt(1)).unwrap();
+        let condensed = condense_turn_transcript(items, TranscriptBudget::test_budget(1)).unwrap();
         assert!(condensed.json.len() <= BASE_MAX_TRANSCRIPT_BYTES);
         assert!(condensed.json.contains("final summary"));
         assert!(condensed.stats.reasoning_dropped > 0);
         assert_eq!(condensed.stats.steps_omitted, 0);
-        assert!(!condensed.stats.over_budget);
     }
 
     #[test]
     fn thousand_step_turn_keeps_user_and_edges() {
         let items = tool_loop(1000, 3000);
-        let budget = TranscriptBudget::for_attempt(1);
+        let budget = TranscriptBudget::test_budget(1);
         let condensed = condense_turn_transcript(items.clone(), budget).unwrap();
         assert!(condensed.json.len() <= budget.max_bytes);
         assert!(condensed.stats.final_items <= budget.max_items);
@@ -530,21 +615,162 @@ mod tests {
                 .contains("the modal now confirms before deleting")
         );
         assert!(condensed.json.contains("step 0\""));
-        assert!(!condensed.stats.over_budget);
     }
 
     #[test]
-    fn oversized_user_text_is_trimmed_last_and_never_fails() {
+    fn oversized_user_text_is_trimmed_last() {
         let items = vec![
             ConversationItem::user("p".repeat(900 * 1024)),
             ConversationItem::assistant("short answer"),
         ];
-        let budget = TranscriptBudget::for_attempt(1);
+        let budget = TranscriptBudget::test_budget(1);
         let condensed = condense_turn_transcript(items, budget).unwrap();
         assert!(condensed.stats.user_text_trimmed >= 1);
         assert!(condensed.json.len() <= budget.max_bytes);
         assert!(condensed.json.contains("short answer"));
-        assert!(!condensed.stats.over_budget);
+    }
+
+    #[test]
+    fn route_budget_reserves_fixed_costs_and_rejects_overflow() {
+        let budget = |attempt| {
+            TranscriptBudget::for_context_window(32_768, 4096, 1024, 90_000, attempt).unwrap()
+        };
+        assert_eq!(budget(1).max_bytes, 55_296);
+        assert_eq!(budget(2).max_bytes, 27_648);
+        assert_eq!(
+            TranscriptBudget::for_context_window(32_768, 4096, 1024, 900, 1)
+                .unwrap()
+                .max_bytes,
+            900
+        );
+        for (window, output, fixed, bytes) in [
+            (4096, 4096, 0, 90_000),
+            (4096, 4097, 0, 90_000),
+            (8192, 4096, usize::MAX, 90_000),
+            (8192, 4096, 1, 0),
+        ] {
+            assert!(
+                TranscriptBudget::for_context_window(window, output, fixed, bytes, 1).is_none()
+            );
+        }
+        let tiny = TranscriptBudget::for_context_window(8192, 4096, 4095, 500, 1).unwrap();
+        assert!(condense_turn_transcript(vec![ConversationItem::user("x")], tiny).is_err());
+    }
+
+    #[test]
+    fn capture_uses_a_portable_copy_before_measuring_tiny_and_large_turns() {
+        use xai_grok_sampling_types::{
+            BackendToolCallItem, CodexRawInputItem, GeminiCodeExecutionItem,
+            GeminiInteractionsServerToolItem, RefusalProvenance, ReplayMetadata, gemini,
+            interactions, tool_search::ToolSearchItem,
+        };
+        let backend = |kind| ConversationItem::BackendToolCall(BackendToolCallItem { kind });
+        let raw = |raw, text: &str| {
+            backend(BackendToolKind::CodexRawInput(CodexRawInputItem {
+                id: "private-id".into(),
+                source_affinity: None,
+                raw,
+                mint_tag: Some("private-mint".into()),
+                cross_provider_fallback: Some(text.into()),
+            }))
+        };
+        let mut delta = ConversationItem::user("<memory-delta>private-update</memory-delta>");
+        if let ConversationItem::User(user) = &mut delta {
+            user.synthetic_reason = SyntheticReason::MemoryDelta;
+        }
+        let mut summary = reasoning("portable summary".into());
+        if let ConversationItem::Reasoning(reasoning) = &mut summary {
+            reasoning.mint_tag = Some("private-mint".into());
+            reasoning.encrypted_content = Some("private-ciphertext".into());
+        }
+        let mut refused = ConversationItem::assistant("private-refusal");
+        if let ConversationItem::Assistant(assistant) = &mut refused {
+            let mut replay = ReplayMetadata::default();
+            replay.refusal = Some(RefusalProvenance::SyntheticError);
+            assistant.replay = Some(Box::new(replay));
+        }
+        let mut accepted = ConversationItem::assistant("visible answer");
+        if let ConversationItem::Assistant(assistant) = &mut accepted {
+            let mut replay = ReplayMetadata::default();
+            replay.item_ids.insert(0, "private-item".into());
+            assistant.replay = Some(Box::new(replay));
+        }
+        let mut items = vec![
+            ConversationItem::user("real <memory-delta>lookalike</memory-delta>"),
+            delta,
+            summary,
+            refused,
+            raw(
+                serde_json::json!({"encrypted_content":"private-blob"}),
+                "portable fallback",
+            ),
+            raw(serde_json::json!({"type":"refusal"}), "private-refusal"),
+            backend(BackendToolKind::GeminiCodeExecution(
+                GeminiCodeExecutionItem {
+                    id: "id".into(),
+                    model_id: "model".into(),
+                    parts: vec![gemini::Part {
+                        thought_signature: Some("private-signature".into()),
+                        ..Default::default()
+                    }],
+                },
+            )),
+            backend(BackendToolKind::GeminiInteractionsServerTool(
+                GeminiInteractionsServerToolItem {
+                    id: "id".into(),
+                    model_id: "model".into(),
+                    steps: vec![interactions::Step::CodeExecutionCall {
+                        id: None,
+                        arguments: serde_json::json!({}),
+                        signature: Some("private-step".into()),
+                    }],
+                },
+            )),
+            ConversationItem::Discovery {
+                item: ToolSearchItem::search_call("disco", "private-query", None),
+            },
+            ConversationItem::tool_result("disco", "private-result"),
+            accepted,
+        ];
+        let before = serde_json::to_string(&items).unwrap();
+        let small =
+            condense_turn_transcript(items.clone(), TranscriptBudget::test_budget(1)).unwrap();
+        assert!(!small.stats.is_condensed());
+        assert_eq!(small.stats.original_bytes, small.json.len());
+        for retained in [
+            "lookalike",
+            "portable summary",
+            "portable fallback",
+            "visible answer",
+        ] {
+            assert!(small.json.contains(retained));
+        }
+        assert!(!small.json.contains("private-"));
+        assert_eq!(serde_json::to_string(&items).unwrap(), before);
+
+        items.extend(tool_loop(32, 16 * 1024));
+        items.push(ConversationItem::user("é".repeat(40 * 1024)));
+        for item in &mut items {
+            if let ConversationItem::Assistant(assistant) = item {
+                for call in &mut assistant.tool_calls {
+                    call.arguments = "a".repeat(4 * 1024).into();
+                }
+            }
+        }
+        let before = serde_json::to_string(&items).unwrap();
+        let budget = TranscriptBudget {
+            max_items: 10,
+            max_bytes: 8192,
+        };
+        let large = condense_turn_transcript(items.clone(), budget).unwrap();
+        assert!(large.stats.reasoning_dropped > 0);
+        assert!(large.stats.tool_results_trimmed > 32);
+        assert!(large.stats.tool_args_trimmed > 32);
+        assert!(large.stats.steps_omitted > 0);
+        assert!(large.stats.user_text_trimmed > 0);
+        assert!(large.json.len() <= budget.max_bytes);
+        assert!(!large.json.contains("private-"));
+        assert_eq!(serde_json::to_string(&items).unwrap(), before);
     }
 
     #[test]

@@ -980,7 +980,17 @@ struct GrokRequestHeaders<'a> {
 }
 
 impl GrokRequestHeaders<'_> {
-    fn apply(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    fn apply(
+        &self,
+        client: &SamplingClient,
+        builder: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        if !client
+            .provider
+            .permits_header("x-grok-req-id", &client.base_url)
+        {
+            return builder;
+        }
         let mut b = builder;
         for (name, value) in [
             ("x-grok-conv-id", self.conv_id),
@@ -2084,6 +2094,8 @@ fn apply_env_http_headers(
 /// Carries an `Arc`-backed `reqwest::Client` and the default headers/request-defaults computed from a [`SamplerConfig`] at construction time.
 #[derive(Clone)]
 pub struct SamplingClient {
+    /// Per-operation bound on uncompressed JSON, including all wire defaults.
+    input_byte_limit: Option<usize>,
     // Only set on the private client owned by a single sampler request task.
     attempt_status: Option<Arc<std::sync::atomic::AtomicU16>>,
     betas: crate::beta::RouteBetas,
@@ -2631,7 +2643,29 @@ impl SamplingClient {
         let betas = crate::beta::RouteBetas::new(&config, &provider);
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        // Merge configured and environment headers before applying the bound credential.
+        for (key, value) in &config.extra_headers {
+            if !provider.permits_header(key, &config.base_url) {
+                continue;
+            }
+            let header_name = HeaderName::try_from(key.as_str())
+                .map_err(|_| SamplingError::InvalidConfiguration("Invalid extra header name"))?;
+            let header_value = HeaderValue::from_str(value)
+                .map_err(|_| SamplingError::InvalidConfiguration("Invalid extra header value"))?;
+            headers.insert(header_name, header_value);
+        }
+        apply_env_http_headers(
+            &config.env_http_headers,
+            |var| std::env::var(var).ok(),
+            &mut headers,
+        );
         if let Some(ref api_key) = config.api_key {
+            // A configured auth override must not replace or supplement a bound key.
+            if config.route.is_some() {
+                headers.remove(AUTHORIZATION);
+                headers.remove("x-api-key");
+                headers.remove("x-goog-api-key");
+            }
             match config.auth_scheme {
                 AuthScheme::XApiKey | AuthScheme::XGoogApiKey => {
                     let header_value = HeaderValue::from_str(api_key).map_err(|_| {
@@ -2662,22 +2696,6 @@ impl SamplingClient {
                 }
             }
         }
-
-        // Merge configured and environment headers before applying origin policy.
-        for (key, value) in &config.extra_headers {
-            let header_name = HeaderName::try_from(key.as_str())
-                .map_err(|_| SamplingError::InvalidConfiguration("Invalid extra header name"))?;
-            let header_value = HeaderValue::from_str(value)
-                .map_err(|_| SamplingError::InvalidConfiguration("Invalid extra header value"))?;
-            headers.insert(header_name, header_value);
-        }
-
-        // Resolve here, not into `extra_headers`, so an env-sourced secret stays out of persisted state
-        apply_env_http_headers(
-            &config.env_http_headers,
-            |var| std::env::var(var).ok(),
-            &mut headers,
-        );
 
         // Add x-grok-client-version header for version gating at the proxy.
         if let Some(client_version) = config.client_version.as_ref()
@@ -2767,7 +2785,7 @@ impl SamplingClient {
             has_x_api_key_header = headers.get(HeaderName::from_static("x-api-key")).is_some(),
         );
 
-        Self::filter_headers(&provider, &config.base_url, &mut headers);
+        Self::filter_headers(&provider, &config.api_backend, &config.base_url, &mut headers);
         let defaults = ClientDefaults {
             model: config.model,
             max_completion_tokens: config.max_completion_tokens,
@@ -2808,8 +2826,23 @@ impl SamplingClient {
             header_injector: config.header_injector,
             codex_child: config.codex_child,
             endpoint,
+            input_byte_limit: None,
             first_use_noted: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Bound a side call before any HTTP attempt. The caller reserves output
+    /// tokens and treats each input byte as at most one token.
+    pub fn with_input_byte_limit(mut self, limit: usize) -> Self {
+        self.input_byte_limit = Some(limit);
+        self
+    }
+
+    fn check_input_bytes(&self, bytes: usize) -> Result<()> {
+        if self.input_byte_limit.is_some_and(|limit| bytes > limit) {
+            return Err(RequestValidationError::EncodedBodyTooLarge { bytes: bytes as u64 }.into());
+        }
+        Ok(())
     }
 
     pub fn api_backend(&self) -> ApiBackend {
@@ -2859,14 +2892,6 @@ impl SamplingClient {
             }
         }
         {
-            let auth_prefix = headers
-                .get(AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.chars().take(20).collect::<String>());
-            let x_api_key_prefix = headers
-                .get(HeaderName::from_static("x-api-key"))
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.chars().take(12).collect::<String>());
             tracing::info!(
                 target: crate::sampling_log::TARGET,
                 event = "client_post",
@@ -2877,13 +2902,19 @@ impl SamplingClient {
                 has_bearer_resolver = self.bearer_resolver.is_some(),
                 has_authorization_header = headers.get(AUTHORIZATION).is_some(),
                 has_x_api_key_header = headers.get(HeaderName::from_static("x-api-key")).is_some(),
-                auth_header_prefix = auth_prefix.as_deref().unwrap_or("none"),
-                x_api_key_prefix = x_api_key_prefix.as_deref().unwrap_or("none"),
             );
         }
         let sent_bearer = Self::sent_fragment_from_headers(&headers, &self.defaults.auth_scheme);
         if let Some(injector) = &self.header_injector {
-            injector.inject(&mut headers);
+            // Telemetry may add tracing, never credentials.
+            let mut injected = HeaderMap::new();
+            injector.inject(&mut injected);
+            injected.remove(AUTHORIZATION);
+            injected.remove("x-api-key");
+            injected.remove("x-goog-api-key");
+            for (name, value) in &injected {
+                headers.append(name, value.clone());
+            }
         }
         let empty_grok_names: Vec<_> = headers
             .keys()
@@ -2906,7 +2937,12 @@ impl SamplingClient {
                 headers.append(name.clone(), value);
             }
         }
-        Self::filter_headers(&self.provider, &self.base_url, &mut headers);
+        Self::filter_headers(
+            &self.provider,
+            &self.defaults.api_backend,
+            &self.base_url,
+            &mut headers,
+        );
         SentRequest {
             builder: self.http.post(url).headers(headers),
             sent_bearer,
@@ -3205,7 +3241,7 @@ impl SamplingClient {
             sent_bearer,
         } = self.post(self.endpoint("chat/completions"));
         let built_request = self
-            .build_json_request(grok_headers.apply(builder), &payload)
+            .build_json_request(grok_headers.apply(self, builder), &payload)
             .await?;
         let response = self.send(built_request).await?;
 
@@ -3216,6 +3252,30 @@ impl SamplingClient {
         request_region.span().record("success", status.is_success());
 
         self.handle_response(response, sent_bearer.as_deref()).await
+    }
+
+    /// Embedding requests share the route's auth, mTLS, fixed headers, query
+    /// parameters and final origin check. A missing live credential fails closed.
+    pub async fn post_embedding(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response> {
+        if self.wire.embeddings == xai_grok_sampling_types::Embeddings::None {
+            return Err(SamplingError::InvalidConfiguration(
+                "embeddings unavailable",
+            ));
+        }
+        self.prepare_bearer().await;
+        let request = self.post(self.endpoint(path));
+        if request.sent_bearer.is_none() {
+            return Err(SamplingError::InvalidConfiguration(
+                "missing embedding credential",
+            ));
+        }
+        let builder = request.builder.timeout(std::time::Duration::from_secs(60));
+        let request = self.build_json_request(builder, body).await?;
+        self.send(request).await
     }
 
     /// Serialize `payload` onto `builder` the way `RequestBuilder::json` does
@@ -3239,6 +3299,7 @@ impl SamplingClient {
                 .headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
+        self.check_input_bytes(json.len())?;
         let body = if should_compress(self.defaults.request_compression, json.len()) {
             match compress_body(&json).await {
                 Some(compressed) => {
@@ -3258,9 +3319,13 @@ impl SamplingClient {
 
     fn filter_headers(
         provider: &xai_grok_shell_base::provider::ProviderConfig,
+        backend: &ApiBackend,
         url: &str,
         headers: &mut HeaderMap,
     ) {
+        if *backend == ApiBackend::Interactions {
+            headers.remove("api-revision");
+        }
         let forbidden: Vec<_> = headers
             .keys()
             .filter(|key| !provider.permits_header(key.as_str(), url))
@@ -3287,7 +3352,12 @@ impl SamplingClient {
                 "session token destination is not trusted",
             ));
         }
-        Self::filter_headers(&self.provider, url.as_str(), request.headers_mut());
+        Self::filter_headers(
+            &self.provider,
+            &self.defaults.api_backend,
+            url.as_str(),
+            request.headers_mut(),
+        );
         self.stamp_responses_headers(request)?;
         let headers: Vec<_> = request.headers().iter()
             .map(|(name, value)| (name.as_str(), value.to_str().unwrap_or_default()))
@@ -3348,6 +3418,11 @@ impl SamplingClient {
         built_request: reqwest::Request,
         span_timing: &mut StreamSpanTiming,
     ) -> Result<reqwest::Response> {
+        if self.input_byte_limit.is_some() {
+            let bytes = built_request.body().and_then(reqwest::Body::as_bytes)
+                .ok_or(SamplingError::InvalidConfiguration("unbounded utility request"))?;
+            self.check_input_bytes(bytes.len())?;
+        }
         span_timing.record_request_build();
         let response = self.http.execute(built_request).await.map_err(|e| {
             tracing::debug!("HTTP request failed: {}", e);
@@ -3422,7 +3497,7 @@ impl SamplingClient {
             sent_bearer,
         } = self.post(self.endpoint("chat/completions"));
         let http_request = grok_headers
-            .apply(builder)
+            .apply(self, builder)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
         let built_request = self
             .build_json_request(http_request, &streaming_request)
@@ -4825,7 +4900,7 @@ impl SamplingClient {
             builder,
             sent_bearer,
         } = self.post(self.endpoint("messages"));
-        let mut built_request = grok_headers.apply(builder).build().map_err(|e| {
+        let mut built_request = grok_headers.apply(self, builder).build().map_err(|e| {
             tracing::error!("Failed to build HTTP request: {}", e);
             SamplingError::Http(e)
         })?;
@@ -4834,6 +4909,7 @@ impl SamplingClient {
                 .headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
+        self.check_input_bytes(encoded.len())?;
         let json = encoded.as_bytes().to_vec();
         // Native plans validate the final HTTP carrier byte-for-byte.
         let compression_allowed = native.context().requirement()
@@ -5084,7 +5160,7 @@ impl SamplingClient {
             sent_bearer,
         } = self.post(self.endpoint("messages"));
         let http_request = grok_headers
-            .apply(builder)
+            .apply(self, builder)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
         // merge: validated encoded bytes stay the wire JSON; zstd matches build_json_request
         let mut built_request = http_request.build().map_err(|e| {
@@ -5096,6 +5172,7 @@ impl SamplingClient {
                 .headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
+        self.check_input_bytes(encoded.len())?;
         let json = encoded.as_bytes().to_vec();
         // Native plans validate the final HTTP carrier byte-for-byte.
         let compression_allowed = native.context().requirement()
@@ -5951,7 +6028,7 @@ impl SamplingClient {
             sent_bearer,
         } = self.post(url.as_str());
         let http_request = grok_headers
-            .apply(builder)
+            .apply(self, builder)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
             .body(body);
 
@@ -6229,7 +6306,7 @@ impl SamplingClient {
         } = self.post(url.as_str());
         // Never send `Api-Revision` header (`I2 NoLegacyRevision`).
         let http_request = grok_headers
-            .apply(builder)
+            .apply(self, builder)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
             .body(body);
 

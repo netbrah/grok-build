@@ -57,11 +57,12 @@ pub mod v2_capture;
 pub mod v2_carryover;
 mod v2_clock;
 pub mod v2_consolidation;
+mod v2_locality;
 mod v2_maintenance;
 mod v2_topic_reads;
 pub mod watcher;
 
-pub use backend::{EndpointScopedCredentials, MemoryBackendImpl, MemoryBackendParams};
+pub use backend::{MemoryBackendImpl, MemoryBackendParams};
 pub use index::{MemoryIndex, init_sqlite_vec};
 pub use observation::*;
 pub use storage::{MemoryScope, MemoryStorage, SaveRememberNoteError};
@@ -101,6 +102,9 @@ pub async fn embed_missing_chunks(
     index: &MemoryIndex,
     provider: &dyn embedding::EmbeddingProvider,
 ) -> usize {
+    if !index.accepts_embeddings(provider) {
+        return 0;
+    }
     let chunks = match index.chunks_without_embeddings() {
         Ok(c) if c.is_empty() => return 0,
         Ok(c) => c,
@@ -122,6 +126,9 @@ pub async fn embed_missing_chunks(
         let texts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
         match provider.embed_batch(&texts).await {
             Ok(embeddings) => {
+                if !index.bind_embeddings(provider) {
+                    break;
+                }
                 for ((chunk_id, _), embedding) in batch.iter().zip(embeddings.iter()) {
                     if let Err(e) = index.upsert_embedding(chunk_id, embedding) {
                         tracing::warn!(

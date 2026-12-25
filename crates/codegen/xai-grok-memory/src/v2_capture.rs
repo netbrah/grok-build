@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
-use xai_sqlite_journal::{JournalMode, is_network_fs};
+use xai_sqlite_journal::JournalMode;
 
 use crate::storage::MemoryStorage;
 use crate::v2::{V2ManifestBudget, V2MemoryScope, persist_scope_manifest, render_scope_manifest};
@@ -22,7 +22,7 @@ use crate::{SharedV2Clock, system_v2_clock};
 const STATE_SCHEMA_VERSION: &str = "4";
 const MAX_SESSION_BYTES: usize = 256;
 const MAX_OWNER_BYTES: usize = 128;
-const MAX_MODEL_BYTES: usize = 128;
+const MAX_MODEL_BYTES: usize = 512;
 const MAX_PROMPT_VERSION_BYTES: usize = 64;
 pub const MAX_TOPIC_BYTES: usize = 128;
 pub const MAX_STATEMENT_BYTES: usize = 1_024;
@@ -860,6 +860,8 @@ impl V2CaptureStore {
     /// manifest) are errors.
     fn converge_committed_rows(&self, rows: &[CommittedObservationFile], now: i64) -> Result<()> {
         if !rows.is_empty() {
+            crate::v2_locality::check_database(&self.scope_dir.join("index.sqlite"))
+                .map_err(locality_error)?;
             let storage = MemoryStorage::new_flat(&self.scope_dir, &self.scope_dir);
             let index_path = self.scope_dir.join("index.sqlite");
             let mut index = crate::MemoryIndex::open_or_create_preserving_dimensions(
@@ -1122,9 +1124,8 @@ impl V2CaptureStore {
 
     fn open_state(&self) -> Result<rusqlite::Connection> {
         reject_symlink(&self.state_path)?;
-        let journal_mode = JournalMode::for_db_path(&self.state_path);
-        ensure_shared_coordination(&self.scope_dir, journal_mode)?;
-        journal_mode
+        crate::v2_locality::check_database(&self.state_path).map_err(locality_error)?;
+        JournalMode::Wal
             .open(&self.state_path)
             .map_err(V2CaptureError::Database)
     }
@@ -1474,12 +1475,22 @@ fn reindex_content_with_retry(
 }
 
 fn ensure_shared_coordination(scope_dir: &Path, journal_mode: JournalMode) -> Result<()> {
-    if is_network_fs(scope_dir) || journal_mode == JournalMode::Truncate {
+    if journal_mode == JournalMode::Truncate {
         return Err(V2CaptureError::UnsupportedNetworkFilesystem {
             path: scope_dir.to_path_buf(),
         });
     }
-    Ok(())
+    crate::v2_locality::preflight_scope(scope_dir).map_err(locality_error)
+}
+
+fn locality_error(error: crate::V2StorageError) -> V2CaptureError {
+    match error {
+        crate::V2StorageError::UnsupportedNetworkFilesystem { path } => {
+            V2CaptureError::UnsupportedNetworkFilesystem { path }
+        }
+        crate::V2StorageError::Io { path, source, .. } => io_error(path, source),
+        other => V2CaptureError::Manifest(other),
+    }
 }
 
 fn validate_session_id(session_id: &str) -> Result<()> {
@@ -1651,6 +1662,11 @@ fn render_observation(
         rendered.push('\n');
         rendered.push_str(body);
         rendered.push('\n');
+    }
+    if rendered.len() as u64 > MAX_OBSERVATION_FILE_BYTES {
+        return Err(V2CaptureError::Invalid(
+            "rendered observation exceeds file limit".into(),
+        ));
     }
     Ok(rendered)
 }
@@ -1875,12 +1891,14 @@ fn persist_create_only(path: &Path, bytes: &[u8]) -> Result<()> {
         V2CaptureError::Invalid("observation path does not have a parent".to_owned())
     })?;
     reject_symlink(parent)?;
+    crate::v2_locality::check_path(path).map_err(locality_error)?;
     let mut temporary =
         tempfile::NamedTempFile::new_in(parent).map_err(|source| io_error(path, source))?;
     temporary
         .write_all(bytes)
         .and_then(|()| temporary.as_file().sync_all())
         .map_err(|source| io_error(path, source))?;
+    crate::v2_locality::check_path(path).map_err(locality_error)?;
     match temporary.persist_noclobber(path) {
         Ok(_) => Ok(()),
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {

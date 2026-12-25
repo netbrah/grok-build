@@ -12,6 +12,7 @@ use rusqlite::params;
 use xai_grok_tools::util::truncate_str;
 use xai_sqlite_journal::JournalMode;
 
+use crate::v2_locality::{check_database, check_path, preflight_scope};
 use crate::v2_topic_reads::{compare_observations_newest_first, compare_topics_by_use};
 
 const STATE_SCHEMA_VERSION: &str = "1";
@@ -184,10 +185,16 @@ pub fn ensure_scope_initialized_with_journal_mode(
     scope: V2MemoryScope,
     journal_mode: Option<JournalMode>,
 ) -> Result<()> {
+    if journal_mode == Some(JournalMode::Truncate) {
+        return Err(V2StorageError::UnsupportedNetworkFilesystem {
+            path: scope_dir.to_owned(),
+        });
+    }
     reject_symlink_components(storage_root, scope_dir)?;
+    preflight_scope(scope_dir)?;
     for relative in ["topics", "observations", "observations/_inbox", "archive"] {
         let path = scope_dir.join(relative);
-        reject_symlink(&path, "initialize symlinked v2 memory directory")?;
+        check_path(&path)?;
         std::fs::create_dir_all(&path).map_err(|source| V2StorageError::Io {
             operation: "create v2 memory directory",
             path,
@@ -201,12 +208,6 @@ pub fn ensure_scope_initialized_with_journal_mode(
     )?;
 
     let state_path = scope_dir.join("memory_state.sqlite");
-    let journal_mode = journal_mode.unwrap_or_else(|| JournalMode::for_db_path(&state_path));
-    if journal_mode == JournalMode::Truncate || xai_sqlite_journal::is_network_fs(scope_dir) {
-        return Err(V2StorageError::UnsupportedNetworkFilesystem {
-            path: scope_dir.to_path_buf(),
-        });
-    }
     reject_symlink_components(storage_root, scope_dir)?;
     reject_symlink(&state_path, "initialize symlinked v2 state database")?;
     initialize_state_db(&state_path)?;
@@ -240,6 +241,7 @@ pub(crate) fn persist_observation(scope_dir: &Path, content: &str) -> Result<Pat
         });
     }
 
+    preflight_scope(scope_dir)?;
     let inbox = scope_dir.join("observations/_inbox");
     reject_symlink_components(scope_dir, &inbox)?;
     ensure_canonical_descendant(
@@ -279,6 +281,7 @@ pub(crate) fn persist_observation(scope_dir: &Path, content: &str) -> Result<Pat
             ),
         })?;
     let observation_path = inbox.join(format!("{}.md", temporary_name.trim_start_matches('.')));
+    check_path(&observation_path)?;
     temporary
         .persist_noclobber(&observation_path)
         .map_err(|error| V2StorageError::Io {
@@ -372,13 +375,15 @@ pub fn regenerate_scope_manifest(
 
 pub(crate) fn bump_manifest_revision(scope_dir: &Path) -> Result<()> {
     let path = scope_dir.join("memory_state.sqlite");
-    let mut connection = JournalMode::for_db_path(&path)
-        .open(&path)
-        .map_err(|source| V2StorageError::Database {
-            database: "state",
-            path: path.clone(),
-            source,
-        })?;
+    check_database(&path)?;
+    let mut connection =
+        JournalMode::Wal
+            .open(&path)
+            .map_err(|source| V2StorageError::Database {
+                database: "state",
+                path: path.clone(),
+                source,
+            })?;
     let transaction = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|source| V2StorageError::Database {
@@ -421,6 +426,7 @@ pub(crate) fn bump_manifest_revision_in_transaction(
 ///
 /// Returns [`V2StorageError::Io`] if the replacement cannot be persisted.
 pub fn persist_scope_manifest(scope_dir: &Path, manifest: &V2Manifest) -> Result<()> {
+    preflight_scope(scope_dir)?;
     persist_replacing_file(&scope_dir.join("MEMORY.md"), manifest.content.as_bytes())
 }
 
@@ -814,8 +820,13 @@ fn state_ledgers_with_journal_mode(
     journal_mode: Option<JournalMode>,
 ) -> Result<V2StateLedgers> {
     let state_path = scope_dir.join("memory_state.sqlite");
-    let journal_mode = journal_mode.unwrap_or_else(|| JournalMode::for_db_path(&state_path));
-    match std::fs::symlink_metadata(journal_mode.effective_db_path(&state_path)) {
+    if journal_mode == Some(JournalMode::Truncate) {
+        return Err(V2StorageError::UnsupportedNetworkFilesystem {
+            path: scope_dir.to_owned(),
+        });
+    }
+    check_database(&state_path)?;
+    match std::fs::symlink_metadata(&state_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(V2StateLedgers::default());
         }
@@ -828,14 +839,13 @@ fn state_ledgers_with_journal_mode(
         }
         Ok(_) => {}
     }
-    let connection =
-        journal_mode
-            .open_readonly(&state_path)
-            .map_err(|source| V2StorageError::Database {
-                database: "state",
-                path: state_path.clone(),
-                source,
-            })?;
+    let connection = JournalMode::Wal
+        .open_readonly(&state_path)
+        .map_err(|source| V2StorageError::Database {
+            database: "state",
+            path: state_path.clone(),
+            source,
+        })?;
     let excluded = excluded_paths_from_state(&connection, scope_dir, &state_path)?;
     let read_counts = match crate::v2_topic_reads::read_counts_from_state(&connection) {
         Ok(counts) => counts,
@@ -1040,8 +1050,13 @@ pub(crate) fn is_durably_excluded_with_journal_mode(
     journal_mode: Option<JournalMode>,
 ) -> Result<bool> {
     let state_path = scope_dir.join("memory_state.sqlite");
-    let journal_mode = journal_mode.unwrap_or_else(|| JournalMode::for_db_path(&state_path));
-    match std::fs::symlink_metadata(journal_mode.effective_db_path(&state_path)) {
+    if journal_mode == Some(JournalMode::Truncate) {
+        return Err(V2StorageError::UnsupportedNetworkFilesystem {
+            path: scope_dir.to_owned(),
+        });
+    }
+    check_database(&state_path)?;
+    match std::fs::symlink_metadata(&state_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(source) => {
             return Err(V2StorageError::Io {
@@ -1052,14 +1067,13 @@ pub(crate) fn is_durably_excluded_with_journal_mode(
         }
         Ok(_) => {}
     }
-    let connection =
-        journal_mode
-            .open_readonly(&state_path)
-            .map_err(|source| V2StorageError::Database {
-                database: "state",
-                path: state_path.clone(),
-                source,
-            })?;
+    let connection = JournalMode::Wal
+        .open_readonly(&state_path)
+        .map_err(|source| V2StorageError::Database {
+            database: "state",
+            path: state_path.clone(),
+            source,
+        })?;
     let relative_path = relative_path.to_string_lossy().replace('\\', "/");
     for (table, query) in [
         (
@@ -1168,7 +1182,8 @@ fn sanitize_inline(value: &str) -> String {
 }
 
 fn initialize_state_db(path: &Path) -> Result<()> {
-    let connection = JournalMode::for_db_path(path)
+    check_database(path)?;
+    let connection = JournalMode::Wal
         .open(path)
         .map_err(|source| V2StorageError::Database {
             database: "state",
@@ -1198,7 +1213,8 @@ fn initialize_state_db(path: &Path) -> Result<()> {
 }
 
 fn initialize_lexical_index(path: &Path) -> Result<()> {
-    let connection = JournalMode::for_db_path(path)
+    check_database(path)?;
+    let connection = JournalMode::Wal
         .open(path)
         .map_err(|source| V2StorageError::Database {
             database: "lexical index",
@@ -1246,6 +1262,7 @@ fn persist_replacing_file(path: &Path, contents: &[u8]) -> Result<()> {
             path: path.to_path_buf(),
             source,
         })?;
+    check_path(path)?;
     temporary
         .persist(path)
         .map(|_| ())

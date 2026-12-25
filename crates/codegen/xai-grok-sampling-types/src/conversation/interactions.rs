@@ -23,7 +23,7 @@ use crate::interactions::{
 };
 use crate::types::{ApiBackend, ReasoningEffort};
 
-use super::gemini::{rewrite_const_as_enum, same_gemini_model};
+use super::gemini::{lower_json_schema, rewrite_const_as_enum, same_gemini_model};
 
 /// Recognize a client call from the former Interactions declaration.
 /// New requests advertise the ordinary search_tool function.
@@ -870,7 +870,7 @@ fn build_interactions_request_with_options(
             serde_json::json!({
                 "type": "text",
                 "mime_type": "application/json",
-                "schema": rewrite_const_as_enum(schema),
+                "schema": lower_json_schema(schema),
             })
         })
     } else {

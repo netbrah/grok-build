@@ -201,9 +201,9 @@ pub async fn is_semantically_duplicate(
         }
     };
 
-    if !index.vec_available() {
+    if !index.accepts_embeddings(provider) {
         tracing::debug!(target: LOG,
-            "MEMORY_FLUSH_SEMANTIC_DEDUP: sqlite-vec not available, skipping");
+            "MEMORY_FLUSH_SEMANTIC_DEDUP: no compatible vector index, skipping");
         return false;
     }
 
@@ -223,6 +223,9 @@ pub async fn is_semantically_duplicate(
     };
 
     // Phase 3 (sync): vector search + threshold check; borrows index, no .await
+    if !index.accepts_embeddings(provider) {
+        return false;
+    }
     let neighbors = match index.vector_search(&embedding, SEMANTIC_DEDUP_KNN_LIMIT) {
         Ok(n) => n,
         Err(e) => {
@@ -512,6 +515,7 @@ mod tests {
         let Some(emb0) = existing_embedding.first() else {
             panic!("embed_batch returns one vector per input: {existing_embedding:?}");
         };
+        assert!(index.bind_embeddings(&provider));
         index.upsert_embedding(&chunk_id, emb0).unwrap();
 
         // Identical content embeds to the same vector, so the similarity is 1.0
@@ -551,6 +555,7 @@ mod tests {
         let Some(emb0) = emb.first() else {
             panic!("embed_batch returns one vector per input: {emb:?}");
         };
+        assert!(index.bind_embeddings(&provider));
         index.upsert_embedding(&chunk_id, emb0).unwrap();
 
         // Different content should not be flagged as duplicate.

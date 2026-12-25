@@ -1230,6 +1230,8 @@ pub enum MemoryDisabledReason {
     ProcessDisabled,
     /// The session's pinned rollout controls disable memory; it cannot be enabled until a new session.
     RolloutRestricted,
+    /// The local storage preflight or initialization failed. Retry in a new session.
+    StorageUnavailable,
     /// No memory storage is configured for this session.
     NotConfigured,
     /// A reason this pager predates. Treated as not re-enableable.

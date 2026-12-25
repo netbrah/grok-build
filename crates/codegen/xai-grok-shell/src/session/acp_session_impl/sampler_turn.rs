@@ -34,9 +34,9 @@ impl From<&xai_grok_login::GrokAuth> for AccountScope {
     }
 }
 
-struct TurnBearer {
-    manager: Arc<AuthManager>,
-    scope: Option<AccountScope>,
+pub(super) struct TurnBearer {
+    pub(super) manager: Arc<AuthManager>,
+    pub(super) scope: Option<AccountScope>,
 }
 
 impl std::fmt::Debug for TurnBearer {

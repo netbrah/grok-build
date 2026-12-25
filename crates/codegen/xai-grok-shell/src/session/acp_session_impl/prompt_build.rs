@@ -319,9 +319,17 @@ pub(super) fn install_system_prompt(
     preserve_inherited_system: bool,
     system_prompt: &str,
 ) -> bool {
+    if is_subagent_spawn && !has_memory_section(system_prompt) {
+        let before = conversation.len();
+        xai_chat_state::conversation_util::remove_memory_context(conversation);
+        if let Some(len) = inherited_prefix_len {
+            *len = len.saturating_sub(before - conversation.len());
+        }
+    }
     if let Some(ConversationItem::System(sys)) = conversation.first_mut() {
         if is_subagent_spawn && !preserve_inherited_system {
-            sys.content = std::sync::Arc::<str>::from(system_prompt);
+            sys.content =
+                xai_chat_state::conversation_util::with_current_memory(system_prompt, &sys.content);
         }
         false
     } else {
@@ -337,36 +345,36 @@ pub(super) fn install_system_prompt(
 /// enablement is re-resolved from config on every spawn. On a mismatch the fresh prompt replaces
 /// the head; an injected manifest block is kept only while memory is on. Returns whether it changed.
 pub(super) fn reconcile_resumed_memory_section(
-    conversation: &mut [ConversationItem],
+    conversation: &mut Vec<ConversationItem>,
     system_prompt: &str,
 ) -> bool {
-    let Some(ConversationItem::System(sys)) = conversation.first_mut() else {
-        return false;
+    use xai_chat_state::conversation_util::{
+        is_memory_delta, memory_context, remove_memory_context, split_memory_context,
+        with_current_memory,
     };
-    let manifest_start = sys.content.find(xai_chat_state::MEMORY_CONTEXT_OPEN_TAG);
-    let head_prompt = manifest_start
-        .and_then(|start| sys.content.get(..start))
-        .unwrap_or(&sys.content);
+
     let fresh_has_memory = has_memory_section(system_prompt);
-    if has_memory_section(head_prompt) == fresh_has_memory {
-        return false;
+    let old_has_memory = matches!(conversation.first(), Some(ConversationItem::System(sys))
+        if has_memory_section(split_memory_context(&sys.content).0));
+    // Legacy search injection doesn't require a v2 memory instruction section.
+    let revoked = !fresh_has_memory
+        && (old_has_memory
+            || memory_context(conversation)
+                .is_some_and(|block| block.contains("## Global memory manifest"))
+            || conversation.iter().any(is_memory_delta));
+    let removed = revoked && remove_memory_context(conversation);
+    if old_has_memory == fresh_has_memory {
+        return removed;
     }
-    let manifest_block = manifest_start
-        .filter(|_| fresh_has_memory)
-        .and_then(|start| sys.content.get(start..))
-        .map(str::to_owned);
-    sys.content = match manifest_block {
-        Some(block) => std::sync::Arc::<str>::from(format!(
-            "{}\n\n{block}",
-            system_prompt.trim_end_matches('\n')
-        )),
-        None => std::sync::Arc::<str>::from(system_prompt),
+    let Some(ConversationItem::System(sys)) = conversation.first_mut() else {
+        return removed;
     };
+    sys.content = with_current_memory(system_prompt, &sys.content);
     true
 }
-/// The `<memory>` block rendered by `templates/prompt.md` when `memory_v2_enabled` is set.
+
 fn has_memory_section(prompt: &str) -> bool {
-    prompt.contains("\n<memory>\n")
+    prompt.lines().any(|line| line == "<memory>")
 }
 #[cfg(test)]
 mod reconcile_resumed_memory_section_tests {

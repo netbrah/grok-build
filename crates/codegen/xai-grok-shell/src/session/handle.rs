@@ -36,6 +36,12 @@ pub struct SpawnSnapshot {
     pub applied_tool_overrides: Option<xai_grok_sampling_types::ToolOverrides>,
     /// Persistent-memory implementation pinned when the session was spawned.
     pub memory_mode: Option<crate::config::MemoryMode>,
+    /// Read-only storage descriptor for children, pinned independently of
+    /// config reload, the child's worktree and prompt inheritance.
+    pub(crate) child_memory: Option<(
+        crate::session::memory::MemoryStorage,
+        crate::config::MemoryV2Config,
+    )>,
 }
 pub(crate) struct WorkGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 impl WorkGuard {

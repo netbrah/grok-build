@@ -66,8 +66,12 @@ fn typed_betas_replace_all_raw_values_once() {
     let attempt = client
         .betas
         .snapshot(&client.defaults.model, &client.wire.anthropic_betas);
-    client.finalize_messages_headers(&mut req, &attempt).unwrap();
-    client.finalize_messages_headers(&mut req, &attempt).unwrap();
+    client
+        .finalize_messages_headers(&mut req, &attempt)
+        .unwrap();
+    client
+        .finalize_messages_headers(&mut req, &attempt)
+        .unwrap();
     let values = req.headers().get_all("anthropic-beta");
     assert_eq!(values.iter().count(), 1);
     assert_eq!(
@@ -130,5 +134,84 @@ fn extended_retention_only_on_managed_openai_with_cache_key() {
             managed
         );
         assert!(body.pointer("/prompt_cache_options/scope").is_some());
+    }
+}
+
+#[test]
+fn memory_headers_are_private_on_every_wire_and_attempt() {
+    #[derive(Debug)]
+    struct Injector;
+    impl crate::HeaderInjector for Injector {
+        fn inject(&self, headers: &mut HeaderMap) {
+            headers.insert("x-grok-session-id", HeaderValue::from_static("injected"));
+            headers.insert("x-xai-test", HeaderValue::from_static("injected"));
+            headers.insert("api-revision", HeaderValue::from_static("legacy"));
+            headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer injected"));
+        }
+    }
+    let base = "https://api.x.ai.example.org/v1";
+    for backend in [
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+        ApiBackend::Messages,
+        ApiBackend::GenerateContent,
+        ApiBackend::Interactions,
+    ] {
+        let mut config = SamplerConfig {
+            base_url: base.to_owned(),
+            api_backend: backend.clone(),
+            api_key: Some("destination".into()),
+            user_id: Some("user".into()),
+            deployment_id: Some("deployment".into()),
+            client_version: Some("v1".into()),
+            header_injector: Some(Arc::new(Injector)),
+            ..Default::default()
+        };
+        for name in [
+            "X-XaI-PriVate",
+            "X-GroK-Req-ID",
+            "Api-Revision",
+            "X-XAI-Token-Auth",
+        ] {
+            config
+                .extra_headers
+                .insert(name.to_string(), "configured".into());
+        }
+        let client = SamplingClient::new(config).unwrap();
+        let check = |headers: &HeaderMap| {
+            for key in headers.keys() {
+                assert!(!key.as_str().starts_with("x-grok-"));
+                assert!(!key.as_str().starts_with("x-xai-"));
+            }
+            if backend == ApiBackend::Interactions {
+                assert!(!headers.contains_key("api-revision"));
+            }
+            assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer destination");
+        };
+        check(&client.default_headers);
+        for attempt in ["1", "2"] {
+            let ids = GrokRequestHeaders {
+                conv_id: "memory",
+                req_id: "request",
+                model_id: "model",
+                session_id: "session",
+                turn_idx: Some("1"),
+                transient_retry: Some(attempt),
+                agent_id: "agent",
+                deployment_id: Some("deployment"),
+                user_id: Some("user"),
+            };
+            let mut req = ids
+                .apply(&client, client.post(base).builder)
+                .build()
+                .unwrap();
+            check(req.headers());
+            for name in ["x-grok-late", "x-xai-auth", "api-revision"] {
+                req.headers_mut()
+                    .append(name, HeaderValue::from_static("late"));
+            }
+            client.finalize_headers(&mut req).unwrap();
+            check(req.headers());
+        }
     }
 }

@@ -80,6 +80,8 @@ pub struct BatchDreamOptions {
     pub max_run_time: Duration,
     pub max_calls_per_batch: usize,
     pub max_batch_note_bytes: usize,
+    pub route_key: String,
+    pub manual: bool,
     /// Largest serialized request, derived from the model's context window.
     pub max_request_bytes: usize,
 }
@@ -92,6 +94,8 @@ pub enum BatchDreamStop {
     Timeout,
     Cancelled,
     Model,
+    Capacity,
+    Terminal,
     Storage,
 }
 
@@ -305,7 +309,11 @@ where
         ConversationItem::system(SYSTEM_PROMPT),
         ConversationItem::user(format!(
             "<topic_catalog>\n{}</topic_catalog>",
-            catalog.rendered()
+            catalog
+                .rendered()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
         )),
     ];
     let mut attempted: Vec<String> = Vec::new();
@@ -325,13 +333,16 @@ where
             let options = options.clone();
             let excluded = attempted.clone();
             move || {
-                store.claim(&BatchClaimRequest {
-                    owner: &options.owner,
-                    now: options.clock.now_unix_seconds(),
-                    duration: remaining.saturating_add(LEASE_GRACE),
-                    max_note_bytes: options.max_batch_note_bytes,
-                    excluded: &excluded,
-                })
+                store.claim_for_route(
+                    &BatchClaimRequest {
+                        owner: &options.owner,
+                        now: options.clock.now_unix_seconds(),
+                        duration: remaining.saturating_add(LEASE_GRACE),
+                        max_note_bytes: options.max_batch_note_bytes,
+                        excluded: &excluded,
+                    },
+                    (!options.manual).then_some(options.route_key.as_str()),
+                )
             }
         })
         .await;
@@ -395,6 +406,20 @@ where
                 report.notes_deferred += batch_report.deferred.len();
                 report.notes_unplaceable += batch_report.unplaceable.len();
                 changed.extend(batch_report.changed_topics);
+            }
+            Err(BatchDreamStop::Terminal) => {
+                let lease = guard.lease.as_ref().expect("active batch lease").clone();
+                let route_key = options.route_key.clone();
+                let store = store.clone();
+                let now = options.clock.now_unix_seconds();
+                report.stop = match blocking(move || store.reject(&lease, &route_key, now)).await {
+                    Ok(()) => {
+                        guard.lease = None;
+                        BatchDreamStop::Terminal
+                    }
+                    Err(error) => storage_stop(&error, &cancel),
+                };
+                break;
             }
             Err(stop) => {
                 guard.release().await;
@@ -474,7 +499,14 @@ where
             biased;
             () = cancel.cancelled() => return Err(BatchDreamStop::Cancelled),
             response = tokio::time::timeout_at(deadline, sample(request)) => {
-                response.unwrap_or(Err(BatchDreamStop::Timeout))?
+                match response.unwrap_or(Err(BatchDreamStop::Timeout)) {
+                    Err(BatchDreamStop::Capacity) => {
+                        report.model_calls -= 1;
+                        report.limit.get_or_insert(BatchDreamLimit::RequestBytes);
+                        break last_check.take().map(|check| check.commit);
+                    }
+                    result => result?,
+                }
             }
         };
         if truncated {
@@ -498,7 +530,9 @@ where
         let response = if text.len() > MAX_RESPONSE_BYTES {
             Err(format!("reply exceeded {MAX_RESPONSE_BYTES} bytes"))
         } else {
-            serde_json::from_str::<BatchResponse>(&text).map_err(|error| error.to_string())
+            crate::session::memory::v2_capture::extract_json_payload(&text).and_then(|json| {
+                serde_json::from_str::<BatchResponse>(json).map_err(|error| error.to_string())
+            })
         };
         items.push(ConversationItem::assistant(text));
         let response = match response {

@@ -1911,6 +1911,21 @@ impl SessionActor {
         let access_kind = validated
             .declared_access()
             .unwrap_or_else(|| access_kind_for_resolved_tool(&resolved_tool_name, &tool_input));
+        if self.startup_hints.is_subagent
+            && let Some(access) = self.rebuild_spec.memory_v2_access.get()
+        {
+            let cwd = self.tool_context.cwd.as_path();
+            let allowed = match &access_kind {
+                AccessKind::Edit(path) => access.check_child_target(cwd, Path::new(path)),
+                AccessKind::Bash(command) => access.check_child_command(cwd, command),
+                _ => Ok(()),
+            };
+            if let Err(message) = allowed {
+                self.handle_tool_not_executed(&call.id, &tool_call_id, message)
+                    .await?;
+                return Ok(Err(ToolLoop::Continue));
+            }
+        }
         let plan_gate = plan_mode_edit_gate(&self.plan_mode.lock(), &tool_input, &access_kind);
         if plan_gate != PlanEditGate::Allow {
             xai_grok_telemetry::event_span!(

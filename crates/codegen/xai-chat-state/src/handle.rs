@@ -714,6 +714,31 @@ impl ChatStateHandle {
         .await
     }
 
+    /// Serialize a frozen context or delta with other accepted history changes.
+    pub async fn accept_memory_update(
+        &self,
+        expected: crate::TurnHead,
+        item: ConversationItem,
+    ) -> bool {
+        self.query("AcceptMemoryUpdate", |reply| {
+            ChatStateCommand::AcceptMemoryUpdate {
+                expected,
+                item,
+                reply,
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    pub async fn revoke_memory_context(&self) {
+        let _ = self
+            .query("RevokeMemoryContext", |reply| {
+                ChatStateCommand::RevokeMemoryContext { reply }
+            })
+            .await;
+    }
+
     /// Atomically align the leading `System` message with `prompt`, persisting when changed.
     /// Serializes with turn pushes so a mid-turn reconnect cannot drop concurrent updates.
     /// `Some(changed)`, or `None` if the actor is dead.

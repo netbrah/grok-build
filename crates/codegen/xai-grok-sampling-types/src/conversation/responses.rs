@@ -510,12 +510,15 @@ impl From<&ConversationRequest> for rs::CreateResponse {
                     rs::ResponseFormatJsonSchema {
                         description: None,
                         name: STRUCTURED_OUTPUT_SCHEMA_NAME.to_string(),
-                        schema: schema.clone(),
+                        schema: super::lower_json_schema(schema),
                         strict: Some(true),
                     },
                 ),
                 verbosity: req.verbosity.clone(),
-            }).or_else(|| req.verbosity.clone().map(|verbosity| rs::ResponseTextParam {
+            }).or_else(|| req.json_object.then(|| rs::ResponseTextParam {
+                format: rs::TextResponseFormatConfiguration::JsonObject,
+                verbosity: req.verbosity.clone(),
+            })).or_else(|| req.verbosity.clone().map(|verbosity| rs::ResponseTextParam {
                 format: rs::TextResponseFormatConfiguration::Text,
                 verbosity: Some(verbosity),
             }));

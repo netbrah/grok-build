@@ -55,6 +55,8 @@ impl Fixture {
             max_run_time: Duration::from_secs(60),
             max_calls_per_batch: 6,
             max_batch_note_bytes: 96 * 1024,
+            route_key: "test".to_owned(),
+            manual: false,
             max_request_bytes: 1 << 20,
         }
     }
@@ -313,4 +315,37 @@ async fn repeated_cut_off_replies_release_the_batch() {
     assert_eq!(1, f.inbox());
     let first_cut = text(script.request(1).items.get(3).unwrap());
     assert!(first_cut.contains("[cut off]"), "{first_cut}");
+}
+
+#[tokio::test]
+async fn terminal_dream_input_survives_restart_without_automatic_resampling() {
+    let f = Fixture::new(&[], &["unconsumed"]);
+    let reject = |_: ConversationRequest| std::future::ready(Err(BatchDreamStop::Terminal));
+    let first = run_batch_dream(f.options(), Default::default(), reject).await;
+    assert_eq!(first.stop, BatchDreamStop::Terminal);
+    assert_eq!(first.model_calls, 1);
+    let second = run_batch_dream(f.options(), Default::default(), reject).await;
+    assert_eq!(second.model_calls, 0);
+    assert_eq!(f.inbox(), 1);
+    let mut manual = f.options();
+    manual.manual = true;
+    let retried = run_batch_dream(manual, Default::default(), reject).await;
+    assert_eq!(retried.stop, BatchDreamStop::Terminal);
+    f.write_note(0, "updated");
+    let changed = run_batch_dream(f.options(), Default::default(), reject).await;
+    assert_eq!(changed.model_calls, 1);
+    assert_eq!(f.inbox(), 1);
+}
+
+#[tokio::test]
+async fn final_wire_capacity_defers_a_batch_without_counting_a_post_or_spinning() {
+    let f = Fixture::new(&[], &["pending"]);
+    let report = run_batch_dream(f.options(), Default::default(), |_| {
+        std::future::ready(Err(BatchDreamStop::Capacity))
+    })
+    .await;
+    assert_eq!(report.model_calls, 0);
+    assert_eq!(report.limit, Some(BatchDreamLimit::RequestBytes));
+    assert_eq!(report.batches, 1);
+    assert_eq!(f.inbox(), 1);
 }

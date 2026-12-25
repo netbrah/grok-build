@@ -2060,6 +2060,114 @@ async fn build_request_does_not_mutate_actor_state() {
 }
 
 #[tokio::test]
+async fn memory_is_frozen_on_acceptance_and_a_stale_pin_cannot_restore_revoked_data() {
+    use crate::conversation_util::{is_memory_delta, memory_context};
+    use xai_grok_sampling_types::SyntheticReason;
+    const FROZEN: &str = "<memory-context>\nempty at first admission\n</memory-context>";
+    let h = TestHarness::with_conversation(vec![
+        ConversationItem::system("instructions"),
+        ConversationItem::user("<memory-context>lookalike</memory-context>"),
+    ]);
+    let handle = &h.handle;
+    let opened = handle.capture_turn_snapshot().await.unwrap();
+    assert!(
+        handle
+            .accept_memory_update(opened.head, ConversationItem::system(FROZEN))
+            .await
+    );
+    assert!(
+        !handle
+            .accept_memory_update(opened.head, ConversationItem::system(FROZEN))
+            .await
+    );
+    let request = handle
+        .build_request(
+            vec![],
+            Some("<memory-context>\nregenerated\n</memory-context>".into()),
+            true,
+            None,
+            "session".into(),
+            "retry".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(memory_context(&request.items), Some(FROZEN));
+    let current = handle.capture_turn_snapshot().await.unwrap();
+    let binding = current.binding.clone();
+    assert_eq!(
+        handle
+            .publish_turn_binding(current, 1, binding, Some("new instructions".into()))
+            .await,
+        Some(crate::SwitchInstall::Installed),
+    );
+    let (switched, history) = handle.capture_turn_history().await.unwrap();
+    assert_eq!(memory_context(&history), Some(FROZEN));
+    assert_eq!(
+        history[0].text_content(),
+        format!("new instructions\n\n{FROZEN}")
+    );
+
+    let mut delta = ConversationItem::user("<memory-delta>\n[]\n</memory-delta>");
+    if let ConversationItem::User(user) = &mut delta {
+        user.synthetic_reason = SyntheticReason::MemoryDelta;
+    }
+    assert!(
+        !handle
+            .accept_memory_update(opened.head, delta.clone())
+            .await
+    );
+    assert!(
+        handle
+            .accept_memory_update(switched.head, delta.clone())
+            .await
+    );
+    assert!(
+        !handle
+            .accept_memory_update(switched.head, delta.clone())
+            .await
+    );
+    let history = handle.get_conversation().await;
+    assert_eq!(
+        history.iter().filter(|item| is_memory_delta(item)).count(),
+        1
+    );
+    handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
+        xai_grok_sampling_types::ToolCall {
+            namespace: None,
+            id: "pending".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        },
+    ]));
+    let pending = handle.capture_turn_snapshot().await.unwrap();
+    assert!(!handle.accept_memory_update(pending.head, delta).await);
+    assert!(handle.has_dangling_tool_calls().await);
+    handle.revoke_memory_context().await;
+    let (request, _, _) = handle
+        .build_pinned_conversation(
+            &switched,
+            None,
+            u8_with_entry(crate::NativeToolCandidates::builtins_only(Vec::new())),
+            None,
+            true,
+            None,
+            "session".into(),
+            "after-revocation".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(request.items[0].text_content(), "new instructions");
+    assert!(memory_context(&request.items).is_none());
+    assert!(!request.items.iter().any(is_memory_delta));
+    assert!(
+        request
+            .items
+            .iter()
+            .any(|item| item.text_content().contains("lookalike"))
+    );
+}
+
+#[tokio::test]
 async fn build_request_can_persist_memory_into_actor_state() {
     let mut h = TestHarness::with_conversation(vec![
         ConversationItem::system("sys"),

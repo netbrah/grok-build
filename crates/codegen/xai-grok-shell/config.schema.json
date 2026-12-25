@@ -905,7 +905,7 @@
               "type": "null"
             }
           ],
-          "description": "Per-row tool search mode (`off` | `server` | `client`).\nAbsent inherits the resolved row. An explicit value replaces it and\nis the switch. Messages `client` is rejected at config load.\n`supports_search_tool = true` still maps when this is absent\n(Messages → server, Responses → client)."
+          "description": "Per-row tool search mode (`off` | `server` | `client`).\nAbsent inherits the resolved row. An explicit value replaces it and\nselects the mode. Messages client projection also requires its beta.\n`supports_search_tool = true` still maps when this is absent\n(Messages → server, Responses → client)."
         },
         "tool_search_variants": {
           "anyOf": [
@@ -2462,7 +2462,8 @@
             "null"
           ]
         },
-        "provider": {
+        "provider_id": {
+          "description": "Named embedding route. The legacy `provider` spelling is also accepted.",
           "type": [
             "string",
             "null"
@@ -2570,6 +2571,38 @@
         }
       },
       "type": "object"
+    },
+    "MemoryRouteRef": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "model": {
+              "type": "string"
+            },
+            "provider_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reasoning_effort": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "model"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "A local catalog key or a provider-qualified model with explicit utility effort."
     },
     "MemorySearchSettings": {
       "properties": {
@@ -2838,12 +2871,34 @@
             "null"
           ]
         },
+        "consolidation_model": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MemoryRouteRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override for single-shot and batch Dream. Also accepts dream_model."
+        },
         "enabled": {
           "description": "Primary opt-in for the memory-v2 implementation. Absent or false falls\nthrough to legacy memory enablement.",
           "type": [
             "boolean",
             "null"
           ]
+        },
+        "extract_model": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MemoryRouteRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override for turn extraction. Also accepts capture_model."
         },
         "file_writes_enabled": {
           "type": [
@@ -2864,6 +2919,28 @@
             "boolean",
             "null"
           ]
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MemoryRouteRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Default local model for memory jobs. An unset route follows the active model."
+        },
+        "rewrite_model": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MemoryRouteRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Override for memory note rewrites."
         },
         "rollout": {
           "anyOf": [
@@ -4912,7 +4989,7 @@
       "type": "string"
     },
     "ToolSearchMode": {
-      "description": "Per-row tool search mode. This is the only switch.\n\nThe backend picks bm25 or regex. The wire shape follows the row's\n[`ApiBackend`] family, so the enum does not carry an endpoint class or a\nsearch-implementation variant. `Off` advertises nothing. `Server` is\nAnthropic bm25 on Messages and hosted Responses search. `Client` is\ntoday's Responses `execution:\"client\"` declaration. Messages `client`\nis rejected at config load; that `tool_reference` arm is unimplemented.",
+      "description": "Per-row tool search mode. This is the only switch.\n\nThe backend picks bm25 or regex. The wire shape follows the row's\n[`ApiBackend`] family, so the enum does not carry an endpoint class or a\nsearch-implementation variant. `Off` advertises nothing. `Server` is\nAnthropic bm25 on Messages and hosted Responses search. `Client` is\nclient-side search on Responses and Messages. The latter needs the\nmid-conversation-tool-changes beta. Both can fall back to ordinary search.",
       "oneOf": [
         {
           "const": "off",
@@ -4926,7 +5003,7 @@
         },
         {
           "const": "client",
-          "description": "Client-executed search. Valid on Responses and Gemini Interactions. Rejected on Messages.",
+          "description": "Client-executed discovery, subject to effective route capabilities.",
           "type": "string"
         }
       ]
@@ -5382,6 +5459,20 @@
             {
               "$ref": "#/definitions/CustomTools"
             }
+          ]
+        },
+        "embedding_path": {
+          "description": "Relative to the bound endpoint. OpenAI-compatible routes default to /embeddings.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding_supports_dimensions": {
+          "description": "Only a route declaring support receives the optional dimensions parameter.",
+          "type": [
+            "boolean",
+            "null"
           ]
         },
         "embeddings": {

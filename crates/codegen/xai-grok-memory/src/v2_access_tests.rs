@@ -187,21 +187,13 @@ fn canonical_root_alias_to_manifest_stays_protected() {
     ensure_scope_initialized(&real_root, &real_workspace, V2MemoryScope::Workspace).unwrap();
     let configured_root = temp.path().join("configured-memory-v2");
     symlink(&real_root, &configured_root).unwrap();
-    let policy = V2MemoryAccessPolicy::new(
-        &configured_root.join("global"),
-        &configured_root.join("workspaces/project"),
-    )
-    .unwrap();
-    let canonical_alias = real_workspace.join("MEMORY.md");
-
-    assert_eq!(
-        policy.classify_path(&canonical_alias).unwrap(),
-        V2PathClass::Manifest(V2MemoryScope::Workspace)
+    assert!(
+        V2MemoryAccessPolicy::new(
+            &configured_root.join("global"),
+            &configured_root.join("workspaces/project"),
+        )
+        .is_err()
     );
-    assert!(matches!(
-        policy.write_file_inner(&canonical_alias, b"bad"),
-        Err(V2AccessError::Protected(_))
-    ));
 }
 
 #[test]
@@ -701,4 +693,121 @@ fn removal_rejects_oversized_topic_without_deleting_it() {
         Err(V2AccessError::Inspect { .. })
     ));
     assert!(path.is_file());
+}
+
+#[test]
+fn read_only_child_blocks_mutations_and_read_counts_even_when_exposure_changes() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("memory");
+    let parent = MemoryStorage::new_for_mode(
+        &std::env::current_dir().unwrap(),
+        Some(&root),
+        xai_grok_config_types::MemoryMode::V2,
+    );
+    let child = parent.read_only_child().unwrap();
+    let policy = V2MemoryAccessPolicy::for_session(&child);
+    assert!(child.ensure_initialized().is_err());
+    assert!(child.save_remember_note("forbidden").is_err());
+    assert!(!root.exists());
+    parent.ensure_initialized().unwrap();
+    for (dir, scope) in [
+        (parent.global_dir(), V2MemoryScope::Global),
+        (parent.workspace_dir(), V2MemoryScope::Workspace),
+    ] {
+        if !dir.exists() {
+            ensure_scope_initialized(&root, dir, scope).unwrap();
+        }
+        let topic = dir.join("topics/read.md");
+        std::fs::write(&topic, "parent").unwrap();
+        let manifest = std::fs::read(dir.join("MEMORY.md")).unwrap();
+        assert_eq!(policy.validate_read(&topic), Ok(true));
+        policy.record_read(&topic, b"parent").unwrap();
+        assert!(
+            crate::v2::state_ledgers(dir)
+                .unwrap()
+                .read_counts
+                .is_empty()
+        );
+        assert!(policy.remove_topic_file(&topic).is_err());
+        for path in [
+            topic.clone(),
+            dir.join("topics/new.md"),
+            dir.join("observations/_inbox/new.md"),
+            dir.join("topics/../../escaped.md"),
+            dir.join("MEMORY.md"),
+        ] {
+            assert!(policy.preflight_write(&path, b"child").is_err());
+            assert!(policy.write_file(&path, b"child").is_err());
+        }
+        assert_eq!(std::fs::read(&topic).unwrap(), b"parent");
+        assert_eq!(std::fs::read(dir.join("MEMORY.md")).unwrap(), manifest);
+    }
+    let outside = temp.path().join("project.txt");
+    assert_eq!(policy.preflight_write(&outside, b"edit"), Ok(false));
+    assert_eq!(
+        policy.write_file(&outside, b"edit"),
+        Ok(MemoryV2Write::Outside)
+    );
+    #[cfg(unix)]
+    {
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(parent.workspace_dir(), &alias).unwrap();
+        assert!(
+            policy
+                .write_file(&alias.join("topics/new.md"), b"child")
+                .is_err()
+        );
+    }
+    let access = MemoryV2AccessResource(Arc::new(V2MemoryAccessPolicy::for_session(&child)));
+    for command in [
+        "printf child > memory/global/topics/read.md",
+        "touch memory/global/topics/new.md",
+        "rm memory/global/topics/read.md",
+        "mv memory/global/topics/read.md outside.md",
+        "mv outside.md memory/global/topics/child.md",
+    ] {
+        assert!(
+            access.check_child_command(temp.path(), command).is_err(),
+            "{command}"
+        );
+    }
+    assert!(
+        access
+            .check_child_command(temp.path(), "touch project.txt")
+            .is_ok()
+    );
+    assert!(
+        access
+            .check_child_command(temp.path(), "cat memory/global/topics/read.md")
+            .is_ok()
+    );
+    parent.set_v2_enabled(false);
+    child.set_v2_enabled(true);
+    assert!(!policy.is_active());
+    let target = parent.workspace_dir().join("topics/read.md");
+    assert!(policy.validate_read(&target).is_err());
+    assert!(policy.write_file(&target, b"child").is_err());
+    assert!(child.clear_workspace().is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"parent");
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_stores_check_both_scopes_before_opening_databases() {
+    let temp = TempDir::new().unwrap();
+    let global = temp.path().join("global");
+    let workspace = temp.path().join("workspaces/project");
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::os::unix::fs::symlink(temp.path().join("missing"), global.join("index.sqlite-shm"))
+        .unwrap();
+    let scope = V2MemoryScope::Workspace;
+    assert!(crate::V2MaintenanceStore::open(&workspace, scope, &global, &workspace).is_err());
+    assert!(crate::V2ConsolidationStore::open(&workspace, scope, &global, &workspace).is_err());
+    assert!(
+        crate::batch_dream::BatchDreamStore::open(&workspace, scope, &global, &workspace).is_err()
+    );
+    assert!(V2CaptureStore::open(&global, V2MemoryScope::Global).is_err());
+    assert_eq!(std::fs::read_dir(&workspace).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&global).unwrap().count(), 1);
 }

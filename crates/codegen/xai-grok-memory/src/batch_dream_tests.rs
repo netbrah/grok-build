@@ -249,6 +249,31 @@ fn a_note_deferred_too_often_is_archived_as_unplaceable() {
 }
 
 #[test]
+fn oversized_first_note_and_rejected_batch_remain_available() {
+    let f = Fixture::new();
+    let large = f.note("large", "too long", 1);
+    let small = f.note("small", "fits", 2);
+    let lease = f.claim(10, 4, &[]).unwrap();
+    assert_eq!(lease.notes.len(), 1);
+    assert_eq!(lease.notes[0].path, small);
+    f.store.reject(&lease, "route-a", 11).unwrap();
+    let request = BatchClaimRequest {
+        owner: "other",
+        now: 12,
+        duration: LEASE,
+        max_note_bytes: 20,
+        excluded: &[],
+    };
+    let next = f
+        .store
+        .claim_for_route(&request, Some("route-a"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.notes.len(), 1);
+    assert_eq!(next.notes[0].path, large);
+}
+
+#[test]
 fn response_schema_uses_only_portable_keywords() {
     fn walk(value: &serde_json::Value, depth: usize) {
         match value {

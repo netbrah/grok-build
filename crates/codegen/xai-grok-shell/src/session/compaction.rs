@@ -1469,6 +1469,16 @@ impl SessionActor {
         }
         self.retain_live_pending_discovery_items(&mut replacement, conversation_snapshot.len())
             .await;
+        if self.memory.mode() == Some(crate::config::MemoryMode::V2) {
+            if self.memory.can_expose_v2() {
+                crate::session::helpers::memory_context::preserve_compacted_memory(
+                    conversation_snapshot,
+                    &mut replacement,
+                );
+            } else {
+                xai_chat_state::conversation_util::remove_memory_context(&mut replacement);
+            }
+        }
         xai_chat_state::CompactionSnapshot::append_window(&mut replacement, window);
         match self
             .chat_state_handle
@@ -2785,87 +2795,6 @@ impl SessionActor {
             )
             .await
         };
-        let v2_memory_context = if self.memory.can_expose_v2() {
-            if let Some(storage) = self.memory.storage() {
-                let compact_index = self.memory.v2_config.compact_index_enabled;
-                match tokio::task::spawn_blocking(move || {
-                    crate::session::helpers::memory_context::format_v2_memory_context(
-                        &storage,
-                        compact_index,
-                    )
-                })
-                .await
-                {
-                    Ok(Ok(context)) => {
-                        let injected_bytes = context.content.len() as u64;
-                        self.memory.record_injected_bytes(injected_bytes);
-                        crate::session::memory_observation::log_memory_injection(
-                            self.session_info.id.to_string(),
-                            xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Results,
-                            crate::session::memory_observation::MemoryInjectionMetrics {
-                                result_count: context
-                                    .global_entry_count
-                                    .saturating_add(context.workspace_entry_count),
-                                injected_bytes,
-                                estimated_tokens: xai_token_estimation::estimate_tokens(
-                                    &context.content,
-                                ),
-                                global_entry_count: context.global_entry_count,
-                                workspace_entry_count: context.workspace_entry_count,
-                                compact_index,
-                                ..Default::default()
-                            },
-                        );
-                        Some(context.content)
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!(
-                            target: xai_grok_telemetry::memory_log::TARGET,
-                            %error,
-                            "MEMORY_COMPACTION_RECOVERY: failed to refresh v2 manifests"
-                        );
-                        crate::session::memory_observation::log_memory_injection(
-                            self.session_info.id.to_string(),
-                            xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Error,
-                            crate::session::memory_observation::MemoryInjectionMetrics {
-                                compact_index,
-                                ..Default::default()
-                            },
-                        );
-                        None
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            target: xai_grok_telemetry::memory_log::TARGET,
-                            %error,
-                            "MEMORY_COMPACTION_RECOVERY: v2 manifest task failed"
-                        );
-                        crate::session::memory_observation::log_memory_injection(
-                            self.session_info.id.to_string(),
-                            xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Error,
-                            crate::session::memory_observation::MemoryInjectionMetrics {
-                                compact_index,
-                                ..Default::default()
-                            },
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let system_reminder = match (system_reminder, v2_memory_context) {
-            (Some(mut reminder), Some(context)) => {
-                reminder.push_str("\n\n");
-                reminder.push_str(&context);
-                Some(reminder)
-            }
-            (None, Some(context)) => Some(context),
-            (reminder, None) => reminder,
-        };
         let system_reminder = {
             let plan_path = {
                 let guard = self.plan_mode.lock();
@@ -3060,6 +2989,16 @@ impl SessionActor {
                 context_window,
             )
         };
+        if self.memory.mode() == Some(crate::config::MemoryMode::V2) {
+            if self.memory.can_expose_v2() {
+                crate::session::helpers::memory_context::preserve_compacted_memory(
+                    &codex_provider_conversation,
+                    &mut compacted_history,
+                );
+            } else {
+                xai_chat_state::conversation_util::remove_memory_context(&mut compacted_history);
+            }
+        }
         xai_chat_state::CompactionSnapshot::append_window(&mut compacted_history, &window);
         // A retained fork prefix or an accepted interjection can change the final projection.
         if let Err(e) = Self::check_compacted_prefix(&compacted_history, &binding.config) {

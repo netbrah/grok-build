@@ -126,7 +126,9 @@ pub struct MemoryIndexSettings {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct MemoryEmbeddingSettings {
-    pub provider: Option<String>,
+    /// Named embedding route. The legacy `provider` spelling is also accepted.
+    #[serde(alias = "provider")]
+    pub provider_id: Option<String>,
     pub model: Option<String>,
     pub dimensions: Option<usize>,
 }
@@ -241,7 +243,8 @@ impl Default for MemoryIndexConfig {
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct MemoryEmbeddingConfig {
-    /// Provider type: `"api"`, `"local"`, or `"auto"`.
+    /// Named provider, or a legacy mode (`api`, `auto` or `local`).
+    #[serde(rename = "provider_id", alias = "provider")]
     pub provider: String,
     /// Model name for the embedding API. `None` disables vector embeddings.
     pub model: Option<String>,
@@ -257,6 +260,47 @@ impl Default for MemoryEmbeddingConfig {
             dimensions: 1024,
         }
     }
+}
+
+impl MemoryEmbeddingConfig {
+    /// The legacy local mode never permits sending text to an HTTP provider.
+    pub fn enabled_model(&self) -> Option<&str> {
+        if self.dimensions == 0
+            || matches!(self.provider.trim(), "" | "local" | "none" | "disabled")
+        {
+            return None;
+        }
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn memory_embedding_provider_alias_is_unambiguous() {
+    for field in ["provider", "provider_id"] {
+        let settings: MemoryEmbeddingSettings = toml::from_str(&format!(
+            "{field} = 'vectors'\nmodel = 'encoder'\ndimensions = 6"
+        ))
+        .unwrap();
+        assert_eq!(settings.provider_id.as_deref(), Some("vectors"));
+        assert_eq!(settings.dimensions, Some(6));
+    }
+    let mut embedding = MemoryEmbeddingConfig {
+        model: Some("encoder".into()),
+        ..Default::default()
+    };
+    assert_eq!(embedding.enabled_model(), Some("encoder"));
+    embedding.provider = "local".into();
+    assert_eq!(embedding.enabled_model(), None);
+    embedding.provider = "auto".into();
+    embedding.dimensions = 0;
+    assert_eq!(embedding.enabled_model(), None);
+    let conflict = "provider = 'first'\nprovider_id = 'second'";
+    assert!(toml::from_str::<MemoryEmbeddingSettings>(conflict).is_err());
+    assert!(toml::from_str::<MemoryEmbeddingConfig>(conflict).is_err());
 }
 
 /// Hybrid search scoring configuration (`[memory.search]`).
@@ -570,6 +614,16 @@ impl Default for PruningConfig {
     }
 }
 
+/// Only local settings can authorize sending memory to another provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryRoutes {
+    pub model: Option<xai_grok_config::MemoryRouteRef>,
+    pub extract_model: Option<xai_grok_config::MemoryRouteRef>,
+    pub consolidation_model: Option<xai_grok_config::MemoryRouteRef>,
+    pub rewrite_model: Option<xai_grok_config::MemoryRouteRef>,
+    pub batch_forbidden: bool,
+}
+
 /// Concrete memory configuration used by a running session.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -589,6 +643,8 @@ pub struct MemoryConfig {
     pub gc: MemoryGcConfig,
     pub dream: MemoryDreamConfig,
     pub v2: MemoryV2Config,
+    #[serde(skip)]
+    pub routes: MemoryRoutes,
     #[serde(skip)]
     pub flush: MemoryFlushConfig,
     #[serde(skip)]
@@ -719,11 +775,18 @@ impl MemoryConfig {
             },
             embedding: MemoryEmbeddingConfig {
                 provider: embedding
-                    .and_then(|settings| settings.provider.clone())
+                    .and_then(|settings| settings.provider_id.clone())
                     .unwrap_or(defaults.embedding.provider),
                 model: match embedding.and_then(|settings| settings.model.as_deref()) {
                     Some("") => None,
                     Some(model) => Some(model.to_owned()),
+                    // Remote settings cannot choose the model for an explicit export.
+                    None if embedding
+                        .and_then(|s| s.provider_id.as_deref())
+                        .is_some_and(|id| !matches!(id, "api" | "auto")) =>
+                    {
+                        None
+                    }
                     None => remote.and_then(|settings| settings.memory_embedding_model.clone()),
                 },
                 dimensions: embedding
@@ -845,6 +908,16 @@ impl MemoryConfig {
                         None => defaults.dream.check_interval_secs,
                     },
                 },
+            },
+            routes: MemoryRoutes {
+                model: memory_v2.model.clone(),
+                extract_model: memory_v2.extract_model.clone(),
+                consolidation_model: memory_v2.consolidation_model.clone(),
+                rewrite_model: memory_v2.rewrite_model.clone(),
+                batch_forbidden: memory_v2
+                    .batch_dream_enabled
+                    .or_else(|| remote_v2.and_then(|settings| settings.batch_dream_enabled))
+                    == Some(false),
             },
             v2: {
                 let local_rollout = memory_v2.rollout.unwrap_or(defaults.v2.rollout);
@@ -1019,6 +1092,48 @@ mod tests {
     #[test]
     fn memory_mode_defaults_to_legacy() {
         assert_eq!(MemoryConfig::default().mode, MemoryMode::Legacy);
+    }
+
+    #[test]
+    fn memory_v2_routes_require_local_authority_and_honor_role_aliases() {
+        use xai_grok_config::MemoryRouteRef;
+        let remote = crate::RemoteSettings {
+            memory_v2: Some(MemoryV2Settings {
+                extract_model: Some(MemoryRouteRef::Model("remote".into())),
+                rewrite_model: Some(MemoryRouteRef::Model("remote".into())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = toml::from_str(
+            r#"
+            [memory_v2]
+            enabled = true
+            model = "default"
+            extract_model = { provider_id = "local", model = "small", reasoning_effort = "low" }
+            dream_model = "large"
+            batch_dream_enabled = false
+        "#,
+        )
+        .unwrap();
+        let routes = MemoryConfig::resolve(false, false, &config, Some(&remote)).routes;
+        assert_eq!(routes.model, Some(MemoryRouteRef::Model("default".into())));
+        assert_eq!(
+            routes.extract_model,
+            Some(MemoryRouteRef::Route {
+                model: "small".into(),
+                provider_id: Some("local".into()),
+                reasoning_effort: Some("low".into()),
+            })
+        );
+        assert_eq!(
+            routes.consolidation_model,
+            Some(MemoryRouteRef::Model("large".into()))
+        );
+        assert!(routes.batch_forbidden);
+        assert!(routes.rewrite_model.is_none());
+        let duplicated = "extract_model = 'a'\ncapture_model = 'b'";
+        assert!(toml::from_str::<MemoryV2Settings>(duplicated).is_err());
     }
 
     #[test]

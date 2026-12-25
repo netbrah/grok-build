@@ -589,7 +589,7 @@ impl SamplingClient {
                 builder,
                 sent_bearer,
             } = self.post(self.endpoint("responses"));
-            let mut builder = headers.apply(builder);
+            let mut builder = headers.apply(self, builder);
             if streaming {
                 builder = builder.header(ACCEPT, HeaderValue::from_static("text/event-stream"));
             }

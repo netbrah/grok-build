@@ -117,7 +117,7 @@ pub use mcp_server_config::{
     McpServerPreferences, McpServerProblemSeverity, McpServerTransportConfig, McpSetupConfig,
     McpSetupDerivedValue, McpSetupField, McpSetupFieldType, McpSetupOption, McpSetupResolution,
 };
-pub use memory_v2::{MemoryV2Rollout, MemoryV2Settings};
+pub use memory_v2::{MemoryRouteRef, MemoryV2Rollout, MemoryV2Settings};
 pub use paths::{
     claude_managed_settings_path, claude_managed_settings_probe_path, create_dir_all_owner_only,
     decode_cwd_from_dirname, default_grok_home, encode_cwd_dirname, ensure_sessions_cwd_dir,

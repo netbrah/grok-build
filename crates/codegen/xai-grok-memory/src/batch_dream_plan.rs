@@ -705,6 +705,7 @@ fn build_changes(edits: impl Iterator<Item = Resolved>) -> Vec<FileChange> {
 
 #[must_use]
 pub fn response_schema() -> Value {
+    let nullable = |value: Value| json!({"anyOf": [value, {"type": "null"}]});
     let tag = |value: &str| json!({"type": "string", "enum": [value]});
     let string = json!({"type": "string"});
     let integer = json!({"type": "integer"});
@@ -718,11 +719,11 @@ pub fn response_schema() -> Value {
         {"type": "object", "properties": {"action": tag("search"),
             "patterns": labels,
             "paths": labels,
-            "after": {"type": ["object", "null"],
+            "after": nullable(json!({"type": "object",
                 "properties": {"path": string, "offset": integer},
-                "required": ["path", "offset"], "additionalProperties": false}},
+                "required": ["path", "offset"], "additionalProperties": false}))},
          "required": ["action", "patterns", "paths", "after"], "additionalProperties": false},
-        {"type": "object", "properties": {"action": tag("list"), "after": {"type": ["string", "null"]}},
+        {"type": "object", "properties": {"action": tag("list"), "after": nullable(string.clone())},
          "required": ["action", "after"], "additionalProperties": false}
     ]});
     let edit = |kind: &str, fields: &[&str]| {
@@ -753,9 +754,9 @@ pub fn response_schema() -> Value {
     ]}});
     json!({"type": "object",
         "properties": {
-            "actions": {"type": ["array", "null"], "items": action},
-            "plan": {"type": ["object", "null"],
+            "actions": nullable(json!({"type": "array", "items": action})),
+            "plan": nullable(json!({"type": "object",
                 "properties": {"edits": edits, "outcomes": outcomes},
-                "required": ["edits", "outcomes"], "additionalProperties": false}},
+                "required": ["edits", "outcomes"], "additionalProperties": false}))},
         "required": ["actions", "plan"], "additionalProperties": false})
 }

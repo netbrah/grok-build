@@ -24,7 +24,7 @@ pub mod tool_search;
 
 pub use chat_completions::{conversation_item_to_chat_message, conversation_to_chat_messages};
 pub use gemini::{
-    build_generate_content_request, is_thinking_level_model, rewrite_const_as_enum,
+    build_generate_content_request, is_thinking_level_model, lower_json_schema, rewrite_const_as_enum,
     same_gemini_model, thinking_config,
 };
 pub use messages::{
@@ -347,6 +347,8 @@ pub enum SyntheticReason {
     CompactionMeta,
     /// Runtime-injected `<system-reminder>` message.
     SystemReminder,
+    /// An accepted, unprivileged update to the frozen session memory manifest.
+    MemoryDelta,
     /// A process-local mint. Dormant transcripts and imported metadata can
     /// only deserialize the ordinary, unprivileged SystemReminder variant.
     #[serde(rename(serialize = "system_reminder"), skip_deserializing)]
@@ -445,6 +447,7 @@ impl SyntheticReason {
             | Self::SessionPrefix
             | Self::CompactionMeta
             | Self::SystemReminder
+            | Self::MemoryDelta
             | Self::HarnessReminder
             | Self::LengthContinue
             | Self::ProjectInstructions
@@ -1401,6 +1404,8 @@ pub struct ConversationRequest {
     pub ultra_wire_effort: Option<crate::ReasoningEffort>,
     /// JSON Schema for structured output (strict mode).
     pub json_schema: Option<serde_json::Value>,
+    /// Request JSON without a schema on a wire that supports object mode.
+    pub json_object: bool,
     /// Sticky routing key for prompt-cache reuse; overrides `x_grok_conv_id` for routing.
     pub prompt_cache_key: Option<String>,
     /// What the sampler does when the response stops with `Length`.

@@ -28,6 +28,7 @@ const MAX_PENDING: usize = 512;
 const DROP_BATCH_SIZE: usize = 64;
 
 enum SyncMsg {
+    CloseForMemory(tokio::sync::oneshot::Sender<()>),
     Queue(Box<acp::SessionNotification>),
     Flush,
     SetTitle {
@@ -104,6 +105,13 @@ impl RemoteSync {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(sync_task(session_id, metadata, client, generation, rx));
         Self { tx }
+    }
+
+    pub(crate) async fn close_for_memory(self) -> std::io::Result<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tx.send(SyncMsg::CloseForMemory(tx))
+            .map_err(|_| std::io::Error::other("writeback unavailable"))?;
+        rx.await.map_err(std::io::Error::other)
     }
 
     pub fn queue(&self, notification: acp::SessionNotification) {
@@ -330,6 +338,12 @@ async fn sync_task(
             break;
         };
         match msg {
+            SyncMsg::CloseForMemory(ack) => {
+                // Stop every clone, including the normal flush-on-exit path.
+                rx.close();
+                let _ = ack.send(());
+                return;
+            }
             SyncMsg::Queue(n) => {
                 if pending.len() >= MAX_PENDING {
                     tracing::warn!(
