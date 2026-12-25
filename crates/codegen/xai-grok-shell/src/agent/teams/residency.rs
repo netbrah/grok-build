@@ -72,6 +72,12 @@ impl V2Residency {
         self.max_resident
     }
 
+    /// Update the configured residency cap (clamped to at least 1) without dropping
+    /// currently tracked resident workers.
+    pub fn set_max_resident(&mut self, max_resident: usize) {
+        self.max_resident = max_resident.max(1);
+    }
+
     pub fn resident_count(&self) -> usize {
         self.order.len()
     }

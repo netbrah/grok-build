@@ -279,7 +279,7 @@ pub use recap::SIDE_QUESTION_INSTRUCTION;
 #[path = "acp_session_impl/background_tasks.rs"]
 mod background_tasks;
 #[path = "acp_session_impl/run_loop.rs"]
-mod run_loop;
+pub(in crate::session) mod run_loop;
 use run_loop::*;
 #[path = "acp_session_impl/spawn.rs"]
 mod spawn;

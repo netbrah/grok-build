@@ -21,7 +21,8 @@ use xai_grok_sampling_types::conversation::ConversationItem;
 use xai_grok_session_kernel::frame::{SignalKey, StepId, StepOutcome, WakeReason};
 use xai_grok_subagent_resolution::intersect_capability_modes;
 use xai_grok_tools::implementations::grok_build::task::types::{
-    AgentMailboxMessage, AgentMailboxMessageKind, TeamTopologyMode, clamp_native_wait_timeout_ms,
+    AgentMailboxMessage, AgentMailboxMessageKind, TeamTopologyMode,
+    clamp_native_wait_timeout_ms_with_bounds,
 };
 use xai_message_delivery_core::{
     AgentAddress, AgentId, AgentSource, AttemptId, DeliveryEnvelope, DeliveryIdentity, Operation,
@@ -77,10 +78,18 @@ impl TeamId {
         &self.0
     }
 
-    /// Layer 4A `StateDocUpdated` key for this team (`team:<team_id>`).
+    /// Layer 4A `StateDocUpdated` key for this team's [`TeamStateDoc`] (`team-state:<team_id>`).
+    /// Disambiguated from `team-registry:<team_id>` used by `ShellChildRunner` for
+    /// `Vec<NativeAgentRecord>` so both schemas coexist safely in the same session journal.
     pub fn state_doc_key(&self) -> String {
-        format!("team:{}", self.0)
+        format!("team-state:{}", self.0)
     }
+}
+
+/// Layer 4A `StateDocUpdated` key for the native agent registry (`team-registry:<team>`),
+/// kept distinct from [`TeamId::state_doc_key`] (`team-state:<team>`).
+pub fn team_registry_doc_key(team: &str) -> String {
+    format!("team-registry:{team}")
 }
 
 /// Lifecycle state of a member in an active agent team.
@@ -169,7 +178,7 @@ impl TeamMemberRecord {
     }
 }
 
-/// Durable team state persisted via Layer 4A `StateDocUpdated("team:<team_id>")`.
+/// Durable team state persisted via Layer 4A `StateDocUpdated("team-state:<team_id>")`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TeamStateDoc {
@@ -183,6 +192,10 @@ pub struct TeamStateDoc {
     #[serde(default)]
     pub entropy_counter: u128,
     pub members: BTreeMap<String, TeamMemberRecord>,
+    #[serde(default)]
+    pub root_mailbox: VecDeque<TeamMailEntry>,
+    #[serde(default)]
+    pub root_history: Vec<TeamMailEntry>,
     pub reserved_names: BTreeSet<String>,
     pub root_draining: bool,
     pub root_torn_down: bool,
@@ -352,16 +365,7 @@ pub fn clamp_team_wait_timeout_ms(
     min_override: Option<u64>,
     max_override: Option<u64>,
 ) -> u64 {
-    if timeout_ms == 0 {
-        return 0;
-    }
-    let min_ms = min_override
-        .unwrap_or(DEFAULT_MIN_WAIT_TIMEOUT_MS)
-        .max(DEFAULT_MIN_WAIT_TIMEOUT_MS);
-    let max_ms = max_override
-        .unwrap_or(DEFAULT_MAX_WAIT_TIMEOUT_MS)
-        .clamp(min_ms, DEFAULT_MAX_WAIT_TIMEOUT_MS);
-    clamp_native_wait_timeout_ms(timeout_ms).clamp(min_ms, max_ms)
+    clamp_native_wait_timeout_ms_with_bounds(timeout_ms, min_override, max_override)
 }
 
 /// Format an authenticated `<agent_message sender="<canonical_path>" ...>` block.
@@ -484,6 +488,8 @@ pub struct TeamCoordinator {
     topology_mode: TopologyMode,
     residency: V2Residency,
     members: BTreeMap<String, TeamMemberRecord>,
+    root_mailbox: VecDeque<TeamMailEntry>,
+    root_history: Vec<TeamMailEntry>,
     reserved_names: BTreeSet<String>,
     root_draining: bool,
     root_torn_down: bool,
@@ -507,6 +513,8 @@ impl TeamCoordinator {
             topology_mode,
             residency: V2Residency::new(max_resident_workers),
             members: BTreeMap::new(),
+            root_mailbox: VecDeque::new(),
+            root_history: Vec::new(),
             reserved_names: BTreeSet::new(),
             root_draining: false,
             root_torn_down: false,
@@ -535,11 +543,19 @@ impl TeamCoordinator {
         self.members.get_mut(member_id)
     }
 
+    pub fn root_mailbox(&self) -> &VecDeque<TeamMailEntry> {
+        &self.root_mailbox
+    }
+
+    pub fn root_history(&self) -> &[TeamMailEntry] {
+        &self.root_history
+    }
+
     pub fn reserved_names(&self) -> &BTreeSet<String> {
         &self.reserved_names
     }
 
-    /// Snapshot durable state for Layer 4A `StateDocUpdated("team:<team_id>")`.
+    /// Snapshot durable state for Layer 4A `StateDocUpdated("team-state:<team_id>")`.
     pub fn state_doc(&self) -> TeamStateDoc {
         TeamStateDoc {
             schema_version: 1,
@@ -550,13 +566,15 @@ impl TeamCoordinator {
             residency_order: self.residency.resident_ids().map(str::to_owned).collect(),
             entropy_counter: self.entropy_counter,
             members: self.members.clone(),
+            root_mailbox: self.root_mailbox.clone(),
+            root_history: self.root_history.clone(),
             reserved_names: self.reserved_names.clone(),
             root_draining: self.root_draining,
             root_torn_down: self.root_torn_down,
         }
     }
 
-    /// Rehydrate a team coordinator from a persisted Layer 4A `StateDocUpdated("team:<team_id>")`.
+    /// Rehydrate a team coordinator from a persisted Layer 4A `StateDocUpdated("team-state:<team_id>")`.
     pub async fn load_from_journal(
         team_id: TeamId,
         replay_host: SessionScriptReplayHost,
@@ -589,6 +607,8 @@ impl TeamCoordinator {
             topology_mode: doc.topology_mode,
             residency,
             members: doc.members,
+            root_mailbox: doc.root_mailbox,
+            root_history: doc.root_history,
             reserved_names: doc.reserved_names,
             root_draining: doc.root_draining,
             root_torn_down: doc.root_torn_down,
@@ -716,6 +736,8 @@ impl TeamCoordinator {
         }
 
         // Enforce V2Residency cap (default 4) by selecting LRU idle worker to disk-park.
+        // Snapshot prior residency order so a failed `park_evicted_member` rolls back atomically.
+        let previous_residency = self.residency.clone();
         let members_snapshot = &self.members;
         let evicted = self.residency.admit_or_evict(req.member_id.clone(), |id| {
             members_snapshot
@@ -724,8 +746,11 @@ impl TeamCoordinator {
                     m.eviction_eligibility()
                 })
         })?;
-        if let Some(evicted_id) = &evicted {
-            self.park_evicted_member(evicted_id).await?;
+        if let Some(evicted_id) = &evicted
+            && let Err(err) = self.park_evicted_member(evicted_id).await
+        {
+            self.residency = previous_residency;
+            return Err(err);
         }
 
         self.entropy_counter = self.entropy_counter.wrapping_add(1);
@@ -761,8 +786,16 @@ impl TeamCoordinator {
             let step_id = StepId::new(format!("team_member:{}", req.member_id));
             let parent_step_id = (record.parent_id != self.root_session_id)
                 .then(|| StepId::new(format!("team_member:{}", record.parent_id)));
-            let intent_args = serde_json::to_vec(&record)
-                .map_err(|err| TeamError::Journal(err.to_string()))?;
+            let intent_args = match serde_json::to_vec(&record) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.residency.remove(&req.member_id);
+                    if evicted.is_some() {
+                        let _ = self.persist_state_doc().await;
+                    }
+                    return Err(TeamError::Journal(err.to_string()));
+                }
+            };
             if let Err(err) = host
                 .intend_and_start(StepIntentRequest {
                     step_id,
@@ -781,6 +814,9 @@ impl TeamCoordinator {
                 .await
             {
                 self.residency.remove(&req.member_id);
+                if evicted.is_some() {
+                    let _ = self.persist_state_doc().await;
+                }
                 return Err(err.into());
             }
         }
@@ -852,6 +888,7 @@ impl TeamCoordinator {
             ceiling
         };
 
+        let previous_residency = self.residency.clone();
         let members_snapshot = &self.members;
         let evicted = self
             .residency
@@ -862,8 +899,11 @@ impl TeamCoordinator {
                         m.eviction_eligibility()
                     })
             })?;
-        if let Some(evicted_id) = &evicted {
-            self.park_evicted_member(evicted_id).await?;
+        if let Some(evicted_id) = &evicted
+            && let Err(err) = self.park_evicted_member(evicted_id).await
+        {
+            self.residency = previous_residency;
+            return Err(err);
         }
 
         if let Some(host) = &self.replay_host {
@@ -886,6 +926,9 @@ impl TeamCoordinator {
             .await
             {
                 self.residency.remove(member_id);
+                if evicted.is_some() {
+                    let _ = self.persist_state_doc().await;
+                }
                 return Err(err.into());
             }
         }
@@ -995,7 +1038,8 @@ impl TeamCoordinator {
         );
         debug_assert_eq!(envelope.principal(), Principal::Agent);
 
-        // Recipient is root session.
+        // Recipient is root session: enqueue durably into root's bounded FIFO mailbox
+        // (or record ExplicitlyRejected in root_history when draining/torn down) and persist.
         if recipient_id == self.root_session_id {
             let recipient_state = if self.root_torn_down {
                 TeamMemberState::TornDown
@@ -1004,6 +1048,17 @@ impl TeamCoordinator {
             } else {
                 TeamMemberState::Running
             };
+            let pending_non_urgent_from_sender = self
+                .root_mailbox
+                .iter()
+                .filter(|m| m.sender_id == sender_id && !m.trigger_turn)
+                .count();
+            let supersedes_pending_notify = self
+                .root_mailbox
+                .iter()
+                .rev()
+                .find(|m| m.sender_id == sender_id && !m.trigger_turn)
+                .is_some_and(|last| last.body == body);
             let decision = triage_inbound_event(&AmbientTriageInput {
                 sender_id,
                 recipient_id,
@@ -1012,16 +1067,71 @@ impl TeamCoordinator {
                 recipient_muted: false,
                 trigger_turn,
                 delivery_mode,
-                pending_non_urgent_from_sender: 0,
-                supersedes_pending_notify: false,
+                pending_non_urgent_from_sender,
+                supersedes_pending_notify,
             });
-            let status = match decision {
-                AmbientDecision::ExplicitlyRejected { .. } => TeamMailStatus::ExplicitlyRejected,
-                AmbientDecision::DropSuperseded { .. } => TeamMailStatus::Consumed,
-                AmbientDecision::WakeNow | AmbientDecision::DeferQueued => {
-                    TeamMailStatus::Delivered
+            match decision {
+                AmbientDecision::DropSuperseded { .. } => {
+                    return Ok(TeamSendOutcome {
+                        message_id,
+                        decision,
+                        status: TeamMailStatus::Consumed,
+                        evicted_worker: None,
+                        reloaded_worker: false,
+                    });
                 }
+                AmbientDecision::ExplicitlyRejected { .. } => {
+                    let rejected = TeamMailEntry {
+                        message_id: message_id.clone(),
+                        team_id: self.team_id.as_str().to_owned(),
+                        sender_id: sender_id.to_owned(),
+                        author_path,
+                        recipient_id: recipient_id.to_owned(),
+                        recipient_path,
+                        kind,
+                        body,
+                        trigger_turn,
+                        status: TeamMailStatus::ExplicitlyRejected,
+                        created_at_ms,
+                    };
+                    self.root_history.push(rejected);
+                    self.persist_state_doc().await?;
+                    return Ok(TeamSendOutcome {
+                        message_id,
+                        decision,
+                        status: TeamMailStatus::ExplicitlyRejected,
+                        evicted_worker: None,
+                        reloaded_worker: false,
+                    });
+                }
+                AmbientDecision::WakeNow | AmbientDecision::DeferQueued => {}
+            }
+            if self.root_mailbox.len() >= MAX_TEAM_MAILBOX_DEPTH {
+                return Err(TeamError::MailboxFull {
+                    recipient: recipient_id.to_owned(),
+                    limit: MAX_TEAM_MAILBOX_DEPTH,
+                });
+            }
+            let status = if decision == AmbientDecision::WakeNow {
+                TeamMailStatus::Delivered
+            } else {
+                TeamMailStatus::PendingDelivery
             };
+            let entry = TeamMailEntry {
+                message_id: message_id.clone(),
+                team_id: self.team_id.as_str().to_owned(),
+                sender_id: sender_id.to_owned(),
+                author_path,
+                recipient_id: recipient_id.to_owned(),
+                recipient_path,
+                kind,
+                body,
+                trigger_turn,
+                status,
+                created_at_ms,
+            };
+            self.root_mailbox.push_back(entry);
+            self.persist_state_doc().await?;
             return Ok(TeamSendOutcome {
                 message_id,
                 decision,
@@ -1181,11 +1291,31 @@ impl TeamCoordinator {
         })
     }
 
-    /// FIFO ack-on-consume of the next queued mailbox item for `member_id`.
+    /// FIFO ack-on-consume of the next queued mailbox item for `member_id` (or `/root`).
     pub async fn consume_next_message(
         &mut self,
         member_id: &str,
     ) -> Result<Option<(TeamMailEntry, ConversationItem)>, TeamError> {
+        if member_id == self.root_session_id {
+            if self.root_torn_down || self.root_draining {
+                return Err(TeamError::InactiveMember {
+                    member_id: member_id.to_owned(),
+                    state: if self.root_torn_down {
+                        TeamMemberState::TornDown
+                    } else {
+                        TeamMemberState::Draining
+                    },
+                });
+            }
+            let Some(mut entry) = self.root_mailbox.pop_front() else {
+                return Ok(None);
+            };
+            entry.status = TeamMailStatus::Consumed;
+            let projected = project_canonical_agent_message(&entry);
+            self.root_history.push(entry.clone());
+            self.persist_state_doc().await?;
+            return Ok(Some((entry, projected)));
+        }
         let member = self
             .members
             .get_mut(member_id)
@@ -1247,6 +1377,13 @@ impl TeamCoordinator {
                 host.settle_or_drain(step_id, StepOutcome::Cancelled).await?;
             }
             teardown_order.push(member_id);
+        }
+
+        // Reject any unread root-bound mail so teardown satisfies NoSilentMailboxLoss for /root too.
+        while let Some(mut unread) = self.root_mailbox.pop_front() {
+            unread.status = TeamMailStatus::ExplicitlyRejected;
+            rejected_message_ids.push(unread.message_id.clone());
+            self.root_history.push(unread);
         }
 
         // Release any residual names and clear residency.
@@ -1569,7 +1706,7 @@ mod tests {
 
         // Verify Layer 4A StepFoldState actually resumed w1 back to Running (not stuck Parked!).
         let folded = host.fold_state().await.unwrap();
-        assert!(folded.state_docs.contains_key("team:team-lru"));
+        assert!(folded.state_docs.contains_key("team-state:team-lru"));
         assert_eq!(
             folded.steps[&StepId::new("team_member:w1")].phase,
             xai_grok_session_kernel::step_fold::StepPhase::Running
@@ -1873,7 +2010,7 @@ mod tests {
     async fn team_state_doc_queue_serializes_rapid_saves_into_monotonic_fifo_revisions() {
         let (_dir, _handle, host) = test_replay_host().await;
         let queue = TeamStateDocQueue::spawn(
-            "team:rapid-test".to_owned(),
+            team_registry_doc_key("rapid-test"),
             host.clone(),
             &tokio::runtime::Handle::current(),
         );
@@ -1883,11 +2020,391 @@ mod tests {
         }
         queue.flush().await;
         let (final_rev, final_bytes) = host
-            .read_state_doc("team:rapid-test")
+            .read_state_doc(&team_registry_doc_key("rapid-test"))
             .await
             .unwrap()
             .expect("state doc persisted");
         assert_eq!(final_rev, 12);
         assert_eq!(final_bytes, br#"{"version":12}"#);
+    }
+
+    async fn test_fault_injecting_replay_host() -> (
+        TempDir,
+        PersistenceHandle,
+        SessionScriptReplayHost,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use crate::session::persistence::{PersistenceMsg, store_actor::StepStoreOp};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (home, handle, _chat, _dir) = test_store().await;
+        let fail_next_park = Arc::new(AtomicBool::new(false));
+        let fail_flag = Arc::clone(&fail_next_park);
+        let upstream = handle.tx.clone();
+        let (proxy_tx, mut proxy_rx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+        tokio::spawn(async move {
+            while let Some(msg) = proxy_rx.recv().await {
+                match msg {
+                    PersistenceMsg::StepStore(op) => match *op {
+                        StepStoreOp::AppendFrame {
+                            entry,
+                            reply,
+                            class,
+                            max_crash_restarts,
+                        } => {
+                            if matches!(
+                                *entry,
+                                xai_grok_session_kernel::frame::JournalEntryKind::StepParked { .. }
+                            ) && fail_flag.swap(false, Ordering::AcqRel)
+                            {
+                                let _ = reply.send(Err(std::io::Error::other(
+                                    "injected park_step failure",
+                                )));
+                                continue;
+                            }
+                            let _ = upstream.send(PersistenceMsg::StepStore(Box::new(
+                                StepStoreOp::AppendFrame {
+                                    class,
+                                    entry,
+                                    max_crash_restarts,
+                                    reply,
+                                },
+                            )));
+                        }
+                        other => {
+                            let _ = upstream.send(PersistenceMsg::StepStore(Box::new(other)));
+                        }
+                    },
+                    other => {
+                        let _ = upstream.send(other);
+                    }
+                }
+            }
+        });
+        (
+            home,
+            handle,
+            SessionScriptReplayHost::new(proxy_tx),
+            fail_next_park,
+        )
+    }
+
+    #[tokio::test]
+    async fn spawn_member_rolls_back_residency_when_park_evicted_member_fails() {
+        use std::sync::atomic::Ordering;
+
+        let (_home, _handle, host, fail_next_park) = test_fault_injecting_replay_host().await;
+        let mut coord = TeamCoordinator::new(
+            TeamId::new("team-park-fail-spawn").unwrap(),
+            "root-session",
+            TopologyMode::HubAndSpoke,
+            DEFAULT_MAX_RESIDENT_WORKERS,
+            Some(host),
+        );
+        for (id, name) in [("w1", "w1"), ("w2", "w2"), ("w3", "w3"), ("w4", "w4")] {
+            coord
+                .spawn_member(SpawnTeamMemberRequest {
+                    member_id: id.into(),
+                    task_name: name.into(),
+                    parent_id: "root-session".into(),
+                    role: "worker".into(),
+                    capability_mode: SubagentCapabilityMode::ReadWrite,
+                })
+                .await
+                .unwrap();
+        }
+        coord.finish_member_turn("w1").unwrap();
+
+        // Inject a failure in `park_evicted_member("w1")` during the 5th spawn (`w5`).
+        fail_next_park.store(true, Ordering::Release);
+        let err = coord
+            .spawn_member(SpawnTeamMemberRequest {
+                member_id: "w5".into(),
+                task_name: "w5".into(),
+                parent_id: "root-session".into(),
+                role: "worker".into(),
+                capability_mode: SubagentCapabilityMode::ReadWrite,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TeamError::Journal(_)), "unexpected err: {err:?}");
+
+        // Residency order and member state must remain 100% consistent (no evicted w1, no phantom w5).
+        assert_eq!(coord.resident_count(), 4);
+        assert_eq!(
+            coord.residency.resident_ids().collect::<Vec<_>>(),
+            vec!["w1", "w2", "w3", "w4"]
+        );
+        assert!(coord.member("w5").is_none());
+        let w1 = coord.member("w1").unwrap();
+        assert_eq!(w1.state, TeamMemberState::Running);
+        assert!(w1.resident);
+
+        // Next spawn (`w6`) with fault cleared must properly evict `w1` and preserve the cap of 4!
+        let evicted = coord
+            .spawn_member(SpawnTeamMemberRequest {
+                member_id: "w6".into(),
+                task_name: "w6".into(),
+                parent_id: "root-session".into(),
+                role: "worker".into(),
+                capability_mode: SubagentCapabilityMode::ReadWrite,
+            })
+            .await
+            .unwrap();
+        assert_eq!(evicted.as_deref(), Some("w1"));
+        assert_eq!(coord.resident_count(), 4);
+        assert_eq!(
+            coord
+                .members
+                .values()
+                .filter(|m| m.resident && m.state == TeamMemberState::Running)
+                .count(),
+            4
+        );
+        assert_eq!(coord.member("w1").unwrap().state, TeamMemberState::IdleParked);
+        assert!(!coord.member("w1").unwrap().resident);
+    }
+
+    #[tokio::test]
+    async fn reload_parked_member_rolls_back_residency_when_park_evicted_member_fails() {
+        use std::sync::atomic::Ordering;
+
+        let (_home, _handle, host, fail_next_park) = test_fault_injecting_replay_host().await;
+        let mut coord = TeamCoordinator::new(
+            TeamId::new("team-park-fail-reload").unwrap(),
+            "root-session",
+            TopologyMode::HubAndSpoke,
+            DEFAULT_MAX_RESIDENT_WORKERS,
+            Some(host),
+        );
+        for (id, name) in [("w1", "w1"), ("w2", "w2"), ("w3", "w3"), ("w4", "w4")] {
+            coord
+                .spawn_member(SpawnTeamMemberRequest {
+                    member_id: id.into(),
+                    task_name: name.into(),
+                    parent_id: "root-session".into(),
+                    role: "worker".into(),
+                    capability_mode: SubagentCapabilityMode::ReadWrite,
+                })
+                .await
+                .unwrap();
+            coord.finish_member_turn(id).unwrap();
+        }
+        // Evict w1 cleanly by spawning w5.
+        let evicted = coord
+            .spawn_member(SpawnTeamMemberRequest {
+                member_id: "w5".into(),
+                task_name: "w5".into(),
+                parent_id: "root-session".into(),
+                role: "worker".into(),
+                capability_mode: SubagentCapabilityMode::ReadWrite,
+            })
+            .await
+            .unwrap();
+        assert_eq!(evicted.as_deref(), Some("w1"));
+        assert_eq!(
+            coord.residency.resident_ids().collect::<Vec<_>>(),
+            vec!["w2", "w3", "w4", "w5"]
+        );
+
+        // Inject a park failure when reloading w1 (which would evict w2).
+        fail_next_park.store(true, Ordering::Release);
+        let err = coord.reload_parked_member("w1", None).await.unwrap_err();
+        assert!(matches!(err, TeamError::Journal(_)), "unexpected err: {err:?}");
+
+        // Residency must be atomically rolled back to ["w2", "w3", "w4", "w5"].
+        assert_eq!(coord.resident_count(), 4);
+        assert_eq!(
+            coord.residency.resident_ids().collect::<Vec<_>>(),
+            vec!["w2", "w3", "w4", "w5"]
+        );
+        assert_eq!(coord.member("w1").unwrap().state, TeamMemberState::IdleParked);
+        assert!(!coord.member("w1").unwrap().resident);
+        assert_eq!(coord.member("w2").unwrap().state, TeamMemberState::Running);
+        assert!(coord.member("w2").unwrap().resident);
+
+        // Retry reload with fault cleared: succeeds cleanly and evicts w2.
+        let evicted_on_retry = coord.reload_parked_member("w1", None).await.unwrap();
+        assert_eq!(evicted_on_retry.as_deref(), Some("w2"));
+        assert_eq!(
+            coord.residency.resident_ids().collect::<Vec<_>>(),
+            vec!["w3", "w4", "w5", "w1"]
+        );
+        assert_eq!(coord.member("w1").unwrap().state, TeamMemberState::Running);
+        assert!(coord.member("w1").unwrap().resident);
+        assert_eq!(coord.member("w2").unwrap().state, TeamMemberState::IdleParked);
+        assert!(!coord.member("w2").unwrap().resident);
+    }
+
+    #[tokio::test]
+    async fn root_targeted_mail_is_persisted_retrieved_fifo_and_rejected_on_drain_or_teardown() {
+        let (_home, _handle, host) = test_replay_host().await;
+        let team_id = TeamId::new("team-root-mail").unwrap();
+        let mut coord = TeamCoordinator::new(
+            team_id.clone(),
+            "root-session",
+            TopologyMode::HubAndSpoke,
+            DEFAULT_MAX_RESIDENT_WORKERS,
+            Some(host.clone()),
+        );
+        coord
+            .spawn_member(SpawnTeamMemberRequest {
+                member_id: "w1".into(),
+                task_name: "auditor".into(),
+                parent_id: "root-session".into(),
+                role: "worker".into(),
+                capability_mode: SubagentCapabilityMode::ReadWrite,
+            })
+            .await
+            .unwrap();
+
+        // Worker sends two messages to /root in HubAndSpoke mode.
+        let first = coord
+            .send_message(
+                "w1",
+                "root-session",
+                "team-root-mail",
+                "audit complete part 1",
+                AgentMailboxMessageKind::NativeMessage,
+                AmbientDeliveryMode::Notify,
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status, TeamMailStatus::PendingDelivery);
+        let second = coord
+            .send_message(
+                "w1",
+                "root-session",
+                "team-root-mail",
+                "audit complete part 2",
+                AgentMailboxMessageKind::NativeMessage,
+                AmbientDeliveryMode::Urgent,
+                1001,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status, TeamMailStatus::Delivered);
+        assert_eq!(coord.root_mailbox().len(), 2);
+
+        // Reload from Layer 4A journal and prove /root mail survived persistence!
+        let mut reloaded = TeamCoordinator::load_from_journal(team_id, host)
+            .await
+            .unwrap()
+            .expect("reloaded team state");
+        assert_eq!(reloaded.root_mailbox().len(), 2);
+
+        let (entry1, item1) = reloaded
+            .consume_next_message("root-session")
+            .await
+            .unwrap()
+            .expect("first root mail");
+        assert_eq!(entry1.body, "audit complete part 1");
+        assert_eq!(entry1.author_path, "/root/auditor");
+        assert_eq!(entry1.recipient_path, "/root");
+        assert_eq!(entry1.status, TeamMailStatus::Consumed);
+        assert!(matches!(item1, ConversationItem::User(_)));
+        assert!(
+            item1
+                .text_content()
+                .contains("<agent_message sender=\"/root/auditor\"")
+        );
+
+        let (entry2, _item2) = reloaded
+            .consume_next_message("root-session")
+            .await
+            .unwrap()
+            .expect("second root mail");
+        assert_eq!(entry2.body, "audit complete part 2");
+        assert!(
+            reloaded
+                .consume_next_message("root-session")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(reloaded.root_history().len(), 2);
+
+        // Queue one unread message for /root, then run leaf-first teardown -> ExplicitlyRejected.
+        let unread = reloaded
+            .send_message(
+                "w1",
+                "root-session",
+                "team-root-mail",
+                "unread before teardown",
+                AgentMailboxMessageKind::NativeMessage,
+                AmbientDeliveryMode::Notify,
+                1002,
+            )
+            .await
+            .unwrap();
+        let report = reloaded.teardown_leaf_first().await.unwrap();
+        assert!(report.rejected_message_ids.contains(&unread.message_id));
+        assert!(reloaded.root_mailbox().is_empty());
+        assert!(reloaded.root_history().iter().any(|entry| {
+            entry.message_id == unread.message_id
+                && entry.status == TeamMailStatus::ExplicitlyRejected
+        }));
+    }
+
+    #[tokio::test]
+    async fn team_state_and_team_registry_docs_coexist_without_schema_collision() {
+        use xai_grok_tools::implementations::grok_build::task::types::NativeAgentRecord;
+
+        let (_home, _handle, host) = test_replay_host().await;
+        let shared_id = "shared-root-session";
+        let team_id = TeamId::new(shared_id).unwrap();
+        assert_ne!(team_id.state_doc_key(), team_registry_doc_key(shared_id));
+
+        // Write TeamStateDoc under "team-state:<id>".
+        let mut coord = TeamCoordinator::new(
+            team_id.clone(),
+            shared_id,
+            TopologyMode::HubAndSpoke,
+            DEFAULT_MAX_RESIDENT_WORKERS,
+            Some(host.clone()),
+        );
+        coord
+            .spawn_member(SpawnTeamMemberRequest {
+                member_id: "w1".into(),
+                task_name: "worker".into(),
+                parent_id: shared_id.into(),
+                role: "worker".into(),
+                capability_mode: SubagentCapabilityMode::ReadWrite,
+            })
+            .await
+            .unwrap();
+
+        // Write Vec<NativeAgentRecord> under "team-registry:<id>" in the EXACT same journal.
+        let records = vec![NativeAgentRecord {
+            task_name: "/root/worker".into(),
+            agent_id: uuid::Uuid::now_v7().to_string(),
+            agent_type: "explore".into(),
+            model: None,
+            cwd: None,
+            mailbox: Vec::new(),
+            queued_followup_ceiling: None,
+        }];
+        let registry_bytes = serde_json::to_vec(&records).unwrap();
+        host.update_state_doc(team_registry_doc_key(shared_id), &registry_bytes)
+            .await
+            .unwrap();
+
+        // Both schemas reload independently without colliding.
+        let reloaded_coord = TeamCoordinator::load_from_journal(team_id, host.clone())
+            .await
+            .unwrap()
+            .expect("TeamStateDoc must load cleanly");
+        assert!(reloaded_coord.member("w1").is_some());
+
+        let (_rev, raw_registry) = host
+            .read_state_doc(&team_registry_doc_key(shared_id))
+            .await
+            .unwrap()
+            .expect("team registry doc must load cleanly");
+        let decoded: Vec<NativeAgentRecord> = serde_json::from_slice(&raw_registry).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].task_name, "/root/worker");
     }
 }

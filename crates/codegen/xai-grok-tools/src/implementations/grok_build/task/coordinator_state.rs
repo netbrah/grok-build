@@ -303,6 +303,77 @@ pub trait ChildRunner: 'static {
         None
     }
 
+    /// Optional `[agent_teams]` `(min_wait_timeout_ms, max_wait_timeout_ms)` overrides for `team`.
+    fn team_wait_timeout_bounds(&self, _team: &str) -> (Option<u64>, Option<u64>) {
+        (None, None)
+    }
+
+    /// Optional `[agent_teams]` `max_resident_workers` cap for `team`.
+    fn team_max_resident_workers(&self, _team: &str) -> Option<usize> {
+        None
+    }
+
+    /// Admit a native team worker into the host's bounded `V2Residency` set, optionally
+    /// evicting an idle LRU worker when at capacity. Returns `Ok(Some(evicted_id))` when an
+    /// idle worker was evicted, `Ok(None)` when admitted without eviction, or `Err(reason)`
+    /// when every resident slot is occupied by a non-evictable active worker.
+    fn admit_team_worker_residency(
+        &self,
+        _team: &str,
+        _worker_id: &str,
+        _replacing_worker_id: Option<&str>,
+        _active_worker_ids: &std::collections::HashSet<String>,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// Refresh LRU recency for `worker_id` in `team`'s residency tracker.
+    fn touch_team_worker_residency(&self, _team: &str, _worker_id: &str) {}
+
+    /// Release one worker (`Some(id)`) or clear the entire team (`None`) from residency tracking.
+    fn release_team_worker_residency(&self, _team: &str, _worker_id: Option<&str>) {}
+
+    /// Deterministic zero-LLM Ambient triage for an inbound native team message.
+    fn triage_native_message(
+        &self,
+        input: &super::types::NativeMessageTriageInput<'_>,
+    ) -> super::types::NativeMessageTriageDecision {
+        use super::types::NativeMessageTriageDecision as Decision;
+        if input.sender_id == input.recipient_id {
+            return Decision::DropSuperseded {
+                reason: "self_loop_suppressed",
+            };
+        }
+        if input.recipient_draining {
+            return Decision::ExplicitlyRejected {
+                reason: "recipient_draining",
+            };
+        }
+        if input.recipient_idle_parked {
+            return if input.trigger_turn {
+                Decision::WakeNow
+            } else {
+                Decision::DeferQueued
+            };
+        }
+        if input.recipient_active_turns > 0 {
+            if !input.trigger_turn
+                && input.supersedes_pending_notify
+                && input.pending_non_urgent_from_sender > 0
+            {
+                return Decision::DropSuperseded {
+                    reason: "coalesced_duplicate_non_urgent_burst",
+                };
+            }
+            return Decision::DeferQueued;
+        }
+        if input.trigger_turn {
+            Decision::WakeNow
+        } else {
+            Decision::DeferQueued
+        }
+    }
+
     /// Deliver a follow-up to the root session of this host. `false` when the
     /// root cannot receive it.
     fn deliver_root_followup(

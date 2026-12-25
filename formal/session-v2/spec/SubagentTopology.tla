@@ -76,8 +76,12 @@ Init ==
     /\ spawnedWhileParentDraining = [w \in Workers |-> FALSE]
 
 \* Spawn a StatelessTask (Plane 1) or opt-in Team worker (Plane 2) under parent par.
-SpawnWorker(w, par, p, tm, topo, cap) ==
+\* Under M_ST3_ChildWidensCapabilityOrDepth, depthBump \in {0, 1} allows exercising
+\* the exceedsDepth fault branch (newDepth = 3 > MaxDepth) independently of exceedsCap;
+\* in all other configs depthBump is fixed to 0 with zero base state-space impact.
+SpawnWorker(w, par, p, tm, topo, cap, depthBump) ==
     /\ state[w] = "Absent"
+    /\ (depthBump = 0 \/ (Mutant = "M_ST3_ChildWidensCapabilityOrDepth" /\ par = "a1"))
     /\ (w = "a1" =>
             /\ par = "root"
             /\ (p = "Team" => tm = "t1" /\ topo \in Topologies)
@@ -96,7 +100,7 @@ SpawnWorker(w, par, p, tm, topo, cap) ==
                (par = "root" /\ rootState \in {"Draining", "TornDown"})
                \/ (par \in Workers /\ state[par] \in {"Draining", "TornDown"})
            parCap == IF par = "root" THEN "Write" ELSE capMode[par]
-           newDepth == IF par = "root" THEN 1 ELSE depth[par] + 1
+           newDepth == IF par = "root" THEN 1 ELSE depth[par] + 1 + depthBump
            exceedsCap == CapRank(cap) > CapRank(parCap)
            exceedsDepth == newDepth > MaxDepth
            atResidencyCap == p = "Team" /\ Cardinality(ResidentTeamWorkers) >= MaxResident
@@ -358,8 +362,8 @@ SessionTerminated ==
 
 Next ==
     \/ \E w \in Workers, par \in Agents, p \in Planes, tm \in Teams \cup {None},
-          topo \in Topologies, cap \in CapModes :
-          SpawnWorker(w, par, p, tm, topo, cap)
+          topo \in Topologies, cap \in CapModes, depthBump \in {0, 1} :
+          SpawnWorker(w, par, p, tm, topo, cap, depthBump)
     \/ \E w \in Workers : FinishWorkerTurn(w)
     \/ \E w \in Workers : EvictIdleToPark(w)
     \/ \E w \in Workers : ReloadParkedWorker(w)
