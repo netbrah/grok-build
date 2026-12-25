@@ -21,6 +21,7 @@ pub(super) struct Segment {
     pub index: u64,
     cursor: SegmentCursor,
     file: Option<File>,
+    pub pin: Option<PathBuf>,
     length: u64,
     pub frozen: bool,
 }
@@ -69,6 +70,7 @@ impl Segment {
             index: 0,
             cursor: SegmentCursor::default(),
             file: None,
+            pin: None,
             length: 0,
             frozen: false,
         };
@@ -91,7 +93,17 @@ impl Segment {
                 .as_ref()
                 .ok_or_else(|| invalid("missing segment"))?
                 .metadata()?;
-            if (actual.dev(), actual.ino()) != (open.dev(), open.ino()) || actual.nlink() != 1 {
+            // The sole permitted alias is the exact link registered by this
+            // writer while holding its mutex. Recheck both paths on append.
+            let valid_links = match &self.pin {
+                Some(pin) => {
+                    let linked = fs::open(pin)?.metadata()?;
+                    actual.nlink() == 2
+                        && (actual.dev(), actual.ino()) == (linked.dev(), linked.ino())
+                }
+                None => actual.nlink() == 1,
+            };
+            if (actual.dev(), actual.ino()) != (open.dev(), open.ino()) || !valid_links {
                 return Err(invalid("journal segment replaced"));
             }
         }
@@ -130,6 +142,7 @@ impl Segment {
                 .checked_add(1)
                 .ok_or_else(|| invalid("segment overflow"))?;
             self.file = None;
+            self.pin = None;
             self.length = 0;
         }
         // From the first write until the final fence a failed operation may

@@ -126,6 +126,24 @@ mod platform {
         regular(&dir, name, OFlags::RDONLY)
     }
 
+    /// Keep a second name for a journal file. Repeated pins must name the
+    /// same inode. The caller syncs the destination directory after the batch.
+    pub fn pin_file(source: &Path, target: &Path) -> io::Result<()> {
+        let (from, name) = parent(source)?;
+        let (to, alias) = parent(target)?;
+        let original = regular(&from, name, OFlags::RDONLY)?;
+        match fs::linkat(&from, name, &to, alias, AtFlags::empty()) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let pinned = regular(&to, alias, OFlags::RDONLY)?.metadata()?;
+        let original = original.metadata()?;
+        if (original.dev(), original.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// Append diagnostics or history without ever truncating the target.
     /// The regular-file check rejects links before permissions or content change.
     pub fn open_append(path: &Path) -> io::Result<File> {
@@ -401,6 +419,9 @@ mod platform {
     pub fn open(_: &Path) -> io::Result<File> {
         unsupported()
     }
+    pub fn pin_file(_: &Path, _: &Path) -> io::Result<()> {
+        unsupported()
+    }
     pub fn open_append(_: &Path) -> io::Result<File> {
         unsupported()
     }
@@ -416,7 +437,7 @@ mod platform {
 }
 
 pub use platform::{
-    create_exclusive, ensure_dir, list, open, open_append, publish, remove, sync_dir,
+    create_exclusive, ensure_dir, list, open, open_append, pin_file, publish, remove, sync_dir,
 };
 
 pub fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
@@ -436,6 +457,25 @@ pub fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn pins_reject_symlinked_paths_and_never_replace_an_older_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let target = dir.path().join("pin");
+        publish(&source, b"old", false).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(dir.path(), &alias).unwrap();
+        assert!(pin_file(&source, &alias.join("pin")).is_err());
+        assert!(pin_file(&alias.join("source"), &target).is_err());
+        assert!(!target.exists());
+        pin_file(&source, &target).unwrap();
+        pin_file(&source, &target).unwrap();
+        publish(&source, b"new", true).unwrap();
+        assert!(pin_file(&source, &target).is_err());
+        assert_eq!(read(&target, 3).unwrap(), b"old");
+    }
+
     #[test]
     fn append_is_private_and_rejects_symlinks_and_hardlinks() {
         let root = tempfile::tempdir().unwrap();

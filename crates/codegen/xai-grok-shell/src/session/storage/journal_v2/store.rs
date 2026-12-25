@@ -5,8 +5,8 @@ use super::super::{
     to_jsonl_bytes,
 };
 use super::{
-    Files, SessionTranscriptReader, cas, compat_v1, install, invalid, optional, project, recovery,
-    segment::Segment, validate_id,
+    Files, SessionTranscriptReader, cas, child, compat_v1, install, invalid, optional, project,
+    recovery, segment::Segment, validate_id,
 };
 use crate::session::storage;
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +19,7 @@ use xai_grok_session_kernel::{
     chain,
     frame::{
         BranchHeadMoved, CallRef, FactKind as Kind, Frame, JournalEntryKind as Entry, Operation,
-        OperationFact, ToolCall, ToolResult, TurnBinding, TxBatch,
+        OperationFact, SegmentCutRef, ToolCall, ToolResult, TurnBinding, TxBatch,
     },
     pairing::DeferredToolsLoaded,
 };
@@ -50,6 +50,7 @@ pub(crate) struct Journal {
     segment: Segment,
     files: Files,
     outputs: super::Outputs,
+    inherited: Option<Vec<u8>>,
     parents: Vec<u64>,
     head: u64,
     prompt_heads: Vec<u64>,
@@ -162,7 +163,11 @@ impl Journal {
                 ));
             }
         }
-        let (files, outputs) = project(root, &folded)?;
+        let super::View {
+            files,
+            outputs,
+            inherited,
+        } = project(root, &folded, 0)?;
         let mut pending = BTreeMap::new();
         let mut prompt_heads = Vec::new();
         let mut prior = 0;
@@ -202,6 +207,7 @@ impl Journal {
             segment: Segment::acquire(root, last, folded.tail)?,
             files,
             outputs,
+            inherited,
             head: folded.head,
             parents: folded.parents,
             prompt_heads,
@@ -210,6 +216,7 @@ impl Journal {
             closed: false,
         };
         if !writer.files.contains_key(SUMMARY_FILE)
+            && !writer.operations.contains(child::CONTRACT)
             && let Some(source) = compat_v1::source(root)
             && let Some((snapshot, inventory)) = optional(compat_v1::stable_read(&source))?
         {
@@ -265,6 +272,10 @@ impl Journal {
         self.segment.sync(&self.root)
     }
 
+    pub(super) fn register_pin(&mut self, path: PathBuf) {
+        self.segment.pin = Some(path);
+    }
+
     pub(crate) fn snapshot(&self) -> io::Result<SessionTranscriptReader> {
         self.sync()?;
         let mut files = self.files.clone();
@@ -308,10 +319,26 @@ impl Journal {
             return Err(invalid("unanswered tool calls"));
         }
         let mut facts = Vec::with_capacity(changes.len());
+        let mut inherited_rows = None;
         for (kind, bytes) in &changes {
+            let payload = if *kind == Kind::ChatSnapshot
+                && let Some(base) = &self.inherited
+                && let Some((local, edit)) = super::lineage::split(base, bytes)?
+            {
+                inherited_rows = Some(edit);
+                cas::persist(&self.root, &local)?
+            } else {
+                cas::persist(&self.root, bytes)?
+            };
             facts.push(OperationFact {
                 kind: *kind,
-                payload: cas::persist(&self.root, bytes)?,
+                payload,
+            });
+        }
+        if let Some(edit) = inherited_rows {
+            facts.push(OperationFact {
+                kind: Kind::Edit,
+                payload: cas::persist(&self.root, &edit)?,
             });
         }
         let seq = self
@@ -361,6 +388,89 @@ impl Journal {
         }
         self.refresh_publication();
         Ok(())
+    }
+
+    pub(super) fn create_child(
+        &mut self,
+        contract: Vec<u8>,
+        fork: Option<(child::ForkRef, Vec<u8>)>,
+    ) -> io::Result<SegmentCutRef> {
+        if self.operations.contains(child::CONTRACT) {
+            let (original, cut) = child::read_contract(&self.root)?;
+            if original.bytes != contract || original.fork.as_ref() != fork.as_ref().map(|(f, _)| f)
+            {
+                return Err(invalid("conflicting subagent contract"));
+            }
+            self.sync()?;
+            return Ok(cut);
+        }
+        if self.segment.tail.accepted_through_seq != 1 {
+            return Err(invalid("subagent contract requires a fresh lease"));
+        }
+        let mut changes = vec![(Kind::ChildContract, contract)];
+        if let Some((reference, _)) = &fork {
+            changes.push((Kind::Receipt, serde_json::to_vec(reference)?));
+        }
+        self.commit(Entry::Standalone, changes, child::CONTRACT.to_owned())?;
+        if let Some((_, base)) = fork {
+            self.files
+                .insert(CHAT_HISTORY_FILE.to_owned(), base.clone());
+            self.inherited = Some(base);
+        }
+        self.sync()?;
+        Ok(self.segment.tail)
+    }
+
+    pub(super) fn init_fork(&mut self, summary: &Summary, earlier: Option<&str>) -> io::Result<()> {
+        if self.inherited.is_none() || self.files.contains_key(SUMMARY_FILE) {
+            return Err(invalid("expected an uninitialized subagent fork"));
+        }
+        let fork = child::read_contract(&self.root)?
+            .0
+            .fork
+            .ok_or_else(|| invalid("missing lineage"))?;
+        if let Some(earlier) = earlier {
+            if !matches!(fork.projection, child::Projection::Digest { .. }) {
+                return Err(invalid("unexpected fork digest"));
+            }
+            let base = fork.render(&self.root, 0, Some(earlier))?;
+            self.commit_receipt(
+                super::lineage::DIGEST.to_owned(),
+                earlier.as_bytes().to_vec(),
+            )?;
+            self.files
+                .insert(CHAT_HISTORY_FILE.to_owned(), base.clone());
+            self.inherited = Some(base);
+        }
+        let mut changes = vec![(Kind::Metadata, serde_json::to_vec_pretty(summary)?)];
+        if let Some(usage) = fork.resume_state(&self.root, summary)? {
+            changes.push((Kind::Usage, usage));
+        }
+        self.commit(Entry::Standalone, changes, fresh())?;
+        self.sync()
+    }
+
+    pub(crate) fn record_receipt(&mut self, id: &str, bytes: Vec<u8>) -> io::Result<SegmentCutRef> {
+        if !self.files.contains_key(SUMMARY_FILE) && !self.operations.contains(child::CONTRACT) {
+            return Err(invalid("receipt requires an initialized owner"));
+        }
+        let op = child::operation(id)?;
+        self.commit_receipt(op, bytes)
+    }
+
+    fn commit_receipt(&mut self, op: String, bytes: Vec<u8>) -> io::Result<SegmentCutRef> {
+        if self.operations.contains(&op) {
+            let (original, cut) = child::lookup(&self.root, &op)?
+                .ok_or_else(|| invalid("missing accepted receipt"))?;
+            if original != bytes {
+                return Err(invalid("conflicting subagent receipt"));
+            }
+            self.sync()?;
+            return Ok(cut);
+        }
+        self.commit(Entry::Standalone, vec![(Kind::Receipt, bytes)], op)?;
+        self.sync()?;
+        Ok(self.segment.tail)
     }
 
     pub(crate) fn publish_output(

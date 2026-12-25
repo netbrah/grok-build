@@ -21,7 +21,7 @@ pub(super) struct Disk {
     pub active: Option<PathBuf>,
 }
 
-fn segments(root: &Path, leases: &[Lease]) -> io::Result<BTreeMap<u64, BTreeSet<u64>>> {
+fn segments(root: &Path, leases: &[Lease], last: u64) -> io::Result<BTreeMap<u64, BTreeSet<u64>>> {
     let mut segments = BTreeMap::<u64, BTreeSet<u64>>::new();
     for path in optional(fs::list(&root.join("journal")))?.unwrap_or_default() {
         let name = path
@@ -36,6 +36,9 @@ fn segments(root: &Path, leases: &[Lease]) -> io::Result<BTreeMap<u64, BTreeSet<
             .nth(1)
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or_else(|| invalid("invalid generation"))?;
+        if generation > last {
+            continue;
+        }
         let index = parts
             .next()
             .and_then(|s| s.parse::<u64>().ok())
@@ -72,10 +75,17 @@ fn line(
 }
 
 pub(super) fn scan(root: &Path) -> io::Result<Disk> {
-    let leases = lease::reservations(root)?;
-    let paths = segments(root, &leases)?;
+    scan_at(root, None)
+}
+
+/// A pinned active segment may keep growing. Treat the captured cut exactly
+/// like a successor's inclusive seal, never decoding beyond the last row.
+pub(super) fn scan_at(root: &Path, cut: Option<SegmentCutRef>) -> io::Result<Disk> {
+    let last = cut.map_or(u64::MAX, |seal| seal.prev_gen);
+    let leases = lease::through(root, last)?;
+    let paths = segments(root, &leases, last)?;
     let mut chain = Vec::new();
-    let mut seal: Option<SegmentCutRef> = None;
+    let mut seal = cut;
     let mut buf = Vec::new();
     for lease in leases.iter().rev() {
         let generation = lease.generation;
@@ -148,13 +158,18 @@ pub(super) fn scan(root: &Path) -> io::Result<Disk> {
             return Err(invalid("missing sealed bytes"));
         }
     }
-    if leases != lease::reservations(root)? || paths != segments(root, &leases)? {
+    if cut.is_none()
+        && (leases != lease::reservations(root)? || paths != segments(root, &leases, last)?)
+    {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "journal changed during discovery",
         ));
     }
-    chain::fold(&frames).map_err(invalid)?;
+    let journal = chain::fold(&frames).map_err(invalid)?;
+    if cut.is_some() && journal.tail != cut {
+        return Err(invalid("lineage cut mismatch"));
+    }
     Ok(Disk {
         frames,
         leases,

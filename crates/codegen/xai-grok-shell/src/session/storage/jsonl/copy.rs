@@ -609,7 +609,9 @@ fn clip_copied_signals_turns(data: &mut Vec<u8>, max_turn: u32) -> io::Result<()
     Ok(())
 }
 
-fn seed_signals_turn_from_usage(data: &[u8]) -> io::Result<Option<Vec<u8>>> {
+pub(in crate::session::storage) fn seed_signals_turn_from_usage(
+    data: &[u8],
+) -> io::Result<Option<Vec<u8>>> {
     let Ok(file) = serde_json::from_slice::<crate::session::usage_file::SessionUsageFile>(data)
     else {
         return Ok(None);
@@ -625,7 +627,7 @@ fn seed_signals_turn_from_usage(data: &[u8]) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(serde_json::to_vec(&signals).map_err(invalid_data)?))
 }
 
-fn restamp_copied_usage(
+pub(in crate::session::storage) fn restamp_copied_usage(
     data: &mut Vec<u8>,
     session_id: &acp::SessionId,
     max_turn: Option<u32>,

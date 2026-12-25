@@ -250,6 +250,8 @@ pub enum PersistenceMsg {
     #[doc(hidden)]
     PublishOutput(Box<store_actor::OutputWrite>),
     #[doc(hidden)]
+    RecordReceipt(Box<store_actor::ReceiptWrite>),
+    #[doc(hidden)]
     ReadOutput {
         reference: String,
         reply: tokio::sync::oneshot::Sender<io::Result<Vec<u8>>>,

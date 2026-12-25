@@ -39,7 +39,7 @@ pub(super) fn source(dir: &Path) -> Option<PathBuf> {
     Some(dir.to_owned())
 }
 
-fn read_sidecar(path: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn read_sidecar(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let file = fs::open(path)?;
     #[cfg(unix)]
