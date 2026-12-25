@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use ignore::gitignore::Gitignore;
 
 use crate::types::compat::CompatConfig;
+use crate::util::fs::{FS_SYSCALL_TIMEOUT, try_canonicalize};
+use crate::util::markdown::{MarkdownFile, markdown_paths};
 
 /// Filenames (and relative paths) recognized as project instruction files. The runtime list is produced by
 /// `CompatConfig::agent_filenames()`; this constant is retained only as the all-on reference that the pinning test
@@ -39,11 +41,26 @@ pub(crate) const RULES_DIRS: &[&str] = &[".grok/rules", ".claude/rules", ".curso
 /// nested project paths like `packages/app/src/lib/types/file.rs` (6 levels from `packages/`).
 const MAX_WALK_DEPTH: usize = 10;
 
-/// Canonicalize a path for consistent HashSet lookups. `read_file` returns **canonicalized** paths (dunce-simplified, via `util::fs`)
-/// `search_replace` returns `cwd.join(input)` — NOT canonicalized Uses [`crate::util::fs::canonicalize_with_timeout`] (dunce-simplified, runs
-/// on the blocking thread pool) so a slow/overlayfs-backed filesystem cannot hang the async executor.
-async fn normalize(path: &Path) -> PathBuf {
-    crate::util::fs::canonicalize_with_timeout(path.to_path_buf()).await
+async fn normalize(path: &Path) -> Option<PathBuf> {
+    tokio::time::timeout(FS_SYSCALL_TIMEOUT, try_canonicalize(path))
+        .await
+        .ok()?
+        .ok()
+}
+
+fn instruction_paths(dir: &Path, root: &Path, compat: CompatConfig) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = compat
+        .agent_filenames()
+        .into_iter()
+        .map(|name| dir.join(name))
+        .collect();
+    for subdir in compat.rules_dirs() {
+        paths.extend(markdown_paths(root, &dir.join(subdir)));
+    }
+    paths
+        .into_iter()
+        .filter_map(|path| MarkdownFile::open(root, &path).map(|file| file.canonical_path))
+        .collect()
 }
 
 /// Tracks which AGENTS.md files have been discovered and reported to the agent during the session. This is a plain struct on ToolState — no
@@ -105,36 +122,32 @@ impl AgentsMdTracker {
         gitignore: Option<Gitignore>,
     ) {
         for path in &initial_paths {
-            let canonical = normalize(path).await;
+            let Some(canonical) = normalize(path).await else {
+                continue;
+            };
             self.initial_discovery.insert(canonical.clone());
             if let Some(parent) = canonical.parent() {
                 self.checked_dirs.insert(parent.to_path_buf());
             }
         }
         for dir in initial_chain {
-            self.checked_dirs.insert(normalize(&dir).await);
+            if let Some(canonical) = normalize(&dir).await {
+                self.checked_dirs.insert(canonical);
+            }
         }
         self.git_root = match git_root {
-            Some(r) => Some(normalize(&r).await),
+            Some(r) => normalize(&r).await,
             None => None,
         };
         self.gitignore = gitignore;
     }
 
-    /// Exist on disk Are NOT gitignored Were NOT in the initial discovery set Haven't been reminded
-    /// about yet Returns a list of discovered AGENTS.md paths (canonicalized). Marks them as
-    /// "reminded" so they won't trigger again.
+    /// Return each new, non-ignored instruction file at most once per compaction cycle.
     pub async fn check_path(&mut self, target_path: &Path) -> Vec<PathBuf> {
-        use crate::util::fs::FS_SYSCALL_TIMEOUT;
-
-        let git_root = match &self.git_root {
-            Some(root) => root.clone(),
-            None => return vec![], // No git repo → no discovery
+        let Some(git_root) = self.git_root.as_deref() else {
+            return vec![];
         };
 
-        // If target is a directory, start from it If target is a file, start from its parent We check the raw path first (before normalization)
-        // because normalize() on a non-existent file returns it as-is, making is_dir() return false for existing directories passed with a
-        // non-existent child. By checking the raw path, then normalizing the starting directory, we get correct canonical paths.
         let is_dir = match tokio::time::timeout(
             FS_SYSCALL_TIMEOUT,
             tokio::fs::metadata(target_path),
@@ -162,159 +175,36 @@ impl AgentsMdTracker {
             }
         };
 
-        // Canonicalize the starting directory. This resolves symlinks and ensures consistent matching against
-        // checked_dirs/initial_discovery. The starting directory should exist on disk (it's the parent of a file the agent
-        // just accessed successfully), so canonicalize should succeed.
-        let start_dir = normalize(&raw_start_dir).await;
-
-        // Verify the start dir is within the git root
-        if !start_dir.starts_with(&git_root) {
+        let Some(start_dir) = normalize(&raw_start_dir).await else {
             return vec![];
-        }
-
+        };
         let mut discoveries = Vec::new();
-
-        // Compute the gated filename / rules-dir lists once per call (they are constant across the
-        // walk). The vendor-gated entries drop when the matching compat cell is off; all-on
-        // reproduces `AGENT_FILENAMES` / `RULES_DIRS` exactly.
-        let agent_filenames = self.compat.agent_filenames();
-        let rules_dirs = self.compat.rules_dirs();
-
-        // Walk up from start_dir to git_root, bounded by MAX_WALK_DEPTH
-        let mut current = Some(start_dir.as_path());
-        let mut depth = 0;
-        while let Some(dir) = current {
-            // Stop if we've gone above git root.
-            if !dir.starts_with(&git_root) {
+        for dir in start_dir.ancestors().take(MAX_WALK_DEPTH) {
+            if !dir.starts_with(git_root) {
                 break;
             }
-
-            // Stop if we've walked too deep
-            if depth >= MAX_WALK_DEPTH {
-                break;
+            if self.checked_dirs.contains(dir) {
+                continue;
             }
-            depth += 1;
-
-            // Skip if already checked.
-            let dir_buf = dir.to_path_buf();
-            if !self.checked_dirs.contains(&dir_buf) {
-                self.checked_dirs.insert(dir_buf.clone());
-
-                // Check for AGENTS.md files in this directory. Each exists() check goes through the tokio blocking pool with a
-                // timeout. On the first timeout we abort the entire walk — a single hung stat means the filesystem is unresponsive and
-                // continuing would just pile up timeouts. `agent_filenames` is computed once above the walk.
-                for filename in &agent_filenames {
-                    let agents_path = dir.join(filename);
-                    let stat_result =
-                        tokio::time::timeout(FS_SYSCALL_TIMEOUT, tokio::fs::metadata(&agents_path))
-                            .await;
-
-                    if stat_result.is_err() {
-                        // Timeout — filesystem unresponsive, bail out
-                        tracing::warn!(
-                            path = %agents_path.display(),
-                            "check_path: exists() timed out, aborting walk"
-                        );
-                        return discoveries;
-                    }
-
-                    let file_exists = stat_result.ok().and_then(|r| r.ok()).is_some();
-
-                    if file_exists {
-                        // Canonicalize the discovered path for consistent lookups and enforce
-                        // symlink containment within `git_root`.
-                        let canonical_agents = normalize(&agents_path).await;
-                        if canonical_agents.starts_with(&git_root)
-                            && canonical_agents.is_file()
-                            && !self.is_ignored(&canonical_agents)
-                            && !self.initial_discovery.contains(&canonical_agents)
-                            && !self.reminded.contains(&canonical_agents)
-                        {
-                            discoveries.push(canonical_agents.clone());
-                            self.reminded.insert(canonical_agents);
-                        }
-                    }
-                }
-
-                // Check for rules files in .grok/rules/, .claude/rules/, and
-                // .cursor/rules/ subdirectories (vendor-compat paths).
-                // `rules_dirs` is computed once above the walk.
-                for rules_subdir in &rules_dirs {
-                    let rules_dir = dir.join(rules_subdir);
-                    let stat_result =
-                        tokio::time::timeout(FS_SYSCALL_TIMEOUT, tokio::fs::metadata(&rules_dir))
-                            .await;
-
-                    if stat_result.is_err() {
-                        tracing::warn!(
-                            path = %rules_dir.display(),
-                            "check_path: rules dir stat timed out, aborting walk"
-                        );
-                        return discoveries;
-                    }
-
-                    let is_dir = stat_result
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .is_some_and(|m| m.is_dir());
-                    if !is_dir {
-                        continue;
-                    }
-
-                    // Read directory entries (blocking, with timeout).
-                    let read_result = tokio::time::timeout(FS_SYSCALL_TIMEOUT, async {
-                        tokio::fs::read_dir(&rules_dir).await
-                    })
-                    .await;
-
-                    let mut read_dir = match read_result {
-                        Ok(Ok(rd)) => rd,
-                        Ok(Err(_)) => continue,
-                        Err(_) => {
-                            tracing::warn!(
-                                path = %rules_dir.display(),
-                                "check_path: read_dir timed out, aborting walk"
-                            );
-                            return discoveries;
-                        }
-                    };
-
-                    let mut rule_paths = Vec::new();
-                    while let Ok(Some(entry)) = read_dir.next_entry().await {
-                        let path = entry.path();
-                        let is_md = path
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-                        if is_md {
-                            rule_paths.push(path);
-                        }
-                    }
-                    // Sort alphabetically for deterministic ordering.
-                    rule_paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-
-                    for rule_path in rule_paths {
-                        let canonical = normalize(&rule_path).await;
-                        if canonical.starts_with(&git_root)
-                            && canonical.is_file()
-                            && !self.is_ignored(&canonical)
-                            && !self.initial_discovery.contains(&canonical)
-                            && !self.reminded.contains(&canonical)
-                        {
-                            discoveries.push(canonical.clone());
-                            self.reminded.insert(canonical);
-                        }
-                    }
+            let root = git_root.to_path_buf();
+            let directory = dir.to_path_buf();
+            let compat = self.compat;
+            let scan =
+                tokio::task::spawn_blocking(move || instruction_paths(&directory, &root, compat));
+            let Ok(Ok(paths)) = tokio::time::timeout(FS_SYSCALL_TIMEOUT, scan).await else {
+                tracing::warn!(path = %dir.display(), "instruction scan failed or timed out");
+                break;
+            };
+            self.checked_dirs.insert(dir.to_path_buf());
+            for path in paths {
+                if !self.is_ignored(&path)
+                    && !self.initial_discovery.contains(&path)
+                    && self.reminded.insert(path.clone())
+                {
+                    discoveries.push(path);
                 }
             }
-
-            // Stop at git root
-            if dir == git_root.as_path() {
-                break;
-            }
-            current = dir.parent();
         }
-
         discoveries
     }
 
@@ -692,10 +582,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn normalize_returns_input_for_nonexistent_path() {
-        let path = Path::new("/nonexistent/path/file.rs");
-        let result = normalize(path).await;
-        assert_eq!(result, path);
+    async fn unresolved_roots_and_directories_do_not_enable_discovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap().join("missing");
+        let mut tracker = AgentsMdTracker::new();
+        tracker.seed(vec![], Some(root.clone()), vec![], None).await;
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("AGENTS.md"), "instructions").unwrap();
+        assert!(tracker.check_path(&root).await.is_empty());
+        tracker.seed(vec![], Some(root.clone()), vec![], None).await;
+        assert!(
+            tracker
+                .check_path(&root.join("absent/file"))
+                .await
+                .is_empty()
+        );
+        assert_eq!(tracker.check_path(&root).await.len(), 1);
     }
 
     #[tokio::test]

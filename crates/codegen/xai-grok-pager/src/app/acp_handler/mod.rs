@@ -64,6 +64,7 @@ use mcp::{
     handle_mcp_auth_url, handle_mcp_auth_waiting, handle_mcp_elicit_complete, handle_mcp_init_progress, handle_mcp_server_status,
     handle_mcp_servers_updated, handle_mcp_tools_changed, push_server_status_enabled,
 };
+pub(super) use permissions::subagent_attribution;
 #[cfg(test)]
 use permissions::{
     MCP_ARGS_MAX_LINE_CHARS, MCP_ARGS_MAX_LINES, build_permission_display, mcp_args_lines,

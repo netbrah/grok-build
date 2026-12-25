@@ -177,7 +177,7 @@ fn enqueue_permission(
     true
 }
 
-fn subagent_attribution(
+pub(in crate::app) fn subagent_attribution(
     req: &acp::RequestPermissionRequest,
 ) -> Option<xai_grok_workspace::permission::types::SubagentAttribution> {
     req.meta

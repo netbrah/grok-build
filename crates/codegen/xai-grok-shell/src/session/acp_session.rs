@@ -1266,16 +1266,7 @@ impl SessionActor {
                 .unwrap_or_else(|| self.pending_interactions.clone());
             let routing_session_id = self
                 .startup_hints
-                .interaction_routing_session_id
-                .clone()
-                .or_else(|| {
-                    self.startup_hints
-                        .parent_session_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .map(acp::SessionId::new)
-                })
-                .unwrap_or_else(|| self.session_info.id.clone());
+                .interaction_session_id(&self.session_info.id);
             crate::session::pending_interaction::PendingInteractionTarget::for_child_with_seq(
                 parent_pending,
                 routing_session_id,

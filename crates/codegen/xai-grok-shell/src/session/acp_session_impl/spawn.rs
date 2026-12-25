@@ -577,6 +577,7 @@ pub(crate) async fn spawn_session_actor(
                 .as_ref()
                 .map(permission_resolution::deny_read_globs_from_config)
                 .unwrap_or_default();
+            let permission_routing_session_id = startup_hints.interaction_session_id(&session_info.id);
             let hub_permission = if xai_grok_workspace::permission::hitl_permission_live_enabled() {
                 let server = match workspace_ops.workspace_handle() {
                     Some(handle) => handle.hub_server_blocking().await,
@@ -585,7 +586,7 @@ pub(crate) async fn spawn_session_actor(
                 let transport = server
                     .and_then(|server| xai_grok_workspace::permission::ToolServerPermissionTransport::from_session_id(
                         server,
-                        session_info.id.0.as_ref(),
+                        permission_routing_session_id.0.as_ref(),
                     ))
                     .map(|t| {
                         std::sync::Arc::new(t)
@@ -595,28 +596,13 @@ pub(crate) async fn spawn_session_actor(
                     });
                 if transport.is_none() {
                     tracing::debug!(
-                        session_id = %session_info.id.0,
+                        session_id = %permission_routing_session_id.0,
                         "hitl permission live enabled but no remote transport available; using local prompt"
                     );
                 }
                 transport
             } else {
                 None
-            };
-            let permission_routing_session_id = if startup_hints.is_subagent {
-                startup_hints
-                    .interaction_routing_session_id
-                    .clone()
-                    .or_else(|| {
-                        startup_hints
-                            .parent_session_id
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .map(acp::SessionId::new)
-                    })
-                    .unwrap_or_else(|| session_info.id.clone())
-            } else {
-                session_info.id.clone()
             };
             let (permissions, permission_events_rx) = xai_grok_workspace::permission::spawn_permission_manager_with_pin(
                 permission_routing_session_id,

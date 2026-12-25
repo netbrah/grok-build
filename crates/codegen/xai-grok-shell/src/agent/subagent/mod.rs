@@ -1987,11 +1987,11 @@ fn select_override_cwd<'a>(
         request_cwd
     }
 }
-fn durable_resume_source_for(
+fn durable_resume_meta_for(
     id: &str,
     parent_session_id: &str,
     parent_cwd: &Path,
-) -> Option<ResumeSourceData> {
+) -> Option<SubagentMeta> {
     let parent_info = SessionInfo {
         id: acp::SessionId::new(parent_session_id),
         cwd: parent_cwd.to_string_lossy().into_owned(),
@@ -2000,12 +2000,9 @@ fn durable_resume_source_for(
         .join("subagents")
         .join(id)
         .join("meta.json");
-    durable_resume_source_from_meta(&meta_path, parent_session_id)
+    durable_resume_meta(&meta_path, parent_session_id)
 }
-fn durable_resume_source_from_meta(
-    meta_path: &Path,
-    parent_session_id: &str,
-) -> Option<ResumeSourceData> {
+fn durable_resume_meta(meta_path: &Path, parent_session_id: &str) -> Option<SubagentMeta> {
     let data = std::fs::read_to_string(meta_path).ok()?;
     let meta: SubagentMeta = serde_json::from_str(&data).ok()?;
     if meta.parent_session_id != parent_session_id
@@ -2013,16 +2010,21 @@ fn durable_resume_source_from_meta(
     {
         return None;
     }
-    Some(ResumeSourceData {
-        subagent_id: meta.subagent_id,
-        child_session_id: meta.child_session_id,
-        child_cwd: meta.child_cwd.unwrap_or_default(),
-        worktree_path: meta.worktree_path.map(PathBuf::from),
-        snapshot_ref: meta.snapshot_ref,
-        subagent_type: meta.subagent_type,
-        persona: meta.persona,
-        model_id: meta.effective_model_id,
-    })
+    Some(meta)
+}
+impl From<SubagentMeta> for ResumeSourceData {
+    fn from(meta: SubagentMeta) -> Self {
+        Self {
+            subagent_id: meta.subagent_id,
+            child_session_id: meta.child_session_id,
+            child_cwd: meta.child_cwd.unwrap_or_default(),
+            worktree_path: meta.worktree_path.map(PathBuf::from),
+            snapshot_ref: meta.snapshot_ref,
+            subagent_type: meta.subagent_type,
+            persona: meta.persona,
+            model_id: meta.effective_model_id,
+        }
+    }
 }
 /// Resolve the MCP pool a child subagent should import from its parent. Inheritance applies to **every** agent source (built-in, user, project, and plugin).
 /// Plugin agents are not excluded: the parent already connected these servers for the session. Agent-owned `mcpServers` (spawned by the child itself) are handled separately and remain blocked for plugins.
@@ -2654,6 +2656,10 @@ mod progress_publisher_tests {
 /// For the GCS-persisted artifact (`subagent.json`), see [`SubagentSessionMetadata`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SubagentMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_depth: Option<u32>,
+    #[serde(default)]
+    pub ceiling: SubagentInheritedCeiling,
     pub subagent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,

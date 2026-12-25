@@ -892,9 +892,9 @@ pub fn spawn_permission_manager_with_pin(
                                 | AccessKind::AgentMessage { .. }
                         ) || matches!(&access, AccessKind::Tool(name) if name == "apply_patch")
                             || (matches!(&access, AccessKind::Bash(_))
-                                && bash_evaluation
+                                && !bash_evaluation
                                     .as_ref()
-                                    .is_some_and(BashEvaluation::has_write_target)))
+                                    .is_some_and(BashEvaluation::is_read_only)))
                     {
                         tracing::info!(
                             tool = %tool_name,
@@ -8354,6 +8354,8 @@ mod tests {
                 seeded.allowed_bash_commands.insert("rm".into());
                 seeded.allowed_bash_commands.insert("cp".into());
                 seeded.allowed_bash_commands.insert("tee".into());
+                seeded.allowed_bash_commands.insert("git add -A".into());
+                seeded.allowed_bash_commands.insert("ls && git add -A".into());
                 persist_state(&cwd, &seeded, None).await;
 
                 let client = RecordingClient::default();
@@ -8370,6 +8372,10 @@ mod tests {
                     matches!(parent_touch, Decision::Allow),
                     "parent session must allow granted bash, got {parent_touch:?}"
                 );
+                assert!(matches!(
+                    decide(&parent_mgr, AccessKind::Bash("git add -A".into()), tool_call()).await,
+                    Decision::Allow
+                ));
 
                 // Write-bearing Bash (redirect writes, unextractable redirects, creation/word writes)
                 // must be denied by the `!allow_mutations` ceiling BEFORE parent session Bash grants apply.
@@ -8381,6 +8387,8 @@ mod tests {
                     "rm -f target.txt",
                     "cp a.txt b.txt",
                     "tee out.txt",
+                    "git add -A",
+                    "ls && git add -A",
                 ] {
                     let decision =
                         decide(&plan_child, AccessKind::Bash(cmd.into()), tool_call()).await;

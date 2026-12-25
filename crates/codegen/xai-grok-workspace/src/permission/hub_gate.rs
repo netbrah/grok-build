@@ -374,7 +374,7 @@ async fn settle(
             "tool permission unavailable (no hub transport)",
         ));
     };
-    let outcome = request_permission_via_hub(transport, &access, call_id, None, policy).await;
+    let outcome = request_permission_via_hub(transport, &access, call_id, None, None, policy).await;
     if let Some(folder) = &mut folder {
         folder.record(&access, &outcome).await;
     }

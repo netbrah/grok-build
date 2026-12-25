@@ -121,6 +121,120 @@ macro_rules! require_node {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn mod_launch_and_bridge_obey_parent_and_spawner_permissions() {
+    use xai_grok_workspace::permission::types::PermissionCapabilities as Caps;
+    use xai_tool_types::SubagentCapabilityMode as Mode;
+    require_node!();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .unwrap();
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+            for (parent, spawner, mode, expected) in [
+                (Caps::bypass(), None, None, Some(Caps::default_ask())),
+                (Caps::plan_only(), None, None, Some(Caps::plan_only())),
+                (
+                    Caps::bypass(),
+                    Some(Caps::plan_only()),
+                    None,
+                    Some(Caps::plan_only()),
+                ),
+                (
+                    Caps::bypass(),
+                    None,
+                    Some(Mode::ReadOnly),
+                    Some(Caps::plan_only()),
+                ),
+                (Caps::dont_ask(), None, None, None),
+                (Caps::plan_only(), Some(Caps::dont_ask()), None, None),
+                (Caps::default_ask(), None, Some(Mode::ReadWrite), None),
+                (Caps::default_ask(), None, Some(Mode::Execute), None),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let meta_dir = temp.path().join("meta");
+                let registry = mod_plugin_registry(temp.path(), true);
+                let mut request = mod_request(&uuid::Uuid::now_v7().to_string(), "permissions");
+                request.runtime_overrides.permission_ceiling = spawner;
+                request.runtime_overrides.capability_mode = mode;
+                let (name, _) = request.subagent_type.split_once(':').unwrap();
+                let root = &registry.get(name).unwrap().canonical_root;
+                let manifest = root.join("mod.json");
+                let mut config: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+                config["capabilities"]["mcpBridge"] = true.into();
+                config["capabilities"]["mcpInReadOnly"] = true.into();
+                std::fs::write(manifest, config.to_string()).unwrap();
+                let runner = root.join("sidecar/runner.mjs");
+                let mut script = std::fs::read_to_string(&runner).unwrap();
+                script.push_str(
+                    r#"
+rl.on("line", line => {
+  const msg = JSON.parse(line);
+  if (msg.type === "run.start") {
+    lastText = JSON.stringify([msg.read_only, !!msg.bridge, msg.bridged_tools.length]);
+  }
+});
+"#,
+                );
+                std::fs::write(runner, script).unwrap();
+
+                let mut ctx = mod_ctx(&server, &meta_dir, &registry, &parent_cmd_tx);
+                ctx.parent_permission_capabilities = Some(parent);
+                ctx.parent_mcp_pool = Some(rest::make_pool(&["sample"]));
+                let mut bundle = crate::session::ToolSpecBundle::default();
+                bundle.specs.push(xai_grok_sampling_types::ToolSpec {
+                    name: "sample__write".into(),
+                    description: None,
+                    parameters: serde_json::json!({}),
+                    exposure: Default::default(),
+                    namespace: None,
+                });
+                ctx.parent_tool_definitions = Some(crate::session::commands::ForkedToolSnapshot {
+                    bundle,
+                    task_model_selection: Default::default(),
+                });
+                let (gateway, mut gateway_rx) = test_gateway_with_receiver();
+                let (tx, rx) = SubagentCoordinator::<RunShellChildTestRunner>::channel();
+                let coordinator = tokio::task::spawn_local(
+                    SubagentCoordinator::from_channel(
+                        rx,
+                        RunShellChildTestRunner::new([ctx], false, gateway),
+                        CoordinatorConfig::default(),
+                    )
+                    .run(),
+                );
+                let backend = ChannelBackend::for_coordinator_session(tx, "setup-parent");
+                let result = backend.spawn(request, None).await.expect("spawn");
+                if let Some(expected) = expected {
+                    assert!(result.success, "{:?}", result.error);
+                    assert_eq!(
+                        result.output.as_ref(),
+                        if expected.allow_mutations {
+                            "[false,true,1]"
+                        } else {
+                            "[true,false,0]"
+                        }
+                    );
+                    let meta =
+                        durable_resume_meta(&meta_dir.join("meta.json"), "setup-parent").unwrap();
+                    assert_eq!(meta.spawn_depth, Some(1));
+                    assert_eq!(meta.ceiling.permission_ceiling, Some(expected));
+                } else {
+                    assert!(!result.success);
+                    assert_eq!(count_updates(&mut gateway_rx, "\"subagent_spawned\""), 0);
+                    assert!(!meta_dir.join("meta.json").exists());
+                }
+                drop(backend);
+                coordinator.await.unwrap();
+            }
+            usage_ack.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn t8_task_mod_spawn_writes_meta_and_output_and_emits_notifications() {
     require_node!();
     xai_test_utils::require_git!();

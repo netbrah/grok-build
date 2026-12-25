@@ -137,6 +137,16 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             permit,
         } = ingress;
         let wake_message_source = Self::message_source(&sender_context);
+        let caller = self.active_child_for_session(Self::message_sender_session(&sender_context));
+        let waits_in_slot = caller.is_some_and(|child| {
+            !child.request.owner.is_workflow()
+                && child.request.parent_session_id == wake_request.parent_session_id
+        });
+        if let Some(caller) = caller {
+            wake_request
+                .runtime_overrides
+                .restrict_to(caller.request.runtime_overrides.ceiling());
+        }
         wake_request.prompt = request.text().to_string();
         wake_request.fork_context = false;
         wake_request.parent_prompt_id = None;
@@ -170,7 +180,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         };
 
         let running = self.session_running_count(&wake_request.parent_session_id);
-        match self.admission.admit(&wake_request, running) {
+        match self.admission.admit(&wake_request, running, waits_in_slot) {
             AdmissionDecision::Start => {
                 let completed =
                     self.completed

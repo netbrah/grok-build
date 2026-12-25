@@ -591,7 +591,7 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
             enum LiveLaneResolution {
                 Completed(serde_json::Value),
                 ResumableTerminal,
-                NonResumable(serde_json::Value),
+                DroppedReply(serde_json::Value),
             }
             let mut resolved: Vec<(Option<(u64, String)>, LiveLaneResolution)> =
                 Vec::with_capacity(pending.len());
@@ -643,7 +643,7 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                             Err(_) => {
                                 terminal_kind
                                     .get_or_insert_with(|| TERMINAL_DROPPED_REPLY.to_string());
-                                LiveLaneResolution::NonResumable(host_terminal_sentinel(
+                                LiveLaneResolution::DroppedReply(host_terminal_sentinel(
                                     TERMINAL_DROPPED_REPLY,
                                 ))
                             }
@@ -651,67 +651,37 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                                 HostError::AgentCallQuotaExceeded { .. }
                                 | HostError::Unsupported(_)
                                 | HostError::Failed(_),
-                            )) => LiveLaneResolution::NonResumable(serde_json::Value::Null),
+                            )) => LiveLaneResolution::Completed(serde_json::Value::Null),
                         };
                         resolved.push((Some((seq, hash)), resolution));
                     }
                 }
             }
 
-            if resumable_terminal {
-                // WF-1: Commit the longest contiguous dense prefix of completed
-                // sibling lanes before the first resumable-terminal lane so
-                // completed work survives resume without leaving sequence holes
-                // in the dense 0-based journal.
-                let mut committed = 0usize;
-                for (live, resolution) in &resolved {
-                    let Some((seq, hash)) = live else {
-                        continue;
-                    };
-                    match resolution {
-                        LiveLaneResolution::Completed(value) => {
-                            if let Err(error) = c.borrow_mut().record(
-                                *seq,
-                                "spawn_agent",
-                                hash.clone(),
-                                value.clone(),
-                            ) {
-                                terminal_error.get_or_insert(error);
-                                break;
-                            }
-                            committed += 1;
-                        }
-                        LiveLaneResolution::ResumableTerminal
-                        | LiveLaneResolution::NonResumable(_) => {
-                            // Stop at the first uncommitted lane so dense replay
-                            // never sees a sequence hole.
-                            break;
-                        }
-                    }
-                }
-                let uncommitted = live_count.saturating_sub(committed);
-                if uncommitted > 0 {
-                    release_agent_calls(&c, uncommitted);
-                }
-            } else {
-                for (live, resolution) in &resolved {
-                    let Some((seq, hash)) = live else {
-                        continue;
-                    };
-                    let value = match resolution {
-                        LiveLaneResolution::Completed(v)
-                        | LiveLaneResolution::NonResumable(v) => v,
-                        LiveLaneResolution::ResumableTerminal => continue,
-                    };
-                    if let Err(error) =
-                        c.borrow_mut()
-                            .record(*seq, "spawn_agent", hash.clone(), value.clone())
-                    {
-                        terminal_error.get_or_insert(error);
+            // A resumable batch may only commit a dense prefix. A dropped
+            // reply is a terminal sentinel, unlike a completed null result.
+            let mut committed = 0;
+            for (live, resolution) in &resolved {
+                let Some((seq, hash)) = live else {
+                    continue;
+                };
+                let value = match resolution {
+                    LiveLaneResolution::Completed(value) => value,
+                    LiveLaneResolution::DroppedReply(value) if !resumable_terminal => value,
+                    LiveLaneResolution::ResumableTerminal | LiveLaneResolution::DroppedReply(_) => {
                         break;
                     }
+                };
+                if let Err(error) =
+                    c.borrow_mut()
+                        .record(*seq, "spawn_agent", hash.clone(), value.clone())
+                {
+                    terminal_error = Some(error);
+                    break;
                 }
+                committed += 1;
             }
+            release_agent_calls(&c, live_count - committed);
 
             if let Some(error) = terminal_error {
                 return Err(error);
@@ -723,7 +693,7 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
             let mut results = rhai::Array::with_capacity(resolved.len());
             for (_, resolution) in resolved {
                 let value = match resolution {
-                    LiveLaneResolution::Completed(v) | LiveLaneResolution::NonResumable(v) => v,
+                    LiveLaneResolution::Completed(v) | LiveLaneResolution::DroppedReply(v) => v,
                     LiveLaneResolution::ResumableTerminal => continue,
                 };
                 match value_to_dynamic(&value) {
@@ -1571,6 +1541,103 @@ mod tests {
             rx.try_recv().is_err(),
             "dense soft-failure replay must not reexecute either sibling"
         );
+    }
+
+    #[test]
+    fn parallel_soft_failure_and_success_survive_resumable_terminal() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let script = r#"
+            let meta = #{ name: "t", description: "d" };
+            let out = parallel([#{ prompt: "failed" }, #{ prompt: "done" }, #{ prompt: "retry" }]);
+            complete([out[0], out[1].output, out[2].output]);
+        "#;
+        for cancelled in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("journal.jsonl");
+            let used = Arc::new(AtomicU64::new(0));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let host = spawn_budget_tracking_host(rx, used.clone(), move |req| {
+                if let WorkflowHostRequest::SpawnAgent { opts, reply } = req {
+                    let _ = reply.send(match opts.prompt.as_str() {
+                        "failed" => Err(HostError::Failed("boom".into())),
+                        "done" => Ok(agent_result("cached")),
+                        "retry" if cancelled => Err(HostError::Cancelled),
+                        "retry" => Err(HostError::BudgetExceeded),
+                        other => panic!("unexpected prompt {other}"),
+                    });
+                }
+            });
+            let outcome = run_workflow(params(script, Journal::new(Some(path.clone())), tx));
+            host.join().unwrap();
+            assert!(matches!(
+                (cancelled, outcome),
+                (true, WorkflowOutcome::Cancelled)
+                    | (false, WorkflowOutcome::BudgetExceeded { .. })
+            ));
+            let journal = Journal::load(path).unwrap();
+            assert_eq!(journal.len(), 2);
+            assert_eq!(used.load(Ordering::SeqCst), 2);
+
+            let (tx, rx) = mpsc::unbounded_channel();
+            let host = spawn_budget_tracking_host(rx, used.clone(), |req| {
+                if let WorkflowHostRequest::SpawnAgent { opts, reply } = req {
+                    assert_eq!(opts.prompt, "retry");
+                    let _ = reply.send(Ok(agent_result("live")));
+                }
+            });
+            let resumed = run_workflow(params(script, journal, tx));
+            host.join().unwrap();
+            assert_eq!(used.load(Ordering::SeqCst), 3);
+            match resumed {
+                WorkflowOutcome::Completed { result } => {
+                    assert_eq!(result, serde_json::json!([null, "cached", "live"]));
+                }
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_full_journal_is_fatal_even_after_catchable_replay() {
+        for terminal in ["", r#", #{ prompt: "cancel" }"#] {
+            let mut journal = Journal::new(None);
+            let opts = AgentOpts {
+                prompt: "replayed".into(),
+                ..Default::default()
+            };
+            let hash = request_hash("spawn_agent", &serde_json::to_value(&opts).unwrap());
+            journal
+                .record(0, "spawn_agent", hash, host_error_sentinel("catchable"))
+                .unwrap();
+            journal.fill_to_capacity();
+            let (tx, rx) = mpsc::unbounded_channel();
+            let host = spawn_mock_host(rx, |req| {
+                if let WorkflowHostRequest::SpawnAgent { opts, reply } = req {
+                    let _ = reply.send(if opts.prompt == "cancel" {
+                        Err(HostError::Cancelled)
+                    } else {
+                        Ok(agent_result("live"))
+                    });
+                }
+            });
+            let script = r#"
+                let meta = #{ name: "t", description: "d" };
+                try {
+                    parallel([#{ prompt: "replayed" }, #{ prompt: "live" }TERMINAL]);
+                } catch (e) { complete("caught"); }
+            "#
+            .replace("TERMINAL", terminal);
+            let outcome = run_workflow(params(&script, journal, tx));
+            host.join().unwrap();
+            match outcome {
+                WorkflowOutcome::Failed { error } => {
+                    assert!(error.contains("journal full"), "{error}")
+                }
+                other => panic!("expected fatal append failure, got {other:?}"),
+            }
+        }
     }
 
     #[test]

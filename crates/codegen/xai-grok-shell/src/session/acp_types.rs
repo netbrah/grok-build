@@ -730,6 +730,24 @@ pub struct StartupHints {
 }
 
 impl StartupHints {
+    pub(super) fn interaction_session_id(
+        &self,
+        session_id: &agent_client_protocol::SessionId,
+    ) -> agent_client_protocol::SessionId {
+        if !self.is_subagent {
+            return session_id.clone();
+        }
+        self.interaction_routing_session_id
+            .clone()
+            .or_else(|| {
+                self.parent_session_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(agent_client_protocol::SessionId::new)
+            })
+            .unwrap_or_else(|| session_id.clone())
+    }
+
     /// Shared by the spawn path and the resident re-attach path so both resolve identically.
     pub(crate) fn resolve_mcp_strategy(&self) -> xai_grok_telemetry::enums::McpInitStrategy {
         use xai_grok_telemetry::enums::McpInitStrategy;

@@ -13,6 +13,7 @@ use crate::prompt::ignore::{build_gitignore, is_ignored};
 
 use crate::prompt::paths::PathsConfig;
 use xai_grok_tools::types::compat::CompatConfig;
+use xai_grok_tools::util::markdown::{MarkdownFile, markdown_paths};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AgentConfigFile {
@@ -53,50 +54,11 @@ fn find_agent_files(dir: &Path, filenames: &[&str]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Find `*.md` files directly inside each rules directory, sorted alphabetically within a directory.
-fn find_rules_files(rules_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut results = Vec::new();
-    for rules_dir in rules_dirs {
-        if !rules_dir.is_dir() {
-            continue;
-        }
-        let mut entries: Vec<PathBuf> = match std::fs::read_dir(rules_dir) {
-            Ok(iter) => iter
-                .filter_map(|entry| entry.ok())
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                })
-                .collect(),
-            Err(_) => continue,
-        };
-        entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-        results.extend(entries);
-    }
-    results
-}
-
-/// Find direct `*.md` children of a rules directory, sorted alphabetically.
-fn find_markdown_files(rules_dir: &Path) -> Vec<PathBuf> {
-    if !rules_dir.is_dir() {
-        return Vec::new();
-    }
-    let mut entries: Vec<PathBuf> = match std::fs::read_dir(rules_dir) {
-        Ok(iter) => iter
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-            })
-            .collect(),
-        Err(_) => return Vec::new(),
-    };
-    entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    entries
+fn find_rules_files(boundary: &Path, rules_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    rules_dirs
+        .iter()
+        .flat_map(|dir| markdown_paths(boundary, dir))
+        .collect()
 }
 
 fn configured_extra_rule_dirs() -> Vec<String> {
@@ -126,70 +88,6 @@ fn expand_tilde_with_home(raw: &str, home_dir: Option<&Path>) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn canonical_for_dedup(path: &Path) -> PathBuf {
-    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Resolve `path` physically and verify it is a regular file contained within `boundary`.
-/// Rejects dangling symlinks, non-files, and symlinks whose canonical target escapes the
-/// permitted workspace/home/configured root boundary.
-fn resolve_contained_markdown_file(path: &Path, boundary: &Path) -> Option<PathBuf> {
-    let canonical = match dunce::canonicalize(path) {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "ignoring unreadable or dangling markdown instruction file"
-            );
-            return None;
-        }
-    };
-    if !canonical.is_file() {
-        tracing::warn!(
-            path = %path.display(),
-            canonical = %canonical.display(),
-            "ignoring non-regular markdown instruction target"
-        );
-        return None;
-    }
-    let canonical_boundary =
-        dunce::canonicalize(boundary).unwrap_or_else(|_| boundary.to_path_buf());
-    if !canonical.starts_with(&canonical_boundary) {
-        tracing::warn!(
-            path = %path.display(),
-            canonical = %canonical.display(),
-            boundary = %canonical_boundary.display(),
-            "rejecting markdown symlink escaping permitted boundary"
-        );
-        return None;
-    }
-    Some(canonical)
-}
-
-/// Read a canonical regular file without following a final symlink (`O_NOFOLLOW` on Unix) so
-/// a symlink swap between `resolve_contained_markdown_file` and open cannot escape containment.
-fn read_contained_file_nofollow(canonical_path: &Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(canonical_path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "instruction target is not a regular file",
-        ));
-    }
-    let mut content = String::new();
-    file.read_to_string(&mut content)?;
-    Ok(content)
-}
-
 struct DiscoveryRoot {
     /// Dedup key: roots on the same canonical dir (with the same rules dirs, for `add_discovery_root`) merge.
     canonical_path: PathBuf,
@@ -206,7 +104,9 @@ fn add_discovery_root(
     rules_subdirs: &[&'static str],
 ) {
     let rules_dirs: Vec<PathBuf> = rules_subdirs.iter().map(|sub| path.join(sub)).collect();
-    let canonical_path = canonical_for_dedup(&path);
+    let Ok(canonical_path) = dunce::canonicalize(&path) else {
+        return;
+    };
     if let Some(root) = roots
         .iter_mut()
         .find(|root| root.canonical_path == canonical_path && root.rules_dirs == rules_dirs)
@@ -226,7 +126,7 @@ fn add_discovery_root(
 
 struct DiscoveredCandidate {
     path: PathBuf,
-    canonical_path: PathBuf,
+    content: String,
     is_rule: bool,
     source: InstructionSource,
 }
@@ -241,9 +141,10 @@ fn add_discovered_candidate(
     is_rule: bool,
     source: InstructionSource,
 ) {
-    let Some(canonical_path) = resolve_contained_markdown_file(&path, boundary) else {
+    let Some(file) = MarkdownFile::open(boundary, &path) else {
         return;
     };
+    let canonical_path = file.canonical_path.clone();
     if let Some(index) = seen_canonical.get(&canonical_path).copied() {
         let Some(existing) = candidates.get_mut(index) else {
             return;
@@ -257,7 +158,6 @@ fn add_discovered_candidate(
         } else if source == InstructionSource::Project {
             let mut candidate = candidates.remove(index);
             candidate.path = path;
-            candidate.canonical_path = canonical_path.clone();
             candidate.source = InstructionSource::Project;
             for candidate_index in seen_canonical.values_mut() {
                 if *candidate_index > index {
@@ -270,10 +170,13 @@ fn add_discovered_candidate(
         return;
     }
 
-    seen_canonical.insert(canonical_path.clone(), candidates.len());
+    let Some(content) = file.read_instructions() else {
+        return;
+    };
+    seen_canonical.insert(canonical_path, candidates.len());
     candidates.push(DiscoveredCandidate {
         path,
-        canonical_path,
+        content,
         is_rule,
         source,
     });
@@ -389,7 +292,9 @@ async fn read_agents_config_with_roots(
     // Overlap with a built-in rules dir is resolved per file by `add_discovered_candidate`
     let mut configured_roots: Vec<DiscoveryRoot> = Vec::new();
     for dir in paths.rule_dirs(home_dir.as_deref()) {
-        let canonical_path = canonical_for_dedup(&dir);
+        let Ok(canonical_path) = dunce::canonicalize(&dir) else {
+            continue;
+        };
         if configured_roots
             .iter()
             .any(|root| root.canonical_path == canonical_path)
@@ -413,8 +318,8 @@ async fn read_agents_config_with_roots(
         );
     }
 
-    let project_boundary = canonical_for_dedup(git_root.as_deref().unwrap_or(&cwd));
-    let workspace_user_boundary = workspace_user_dir.map(canonical_for_dedup);
+    let project_boundary = dunce::canonicalize(git_root.as_deref().unwrap_or(&cwd)).ok();
+    let workspace_user_boundary = workspace_user_dir.and_then(|dir| dunce::canonicalize(dir).ok());
 
     let mut candidates = Vec::new();
     let mut seen_candidates = std::collections::HashMap::new();
@@ -442,7 +347,7 @@ async fn read_agents_config_with_roots(
                 }
             }
         }
-        for path in find_rules_files(&root.rules_dirs) {
+        for path in find_rules_files(boundary, &root.rules_dirs) {
             if !honors_gitignore || !is_ignored(&path, gitignore.as_ref(), git_root.as_deref()) {
                 add_discovered_candidate(
                     candidates,
@@ -468,8 +373,10 @@ async fn read_agents_config_with_roots(
     // Fleet/vendor dirs sit after home rules and before project rules.
     for raw in extra_rule_dirs {
         let dir = expand_tilde_with_home(raw, home_dir.as_deref());
-        let dir_boundary = canonical_for_dedup(&dir);
-        for path in find_markdown_files(&dir) {
+        let Ok(dir_boundary) = dunce::canonicalize(&dir) else {
+            continue;
+        };
+        for path in markdown_paths(&dir_boundary, &dir) {
             if !is_ignored(&path, gitignore.as_ref(), git_root.as_deref()) {
                 add_discovered_candidate(
                     &mut candidates,
@@ -487,9 +394,12 @@ async fn read_agents_config_with_roots(
             .iter()
             .any(|project| std::ptr::eq(project, root));
         let (source, boundary) = if is_project {
-            let boundary = match workspace_user_boundary.as_deref() {
-                Some(user_dir) if root.canonical_path.starts_with(user_dir) => user_dir,
-                _ => project_boundary.as_path(),
+            let Some(boundary) = workspace_user_boundary
+                .as_deref()
+                .filter(|dir| root.canonical_path.starts_with(dir))
+                .or(project_boundary.as_deref())
+            else {
+                continue;
             };
             (InstructionSource::Project, boundary)
         } else {
@@ -500,12 +410,13 @@ async fn read_agents_config_with_roots(
 
     candidates
         .into_iter()
-        .filter_map(|candidate| {
-            let content = read_contained_file_nofollow(&candidate.canonical_path).ok()?;
+        .map(|candidate| {
             let content = if candidate.is_rule {
-                xai_grok_tools::implementations::skills::skill::extract_skill_body(&content)
+                xai_grok_tools::implementations::skills::skill::extract_skill_body(
+                    &candidate.content,
+                )
             } else {
-                content
+                candidate.content
             };
             let file_name = candidate
                 .path
@@ -513,12 +424,12 @@ async fn read_agents_config_with_roots(
                 .and_then(|file_name| file_name.to_str())
                 .unwrap_or("AGENTS.md")
                 .to_string();
-            Some(AgentConfigFile {
+            AgentConfigFile {
                 file_name,
                 file_path: candidate.path.display().to_string(),
                 content,
                 source: candidate.source,
-            })
+            }
         })
         .collect()
 }
@@ -680,7 +591,7 @@ mod tests {
             .iter()
             .map(|sub| tmp.path().join(sub))
             .collect();
-        let files = find_rules_files(&rules_dirs);
+        let files = find_rules_files(&dunce::canonicalize(tmp.path()).unwrap(), &rules_dirs);
         let [a, b] = files.as_slice() else {
             panic!("expected two rule files: {files:?}");
         };
@@ -1139,8 +1050,8 @@ mod tests {
             panic!("expected one config: {configs:?}");
         };
         assert_eq!(
-            canonical_for_dedup(Path::new(&cfg.file_path)),
-            canonical_for_dedup(&repo.join("AGENTS.md"))
+            dunce::canonicalize(Path::new(&cfg.file_path)).unwrap(),
+            dunce::canonicalize(repo.join("AGENTS.md")).unwrap()
         );
         assert!(cfg.file_name.eq_ignore_ascii_case("AGENTS.md"));
         assert_eq!(cfg.content, "canonical-collision-body");
@@ -1635,6 +1546,30 @@ mod tests {
             2,
             "canonical aliases must not load the same rule twice"
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_instructions_are_skipped_without_losing_other_files() {
+        use xai_grok_tools::implementations::grok_build::read_file::READ_FILE_MAX_BYTES;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".grok/rules")).unwrap();
+        init_git_repo(&repo);
+        fs::write(repo.join("AGENTS.md"), vec![b'x'; READ_FILE_MAX_BYTES + 1]).unwrap();
+        fs::write(repo.join(".grok/rules/local.md"), "local").unwrap();
+        let files = read_agents_config_with_roots(
+            repo.to_str().unwrap(),
+            None,
+            CompatConfig::default(),
+            &PathsConfig::default(),
+            tmp.path().join("home"),
+            None,
+            true,
+            &[],
+        )
+        .await;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files.first().unwrap().content, "local");
     }
 
     #[cfg(unix)]

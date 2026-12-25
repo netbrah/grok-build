@@ -11,6 +11,7 @@ use xai_grok_mods::{
 use xai_grok_tools::implementations::grok_build::task::coordinator::{
     ChildReporter, StartedChild, SubagentProgress,
 };
+use xai_grok_workspace::permission::types::PermissionCapabilities;
 use xai_tool_types::SubagentCapabilityMode;
 
 use super::start_artifact_publication::{
@@ -22,6 +23,7 @@ use agent_client_protocol as acp;
 /// Every binding in scope at `handle_request.rs:919` that the adapter needs.
 pub(super) struct Dispatch {
     pub validated: Result<ValidatedMod, String>,
+    pub ceiling: SubagentInheritedCeiling,
     pub request: SubagentRequest,
     pub ctx: SubagentSpawnContext,
     pub completion_data: ShellCompletionData,
@@ -63,6 +65,7 @@ pub(super) fn detect(
 
 struct ShellModHost {
     reporter: ChildReporter<ShellChildRuntime>,
+    ceiling: SubagentInheritedCeiling,
     gateway: GatewaySender,
     parent_cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<SessionCommand>>,
     parent_session_id: String,
@@ -105,11 +108,12 @@ impl ModHost for ShellModHost {
                 definition_background: t.definition_background,
                 control: ShellChildRuntime::Mod(control),
             };
-            if !self.is_wake {
-                return self.reporter.started(child).await;
-            }
-            if !self.reporter.started_deferred(child).await {
-                return false;
+            let promoted = self
+                .reporter
+                .started_with_ceiling(child, self.ceiling, self.is_wake)
+                .await;
+            if !promoted || !self.is_wake {
+                return promoted;
             }
             if !self.reporter.settle_deferred_start(true).await {
                 let _ = self.reporter.settle_deferred_start(false).await;
@@ -161,6 +165,13 @@ impl ModHost for ShellModHost {
         args: serde_json::Value,
     ) -> BorrowedSendFuture<'a, Result<serde_json::Value, String>> {
         Box::pin(async move {
+            if self
+                .ceiling
+                .permission_ceiling
+                .is_none_or(|caps| !caps.allow_mutations)
+            {
+                return Err("MCP tools are unavailable to read-only mod subagents".into());
+            }
             let client = self
                 .mcp_pool
                 .as_ref()
@@ -168,7 +179,7 @@ impl ModHost for ShellModHost {
                 .cloned()
                 .ok_or_else(|| format!("MCP server '{server}' not available"))?;
             let out = client
-                .call_tool(tool, args)
+                .call_tool(tool, args, None)
                 .await
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(out).map_err(|e| e.to_string())
@@ -245,6 +256,28 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
     let ns = validated.config.namespace.clone();
     let mut warnings = Vec::new();
 
+    // Protocol v1 carries one read_only bit. It cannot express a prompt ban
+    // or a tool filter that permits only edits or only command execution.
+    let read_only = match (d.ceiling.permission_ceiling, d.ceiling.capability_mode) {
+        (Some(caps), _) if caps == PermissionCapabilities::plan_only() => true,
+        (Some(caps), None | Some(SubagentCapabilityMode::All))
+            if caps == PermissionCapabilities::default_ask() =>
+        {
+            false
+        }
+        _ => {
+            remove_unpromoted_worktree(&d).await;
+            return child_run_output(
+                failure_result(
+                    &d.request,
+                    "mod protocol cannot enforce this permission ceiling",
+                ),
+                d.completion_data,
+                None,
+            );
+        }
+    };
+
     // §5.4 step 3
     let vendor_model = match &d.definition.model {
         ModelOverride::Override(m) => m.clone(),
@@ -312,6 +345,8 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
 
     // §5.4 step 4 — field lists mirror handle_request.rs:1164-1232
     let meta = SubagentMeta {
+        spawn_depth: Some(d.child_depth),
+        ceiling: d.ceiling,
         subagent_id: d.request.id.clone(),
         attempt_id: d.attempt_id.clone(),
         parent_session_id: d.ctx.parent_session_id.clone(),
@@ -394,9 +429,8 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
     let start_artifacts = Arc::new(Mutex::new(start_artifacts));
 
     // §5.4 step 5
-    let read_only = d.effective_runtime.capability_mode == Some(SubagentCapabilityMode::ReadOnly);
-    let caps = &validated.config.capabilities;
-    let pool = if caps.mcp_bridge && (!read_only || caps.mcp_in_read_only) {
+    // Bridged tools have no host-enforced read-only classification.
+    let pool = if validated.config.capabilities.mcp_bridge && !read_only {
         resolve_inherited_mcp_pool(d.ctx.parent_mcp_pool.take(), &d.definition.mcp_inheritance)
     } else {
         None
@@ -443,6 +477,7 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
     // §5.4 steps 6-8
     let host = Arc::new(ShellModHost {
         reporter: d.reporter.clone(),
+        ceiling: d.ceiling,
         gateway: d.gateway.clone(),
         parent_cmd_tx: d.ctx.parent_cmd_tx.clone(),
         parent_session_id: d.ctx.parent_session_id.clone(),

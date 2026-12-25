@@ -771,6 +771,7 @@ impl AcpPrompter {
                     access,
                     tool_call_update.tool_call_id.0.as_ref(),
                     hook_ask,
+                    subagent,
                     // The manager records "always" answers in its own store.
                     xai_tool_runtime::ToolApprovalPolicy::GrantsAllowed,
                 )

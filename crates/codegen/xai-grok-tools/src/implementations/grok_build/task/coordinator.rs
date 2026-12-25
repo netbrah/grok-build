@@ -56,9 +56,10 @@ pub use super::coordinator_state::{
     ACTIVE_MESSAGE_ADMISSION_TIMEOUT, ACTIVE_MESSAGE_FINALIZATION_TIMEOUT,
     ACTIVE_MESSAGE_SPAWN_READY_TIMEOUT, ActiveMessageAdmission, ChildCompletion, ChildControl,
     ChildReporter, ChildRunOutput, ChildRunRequest, ChildRunner, CompletionDisposition,
-    CoordinatorConfig, LimitedSpawnOrigin, LocalBoxFuture, MAX_ACTIVE_MESSAGE_ADMISSIONS,
-    MAX_ACTIVE_MESSAGE_ADMISSIONS_PER_CHILD, MAX_COMPLETED_ENTRIES, SendBoxFuture, StartedChild,
-    SubagentLimitDecision, SubagentLimitNotice, SubagentLimitSink, SubagentProgress, WakeOrigin,
+    CoordinatorConfig, DurableResumeMetadata, LimitedSpawnOrigin, LocalBoxFuture,
+    MAX_ACTIVE_MESSAGE_ADMISSIONS, MAX_ACTIVE_MESSAGE_ADMISSIONS_PER_CHILD, MAX_COMPLETED_ENTRIES,
+    SendBoxFuture, StartedChild, SubagentLimitDecision, SubagentLimitNotice, SubagentLimitSink,
+    SubagentProgress, WakeOrigin,
 };
 use queue::{QUEUED_REAP_INTERVAL, QueuedCaller, SpawnQueue, StartOrigin};
 use wake::PendingWake;
@@ -914,6 +915,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             InternalEvent::Started {
                 subagent_id,
                 child,
+                ceiling,
                 defer_admission,
                 respond_to,
             } => {
@@ -938,6 +940,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     self.reject_spawn_ready_ids(&[subagent_id]);
                     return;
                 }
+                pending.request.runtime_overrides.restrict_to(ceiling);
                 let mailbox_key = MailboxKey {
                     team_scope_id: pending.request.parent_session_id.clone(),
                     agent_id: subagent_id.clone(),
@@ -1387,7 +1390,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         };
 
         let explicitly_killed = record.explicitly_killed();
-        let (was_cancelled, disposition) = match &record {
+        let (was_cancelled, pending_disposition) = match &record {
             ChildRecord::Pending(child) => (child.cancellation.is_cancelled(), child.disposition),
             ChildRecord::Active(child) => (child.cancellation.is_cancelled(), child.disposition),
         };
@@ -1399,7 +1402,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             );
             // Host rejections also cancel the token, so only a recorded user or owner cancel counts.
             displaced.completed.wake_eligible &=
-                !explicitly_killed && disposition != PendingDisposition::Cancelled;
+                !explicitly_killed && pending_disposition == PendingDisposition::Live;
             let parent_session_id = displaced.completed.request.parent_session_id.clone();
             self.restore_displaced_completion(displaced);
             self.running_count_changed();
@@ -1539,7 +1542,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         let notify_spawner = completed.spawner_session_id.clone();
         self.completed.insert(id.to_owned(), completed);
         self.completed_order.push_back(id.to_owned());
-        self.notify_native_completion(&request, notify_spawner.as_deref());
+        if pending_disposition != PendingDisposition::TornDown {
+            self.notify_native_completion(&request, notify_spawner.as_deref());
+        }
         self.purge_completions_for_spawner(&finished_session);
         self.running_count_changed();
         let workflow_run_id = request.owner.workflow_run_id().map(str::to_owned);
@@ -1577,14 +1582,14 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         }
         if let Some(child) = self.active.get_mut(id) {
             child.explicitly_killed |= explicit;
-            child.disposition = PendingDisposition::Cancelled;
+            child.disposition.cancel();
             child.cancellation.cancel();
             child.control.cancel();
             return SubagentCancelOutcome::Cancelled;
         }
         if let Some(child) = self.pending.get_mut(id) {
             child.explicitly_killed |= explicit;
-            child.disposition = PendingDisposition::Cancelled;
+            child.disposition.cancel();
             child.cancellation.cancel();
             self.reject_spawn_ready_ids(&[id.to_owned()]);
             return SubagentCancelOutcome::Cancelled;
@@ -1605,7 +1610,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             if child.request.parent_prompt_id.as_deref() == Some(parent_prompt_id)
                 && belongs_to_session(&child.request, parent_session_id)
             {
-                child.disposition = PendingDisposition::Cancelled;
+                child.disposition.cancel();
                 child.cancellation.cancel();
                 child.control.cancel();
             }
@@ -1615,7 +1620,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             if child.request.parent_prompt_id.as_deref() == Some(parent_prompt_id)
                 && belongs_to_session(&child.request, parent_session_id)
             {
-                child.disposition = PendingDisposition::Cancelled;
+                child.disposition.cancel();
                 child.cancellation.cancel();
                 doomed.push(child.request.id.clone());
             }
@@ -1687,7 +1692,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 // Parent is gone: do not rebuffer this completion for a later
                 // resume of the same session id.
                 child.request.surface_completion = false;
-                child.disposition = PendingDisposition::Cancelled;
+                child.disposition = PendingDisposition::TornDown;
                 child.cancellation.cancel();
                 child.control.cancel();
                 cancelled += 1;
@@ -1697,7 +1702,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         for child in self.pending.values_mut() {
             if child.request.parent_session_id == parent_session_id {
                 child.request.surface_completion = false;
-                child.disposition = PendingDisposition::Cancelled;
+                child.disposition = PendingDisposition::TornDown;
                 child.cancellation.cancel();
                 doomed.push(child.request.id.clone());
                 cancelled += 1;
@@ -1786,11 +1791,12 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         };
         self.spawn_blocked_sessions
             .insert(parent_session_id.to_owned());
+        self.interrupt_native_waiters_for_session(parent_session_id);
         for child in self.active.values_mut() {
             if child.request.parent_session_id == parent_session_id
                 && !child.request.owner.is_workflow()
             {
-                child.disposition = PendingDisposition::Cancelled;
+                child.disposition.cancel();
                 child.cancellation.cancel();
                 child.control.cancel();
             }
@@ -1800,7 +1806,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             if child.request.parent_session_id == parent_session_id
                 && !child.request.owner.is_workflow()
             {
-                child.disposition = PendingDisposition::Cancelled;
+                child.disposition.cancel();
                 child.cancellation.cancel();
                 doomed.push(child.request.id.clone());
             }
@@ -1810,7 +1816,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             request.parent_session_id == parent_session_id && !request.owner.is_workflow()
         });
         self.reject_pending_wakes_for_session(parent_session_id);
-        self.interrupt_native_waiters_for_session(parent_session_id);
         SubagentCancelOutcome::Cancelled
     }
 

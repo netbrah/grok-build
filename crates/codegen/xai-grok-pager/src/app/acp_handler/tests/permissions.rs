@@ -656,6 +656,56 @@
     }
 
     #[test]
+    fn enabling_yolo_preserves_queued_children_and_stashes_until_last_response() {
+        use crate::app::actions::Action;
+        use crate::app::agent_view::AgentPane;
+        use crate::app::dispatch::dispatch;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let mut app = make_app_with_agent("sess-1");
+        let agent = app.agents.get_mut(&AgentId(0)).unwrap();
+        agent.set_active_pane(AgentPane::Scrollback, true);
+        agent.prompt.set_text("draft");
+        let mut enqueue = |child: Option<&str>| {
+            let (mut msg, rx) = make_permission_message("sess-1");
+            if let Some(id) = child {
+                let AcpClientMessage::RequestPermission(args) = &mut msg else { unreachable!() };
+                args.request.meta.get_or_insert_with(Default::default).insert(
+                    xai_grok_workspace::permission::types::SUBAGENT_ATTRIBUTION_META_KEY.to_owned(),
+                    serde_json::json!({
+                        "sessionId": id, "subagentType": "reviewer", "subagentDescription": id,
+                    }),
+                );
+            }
+            handle(msg, &mut app);
+            rx
+        };
+        let mut root = enqueue(None);
+        let mut first = enqueue(Some("first"));
+        let mut other_root = enqueue(None);
+        let mut second = enqueue(Some("second"));
+        let _ = dispatch(Action::SetYoloMode(true), &mut app);
+        for rx in [&mut root, &mut other_root] {
+            assert!(matches!(rx.try_recv().unwrap().unwrap().outcome, acp::RequestPermissionOutcome::Selected(_)));
+        }
+        assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
+        let agent = test_agent(&app, AgentId(0));
+        assert_eq!(agent.permission_queue.len(), 2);
+        assert_eq!(agent.active_pane, AgentPane::Prompt);
+        assert_eq!(agent.permission_stashed_pane, Some(AgentPane::Scrollback));
+        let select = || Action::PermissionSelect(acp::PermissionOptionId::new("allow-once"));
+        let _ = dispatch(select(), &mut app);
+        first.try_recv().unwrap().unwrap();
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Empty)));
+        let _ = dispatch(select(), &mut app);
+        second.try_recv().unwrap().unwrap();
+        let agent = test_agent(&app, AgentId(0));
+        assert_eq!(agent.active_pane, AgentPane::Scrollback);
+        assert_eq!(agent.prompt.text(), "draft");
+    }
+
+    #[test]
     fn subagent_permission_meta_blocks_parent_yolo_auto_approve_renders_label_and_dismisses_by_correlated_key() {
         use std::sync::Arc;
         let mut app = make_app_with_agent("sess-1");

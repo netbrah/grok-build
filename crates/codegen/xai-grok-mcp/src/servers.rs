@@ -537,7 +537,7 @@ impl McpState {
 
     pub fn set_elicitation_tx(&mut self, tx: Option<crate::elicitation::ElicitationInbox>) {
         for client in self.owned_clients.values() {
-            client.set_elicitation_tx(tx.clone());
+            client.set_advertise_elicitation(tx.is_some());
         }
         self.elicitation_job_tx = tx;
     }
@@ -1849,7 +1849,8 @@ impl McpErasedTool {
         let mut params = CallToolRequestParams::new(self.tool.name.clone());
         params.arguments = raw.as_object().cloned();
 
-        let call = client.request_tracker.begin_request();
+        let inbox = self.tool.mcp_state.lock().await.elicitation_tx();
+        let call = client.request_tracker.begin_request(inbox);
         let mut input_rounds = 0usize;
         let mut pending_polls = 0u32;
         let mut pending_since: Option<std::time::Instant> = None;
@@ -1929,9 +1930,8 @@ impl McpErasedTool {
                 pending_polls = pending_polls.saturating_add(1);
             }
 
-            let (input_responses, request_state) = self
-                .gather_input_responses(client, &call, input_required)
-                .await?;
+            let (input_responses, request_state) =
+                self.gather_input_responses(&call, input_required).await?;
             params.input_responses = input_responses;
             params.request_state = request_state;
         }
@@ -1955,7 +1955,7 @@ impl McpErasedTool {
             .await
             .map_err(|e| xai_tool_runtime::ToolError::custom("process_manager", e.to_string()))?;
         let service_id = mcp_service.service().service_id;
-        call.begin_send();
+        call.begin_send(service_id);
         match send_tool_call(
             &mcp_service,
             params.clone(),
@@ -2008,7 +2008,6 @@ impl McpErasedTool {
     /// to echo verbatim on the retry.
     async fn gather_input_responses(
         &self,
-        client: &Arc<McpClient>,
         call: &crate::elicitation::RunningRequest,
         result: rmcp::model::InputRequiredResult,
     ) -> Result<(Option<rmcp::model::InputResponses>, Option<String>), xai_tool_runtime::ToolError>
@@ -2033,9 +2032,12 @@ impl McpErasedTool {
                         tool = %self.tool.name,
                         "MCP elicitation received in input_required round"
                     );
-                    let elicit_result = client
-                        .bridge_elicit(elicit.params, call.begin_answer_ask())
-                        .await;
+                    let elicit_result = crate::elicitation::bridge_elicit(
+                        &self.tool.server_name,
+                        elicit.params,
+                        call.begin_answer_ask(),
+                    )
+                    .await;
                     let value = serde_json::to_value(elicit_result).map_err(|e| {
                         xai_tool_runtime::ToolError::custom(
                             "process_manager",
@@ -2110,7 +2112,7 @@ impl McpErasedTool {
             }
         };
         let service_id = mcp_service.service().service_id;
-        call.begin_send();
+        call.begin_send(service_id);
         match send_tool_call(&mcp_service, params, Some(timeout_duration), |request_id| {
             call.bind_send(service_id, request_id)
         })
@@ -3181,7 +3183,7 @@ pub struct McpClient {
     /// `None` in three cases: Test stubs and standalone-pool fixtures that don't need cross-component event flow; Subagent / shared-pool snapshots: only the **parent** session owns these events. A subagent that inherits a shared `Arc<McpClient>` reads tools through it but does not install its own dispatcher. The parent's [`crate::liveness::TransportLivenessHandle`] already covers it; Brand-new clients before the session's per-server task has called [`Self::set_event_tx`].
     /// `parking_lot::Mutex` is sufficient: the lock is never held across an `.await`, and the handler's `emit` path is short and allocation-free.
     notify_tx: SharedEventTx,
-    elicitation_tx: crate::elicitation::SharedElicitationTx,
+    advertise_elicitation: std::sync::atomic::AtomicBool,
     /// Shared with the [`GrokClientHandler`], which records `elicitation/create` requests on the running call.
     request_tracker: Arc<crate::elicitation::RequestTracker>,
     /// RAII handle for the per-client transport-liveness poller.
@@ -3337,7 +3339,7 @@ impl McpClient {
             warn_budget: crate::mcp_http_client::WarnBudget::default(),
             reconnect,
             notify_tx: Arc::new(parking_lot::Mutex::new(None)),
-            elicitation_tx: Arc::new(parking_lot::Mutex::new(None)),
+            advertise_elicitation: std::sync::atomic::AtomicBool::new(false),
             request_tracker: Arc::default(),
             liveness_handle: Arc::new(parking_lot::Mutex::new(None)),
         }
@@ -4191,11 +4193,13 @@ impl McpClient {
         GrokClientHandler {
             info: Self::make_client_info(
                 &self.server_name,
-                !self.is_acp() && self.elicitation_tx.lock().is_some(),
+                !self.is_acp()
+                    && self
+                        .advertise_elicitation
+                        .load(std::sync::atomic::Ordering::Relaxed),
             ),
             server_name: self.server_name.clone(),
             notify_tx: Arc::clone(&self.notify_tx),
-            elicitation_tx: Arc::clone(&self.elicitation_tx),
             request_tracker: Arc::clone(&self.request_tracker),
             service_id: self.request_tracker.next_service_id(),
         }
@@ -4212,28 +4216,17 @@ impl McpClient {
     pub fn discard(&self) {
         self.set_liveness_handle(None);
         self.set_event_tx(None);
-        self.set_elicitation_tx(None);
+        self.set_advertise_elicitation(false);
     }
 
-    pub fn set_elicitation_tx(&self, tx: Option<crate::elicitation::ElicitationInbox>) {
-        *self.elicitation_tx.lock() = tx;
+    pub fn set_advertise_elicitation(&self, enabled: bool) {
+        self.advertise_elicitation
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Hold the returned guard while sending this server a request that is not an agent tool call.
     pub fn begin_outbound_request(&self) -> crate::elicitation::OutboundRequest {
         crate::elicitation::OutboundRequest::new(&self.request_tracker)
-    }
-
-    /// Bridge one elicitation request from an MRTR `input_required` round to the HITL UI.
-    /// Same inbox path as the server-initiated `elicitation/create` handler, so both protocol
-    /// generations share the coordinator, wire format, and card rendering.
-    pub(crate) async fn bridge_elicit(
-        &self,
-        params: rmcp::model::ElicitRequestParams,
-        ask: crate::elicitation::AskGuard,
-    ) -> rmcp::model::ElicitResult {
-        crate::elicitation::bridge_elicit(&self.elicitation_tx, &self.server_name, params, ask)
-            .await
     }
 
     /// Snapshot the current event sender, if any.
@@ -4632,17 +4625,24 @@ impl McpClient {
         &self,
         tool_name: &str,
         arguments: serde_json::Value,
+        inbox: Option<crate::elicitation::ElicitationInbox>,
     ) -> Result<rmcp::model::CallToolResult, McpError> {
-        let _request = self.begin_outbound_request();
         let mcp_service = self.ensure_initialized().await?;
-        let result = mcp_service
-            .call_tool({
-                let mut params = CallToolRequestParams::new(tool_name.to_string());
-                params.arguments = arguments.as_object().cloned();
-                params
-            })
-            .await?;
+        let request = self.request_tracker.begin_request(inbox);
+        let mut params = CallToolRequestParams::new(tool_name.to_string());
+        params.arguments = arguments.as_object().cloned();
+        let result = request.scope(mcp_service.call_tool(params)).await?;
         Ok(result)
+    }
+
+    pub async fn read_resource(
+        &self,
+        params: rmcp::model::ReadResourceRequestParams,
+        inbox: Option<crate::elicitation::ElicitationInbox>,
+    ) -> Result<rmcp::model::ReadResourceResult, McpError> {
+        let service = self.ensure_initialized().await?;
+        let request = self.request_tracker.begin_request(inbox);
+        Ok(request.scope(service.read_resource(params)).await?)
     }
 }
 
@@ -5200,7 +5200,6 @@ pub struct GrokClientHandler {
     /// Mutating the slot via [`McpClient::set_event_tx`] is observed here on the next read.
     /// So wiring the sender post-handshake works without restarting the rmcp service loop.
     notify_tx: SharedEventTx,
-    elicitation_tx: crate::elicitation::SharedElicitationTx,
     request_tracker: Arc<crate::elicitation::RequestTracker>,
     service_id: crate::elicitation::ServiceId,
 }
@@ -5243,17 +5242,18 @@ impl ClientHandler for GrokClientHandler {
         // `context.ct` fires when the server cancels this request (`notifications/cancelled`)
         // Dropping the bridge future closes the job's response channel, which the shell coordinator observes to tear down the HITL card
         // Otherwise the popup would outlive the abandoned request and answer into the void
-        let bridged = crate::elicitation::bridge_elicit(
-            &self.elicitation_tx,
-            &self.server_name,
-            request,
-            self.request_tracker.begin_server_ask(
-                self.service_id,
-                context
-                    .extensions
-                    .get::<rmcp::service::InboundStreamOrigin>(),
-            ),
-        );
+        let bridged = async {
+            let ask = self
+                .request_tracker
+                .begin_server_ask(
+                    self.service_id,
+                    context
+                        .extensions
+                        .get::<rmcp::service::InboundStreamOrigin>(),
+                )
+                .await;
+            crate::elicitation::bridge_elicit(&self.server_name, request, ask).await
+        };
         tokio::select! {
             result = bridged => Ok(result),
             _ = context.ct.cancelled() => {

@@ -4,10 +4,10 @@ use crate::implementations::grok_build::task::backend::{ChannelBackend, Subagent
 use crate::implementations::grok_build::task::types::{
     ActiveAgentMessageDelivery, ActiveAgentMessageOperation, ActiveAgentMessageOutcome,
     ActiveAgentMessageRequest, ActiveAgentMessageSource, ActiveMessageTarget, AgentMailboxIdentity,
-    AgentMailboxMessage, AgentMailboxMessageKind, AgentMessageSender,
-    HandedOffForegroundSubagent, NativeAgentMessage, NativeAgentOperation, NativeAgentRecord,
-    NativeAgentSpawn, SubagentCancelRequest, SubagentClearUsageNotAppliedRequest,
-    SubagentCompletionsRequest, SubagentListActiveRequest, SubagentLoopUnitActiveRequest,
+    AgentMailboxMessage, AgentMailboxMessageKind, AgentMessageSender, HandedOffForegroundSubagent,
+    NativeAgentMessage, NativeAgentOperation, NativeAgentRecord, NativeAgentSpawn,
+    SubagentCancelRequest, SubagentClearUsageNotAppliedRequest, SubagentCompletionsRequest,
+    SubagentInheritedCeiling, SubagentListActiveRequest, SubagentLoopUnitActiveRequest,
     SubagentMarkUsageNotAppliedRequest, SubagentOutstandingReply, SubagentOutstandingRequest,
     SubagentOwner, SubagentRegistryCounts, SubagentRequest, SubagentSnapshotStatus,
     SubagentWaitPromptDrainedRequest,
@@ -114,9 +114,10 @@ pub(in crate::implementations::grok_build::task::coordinator) struct RunnerBehav
     pub(in crate::implementations::grok_build::task::coordinator) wait_after_cancel: bool,
     pub(in crate::implementations::grok_build::task::coordinator) hold_terminal_publication: bool,
     pub(in crate::implementations::grok_build::task::coordinator) hold_failed_wake_teardown: bool,
-    /// Type returned for a resume source that is not in the completed map.
-    pub(in crate::implementations::grok_build::task::coordinator) durable_resume_type:
-        Option<&'static str>,
+    pub(in crate::implementations::grok_build::task::coordinator) durable_resume_metadata:
+        Option<fn(&str) -> DurableResumeMetadata>,
+    pub(in crate::implementations::grok_build::task::coordinator) resolve_ceiling:
+        Option<fn(&SubagentRequest) -> SubagentInheritedCeiling>,
 }
 
 struct TestRunner {
@@ -158,6 +159,7 @@ impl ChildRunner for TestRunner {
             reject_wake_after_deferred_start,
             wait_after_cancel,
             hold_failed_wake_teardown,
+            resolve_ceiling,
             ..
         } = self.behavior;
         let mut start = self.start.subscribe();
@@ -287,11 +289,12 @@ impl ChildRunner for TestRunner {
             let rejects_deferred_start = reject_wake_after_deferred_start
                 && wake_agent_id.is_some()
                 && request.prompt == "first wake";
-            let promoted = if rejects_deferred_start {
-                reporter.started_deferred(child).await
-            } else {
-                reporter.started(child).await
-            };
+            let ceiling = resolve_ceiling
+                .map(|resolve| resolve(&request))
+                .unwrap_or_default();
+            let promoted = reporter
+                .started_with_ceiling(child, ceiling, rejects_deferred_start)
+                .await;
             if !promoted {
                 return ChildRunOutput {
                     result: cancelled_result(&request),
@@ -359,8 +362,14 @@ impl ChildRunner for TestRunner {
         Box::pin(std::future::ready(SubagentDescribeOutcome::Unavailable))
     }
 
-    fn durable_resume_type(&self, _resume_id: &str, _parent_session_id: &str) -> Option<String> {
-        self.behavior.durable_resume_type.map(str::to_owned)
+    fn durable_resume_metadata(
+        &self,
+        resume_id: &str,
+        _parent_session_id: &str,
+    ) -> Option<DurableResumeMetadata> {
+        self.behavior
+            .durable_resume_metadata
+            .map(|load| load(resume_id))
     }
 
     fn supports_wake(&self) -> bool {
@@ -2142,7 +2151,11 @@ async fn queued_resume_inherits_the_source_type_before_admission() {
 async fn queued_resume_inherits_a_durable_source_type_before_admission() {
     let mut harness = harness_with_options(
         RunnerBehavior {
-            durable_resume_type: Some("explore"),
+            durable_resume_metadata: Some(|_| DurableResumeMetadata {
+                subagent_type: "explore".into(),
+                spawn_depth: None,
+                ceiling: Default::default(),
+            }),
             ..Default::default()
         },
         limited(1, LimitBehavior::Queue),
@@ -2993,10 +3006,9 @@ async fn nested_spawner_can_query_and_cancel_queued_grandchild() {
     let (config, mut notices) = limited_with_sink(1, LimitBehavior::Queue);
     let mut harness = harness_with_config(false, config);
     let child_backend = spawn_child(&mut harness, false).await;
-    let grandchild = tokio::spawn({
-        let backend = child_backend.clone();
-        async move { backend.spawn(request("grandchild", true), None).await }
-    });
+    let (registered, grandchild) =
+        spawn_noting_registration(child_backend.clone(), request("grandchild", true));
+    registered.await.expect("background registration");
     // Admission is keyed to the root: its one slot is held by the spawner.
     let notice = notices.recv().await.expect("queued notice");
     assert_eq!(
@@ -3107,6 +3119,47 @@ async fn nested_spawner_resume_of_grandchild_is_reparented_and_reachable() {
         .await
         .expect("spawner reaches g2");
     assert_eq!(inspection.resumed_from.as_deref(), Some("grandchild"));
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn ordinary_task_resume_preserves_recorded_depth_and_falls_back_to_spawner() {
+    let mut harness = harness_with_options(
+        RunnerBehavior {
+            durable_resume_metadata: Some(|id| DurableResumeMetadata {
+                subagent_type: "disk-type".into(),
+                spawn_depth: (id == "disk").then_some(2),
+                ceiling: Default::default(),
+            }),
+            ..Default::default()
+        },
+        CoordinatorConfig::default(),
+    );
+    let child = spawn_child(&mut harness, false).await;
+    let grandchild = spawn_nested(&mut harness, &child, request("memory", true)).await;
+    assert_eq!(harness.started.recv().await.as_deref(), Some("memory"));
+    harness.finish_one.send("memory".into()).unwrap();
+    assert!(grandchild.await.unwrap().unwrap().success);
+
+    let root = parent_backend(&harness);
+    for (backend, source, expected_type) in [
+        (&root, "memory", "explore"),
+        (&root, "disk", "disk-type"),
+        (&child, "legacy", "disk-type"),
+    ] {
+        let id = format!("resume-{source}");
+        let mut resume = request(&id, true);
+        resume.subagent_type = "general-purpose".into();
+        resume.resume_from = Some(source.into());
+        let (registered, run) = spawn_noting_registration(backend.clone(), resume);
+        registered.await.unwrap();
+        let resumed = harness.requests.recv().await.unwrap();
+        assert_eq!(resumed.subagent_type, expected_type);
+        assert_eq!(resumed.runtime_overrides.spawn_depth, Some(2), "{source}");
+        assert_eq!(harness.started.recv().await.as_ref(), Some(&id));
+        harness.finish_one.send(id).unwrap();
+        assert!(run.await.unwrap().unwrap().success);
+    }
     harness.actor.abort();
 }
 

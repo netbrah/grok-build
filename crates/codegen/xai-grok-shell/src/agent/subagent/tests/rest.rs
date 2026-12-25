@@ -388,6 +388,8 @@ fn backward_compat_meta_ignores_legacy_identity_fields() {
     let meta: SubagentMeta = serde_json::from_str(json).unwrap();
     assert_eq!(meta.subagent_id, "sa1");
     assert!(meta.resumed_from.is_none());
+    assert!(meta.spawn_depth.is_none());
+    assert!(meta.ceiling.permission_ceiling.is_none());
 }
 #[test]
 fn snapshot_ref_field_in_meta_roundtrips() {
@@ -430,6 +432,8 @@ fn backward_compat_meta_without_snapshot_ref() {
 /// Canonical running-status `SubagentMeta`; tests override only the fields under test via `..base_meta()`.
 fn base_meta() -> SubagentMeta {
     SubagentMeta {
+        spawn_depth: None,
+        ceiling: Default::default(),
         subagent_id: "sa".into(),
         attempt_id: None,
         parent_session_id: "parent".into(),
@@ -1266,6 +1270,11 @@ fn durable_fallback_roundtrips_child_cwd_and_worktree() {
     let _ = std::fs::create_dir_all(&dir);
     let meta = SubagentMeta {
         subagent_id: "sa-dur".into(),
+        spawn_depth: Some(2),
+        ceiling: SubagentInheritedCeiling {
+            capability_mode: Some(xai_tool_types::SubagentCapabilityMode::ReadOnly),
+            permission_ceiling: Some(PermissionMode::Plan.capabilities()),
+        },
         parent_session_id: "parent-dur".into(),
         child_session_id: "child-dur".into(),
         description: "d".into(),
@@ -1282,8 +1291,10 @@ fn durable_fallback_roundtrips_child_cwd_and_worktree() {
         ..base_meta()
     };
     write_subagent_meta(&dir, &meta);
-    let data = std::fs::read_to_string(dir.join("meta.json")).unwrap();
-    let loaded: SubagentMeta = serde_json::from_str(&data).unwrap();
+    let loaded = durable_resume_meta(&dir.join("meta.json"), "parent-dur").unwrap();
+    assert_eq!(loaded.spawn_depth, Some(2));
+    assert_eq!(loaded.ceiling.capability_mode, meta.ceiling.capability_mode);
+    assert_eq!(loaded.ceiling.permission_ceiling, Some(PermissionMode::Plan.capabilities()));
     assert_eq!(loaded.child_cwd.as_deref(), Some("/workspace/project"));
     assert_eq!(loaded.worktree_path.as_deref(), Some("/tmp/grok-wt/sa-dur"));
     assert_eq!(loaded.status, "completed");
@@ -3272,7 +3283,7 @@ mod cancellation_error_message_tests {
         assert!(msg.contains("user rejected a permission prompt"));
     }
 }
-fn make_pool(names: &[&str]) -> crate::session::mcp_servers::SharedMcpPool {
+pub(super) fn make_pool(names: &[&str]) -> crate::session::mcp_servers::SharedMcpPool {
     use crate::session::mcp_servers::{McpClient, McpState, SharedMcpPool};
     let mut state = McpState::new(vec![]);
     for &name in names {

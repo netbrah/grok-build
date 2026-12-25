@@ -191,6 +191,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             request,
             caller,
             queued_at,
+            spawner_session_id,
             wake,
             ..
         } = queued;
@@ -205,6 +206,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         let result = cancelled_while_queued_result(&request);
         self.finish_never_started(
             *request,
+            spawner_session_id,
             caller.into_spawn_reply(),
             result,
             queued_at.into_std(),

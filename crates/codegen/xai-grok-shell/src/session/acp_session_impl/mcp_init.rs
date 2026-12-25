@@ -615,7 +615,7 @@ async fn run_handshake(
     if let Some(tx) = event_tx {
         client.set_event_tx(Some(tx));
     }
-    super::mcp::attach_elicitation_tx(&*mcp_state.lock().await, &client);
+    super::mcp::configure_elicitation_advertisement(&*mcp_state.lock().await, &client);
     match client.get_tool_registrations(mcp_state).await {
         Ok(registrations) => Ok(HandshakeSuccess {
             server,

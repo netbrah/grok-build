@@ -14884,6 +14884,7 @@ dependencies = [
  "xai-grok-sampler",
  "xai-grok-sampling-types",
  "xai-grok-sandbox",
+ "xai-grok-secrets",
  "xai-grok-session-events",
  "xai-grok-session-search",
  "xai-grok-shared",

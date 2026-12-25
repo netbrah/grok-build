@@ -1479,3 +1479,83 @@ async fn child_mcp_file_input_routes_permission_to_parent_key_with_nonempty_suba
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn child_mcp_file_read_keeps_attribution_on_inherited_and_standalone_hubs() {
+    use xai_grok_workspace::permission::{
+        ClientType, PermissionHookTransport, spawn_permission_manager_with_pin,
+        types::{
+            PatternMode, PermissionConfig, PermissionRule, RuleAction,
+            SUBAGENT_ATTRIBUTION_META_KEY, ToolFilter,
+        },
+    };
+
+    #[derive(Default)]
+    struct Hub(parking_lot::Mutex<Vec<Value>>);
+
+    #[async_trait::async_trait]
+    impl PermissionHookTransport for Hub {
+        async fn request_permission(&self, payload: Value) -> Result<Value, String> {
+            let mut requests = self.0.lock();
+            requests.push(payload);
+            Ok(json!({"outcome": if requests.len() == 1 { "approve" } else { "reject" }}))
+        }
+    }
+
+    tokio::task::LocalSet::new().run_until(async {
+        for inherited in [true, false] {
+            let (mut actor, fs, _remote, _gateway) = fixture(false).await;
+            let root = acp::SessionId::new("root");
+            actor.startup_hints.is_subagent = true;
+            actor.startup_hints.parent_session_id = Some("immediate-parent".into());
+            actor.startup_hints.interaction_routing_session_id = Some(root.clone());
+            actor.startup_hints.subagent_type = Some("researcher".into());
+            actor.startup_hints.subagent_description = Some("Read source".into());
+            fs.files.set_file(
+                "/tmp/mcp-source.json",
+                br#"{"tool_name":"fixture__update","tool_input":{"body":"loaded"}}"#,
+            ).await;
+            let route = if inherited {
+                root.clone()
+            } else {
+                actor.startup_hints.interaction_session_id(&actor.session_info.id)
+            };
+            assert_eq!(route, root);
+            let hub = Arc::new(Hub::default());
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let (manager, _events) = spawn_permission_manager_with_pin(
+                route,
+                xai_acp_lib::AcpAgentGatewaySender::new(tx),
+                xai_grok_paths::AbsPathBuf::new(PathBuf::from("/tmp")).unwrap(),
+                ClientType::Desktop,
+                Some(PermissionConfig::new(vec![PermissionRule {
+                    action: RuleAction::Ask,
+                    tool: ToolFilter::Any,
+                    pattern: None,
+                    pattern_mode: PatternMode::Glob,
+                }])),
+                vec![], vec![], false, None, true, None, Some(hub.clone()),
+            );
+            actor.permissions = if inherited {
+                manager.with_ceiling(xai_grok_workspace::permission::types::PermissionCapabilities::default_ask())
+            } else {
+                manager
+            };
+            assert!(matches!(
+                prepare_call(&actor, call(json!({"file":"/tmp/mcp-source.json"}))).await,
+                Err(ToolLoop::PermissionReject { .. })
+            ));
+            let requests = hub.0.lock();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["tool_name"], "read_file");
+            assert_ne!(requests[0]["tool_call_id"], requests[1]["tool_call_id"]);
+            let child = actor.session_info.id.0.as_ref();
+            for request in requests.iter() {
+                assert!(request["tool_call_id"].as_str().unwrap().starts_with(&format!("subagent:{child}:permission:")));
+                assert_eq!(request["_meta"][SUBAGENT_ATTRIBUTION_META_KEY], json!({
+                    "sessionId": child, "subagentType": "researcher", "subagentDescription": "Read source",
+                }));
+            }
+        }
+    }).await;
+}

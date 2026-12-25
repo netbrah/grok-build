@@ -497,6 +497,7 @@ pub(crate) struct BashEvaluation {
     segments: SegmentEvaluation,
     pub(crate) exact_grant: bool,
     all_segments_granted: bool,
+    all_segments_read_only: bool,
     /// Canonical, ordered, deduplicated security findings for this request.
     /// The single source for grant/sandbox floor disposition and classifier evidence.
     /// `ExecOrAmbientGit` may be added later by the ambient git scan.
@@ -515,15 +516,14 @@ pub(crate) struct BashEvaluation {
 }
 
 impl BashEvaluation {
-    /// True when the evaluated Bash command writes to a real file target
-    /// (redirect write, unextractable redirect, unparseable/ineligible shell,
-    /// or any word/creation write path outside safe sinks like `/dev/null`).
-    pub(crate) fn has_write_target(&self) -> bool {
-        self.redirect_write
-            || self
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.all_segments_read_only
+            && self.assessment.is_empty()
+            && !self.redirect_write
+            && self
                 .protected_paths
                 .iter()
-                .any(|path| !is_safe_write_sink(path))
+                .all(|path| is_safe_write_sink(path))
     }
 }
 
@@ -575,6 +575,7 @@ pub(crate) fn evaluate_bash(
             segments: raw_deny_rejection(cmd, state).unwrap_or(SegmentEvaluation::Unparseable),
             exact_grant,
             all_segments_granted: false,
+            all_segments_read_only: false,
             assessment,
             redirect_write: true,
             ambient_segments: None,
@@ -647,6 +648,7 @@ pub(crate) fn evaluate_bash(
                 .unwrap_or(SegmentEvaluation::Unparseable),
             exact_grant,
             all_segments_granted: false,
+            all_segments_read_only: false,
             assessment,
             redirect_write: redirect_write || !recovery.is_eligible(),
             ambient_segments: None,
@@ -660,6 +662,7 @@ pub(crate) fn evaluate_bash(
     let mut needs_prompt: Vec<String> = Vec::new();
     let mut via_session_grant = false;
     let mut all_segments_granted = true;
+    let mut all_segments_read_only = !segments.is_empty();
     let mut exec_risk = false;
     let mut has_git_command = false;
     let mut ambient_raw: Vec<Vec<String>> = Vec::new();
@@ -682,6 +685,13 @@ pub(crate) fn evaluate_bash(
         if facts.has_git {
             has_git_command = true;
         }
+        // A grant says nothing about implicit writes (e.g. updating the Git index).
+        let safe = is_safe_command_words(words);
+        all_segments_read_only &= match raw_words.first().map(String::as_str) {
+            Some("cd" | "pushd" | "popd" | "sleep") => true,
+            Some("date" | "hostname") => raw_words.len() == 1,
+            _ => raw_words == words && safe,
+        };
         if is_setup_command(words) {
             continue;
         }
@@ -699,6 +709,7 @@ pub(crate) fn evaluate_bash(
                 )),
                 exact_grant,
                 all_segments_granted,
+                all_segments_read_only: false,
                 assessment: std::mem::take(&mut assessment),
                 redirect_write,
                 ambient_segments: None,
@@ -748,9 +759,7 @@ pub(crate) fn evaluate_bash(
 
         // 3. Auto-allow conditions. Built-in safe lists count only when `honor_safe_lists` is set; an explicit user grant always counts.
         let matched_safe = honor_safe_lists
-            && (is_safe_command_words(words)
-                || is_always_safe_command_words(words)
-                || is_safe_creation_command(words));
+            && (safe || is_always_safe_command_words(words) || is_safe_creation_command(words));
         if matched_grant || matched_safe {
             if matched_grant {
                 via_session_grant = true;
@@ -777,6 +786,7 @@ pub(crate) fn evaluate_bash(
         segments,
         exact_grant,
         all_segments_granted,
+        all_segments_read_only,
         assessment,
         redirect_write,
         ambient_segments,

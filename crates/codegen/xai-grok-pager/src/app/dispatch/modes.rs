@@ -304,11 +304,13 @@ pub(super) fn set_yolo_mode_inner(app: &mut AppView, new: bool) {
     agent.session.yolo_mode = new;
 
     if new {
-        // YOLO ON: auto-approve all queued permissions
-        // Drain runs even on idempotent re-dispatch
-        // Prefers `AllowOnce`; falls back to `Cancelled` (never `AllowAlways`)
+        let old_front = agent.permission_queue.front().map(|perm| perm.id);
         agent.last_permission_click = None;
-        for perm in agent.permission_queue.drain(..) {
+        for perm in std::mem::take(&mut agent.permission_queue) {
+            if crate::app::acp_handler::subagent_attribution(&perm.request.request).is_some() {
+                agent.permission_queue.push_back(perm);
+                continue;
+            }
             if let Some(allow) = perm
                 .options
                 .iter()
@@ -331,7 +333,11 @@ pub(super) fn set_yolo_mode_inner(app: &mut AppView, new: bool) {
                     .ok();
             }
         }
-        super::permissions::restore_permission_stashes(agent);
+        if agent.permission_queue.is_empty()
+            || old_front != agent.permission_queue.front().map(|perm| perm.id)
+        {
+            super::permissions::resolve_permission_queue_transition(agent);
+        }
     }
 
     // Telemetry and tracing fire only on a real state change

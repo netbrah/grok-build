@@ -12,8 +12,8 @@ use super::coordinator::active_message::ActiveMessageLifecycle;
 use super::types::{
     ActiveAgentMessageDelivery, ActiveSubagentSummary, AgentAddress, AgentMailboxMessage,
     AgentMessageDeliveryStatus, SubagentCompletionSummary, SubagentDescribeOutcome,
-    SubagentInspection, SubagentRequest, SubagentResult, SubagentResumeLookup, SubagentSnapshot,
-    SubagentSnapshotStatus, SubagentValidateTypeOutcome,
+    SubagentInheritedCeiling, SubagentInspection, SubagentRequest, SubagentResult,
+    SubagentResumeLookup, SubagentSnapshot, SubagentSnapshotStatus, SubagentValidateTypeOutcome,
 };
 
 /// Cap on retained completed-subagent entries before the oldest are evicted.
@@ -170,6 +170,13 @@ pub struct ChildCompletion<D> {
     pub disposition: CompletionDisposition,
 }
 
+/// Fields restored from disk when the resume source has left memory.
+pub struct DurableResumeMetadata {
+    pub subagent_type: String,
+    pub spawn_depth: Option<u32>,
+    pub ceiling: SubagentInheritedCeiling,
+}
+
 /// The only host-specific seam. Associated future types intentionally carry no unconditional `Send`
 /// bound. A local runner may return non-`Send` futures, while a multithreaded runner may return
 /// `Send` futures.
@@ -246,8 +253,11 @@ pub trait ChildRunner: 'static {
         false
     }
 
-    /// Type of a resume source that is only on disk. Default is none.
-    fn durable_resume_type(&self, _resume_id: &str, _parent_session_id: &str) -> Option<String> {
+    fn durable_resume_metadata(
+        &self,
+        _resume_id: &str,
+        _parent_session_id: &str,
+    ) -> Option<DurableResumeMetadata> {
         None
     }
 
@@ -368,18 +378,22 @@ impl<C: 'static> ChildReporter<C> {
     /// cancel-at-promote race: `false` means cancellation won and the adapter
     /// must tear down the half-initialized runtime.
     pub async fn started(&self, child: StartedChild<C>) -> bool {
-        self.started_with_deferred_admission(child, false).await
+        self.started_with_ceiling(child, Default::default(), false)
+            .await
     }
 
     /// Promote a wake while keeping its initial message parked until durable
     /// start publication succeeds.
     pub async fn started_deferred(&self, child: StartedChild<C>) -> bool {
-        self.started_with_deferred_admission(child, true).await
+        self.started_with_ceiling(child, Default::default(), true)
+            .await
     }
 
-    async fn started_with_deferred_admission(
+    /// Publish the host's resolved authority with the promotion, before the child can spawn.
+    pub async fn started_with_ceiling(
         &self,
         child: StartedChild<C>,
+        ceiling: SubagentInheritedCeiling,
         defer_admission: bool,
     ) -> bool {
         let (respond_to, response_rx) = oneshot::channel();
@@ -388,6 +402,7 @@ impl<C: 'static> ChildReporter<C> {
             .send(InternalEvent::Started {
                 subagent_id: self.subagent_id.clone(),
                 child,
+                ceiling,
                 defer_admission,
                 respond_to,
             })
@@ -502,6 +517,7 @@ pub(super) enum InternalEvent<C> {
     Started {
         subagent_id: String,
         child: StartedChild<C>,
+        ceiling: SubagentInheritedCeiling,
         defer_admission: bool,
         respond_to: oneshot::Sender<bool>,
     },
@@ -543,6 +559,16 @@ pub(super) enum PendingDisposition {
     Live,
     /// A user or owner cancel: the prior completed record must not be re-woken.
     Cancelled,
+    /// The owning session is gone, even if another session reopens the same id.
+    TornDown,
+}
+
+impl PendingDisposition {
+    pub(super) fn cancel(&mut self) {
+        if *self == Self::Live {
+            *self = Self::Cancelled;
+        }
+    }
 }
 
 pub(super) struct PendingChild {

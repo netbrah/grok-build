@@ -99,13 +99,21 @@ impl coordinator::ChildRunner for ShellChildRunner {
     type DescribeFuture = coordinator::LocalBoxFuture<
         xai_grok_tools::implementations::grok_build::task::types::SubagentDescribeOutcome,
     >;
-    fn durable_resume_type(&self, resume_id: &str, parent_session_id: &str) -> Option<String> {
+    fn durable_resume_metadata(
+        &self,
+        resume_id: &str,
+        parent_session_id: &str,
+    ) -> Option<coordinator::DurableResumeMetadata> {
         let cwd = self
             .agent_ref
             .get()
             .get_session_cwd(&acp::SessionId::new(parent_session_id))?;
-        super::durable_resume_source_for(resume_id, parent_session_id, &cwd)
-            .map(|source| source.subagent_type)
+        let meta = super::durable_resume_meta_for(resume_id, parent_session_id, &cwd)?;
+        Some(coordinator::DurableResumeMetadata {
+            subagent_type: meta.subagent_type,
+            spawn_depth: meta.spawn_depth,
+            ceiling: meta.ceiling,
+        })
     }
     fn run(&self, mut run: coordinator::ChildRunRequest<Self::Control>) -> Self::RunFuture {
         let agent_ref = self.agent_ref.clone();

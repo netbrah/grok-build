@@ -268,10 +268,25 @@ pub fn intersect_capability_modes(
 /// Inherited capability and permission ceiling seeded into a child session's `ToolBridge` resources
 /// so nested spawns (`depth >= 2`) cannot escape their immediate spawner's ceiling after
 /// `reparent_nested_spawn` re-keys `parent_session_id` to the root session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubagentInheritedCeiling {
     pub capability_mode: Option<SubagentCapabilityMode>,
     pub permission_ceiling: Option<xai_grok_permission_rules::types::PermissionCapabilities>,
+}
+
+impl SubagentInheritedCeiling {
+    pub(super) fn intersect(self, other: Self) -> Self {
+        Self {
+            capability_mode: intersect_capability_modes(
+                self.capability_mode,
+                other.capability_mode,
+            ),
+            permission_ceiling: match (self.permission_ceiling, other.permission_ceiling) {
+                (Some(a), Some(b)) => Some(a.intersect(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
 }
 
 register_resource!(
@@ -399,6 +414,9 @@ pub struct NativeAgentRecord {
     pub cwd: Option<String>,
     #[serde(default)]
     pub mailbox: Vec<AgentMailboxMessage>,
+    /// All follow-ups held for one restart share the intersection of their senders' authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_followup_ceiling: Option<SubagentInheritedCeiling>,
 }
 
 #[derive(Debug)]
@@ -489,6 +507,21 @@ pub struct SubagentRuntimeOverrides {
     pub output_token_budget: Option<u64>,
     pub output_schema: Option<serde_json::Value>,
     pub loop_task_id: Option<String>,
+}
+
+impl SubagentRuntimeOverrides {
+    pub(super) fn ceiling(&self) -> SubagentInheritedCeiling {
+        SubagentInheritedCeiling {
+            capability_mode: self.capability_mode,
+            permission_ceiling: self.permission_ceiling,
+        }
+    }
+
+    pub(super) fn restrict_to(&mut self, ceiling: SubagentInheritedCeiling) {
+        let effective = self.ceiling().intersect(ceiling);
+        self.capability_mode = effective.capability_mode;
+        self.permission_ceiling = effective.permission_ceiling;
+    }
 }
 
 /// Re-export of [`xai_tool_types::is_not_sentinel`] for existing call sites.
