@@ -1,0 +1,8 @@
+{
+  "model": "StepExecution",
+  "events": [
+    {"op": "config", "gen": 1, "max_crash_restarts": 2},
+    {"op": "intend", "gen": 1, "step_id": "wf-0", "parent": null, "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": null,
+     "workflow": {"run_id": "wf-alpha", "seq": 1, "call_kind": "ask", "request_hash": "rh0", "prev_lane_key": "root", "lane_key": "lane-1"}}
+  ]
+}

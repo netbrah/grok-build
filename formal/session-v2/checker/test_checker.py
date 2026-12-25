@@ -398,5 +398,73 @@ class TlcTests(unittest.TestCase):
             verify(self.mutant, 12, self.killed, self.trace)
 
 
+class StepExecutionTraceTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "step-observation.json"
+
+    def write(self, events):
+        self.path.write_text(json.dumps({"model": "StepExecution", "events": events}))
+        return self.path
+
+    def test_step_execution_positive_and_negative_traces(self):
+        for name in (
+            "step-lifecycle-valid",
+            "step-crash-recovery-valid",
+            "step-workflow-replay-valid",
+        ):
+            self.assertEqual(check(TRACES / f"{name}.json"), "-")
+        expected = {
+            "step-exec-before-intent": "IntentAndAttemptBeforeEffect",
+            "step-retry-never-on-recover": "NeverStepAtMostOnce",
+            "step-unbounded-safe-crash": "SafeStepBoundedCrashRetries",
+            "step-crash-interrupts-parked": "ParkedStepSurvivesCrashUninterrupted",
+            "step-double-consume-signal": "SignalSingleUsePerStepKey",
+            "step-late-result-after-recovery": "MemoizedResultStable",
+            "step-lease-leaked-on-crash": "UnresolvedLeaseChargedOnRecover",
+            "step-spawn-under-cancelling-parent": "NoChildSpawnUnderDrainingOrSettledParent",
+            "step-settle-parent-with-live-child": "ChildCancellationBottomUp",
+            "step-park-human-without-payload": "ParkedHumanInteractionHasPayload",
+            "step-workflow-seq-drift": "WorkflowSeqDeterministicReplay",
+            "step-workflow-lane-key-drift": "WorkflowSeqDeterministicReplay",
+        }
+        for name, invariant in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(check(TRACES / f"{name}.json"), invariant)
+
+    def test_zero_blob_human_interaction_is_rejected(self):
+        path = self.write([
+            {"op": "config", "gen": 1, "max_crash_restarts": 2},
+            {"op": "intend", "gen": 1, "step_id": "s1", "parent": None, "detached": False,
+             "tool_safe": False, "caller_safe": False, "lease_id": None, "workflow": None},
+            {"op": "attempt", "gen": 1, "step_id": "s1", "attempt_no": 1},
+            {"op": "park", "gen": 1, "step_id": "s1", "reason": "HumanInteraction",
+             "prompt_payload_blob": "0" * 64},
+        ])
+        self.assertEqual(check(path), "ParkedHumanInteractionHasPayload")
+
+    def test_workflow_replay_mismatch_is_rejected(self):
+        data = json.loads((TRACES / "step-workflow-replay-valid.json").read_text())
+        data["events"][-1]["request_hash"] = "mutated"
+        self.path.write_text(json.dumps(data))
+        self.assertEqual(check(self.path), "WorkflowSeqDeterministicReplay")
+
+    def test_double_keyed_replay_policy_requires_both_booleans(self):
+        for tool_safe, caller_safe in ((False, False), (True, False), (False, True)):
+            with self.subTest(tool_safe=tool_safe, caller_safe=caller_safe):
+                path = self.write([
+                    {"op": "config", "gen": 1, "max_crash_restarts": 2},
+                    {"op": "intend", "gen": 1, "step_id": "s1", "parent": None, "detached": False,
+                     "tool_safe": tool_safe, "caller_safe": caller_safe, "lease_id": None,
+                     "workflow": None},
+                    {"op": "attempt", "gen": 1, "step_id": "s1", "attempt_no": 1},
+                    {"op": "recover", "gen": 2, "observed": {
+                        "s1": {"state": "Intended", "outcome": None, "lease": "None", "crash_restarts": 0}
+                    }},
+                ])
+                self.assertEqual(check(path), "NeverStepAtMostOnce")
+
+
 if __name__ == "__main__":
     unittest.main()

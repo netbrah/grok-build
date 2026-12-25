@@ -1,0 +1,21 @@
+{
+  "model": "StepExecution",
+  "events": [
+    {"op": "config", "gen": 1, "max_crash_restarts": 2},
+    {"op": "intend", "gen": 1, "step_id": "parent", "parent": null, "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": "lease-1", "workflow": null},
+    {"op": "attempt", "gen": 1, "step_id": "parent", "attempt_no": 1},
+    {"op": "effect", "gen": 1, "step_id": "parent"},
+    {"op": "intend", "gen": 1, "step_id": "child", "parent": "parent", "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": null, "workflow": null},
+    {"op": "attempt", "gen": 1, "step_id": "child", "attempt_no": 1},
+    {"op": "park", "gen": 1, "step_id": "parent", "reason": "ChildSteps", "prompt_payload_blob": null},
+    {"op": "resume", "gen": 1, "step_id": "parent", "wake": "Interrupted", "signal_key": null},
+    {"op": "park", "gen": 1, "step_id": "parent", "reason": "Signal", "prompt_payload_blob": null},
+    {"op": "signal", "gen": 1, "step_id": "parent", "key": "k1", "delivery_id": "d1", "out_of_band": true},
+    {"op": "resume", "gen": 1, "step_id": "parent", "wake": "Signal", "signal_key": "k1"},
+    {"op": "park", "gen": 1, "step_id": "child", "reason": "HumanInteraction", "prompt_payload_blob": "a1b2c3d4"},
+    {"op": "resume", "gen": 1, "step_id": "child", "wake": "HumanResponse", "signal_key": null},
+    {"op": "drain", "gen": 1, "step_id": "parent"},
+    {"op": "settle", "gen": 1, "step_id": "child", "outcome": "Succeeded"},
+    {"op": "settle", "gen": 1, "step_id": "parent", "outcome": "Succeeded"}
+  ]
+}

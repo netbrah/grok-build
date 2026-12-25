@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-MODELS = {"JournalAtomicity", "CompactionV2", "BindingReplay", "ToolSchemaPairing"}
+MODELS = {"JournalAtomicity", "CompactionV2", "BindingReplay", "ToolSchemaPairing", "StepExecution"}
 
 
 @dataclass(frozen=True)

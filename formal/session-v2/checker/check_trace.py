@@ -11,10 +11,12 @@ from journal import journal
 from matrix import ROOT, read_matrix
 from pairing import pairing
 from replay import replay
+from step_execution import step_execution
 
 
 CHECKS = {"JournalAtomicity": journal, "CompactionV2": compaction,
-          "BindingReplay": replay, "ToolSchemaPairing": pairing}
+          "BindingReplay": replay, "ToolSchemaPairing": pairing,
+          "StepExecution": step_execution}
 
 
 def check(path, model=None):

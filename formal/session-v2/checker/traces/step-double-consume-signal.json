@@ -1,0 +1,14 @@
+{
+  "model": "StepExecution",
+  "events": [
+    {"op": "config", "gen": 1, "max_crash_restarts": 2},
+    {"op": "intend", "gen": 1, "step_id": "s1", "parent": null, "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": null, "workflow": null},
+    {"op": "attempt", "gen": 1, "step_id": "s1", "attempt_no": 1},
+    {"op": "park", "gen": 1, "step_id": "s1", "reason": "Signal", "prompt_payload_blob": null},
+    {"op": "signal", "gen": 1, "step_id": "s1", "key": "k1", "delivery_id": "d1", "out_of_band": true},
+    {"op": "resume", "gen": 1, "step_id": "s1", "wake": "Signal", "signal_key": "k1"},
+    {"op": "park", "gen": 1, "step_id": "s1", "reason": "Signal", "prompt_payload_blob": null},
+    {"op": "signal", "gen": 1, "step_id": "s1", "key": "k1", "delivery_id": "d2", "out_of_band": true},
+    {"op": "resume", "gen": 1, "step_id": "s1", "wake": "Signal", "signal_key": "k1"}
+  ]
+}
