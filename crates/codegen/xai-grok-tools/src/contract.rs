@@ -33,6 +33,13 @@ pub enum SideEffects {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayPolicy {
     Never,
+    Safe,
+}
+
+impl ReplayPolicy {
+    pub const fn allows_safe_replay(self) -> bool {
+        matches!(self, Self::Safe)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

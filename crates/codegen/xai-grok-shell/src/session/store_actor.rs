@@ -31,7 +31,7 @@ pub struct DispatchChat(ChatStateCommand);
 #[derive(Debug)]
 pub struct Retire(());
 
-pub(super) fn retire_writer(tx: &mpsc::UnboundedSender<PersistenceMsg>) {
+pub(crate) fn retire_writer(tx: &mpsc::UnboundedSender<PersistenceMsg>) {
     let _ = tx.send(PersistenceMsg::Retire(Retire(())));
 }
 
@@ -176,6 +176,134 @@ pub(crate) async fn read_spill(
     response.await.map_err(|_| closed())?
 }
 
+/// Layer 4A durable step execution and immutable CAS blob operations routed through
+/// `SessionStoreActor` so every mutation remains single-writer and ordered.
+pub enum StepStoreOp {
+    PutBlob {
+        bytes: Vec<u8>,
+        reply: Reply<xai_grok_session_kernel::frame::Blake3Hash>,
+    },
+    GetBlob {
+        hash: xai_grok_session_kernel::frame::Blake3Hash,
+        reply: Reply<Vec<u8>>,
+    },
+    ResolvePayload {
+        payload: xai_grok_session_kernel::frame::Payload,
+        reply: Reply<Vec<u8>>,
+    },
+    AppendFrame {
+        class: xai_grok_session_kernel::frame::FrameClass,
+        entry: Box<xai_grok_session_kernel::frame::JournalEntryKind>,
+        max_crash_restarts: u8,
+        reply: Reply<xai_grok_session_kernel::step_fold::StepFoldState>,
+    },
+    ReadState {
+        reply: Reply<xai_grok_session_kernel::step_fold::StepFoldState>,
+    },
+}
+
+impl std::fmt::Debug for StepStoreOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PutBlob { bytes, .. } => f
+                .debug_struct("StepStoreOp::PutBlob")
+                .field("len", &bytes.len())
+                .finish(),
+            Self::GetBlob { .. } => f.write_str("StepStoreOp::GetBlob"),
+            Self::ResolvePayload { .. } => f.write_str("StepStoreOp::ResolvePayload"),
+            Self::AppendFrame { class, .. } => f
+                .debug_struct("StepStoreOp::AppendFrame")
+                .field("class", class)
+                .finish(),
+            Self::ReadState { .. } => f.write_str("StepStoreOp::ReadState"),
+        }
+    }
+}
+
+impl StepStoreOp {
+    fn fail(self, error: io::Error) {
+        match self {
+            Self::PutBlob { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::GetBlob { reply, .. } | Self::ResolvePayload { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::AppendFrame { reply, .. } | Self::ReadState { reply } => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+}
+
+pub(crate) async fn put_cas_blob(
+    tx: &mpsc::UnboundedSender<PersistenceMsg>,
+    bytes: Vec<u8>,
+) -> io::Result<xai_grok_session_kernel::frame::Blake3Hash> {
+    let (reply, response) = oneshot::channel();
+    tx.send(PersistenceMsg::StepStore(Box::new(StepStoreOp::PutBlob {
+        bytes,
+        reply,
+    })))
+    .map_err(|_| closed())?;
+    response.await.map_err(|_| closed())?
+}
+
+pub(crate) async fn get_cas_blob(
+    tx: &mpsc::UnboundedSender<PersistenceMsg>,
+    hash: xai_grok_session_kernel::frame::Blake3Hash,
+) -> io::Result<Vec<u8>> {
+    let (reply, response) = oneshot::channel();
+    tx.send(PersistenceMsg::StepStore(Box::new(StepStoreOp::GetBlob {
+        hash,
+        reply,
+    })))
+    .map_err(|_| closed())?;
+    response.await.map_err(|_| closed())?
+}
+
+pub(crate) async fn resolve_step_payload(
+    tx: &mpsc::UnboundedSender<PersistenceMsg>,
+    payload: xai_grok_session_kernel::frame::Payload,
+) -> io::Result<Vec<u8>> {
+    let (reply, response) = oneshot::channel();
+    tx.send(PersistenceMsg::StepStore(Box::new(
+        StepStoreOp::ResolvePayload { payload, reply },
+    )))
+    .map_err(|_| closed())?;
+    response.await.map_err(|_| closed())?
+}
+
+pub(crate) async fn append_step_frame(
+    tx: &mpsc::UnboundedSender<PersistenceMsg>,
+    class: xai_grok_session_kernel::frame::FrameClass,
+    entry: xai_grok_session_kernel::frame::JournalEntryKind,
+    max_crash_restarts: u8,
+) -> io::Result<xai_grok_session_kernel::step_fold::StepFoldState> {
+    let (reply, response) = oneshot::channel();
+    tx.send(PersistenceMsg::StepStore(Box::new(
+        StepStoreOp::AppendFrame {
+            class,
+            entry: Box::new(entry),
+            max_crash_restarts,
+            reply,
+        },
+    )))
+    .map_err(|_| closed())?;
+    response.await.map_err(|_| closed())?
+}
+
+pub(crate) async fn step_fold_state(
+    tx: &mpsc::UnboundedSender<PersistenceMsg>,
+) -> io::Result<xai_grok_session_kernel::step_fold::StepFoldState> {
+    let (reply, response) = oneshot::channel();
+    tx.send(PersistenceMsg::StepStore(Box::new(
+        StepStoreOp::ReadState { reply },
+    )))
+    .map_err(|_| closed())?;
+    response.await.map_err(|_| closed())?
+}
+
 enum Barrier {
     Drain,
     SyncDirty,
@@ -307,6 +435,12 @@ trait SessionStorageBackend: Send + 'static {
     }
 
     async fn backfill(&mut self) -> io::Result<Backfill>;
+    async fn step_op(&mut self, op: StepStoreOp) {
+        op.fail(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Layer 4A step operations are unsupported on this backend",
+        ));
+    }
     async fn close(&mut self) -> io::Result<()>;
 }
 
@@ -341,6 +475,7 @@ enum LocalJob {
     Commit(Commit),
     Barrier(Barrier, Option<Reply<()>>),
     Snapshot(Snapshot),
+    Step(Box<StepStoreOp>),
     #[cfg(test)]
     HoldForTest {
         entered: tokio::sync::oneshot::Sender<()>,
@@ -380,6 +515,9 @@ impl LocalIoPort {
                     SessionChange::Receipt { id, bytes },
                     Some(reply),
                 ));
+            }
+            PersistenceMsg::StepStore(op) => {
+                return self.submit(LocalJob::Step(op));
             }
             PersistenceMsg::PublishOutput(write) => {
                 let OutputWrite {
@@ -693,6 +831,9 @@ async fn run_io(
                     let _ = reply.send(backend.usage().await);
                 }
             },
+            LocalJob::Step(op) => {
+                backend.step_op(*op).await;
+            }
             #[cfg(test)]
             LocalJob::HoldForTest { entered, release } => {
                 let _ = entered.send(());
@@ -792,7 +933,15 @@ impl SessionStoreActor {
                 }
             }
             msg => {
-                let Some(io) = &self.io else { return };
+                let Some(io) = &self.io else {
+                    if let PersistenceMsg::StepStore(op) = msg {
+                        op.fail(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "noop persistence store does not support Layer 4A step storage",
+                        ));
+                    }
+                    return;
+                };
                 match msg {
                     PersistenceMsg::ReadOutput { reference, reply } => {
                         let result = match io.read(Snapshot::Pin).await {
@@ -2104,6 +2253,44 @@ impl SessionStorageBackend for LocalJsonlCasStore {
         })
         .await?;
         Ok(SessionStateCopy { files })
+    }
+    async fn step_op(&mut self, op: StepStoreOp) {
+        match op {
+            StepStoreOp::PutBlob { bytes, reply } => {
+                let res = self.storage.put_cas_blob(&self.info, bytes).await;
+                self.observe_io(&res);
+                let _ = reply.send(res);
+            }
+            StepStoreOp::GetBlob { hash, reply } => {
+                let res = self.storage.get_cas_blob(&self.info, hash).await;
+                let _ = reply.send(res);
+            }
+            StepStoreOp::ResolvePayload { payload, reply } => {
+                let res = self.storage.resolve_step_payload(&self.info, payload).await;
+                let _ = reply.send(res);
+            }
+            StepStoreOp::AppendFrame {
+                class,
+                entry,
+                max_crash_restarts,
+                reply,
+            } => {
+                if let Err(err) = self.flush_and_sync().await {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+                let res = self
+                    .storage
+                    .append_step_frame(&self.info, class, *entry, max_crash_restarts)
+                    .await;
+                self.observe_io(&res);
+                let _ = reply.send(res);
+            }
+            StepStoreOp::ReadState { reply } => {
+                let res = self.storage.step_fold_state(&self.info).await;
+                let _ = reply.send(res);
+            }
+        }
     }
 }
 

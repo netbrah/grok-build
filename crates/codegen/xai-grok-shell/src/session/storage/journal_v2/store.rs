@@ -18,11 +18,15 @@ use xai_grok_config::session_io as fs;
 use xai_grok_session_kernel::{
     chain,
     frame::{
-        BranchHeadMoved, CallRef, FactKind as Kind, Frame, JournalEntryKind as Entry, Operation,
-        OperationFact, SegmentCutRef, ToolCall, ToolResult, TurnBinding, TxBatch,
+        Blake3Hash, BranchHeadMoved, CallRef, FactKind as Kind, Frame, FrameClass,
+        JournalEntryKind as Entry, LeaseAcquired, Operation, OperationFact, ParkReason, Payload,
+        SegmentCutRef, StepOutcome, ToolCall, ToolResult, TurnBinding, TxBatch,
     },
     pairing::DeferredToolsLoaded,
+    step_fold::{self, StepFoldState},
 };
+
+pub(crate) const DEFAULT_MAX_CRASH_RESTARTS: u8 = 2;
 
 type Writer = Arc<Mutex<Journal>>;
 #[derive(Default)]
@@ -56,6 +60,7 @@ pub(crate) struct Journal {
     prompt_heads: Vec<u64>,
     pending: BTreeMap<CallRef, String>,
     operations: BTreeSet<String>,
+    step_state: StepFoldState,
     closed: bool,
 }
 
@@ -200,11 +205,28 @@ impl Journal {
                 _ => {}
             }
         }
+        let mut step_state = StepFoldState::default();
+        for frame in &folded.frames {
+            step_fold::apply_step_frame(&mut step_state, frame, DEFAULT_MAX_CRASH_RESTARTS)
+                .map_err(invalid)?;
+        }
         let last = disk.leases.last().map_or(0, |l| l.generation);
+        let segment = Segment::acquire(root, last, folded.tail)?;
+        let lease_frame = Frame::new(
+            segment.lease.generation,
+            segment.tail.accepted_through_seq,
+            Entry::LeaseAcquired(LeaseAcquired {
+                writer_uuid: *segment.lease.writer_uuid.as_bytes(),
+                prev_cut: folded.tail,
+            }),
+        )
+        .map_err(invalid)?;
+        step_fold::apply_step_frame(&mut step_state, &lease_frame, DEFAULT_MAX_CRASH_RESTARTS)
+            .map_err(invalid)?;
         let mut writer = Self {
             slot,
             root: root.to_owned(),
-            segment: Segment::acquire(root, last, folded.tail)?,
+            segment,
             files,
             outputs,
             inherited,
@@ -213,6 +235,7 @@ impl Journal {
             prompt_heads,
             pending,
             operations: folded.operations.keys().map(|s| s.to_string()).collect(),
+            step_state,
             closed: false,
         };
         if !writer.files.contains_key(SUMMARY_FILE)
@@ -493,6 +516,102 @@ impl Journal {
 
     pub(crate) fn write(&mut self, kind: Kind, bytes: Vec<u8>) -> io::Result<()> {
         self.commit(Entry::Standalone, vec![(kind, bytes)], fresh())
+    }
+
+    pub(crate) fn put_cas_blob(&self, bytes: &[u8]) -> io::Result<Blake3Hash> {
+        if self.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        cas::put_blob(&self.root, bytes)
+    }
+
+    pub(crate) fn get_cas_blob(&self, hash: &Blake3Hash) -> io::Result<Vec<u8>> {
+        cas::get_blob(&self.root, hash)
+    }
+
+    pub(crate) fn resolve_step_payload(&self, payload: &Payload) -> io::Result<Vec<u8>> {
+        cas::resolve(&self.root, payload)
+    }
+
+    pub(crate) fn step_state(&self) -> StepFoldState {
+        self.step_state.clone()
+    }
+
+    pub(crate) fn append_step_frame(
+        &mut self,
+        class: FrameClass,
+        entry: Entry,
+        max_crash_restarts: u8,
+    ) -> io::Result<StepFoldState> {
+        if self.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.verify_step_entry_blobs(&entry)?;
+        let seq = self
+            .segment
+            .tail
+            .accepted_through_seq
+            .checked_add(1)
+            .ok_or_else(|| invalid("sequence overflow"))?;
+        let frame = Frame::with_class(self.segment.lease.generation, seq, class, entry)
+            .map_err(invalid)?;
+        let mut next_state = self.step_state.clone();
+        step_fold::apply_step_frame(&mut next_state, &frame, max_crash_restarts)
+            .map_err(invalid)?;
+        self.append_frame(frame)?;
+        self.sync()?;
+        self.step_state = next_state;
+        self.refresh_publication();
+        Ok(self.step_state.clone())
+    }
+
+    fn verify_step_entry_blobs(&self, entry: &Entry) -> io::Result<()> {
+        let check_payload = |payload: &Payload| -> io::Result<()> {
+            if matches!(payload, Payload::Cas(_)) {
+                cas::resolve(&self.root, payload)?;
+            }
+            Ok(())
+        };
+        match entry {
+            Entry::StepIntended { args, .. } => check_payload(args)?,
+            Entry::StepProgressCheckpointed {
+                checkpoint_blob, ..
+            } => {
+                cas::get_blob(&self.root, checkpoint_blob)?;
+            }
+            Entry::StepOutputRecorded { output, .. } => check_payload(output)?,
+            Entry::StepParked {
+                reason,
+                checkpoint_blob,
+                ..
+            } => {
+                if let ParkReason::HumanInteraction {
+                    prompt_payload_blob,
+                    ..
+                } = reason
+                {
+                    cas::get_blob(&self.root, prompt_payload_blob)?;
+                }
+                if let Some(blob) = checkpoint_blob {
+                    cas::get_blob(&self.root, blob)?;
+                }
+            }
+            Entry::SignalDelivered {
+                payload: Some(payload),
+                ..
+            } => check_payload(payload)?,
+            Entry::StepDraining {
+                pending_outcome: StepOutcome::Succeeded { result: Some(p) },
+                ..
+            }
+            | Entry::StepSettled {
+                outcome: StepOutcome::Succeeded { result: Some(p) },
+                ..
+            } => check_payload(p)?,
+            Entry::StateDocUpdated { payload, .. } => check_payload(payload)?,
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(crate) fn summary(&self) -> io::Result<Summary> {

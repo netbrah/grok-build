@@ -1146,6 +1146,46 @@ impl StorageAdapter for JsonlStorageAdapter {
         self.transact(info, move |w| w.record_receipt(&id, bytes).map(drop))
             .await
     }
+    async fn put_cas_blob(
+        &self,
+        info: &Info,
+        bytes: Vec<u8>,
+    ) -> io::Result<xai_grok_session_kernel::frame::Blake3Hash> {
+        self.transact(info, move |w| w.put_cas_blob(&bytes)).await
+    }
+    async fn get_cas_blob(
+        &self,
+        info: &Info,
+        hash: xai_grok_session_kernel::frame::Blake3Hash,
+    ) -> io::Result<Vec<u8>> {
+        self.transact(info, move |w| w.get_cas_blob(&hash)).await
+    }
+    async fn resolve_step_payload(
+        &self,
+        info: &Info,
+        payload: xai_grok_session_kernel::frame::Payload,
+    ) -> io::Result<Vec<u8>> {
+        self.transact(info, move |w| w.resolve_step_payload(&payload))
+            .await
+    }
+    async fn append_step_frame(
+        &self,
+        info: &Info,
+        class: xai_grok_session_kernel::frame::FrameClass,
+        entry: xai_grok_session_kernel::frame::JournalEntryKind,
+        max_crash_restarts: u8,
+    ) -> io::Result<xai_grok_session_kernel::step_fold::StepFoldState> {
+        self.transact(info, move |w| {
+            w.append_step_frame(class, entry, max_crash_restarts)
+        })
+        .await
+    }
+    async fn step_fold_state(
+        &self,
+        info: &Info,
+    ) -> io::Result<xai_grok_session_kernel::step_fold::StepFoldState> {
+        self.transact(info, |w| Ok(w.step_state())).await
+    }
     async fn publish_output(
         &self,
         info: &Info,
