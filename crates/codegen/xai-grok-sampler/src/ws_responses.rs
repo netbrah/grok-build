@@ -358,8 +358,18 @@ fn normalize_item_for_comparison(item: &Value) -> Value {
     let Some(obj) = item.as_object() else {
         return item.clone();
     };
-    let item_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let explicit_type = obj.get("type").and_then(Value::as_str);
+    let item_type = explicit_type.unwrap_or_else(|| {
+        if obj.contains_key("role") {
+            "message"
+        } else {
+            ""
+        }
+    });
     let mut out = Map::new();
+    if item_type == "message" && explicit_type.is_none() {
+        out.insert("type".to_owned(), Value::String("message".to_owned()));
+    }
     for (key, value) in obj {
         match key.as_str() {
             // Volatile transport-owned metadata ignored across emitted -> replayed items.
@@ -384,6 +394,10 @@ fn normalize_item_for_comparison(item: &Value) -> Value {
 
 fn normalize_message_content(content: &Value) -> Value {
     match content {
+        Value::String(text) => Value::Array(vec![serde_json::json!({
+            "type": "text",
+            "text": text,
+        })]),
         Value::Array(parts) => Value::Array(
             parts
                 .iter()
@@ -394,6 +408,14 @@ fn normalize_message_content(content: &Value) -> Value {
                     let mut normalized = Map::new();
                     for (key, value) in obj {
                         match key.as_str() {
+                            "type"
+                                if matches!(
+                                    value.as_str(),
+                                    Some("input_text" | "output_text" | "text")
+                                ) =>
+                            {
+                                normalized.insert(key.clone(), Value::String("text".to_owned()));
+                            }
                             "annotations" if value.as_array().is_some_and(Vec::is_empty) => {
                                 continue;
                             }
@@ -860,7 +882,7 @@ pub(crate) fn compute_ws_header_digests(
 }
 
 enum ConnectOutcome {
-    Connected(WsStream),
+    Connected(Box<WsStream>),
     Http426,
     Http401(String),
     Http400InputFile(String),
@@ -906,7 +928,7 @@ async fn connect_ws_socket(
 
     match timed {
         Err(_) => ConnectOutcome::TimedOut,
-        Ok(Ok((ws, _resp))) => ConnectOutcome::Connected(ws),
+        Ok(Ok((ws, _resp))) => ConnectOutcome::Connected(Box::new(ws)),
         Ok(Err(WsError::Http(resp))) => {
             let status = resp.status().as_u16();
             let body_text = resp
@@ -1114,7 +1136,7 @@ impl SamplingClient {
         let mut ws = match session.checkout_socket(&key).await {
             Some(existing) => existing,
             None => match connect_ws_socket(&ws_url, &ws_headers, timeout, cancel_token).await {
-                ConnectOutcome::Connected(ws) => ws,
+                ConnectOutcome::Connected(ws) => *ws,
                 ConnectOutcome::Http426 => {
                     session
                         .disable_for_session("http_426_upgrade_required")
@@ -1354,7 +1376,7 @@ impl SamplingClient {
                 )
                 .await
                 {
-                    ConnectOutcome::Connected(ws) => ws,
+                    ConnectOutcome::Connected(ws) => *ws,
                     ConnectOutcome::Http426 => {
                         session
                             .disable_for_session("http_426_upgrade_required")
@@ -1539,7 +1561,7 @@ impl SamplingClient {
                                 )
                                 .await
                                 {
-                                    ConnectOutcome::Connected(fresh) => fresh,
+                                    ConnectOutcome::Connected(fresh) => *fresh,
                                     ConnectOutcome::Http426 => {
                                         session
                                             .disable_for_session("http_426_upgrade_required")
@@ -1874,5 +1896,1665 @@ pub(crate) fn insert_nonempty_header(headers: &mut HeaderMap, name: &'static str
         && let Ok(val) = HeaderValue::from_str(value)
     {
         headers.insert(HeaderName::from_static(name), val);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use xai_grok_sampling_types::{
+        AuthScheme, ConversationItem, ConversationRequest, ModelFamily, WireCapabilities,
+    };
+    use xai_grok_shell_base::provider::{
+        AuthMethod, ModelBinding, ProviderConfig, ProviderSelection, RouteProfile,
+    };
+
+    use crate::config::SamplerConfig;
+    use crate::stream::responses::stream_responses_tracked;
+    use crate::types::RequestId;
+
+    fn sample_envelope() -> Value {
+        serde_json::json!({
+            "model": "gpt-5.4",
+            "instructions": "Be concise",
+            "tools": [{"type": "function", "name": "read_file", "parameters": {"type": "object"}}],
+            "tool_choice": "auto",
+            "parallel_tool_calls": true,
+            "reasoning": {"effort": "medium"},
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+            "service_tier": "default",
+            "prompt_cache_key": "cache-k1",
+            "prompt_cache_options": {"retention": "in_memory"},
+            "text": {"verbosity": "low"},
+            "truncation": "disabled",
+            "max_output_tokens": 2048,
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "metadata": {"k": "v"},
+            "stream_tool_calls": false,
+            "stream": true,
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "sys"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "turn 1"}]}
+            ]
+        })
+    }
+
+    fn completed_event_json(response_id: &str, assistant_text: &str) -> String {
+        serde_json::json!({
+            "type": "response.completed",
+            "sequence_number": 3,
+            "response": {
+                "id": response_id,
+                "object": "response",
+                "created_at": 1_700_000_000,
+                "status": "completed",
+                "model": "gpt-5.4",
+                "output": [{
+                    "type": "message",
+                    "id": format!("msg_{response_id}"),
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": assistant_text,
+                        "annotations": []
+                    }]
+                }],
+                "usage": {
+                    "input_tokens": 10,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens": 5,
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 15
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn completed_empty_warmup_json(response_id: &str) -> String {
+        serde_json::json!({
+            "type": "response.completed",
+            "sequence_number": 1,
+            "response": {
+                "id": response_id,
+                "object": "response",
+                "created_at": 1_700_000_000,
+                "status": "completed",
+                "model": "gpt-5.4",
+                "output": []
+            }
+        })
+        .to_string()
+    }
+
+    fn created_event_json(response_id: &str) -> String {
+        serde_json::json!({
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {
+                "id": response_id,
+                "object": "response",
+                "created_at": 1_700_000_000,
+                "status": "in_progress",
+                "model": "gpt-5.4",
+                "output": []
+            }
+        })
+        .to_string()
+    }
+
+    fn text_delta_event_json(item_id: &str, delta: &str) -> String {
+        serde_json::json!({
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": item_id,
+            "output_index": 0,
+            "content_index": 0,
+            "delta": delta,
+            "logprobs": []
+        })
+        .to_string()
+    }
+
+    fn sse_response_bytes(response_id: &str, text: &str) -> String {
+        let body = format!(
+            "event: response.created\ndata: {}\n\nevent: response.output_text.delta\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+            created_event_json(response_id),
+            text_delta_event_json("msg_http", text),
+            completed_event_json(response_id, text),
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    fn make_loopback_client(
+        base_url: &str,
+        api_key: &str,
+        ws_config: ResponsesWsConfig,
+        extra_headers: indexmap::IndexMap<String, String>,
+        model: &str,
+    ) -> SamplingClient {
+        let cfg = SamplerConfig {
+            base_url: base_url.to_owned(),
+            api_key: Some(api_key.to_owned()),
+            model: model.to_owned(),
+            api_backend: ApiBackend::Responses,
+            auth_scheme: AuthScheme::Bearer,
+            extra_headers,
+            ws_config,
+            context_window: 128_000,
+            ..Default::default()
+        };
+        SamplingClient::new(cfg).expect("build loopback SamplingClient")
+    }
+
+    fn conv_request(model: &str, items: Vec<ConversationItem>) -> ConversationRequest {
+        ConversationRequest {
+            model: Some(model.to_owned()),
+            items,
+            ..Default::default()
+        }
+    }
+
+    async fn collect_stream_text_and_error(
+        client: &SamplingClient,
+        request: ConversationRequest,
+        session: &WsResponsesSession,
+        budget: &mut WsTurnBudget,
+    ) -> std::result::Result<(String, bool), (String, SamplingError, bool)> {
+        let mut d_anchor = None;
+        let output_observed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let (raw, meta, doom) = match client
+            .conversation_stream_responses_with_ws(
+                request,
+                &mut d_anchor,
+                Some(session),
+                Some(budget),
+                Arc::clone(&output_observed),
+                cancel,
+                Duration::from_secs(5),
+            )
+            .await
+        {
+            Ok(parts) => parts,
+            Err(err) => {
+                return Err((
+                    String::new(),
+                    err,
+                    output_observed.load(Ordering::Acquire),
+                ));
+            }
+        };
+        let l2 = stream_responses_tracked(
+            raw,
+            meta,
+            RequestId::from("ws-test"),
+            Duration::from_secs(5),
+            doom,
+            Arc::clone(&output_observed),
+            Default::default(),
+        );
+        tokio::pin!(l2);
+        let mut text = String::new();
+        let mut failed_msg = None;
+        while let Some(ev) = l2.next().await {
+            match ev {
+                crate::events::SamplingEvent::ChannelToken {
+                    channel: crate::events::SamplingChannel::Text,
+                    text: delta,
+                    ..
+                } => text.push_str(&delta),
+                crate::events::SamplingEvent::Completed { response, .. } => {
+                    if text.is_empty() {
+                        for item in response.items {
+                            if let ConversationItem::Assistant(a) = item {
+                                text.push_str(&a.content);
+                            }
+                        }
+                    }
+                    return Ok((text, output_observed.load(Ordering::Acquire)));
+                }
+                crate::events::SamplingEvent::Failed { error, .. } => {
+                    failed_msg = Some(error.message);
+                }
+                _ => {}
+            }
+        }
+        Err((
+            text,
+            SamplingError::EventStreamError(
+                failed_msg.unwrap_or_else(|| "stream ended without completion".to_owned()),
+            ),
+            output_observed.load(Ordering::Acquire),
+        ))
+    }
+
+    #[test]
+    fn non_input_field_mutation_and_unknown_extra_key_force_ws_full() {
+        let base_val = sample_envelope();
+        let prev = WsRequestEnvelope::parse(&base_val).expect("parse base");
+        let prev_resp = WsLastResponse {
+            response_id: "resp_1".to_owned(),
+            emitted_items: vec![serde_json::json!({
+                "type": "message",
+                "id": "msg_srv_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok", "annotations": []}]
+            })],
+            from_warmup: false,
+        };
+
+        // Matching non-input fields + extending input by one user message -> Incremental.
+        let mut next_val = base_val.clone();
+        next_val
+            .get_mut("input")
+            .and_then(Value::as_array_mut)
+            .expect("input array")
+            .extend([
+                serde_json::json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "ok"}]
+                }),
+                serde_json::json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "turn 2"}]
+                }),
+            ]);
+        let next_env = WsRequestEnvelope::parse(&next_val).expect("parse next");
+        let plan = plan_ws_send(&next_env, Some(&prev), Some(&prev_resp));
+        match plan {
+            WsSendPlan::Incremental {
+                previous_response_id,
+                suffix_items,
+            } => {
+                assert_eq!(previous_response_id, "resp_1");
+                assert_eq!(suffix_items.len(), 1);
+            }
+            other => panic!("expected incremental plan, got {other:?}"),
+        }
+
+        // Mutating any single non-input field must force `ws_full`.
+        let mutations: Vec<(&str, Value)> = vec![
+            ("model", serde_json::json!("gpt-5.4-mini")),
+            ("instructions", serde_json::json!("Be verbose")),
+            ("tools", serde_json::json!([])),
+            ("tool_choice", serde_json::json!("none")),
+            ("parallel_tool_calls", serde_json::json!(false)),
+            ("reasoning", serde_json::json!({"effort": "high"})),
+            ("store", serde_json::json!(true)),
+            ("include", serde_json::json!([])),
+            ("service_tier", serde_json::json!("flex")),
+            ("prompt_cache_key", serde_json::json!("cache-k2")),
+            (
+                "prompt_cache_options",
+                serde_json::json!({"retention": "24h"}),
+            ),
+            ("text", serde_json::json!({"verbosity": "high"})),
+            ("truncation", serde_json::json!("auto")),
+            ("max_output_tokens", serde_json::json!(4096)),
+            ("temperature", serde_json::json!(0.8)),
+            ("top_p", serde_json::json!(0.5)),
+            ("metadata", serde_json::json!({"k": "v2"})),
+            ("stream_tool_calls", serde_json::json!(true)),
+        ];
+        for (field, new_val) in mutations {
+            let mut mutated = next_val.clone();
+            mutated
+                .as_object_mut()
+                .expect("object")
+                .insert(field.to_owned(), new_val);
+            let env = WsRequestEnvelope::parse(&mutated).expect("parse mutated");
+            let plan = plan_ws_send(&env, Some(&prev), Some(&prev_resp));
+            assert_eq!(
+                plan,
+                WsSendPlan::Full {
+                    reason: NonIncrementalReason::NonInputFieldChanged(field),
+                },
+                "mutating {field} must force ws_full"
+            );
+            let frame = build_ws_create_frame(&mutated, &plan, None);
+            assert!(
+                frame.get("previous_response_id").is_none(),
+                "ws_full frame must omit previous_response_id for {field}"
+            );
+        }
+
+        // Unknown extra top-level key fails closed to `UnknownExtraField`.
+        let mut with_unknown = next_val.clone();
+        with_unknown
+            .as_object_mut()
+            .expect("object")
+            .insert("unrecognized_future_knob".to_owned(), serde_json::json!(1));
+        let unknown_env = WsRequestEnvelope::parse(&with_unknown).expect("parse unknown");
+        assert_eq!(
+            plan_ws_send(&unknown_env, Some(&prev), Some(&prev_resp)),
+            WsSendPlan::Full {
+                reason: NonIncrementalReason::UnknownExtraField(
+                    "unrecognized_future_knob".to_owned()
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn truncated_or_mutated_prior_input_or_emitted_item_prefix_forces_ws_full() {
+        let base_val = sample_envelope();
+        let prev = WsRequestEnvelope::parse(&base_val).expect("parse base");
+        let prev_resp = WsLastResponse {
+            response_id: "resp_1".to_owned(),
+            emitted_items: vec![serde_json::json!({
+                "type": "function_call",
+                "id": "fc_srv_1",
+                "status": "completed",
+                "call_id": "call_1",
+                "name": "read_file",
+                "arguments": "{\"path\":\"a.rs\"}"
+            })],
+            from_warmup: false,
+        };
+
+        // 1. Truncated input (shorter than previous_input + emitted_items) -> ws_full.
+        let mut truncated = base_val.clone();
+        truncated
+            .get_mut("input")
+            .and_then(Value::as_array_mut)
+            .expect("input")
+            .pop();
+        let trunc_env = WsRequestEnvelope::parse(&truncated).expect("parse truncated");
+        assert_eq!(
+            plan_ws_send(&trunc_env, Some(&prev), Some(&prev_resp)),
+            WsSendPlan::Full {
+                reason: NonIncrementalReason::InputShorterThanExpected {
+                    expected_prefix_len: 3,
+                    actual_len: 1,
+                },
+            }
+        );
+
+        // 2. Mutated prior input text -> ws_full at index 1.
+        let mut mutated_prior = base_val.clone();
+        let items = mutated_prior
+            .get_mut("input")
+            .and_then(Value::as_array_mut)
+            .expect("input");
+        if let Some(second) = items.get_mut(1) {
+            *second = serde_json::json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "turn 1 EDITED"}]
+            });
+        }
+        items.push(serde_json::json!({
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "read_file",
+            "arguments": "{\"path\":\"a.rs\"}"
+        }));
+        let mutated_prior_env = WsRequestEnvelope::parse(&mutated_prior).expect("parse");
+        assert_eq!(
+            plan_ws_send(&mutated_prior_env, Some(&prev), Some(&prev_resp)),
+            WsSendPlan::Full {
+                reason: NonIncrementalReason::InputPrefixMismatch { index: 1 },
+            }
+        );
+
+        // 3. Mutated emitted tool call arguments -> ws_full at index 2.
+        let mut mutated_emitted = base_val.clone();
+        mutated_emitted
+            .get_mut("input")
+            .and_then(Value::as_array_mut)
+            .expect("input")
+            .push(serde_json::json!({
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "read_file",
+                "arguments": "{\"path\":\"b.rs\"}"
+            }));
+        let mutated_emitted_env = WsRequestEnvelope::parse(&mutated_emitted).expect("parse");
+        assert_eq!(
+            plan_ws_send(&mutated_emitted_env, Some(&prev), Some(&prev_resp)),
+            WsSendPlan::Full {
+                reason: NonIncrementalReason::InputPrefixMismatch { index: 2 },
+            }
+        );
+
+        // 4. Empty response_id -> ws_full.
+        let empty_id_resp = WsLastResponse {
+            response_id: String::new(),
+            emitted_items: Vec::new(),
+            from_warmup: false,
+        };
+        assert_eq!(
+            plan_ws_send(&prev, Some(&prev), Some(&empty_id_resp)),
+            WsSendPlan::Full {
+                reason: NonIncrementalReason::EmptyResponseId,
+            }
+        );
+    }
+
+    #[test]
+    fn leased_exec_and_custom_routes_are_rejected_by_admits_responses_ws() {
+        for (selection, url, auth) in [
+            (
+                ProviderSelection {
+                    profile: Some(RouteProfile::ChatGptPlan),
+                    ..Default::default()
+                },
+                "https://api.openai.com/v1",
+                AuthMethod::LeasedCredential,
+            ),
+            (
+                ProviderSelection {
+                    profile: Some(RouteProfile::CopilotPlan),
+                    ..Default::default()
+                },
+                "https://api.githubcopilot.com",
+                AuthMethod::LeasedCredential,
+            ),
+            (
+                ProviderSelection::default(),
+                "https://api.openai.com/v1",
+                AuthMethod::ExecCommand,
+            ),
+            (
+                ProviderSelection {
+                    profile: Some(RouteProfile::Custom),
+                    ..Default::default()
+                },
+                "https://api.openai.com/v1",
+                AuthMethod::ApiKey,
+            ),
+        ] {
+            let provider = ProviderConfig::resolve(
+                &selection,
+                url,
+                Some(ModelFamily::OpenAi),
+                auth,
+                AuthScheme::Bearer,
+            );
+            assert!(
+                !provider.admits_responses_ws(url, auth, ApiBackend::Responses),
+                "admits_responses_ws must reject {selection:?} auth={auth:?}"
+            );
+            let client = SamplingClient::new(SamplerConfig {
+                base_url: url.to_owned(),
+                api_key: Some("k".to_owned()),
+                model: "gpt-5.4".to_owned(),
+                api_backend: ApiBackend::Responses,
+                auth_scheme: AuthScheme::Bearer,
+                route: Some(Arc::new(ModelBinding {
+                    provider,
+                    helper_scope: None,
+                    wire_capabilities: WireCapabilities::default(),
+                    model_family: Some(ModelFamily::OpenAi),
+                    compression: None,
+                    strict_responses_input: false,
+                    normalize_content_types: false,
+                })),
+                ws_config: ResponsesWsConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .expect("client");
+            let session = WsResponsesSession::new();
+            assert!(!client.ws_route_admitted(&session));
+        }
+    }
+
+    #[test]
+    fn sanitize_ws_handshake_headers_strips_xai_and_proxy_headers_on_direct_openai() {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sk-openai"));
+        headers.insert(
+            HeaderName::from_static("x-grok-session-id"),
+            HeaderValue::from_static("sess-1"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-xai-token-auth"),
+            HeaderValue::from_static("secret"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-authenticateresponse"),
+            HeaderValue::from_static("secret"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-openai-internal-codex-responses-lite"),
+            HeaderValue::from_static("true"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-codex-window-id"),
+            HeaderValue::from_static("win-1"),
+        );
+        headers.insert(
+            HeaderName::from_static("copilot-integration-id"),
+            HeaderValue::from_static("copilot-developer-cli"),
+        );
+        headers.insert(
+            HeaderName::from_static("user-agent"),
+            HeaderValue::from_static("grok-test/1.0"),
+        );
+
+        sanitize_ws_handshake_headers(RouteProfile::OpenAiPublicApi, &mut headers);
+
+        assert!(headers.contains_key(AUTHORIZATION));
+        assert!(headers.contains_key("user-agent"));
+        for forbidden in [
+            "x-grok-session-id",
+            "x-xai-token-auth",
+            "x-authenticateresponse",
+            "x-openai-internal-codex-responses-lite",
+            "x-codex-window-id",
+            "copilot-integration-id",
+        ] {
+            assert!(
+                !headers.contains_key(forbidden),
+                "header {forbidden} must be stripped on direct OpenAI WS"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prewarm_generate_false_completes_before_turn1_sends_incremental_delta() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let received_frames = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let ws_connections = Arc::new(AtomicUsize::new(0));
+        let frames_srv = Arc::clone(&received_frames);
+        let conns_srv = Arc::clone(&ws_connections);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            conns_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("accept ws");
+            let mut turn_idx = 0usize;
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(txt) = msg {
+                    let frame: Value = serde_json::from_str(txt.as_str()).expect("json frame");
+                    frames_srv.lock().await.push(frame.clone());
+                    turn_idx += 1;
+                    if frame.get("generate").and_then(Value::as_bool) == Some(false) {
+                        // Delay slightly to prove prewarm awaits `response.completed`.
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        ws.send(Message::Text(Utf8Bytes::from(completed_empty_warmup_json(
+                            "resp_warmup_1",
+                        ))))
+                        .await
+                        .expect("send warmup completed");
+                    } else if turn_idx == 2 {
+                        ws.send(Message::Text(Utf8Bytes::from(created_event_json(
+                            "resp_turn_1",
+                        ))))
+                        .await
+                        .expect("created");
+                        ws.send(Message::Text(Utf8Bytes::from(text_delta_event_json(
+                            "msg_resp_turn_1",
+                            "Hello from Turn 1",
+                        ))))
+                        .await
+                        .expect("delta");
+                        ws.send(Message::Text(Utf8Bytes::from(completed_event_json(
+                            "resp_turn_1",
+                            "Hello from Turn 1",
+                        ))))
+                        .await
+                        .expect("completed");
+                    } else {
+                        ws.send(Message::Text(Utf8Bytes::from(completed_event_json(
+                            "resp_turn_2",
+                            "Hello from Turn 2",
+                        ))))
+                        .await
+                        .expect("completed 2");
+                        break;
+                    }
+                }
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                prewarm_enabled: true,
+                max_ws_creates_per_turn: 2,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+        let mut budget = WsTurnBudget::new(2);
+        let mut d_anchor = None;
+        let cancel = CancellationToken::new();
+
+        // Prewarm with system prefix only.
+        let warmup_req = conv_request(
+            "gpt-5.4",
+            vec![ConversationItem::system("You are a helpful assistant.")],
+        );
+        let outcome = client
+            .prewarm_conversation_responses_ws(
+                warmup_req,
+                &mut d_anchor,
+                &session,
+                &mut budget,
+                &cancel,
+            )
+            .await
+            .expect("prewarm ok");
+        assert_eq!(
+            outcome,
+            PrewarmWsOutcome::Warmed {
+                response_id: "resp_warmup_1".to_owned()
+            }
+        );
+        assert_eq!(budget.ws_creates_used, 1);
+        assert_eq!(
+            session.last_response_id().await.as_deref(),
+            Some("resp_warmup_1")
+        );
+
+        // Turn 1 extends the warmup prefix with a user turn -> incremental delta!
+        let turn1_req = conv_request(
+            "gpt-5.4",
+            vec![
+                ConversationItem::system("You are a helpful assistant."),
+                ConversationItem::user("Hi Turn 1"),
+            ],
+        );
+        let (text1, _) = collect_stream_text_and_error(&client, turn1_req, &session, &mut budget)
+            .await
+            .expect("turn 1 succeeds");
+        assert_eq!(text1, "Hello from Turn 1");
+        assert_eq!(budget.ws_creates_used, 2);
+
+        // Turn 2 extends Turn 1 + emitted assistant message -> incremental delta!
+        let mut budget2 = WsTurnBudget::new(2);
+        let turn2_req = conv_request(
+            "gpt-5.4",
+            vec![
+                ConversationItem::system("You are a helpful assistant."),
+                ConversationItem::user("Hi Turn 1"),
+                ConversationItem::assistant("Hello from Turn 1"),
+                ConversationItem::user("Hi Turn 2"),
+            ],
+        );
+        let (text2, _) = collect_stream_text_and_error(&client, turn2_req, &session, &mut budget2)
+            .await
+            .expect("turn 2 succeeds");
+        assert_eq!(text2, "Hello from Turn 2");
+
+        server.await.expect("server join");
+        assert_eq!(ws_connections.load(Ordering::SeqCst), 1);
+
+        let frames = received_frames.lock().await;
+        assert_eq!(frames.len(), 3);
+        let f0 = frames.first().expect("warmup frame");
+        assert_eq!(f0.get("type").and_then(Value::as_str), Some("response.create"));
+        assert_eq!(f0.get("generate").and_then(Value::as_bool), Some(false));
+        assert!(f0.get("previous_response_id").is_none());
+
+        let f1 = frames.get(1).expect("turn 1 frame");
+        assert_eq!(
+            f1.get("previous_response_id").and_then(Value::as_str),
+            Some("resp_warmup_1")
+        );
+        assert_eq!(
+            f1.get("input").and_then(Value::as_array).map(Vec::len),
+            Some(1),
+            "Turn 1 must send only the 1 new user suffix item"
+        );
+
+        let f2 = frames.get(2).expect("turn 2 frame");
+        assert_eq!(
+            f2.get("previous_response_id").and_then(Value::as_str),
+            Some("resp_turn_1")
+        );
+        assert_eq!(
+            f2.get("input").and_then(Value::as_array).map(Vec::len),
+            Some(1),
+            "Turn 2 must send only the 1 new user suffix item"
+        );
+    }
+
+    #[tokio::test]
+    async fn previous_response_not_found_recovers_before_output_but_never_after_first_delta() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let received_frames = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let ws_connections = Arc::new(AtomicUsize::new(0));
+        let http_requests = Arc::new(AtomicUsize::new(0));
+        let frames_srv = Arc::clone(&received_frames);
+        let conns_srv = Arc::clone(&ws_connections);
+        let http_srv = Arc::clone(&http_requests);
+
+        let server = tokio::spawn(async move {
+            // Serve the single WS connection handling Turns 1, 2 (recovery), and 3 (post-output error).
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut peek = [0u8; 512];
+                let n = stream.peek(&mut peek).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(peek.get(..n).unwrap_or(&[]));
+                if head.to_ascii_lowercase().contains("upgrade: websocket") {
+                    conns_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut ws = tokio_tungstenite::accept_async(stream)
+                        .await
+                        .expect("accept ws");
+                    let mut seq = 0usize;
+                    while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                        let frame: Value = serde_json::from_str(txt.as_str()).expect("json");
+                        frames_srv.lock().await.push(frame);
+                        seq += 1;
+                        match seq {
+                            // Turn 1 succeeds and establishes resp_t1.
+                            1 => {
+                                ws.send(Message::Text(Utf8Bytes::from(completed_event_json(
+                                    "resp_t1", "ok1",
+                                ))))
+                                .await
+                                .expect("t1");
+                            }
+                            // Turn 2 incremental attempt fails BEFORE output with previous_response_not_found.
+                            2 => {
+                                ws.send(Message::Text(Utf8Bytes::from(
+                                    serde_json::json!({
+                                        "type": "error",
+                                        "status": 400,
+                                        "error": {
+                                            "code": "previous_response_not_found",
+                                            "message": "previous response expired"
+                                        }
+                                    })
+                                    .to_string(),
+                                )))
+                                .await
+                                .expect("err pre-output");
+                            }
+                            // Turn 2 full resend on the SAME socket succeeds and establishes resp_t2.
+                            3 => {
+                                ws.send(Message::Text(Utf8Bytes::from(completed_event_json(
+                                    "resp_t2", "recovered2",
+                                ))))
+                                .await
+                                .expect("t2");
+                            }
+                            // Turn 3 emits a delta FIRST, THEN fails with previous_response_not_found!
+                            4 => {
+                                ws.send(Message::Text(Utf8Bytes::from(created_event_json(
+                                    "resp_t3",
+                                ))))
+                                .await
+                                .expect("t3 created");
+                                ws.send(Message::Text(Utf8Bytes::from(text_delta_event_json(
+                                    "msg_t3", "partial-",
+                                ))))
+                                .await
+                                .expect("t3 delta");
+                                ws.send(Message::Text(Utf8Bytes::from(
+                                    serde_json::json!({
+                                        "type": "error",
+                                        "status": 400,
+                                        "error": {
+                                            "code": "previous_response_not_found",
+                                            "message": "late error after delta"
+                                        }
+                                    })
+                                    .to_string(),
+                                )))
+                                .await
+                                .expect("t3 late err");
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                } else {
+                    http_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(sse_response_bytes("resp_http", "should-not-happen").as_bytes())
+                        .await;
+                }
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                max_ws_creates_per_turn: 2,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+
+        // Turn 1
+        let mut b1 = WsTurnBudget::new(2);
+        let (t1, _) = collect_stream_text_and_error(
+            &client,
+            conv_request("gpt-5.4", vec![ConversationItem::user("u1")]),
+            &session,
+            &mut b1,
+        )
+        .await
+        .expect("turn 1");
+        assert_eq!(t1, "ok1");
+
+        // Turn 2: pre-output previous_response_not_found clears continuation and resends full on SAME socket.
+        let mut b2 = WsTurnBudget::new(2);
+        let (t2, _) = collect_stream_text_and_error(
+            &client,
+            conv_request(
+                "gpt-5.4",
+                vec![
+                    ConversationItem::user("u1"),
+                    ConversationItem::assistant("ok1"),
+                    ConversationItem::user("u2"),
+                ],
+            ),
+            &session,
+            &mut b2,
+        )
+        .await
+        .expect("turn 2 recovers via single ws_full resend");
+        assert_eq!(t2, "recovered2");
+        assert_eq!(b2.ws_creates_used, 2);
+
+        // Turn 3: error AFTER first emitted delta MUST surface error with ZERO resend and ZERO HTTP fallback.
+        let mut b3 = WsTurnBudget::new(2);
+        let err_res = collect_stream_text_and_error(
+            &client,
+            conv_request(
+                "gpt-5.4",
+                vec![
+                    ConversationItem::user("u1"),
+                    ConversationItem::assistant("ok1"),
+                    ConversationItem::user("u2"),
+                    ConversationItem::assistant("recovered2"),
+                    ConversationItem::user("u3"),
+                ],
+            ),
+            &session,
+            &mut b3,
+        )
+        .await;
+        let (partial, err, observed) = err_res.expect_err("must fail after partial delta");
+        assert_eq!(partial, "partial-");
+        assert!(observed, "output_observed must be true after partial delta");
+        assert!(
+            err.to_string().contains("late error after delta"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            b3.ws_creates_used, 1,
+            "must NOT resend after output was observed"
+        );
+
+        server.await.expect("server join");
+        assert_eq!(ws_connections.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            http_requests.load(Ordering::SeqCst),
+            0,
+            "must NOT fall back to HTTP after output was observed"
+        );
+
+        let frames = received_frames.lock().await;
+        assert_eq!(frames.len(), 4);
+        assert_eq!(
+            frames
+                .get(1)
+                .and_then(|f| f.get("previous_response_id"))
+                .and_then(Value::as_str),
+            Some("resp_t1")
+        );
+        assert!(
+            frames
+                .get(2)
+                .and_then(|f| f.get("previous_response_id"))
+                .is_none(),
+            "Turn 2 recovery resend must omit previous_response_id"
+        );
+        assert_eq!(
+            frames
+                .get(2)
+                .and_then(|f| f.get("input"))
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(3),
+            "Turn 2 recovery resend must send full input"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_426_upgrade_required_disables_ws_for_session_and_routes_turns_to_http_sse() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let ws_attempts = Arc::new(AtomicUsize::new(0));
+        let http_attempts = Arc::new(AtomicUsize::new(0));
+        let ws_srv = Arc::clone(&ws_attempts);
+        let http_srv = Arc::clone(&http_attempts);
+
+        let server = tokio::spawn(async move {
+            // Expect 1 WS 426 rejection + 2 HTTP SSE requests (Turn 1 fallback + Turn 2 direct HTTP).
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                if req.to_ascii_lowercase().contains("upgrade: websocket") {
+                    ws_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).await.expect("write 426");
+                } else {
+                    let count = http_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let resp = sse_response_bytes(
+                        &format!("resp_http_{count}"),
+                        &format!("http-turn-{count}"),
+                    );
+                    stream.write_all(resp.as_bytes()).await.expect("write sse");
+                }
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+
+        let mut b1 = WsTurnBudget::new(2);
+        let (t1, _) = collect_stream_text_and_error(
+            &client,
+            conv_request("gpt-5.4", vec![ConversationItem::user("u1")]),
+            &session,
+            &mut b1,
+        )
+        .await
+        .expect("turn 1 falls back to HTTP SSE");
+        assert_eq!(t1, "http-turn-1");
+        assert!(matches!(
+            session.fallback_state().await,
+            WsFallbackState::DisabledForSession { .. }
+        ));
+
+        let mut b2 = WsTurnBudget::new(2);
+        let (t2, _) = collect_stream_text_and_error(
+            &client,
+            conv_request("gpt-5.4", vec![ConversationItem::user("u2")]),
+            &session,
+            &mut b2,
+        )
+        .await
+        .expect("turn 2 routes straight to HTTP SSE");
+        assert_eq!(t2, "http-turn-2");
+
+        server.await.expect("server join");
+        assert_eq!(ws_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(http_attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn credential_and_header_changes_invalidate_cached_socket_and_never_leak() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_frames = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let auth_srv = Arc::clone(&seen_auth);
+        let frames_srv = Arc::clone(&seen_frames);
+
+        let server = tokio::spawn(async move {
+            for idx in 1..=2usize {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let auth_cap = Arc::clone(&auth_srv);
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    move |req: &Request, resp: Response| -> std::result::Result<Response, ErrorResponse> {
+                        let auth = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        if let Ok(mut guard) = auth_cap.try_lock() {
+                            guard.push(auth);
+                        }
+                        Ok(resp)
+                    },
+                )
+                .await
+                .expect("accept hdr");
+                if let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let frame: Value = serde_json::from_str(txt.as_str()).expect("json");
+                    frames_srv.lock().await.push(frame);
+                    ws.send(Message::Text(Utf8Bytes::from(completed_event_json(
+                        &format!("resp_c{idx}"),
+                        &format!("ok-{idx}"),
+                    ))))
+                    .await
+                    .expect("send completed");
+                }
+            }
+        });
+
+        let ws_cfg = ResponsesWsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let session = WsResponsesSession::for_loopback_test();
+
+        let client1 = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-cred-A",
+            ws_cfg.clone(),
+            [("x-custom-routing".to_owned(), "v1".to_owned())].into(),
+            "gpt-5.4",
+        );
+        let mut b1 = WsTurnBudget::new(2);
+        let (t1, _) = collect_stream_text_and_error(
+            &client1,
+            conv_request("gpt-5.4", vec![ConversationItem::user("hello")]),
+            &session,
+            &mut b1,
+        )
+        .await
+        .expect("turn 1");
+        assert_eq!(t1, "ok-1");
+
+        // Rotate credential on Turn 2: MUST drop cached socket, open new socket with sk-cred-B,
+        // and omit previous_response_id.
+        let client2 = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-cred-B",
+            ws_cfg,
+            [("x-custom-routing".to_owned(), "v1".to_owned())].into(),
+            "gpt-5.4",
+        );
+        let mut b2 = WsTurnBudget::new(2);
+        let (t2, _) = collect_stream_text_and_error(
+            &client2,
+            conv_request(
+                "gpt-5.4",
+                vec![
+                    ConversationItem::user("hello"),
+                    ConversationItem::assistant("ok-1"),
+                    ConversationItem::user("next"),
+                ],
+            ),
+            &session,
+            &mut b2,
+        )
+        .await
+        .expect("turn 2");
+        assert_eq!(t2, "ok-2");
+
+        server.await.expect("server join");
+        let auths = seen_auth.lock().await;
+        assert_eq!(auths.as_slice(), &["Bearer sk-cred-A", "Bearer sk-cred-B"]);
+        let frames = seen_frames.lock().await;
+        assert_eq!(frames.len(), 2);
+        assert!(
+            frames
+                .get(1)
+                .and_then(|f| f.get("previous_response_id"))
+                .is_none(),
+            "credential change must clear continuation state"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_ws_creates_per_turn_counts_warmup_plus_live_and_rejects_over_budget_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let frames_count = Arc::new(AtomicUsize::new(0));
+        let conns_count = Arc::new(AtomicUsize::new(0));
+        let fc_srv = Arc::clone(&frames_count);
+        let cc_srv = Arc::clone(&conns_count);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            cc_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("accept ws");
+            let mut step = 0usize;
+            while let Some(Ok(Message::Text(_))) = ws.next().await {
+                fc_srv.fetch_add(1, Ordering::SeqCst);
+                step += 1;
+                if step == 1 {
+                    ws.send(Message::Text(Utf8Bytes::from(completed_empty_warmup_json(
+                        "resp_warm",
+                    ))))
+                    .await
+                    .expect("warmup");
+                } else {
+                    // Return connection limit reached on Turn 1 create; client has 0 remaining budget (2/2 used).
+                    ws.send(Message::Text(Utf8Bytes::from(
+                        serde_json::json!({
+                            "type": "error",
+                            "status": 429,
+                            "error": {
+                                "code": "websocket_connection_limit_reached",
+                                "message": "connection limit reached"
+                            }
+                        })
+                        .to_string(),
+                    )))
+                    .await
+                    .expect("limit err");
+                    break;
+                }
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                prewarm_enabled: true,
+                max_ws_creates_per_turn: 2,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+        let mut budget = WsTurnBudget::new(2);
+        let mut d_anchor = None;
+        let cancel = CancellationToken::new();
+
+        let warmup = client
+            .prewarm_conversation_responses_ws(
+                conv_request("gpt-5.4", vec![ConversationItem::system("sys")]),
+                &mut d_anchor,
+                &session,
+                &mut budget,
+                &cancel,
+            )
+            .await
+            .expect("warmup");
+        assert!(matches!(warmup, PrewarmWsOutcome::Warmed { .. }));
+        assert_eq!(budget.ws_creates_used, 1);
+
+        let res = collect_stream_text_and_error(
+            &client,
+            conv_request(
+                "gpt-5.4",
+                vec![
+                    ConversationItem::system("sys"),
+                    ConversationItem::user("hello"),
+                ],
+            ),
+            &session,
+            &mut budget,
+        )
+        .await;
+        let (_text, err, _obs) = res.expect_err("over-budget reconnect must be rejected");
+        assert!(
+            err.to_string().contains("websocket create budget exhausted"),
+            "expected budget exhaustion error, got: {err}"
+        );
+        assert_eq!(budget.ws_creates_used, 2);
+
+        server.await.expect("server join");
+        assert_eq!(conns_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            frames_count.load(Ordering::SeqCst),
+            2,
+            "server must receive only warmup + live create (never an over-budget 3rd create)"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_close_1009_and_max_transport_failures_disable_ws_cleanly_before_output() {
+        // Case A: WS Close 1009 (MessageTooBig) disables WS immediately for the session.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let ws_attempts = Arc::new(AtomicUsize::new(0));
+            let http_attempts = Arc::new(AtomicUsize::new(0));
+            let ws_srv = Arc::clone(&ws_attempts);
+            let http_srv = Arc::clone(&http_attempts);
+
+            let server = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let (mut stream, _) = listener.accept().await.expect("accept");
+                    let mut peek = [0u8; 512];
+                    let n = stream.peek(&mut peek).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(peek.get(..n).unwrap_or(&[]));
+                    if head.to_ascii_lowercase().contains("upgrade: websocket") {
+                        ws_srv.fetch_add(1, Ordering::SeqCst);
+                        let mut ws = tokio_tungstenite::accept_async(stream)
+                            .await
+                            .expect("accept ws");
+                        let _ = ws.next().await;
+                        let _ = ws
+                            .close(Some(CloseFrame {
+                                code: CloseCode::Size,
+                                reason: Utf8Bytes::from_static("message too big"),
+                            }))
+                            .await;
+                    } else {
+                        let count = http_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf).await;
+                        stream
+                            .write_all(
+                                sse_response_bytes(
+                                    &format!("resp_1009_{count}"),
+                                    &format!("http-1009-{count}"),
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .expect("write sse");
+                    }
+                }
+            });
+
+            let client = make_loopback_client(
+                &format!("http://{addr}/v1"),
+                "sk-test",
+                ResponsesWsConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                Default::default(),
+                "gpt-5.4",
+            );
+            let session = WsResponsesSession::for_loopback_test();
+
+            let mut b1 = WsTurnBudget::new(2);
+            let (t1, _) = collect_stream_text_and_error(
+                &client,
+                conv_request("gpt-5.4", vec![ConversationItem::user("big")]),
+                &session,
+                &mut b1,
+            )
+            .await
+            .expect("turn 1 falls back to HTTP SSE after 1009");
+            assert_eq!(t1, "http-1009-1");
+            assert!(matches!(
+                session.fallback_state().await,
+                WsFallbackState::DisabledForSession { .. }
+            ));
+
+            let mut b2 = WsTurnBudget::new(2);
+            let (t2, _) = collect_stream_text_and_error(
+                &client,
+                conv_request("gpt-5.4", vec![ConversationItem::user("next")]),
+                &session,
+                &mut b2,
+            )
+            .await
+            .expect("turn 2 skips WS and goes straight to HTTP SSE");
+            assert_eq!(t2, "http-1009-2");
+
+            server.await.expect("server join");
+            assert_eq!(ws_attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(http_attempts.load(Ordering::SeqCst), 2);
+        }
+
+        // Case B: `max_transport_failures` (default 2) disables WS on 2nd pre-output failure.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let ws_attempts = Arc::new(AtomicUsize::new(0));
+            let http_attempts = Arc::new(AtomicUsize::new(0));
+            let ws_srv = Arc::clone(&ws_attempts);
+            let http_srv = Arc::clone(&http_attempts);
+
+            let server = tokio::spawn(async move {
+                // 2 WS 500 failures + 3 HTTP SSE turns (Turn 1 fallback, Turn 2 fallback, Turn 3 direct).
+                for _ in 0..5 {
+                    let (mut stream, _) = listener.accept().await.expect("accept");
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                    if req.to_ascii_lowercase().contains("upgrade: websocket") {
+                        ws_srv.fetch_add(1, Ordering::SeqCst);
+                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        stream.write_all(resp.as_bytes()).await.expect("write 503");
+                    } else {
+                        let count = http_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        stream
+                            .write_all(
+                                sse_response_bytes(
+                                    &format!("resp_tf_{count}"),
+                                    &format!("http-tf-{count}"),
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .expect("write sse");
+                    }
+                }
+            });
+
+            let client = make_loopback_client(
+                &format!("http://{addr}/v1"),
+                "sk-test",
+                ResponsesWsConfig {
+                    enabled: true,
+                    max_transport_failures: 2,
+                    ..Default::default()
+                },
+                Default::default(),
+                "gpt-5.4",
+            );
+            let session = WsResponsesSession::for_loopback_test();
+
+            for turn in 1..=3usize {
+                let mut budget = WsTurnBudget::new(2);
+                let (txt, _) = collect_stream_text_and_error(
+                    &client,
+                    conv_request("gpt-5.4", vec![ConversationItem::user(format!("t{turn}"))]),
+                    &session,
+                    &mut budget,
+                )
+                .await
+                .expect("turn succeeds via HTTP SSE");
+                assert_eq!(txt, format!("http-tf-{turn}"));
+                if turn == 1 {
+                    assert!(session.is_active().await, "1 failure < max(2) stays active");
+                } else {
+                    assert!(
+                        !session.is_active().await,
+                        "2nd failure engages DisabledForSession"
+                    );
+                }
+            }
+
+            server.await.expect("server join");
+            assert_eq!(ws_attempts.load(Ordering::SeqCst), 2);
+            assert_eq!(http_attempts.load(Ordering::SeqCst), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_connect_wait_timeout_falls_back_cleanly_to_http_sse() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let http_attempts = Arc::new(AtomicUsize::new(0));
+        let http_srv = Arc::clone(&http_attempts);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                if req.to_ascii_lowercase().contains("upgrade: websocket") {
+                    // Stall WS handshake beyond `turn_connect_wait_ms` (60ms).
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        let _ = stream.shutdown().await;
+                    });
+                } else {
+                    http_srv.fetch_add(1, Ordering::SeqCst);
+                    stream
+                        .write_all(sse_response_bytes("resp_timeout_http", "fast-http").as_bytes())
+                        .await
+                        .expect("write sse");
+                }
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                turn_connect_wait_ms: 60,
+                connect_timeout_ms: 5_000,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+        let mut budget = WsTurnBudget::new(2);
+
+        let (txt, _) = collect_stream_text_and_error(
+            &client,
+            conv_request("gpt-5.4", vec![ConversationItem::user("hi")]),
+            &session,
+            &mut budget,
+        )
+        .await
+        .expect("turn 1 falls back cleanly to HTTP SSE on connect wait timeout");
+        assert_eq!(txt, "fast-http");
+        assert!(
+            session.is_active().await,
+            "single Turn 1 connect wait timeout falls back for that turn without disabling session"
+        );
+
+        server.await.expect("server join");
+        assert_eq!(http_attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn websocket_connection_limit_reached_reconnects_fresh_socket_when_budget_allows() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let conns = Arc::new(AtomicUsize::new(0));
+        let conns_srv = Arc::clone(&conns);
+
+        let server = tokio::spawn(async move {
+            // Socket 1 returns websocket_connection_limit_reached before output.
+            let (s1, _) = listener.accept().await.expect("accept 1");
+            conns_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws1 = tokio_tungstenite::accept_async(s1).await.expect("ws1");
+            if let Some(Ok(Message::Text(_))) = ws1.next().await {
+                ws1.send(Message::Text(Utf8Bytes::from(
+                    serde_json::json!({
+                        "type": "error",
+                        "status": 429,
+                        "error": {
+                            "code": "websocket_connection_limit_reached",
+                            "message": "connection limit reached"
+                        }
+                    })
+                    .to_string(),
+                )))
+                .await
+                .expect("send limit err");
+            }
+
+            // Socket 2 accepts fresh reconnect and completes cleanly.
+            let (s2, _) = listener.accept().await.expect("accept 2");
+            conns_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws2 = tokio_tungstenite::accept_async(s2).await.expect("ws2");
+            if let Some(Ok(Message::Text(txt))) = ws2.next().await {
+                let frame: Value = serde_json::from_str(txt.as_str()).expect("json");
+                assert!(frame.get("previous_response_id").is_none());
+                ws2.send(Message::Text(Utf8Bytes::from(completed_event_json(
+                    "resp_reconnected",
+                    "reconnected-ok",
+                ))))
+                .await
+                .expect("send ok");
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                max_ws_creates_per_turn: 2,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+        let mut budget = WsTurnBudget::new(2);
+
+        let (txt, _) = collect_stream_text_and_error(
+            &client,
+            conv_request("gpt-5.4", vec![ConversationItem::user("hi")]),
+            &session,
+            &mut budget,
+        )
+        .await
+        .expect("fresh reconnect succeeds");
+        assert_eq!(txt, "reconnected-ok");
+        assert_eq!(budget.ws_creates_used, 2);
+
+        server.await.expect("server join");
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn prewarm_http_426_engages_disabled_for_session_and_returns_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp =
+                "HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).await.expect("write 426");
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                prewarm_enabled: true,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+        let mut budget = WsTurnBudget::new(2);
+        let mut d_anchor = None;
+        let cancel = CancellationToken::new();
+
+        let outcome = client
+            .prewarm_conversation_responses_ws(
+                conv_request("gpt-5.4", vec![ConversationItem::system("sys")]),
+                &mut d_anchor,
+                &session,
+                &mut budget,
+                &cancel,
+            )
+            .await
+            .expect("prewarm returns FallbackToHttp");
+        assert_eq!(
+            outcome,
+            PrewarmWsOutcome::FallbackToHttp {
+                reason: "http_426_upgrade_required".to_owned(),
+            }
+        );
+        assert!(matches!(
+            session.fallback_state().await,
+            WsFallbackState::DisabledForSession { .. }
+        ));
+        server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn pinned_input_file_http_400_reconnects_fresh_socket_and_resends_full() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let conns = Arc::new(AtomicUsize::new(0));
+        let conns_srv = Arc::clone(&conns);
+
+        let server = tokio::spawn(async move {
+            let (s1, _) = listener.accept().await.expect("accept 1");
+            conns_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws1 = tokio_tungstenite::accept_async(s1).await.expect("ws1");
+            if let Some(Ok(Message::Text(_))) = ws1.next().await {
+                ws1.send(Message::Text(Utf8Bytes::from(
+                    serde_json::json!({
+                        "type": "error",
+                        "status": 400,
+                        "error": {
+                            "code": "invalid_input_file",
+                            "message": "pinned input_file requires a fresh websocket connection"
+                        }
+                    })
+                    .to_string(),
+                )))
+                .await
+                .expect("send input_file 400");
+            }
+
+            let (s2, _) = listener.accept().await.expect("accept 2");
+            conns_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws2 = tokio_tungstenite::accept_async(s2).await.expect("ws2");
+            if let Some(Ok(Message::Text(txt))) = ws2.next().await {
+                let frame: Value = serde_json::from_str(txt.as_str()).expect("json");
+                assert!(frame.get("previous_response_id").is_none());
+                ws2.send(Message::Text(Utf8Bytes::from(completed_event_json(
+                    "resp_file_ok",
+                    "file-reconnected-ok",
+                ))))
+                .await
+                .expect("send ok");
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                max_ws_creates_per_turn: 2,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+        let mut budget = WsTurnBudget::new(2);
+
+        let (txt, _) = collect_stream_text_and_error(
+            &client,
+            conv_request("gpt-5.4", vec![ConversationItem::user("attach")]),
+            &session,
+            &mut budget,
+        )
+        .await
+        .expect("fresh reconnect recovers from pinned input_file 400");
+        assert_eq!(txt, "file-reconnected-ok");
+        assert_eq!(budget.ws_creates_used, 2);
+
+        server.await.expect("server join");
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
     }
 }
