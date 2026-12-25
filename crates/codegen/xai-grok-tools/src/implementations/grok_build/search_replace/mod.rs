@@ -1980,22 +1980,17 @@ neutTest_set);
     /// diagnostic logic, not which tools the host happens to have.
     fn test_tools() -> crate::util::query_tools::QueryTools {
         crate::util::query_tools::QueryTools {
-            jq: Some("jq"),
             python: Some("python3"),
             sed: Some("sed"),
-            cut: Some("cut"),
         }
     }
-    /// The terminal fallback names only installed script tools (mirrors the
-    /// `use_tool` MCP-dump steer; never suggest a tool that isn't there).
+    /// The terminal fallback names only installed script tools.
     #[test]
     fn confusable_hint_names_only_installed_script_tools() {
         let file = "She said \u{201C}hello\u{201D}\n";
         let tools = crate::util::query_tools::QueryTools {
-            jq: None,
             python: None,
             sed: Some("sed"),
-            cut: None,
         };
         let hint = build_confusable_hint(
             file,

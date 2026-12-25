@@ -95,7 +95,7 @@ impl xai_tool_runtime::Tool for MonitorTool {
             .map_err(|e| xai_tool_runtime::ToolError::invalid_arguments(e.to_string()))?;
 
         let resolved_timeout = input.resolved_timeout_ms();
-        let description = input.description;
+        let description = crate::util::spill::scrub(&input.description);
 
         let (terminal, notification_handle, cwd, session_folder, owner_session_id) = {
             let res = resources.lock().await;
@@ -123,32 +123,36 @@ impl xai_tool_runtime::Tool for MonitorTool {
         // Output file lives in the session folder alongside bash terminal logs.
         let output_file = session_folder
             .join("terminal")
-            .join(format!("monitor-{}.log", ctx.call_id.as_str()));
+            .join(format!("monitor-{}.log", uuid::Uuid::now_v7()));
         let bg_handle = terminal
-            .run_background(crate::computer::types::TerminalRunRequest {
-                workspace_permit: ctx.get::<crate::contract::WorkspacePermit>(),
-                command: input.command.clone(),
-                working_directory: cwd.clone(),
-                env: std::collections::HashMap::from([(
-                    "PYTHONUNBUFFERED".to_string(),
-                    "1".to_string(),
-                )]),
-                timeout: if resolved_timeout == 0 {
-                    Duration::from_secs(86400 * 365) // long-running (until kill or session end)
-                } else {
-                    Duration::from_millis(resolved_timeout)
+            .run_background_with_spill(
+                crate::computer::types::TerminalRunRequest {
+                    workspace_permit: ctx.get::<crate::contract::WorkspacePermit>(),
+                    command: input.command.clone(),
+                    working_directory: cwd.clone(),
+                    env: std::collections::HashMap::from([(
+                        "PYTHONUNBUFFERED".to_string(),
+                        "1".to_string(),
+                    )]),
+                    timeout: if resolved_timeout == 0 {
+                        Duration::from_secs(86400 * 365) // long-running (until kill or session end)
+                    } else {
+                        Duration::from_millis(resolved_timeout)
+                    },
+                    output_byte_limit: 10 * 1024 * 1024,
+                    output_file,
+                    notification_handle: notification_handle.clone(),
+                    tool_call_id: ctx.call_id.as_str().to_owned(),
+                    display_command: Some(format!("[monitor] {description}")),
+                    auto_background_on_timeout: false,
+                    foreground_block_budget: None,
+                    kind: crate::computer::types::TaskKind::Monitor,
+                    owner_session_id,
+                    description: Some(description.clone()).filter(|d| !d.trim().is_empty()),
                 },
-                output_byte_limit: 10 * 1024 * 1024,
-                output_file,
-                notification_handle: notification_handle.clone(),
-                tool_call_id: ctx.call_id.as_str().to_owned(),
-                display_command: Some(format!("[monitor] {description}")),
-                auto_background_on_timeout: false,
-                foreground_block_budget: None,
-                kind: crate::computer::types::TaskKind::Monitor,
-                owner_session_id,
-                description: Some(description.clone()).filter(|d| !d.trim().is_empty()),
-            })
+                ctx.get::<crate::util::spill::SpillContext>()
+                    .map(|s| s.detached()),
+            )
             .await
             .map_err(|e| xai_tool_runtime::ToolError::custom("process_manager", e.to_string()))?;
 
@@ -163,7 +167,7 @@ impl xai_tool_runtime::Tool for MonitorTool {
                 // Send the real monitor command (so the block viewer shows the actual script). The human-readable description travels
                 // in `monitor_description` so the pager can render a "Monitor" tag instead of bash-highlighting a "[monitor] …"
                 // pseudo-command.
-                command: input.command.clone(),
+                command: crate::util::spill::scrub(&input.command),
                 output: Vec::new(),
                 total_bytes: 0,
                 truncated: false,

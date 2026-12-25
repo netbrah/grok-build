@@ -41,4 +41,12 @@ pub struct TerminalRunResult {
 #[async_trait::async_trait]
 pub trait AsyncTerminalRunner: Send + Sync {
     async fn run(&self, request: TerminalRunRequest) -> Result<TerminalRunResult, TerminalError>;
+
+    async fn run_with_spill(
+        &self,
+        request: TerminalRunRequest,
+        _spill: Option<xai_grok_tools::util::spill::SpillContext>,
+    ) -> Result<TerminalRunResult, TerminalError> {
+        self.run(request).await
+    }
 }

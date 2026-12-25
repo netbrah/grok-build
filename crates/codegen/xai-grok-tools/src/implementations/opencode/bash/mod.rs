@@ -390,9 +390,13 @@ impl xai_tool_runtime::Tool for BashTool {
         let timeout = Self::effective_timeout(input.timeout);
 
         // --- Build output file path ---
+        let spill = ctx
+            .get::<crate::util::spill::SpillContext>()
+            .as_deref()
+            .cloned();
         let output_file = session_folder
             .join("terminal")
-            .join(format!("{}.log", tool_call_id));
+            .join(format!("{}.log", uuid::Uuid::now_v7()));
 
         // --- Foreground execution ---
         let request = TerminalRunRequest {
@@ -414,14 +418,14 @@ impl xai_tool_runtime::Tool for BashTool {
             description: None,
         };
 
-        let result = match backend.run(request).await {
+        let result = match backend.run_with_spill(request, spill).await {
             Ok(r) => r,
             Err(e) => {
                 notification_handle.send_failed(BashExecutionFailed {
                     tool_call_id: tool_call_id.clone(),
-                    command: input.command.clone(),
+                    command: crate::util::spill::scrub(&input.command),
                     cwd: cwd.clone(),
-                    error: e.to_string(),
+                    error: crate::util::spill::scrub(&e.to_string()),
                 });
                 return Err(xai_tool_runtime::ToolError::execution(
                     xai_tool_protocol::ToolId::new("run_terminal_command").expect("valid"),
@@ -433,7 +437,7 @@ impl xai_tool_runtime::Tool for BashTool {
         // --- Send completion notification ---
         let base = BashNotificationBase {
             tool_call_id: tool_call_id.clone(),
-            command: input.command.clone(),
+            command: crate::util::spill::scrub(&input.command),
             output: result.combined_output.as_bytes().to_vec(),
             total_bytes: result.total_bytes,
             truncated: result.truncated,
@@ -464,7 +468,7 @@ impl xai_tool_runtime::Tool for BashTool {
             timed_out: result.timed_out,
             description: Some(input.description),
             current_dir: cwd.to_string_lossy().to_string(),
-            output_file: output_file.to_string_lossy().to_string(),
+            output_file: result.output_file.to_string_lossy().to_string(),
             total_bytes: result.total_bytes,
             output_delta: None,
             was_bare_echo: false,
@@ -852,7 +856,7 @@ mod tests {
 
         match result {
             BashToolOutput::Bash(bash) => {
-                assert_eq!(bash.output_file, "/sessions/abc/terminal/my-call-42.log");
+                assert_eq!(bash.output_file, "/tmp/test.log");
             }
             BashToolOutput::BackgroundTaskStarted(_) => panic!("Expected foreground output"),
         }

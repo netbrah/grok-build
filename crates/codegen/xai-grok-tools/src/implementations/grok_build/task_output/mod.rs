@@ -16,11 +16,12 @@ use crate::implementations::grok_build::task::backend::SubagentBackendResource;
 use crate::implementations::grok_build::task::types::{SubagentSnapshot, SubagentSnapshotStatus};
 use crate::implementations::grok_build_concise::BashConciseTool;
 use crate::implementations::opencode::OpenCodeBashTool;
-use crate::implementations::task_output::tool::snapshot_to_result;
+use crate::implementations::task_output::tool::snapshot_with_spill;
 use crate::types::requirements::{Expr, ToolParamsRequirement, ToolRequirement};
 use crate::types::resources::{SharedResources, Terminal, TruncationCfg};
 use crate::types::template_renderer::TemplateRenderer;
 use crate::types::tool::{ToolKind, ToolNamespace};
+use crate::util::spill::SpillContext;
 use xai_tool_types::{
     MultiTaskOutputResult, TaskOutputOutput, TaskOutputResult, TaskOutputToolInput,
 };
@@ -232,7 +233,9 @@ impl TaskOutputTool {
             terminal.get_task(task_id).await
         };
 
-        if let Some(snapshot) = snapshot {
+        if let Some(snapshot) = snapshot.filter(|s| {
+            crate::reminders::task_completion::task_owned_by_session(s, my_owner.as_deref())
+        }) {
             let read_file_name;
             {
                 let res = resources.lock().await;
@@ -246,7 +249,13 @@ impl TaskOutputTool {
                 resolved_max_output_bytes(&res, "get_command_or_subagent_output", output_byte_limit)
             };
             return Ok(TaskOutputOutput::Result(apply_running_wait_hint(
-                snapshot_to_result(snapshot, &read_file_name, max_output_bytes),
+                snapshot_with_spill(
+                    snapshot,
+                    &read_file_name,
+                    max_output_bytes,
+                    ctx.get::<SpillContext>().as_deref(),
+                )
+                .await,
                 wait_hint,
                 WaitSubject::Task,
             )));
@@ -309,6 +318,7 @@ impl TaskOutputTool {
         timeout_ms: Option<u64>,
         resources: SharedResources,
         tool_name_for_truncation: &str,
+        spill: Option<&SpillContext>,
     ) -> Result<TaskOutputOutput, xai_tool_runtime::ToolError> {
         Self::run_multi_tasks_limited(
             task_ids,
@@ -316,6 +326,7 @@ impl TaskOutputTool {
             resources,
             tool_name_for_truncation,
             None,
+            spill,
         )
         .await
     }
@@ -326,12 +337,13 @@ impl TaskOutputTool {
         resources: SharedResources,
         tool_name_for_truncation: &str,
         output_byte_limit: Option<usize>,
+        spill: Option<&SpillContext>,
     ) -> Result<TaskOutputOutput, xai_tool_runtime::ToolError> {
         let waits = xai_tool_types::task_output_waits(timeout_ms);
         let requested = requested_wait_timeout(timeout_ms);
         let timeout = capped_wait_timeout(timeout_ms, max_wait_block());
 
-        let (terminal, backend, read_file_name, max_output_bytes) = {
+        let (terminal, backend, read_file_name, max_output_bytes, owner) = {
             let res = resources.lock().await;
             let terminal = res.require::<Terminal>()?.0.clone();
             let backend = res.get::<SubagentBackendResource>().cloned();
@@ -340,7 +352,14 @@ impl TaskOutputTool {
                 .render("${{ tools.by_kind.read }}")
                 .map_err(|e| xai_tool_runtime::ToolError::invalid_arguments(e.to_string()))?;
             let mob = resolved_max_output_bytes(&res, tool_name_for_truncation, output_byte_limit);
-            (terminal, backend, rfn, mob)
+            let owner = res
+                .get::<crate::types::resources::OwnerSessionId>()
+                .map(|o| o.0.clone());
+            (terminal, backend, rfn, mob, owner)
+        };
+        let scope = TaskReadScope {
+            owner: owner.as_deref(),
+            spill,
         };
 
         let initial = resolve_tasks(
@@ -350,6 +369,7 @@ impl TaskOutputTool {
             &read_file_name,
             max_output_bytes,
             WaitHint::NotRequested,
+            scope,
         )
         .await;
 
@@ -373,6 +393,7 @@ impl TaskOutputTool {
                 &read_file_name,
                 max_output_bytes,
                 wait_hint,
+                scope,
             )
             .await
             .results
@@ -419,6 +440,12 @@ pub(crate) struct ResolveResult {
     pub(crate) pending_subagent_ids: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TaskReadScope<'a> {
+    owner: Option<&'a str>,
+    spill: Option<&'a SpillContext>,
+}
+
 pub(crate) async fn resolve_tasks(
     task_ids: &[String],
     terminal: &std::sync::Arc<dyn crate::computer::types::TerminalBackend>,
@@ -426,16 +453,19 @@ pub(crate) async fn resolve_tasks(
     read_file_name: &str,
     max_output_bytes: usize,
     wait_hint: WaitHint,
+    scope: TaskReadScope<'_>,
 ) -> ResolveResult {
     let mut results = Vec::with_capacity(task_ids.len());
     let mut pending_bash_ids = Vec::new();
     let mut pending_subagent_ids = Vec::new();
 
     for id in task_ids {
-        if let Some(snap) = terminal.get_task(id).await {
+        if let Some(snap) = terminal.get_task(id).await
+            && crate::reminders::task_completion::task_owned_by_session(&snap, scope.owner)
+        {
             let is_pending = !snap.completed;
             results.push(apply_running_wait_hint(
-                snapshot_to_result(snap, read_file_name, max_output_bytes),
+                snapshot_with_spill(snap, read_file_name, max_output_bytes, scope.spill).await,
                 wait_hint,
                 WaitSubject::Task,
             ));
@@ -969,6 +999,7 @@ impl TaskOutputTool {
             resources,
             "get_command_or_subagent_output",
             output_byte_limit,
+            ctx.get::<SpillContext>().as_deref(),
         )
         .await
     }
@@ -1963,6 +1994,7 @@ mod tests {
             Some(600_000),
             resources.into_shared(),
             "get_command_or_subagent_output",
+            None,
         )
         .await
         .unwrap();
@@ -1996,6 +2028,7 @@ mod tests {
             Some(200),
             resources.into_shared(),
             "get_command_or_subagent_output",
+            None,
         )
         .await
         .unwrap();
@@ -2840,6 +2873,7 @@ mod tests {
             Some(600_000),
             shared,
             "get_command_or_subagent_output",
+            None,
         )
         .await
         .unwrap();

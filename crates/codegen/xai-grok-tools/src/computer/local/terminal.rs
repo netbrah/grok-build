@@ -22,6 +22,8 @@ use crate::computer::types::{
     TerminalBackend, TerminalRunRequest, TerminalRunResult,
 };
 use crate::notification::types::{BashNotificationBase, BashOutputChunk, ToolNotificationHandle};
+use crate::util::spill::{SpillContext, scrub};
+use crate::util::spill::{TerminalCapture as Capture, TerminalPipes as Pipes};
 use crate::util::truncate::FRONT_BACK_TRUNCATION_MARKER;
 
 use super::SearchShadowConfig;
@@ -189,17 +191,19 @@ enum TerminalCommand {
     /// A detached post-exit drain finished; complete the task with its output.
     DrainedOutput {
         task_id: String,
-        output: Vec<u8>,
+        output: Pipes,
         status: ExitStatus,
     },
 
     Run {
         request: TerminalRunRequest,
+        spill: Option<SpillContext>,
         reply: oneshot::Sender<Result<TerminalRunResult, ComputerError>>,
     },
 
     RunBackground {
         request: TerminalRunRequest,
+        spill: Option<SpillContext>,
         reply: oneshot::Sender<Result<BackgroundHandle, ComputerError>>,
     },
 
@@ -310,6 +314,7 @@ struct ProcessState {
     /// Unix: dropped to `None` at reap — kept through the completed-task TTL,
     /// `kill_all` could `killpg` a recycled pid. Windows JobObjects have no such hazard.
     process_group: Option<std::sync::Arc<crate::util::ProcessGroup>>,
+    capture: Capture,
     /// Tail of the output; the front is frozen in `front_buffer` once truncation fires.
     output_buffer: Vec<u8>,
     /// First half of the char budget, frozen at first truncation.
@@ -360,9 +365,27 @@ struct ProcessState {
 }
 
 impl ProcessState {
+    fn output_location(&self) -> PathBuf {
+        if self.capture.preview.is_some() {
+            return self
+                .capture
+                .spill
+                .as_ref()
+                .and_then(SpillContext::captured)
+                .and_then(|captured| captured.reference)
+                .map(PathBuf::from)
+                .unwrap_or_default();
+        }
+        self.output_file.clone()
+    }
+
     fn to_result(&self) -> TerminalRunResult {
         TerminalRunResult {
-            combined_output: self.ring_output(),
+            combined_output: self
+                .capture
+                .preview
+                .clone()
+                .unwrap_or_else(|| self.ring_output()),
             exit_code: self.lifecycle.exit_status().and_then(|s| s.exit_code),
             truncated: self.truncated,
             signal: match self.bg_status {
@@ -374,7 +397,7 @@ impl ProcessState {
                 .exit_status()
                 .map(|s| s.signal.as_deref() == Some("timeout"))
                 .unwrap_or(false),
-            output_file: self.output_file.clone(),
+            output_file: self.output_location(),
             total_bytes: self.total_bytes,
             pid: self.child.id(),
         }
@@ -414,7 +437,44 @@ impl ProcessState {
         self.truncated = true;
     }
 
+    async fn collect(&mut self, pipes: Pipes, finish: bool) {
+        self.total_bytes = self
+            .total_bytes
+            .saturating_add(pipes.stdout.len())
+            .saturating_add(pipes.stderr.len());
+        let clean = self.capture.push(
+            pipes,
+            finish,
+            self.kind == crate::computer::types::TaskKind::Monitor,
+        );
+        if !clean.is_empty() {
+            self.output_buffer.extend_from_slice(clean.as_bytes());
+            if let Some(file) = self.file_handle.as_mut() {
+                let _ = file.write_all(clean.as_bytes()).await;
+                let _ = file.flush().await;
+            }
+            self.maybe_truncate();
+        }
+    }
+
     async fn flush_and_truncate_output_file(&mut self) {
+        self.collect(Pipes::default(), true).await;
+        let budget = if self.bg_status.is_backgrounded() {
+            self.output_byte_limit
+                .min(crate::reminders::task_completion::MAX_INLINE_COMPLETION_BYTES)
+        } else {
+            self.output_byte_limit
+        };
+        let ring = self.ring_output();
+        self.capture.finish(budget, &ring).await;
+        self.truncated |= self.capture.incomplete
+            || self
+                .capture
+                .spill
+                .as_ref()
+                .and_then(SpillContext::captured)
+                .is_some_and(|c| c.bytes > budget);
+
         if let Some(ref mut file) = self.file_handle {
             let _ = file.flush().await;
             if self.total_bytes as u64 > MAX_RETAINED_OUTPUT_FILE_BYTES {
@@ -456,7 +516,9 @@ impl ProcessState {
 
     async fn to_task_snapshot(&self, task_id: &str) -> TaskSnapshot {
         let swept = matches!(self.lifecycle, Lifecycle::Swept { .. });
-        let (output, short_of_full_log) = if swept && !self.output_file.as_os_str().is_empty() {
+        let (output, short_of_full_log) = if let Some(preview) = &self.capture.preview {
+            (preview.clone(), false)
+        } else if swept && !self.output_file.as_os_str().is_empty() {
             task_log::read_prefix(&self.output_file, task_log::MAX_SNAPSHOT_BYTES).await
         } else {
             (self.ring_output(), false)
@@ -477,7 +539,7 @@ impl ProcessState {
                 None
             },
             output,
-            output_file: self.output_file.clone(),
+            output_file: self.output_location(),
             truncated: self.truncated || short_of_full_log,
             output_total_bytes: self.total_bytes,
             exit_code: self.lifecycle.exit_status().and_then(|s| s.exit_code),
@@ -510,7 +572,7 @@ impl ProcessState {
                 None
             },
             output: String::new(),
-            output_file: self.output_file.clone(),
+            output_file: self.output_location(),
             truncated: false,
             output_total_bytes: 0,
             exit_code: self.lifecycle.exit_status().and_then(|s| s.exit_code),
@@ -527,14 +589,16 @@ impl ProcessState {
     }
 
     fn ring_output(&self) -> String {
-        match self.front_buffer.as_ref() {
+        let mut output = match self.front_buffer.as_ref() {
             Some(front) => format!(
                 "{}{FRONT_BACK_TRUNCATION_MARKER}{}",
                 String::from_utf8_lossy(front).trim_end(),
                 String::from_utf8_lossy(&self.output_buffer).trim_start()
             ),
             None => String::from_utf8_lossy(&self.output_buffer).into_owned(),
-        }
+        };
+        output.push_str(&self.capture.live_preview());
+        output
     }
 }
 
@@ -1014,14 +1078,7 @@ impl LocalTerminalActor {
                 let Some(process) = self.processes.get_mut(&task_id) else {
                     return;
                 };
-                if !output.is_empty() {
-                    process.output_buffer.extend_from_slice(&output);
-                    process.total_bytes += output.len();
-                    if let Some(ref mut file) = process.file_handle {
-                        let _ = file.write_all(&output).await;
-                    }
-                    process.maybe_truncate();
-                }
+                process.collect(output, false).await;
                 process.draining = false;
                 // An exit recorded first (kill, timeout sweep) wins: keep its
                 // status and the reply its waiters already got.
@@ -1047,11 +1104,19 @@ impl LocalTerminalActor {
                     self.evict_if_foreground(&task_id);
                 }
             }
-            TerminalCommand::Run { request, reply } if !reply.is_closed() => {
-                self.handle_run(request, reply).await;
+            TerminalCommand::Run {
+                request,
+                spill,
+                reply,
+            } if !reply.is_closed() => {
+                self.handle_run(request, spill, reply).await;
             }
-            TerminalCommand::RunBackground { request, reply } if !reply.is_closed() => {
-                self.handle_run_background(request, reply).await;
+            TerminalCommand::RunBackground {
+                request,
+                spill,
+                reply,
+            } if !reply.is_closed() => {
+                self.handle_run_background(request, spill, reply).await;
             }
             TerminalCommand::Run { .. } | TerminalCommand::RunBackground { .. } => {}
             TerminalCommand::GetTask { task_id, reply } => {
@@ -1193,6 +1258,7 @@ impl LocalTerminalActor {
     async fn handle_run(
         &mut self,
         request: TerminalRunRequest,
+        spill: Option<SpillContext>,
         reply: oneshot::Sender<Result<TerminalRunResult, ComputerError>>,
     ) {
         // Foreground callers never see this id; the reply goes back on the oneshot.
@@ -1240,6 +1306,7 @@ impl LocalTerminalActor {
             child,
             workspace_permit: request.workspace_permit,
             process_group: Some(self.enroll_spawned(process_group)),
+            capture: Capture::new(spill),
             output_buffer: Vec::new(),
             front_buffer: None,
             truncated: false,
@@ -1258,8 +1325,8 @@ impl LocalTerminalActor {
             start_time: Instant::now(),
             output_file: request.output_file,
             file_handle,
-            command: request.command.clone(),
-            display_command: request.display_command.clone(),
+            command: scrub(&request.command),
+            display_command: request.display_command.as_deref().map(scrub),
             cwd: request.working_directory.display().to_string(),
             start_wall_time: std::time::SystemTime::now(),
             end_wall_time: None,
@@ -1272,7 +1339,11 @@ impl LocalTerminalActor {
             kill_result_delivered: false,
             state_dump_handle,
             owner_session_id: request.owner_session_id.clone(),
-            description: request.description.filter(|d| !d.trim().is_empty()),
+            description: request
+                .description
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .map(scrub),
         };
 
         // Initial empty notification so the TUI shows the execution timer
@@ -1282,7 +1353,7 @@ impl LocalTerminalActor {
             .send_output_chunk(BashOutputChunk {
                 base: BashNotificationBase {
                     tool_call_id: request.tool_call_id.clone(),
-                    command: request.command.clone(),
+                    command: scrub(&request.command),
                     output: Vec::new(),
                     total_bytes: 0,
                     truncated: false,
@@ -1346,6 +1417,7 @@ impl LocalTerminalActor {
     async fn handle_run_background(
         &mut self,
         request: TerminalRunRequest,
+        spill: Option<SpillContext>,
         reply: oneshot::Sender<Result<BackgroundHandle, ComputerError>>,
     ) {
         // Background commands fork the current shell state but don't update it on exit.
@@ -1393,6 +1465,7 @@ impl LocalTerminalActor {
             child,
             workspace_permit: request.workspace_permit,
             process_group: Some(self.enroll_spawned(process_group)),
+            capture: Capture::new(spill),
             output_buffer: Vec::new(),
             front_buffer: None,
             truncated: false,
@@ -1412,8 +1485,8 @@ impl LocalTerminalActor {
             start_time: Instant::now(),
             output_file: request.output_file.clone(),
             file_handle,
-            command: request.command.clone(),
-            display_command: request.display_command.clone(),
+            command: scrub(&request.command),
+            display_command: request.display_command.as_deref().map(scrub),
             cwd: request.working_directory.display().to_string(),
             start_wall_time: std::time::SystemTime::now(),
             end_wall_time: None,
@@ -1433,7 +1506,11 @@ impl LocalTerminalActor {
                 None
             },
             owner_session_id: request.owner_session_id.clone(),
-            description: request.description.filter(|d| !d.trim().is_empty()),
+            description: request
+                .description
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .map(scrub),
         };
 
         let pid = process_state.child.id();
@@ -1578,6 +1655,7 @@ impl LocalTerminalActor {
                     exit_code: None,
                     signal: Some("max_runtime".to_owned()),
                 });
+                process.capture.incomplete = true;
                 process.end_wall_time = Some(std::time::SystemTime::now());
                 process.flush_and_truncate_output_file().await;
             }
@@ -1605,6 +1683,7 @@ impl LocalTerminalActor {
                     exit_code: None,
                     signal: Some("output_limit".to_owned()),
                 });
+                process.capture.incomplete = true;
                 process.end_wall_time = Some(std::time::SystemTime::now());
                 process.flush_and_truncate_output_file().await;
                 // Unlike the bg-only max-runtime sweep this may be a foreground
@@ -1739,7 +1818,7 @@ impl LocalTerminalActor {
                 if process.end_wall_time.is_none() {
                     process.end_wall_time = Some(std::time::SystemTime::now());
                 }
-                // The log file has everything, and a drained task adds no more.
+                // Keep the bounded receipt preview after the ring is freed.
                 process.output_buffer.clear();
                 process.front_buffer = None;
                 newly_completed.push(task_id.clone());
@@ -1789,8 +1868,7 @@ impl LocalTerminalActor {
             if let Some(p) = self.processes.get(id)
                 && p.bg_status.is_backgrounded()
             {
-                // Metadata-only: reading the output into memory here would leak
-                // unbounded data for long-running tasks; it stays on disk.
+                // A retained receipt preview is bounded by the completion budget.
                 let snapshot = TaskSnapshot {
                     task_id: id.clone(),
                     command: p.command.clone(),
@@ -1798,10 +1876,9 @@ impl LocalTerminalActor {
                     cwd: p.cwd.clone(),
                     start_time: p.start_wall_time,
                     end_time: p.end_wall_time,
-                    output: String::new(),
-                    output_file: p.output_file.clone(),
-                    // The output is dropped here; the log file keeps it.
-                    truncated: p.truncated || p.total_bytes > 0,
+                    output: p.capture.preview.clone().unwrap_or_default(),
+                    output_file: p.output_location(),
+                    truncated: p.truncated || (p.capture.preview.is_none() && p.total_bytes > 0),
                     exit_code: p.lifecycle.exit_status().and_then(|s| s.exit_code),
                     signal: p.lifecycle.exit_status().and_then(|s| s.signal.clone()),
                     completed: true,
@@ -1882,7 +1959,7 @@ impl LocalTerminalActor {
             return;
         }
 
-        let mut new_bytes: Vec<u8> = Vec::new();
+        let mut pipes = Pipes::default();
 
         let mut stdout_eof = false;
         if let Some(stdout) = process.child.stdout.as_mut() {
@@ -1895,10 +1972,11 @@ impl LocalTerminalActor {
                     }
                     Some(Ok(n)) => {
                         if let Some(read) = buf.get(..n) {
-                            new_bytes.extend_from_slice(read);
+                            pipes.stdout.extend_from_slice(read);
                         }
                     }
                     Some(Err(_)) => {
+                        pipes.incomplete = true;
                         stdout_eof = true;
                         break;
                     }
@@ -1918,10 +1996,11 @@ impl LocalTerminalActor {
                     }
                     Some(Ok(n)) => {
                         if let Some(read) = buf.get(..n) {
-                            new_bytes.extend_from_slice(read);
+                            pipes.stderr.extend_from_slice(read);
                         }
                     }
                     Some(Err(_)) => {
+                        pipes.incomplete = true;
                         stderr_eof = true;
                         break;
                     }
@@ -1930,33 +2009,34 @@ impl LocalTerminalActor {
             }
         }
 
-        // Flush so readers (`read_file` on the output file) see output promptly.
-        if !new_bytes.is_empty() {
-            process.output_buffer.extend_from_slice(&new_bytes);
-            process.total_bytes += new_bytes.len();
-            if let Some(ref mut file) = process.file_handle {
-                let _ = file.write_all(&new_bytes).await;
-                let _ = file.flush().await;
-            }
-        }
-
-        process.maybe_truncate();
-
-        // Gate keyed off monotonic `total_bytes`; see `last_notified_total`.
+        process.collect(pipes, false).await;
         if process.total_bytes > process.last_notified_total {
-            process
-                .notification_handle
-                .send_output_chunk(BashOutputChunk {
-                    base: BashNotificationBase {
-                        tool_call_id: process.tool_call_id.clone(),
-                        command: process.command.clone(),
-                        output: process.output_buffer.clone(),
-                        total_bytes: process.total_bytes,
-                        truncated: process.truncated,
-                        cwd: process.cwd.clone().into(),
-                    },
-                });
-            process.last_notified_total = process.total_bytes;
+            let mut output = process.output_buffer.clone();
+            output.extend_from_slice(process.capture.live_preview().as_bytes());
+            if !output.is_empty() {
+                let truncated = process.truncated || output.len() > process.output_byte_limit;
+                if output.len() > process.output_byte_limit {
+                    let text = String::from_utf8_lossy(&output);
+                    let start = crate::util::truncate::ceil_char_boundary(
+                        &text,
+                        text.len().saturating_sub(process.output_byte_limit),
+                    );
+                    output = text.get(start..).unwrap_or_default().as_bytes().to_vec();
+                }
+                process
+                    .notification_handle
+                    .send_output_chunk(BashOutputChunk {
+                        base: BashNotificationBase {
+                            tool_call_id: process.tool_call_id.clone(),
+                            command: process.command.clone(),
+                            output,
+                            total_bytes: process.total_bytes,
+                            truncated,
+                            cwd: process.cwd.clone().into(),
+                        },
+                    });
+                process.last_notified_total = process.total_bytes;
+            }
         }
 
         // Auto-bg budget: a second timer, independent of `timeout`, that only
@@ -1990,6 +2070,7 @@ impl LocalTerminalActor {
                 exit_code: None,
                 signal: Some("timeout".to_owned()),
             });
+            process.capture.incomplete = true;
             process.end_wall_time = Some(std::time::SystemTime::now());
             process.flush_and_truncate_output_file().await;
             let result = Ok(process.to_result());
@@ -2066,6 +2147,7 @@ impl LocalTerminalActor {
         let Some(mut process) = self.processes.remove(old_key) else {
             return false;
         };
+        process.capture.detach();
         process.bg_status = BackgroundStatus::Backgrounded { reason };
         process.timeout = BACKGROUND_MAX_RUNTIME;
         let result = Ok(process.to_result());
@@ -2188,6 +2270,7 @@ impl LocalTerminalActor {
                     exit_code: None,
                     signal: Some("cancelled".to_owned()),
                 });
+                process.capture.incomplete = true;
                 process.end_wall_time = Some(std::time::SystemTime::now());
                 process.flush_and_truncate_output_file().await;
 
@@ -2226,6 +2309,7 @@ impl LocalTerminalActor {
                     exit_code: None,
                     signal: Some("cancelled".to_owned()),
                 });
+                process.capture.incomplete = true;
                 process.end_wall_time = Some(std::time::SystemTime::now());
                 process.flush_and_truncate_output_file().await;
                 let result = Ok(process.to_result());
@@ -2599,11 +2683,20 @@ impl Default for LocalTerminalBackend {
 #[async_trait::async_trait]
 impl TerminalBackend for LocalTerminalBackend {
     async fn run(&self, request: TerminalRunRequest) -> Result<TerminalRunResult, ComputerError> {
+        self.run_with_spill(request, None).await
+    }
+
+    async fn run_with_spill(
+        &self,
+        request: TerminalRunRequest,
+        spill: Option<SpillContext>,
+    ) -> Result<TerminalRunResult, ComputerError> {
         let (reply_tx, reply_rx) = oneshot::channel();
 
         self.cmd_tx
             .send(TerminalCommand::Run {
                 request,
+                spill,
                 reply: reply_tx,
             })
             .await
@@ -2618,11 +2711,20 @@ impl TerminalBackend for LocalTerminalBackend {
         &self,
         request: TerminalRunRequest,
     ) -> Result<BackgroundHandle, ComputerError> {
+        self.run_background_with_spill(request, None).await
+    }
+
+    async fn run_background_with_spill(
+        &self,
+        request: TerminalRunRequest,
+        spill: Option<SpillContext>,
+    ) -> Result<BackgroundHandle, ComputerError> {
         let (reply_tx, reply_rx) = oneshot::channel();
 
         self.cmd_tx
             .send(TerminalCommand::RunBackground {
                 request,
+                spill,
                 reply: reply_tx,
             })
             .await
@@ -2898,28 +3000,7 @@ fn spawn_detached_drain(
     status: ExitStatus,
 ) {
     tokio::spawn(async move {
-        let mut output = Vec::new();
-        let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
-            if let Some(mut stdout) = stdout {
-                let mut buf = [0u8; READ_BUFFER_SIZE];
-                loop {
-                    match stdout.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => output.extend_from_slice(buf.get(..n).unwrap_or(&[])),
-                    }
-                }
-            }
-            if let Some(mut stderr) = stderr {
-                let mut buf = [0u8; READ_BUFFER_SIZE];
-                loop {
-                    match stderr.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => output.extend_from_slice(buf.get(..n).unwrap_or(&[])),
-                    }
-                }
-            }
-        })
-        .await;
+        let output = drain_pipes(stdout, stderr).await;
         if let Some(tx) = self_tx.upgrade() {
             let _ = tx
                 .send(TerminalCommand::DrainedOutput {
@@ -2934,83 +3015,43 @@ fn spawn_detached_drain(
 
 /// Bounded by `DRAIN_TIMEOUT`: a backgrounded child holding the pipe open
 /// must not block the actor loop indefinitely.
-async fn drain_remaining_output(process: &mut ProcessState) {
-    let timed_out = tokio::time::timeout(DRAIN_TIMEOUT, async {
-        if let Some(stdout) = process.child.stdout.as_mut() {
-            let mut buf = [0u8; READ_BUFFER_SIZE];
-            loop {
-                match stdout.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        process
-                            .output_buffer
-                            .extend_from_slice(buf.get(..n).unwrap_or(&[]));
-                        process.total_bytes += n;
-                        if let Some(ref mut file) = process.file_handle {
-                            let _ = file.write_all(buf.get(..n).unwrap_or(&[])).await;
-                        }
-                    }
-                }
-            }
+async fn drain_pipes(
+    mut stdout: Option<tokio::process::ChildStdout>,
+    mut stderr: Option<tokio::process::ChildStderr>,
+) -> Pipes {
+    let mut output = Pipes::default();
+    let result = tokio::time::timeout(DRAIN_TIMEOUT, async {
+        if let Some(reader) = &mut stdout {
+            reader.read_to_end(&mut output.stdout).await?;
         }
-
-        if let Some(stderr) = process.child.stderr.as_mut() {
-            let mut buf = [0u8; READ_BUFFER_SIZE];
-            loop {
-                match stderr.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        process
-                            .output_buffer
-                            .extend_from_slice(buf.get(..n).unwrap_or(&[]));
-                        process.total_bytes += n;
-                        if let Some(ref mut file) = process.file_handle {
-                            let _ = file.write_all(buf.get(..n).unwrap_or(&[])).await;
-                        }
-                    }
-                }
-            }
+        if let Some(reader) = &mut stderr {
+            reader.read_to_end(&mut output.stderr).await?;
         }
+        Ok::<_, std::io::Error>(())
     })
     .await;
-
-    if timed_out.is_err() {
-        tracing::debug!(
-            command = %process.command,
-            "drain timed out after {:?}, a backgrounded child may be holding the pipe open",
-            DRAIN_TIMEOUT,
-        );
-    }
-
-    // Drop the pipes so orphans holding them open can't cause repeated drain timeouts.
-    process.child.stdout.take();
-    process.child.stderr.take();
-
-    process.maybe_truncate();
+    output.incomplete = !matches!(result, Ok(Ok(())));
+    output
 }
 
-/// Never waits: a live pipe would hold the single-threaded actor for the full
-/// drain timeout, so this is safe on a process that is still running.
-async fn take_available_output(process: &mut ProcessState) {
-    let mut collected = Vec::new();
-    if let Some(stdout) = process.child.stdout.as_mut() {
-        read_available(stdout, &mut collected);
-    }
-    if let Some(stderr) = process.child.stderr.as_mut() {
-        read_available(stderr, &mut collected);
-    }
-    process.child.stdout.take();
-    process.child.stderr.take();
+async fn drain_remaining_output(process: &mut ProcessState) {
+    let pipes = drain_pipes(process.child.stdout.take(), process.child.stderr.take()).await;
+    process.collect(pipes, false).await;
+}
 
-    if collected.is_empty() {
-        return;
+/// Never wait for a pipe held by a process that could not be reaped.
+async fn take_available_output(process: &mut ProcessState) {
+    let mut pipes = Pipes {
+        incomplete: true,
+        ..Pipes::default()
+    };
+    if let Some(mut stdout) = process.child.stdout.take() {
+        read_available(&mut stdout, &mut pipes.stdout);
     }
-    process.output_buffer.extend_from_slice(&collected);
-    process.total_bytes += collected.len();
-    if let Some(file) = process.file_handle.as_mut() {
-        let _ = file.write_all(&collected).await;
+    if let Some(mut stderr) = process.child.stderr.take() {
+        read_available(&mut stderr, &mut pipes.stderr);
     }
-    process.maybe_truncate();
+    process.collect(pipes, false).await;
 }
 
 fn read_available(reader: &mut (impl tokio::io::AsyncRead + Unpin), out: &mut Vec<u8>) {
@@ -4315,6 +4356,49 @@ mod tests {
             file_size < output_amount / 2,
             "output file should be bounded by size guard, got {file_size} bytes (cap={cap})"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spill_complete_pipe_survives_ring_truncation_and_follows_background_task() {
+        use crate::util::spill::tests::{REFERENCE, Store};
+        let backend = LocalTerminalBackend::new();
+        let root = tempfile::tempdir().unwrap();
+        let make = || {
+            let mut request =
+                make_request(r#"printf 'Bearer '; printf '%070d\n' 1; printf '%020000d\n' 2"#);
+            request.output_byte_limit = 512;
+            request.output_file = root.path().join("log");
+            request
+        };
+        let store = std::sync::Arc::new(Store::default());
+        let spill = SpillContext::new(store);
+        let result = backend
+            .run_with_spill(make(), Some(spill.clone()))
+            .await
+            .unwrap();
+        assert!(result.truncated);
+        assert!(result.combined_output.len() <= 512);
+        assert!(result.combined_output.contains(REFERENCE));
+        let clean = spill.read(REFERENCE).await.unwrap();
+        assert!(clean.starts_with("Bearer [REDACTED_SECRET]\n"));
+        assert_eq!(
+            clean,
+            std::fs::read_to_string(root.path().join("log")).unwrap()
+        );
+        assert!(clean.len() > 20_000);
+        let handle = backend
+            .run_background_with_spill(make(), Some(spill.detached()))
+            .await
+            .unwrap();
+        let task = backend
+            .wait_for_completion(&handle.task_id, Some(Duration::from_secs(15)))
+            .await
+            .unwrap();
+        assert!(task.completed);
+        assert_eq!(task.output_file, PathBuf::from(REFERENCE));
+        assert!(task.output.contains(REFERENCE));
+        assert_eq!(spill.read(REFERENCE).await.unwrap(), clean);
     }
 
     #[tokio::test]

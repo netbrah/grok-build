@@ -108,8 +108,7 @@ pub struct TerminalRunRequest {
     pub timeout: Duration,
     pub output_byte_limit: usize,
     /// File path to write output incrementally as it arrives.
-    /// This ensures full output is always available even after in-memory buffer is truncated.
-    /// For background tasks, this allows retrieval of output after the agent has moved on.
+    /// A transient scrubbed log for live readers, separate from the immutable result.
     pub output_file: PathBuf,
 
     /// Notification handle for streaming output chunks during execution. The backend sends `BashOutputChunk` notifications
@@ -174,8 +173,7 @@ pub struct TerminalRunResult {
     pub truncated: bool,
     pub signal: Option<String>,
     pub timed_out: bool,
-    /// Path to the output file where full output is stored.
-    /// Use read_file tool to retrieve full output when truncated.
+    /// Transient log for live commands or a session receipt for a completed spill.
     pub output_file: PathBuf,
     /// Total bytes of output (before truncation).
     /// When truncated, combined_output contains the first and last portions up to output_byte_limit chars.
@@ -184,6 +182,39 @@ pub struct TerminalRunResult {
     /// auto-background on timeout: the resulting `BackgroundTaskStarted` can carry the real PID instead of a placeholder. `None` for backends that
     /// cannot surface a local PID (e.g. ACP/remote terminals) or when the process exited before `child.id()` could be queried.
     pub pid: Option<u32>,
+}
+
+impl TerminalRunResult {
+    /// A remote terminal only vouches for complete, untruncated snapshots.
+    pub async fn render_snapshot(
+        &mut self,
+        spill: Option<crate::util::spill::SpillContext>,
+        budget: usize,
+    ) {
+        if let Some(spill) = spill {
+            if self.truncated || self.combined_output.len() < self.total_bytes {
+                // A remote terminal may already have discarded the middle.
+                // Neither raw seam can be proven safe.
+                self.combined_output = crate::util::spill::incomplete_preview("", budget);
+                self.output_file.clear();
+                self.truncated = true;
+            } else if matches!(
+                self.signal.as_deref(),
+                Some("backgrounded" | "auto_backgrounded")
+            ) {
+                self.combined_output = crate::util::spill::scrub(&self.combined_output);
+            } else {
+                self.output_file.clear();
+                self.combined_output = spill.render(&self.combined_output, budget).await;
+                if let Some(captured) = spill.captured() {
+                    self.output_file = captured.reference.map(PathBuf::from).unwrap_or_default();
+                    self.truncated = captured.bytes > budget;
+                }
+            }
+        } else {
+            self.combined_output = crate::util::spill::scrub(&self.combined_output);
+        }
+    }
 }
 
 /// Returned by `TerminalBackend::run_background` — gives the caller the task_id
@@ -219,7 +250,7 @@ pub struct TaskSnapshot {
     pub end_time: Option<std::time::SystemTime>,
     pub output: String,
     pub output_file: PathBuf,
-    /// `output` may not be the whole output: read `output_file` for the rest.
+    /// A completed spill carries its opaque read reference in `output_file`.
     /// Says the copy is partial, not how it came to be.
     pub truncated: bool,
     /// Total bytes the task has written, when the source tracks it. `output`
@@ -345,6 +376,27 @@ pub struct BackgroundedForeground {
 pub trait TerminalBackend: Send + Sync {
     /// Run a command. Blocks until completion or timeout.
     async fn run(&self, request: TerminalRunRequest) -> Result<TerminalRunResult, ComputerError>;
+
+    /// Local backends capture the stream before truncation. Other backends
+    /// can only attest to the bytes returned by the terminal service.
+    async fn run_with_spill(
+        &self,
+        request: TerminalRunRequest,
+        spill: Option<crate::util::spill::SpillContext>,
+    ) -> Result<TerminalRunResult, ComputerError> {
+        let budget = request.output_byte_limit;
+        let mut result = self.run(request).await?;
+        result.render_snapshot(spill, budget).await;
+        Ok(result)
+    }
+
+    async fn run_background_with_spill(
+        &self,
+        request: TerminalRunRequest,
+        _spill: Option<crate::util::spill::SpillContext>,
+    ) -> Result<BackgroundHandle, ComputerError> {
+        self.run_background(request).await
+    }
 
     /// Start a command in the background. Returns immediately with a handle ID.
     /// The process continues running; use get_task/kill_task/wait_for_completion to manage it.

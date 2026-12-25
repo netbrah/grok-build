@@ -4,13 +4,30 @@
 //! TODO: this is a fallback until clients push exact output via an `x.ai/terminal/output_delta` notification.
 
 use std::path::PathBuf;
+use xai_grok_tools::util::spill::{incomplete_preview, scrub_terminal, terminal_boundary};
+
+/// A client may return a tail with the credential prefix already discarded.
+/// Only trust an untruncated snapshot, and withhold its unfinished record.
+pub(super) fn scrub_snapshot(current: &str, truncated: bool, finished: bool) -> String {
+    if truncated {
+        return incomplete_preview("", 128);
+    }
+    let bytes = current.as_bytes();
+    let end = if finished {
+        bytes.len()
+    } else {
+        terminal_boundary(bytes, true)
+    };
+    scrub_terminal(bytes.get(..end).unwrap_or_default())
+}
 
 pub(crate) struct OutputRecorder {
     path: PathBuf,
     last: String,
     /// Must span the whole client buffer, or a rolled buffer's overlap is missed and the snapshot is re-appended each poll.
     overlap_window: usize,
-    realign_warned: bool,
+    incomplete: bool,
+    pending: String,
     file: Option<tokio::fs::File>,
     overlap_s: Vec<u8>,
     overlap_pi: Vec<u32>,
@@ -22,15 +39,16 @@ impl OutputRecorder {
             path,
             last: String::new(),
             overlap_window: output_byte_limit,
-            realign_warned: false,
+            incomplete: false,
+            pending: String::new(),
             file: None,
             overlap_s: Vec::new(),
             overlap_pi: Vec::new(),
         }
     }
 
-    pub(crate) fn mirrored(&self) -> &str {
-        &self.last
+    pub(crate) fn mirrored(&self) -> String {
+        scrub_snapshot(&self.last, self.incomplete, false)
     }
 
     pub(crate) async fn initialize(&self) {
@@ -44,11 +62,24 @@ impl OutputRecorder {
 
     /// Append what `current` adds beyond the previous snapshot, realigning on the largest overlap once the buffer rolls.
     /// On write error `last` is left unadvanced so the next poll retries, and the error is returned.
-    pub(crate) async fn append(&mut self, current: &str) -> std::io::Result<()> {
+    pub(crate) async fn append(
+        &mut self,
+        current: &str,
+        truncated: bool,
+        finished: bool,
+    ) -> std::io::Result<()> {
         // An empty snapshot must not clear the baseline, or the next cumulative one gets re-appended in full
-        if current.is_empty() || current == self.last {
+        if truncated {
+            self.incomplete = true;
+        }
+        if self.incomplete || (!finished && (current.is_empty() || current == self.last)) {
             return Ok(());
         }
+        let current = if current.is_empty() {
+            self.last.as_str()
+        } else {
+            current
+        };
         let new_suffix = match current.strip_prefix(self.last.as_str()) {
             Some(suffix) => suffix,
             None => {
@@ -59,17 +90,26 @@ impl OutputRecorder {
                     &mut self.overlap_s,
                     &mut self.overlap_pi,
                 );
-                if overlap == 0 && !self.last.is_empty() && !self.realign_warned {
-                    self.realign_warned = true;
+                if overlap == 0 && !self.last.is_empty() {
+                    self.incomplete = true;
                     tracing::warn!(
                         path = %self.path.display(),
-                        "output recorder: no overlap between consecutive output snapshots; appending whole snapshot (possible duplication)"
+                        "output recorder: no overlap between consecutive output snapshots; discarding unverified tail"
                     );
+                    return Ok(());
                 }
                 current.get(overlap..).unwrap_or("")
             }
         };
-        if !new_suffix.is_empty() {
+        let mut pending = self.pending.clone();
+        pending.push_str(new_suffix);
+        let end = if finished {
+            pending.len()
+        } else {
+            terminal_boundary(pending.as_bytes(), false)
+        };
+        if end > 0 {
+            let clean = scrub_terminal(pending.as_bytes().get(..end).unwrap_or_default());
             use tokio::io::AsyncWriteExt;
             if self.file.is_none() {
                 self.file = Some(
@@ -82,7 +122,7 @@ impl OutputRecorder {
             }
             let write = {
                 let file = self.file.as_mut().expect("handle opened above");
-                match file.write_all(new_suffix.as_bytes()).await {
+                match file.write_all(clean.as_bytes()).await {
                     Ok(()) => file.flush().await,
                     Err(e) => Err(e),
                 }
@@ -92,8 +132,8 @@ impl OutputRecorder {
                 return Err(e);
             }
         }
-        self.last.clear();
-        self.last.push_str(current);
+        self.pending = pending.split_off(end);
+        self.last = current.to_owned();
         Ok(())
     }
 }
@@ -227,10 +267,19 @@ mod tests {
         recorder.initialize().await;
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
 
-        recorder.append("line1\n").await.unwrap();
-        recorder.append("line1\nline2\n").await.unwrap();
-        recorder.append("line1\nline2\n").await.unwrap();
-        recorder.append("line1\nline2\nline3\n").await.unwrap();
+        recorder.append("line1\n", false, false).await.unwrap();
+        recorder
+            .append("line1\nline2\n", false, false)
+            .await
+            .unwrap();
+        recorder
+            .append("line1\nline2\n", false, false)
+            .await
+            .unwrap();
+        recorder
+            .append("line1\nline2\nline3\n", false, true)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "line1\nline2\nline3\n"
@@ -242,12 +291,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         let mut recorder = OutputRecorder::new(dir.path().to_path_buf(), 1024 * 1024);
-        assert!(recorder.append("line1\n").await.is_err());
+        assert!(recorder.append("line1\n", false, true).await.is_err());
         assert_eq!(recorder.last, "");
 
         let path = dir.path().join("task.log");
         recorder.path = path.clone();
-        recorder.append("line1\nline2\n").await.unwrap();
+        recorder
+            .append("line1\nline2\n", false, true)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "line1\nline2\n");
     }
 
@@ -265,10 +317,42 @@ mod tests {
             let Some(chunk) = full.get(start..end) else {
                 panic!("chunk {start}..{end} out of {full:?}");
             };
-            recorder.append(chunk).await.unwrap();
+            recorder
+                .append(chunk, false, end == full.len())
+                .await
+                .unwrap();
         }
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), full);
+    }
+
+    #[test]
+    fn spill_live_snapshot_withholds_unresolved_records() {
+        assert_eq!(scrub_snapshot("first\nBearer qqq", false, false), "first\n");
+        assert_eq!(scrub_snapshot("final", false, true), "final");
+        assert!(!scrub_snapshot("unverified tail\n", true, true).contains("tail"));
+    }
+
+    #[tokio::test]
+    async fn spill_recorder_never_commits_split_or_disconnected_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task.log");
+        let mut recorder = OutputRecorder::new(path.clone(), 8192);
+        recorder.initialize().await;
+        let first = format!("{}Bearer {}", "🦀\n".repeat(1000), "q".repeat(7));
+        recorder.append(&first, false, false).await.unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("qq"));
+        assert!(!recorder.mirrored().contains("qq"));
+        let full = format!("{first}{}\n", "q".repeat(50));
+        recorder.append(&full, false, true).await.unwrap();
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            log,
+            format!("{}Bearer [REDACTED_SECRET]\n", "🦀\n".repeat(1000))
+        );
+        recorder.append("unknown tail\n", true, true).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), log);
+        assert!(recorder.mirrored().contains("capture incomplete"));
     }
 
     #[tokio::test]
@@ -278,9 +362,15 @@ mod tests {
         let mut recorder = OutputRecorder::new(path.clone(), 1024 * 1024);
         recorder.initialize().await;
 
-        recorder.append("line1\nline2\n").await.unwrap();
-        recorder.append("").await.unwrap();
-        recorder.append("line1\nline2\nline3\n").await.unwrap();
+        recorder
+            .append("line1\nline2\n", false, false)
+            .await
+            .unwrap();
+        recorder.append("", false, false).await.unwrap();
+        recorder
+            .append("line1\nline2\nline3\n", false, true)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "line1\nline2\nline3\n"

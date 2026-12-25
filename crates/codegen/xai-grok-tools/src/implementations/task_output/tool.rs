@@ -3,22 +3,67 @@
 
 use crate::computer::types::TaskSnapshot;
 use crate::types::process_manager::format_system_time_rfc3339;
+use crate::util::spill::{SpillContext, scrub, valid_reference};
 use crate::util::truncate::{
     DEFAULT_SOFT_WRAP_WIDTH, PREVIEW_SIZE, soft_wrap_lines, truncate_with_preview,
 };
 use xai_tool_types::TaskOutputResult;
 
+pub(crate) async fn snapshot_with_spill(
+    mut snapshot: TaskSnapshot,
+    read_tool: &str,
+    budget: usize,
+    spill: Option<&SpillContext>,
+) -> TaskOutputResult {
+    let location = snapshot.output_file.to_string_lossy();
+    let captured = if valid_reference(&location) {
+        // The terminal is shared by parent and child sessions. Verify the
+        // receipt with the caller's store before returning even its preview.
+        match spill {
+            Some(spill) => spill.read_preview(&location, budget).await.ok(),
+            None => None,
+        }
+    } else if let Some(spill) = spill
+        && !snapshot.truncated
+        && snapshot.completed
+    {
+        let task = spill.detached();
+        snapshot.output = task.render(&snapshot.output, budget).await;
+        task.captured()
+    } else {
+        None
+    };
+    if let Some(captured) = captured {
+        snapshot.output = captured.text.clone();
+        snapshot.output_total_bytes = captured.bytes;
+        snapshot.output_file = captured.reference.as_deref().unwrap_or_default().into();
+        snapshot.truncated = captured.bytes > budget;
+        if let Some(spill) = spill {
+            spill.remember_task(&snapshot.task_id, captured);
+        }
+    } else if valid_reference(&location) {
+        snapshot.output = "[Output unavailable in this session]".to_owned();
+        snapshot.output_file.clear();
+        snapshot.truncated = true;
+    }
+    snapshot_to_result(snapshot, read_tool, budget)
+}
+
 /// Convert a TaskSnapshot to a TaskOutputResult, with output truncation.
 pub(crate) fn snapshot_to_result(
-    s: TaskSnapshot,
+    mut s: TaskSnapshot,
     read_file_tool_name: &str,
     max_output_bytes: usize,
 ) -> TaskOutputResult {
+    s.output = scrub(&s.output);
     let output_view = s.output_view();
+    let has_receipt = valid_reference(&s.output_file.to_string_lossy());
     let raw_output_bytes = output_view.total_bytes();
 
     // Truncate output to protect model's context window
-    let (output, truncated) = if s.output.len() > max_output_bytes {
+    let (output, truncated) = if has_receipt || s.output_file.as_os_str().is_empty() {
+        (s.output.clone(), s.truncated)
+    } else if s.output.len() > max_output_bytes {
         truncate_with_preview(
             output_view,
             max_output_bytes,
@@ -38,17 +83,21 @@ pub(crate) fn snapshot_to_result(
         )
     };
 
-    let truncation_hint = format!(
-        "[truncated - use {} on output_file for full content]",
-        read_file_tool_name
-    );
+    let truncation_hint = if has_receipt || s.output_file.as_os_str().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "[truncated - use {} on output_file for full content]",
+            read_file_tool_name
+        )
+    };
 
     // Compute duration before moving fields.
     let duration_secs = s.duration_secs();
 
     TaskOutputResult {
         task_id: s.task_id,
-        command: s.display_command.unwrap_or(s.command),
+        command: scrub(&s.display_command.unwrap_or(s.command)),
         status: if s.completed {
             if s.explicitly_killed {
                 // A user-initiated kill is not a failure; report a distinct
@@ -115,6 +164,26 @@ mod tests {
             is_backgrounded: false,
             output_total_bytes: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn spill_task_read_checks_the_callers_store_and_reuses_the_receipt() {
+        use crate::util::spill::tests::{REFERENCE, Store};
+        let store = std::sync::Arc::new(Store::default());
+        let spill = SpillContext::new(store.clone());
+        let text = "a".repeat(24_000);
+        let mut snapshot = make_test_snapshot("test-1", true, Some(0));
+        snapshot.output = spill.render(&text, 512).await;
+        snapshot.output_file = REFERENCE.into();
+        let foreign = SpillContext::new(std::sync::Arc::new(Store::default()));
+        let denied = snapshot_with_spill(snapshot.clone(), "read_file", 1024, Some(&foreign)).await;
+        assert!(!denied.output.contains(REFERENCE));
+        assert!(denied.output_file.is_empty());
+        let result = snapshot_with_spill(snapshot, "read_file", 1024, Some(&spill)).await;
+        assert!(result.output.contains(REFERENCE));
+        assert!(result.output.len() <= 1024);
+        assert_eq!(store.0.lock().len(), 1);
+        assert_eq!(result.raw_output_bytes, text.len());
     }
 
     /// A snapshot that holds only part of a large log must still report the

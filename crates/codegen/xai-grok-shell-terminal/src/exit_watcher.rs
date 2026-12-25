@@ -10,7 +10,7 @@ use xai_grok_tools::contract::WorkspacePermit;
 use xai_grok_tools::notification::types::ToolNotificationHandle;
 
 use super::adapter::{SnapshotOutput, TaskMap, parse_exit};
-use super::output_recorder::OutputRecorder;
+use super::output_recorder::{OutputRecorder, scrub_snapshot};
 
 const RECORDER_POLL: Duration = Duration::from_millis(250);
 
@@ -132,7 +132,7 @@ pub(super) async fn watch_for_exit(
             } => {
                 match step {
                     PollStep::Output(output) => {
-                        if let Err(e) = recorder.append(&output.output).await {
+                        if let Err(e) = recorder.append(&output.output, output.truncated, false).await {
                             tracing::debug!(task_id, error = %e, "output recorder append failed; retrying next poll");
                         }
                         if output.exit_status.is_some() {
@@ -164,8 +164,8 @@ pub(super) async fn watch_for_exit(
                 &notification_handle,
                 &task_id,
                 SnapshotOutput {
-                    output: recorder.mirrored().to_string(),
-                    truncated: false,
+                    output: recorder.mirrored(),
+                    truncated: true,
                     exit_code: None,
                     signal: Some(signal.into()),
                 },
@@ -183,12 +183,15 @@ pub(super) async fn watch_for_exit(
         {
             Ok(output) => output,
             // The fetch failed; fall back to what we already mirrored to disk so the completion snapshot is not empty while the log file has data
-            Err(_) => acp::TerminalOutputResponse::new(recorder.mirrored().to_string(), false),
+            Err(_) => acp::TerminalOutputResponse::new(recorder.mirrored(), true),
         },
     };
 
     let (exit_code, signal) = parse_exit(&output.exit_status);
-    if let Err(e) = recorder.append(&output.output).await {
+    if let Err(e) = recorder
+        .append(&output.output, output.truncated, true)
+        .await
+    {
         tracing::warn!(task_id, error = %e, "output recorder failed to write final output");
     }
     complete_and_release(
@@ -199,7 +202,7 @@ pub(super) async fn watch_for_exit(
         &notification_handle,
         &task_id,
         SnapshotOutput {
-            output: output.output,
+            output: scrub_snapshot(&output.output, output.truncated, true),
             truncated: output.truncated,
             exit_code,
             signal,
@@ -216,11 +219,40 @@ async fn complete_and_release(
     tasks: &TaskMap,
     notification_handle: &ToolNotificationHandle,
     task_id: &str,
-    out: SnapshotOutput,
+    mut out: SnapshotOutput,
 ) {
+    // Release the task map before waiting for the session store.
+    let publication = {
+        let mut guard = tasks.lock().unwrap();
+        guard.get_mut(task_id).and_then(|task| {
+            let budget = task
+                .output_byte_limit
+                .min(xai_grok_tools::reminders::task_completion::MAX_INLINE_COMPLETION_BYTES);
+            task.spill.take().map(|spill| (spill, budget))
+        })
+    };
+    let mut output_file = None;
+    if let Some((spill, budget)) = publication {
+        if out.truncated {
+            out.output = xai_grok_tools::util::spill::incomplete_preview("", budget);
+        } else {
+            out.output = spill.render(&out.output, budget).await;
+        }
+        let captured = spill.captured();
+        out.truncated |= captured.as_ref().is_some_and(|c| c.bytes > budget);
+        output_file = Some(
+            captured
+                .and_then(|c| c.reference)
+                .unwrap_or_default()
+                .into(),
+        );
+    }
     let snapshot = {
         let mut guard = tasks.lock().unwrap();
         guard.get_mut(task_id).map(|task| {
+            if let Some(path) = output_file {
+                task.output_file = path;
+            }
             task.mark_completed(out.clone());
             task.to_snapshot(task_id, out)
         })

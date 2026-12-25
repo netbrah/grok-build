@@ -34,6 +34,18 @@ pub(crate) fn ignored_message(display: &Path) -> String {
     )
 }
 
+/// A journal blob name is not a model read capability.
+pub(crate) fn session_blob(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| parent.ends_with("blobs"))
+        && path.extension().is_some_and(|ext| ext == "bin")
+        && path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .is_some_and(|stem| stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
+        && path.ancestors().any(|dir| dir.ends_with("sessions-v2"))
+}
+
 /// Same checks as [`validate_read_paths`], plus whether the path is in memory.
 pub(crate) async fn inspect_read_paths(
     resources: &SharedResources,
@@ -41,6 +53,11 @@ pub(crate) async fn inspect_read_paths(
     physical: &Path,
     ignored_display: Option<&Path>,
 ) -> Result<ReadPathFacts, ReadPathDenial> {
+    if session_blob(logical) || session_blob(physical) {
+        return Err(ReadPathDenial::Other(
+            "Use an accepted output reference.".to_owned(),
+        ));
+    }
     let mut in_memory =
         match crate::types::memory_v2::validate_memory_v2_read(resources, logical).await {
             Ok(flag) => flag,
@@ -101,4 +118,16 @@ pub async fn validate_read_paths(
             },
             ReadPathDenial::Other(error) => error,
         })
+}
+
+#[test]
+fn spill_direct_blob_names_cannot_bypass_the_store() {
+    let blob = format!("{}.bin", "e".repeat(64));
+    assert!(session_blob(
+        &Path::new("data/sessions-v2/session/blobs").join(&blob)
+    ));
+    assert!(!session_blob(&Path::new("data/session/blobs").join(&blob)));
+    assert!(!session_blob(Path::new(
+        "data/sessions-v2/session/blobs/example.bin"
+    )));
 }

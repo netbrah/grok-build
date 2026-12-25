@@ -87,6 +87,16 @@ impl xai_tool_runtime::Tool for ReadFileConciseTool {
         input: ReadFileInput,
     ) -> Result<ReadFileOutput, xai_tool_runtime::ToolError> {
         use crate::types::tool_metadata::shared_resources;
+        if let Some(output) = crate::util::spill::read_output(
+            &ctx,
+            &input.path,
+            input.offset.and_then(|n| usize::try_from(n).ok()),
+            input.limit,
+        )
+        .await
+        {
+            return Ok(output);
+        }
         let resources = shared_resources(&ctx)?;
 
         // GrokBuildConcise is not version-managed — always pass None.

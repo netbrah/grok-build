@@ -864,6 +864,16 @@ impl ReadFileTool {
         ctx: &xai_tool_runtime::ToolCallContext,
         input: ReadFileInput,
     ) -> Result<(ReadFileOutput, bool), xai_tool_runtime::ToolError> {
+        if let Some(output) = crate::util::spill::read_output(
+            ctx,
+            &input.path,
+            input.offset.and_then(|n| usize::try_from(n).ok()),
+            input.limit,
+        )
+        .await
+        {
+            return Ok((output, false));
+        }
         let resources = crate::types::tool_metadata::shared_resources(ctx)?;
         let cwd_override = ctx
             .extensions
@@ -899,6 +909,47 @@ mod tests {
     use crate::types::tool_metadata::test_ctx;
     use std::sync::Arc;
     use tempfile::TempDir;
+    #[tokio::test]
+    async fn spill_read_requires_the_originating_store_and_supports_long_lines() {
+        use crate::util::spill::{
+            SpillContext,
+            tests::{REFERENCE, Store},
+        };
+        let store = std::sync::Arc::new(Store::default());
+        let scope = SpillContext::new(store);
+        let text = "漢".repeat(5000);
+        scope.render(&text, 512).await;
+        let read = |path: String, spill: SpillContext| async move {
+            let mut ctx = test_ctx(Resources::new().into_shared());
+            ctx.insert(spill);
+            let input = ReadFileInput {
+                path,
+                offset: None,
+                limit: None,
+                pages: None,
+                format: None,
+            };
+            xai_tool_runtime::Tool::run(&ReadFileTool, ctx, input)
+                .await
+                .unwrap()
+        };
+        let ReadFileOutput::FileContent(first) = read(REFERENCE.to_string(), scope.clone()).await
+        else {
+            panic!("missing first page")
+        };
+        let next = format!("{REFERENCE}?byte={}", first.raw_output.len());
+        assert!(first.content.contains(&next));
+        let ReadFileOutput::FileContent(last) = read(next, scope).await else {
+            panic!("missing last page")
+        };
+        assert_eq!(first.raw_output + &last.raw_output, text);
+        let foreign = SpillContext::new(std::sync::Arc::new(Store::default()));
+        assert!(matches!(
+            read(REFERENCE.to_string(), foreign).await,
+            ReadFileOutput::PermissionDenied(_)
+        ));
+    }
+
     /// The cap is token-granular over bytes (not chars): text of exactly `READ_FILE_MAX_TOKENS` tokens
     /// fits, and it takes a whole extra token's worth of bytes to exceed it.
     #[test]
