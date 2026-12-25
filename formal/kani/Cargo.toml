@@ -6,5 +6,8 @@ publish = false
 
 [workspace]
 
+[dependencies]
+xai-grok-session-kernel = { path = "../../crates/codegen/xai-grok-session-kernel" }
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

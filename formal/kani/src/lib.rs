@@ -1,6 +1,3 @@
-//! kani sidecar for ruling A (wake-abort recount of summary num_messages).
-//! The kernel is the copy `kernel/wake_count.rs`, included by relative path. The extraction
-//! that moves it into crates/ is `extraction.patch` (not applied on this branch).
 #![allow(dead_code)]
 
 #[path = "../kernel/wake_count.rs"]
@@ -156,7 +153,9 @@ mod differential {
     /// Exhaustive over a 9-char alphabet (ASCII, NBSP, EM SPACE, U+0085, CRLF pieces) up to 6 chars.
     #[test]
     fn chars_loop_equals_lines_form_exhaustively() {
-        let alpha = ['a', ' ', '\t', '\r', '\n', '\u{a0}', '\u{2003}', '\u{85}', 'é'];
+        let alpha = [
+            'a', ' ', '\t', '\r', '\n', '\u{a0}', '\u{2003}', '\u{85}', 'é',
+        ];
         let mut checked = 0u64;
         for len in 0..=6u32 {
             let total = (alpha.len() as u64).pow(len);
@@ -171,5 +170,135 @@ mod differential {
             }
         }
         assert_eq!(checked, 597871);
+    }
+}
+
+#[cfg(kani)]
+mod session_kernel {
+    #![forbid(unsafe_code)]
+
+    use xai_grok_session_kernel::{
+        chain::{advance_in_band, handover_valid, retract_cursor, sealed_prefix_len},
+        compaction::{carry_cut, validate_cut, CompactionError},
+        frame::{BranchHeadMoved, FrameClass, SegmentCutRef},
+    };
+
+    #[kani::proof]
+    #[kani::unwind(18)] // Includes the 16-byte writer UUID comparison.
+    fn sealed_chain_fold_kani() {
+        let first = u64::from(kani::any::<u8>());
+        let end = u64::from(kani::any::<u8>());
+        let physical = usize::from(kani::any::<u8>());
+        kani::assume(first > 0 && physical <= 6);
+        let bound = sealed_prefix_len(first, physical, end);
+        if end < first || end >= first + physical as u64 {
+            assert!(bound.is_none());
+            return;
+        }
+        let count = bound.unwrap();
+        assert!(count > 0 && count <= physical);
+        assert_eq!(first + count as u64, end + 1);
+
+        let classes: [bool; 6] = kani::any();
+        let prior = u64::from(kani::any::<u8>());
+        kani::assume(prior < first && (first == 1 || prior > 0));
+        let mut in_band = prior;
+        let mut out_of_band = 0;
+        for i in 0..count {
+            let class = if i > 0 && classes[i] {
+                out_of_band += 1;
+                FrameClass::OutOfBand
+            } else {
+                FrameClass::InBand
+            };
+            in_band = advance_in_band(in_band, class).unwrap();
+        }
+        assert_eq!(in_band + out_of_band, prior + count as u64);
+
+        let predecessor = if first == 1 { 1 } else { 2 };
+        let actual = SegmentCutRef {
+            prev_gen: predecessor,
+            prev_writer_uuid: kani::any(),
+            accepted_through_seq: end,
+            accepted_through_in_band_seq: in_band,
+            accepted_tail_crc32c: kani::any(),
+        };
+        let seal = SegmentCutRef {
+            prev_gen: kani::any(),
+            prev_writer_uuid: kani::any(),
+            accepted_through_seq: kani::any(),
+            accepted_through_in_band_seq: kani::any(),
+            accepted_tail_crc32c: kani::any(),
+        };
+        let valid = handover_valid(predecessor + 1, end + 1, seal, actual);
+        assert_eq!(
+            valid,
+            seal.prev_gen == predecessor
+                && seal.prev_writer_uuid == actual.prev_writer_uuid
+                && seal.accepted_through_seq == end
+                && seal.accepted_through_in_band_seq == in_band
+                && seal.accepted_tail_crc32c == actual.accepted_tail_crc32c
+        );
+        assert!(!handover_valid(predecessor, end + 1, seal, actual));
+        assert!(!handover_valid(predecessor + 1, end, seal, actual));
+
+        let sparse = handover_valid(predecessor + 2, end + 1, seal, actual);
+        assert_eq!(sparse, valid);
+        let populated = SegmentCutRef {
+            prev_gen: predecessor + 1,
+            ..actual
+        };
+        assert!(!handover_valid(predecessor + 2, end + 1, actual, populated));
+        kani::cover!(valid && count < physical);
+        kani::cover!(sparse && first == 1 && out_of_band > 0 && count + 2 <= physical);
+        kani::cover!(sparse && prior > 0 && out_of_band > 0 && count < physical);
+        kani::cover!(!valid && seal.accepted_tail_crc32c != actual.accepted_tail_crc32c);
+    }
+
+    #[kani::proof]
+    fn cursor_retract_kani() {
+        let parents = [0, 0, kani::any::<u64>(), kani::any::<u64>()];
+        kani::assume(parents[2] < 2 && parents[3] < 3);
+        let len = kani::any::<usize>();
+        kani::assume(len >= 1 && len <= parents.len());
+        let moved = BranchHeadMoved {
+            entry_id: kani::any(),
+            parent_entry_id: kani::any(),
+        };
+        let head = retract_cursor(&parents[..len], moved);
+        if moved.entry_id < len as u64 && moved.parent_entry_id == parents[moved.entry_id as usize]
+        {
+            assert_eq!(head, Some(moved.entry_id));
+        } else {
+            assert!(head.is_none());
+        }
+        kani::cover!(len == 4 && head == Some(0));
+        kani::cover!(len == 4 && head == Some(2) && parents[3] != 2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn compaction_carry_kani() {
+        let pairs: [(u64, u64); 2] = kani::any();
+        let candidate: u64 = kani::any();
+        kani::assume(candidate > 0 && candidate <= 6);
+        for (call, result) in pairs {
+            kani::assume(1 <= call && call < result && result <= 6);
+        }
+        let cut = carry_cut(6, candidate, &pairs).unwrap();
+        assert!(candidate <= cut && cut <= 6);
+        assert!(validate_cut(6, cut, &pairs).is_ok());
+        let recorded = validate_cut(6, candidate, &pairs);
+        assert_eq!(recorded.is_ok(), candidate == cut);
+        assert_eq!(
+            matches!(recorded, Err(CompactionError::SplitPair)),
+            candidate < cut
+        );
+        for i in candidate..=cut {
+            let split = (pairs[0].0 <= i && i < pairs[0].1) || (pairs[1].0 <= i && i < pairs[1].1);
+            assert_eq!(split, i != cut);
+        }
+        kani::cover!(candidate == cut);
+        kani::cover!(candidate < pairs[0].0 && cut == pairs[0].1 && pairs[1].1 < cut);
     }
 }

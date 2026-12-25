@@ -1,0 +1,18 @@
+{
+  "model": "JournalAtomicity",
+  "events": [
+    {"op": "reserve", "gen": 1, "writer_uuid": "u1"},
+    {"op": "lease", "gen": 1, "writer_uuid": "u1", "crc": 101, "computed_crc": 101, "cut": null},
+    {"op": "frame", "gen": 1, "writer_uuid": "u1", "seq": 2, "crc": 102, "computed_crc": 102, "out_of_band": false,
+     "body": {"kind": "TxBatch", "entry_id": 1, "parent_entry_id": 0, "model": "m1", "effort": "high", "ordinals": [0], "loads": ["tool1"], "overlays": ["mask1"]}},
+    {"op": "frame", "gen": 1, "writer_uuid": "u1", "seq": 3, "crc": 103, "computed_crc": 103, "out_of_band": false,
+     "body": {"kind": "ToolResult", "entry": 1, "ordinal": 0, "interrupted": false}},
+    {"op": "frame", "gen": 1, "writer_uuid": "u1", "seq": 4, "crc": 104, "computed_crc": 104, "out_of_band": false,
+     "body": {"kind": "BranchHeadMoved", "leaf_entry_id": 0}},
+    {"op": "frame", "gen": 1, "writer_uuid": "u1", "seq": 5, "crc": 105, "computed_crc": 105, "out_of_band": false,
+     "body": {"kind": "TxBatch", "entry_id": 2, "parent_entry_id": 0, "model": "m2", "effort": "low", "ordinals": [0], "loads": ["tool2"], "overlays": ["mask2"]}},
+    {"op": "frame", "gen": 1, "writer_uuid": "u1", "seq": 6, "crc": 106, "computed_crc": 106, "out_of_band": false,
+     "body": {"kind": "ToolResult", "entry": 2, "ordinal": 0, "interrupted": false}},
+    {"op": "view", "bindings": [[2, "m2", "low"]], "loads": [[1, "tool1"], [2, "tool2"]], "overlays": [[2, "mask2"]], "results": [[2, 0]]}
+  ]
+}

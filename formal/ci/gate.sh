@@ -4,7 +4,7 @@
 #   formal/ci/gate.sh --tier fast|deep [--only tlc|kani|anchors] [--update-anchors]
 #
 # checks
-#   kani     formal/kani sidecar harnesses and kernel mutants K1-K7      (formal/ci/kani.tsv)
+#   kani     wake-count and live session kernel proofs and mutants      (formal/ci/kani.tsv)
 #   tlc      TLC on manifest configs, P or V as expected                  (formal/ci/manifest.tsv)
 #   mutants  every kani mutant and every TLC V (mutant/negative) cfg must be killed; a survivor
 #            fails as "vacuous gate"                                      (rows of the two above)
@@ -75,6 +75,10 @@ for f in sorted(glob.glob(os.path.join(out, 'r', '*.tsv'))):
         p = l.rstrip('\n').split('\t')
         if len(p) == 4:
             rows.append(p)
+with open(os.path.join(out, 'tasks')) as tasks:
+    expected_kani = sum(line.startswith('kani\t') for line in tasks)
+if sum(r[0].startswith('kani ') for r in rows) != expected_kani:
+    sys.exit('FAIL missing or duplicate Kani results')
 order = lambda r: (0 if r[0].startswith('kani') else 1 if r[0].startswith('tlc') else 2, r[0])
 rows.sort(key=order)
 w = [max(len(r[i]) for r in rows + [['check', 'verdict', 'detail', 'command']]) for i in range(3)]

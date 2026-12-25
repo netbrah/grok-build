@@ -1,0 +1,16 @@
+{
+  "model": "JournalAtomicity",
+  "events": [
+    {"op": "reserve", "gen": 1, "writer_uuid": "u1"},
+    {"op": "lease", "gen": 1, "writer_uuid": "u1", "crc": 101, "computed_crc": 101, "cut": null},
+    {"op": "frame", "gen": 1, "writer_uuid": "u1", "seq": 2, "crc": 102, "computed_crc": 102, "out_of_band": true,
+     "body": {"kind": "SignalDelivered"}},
+    {"op": "frame", "gen": 1, "writer_uuid": "u1", "seq": 3, "crc": 103, "computed_crc": 103, "out_of_band": true,
+     "body": {"kind": "StepCancelRequested"}},
+    {"op": "crash", "gen": 1, "fenced": true},
+    {"op": "reserve", "gen": 2, "writer_uuid": "u2"},
+    {"op": "lease", "gen": 2, "writer_uuid": "u2", "crc": 204, "computed_crc": 204,
+     "cut": {"prev_gen": 1, "prev_writer_uuid": "u1", "accepted_through_seq": 3, "accepted_through_in_band_seq": 1, "accepted_tail_crc32c": 103}},
+    {"op": "read", "frames": [[1, 1, 101], [1, 2, 102], [1, 3, 103], [2, 4, 204]]}
+  ]
+}

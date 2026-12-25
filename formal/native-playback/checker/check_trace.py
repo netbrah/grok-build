@@ -46,6 +46,7 @@ TraceNotAccepted == k < Len(Trace)
   INACTIVE_PROJECT = TRUE
   COMPACT_DROPS_CLI = TRUE
   MaxTurns = {max(turns, 1)}
+  SIDEARM = "off" RESUME = "carry" COMPACT_RELEASE = TRUE PULLSRC = "session" DERIVE = TRUE STORE = "explicit" DERIVE_PERSIST = TRUE LEGACY_OWES = FALSE OVERLATCH = FALSE
 INIT TInit
 NEXT TNext
 INVARIANT TraceNotAccepted
@@ -62,5 +63,5 @@ CHECK_DEADLOCK FALSE
     else: verdict = "ERROR"; sys.stderr.write(o[-3000:])
     print(f"{verdict}\t{tr['id']}\t{tr.get('kind','')}\t{mode}\t{cut}\t{(g or ['?'])[-1]}/{(di or ['?'])[-1]}/{(dp or ['?'])[-1]}")
     shutil.rmtree(d, ignore_errors=True)
-    sys.exit(0 if verdict != "ERROR" else 2)
+    sys.exit({"PASS": 0, "FAIL": 1, "ERROR": 2}[verdict])
 main()
