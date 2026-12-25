@@ -38,10 +38,13 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             }
         };
         // Late Task spawn after user Stop (detached TaskTool background).
-        if !request.owner.is_workflow()
-            && self
-                .spawn_blocked_sessions
-                .contains(&request.parent_session_id)
+        if self
+            .teardown_drains
+            .contains_key(&request.parent_session_id)
+            || !request.owner.is_workflow()
+                && self
+                    .spawn_blocked_sessions
+                    .contains(&request.parent_session_id)
         {
             let _ = result_tx.send(rejected_spawn_result(
                 &request.id,
@@ -116,6 +119,8 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             let _ = result_tx.send(rejected_spawn_result(&id, &error, false));
             return;
         }
+        self.groups
+            .register(&request, spawner_session_id.as_deref());
         match admission {
             AdmissionDecision::Start => self.start_child(
                 *request,
@@ -199,9 +204,20 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         request: &mut SubagentRequest,
     ) -> Result<Option<NestedSpawner>, SubagentResult> {
         let Some(spawner) = self.active_child_for_session(&request.parent_session_id) else {
+            // A late nested call cannot claim to be a new root after its owner retires.
+            if self.graph.contains(&request.parent_session_id) {
+                return Err(rejected_spawn_result(
+                    &request.id,
+                    "parent subagent is not active",
+                    true,
+                ));
+            }
             return Ok(None);
         };
-        if spawner.cancellation.is_cancelled() {
+        if spawner.cancellation.is_cancelled()
+            || self.retiring.contains_key(&spawner.request.id)
+            || self.sealing.contains_key(&spawner.request.id)
+        {
             // The parent subagent is being torn down, so its late child
             // would be orphaned against the closed scope.
             return Err(rejected_spawn_result(
@@ -318,7 +334,10 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             return;
         };
         let source = match self.completed.get(resume_id) {
-            Some(child) if child.request.parent_session_id == request.parent_session_id => {
+            Some(child)
+                if child.resumable
+                    && child.request.parent_session_id == request.parent_session_id =>
+            {
                 let runtime = &child.request.runtime_overrides;
                 DurableResumeMetadata {
                     subagent_type: child.request.subagent_type.clone(),

@@ -51,6 +51,15 @@ pub struct TaskToolInput {
     )]
     pub run_in_background: bool,
 
+    /// Optional name for one automatic wake after the siblings in this batch settle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+
+    /// Positive worker execution budget in milliseconds, starting at admission.
+    #[serde(rename = "timeLimit", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub time_limit_ms: Option<u64>,
+
     /// Harness-internal only. Not advertised on the model-facing schema;
     /// JSON that still sends this key is ignored so a `general-purpose`
     /// child keeps its type's full toolset. Compat-harness adapters and
@@ -159,6 +168,10 @@ struct TaskToolInputDe {
     )]
     run_in_background: bool,
     #[serde(default)]
+    group: Option<String>,
+    #[serde(default, rename = "timeLimit")]
+    time_limit_ms: Option<u64>,
+    #[serde(default)]
     isolation: Option<SubagentIsolationMode>,
     #[serde(default)]
     resume_from: Option<String>,
@@ -187,6 +200,8 @@ impl Serialize for TaskToolInput {
                 .subagent_type_specified
                 .then_some(self.subagent_type.as_str()),
             run_in_background: self.run_in_background,
+            group: self.group.as_deref(),
+            time_limit_ms: self.time_limit_ms,
             isolation: self.isolation.as_ref(),
             resume_from: self.resume_from.as_deref(),
             cwd: self.cwd.as_deref(),
@@ -206,6 +221,10 @@ struct TaskToolInputSer<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     subagent_type: Option<&'a str>,
     run_in_background: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<&'a str>,
+    #[serde(rename = "timeLimit", skip_serializing_if = "Option::is_none")]
+    time_limit_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     isolation: Option<&'a SubagentIsolationMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -243,6 +262,8 @@ impl From<TaskToolInputDe> for TaskToolInput {
                 .unwrap_or_else(default_subagent_type),
             subagent_type_specified: specified,
             run_in_background: raw.run_in_background,
+            group: raw.group,
+            time_limit_ms: raw.time_limit_ms,
             capability_mode: None,
             isolation: raw.isolation,
             resume_from: raw.resume_from,
@@ -948,6 +969,16 @@ pub fn max_wait_block_ms() -> u64 {
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
         .unwrap_or(MAX_WAIT_BLOCK_MS_DEFAULT)
+        .clamp(MIN_WORKER_WAIT_MS, MAX_WAIT_BLOCK_MS_DEFAULT)
+}
+
+pub const MIN_WORKER_WAIT_MS: u64 = 10_000;
+
+/// Only called for a blocking wait. Legacy omitted or zero polls become status first.
+pub fn worker_wait_ms(timeout_ms: Option<u64>) -> u64 {
+    timeout_ms
+        .unwrap_or(30_000)
+        .clamp(MIN_WORKER_WAIT_MS, max_wait_block_ms())
 }
 
 /// Render a wait ceiling for tool descriptions, e.g. `3600000 (~1 h)`.
@@ -1077,6 +1108,39 @@ impl TaskOutputResult {
 // ───────────────────────────────────────────────────────────────────────────
 // `wait_tasks` tool — Input
 // ───────────────────────────────────────────────────────────────────────────
+
+/// Operations on an authorized worker. An interrupt never kills the worker or its children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitForAction {
+    Wait,
+    Status,
+    Kill,
+    Interrupt,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitForScope {
+    /// Any descendant of this session.
+    #[default]
+    Descendants,
+    /// Only workers launched directly by this session.
+    Children,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WaitForToolInput {
+    pub action: WaitForAction,
+    /// Worker id returned by task.
+    pub target: String,
+    #[serde(default)]
+    pub scope: WaitForScope,
+    /// Wait only. Defaults to 30,000 ms and clamps explicit values to 10,000 through {max_wait_ms}.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
 
 /// How a multi-wait (`wait_tasks`) request should resolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1623,7 +1687,7 @@ pub fn build_task_output_description(naming: &TaskOutputToolNaming) -> String {
         "Get output and status from a background task{target_suffix}.\n\n\
          Usage notes:\n\
          - Pass {task_ids_param} with one or more ids from {sources}{monitor_note}; for a single task use a one-element array. Multiple ids with a positive {timeout_ms_param} wait until all complete\n\
-         - Omit {timeout_ms_param} or pass 0 for a non-blocking status snapshot; set a positive {timeout_ms_param} to wait up to that many milliseconds, capped at {wait_cap}\n\
+         - Omit {timeout_ms_param} or pass 0 for a non-blocking status snapshot; set a positive {timeout_ms_param} to wait, capped at {wait_cap}. Worker waits have a minimum of 10,000 ms\n\
          - Returns current output, status, and exit code if completed{read_note}"
     )
 }
@@ -1695,7 +1759,7 @@ pub fn build_wait_tasks_description(naming: &WaitTasksToolNaming) -> String {
          Usage notes:\n\
          - task_ids: list of task IDs from {sources}\n\
          - mode: 'wait_all' or 'wait_any'\n\
-         - timeout_ms: optional max wait, default 30s, capped at {wait_cap}"
+         - timeout_ms: optional max wait, default 30s, capped at {wait_cap}. Worker waits have a minimum of 10,000 ms"
     )
 }
 
@@ -1777,6 +1841,42 @@ mod tests {
     /// effort), explicit values round-trip, and a `None` effort never
     /// serializes.
     #[test]
+    fn worker_group_and_time_limit_round_trip() {
+        let input: TaskToolInput = serde_json::from_value(serde_json::json!({
+            "prompt": "verify", "description": "verify", "group": "tests", "timeLimit": 75000
+        }))
+        .unwrap();
+        assert_eq!(input.group.as_deref(), Some("tests"));
+        assert_eq!(input.time_limit_ms, Some(75_000));
+        let encoded = serde_json::to_value(input).unwrap();
+        assert_eq!(encoded["timeLimit"], 75000);
+        assert!(encoded.get("time_limit_ms").is_none());
+        let schema = serde_json::to_value(schemars::schema_for!(TaskToolInput)).unwrap();
+        assert!(schema["properties"].get("timeLimit").is_some());
+        assert!(schema["properties"].get("group").is_some());
+    }
+
+    #[test]
+    fn worker_wait_bounds_and_legacy_polls() {
+        assert!(!task_output_waits(None));
+        assert!(!task_output_waits(Some(0)));
+        assert_eq!(worker_wait_ms(None), 30_000.min(max_wait_block_ms()));
+        for ms in [0, 1, 9_999, 10_000] {
+            assert_eq!(worker_wait_ms(Some(ms)), 10_000);
+        }
+        for ms in [3_600_000, 3_600_001, u64::MAX] {
+            assert_eq!(worker_wait_ms(Some(ms)), max_wait_block_ms());
+        }
+        for action in ["wait", "status", "kill", "interrupt"] {
+            let input: WaitForToolInput = serde_json::from_value(serde_json::json!({
+                "action": action, "target": "worker"
+            }))
+            .unwrap();
+            assert_eq!(input.scope, WaitForScope::Descendants);
+        }
+    }
+
+    #[test]
     fn task_tool_input_effort_wire_contract() {
         let input: TaskToolInput =
             serde_json::from_str(r#"{"description": "d", "prompt": "p"}"#).unwrap();
@@ -1795,6 +1895,8 @@ mod tests {
             description: "d".into(),
             subagent_type: default_subagent_type(),
             subagent_type_specified: false,
+            group: None,
+            time_limit_ms: None,
             run_in_background: false,
             capability_mode: None,
             isolation: None,
@@ -1819,6 +1921,8 @@ mod tests {
             description: "d".into(),
             subagent_type: "explore".into(),
             subagent_type_specified: true,
+            group: None,
+            time_limit_ms: None,
             run_in_background: false,
             capability_mode: None,
             isolation: None,
@@ -2368,7 +2472,7 @@ mod tests {
             "Get output and status from a background task, monitor, or subagent.\n\n\
              Usage notes:\n\
              - Pass task_ids with one or more ids from background=true commands or subagents (a monitor's task_id is returned by monitor); for a single task use a one-element array. Multiple ids with a positive timeout_ms wait until all complete\n\
-             - Omit timeout_ms or pass 0 for a non-blocking status snapshot; set a positive timeout_ms to wait up to that many milliseconds, capped at {max_wait_ms}\n\
+             - Omit timeout_ms or pass 0 for a non-blocking status snapshot; set a positive timeout_ms to wait, capped at {max_wait_ms}. Worker waits have a minimum of 10,000 ms\n\
              - Returns current output, status, and exit code if completed\n\
              - If output is large, use read_file on the output_file path"
         );
@@ -2391,7 +2495,7 @@ mod tests {
             "Get output and status from a background task or subagent.\n\n\
              Usage notes:\n\
              - Pass task_ids with one or more ids from run_in_background=true subagents; for a single task use a one-element array. Multiple ids with a positive timeout_ms wait until all complete\n\
-             - Omit timeout_ms or pass 0 for a non-blocking status snapshot; set a positive timeout_ms to wait up to that many milliseconds, capped at {max_wait_ms}\n\
+             - Omit timeout_ms or pass 0 for a non-blocking status snapshot; set a positive timeout_ms to wait, capped at {max_wait_ms}. Worker waits have a minimum of 10,000 ms\n\
              - Returns current output, status, and exit code if completed\n\
              - If output is large, use read_file on the output_file path"
         );
@@ -2412,7 +2516,7 @@ mod tests {
              Usage notes:\n\
              - task_ids: list of task IDs from background=true commands or subagents\n\
              - mode: 'wait_all' or 'wait_any'\n\
-             - timeout_ms: optional max wait, default 30s, capped at {max_wait_ms}"
+             - timeout_ms: optional max wait, default 30s, capped at {max_wait_ms}. Worker waits have a minimum of 10,000 ms"
         );
     }
 

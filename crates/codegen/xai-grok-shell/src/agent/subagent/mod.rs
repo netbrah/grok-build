@@ -63,6 +63,7 @@ pub(crate) use xai_grok_tools::implementations::grok_build::task::coordinator::{
     ChildRunOutput, StartedChild,
 };
 mod attempt_store;
+pub(crate) mod wait_for;
 mod child_runtime;
 mod handle_request;
 mod mod_adapter;

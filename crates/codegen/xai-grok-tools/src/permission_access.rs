@@ -30,6 +30,14 @@ impl From<&crate::types::ToolInput> for AccessKind {
                 glob: g.include.clone(),
             },
             ToolInput::TodoWrite(_) => AccessKind::Tool("todo_write".to_owned()),
+            ToolInput::WaitFor(input) => match input.action {
+                xai_tool_types::WaitForAction::Wait | xai_tool_types::WaitForAction::Status => {
+                    AccessKind::Read(None)
+                }
+                xai_tool_types::WaitForAction::Kill | xai_tool_types::WaitForAction::Interrupt => {
+                    AccessKind::Tool("kill_task".to_owned())
+                }
+            },
             ToolInput::KillTask(_) => AccessKind::Tool("kill_task".to_owned()),
             ToolInput::EnterPlanMode(_) => AccessKind::Tool("enter_plan_mode".to_owned()),
             ToolInput::ExitPlanMode(_) => AccessKind::Tool("exit_plan_mode".to_owned()),
@@ -322,6 +330,26 @@ mod tests {
         );
     }
     #[test]
+    fn wait_for_mutations_require_the_existing_kill_permission() {
+        use crate::types::ToolInput;
+        use xai_tool_types::{WaitForAction::*, WaitForToolInput};
+        let access = |action| {
+            AccessKind::from(&ToolInput::WaitFor(WaitForToolInput {
+                action,
+                target: "worker".into(),
+                scope: Default::default(),
+                timeout_ms: None,
+            }))
+        };
+        for action in [Wait, Status] {
+            assert!(matches!(access(action), AccessKind::Read(None)));
+        }
+        for action in [Interrupt, Kill] {
+            assert!(matches!(access(action), AccessKind::Tool(tool) if tool == "kill_task"));
+        }
+    }
+
+    #[test]
     fn web_fetch_maps_to_web_fetch_access() {
         use crate::implementations::grok_build::web_fetch::WebFetchInput;
         use crate::types::ToolInput;
@@ -401,6 +429,8 @@ mod tests {
                 description: "spawn".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -453,6 +483,8 @@ mod tests {
             description: "spawn".into(),
             subagent_type: "general-purpose".into(),
             subagent_type_specified: false,
+            group: None,
+            time_limit_ms: None,
             run_in_background: false,
             capability_mode: None,
             isolation: None,

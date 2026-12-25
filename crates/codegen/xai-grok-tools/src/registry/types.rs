@@ -1085,6 +1085,7 @@ impl ToolRegistryBuilder {
                 grok_build::task_output::terminal_command::TerminalCommandOutputParams,
             >();
         b.register::<grok_build::WaitTasksTool>();
+        b.register::<grok_build::WaitForTool>();
         b.register_with_params::<grok_build::TaskTool, grok_build::task::TaskParams>();
         b.register::<grok_build::SendSubagentMessageTool>();
         // Native v2 multi-agent tools (MA-3): registered like every other
@@ -2193,6 +2194,7 @@ impl FinalizedToolset {
                     return;
                 }
             };
+            let spill = crate::util::spill::SpillContext::from_call(&ctx);
             let mut inner = lr_handle.execute(ctx, canonical_params).await;
             while let Some(item) = inner.next().await {
                 match item {
@@ -2204,7 +2206,7 @@ impl FinalizedToolset {
                         drop(permit);
                         let run_result = match result {
                             Ok(typed) => this
-                                .finalize_output(typed.value, &output_converter, effective_tool_name)
+                                .finalize_output(typed.value, &output_converter, effective_tool_name, &spill)
                                 .await,
                             Err(e) => Err(e),
                         };
@@ -2335,6 +2337,7 @@ impl FinalizedToolset {
         value: serde_json::Value,
         output_converter: &OutputConverter,
         effective_tool_name: Option<String>,
+        spill: &crate::util::spill::SpillContext,
     ) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
         let output = (output_converter)(value)
             .map_err(|e| xai_tool_runtime::ToolError::custom("output_decoding", e.to_string()))?;
@@ -2365,6 +2368,14 @@ impl FinalizedToolset {
             reminders,
             self.system_reminder_tag,
         );
+        let prompt_text = if matches!(
+            &output,
+            ToolOutput::TaskOutput(_) | ToolOutput::SubagentCompleted(_)
+        ) {
+            grok_build::task_output::bounded_worker_response(prompt_text, spill).await
+        } else {
+            prompt_text
+        };
         {
             let res = self.resources.lock().await;
             self.resources_persistence.save(&res);
@@ -5358,6 +5369,7 @@ mod tests {
                 tool("GrokBuild:task"),
                 tool("GrokBuild:get_task_output"),
                 tool("GrokBuild:wait_tasks"),
+                tool("GrokBuild:wait_for"),
                 tool("GrokBuild:kill_task"),
             ],
             behavior_preset: None,
@@ -5391,6 +5403,19 @@ mod tests {
             desc_of("run_terminal_cmd").contains("`block_until_ms`"),
             "bash description must resolve params.execute.block_until_ms"
         );
+        let worker = defs
+            .iter()
+            .find(|d| d.function.name == "wait_for")
+            .expect("worker controls registered");
+        let schema = &worker.function.parameters;
+        assert_eq!(
+            schema.pointer("/properties/timeout_ms/maximum").and_then(|v| v.as_u64()),
+            Some(xai_tool_types::max_wait_block_ms())
+        );
+        for field in ["action", "scope", "target"] {
+            assert!(schema["properties"].get(field).is_some());
+        }
+        assert!(!desc_of("wait_for").contains("{max_wait_ms}"));
         for name in ["get_task_output", "wait_tasks"] {
             let desc = desc_of(name);
             assert!(

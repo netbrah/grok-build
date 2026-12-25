@@ -150,6 +150,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         wake_request.prompt = request.text().to_string();
         wake_request.fork_context = false;
         wake_request.parent_prompt_id = None;
+        wake_request.runtime_overrides.group = None;
         wake_request.run_in_background = true;
         wake_request.surface_completion = false;
         wake_request.await_to_completion = false;

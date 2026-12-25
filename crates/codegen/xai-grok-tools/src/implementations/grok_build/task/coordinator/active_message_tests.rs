@@ -697,7 +697,7 @@ async fn global_ingress_cap_rejects_before_enqueue_and_drains() {
             .is_ok()
     );
     drop(coordinator);
-    assert!(await_with_timeout(response).await.is_err());
+    assert_eq!(response_outcome(response).await, ActiveAgentMessageOutcome::ChannelClosed);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1348,12 +1348,15 @@ async fn cancel_workflow_run_rejects_parked_send() {
             // Cancel replies without admitting, so no ingress permit is held.
             permit: None,
         });
-    coordinator.cancel_workflow_children("run-1", Some("parent"));
+    let (respond_to, drain) = oneshot::channel();
+    coordinator.cancel_workflow_children("run-1", Some("parent"), respond_to);
     assert_eq!(
         ActiveAgentMessageOutcome::NotActiveOrFinalizing,
         response_outcome(rx).await
     );
     assert!(admissions.try_recv().is_err());
+    drop(coordinator);
+    assert!(matches!(drain.await.unwrap(), super::super::SubagentCancelOutcome::Abandoned));
 }
 
 #[tokio::test]

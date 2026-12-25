@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 pub(super) struct NativeWaiter {
     pub(super) deadline: tokio::time::Instant,
-    respond_to: oneshot::Sender<Result<Value, String>>,
+    pub(super) respond_to: oneshot::Sender<Result<Value, String>>,
 }
 
 pub fn valid_task_name(name: &str) -> bool {

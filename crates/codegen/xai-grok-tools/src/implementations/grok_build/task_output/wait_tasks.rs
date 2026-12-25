@@ -150,6 +150,7 @@ impl xai_tool_runtime::Tool for WaitTasksTool {
         use crate::types::tool_metadata::shared_resources;
 
         let resources = shared_resources(&ctx)?;
+        crate::contract::WorkspacePermit::release_for_wait(&ctx);
         let spill = ctx.get::<crate::util::spill::SpillContext>();
 
         if input.task_ids.is_empty() {
@@ -239,6 +240,11 @@ impl xai_tool_runtime::Tool for WaitTasksTool {
             !initial.pending_bash_ids.is_empty() || !initial.pending_subagent_ids.is_empty();
 
         let results = if has_pending {
+            let timeout = if initial.pending_subagent_ids.is_empty() {
+                timeout
+            } else {
+                std::time::Duration::from_millis(xai_tool_types::worker_wait_ms(input.timeout_ms))
+            };
             let deadline = tokio::time::Instant::now() + timeout;
             let wait_hint = wait_any_event_driven(
                 &terminal,

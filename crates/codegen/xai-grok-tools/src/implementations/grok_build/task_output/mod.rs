@@ -4,9 +4,11 @@
 //! by the legacy `wait_tasks` tool.
 
 pub mod terminal_command;
+mod wait_for;
 pub mod wait_tasks;
 use std::time::Duration;
 pub use terminal_command::GetTerminalCommandOutputTool;
+pub use wait_for::WaitForTool;
 pub use wait_tasks::WaitTasksTool;
 
 use crate::DEFAULT_TOOL_OUTPUT_BYTES;
@@ -25,6 +27,18 @@ use crate::util::spill::SpillContext;
 use xai_tool_types::{
     MultiTaskOutputResult, TaskOutputOutput, TaskOutputResult, TaskOutputToolInput,
 };
+
+pub(crate) const WORKER_RESPONSE_BYTES: usize = 50_000;
+
+/// The byte bound also bounds the character count. Charge headers, hints and reminders
+/// once for the entire reply, even when the caller waited on multiple tasks.
+pub(crate) async fn bounded_worker_response(text: String, spill: &SpillContext) -> String {
+    if text.len() <= WORKER_RESPONSE_BYTES {
+        text
+    } else {
+        spill.render(&text, WORKER_RESPONSE_BYTES).await
+    }
+}
 
 /// Default wait budget when a caller is already in wait mode but omitted `timeout_ms` (legacy
 /// `wait_tasks` / internal `capped_wait_timeout`). On `get_task_output`, omitting `timeout_ms` is a
@@ -106,6 +120,8 @@ fn still_running_wait_hint(hint: WaitHint, subject: WaitSubject) -> String {
                 format!(
                     "Waited {waited_label}, the per-call maximum, of the {requested_label} you requested."
                 )
+            } else if requested < waited {
+                format!("Waited {waited_label}, the minimum for worker waits.")
             } else {
                 format!("Waited the requested {waited_label}.")
             };
@@ -271,7 +287,7 @@ impl TaskOutputTool {
         // Same cap as the bash path: a blocking subagent query can't wedge the
         // turn beyond the wait cap (the parent is pinged when the child finishes).
         let query_timeout_ms = if waits {
-            Some(capped_wait_timeout(timeout_ms, wait_cap).as_millis() as u64)
+            Some(xai_tool_types::worker_wait_ms(timeout_ms))
         } else {
             timeout_ms
         };
@@ -281,6 +297,14 @@ impl TaskOutputTool {
                 .query(task_id, waits, query_timeout_ms)
                 .await
         {
+            let wait_hint = if waits {
+                WaitHint::Elapsed {
+                    requested: requested_wait_timeout(timeout_ms),
+                    waited: Duration::from_millis(xai_tool_types::worker_wait_ms(timeout_ms)),
+                }
+            } else {
+                WaitHint::NotRequested
+            };
             return Ok(format_subagent_snapshot(&snapshot, wait_hint));
         }
 
@@ -376,6 +400,11 @@ impl TaskOutputTool {
         let results = if waits
             && (!initial.pending_bash_ids.is_empty() || !initial.pending_subagent_ids.is_empty())
         {
+            let timeout = if initial.pending_subagent_ids.is_empty() {
+                timeout
+            } else {
+                Duration::from_millis(xai_tool_types::worker_wait_ms(timeout_ms))
+            };
             let deadline = tokio::time::Instant::now() + timeout;
             let wait_hint = wait_all_event_driven(
                 &terminal,
@@ -970,6 +999,7 @@ impl TaskOutputTool {
         use crate::types::tool_metadata::shared_resources;
         let resources = shared_resources(&ctx)?;
 
+        crate::contract::WorkspacePermit::release_for_wait(&ctx);
         let ids = input.resolved_task_ids();
         if ids.is_empty() {
             return Err(xai_tool_runtime::ToolError::invalid_arguments(
@@ -2891,6 +2921,53 @@ mod tests {
                 assert_eq!(first.status, "completed");
             }
             other => panic!("Expected MultiResult, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod response_budget_tests {
+    use super::*;
+    use crate::types::output::ToolOutput;
+    use crate::util::spill::tests::{REFERENCE, Store};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn response_budget_counts_multibyte_text_and_spills_only_over_limit() {
+        let store = Arc::new(Store::default());
+        let spill = SpillContext::new(store.clone());
+        let exact = "é".repeat(25_000);
+        assert_eq!(bounded_worker_response(exact.clone(), &spill).await, exact);
+        assert!(store.0.lock().is_empty());
+        let too_large = format!("{exact}x");
+        let preview = bounded_worker_response(too_large.clone(), &spill).await;
+        assert!(preview.len() <= 50_000);
+        assert!(preview.contains(REFERENCE));
+        assert_eq!(spill.read(REFERENCE).await.unwrap(), too_large);
+    }
+
+    #[tokio::test]
+    async fn response_budget_includes_failure_framing_and_group_totals() {
+        let store = Arc::new(Store::default());
+        let spill = SpillContext::new(store.clone());
+        let task = |status: &str, len| TaskOutputResult {
+            task_id: status.to_owned(),
+            status: status.to_owned(),
+            output: "x".repeat(len),
+            ..Default::default()
+        };
+        for result in [
+            TaskOutputOutput::Result(task("failed", 49_999)),
+            TaskOutputOutput::MultiResult(MultiTaskOutputResult {
+                mode: "wait_all".to_owned(),
+                results: vec![task("failed", 25_000), task("completed", 25_000)],
+                summary: "2/2".to_owned(),
+            }),
+        ] {
+            let full = ToolOutput::TaskOutput(result).to_prompt_format();
+            let rendered = bounded_worker_response(full.clone(), &spill).await;
+            assert!(rendered.len() <= WORKER_RESPONSE_BYTES && rendered.contains(REFERENCE));
+            assert_eq!(spill.read(REFERENCE).await.unwrap(), full);
         }
     }
 }

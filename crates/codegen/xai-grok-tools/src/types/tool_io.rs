@@ -67,6 +67,7 @@ pub enum ToolInput {
     MCPTool(MCPToolInput),
     TaskOutput(TaskOutputToolInput),
     WaitTasks(WaitTasksToolInput),
+    WaitFor(xai_tool_types::WaitForToolInput),
     KillTask(KillTaskToolInput),
     Task(TaskToolInput),
     WebSearch(WebSearchInput),

@@ -372,6 +372,18 @@ impl xai_tool_runtime::Tool for TaskTool {
             .get::<xai_tool_runtime::Cancellation>()
             .map(|cancellation| cancellation.0.clone());
 
+        if input.time_limit_ms == Some(0) {
+            return Err(xai_tool_runtime::ToolError::invalid_arguments(
+                "timeLimit must be positive",
+            ));
+        }
+        let group = input.group.as_deref().map(str::trim);
+        if group.is_some_and(str::is_empty) {
+            return Err(xai_tool_runtime::ToolError::invalid_arguments(
+                "group must not be empty",
+            ));
+        }
+
         // 1. Depth check
         let (
             depth,
@@ -665,6 +677,8 @@ impl xai_tool_runtime::Tool for TaskTool {
             cwd,
             runtime_overrides: SubagentRuntimeOverrides {
                 native_agent: native_agent.clone(),
+                group: group.map(str::to_owned),
+                time_limit_ms: input.time_limit_ms,
                 model,
                 model_override_provenance: ModelOverrideProvenance::Tool {
                     selection: model_selection,
@@ -864,9 +878,13 @@ impl xai_tool_runtime::Tool for TaskTool {
             }))
         } else {
             Err(xai_tool_runtime::ToolError::invalid_arguments(
-                result
-                    .error
-                    .unwrap_or_else(|| "Unknown subagent error".to_string()),
+                super::task_output::bounded_worker_response(
+                    result
+                        .error
+                        .unwrap_or_else(|| "Unknown subagent error".to_string()),
+                    &crate::util::spill::SpillContext::from_call(&ctx),
+                )
+                .await,
             ))
         }
     }
@@ -1024,6 +1042,8 @@ mod tests {
                 prompt: "do something".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -1088,6 +1108,8 @@ mod tests {
                 prompt: "should be allowed at max_depth=2".into(),
                 subagent_type: "explore".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: true,
                 capability_mode: None,
                 isolation: None,
@@ -1125,6 +1147,8 @@ mod tests {
                 prompt: "should be rejected".into(),
                 subagent_type: "explore".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -1159,6 +1183,8 @@ mod tests {
                 prompt: "do something".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -1220,6 +1246,8 @@ mod tests {
                 prompt: "Search for authentication middleware files".into(),
                 subagent_type: "explore".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -1279,6 +1307,8 @@ mod tests {
                 prompt: "do something".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -1325,6 +1355,8 @@ mod tests {
                 prompt: "do something".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -1436,6 +1468,8 @@ mod tests {
             prompt: "do it".into(),
             subagent_type: subagent_type.into(),
             subagent_type_specified: false,
+            group: None,
+            time_limit_ms: None,
             run_in_background: background,
             capability_mode: None,
             isolation: None,
@@ -2474,6 +2508,8 @@ mod tests {
             prompt: "search for bugs".into(),
             subagent_type: "explore".into(),
             subagent_type_specified: true,
+            group: None,
+            time_limit_ms: None,
             run_in_background: true,
             capability_mode: Some(SubagentCapabilityMode::ReadOnly),
             isolation: Some(SubagentIsolationMode::Worktree),
@@ -2762,6 +2798,8 @@ mod tests {
             prompt: "p".into(),
             subagent_type: "general-purpose".into(),
             subagent_type_specified: false,
+            group: None,
+            time_limit_ms: None,
             run_in_background: false,
             capability_mode: None,
             isolation: None,
@@ -2814,6 +2852,8 @@ mod tests {
                 prompt: "p".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -2853,6 +2893,8 @@ mod tests {
             prompt: "p".into(),
             subagent_type: "general-purpose".into(),
             subagent_type_specified: false,
+            group: None,
+            time_limit_ms: None,
             run_in_background: false,
             capability_mode: None,
             isolation: None,
@@ -2902,6 +2944,8 @@ mod tests {
                 prompt: "continue".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -2971,6 +3015,8 @@ mod tests {
                     prompt: "work".into(),
                     subagent_type: "general-purpose".into(),
                     subagent_type_specified: false,
+                    group: None,
+                    time_limit_ms: None,
                     run_in_background: false,
                     capability_mode: None,
                     isolation: None,
@@ -3020,6 +3066,8 @@ mod tests {
             prompt: "p".into(),
             subagent_type: "general-purpose".into(),
             subagent_type_specified: false,
+            group: None,
+            time_limit_ms: None,
             run_in_background: false,
             capability_mode: None,
             isolation: None,
@@ -3051,6 +3099,8 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: Some(SubagentIsolationMode::Worktree),
@@ -3108,6 +3158,8 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: Some(SubagentIsolationMode::Worktree),
@@ -3161,6 +3213,8 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: Some(SubagentIsolationMode::Worktree),
@@ -3214,6 +3268,8 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: Some(SubagentIsolationMode::Worktree),
@@ -3270,6 +3326,8 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: Some(SubagentIsolationMode::Worktree),
@@ -3307,6 +3365,8 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -3365,6 +3425,8 @@ mod tests {
                     prompt: "work".into(),
                     subagent_type: "general-purpose".into(),
                     subagent_type_specified: false,
+                    group: None,
+                    time_limit_ms: None,
                     run_in_background: false,
                     capability_mode: None,
                     isolation: None,
@@ -3421,6 +3483,8 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -3481,6 +3545,8 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,
@@ -3536,6 +3602,8 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: Some(SubagentIsolationMode::None),
@@ -3587,6 +3655,8 @@ mod tests {
                 prompt: "work".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                group: None,
+                time_limit_ms: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,

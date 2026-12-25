@@ -354,10 +354,6 @@ impl SpawnReadyMessages {
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.parked.is_empty()
-    }
-
     pub(super) fn clear(&mut self) {
         self.parked.clear();
     }
@@ -544,6 +540,15 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         quota_admission: Option<ActiveMessageQuotaAdmission>,
         ingress: ActiveMessageIngress,
     ) {
+        if matches!(&decision,
+            ResolvedSend::Admit { subagent_id, .. }
+            | ResolvedSend::Park { subagent_id, .. }
+            | ResolvedSend::Wake { subagent_id, .. }
+            if self.retiring.contains_key(subagent_id) || self.sealing.contains_key(subagent_id))
+        {
+            let _ = ingress.request.respond_to.send(ActiveAgentMessageOutcome::NotActiveOrFinalizing);
+            return;
+        }
         let begin_pair =
             |this: &mut Self, target: TargetIncarnationKey, ingress: &ActiveMessageIngress| {
                 quota_admission.map_or_else(

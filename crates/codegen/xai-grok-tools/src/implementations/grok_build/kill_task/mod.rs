@@ -225,6 +225,7 @@ impl xai_tool_runtime::Tool for KillTaskTool {
                 message: "Task had already completed".to_string(),
             })),
             KillOutcome::NotFound => {
+                crate::contract::WorkspacePermit::release_for_wait(&ctx);
                 // Try subagent cancel via backend
                 let backend = {
                     resources
@@ -241,6 +242,13 @@ impl xai_tool_runtime::Tool for KillTaskTool {
                                 task_id: input.task_id.clone(),
                                 outcome: "killed".to_string(),
                                 message: "Subagent cancellation initiated".to_string(),
+                            })
+                        }
+                        SubagentCancelOutcome::Abandoned => {
+                            KillTaskOutput::Result(KillTaskResult {
+                                task_id: input.task_id.clone(),
+                                outcome: "indeterminate".to_owned(),
+                                message: "Unable to confirm worker exit.".to_owned(),
                             })
                         }
                         SubagentCancelOutcome::AlreadyFinished { status } => {

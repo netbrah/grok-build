@@ -122,6 +122,7 @@ pub(in crate::implementations::grok_build::task::coordinator) struct RunnerBehav
 
 struct TestRunner {
     behavior: RunnerBehavior,
+    group_wakes: mpsc::UnboundedSender<GroupWake>,
     start: tokio::sync::broadcast::Sender<()>,
     finish: tokio::sync::broadcast::Sender<()>,
     /// Per-id counterpart of `finish`.
@@ -330,7 +331,10 @@ impl ChildRunner for TestRunner {
             let result = tokio::select! {
                 _ = cancellation.cancelled() => {
                     if wait_after_cancel {
-                        let _ = finish.recv().await;
+                        tokio::select! {
+                            _ = finish.recv() => {},
+                            _ = finish_one_for(&mut finish_one, &request.id) => {},
+                        }
                     }
                     cancelled_result(&request)
                 },
@@ -370,6 +374,31 @@ impl ChildRunner for TestRunner {
         self.behavior
             .durable_resume_metadata
             .map(|load| load(resume_id))
+    }
+
+    fn settle(
+        &self,
+        request: SubagentRequest,
+        _attempt_id: xai_message_delivery_core::AttemptId,
+        _ending: Ending,
+        mut output: ChildRunOutput<Self::CompletionData>,
+    ) -> Result<Self::RunFuture, ChildRunOutput<Self::CompletionData>> {
+        if request.id != "receipt-pending" {
+            return Err(output);
+        }
+        let mut gate = self.start.subscribe();
+        let _ = self.failed_wake_teardown_ready.send(());
+        Ok(Box::pin(async move {
+            let _ = gate.recv().await;
+            output.result =
+                SubagentResult::indeterminate(&request.id, &request.id, "Receipt missing.");
+            output
+        }))
+    }
+
+    fn on_group_wake(&self, parent: &str, wake: GroupWake) {
+        assert_eq!(parent, "parent");
+        let _ = self.group_wakes.send(wake);
     }
 
     fn supports_wake(&self) -> bool {
@@ -478,6 +507,7 @@ pub(in crate::implementations::grok_build::task::coordinator) fn request(
 }
 
 pub(in crate::implementations::grok_build::task::coordinator) struct Harness {
+    group_wakes: mpsc::UnboundedReceiver<GroupWake>,
     pub(in crate::implementations::grok_build::task::coordinator) backend: ChannelBackend,
     pub(in crate::implementations::grok_build::task::coordinator) start:
         tokio::sync::broadcast::Sender<()>,
@@ -549,6 +579,7 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
     let (finish, _) = tokio::sync::broadcast::channel(4);
     let (finish_one, _) = tokio::sync::broadcast::channel(4);
     let (completion_tx, completions) = mpsc::unbounded_channel();
+    let (group_tx, group_wakes) = mpsc::unbounded_channel();
     let (failed_wake_teardown_ready_tx, failed_wake_teardown_ready) = mpsc::unbounded_channel();
     let (terminal_publication_tx, terminal_publications) = mpsc::unbounded_channel();
     let (request_tx, requests) = mpsc::unbounded_channel();
@@ -565,6 +596,7 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
         SubagentCoordinator::from_channel(
             command_rx,
             TestRunner {
+                group_wakes: group_tx,
                 behavior,
                 start: start.clone(),
                 finish: finish.clone(),
@@ -597,6 +629,7 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
         finish,
         finish_one,
         completions,
+        group_wakes,
         failed_wake_teardown_ready,
         terminal_publications,
         requests,
@@ -628,6 +661,7 @@ fn harness_with_admission_gate(
     let (finish, _) = tokio::sync::broadcast::channel(4);
     let (finish_one, _) = tokio::sync::broadcast::channel(4);
     let (completion_tx, completions) = mpsc::unbounded_channel();
+    let (group_tx, group_wakes) = mpsc::unbounded_channel();
     let (failed_wake_teardown_ready_tx, failed_wake_teardown_ready) = mpsc::unbounded_channel();
     let (terminal_publication_tx, terminal_publications) = mpsc::unbounded_channel();
     let (request_tx, requests) = mpsc::unbounded_channel();
@@ -650,6 +684,7 @@ fn harness_with_admission_gate(
         SubagentCoordinator::from_channel(
             command_rx,
             TestRunner {
+                group_wakes: group_tx,
                 behavior: RunnerBehavior {
                     wait_before_start,
                     ..Default::default()
@@ -683,6 +718,7 @@ fn harness_with_admission_gate(
             finish,
             finish_one,
             completions,
+            group_wakes,
             failed_wake_teardown_ready,
             terminal_publications,
             requests,
@@ -1522,7 +1558,7 @@ async fn dropping_coordinator_cancels_live_child() {
     tokio::time::timeout(std::time::Duration::from_secs(1), cancellation.cancelled())
         .await
         .expect("coordinator drop should cancel child");
-    assert!(spawn.await.unwrap().is_err());
+    assert!(spawn.await.unwrap().unwrap().is_indeterminate());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1842,9 +1878,7 @@ async fn teardown_holds_admission_until_children_drain_then_reopens() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn teardown_drain_deadline_reopens_spawns() {
-    // A cancelled child that never finishes must not block spawns for the
-    // process lifetime: the coordinator's backstop deadline force-reopens.
+async fn teardown_timeout_reports_abandonment_and_fences_late_spawns() {
     let mut harness = harness_with_options(
         RunnerBehavior {
             wait_before_start: true,
@@ -1880,34 +1914,19 @@ async fn teardown_drain_deadline_reopens_spawns() {
         "spawn must be refused while the teardown drains"
     );
 
-    // Past the backstop: the hold force-clears and the ack resolves even
-    // though the child is still stuck.
     tokio::time::advance(TEARDOWN_DRAIN_MAX + std::time::Duration::from_secs(1)).await;
-    tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+    assert_eq!(rx.await.unwrap(), SubagentDrainOutcome::Abandoned);
+    assert!(child.await.unwrap().unwrap().is_indeterminate());
+    assert!(parent_backend(&harness).open_spawn_admission());
+    let late = harness
+        .backend
+        .spawn(request("after-deadline", false), None)
         .await
-        .expect("drain ack after deadline")
-        .expect("drain channel");
-
-    // Admission reopened: a later spawn on the same session starts.
-    let _admitted = tokio::spawn({
-        let backend = harness.backend.clone();
-        let mut req = request("after-deadline", false);
-        req.parent_session_id = "parent".to_owned();
-        async move { backend.spawn(req, None).await }
-    });
-    assert_eq!(
-        harness
-            .requests
-            .recv()
-            .await
-            .as_ref()
-            .map(|r| r.id.as_str()),
-        Some("after-deadline"),
-        "spawn must be admitted once the drain deadline force-reopens admission"
-    );
-
+        .unwrap();
+    assert!(late.cancelled);
+    assert!(harness.requests.try_recv().is_err());
+    assert!(harness.backend.inspect("stuck").await.is_some());
     let _ = harness.finish.send(());
-    let _ = child.await;
     harness.actor.abort();
 }
 
@@ -3301,7 +3320,7 @@ async fn cancelled_spawner_does_not_receive_grandchild_completion() {
     ));
 
     let _ = harness.finish_one.send("grandchild".to_owned());
-    assert!(grandchild.await.unwrap().unwrap().success);
+    assert!(grandchild.await.unwrap().unwrap().cancelled);
     harness.completions.recv().await.expect("grandchild done");
     assert!(
         buffered_completion_ids(&harness, Some("child"))
@@ -4229,7 +4248,7 @@ async fn dropping_the_actor_resolves_queued_callers_without_host_callbacks() {
         parked.cancelled,
         "the destructor must resolve a queued caller: {parked:?}"
     );
-    assert!(held.await.expect("join").is_err());
+    assert!(held.await.expect("join").unwrap().is_indeterminate());
     assert!(
         harness.completions.try_recv().is_err(),
         "the destructor must not run host completion callbacks"
@@ -4655,4 +4674,414 @@ fn mailbox_message(
         created_at_ms: 1,
         native: None,
     }
+}
+
+fn worker_action(
+    target: &str,
+    action: xai_tool_types::WaitForAction,
+) -> xai_tool_types::WaitForToolInput {
+    xai_tool_types::WaitForToolInput {
+        action,
+        target: target.to_owned(),
+        scope: xai_tool_types::WaitForScope::Descendants,
+        timeout_ms: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_for_scopes_expiry_interrupt_and_kill_share_a_worker() {
+    use crate::implementations::grok_build::task::types::WorkerControlOutcome as Outcome;
+    use xai_tool_types::WaitForAction::*;
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    let backend = parent_backend(&harness);
+    let other = session_backend(&harness, "foreign");
+    let worker = spawn_session_child(&mut harness, "controlled", "parent").await;
+    assert_eq!(harness.started.recv().await.as_deref(), Some("controlled"));
+    for action in [Status, Wait, Kill, Interrupt] {
+        assert!(matches!(
+            other.wait_for(worker_action("controlled", action)).await,
+            Outcome::NotFound
+        ));
+        assert!(matches!(
+            backend.wait_for(worker_action("parent", action)).await,
+            Outcome::NotFound
+        ));
+    }
+    assert!(matches!(
+        backend
+            .wait_for(worker_action("controlled", Interrupt))
+            .await,
+        Outcome::Interrupted
+    ));
+    assert_eq!(
+        harness
+            .interruptions
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(
+        matches!(backend.wait_for(worker_action("controlled", Status)).await, Outcome::Snapshot(snapshot) if snapshot.is_running())
+    );
+    let mut wait = worker_action("controlled", Wait);
+    wait.timeout_ms = Some(1);
+    let start = tokio::time::Instant::now();
+    assert!(
+        matches!(backend.wait_for(wait).await, Outcome::Snapshot(snapshot) if snapshot.is_running())
+    );
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(10));
+    assert!(!worker.is_finished());
+    assert!(matches!(
+        backend.wait_for(worker_action("controlled", Kill)).await,
+        Outcome::Pending
+    ));
+    assert!(worker.await.unwrap().unwrap().cancelled);
+    assert!(
+        matches!(backend.wait_for(worker_action("controlled", Wait)).await, Outcome::Snapshot(s) if s.status.is_terminal())
+    );
+    assert!(!harness.completions.recv().await.unwrap().should_surface);
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn receipt_wait_keeps_controls_live_and_never_leaks_provisional_success() {
+    use crate::implementations::grok_build::task::types::WorkerControlOutcome as Outcome;
+    use xai_tool_types::WaitForAction::*;
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    let backend = parent_backend(&harness);
+    let worker = spawn_session_child(&mut harness, "receipt-pending", "parent").await;
+    harness.started.recv().await.unwrap();
+    let _ = harness.finish.send(());
+    harness.failed_wake_teardown_ready.recv().await.unwrap();
+    let waiter = tokio::spawn({
+        let backend = backend.clone();
+        async move {
+            backend
+                .wait_for(worker_action("receipt-pending", Wait))
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        matches!(backend.wait_for(worker_action("receipt-pending", Status)).await, Outcome::Snapshot(s) if s.is_running())
+    );
+    assert!(!worker.is_finished() && !waiter.is_finished());
+    assert!(harness.completions.try_recv().is_err());
+    let _ = harness.start.send(());
+    assert!(worker.await.unwrap().unwrap().is_indeterminate());
+    assert!(matches!(waiter.await.unwrap(), Outcome::Abandoned));
+    assert!(!harness.completions.recv().await.unwrap().should_surface);
+    assert_eq!(
+        backend
+            .teardown_session_and_drain("parent", std::time::Duration::from_secs(1))
+            .await,
+        SubagentDrainOutcome::Abandoned
+    );
+    assert!(backend.open_spawn_admission());
+    assert!(
+        backend
+            .spawn(request("blocked-until-reconciled", false), None)
+            .await
+            .unwrap()
+            .cancelled
+    );
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn owner_abort_settles_spawn_control_and_session_drain() {
+    use crate::implementations::grok_build::task::types::WorkerControlOutcome;
+    let mut harness = harness_with_options(
+        RunnerBehavior {
+            wait_after_cancel: true,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    let spawn = spawn_session_child(&mut harness, "abort", "parent").await;
+    harness.started.recv().await.unwrap();
+    let (respond_to, wait) = oneshot::channel();
+    let tx = harness.backend.sender();
+    tx.send(SubagentEvent::WaitFor {
+        parent_session_id: "parent".to_owned(),
+        input: worker_action("abort", xai_tool_types::WaitForAction::Wait),
+        respond_to,
+    })
+    .unwrap();
+    let (respond_to, drain) = oneshot::channel();
+    tx.send(SubagentEvent::TeardownSession {
+        parent_session_id: "parent".to_owned(),
+        respond_to: Some(respond_to),
+    })
+    .unwrap();
+    assert!(harness.backend.inspect("abort").await.is_some());
+    harness.actor.abort();
+    assert!(spawn.await.unwrap().unwrap().is_indeterminate());
+    assert!(matches!(
+        wait.await.unwrap(),
+        WorkerControlOutcome::Abandoned
+    ));
+    assert_eq!(drain.await.unwrap(), SubagentDrainOutcome::Abandoned);
+}
+
+#[tokio::test]
+async fn hard_kill_waits_for_leaf_exit_and_spares_siblings() {
+    use crate::implementations::grok_build::task::types::WorkerControlOutcome;
+    use xai_tool_types::WaitForAction;
+    let mut harness = harness_with_options(
+        RunnerBehavior {
+            wait_after_cancel: true,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    let parent = parent_backend(&harness);
+    let child = request("child", true);
+    let child_cancel = child.cancel_token.clone();
+    let child_backend = spawn_child_with(&mut harness, false, child).await;
+    let leaf = request("leaf", true);
+    let leaf_cancel = leaf.cancel_token.clone();
+    let leaf_spawn = spawn_nested(&mut harness, &child_backend, leaf).await;
+    harness.started.recv().await.unwrap();
+    let sibling = spawn_session_child(&mut harness, "sibling", "parent").await;
+    harness.started.recv().await.unwrap();
+    let mut direct = worker_action("leaf", WaitForAction::Kill);
+    direct.scope = xai_tool_types::WaitForScope::Children;
+    assert!(matches!(
+        parent.wait_for(direct).await,
+        WorkerControlOutcome::NotFound
+    ));
+    assert_eq!(
+        parent.cancel("child").await,
+        SubagentCancelOutcome::Cancelled
+    );
+    assert!(leaf_cancel.is_cancelled());
+    assert!(!child_cancel.is_cancelled());
+    assert!(
+        child_backend
+            .spawn(request("late", false), None)
+            .await
+            .unwrap()
+            .cancelled
+    );
+    let _ = harness.finish_one.send("leaf".to_owned());
+    assert!(leaf_spawn.await.unwrap().unwrap().cancelled);
+    assert!(child_cancel.is_cancelled());
+    let _ = harness.finish_one.send("sibling".to_owned());
+    assert!(sibling.await.unwrap().unwrap().success);
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn grouped_workers_wake_in_spawn_order_after_last_receipt() {
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    let mut tasks = Vec::new();
+    for id in ["one", "two", "three"] {
+        let mut req = request(id, true);
+        req.runtime_overrides.group = Some("review".to_owned());
+        let backend = parent_backend(&harness);
+        tasks.push(tokio::spawn(async move { backend.spawn(req, None).await }));
+        harness.started.recv().await.unwrap();
+    }
+    for id in ["three", "one"] {
+        let _ = harness.finish_one.send(id.to_owned());
+        let disposition = harness.completions.recv().await.unwrap();
+        assert!(!disposition.should_surface);
+        assert!(harness.group_wakes.try_recv().is_err());
+    }
+    let _ = harness.finish_one.send("two".to_owned());
+    assert!(!harness.completions.recv().await.unwrap().should_surface);
+    let wake = harness.group_wakes.recv().await.unwrap();
+    assert_eq!(wake.member_ids, ["one", "two", "three"]);
+    assert!(!wake.cohort_id.is_empty());
+    for task in tasks {
+        assert!(task.await.unwrap().unwrap().success);
+    }
+    harness.actor.abort();
+}
+
+#[test]
+fn ending_lattice_is_idempotent_commutative_and_monotone() {
+    use Ending::*;
+    let ranks = [Completed, Failed, Cancelled, Abandoned];
+    for (i, left) in ranks.iter().copied().enumerate() {
+        for (j, right) in ranks.iter().copied().enumerate() {
+            assert_eq!(left.max(right), ranks[i.max(j)]);
+            assert_eq!(left.max(right), right.max(left));
+            assert_eq!(left.max(left), left);
+        }
+    }
+}
+
+#[tokio::test]
+async fn shell_batch_fences_a_group_even_when_the_first_worker_finishes_early() {
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    let backend = parent_backend(&harness);
+    let batch = uuid::Uuid::now_v7();
+    backend
+        .sender()
+        .send(SubagentEvent::BeginSpawnBatch {
+            parent_session_id: "parent".to_owned(),
+            batch,
+            calls: vec![
+                "call-fast".to_owned(),
+                "call-slow".to_owned(),
+                "call-rejected".to_owned(),
+            ],
+        })
+        .unwrap();
+    let start = |id| {
+        let mut req = request(id, true);
+        req.runtime_overrides.group = Some("release".to_owned());
+        let backend = backend.clone();
+        tokio::spawn(async move { backend.spawn(req, None).await })
+    };
+    let fast = start("fast");
+    harness.started.recv().await.unwrap();
+    let _ = harness.finish_one.send("fast".to_owned());
+    assert!(fast.await.unwrap().unwrap().success);
+    assert!(harness.group_wakes.try_recv().is_err());
+    let slow = start("slow");
+    harness.started.recv().await.unwrap();
+    backend
+        .sender()
+        .send(SubagentEvent::SealSpawnBatch { batch })
+        .unwrap();
+    let late = start("late");
+    harness.started.recv().await.unwrap();
+    let _ = harness.finish_one.send("late".to_owned());
+    assert!(late.await.unwrap().unwrap().success);
+    let later = harness.group_wakes.recv().await.unwrap();
+    assert_eq!(later.member_ids, ["late"]);
+    let _ = harness.finish_one.send("slow".to_owned());
+    assert!(slow.await.unwrap().unwrap().success);
+    let first = harness.group_wakes.recv().await.unwrap();
+    assert_eq!(first.member_ids, ["fast", "slow"]);
+    assert_ne!(later.cohort_id, first.cohort_id);
+    assert!(harness.group_wakes.try_recv().is_err());
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn channel_loss_settles_parked_query_even_when_no_worker_future_can_exit() {
+    use super::active_message::tests::{fixture, insert_child};
+    let (mut coordinator, sender, admissions, _rx) = fixture();
+    insert_child(&mut coordinator, admissions, "owned", "parent");
+    let cancelled = coordinator.active["owned"].cancellation.clone();
+    let (respond_to, query) = oneshot::channel();
+    coordinator.handle_query(
+        "owned".to_owned(),
+        Some("parent".to_owned()),
+        true,
+        None,
+        respond_to,
+    );
+    drop(sender);
+    tokio::time::timeout(std::time::Duration::from_secs(1), coordinator.run())
+        .await
+        .unwrap();
+    assert!(cancelled.is_cancelled());
+    assert!(
+        matches!(query.await.unwrap().unwrap().status, SubagentSnapshotStatus::Failed { error } if error.contains("Indeterminate"))
+    );
+}
+
+#[tokio::test]
+async fn stale_reporter_cannot_finalize_a_new_attempt() {
+    use super::active_message::tests::{fixture, insert_child};
+    let (mut coordinator, sender, admissions, _rx) = fixture();
+    insert_child(&mut coordinator, admissions, "owned", "parent");
+    let stale = ChildReporter {
+        subagent_id: "owned".to_owned(),
+        attempt_id: xai_message_delivery_core::AttemptId::mint(2),
+        tx: coordinator.internal_tx.clone(),
+    };
+    let actor = tokio::spawn(coordinator.run());
+    assert!(!stale.finalizing().await);
+    assert!(!stale.set_resolved_subagent_type("other".to_owned()).await);
+    drop(sender);
+    actor.await.unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_terminal_candidates_agree_or_require_reconciliation() {
+    use super::active_message::tests::{fixture, insert_child};
+    let (mut coordinator, _sender, admissions, _rx) = fixture();
+    insert_child(&mut coordinator, admissions, "owned", "parent");
+    let proposal = |text: &str| ChildRunOutput {
+        result: SubagentResult {
+            success: true,
+            output: text.into(),
+            ..Default::default()
+        },
+        completion_data: (),
+        snapshot_ref: None,
+    };
+    coordinator
+        .terminal_outputs
+        .insert("owned".to_owned(), proposal("first"));
+    coordinator.begin_terminalization("owned", proposal("first"));
+    assert_eq!(
+        coordinator.terminal_outputs["owned"].result.status(),
+        "completed"
+    );
+    coordinator.begin_terminalization("owned", proposal("conflict"));
+    assert!(
+        coordinator.terminal_outputs["owned"]
+            .result
+            .is_indeterminate()
+    );
+    coordinator.begin_terminalization("owned", proposal("first"));
+    assert!(
+        coordinator.terminal_outputs["owned"]
+            .result
+            .is_indeterminate()
+    );
+}
+
+#[tokio::test]
+async fn cancelling_one_workflow_ignores_same_run_id_in_another_session() {
+    use super::active_message::tests::{fixture, insert_child_with};
+    let (mut coordinator, _sender, admissions, _rx) = fixture();
+    for (id, session) in [("one", "a"), ("two", "b")] {
+        insert_child_with(
+            &mut coordinator,
+            admissions.clone(),
+            id,
+            session,
+            None,
+            SubagentOwner::workflow("shared"),
+        );
+    }
+    let (respond_to, mut drain) = oneshot::channel();
+    coordinator.cancel_workflow_children("shared", Some("a"), respond_to);
+    assert!(coordinator.active["one"].cancellation.is_cancelled());
+    assert!(!coordinator.active["two"].cancellation.is_cancelled());
+    coordinator.finish_child(
+        "one",
+        ChildRunOutput {
+            result: SubagentResult::default(),
+            completion_data: (),
+            snapshot_ref: None,
+        },
+    );
+    assert_eq!(drain.try_recv().unwrap(), SubagentCancelOutcome::Cancelled);
+    assert!(coordinator.active.contains_key("two"));
+}
+
+#[test]
+fn group_preview_is_utf8_bounded_and_preserves_the_complete_spill_source() {
+    let mut groups = super::completion::Groups::default();
+    let mut worker = request("last", true);
+    worker.runtime_overrides.group = Some("界".repeat(20_000));
+    groups.register(&worker, None);
+    let result = SubagentResult {
+        success: true,
+        ..Default::default()
+    };
+    let (_, wake) = groups.settle(&worker, &result, true).unwrap();
+    assert!(wake.summary.len() <= 50_000);
+    assert!(wake.full_summary().starts_with(&wake.summary));
+    assert!(wake.full_summary().ends_with("last (completed)"));
+    assert!(wake.full_summary().len() > 50_000);
+    assert!(groups.settle(&worker, &result, true).is_none());
 }

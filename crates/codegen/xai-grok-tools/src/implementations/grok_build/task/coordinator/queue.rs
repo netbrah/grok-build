@@ -121,7 +121,12 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         let mut cancelled = Vec::new();
         let mut kept = VecDeque::new();
         for queued in std::mem::take(&mut self.queued.entries) {
-            if queued.request.cancel_token.is_cancelled() {
+            if self.retiring.contains_key(&queued.request.id)
+                || self
+                    .teardown_drains
+                    .contains_key(&queued.request.parent_session_id)
+                || queued.request.cancel_token.is_cancelled()
+            {
                 cancelled.push(queued);
                 continue;
             }

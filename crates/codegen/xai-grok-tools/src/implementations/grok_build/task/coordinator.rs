@@ -13,12 +13,14 @@ pub(crate) mod active_message;
 mod agent_quotas;
 mod agent_targets;
 mod completion;
+mod control;
 mod graph;
 mod native;
 mod query;
 mod queue;
 mod root_targets;
 mod spawn;
+mod teardown;
 mod wake;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -33,18 +35,18 @@ use super::active_message::ActiveMessageIngress;
 use super::admission::Admission;
 use super::coordinator_state::PendingDisposition;
 use super::coordinator_state::{
-    ActiveChild, BlockingWaiter, BufferedCompletion, ChildRecord, CompletedChild,
+    ActiveChild, AttemptEvent, BlockingWaiter, BufferedCompletion, ChildRecord, CompletedChild,
     DisplacedCompletedChild, ForegroundChild, InternalEvent, ListRequest, PendingChild,
-    ProgressFuture, ProgressTarget, ReplyFuture, TaggedFuture, active_summary,
-    background_at_deadline, background_if_caller_gone, completed_snapshot, hand_off_to_background,
-    sleep_until, workflow_outstanding,
+    ProgressFuture, ReplyFuture, TaggedFuture, active_summary, background_at_deadline,
+    background_if_caller_gone, completed_snapshot, hand_off_to_background, sleep_until,
 };
 use super::types::{
     ActiveAgentMessageOutcome, AgentAddress, AgentMailboxIdentity, AgentMailboxMessage,
     AgentMessageDeliveryStatus, AgentRosterEntry, HandedOffForegroundSubagent, ListAgentsOutput,
     SpawnedSubagentRef, SubagentCancelOutcome, SubagentCancelTarget, SubagentDescribeOutcome,
-    SubagentEvent, SubagentOutstandingReply, SubagentRegistryCounts, SubagentRequest,
-    SubagentResult, SubagentResumeLookup, SubagentResumeSource, SubagentValidateTypeOutcome,
+    SubagentDrainOutcome, SubagentEvent, SubagentOutstandingReply, SubagentRegistryCounts,
+    SubagentRequest, SubagentResult, SubagentResumeLookup, SubagentResumeSource,
+    SubagentValidateTypeOutcome,
 };
 pub use active_message::ActiveChildGeneration;
 use active_message::{ActiveMessageFuture, ActiveMessageLifecycle, SpawnReadyMessages};
@@ -56,10 +58,10 @@ pub use super::coordinator_state::{
     ACTIVE_MESSAGE_ADMISSION_TIMEOUT, ACTIVE_MESSAGE_FINALIZATION_TIMEOUT,
     ACTIVE_MESSAGE_SPAWN_READY_TIMEOUT, ActiveMessageAdmission, ChildCompletion, ChildControl,
     ChildReporter, ChildRunOutput, ChildRunRequest, ChildRunner, CompletionDisposition,
-    CoordinatorConfig, DurableResumeMetadata, LimitedSpawnOrigin, LocalBoxFuture,
-    MAX_ACTIVE_MESSAGE_ADMISSIONS, MAX_ACTIVE_MESSAGE_ADMISSIONS_PER_CHILD, MAX_COMPLETED_ENTRIES,
-    SendBoxFuture, StartedChild, SubagentLimitDecision, SubagentLimitNotice, SubagentLimitSink,
-    SubagentProgress, WakeOrigin,
+    CoordinatorConfig, DurableResumeMetadata, Ending, GroupWake, LimitedSpawnOrigin,
+    LocalBoxFuture, MAX_ACTIVE_MESSAGE_ADMISSIONS, MAX_ACTIVE_MESSAGE_ADMISSIONS_PER_CHILD,
+    MAX_COMPLETED_ENTRIES, SendBoxFuture, StartedChild, SubagentLimitDecision, SubagentLimitNotice,
+    SubagentLimitSink, SubagentProgress, WakeOrigin,
 };
 use queue::{QUEUED_REAP_INTERVAL, QueuedCaller, SpawnQueue, StartOrigin};
 use wake::PendingWake;
@@ -69,10 +71,10 @@ pub struct SubagentCoordinator<R: ChildRunner> {
     commands: mpsc::UnboundedReceiver<SubagentEvent>,
     active_message_ingress: Option<mpsc::UnboundedReceiver<ActiveMessageIngress>>,
     agent_message_sender_factory: Option<super::agent_message_sender::AgentMessageSenderFactory>,
-    internal_tx: mpsc::UnboundedSender<InternalEvent<R::Control>>,
-    internal_rx: mpsc::UnboundedReceiver<InternalEvent<R::Control>>,
-    terminal_published_tx: mpsc::UnboundedSender<String>,
-    terminal_published_rx: mpsc::UnboundedReceiver<String>,
+    internal_tx: mpsc::UnboundedSender<AttemptEvent<R::Control>>,
+    internal_rx: mpsc::UnboundedReceiver<AttemptEvent<R::Control>>,
+    terminal_published_tx: mpsc::UnboundedSender<(String, u64)>,
+    terminal_published_rx: mpsc::UnboundedReceiver<(String, u64)>,
     runner: R,
     config: CoordinatorConfig,
     admission: Admission,
@@ -101,10 +103,9 @@ pub struct SubagentCoordinator<R: ChildRunner> {
     native_loaded: HashSet<String>,
     native_activity: HashMap<MailboxKey, Vec<String>>,
     native_waiters: HashMap<MailboxKey, native::NativeWaiter>,
-    workflow_cancel_waiters: HashMap<String, Vec<oneshot::Sender<SubagentCancelOutcome>>>,
-    /// Per-parent delete-path teardown drain, present only while a responder-bearing `TeardownSession` (`/delete`) waits for the session's children
-    /// to finish. While an entry exists, spawn admission stays closed and [`SubagentEvent::OpenSpawnAdmission`] cannot reopen it (a racing
-    /// next-turn open would reopen Task spawns mid-delete).
+    workflow_cancel_waiters: Vec<WorkflowDrain>,
+    /// Hold admission during deletion or unresolved worker settlement. Starting the
+    /// next prompt cannot release a session whose previous owner may still be live.
     teardown_drains: HashMap<String, TeardownDrain>,
     /// Parent sessions that received `ParentSession` cancel. Non-workflow spawns are rejected until
     /// [`SubagentEvent::OpenSpawnAdmission`] (next turn) or teardown drain completes, so a detached
@@ -121,21 +122,37 @@ pub struct SubagentCoordinator<R: ChildRunner> {
     /// Parked sends and the admission semaphore they re-acquire on start.
     spawn_ready: SpawnReadyMessages,
     terminal_outputs: HashMap<String, ChildRunOutput<R::CompletionData>>,
+    sealing: HashMap<String, Ending>,
+    groups: completion::Groups,
+    retiring: HashMap<String, teardown::Retiring>,
     progress: FuturesUnordered<ProgressFuture<<R::Control as ChildControl>::ProgressFuture>>,
     list_requests: HashMap<u64, ListRequest>,
     next_list_request_id: u64,
 }
 
-/// Backstop for a delete-path teardown hold: if a cancelled child never
-/// finishes, force-reopen the session's spawn admission after this long (with a
-/// warning) rather than blocking spawns for the process lifetime.
+/// All descendants in a retiring scope share one deadline.
 const TEARDOWN_DRAIN_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// In-flight delete-path teardown drain: responders to resolve once the last
-/// child drains, and the backstop deadline that force-reopens admission.
+/// Wait for only the attempts selected by one scoped cancellation. A same-named
+/// run in another session, or work launched later, cannot extend this wait.
+struct WorkflowDrain {
+    remaining: HashSet<String>,
+    respond_to: oneshot::Sender<SubagentCancelOutcome>,
+}
+
 struct TeardownDrain {
-    waiters: Vec<oneshot::Sender<()>>,
-    deadline: tokio::time::Instant,
+    waiters: Vec<oneshot::Sender<SubagentDrainOutcome>>,
+    /// None after abandonment. The admission fence remains until confirmed exit.
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl TeardownDrain {
+    fn abandon(&mut self) {
+        self.deadline = None;
+        for waiter in self.waiters.drain(..) {
+            let _ = waiter.send(SubagentDrainOutcome::Abandoned);
+        }
+    }
 }
 
 /// Receiver paired with one coordinator-capable sender.
@@ -318,7 +335,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             native_loaded: HashSet::new(),
             native_activity: HashMap::new(),
             native_waiters: HashMap::new(),
-            workflow_cancel_waiters: HashMap::new(),
+            workflow_cancel_waiters: Vec::new(),
             teardown_drains: HashMap::new(),
             spawn_blocked_sessions: HashSet::new(),
             usage_not_applied_prompts: HashSet::new(),
@@ -329,6 +346,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             active_messages: FuturesUnordered::new(),
             spawn_ready: SpawnReadyMessages::new(active_message_permits, active_message_capacity),
             terminal_outputs: HashMap::new(),
+            sealing: HashMap::new(),
+            groups: completion::Groups::default(),
+            retiring: HashMap::new(),
             progress: FuturesUnordered::new(),
             list_requests: HashMap::new(),
             next_list_request_id: 0,
@@ -336,43 +356,42 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     }
 
     pub async fn run(mut self) {
-        let mut commands_open = true;
         let mut active_message_ingress_open = self.active_message_ingress.is_some();
         loop {
-            // Queued spawns need no exit check: queued non-empty means some
-            // session is at capacity, so `runs` is non-empty, and the last
-            // `finish_child` drains the queue before `runs` empties.
-            if !commands_open
-                && !active_message_ingress_open
-                && self.runs.is_empty()
-                && self.validations.is_empty()
-                && self.descriptions.is_empty()
-                && self.active_messages.is_empty()
-                && self.spawn_ready.is_empty()
-                && self.terminal_outputs.is_empty()
-                && self.progress.is_empty()
-            {
-                debug_assert!(
-                    self.queued.is_empty(),
-                    "actor exiting with spawns still queued"
-                );
-                break;
-            }
-
             let deadline = self.next_deadline();
             tokio::select! {
                 biased;
-                Some(event) = self.internal_rx.recv() => self.handle_internal(event),
-                Some(subagent_id) = self.terminal_published_rx.recv() => {
-                    self.handle_terminal_published(subagent_id);
+                _ = sleep_until(deadline), if deadline.is_some() => self.process_deadlines(),
+                Some(message) = self.internal_rx.recv() => {
+                    // A completed reporter can still inspect its own resume record, but cannot
+                    // update it or access its replacement after a wake.
+                    let own_receipt = matches!(&message.event, InternalEvent::ResumeSource { source_id, .. }
+                        if source_id == &message.id && self.completed.get(source_id).is_some_and(|c| c.attempt_id == message.attempt));
+                    if own_receipt || (self.current_attempt(&message.id) == Some(&message.attempt) && !self.sealing.contains_key(&message.id)) {
+                        self.handle_internal(message.event);
+                    } else {
+                        Self::decline_internal(message.event);
+                    }
+                }
+                Some((id, age)) = self.terminal_published_rx.recv() => {
+                    if self.completed.get(&id).is_some_and(|c| c.completion_age == age) {
+                        self.handle_terminal_published(id);
+                    }
                 },
                 Some(completion) = self.active_messages.next(), if !self.active_messages.is_empty() => {
                     self.finish_active_message(completion);
                 }
-                Some((id, output)) = self.runs.next(), if !self.runs.is_empty() => {
-                    match output {
-                        Ok(output) => self.begin_terminalization(&id, output),
-                        Err(_) => self.begin_panicked_terminalization(&id),
+                Some((id, attempt, receipt, output)) = self.runs.next(), if !self.runs.is_empty() => {
+                    if self.current_attempt(&id) != Some(&attempt) {
+                        continue;
+                    }
+                    if receipt {
+                        self.finish_receipt(&id, output.ok());
+                    } else {
+                        match output {
+                            Ok(output) => self.begin_terminalization(&id, output),
+                            Err(_) => self.begin_panicked_terminalization(&id),
+                        }
                     }
                 }
                 ingress = async {
@@ -402,13 +421,13 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 Some((seed, target, progress)) = self.progress.next(), if !self.progress.is_empty() => {
                     self.finish_progress(seed, target, progress);
                 }
-                command = self.commands.recv(), if commands_open => {
+                command = self.commands.recv() => {
                     match command {
                         Some(command) => {
                             self.reap_abandoned_callers();
                             self.handle_command(command);
                         }
-                        None => commands_open = false,
+                        None => break,
                     }
                 }
                 // A foreground caller dropping its spawn-reply receiver must wake the loop here: the reap that clears it from the
@@ -417,22 +436,51 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 _ = std::future::poll_fn(|cx| {
                     poll_caller_abandoned(&mut self.pending, &mut self.active, cx)
                 }) => self.reap_abandoned_callers(),
-                _ = sleep_until(deadline), if deadline.is_some() => self.process_deadlines(),
+                _ = std::future::poll_fn(|cx| {
+                    if self.waiters.values_mut().flatten().any(|waiter| waiter.respond_to.closed(cx)) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }) => {}
             }
+            self.waiters.retain(|_, waiters| {
+                waiters.retain(|waiter| !waiter.respond_to.is_closed());
+                !waiters.is_empty()
+            });
+            self.advance_retirement();
             self.resolve_drain_waiters();
             self.evict_completed_overflow();
         }
 
-        self.cancel_all_children();
-        self.active_messages.clear();
+        // Drop closes the remaining ingress channels and resolves in-flight waiters.
     }
 
     fn handle_command(&mut self, command: SubagentEvent) {
         match command {
             SubagentEvent::Spawn(command) => self.handle_spawn(command),
+            SubagentEvent::BeginSpawnBatch {
+                parent_session_id,
+                batch,
+                calls,
+            } => {
+                self.groups.begin(parent_session_id, batch, calls);
+            }
+            SubagentEvent::SealSpawnBatch { batch } => {
+                for (parent, wake) in self.groups.seal(batch) {
+                    self.runner.on_group_wake(&parent, wake);
+                }
+            }
             SubagentEvent::NativeAgent(request) => self.handle_native_agent(request),
             SubagentEvent::ListAgents(request) => {
                 let _ = request.respond_to.send(self.list_agents(&request.identity));
+            }
+            SubagentEvent::WaitFor {
+                parent_session_id,
+                input,
+                respond_to,
+            } => {
+                self.handle_wait_for(parent_session_id, input, respond_to);
             }
             SubagentEvent::Query(query) => {
                 self.handle_query(
@@ -457,15 +505,11 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     let _ = request.respond_to.send(outcome);
                 }
                 SubagentCancelTarget::WorkflowRunId(run_id) => {
-                    self.cancel_workflow_children(&run_id, request.parent_session_id.as_deref());
-                    if workflow_outstanding(&self.pending, &self.active, &run_id) == 0 {
-                        let _ = request.respond_to.send(SubagentCancelOutcome::Cancelled);
-                    } else {
-                        self.workflow_cancel_waiters
-                            .entry(run_id)
-                            .or_default()
-                            .push(request.respond_to);
-                    }
+                    self.cancel_workflow_children(
+                        &run_id,
+                        request.parent_session_id.as_deref(),
+                        request.respond_to,
+                    );
                 }
             },
             SubagentEvent::ListActive(request) => {
@@ -497,6 +541,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                                     .any(|id| id == completion.summary.subagent_id())
                         });
                 self.pending_completions = kept;
+                for completion in &drained {
+                    self.groups.suppress(completion.summary.subagent_id());
+                }
                 let completions = drained
                     .into_iter()
                     .map(|completion| completion.summary)
@@ -530,17 +577,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 self.native_activity
                     .retain(|key, _| key.team_scope_id != parent_session_id);
                 self.interrupt_native_waiters_for_session(&parent_session_id);
+                self.begin_teardown_drain(parent_session_id.clone(), respond_to);
                 self.teardown_session_children(&parent_session_id);
-                // Only the delete path (responder present) holds spawn admission closed until children drain, so a next-turn
-                // OpenSpawnAdmission cannot reopen Task spawns mid-delete. Close / idle unload (no responder) keep the pre-existing
-                // behavior: cancel children and leave admission untouched.
-                if let Some(respond_to) = respond_to {
-                    if self.session_has_children(&parent_session_id) {
-                        self.begin_teardown_drain(parent_session_id, respond_to);
-                    } else {
-                        let _ = respond_to.send(());
-                    }
-                }
+                self.resolve_teardown_drain_waiters(&parent_session_id);
             }
             SubagentEvent::OpenSpawnAdmission { parent_session_id } => {
                 // Next-turn reopen after Stop is intentional even while cancelled
@@ -933,7 +972,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     let _ = respond_to.send(false);
                     return;
                 };
-                if pending.cancellation.is_cancelled() {
+                if pending.cancellation.is_cancelled() || self.retiring.contains_key(&subagent_id) {
                     self.pending.insert(subagent_id.clone(), pending);
                     let _ = respond_to.send(false);
                     // Never becomes active: human parked sends are terminal.
@@ -1102,6 +1141,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     SubagentResumeLookup::Active
                 } else if let Some(child) = self.completed.get(&source_id)
                     && child.request.parent_session_id == parent_session_id
+                    && child.resumable
                 {
                     SubagentResumeLookup::Completed(Box::new(SubagentResumeSource {
                         subagent_id: child.request.id.clone(),
@@ -1194,9 +1234,12 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         let reporter = ChildReporter {
             subagent_id: id.clone(),
             tx: self.internal_tx.clone(),
+            attempt_id: attempt_id.clone(),
         };
         self.runs.push(TaggedFuture {
             subagent_id: id,
+            attempt: attempt_id.clone(),
+            receipt: false,
             future: Box::pin(
                 std::panic::AssertUnwindSafe(self.runner.run(ChildRunRequest {
                     request,
@@ -1319,7 +1362,38 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         self.drain_waiters = parked;
     }
 
-    fn begin_terminalization(&mut self, id: &str, output: ChildRunOutput<R::CompletionData>) {
+    fn current_attempt(&self, id: &str) -> Option<&xai_message_delivery_core::AttemptId> {
+        self.active
+            .get(id)
+            .map(|c| &c.attempt_id)
+            .or_else(|| self.pending.get(id).map(|c| &c.attempt_id))
+    }
+
+    fn begin_terminalization(&mut self, id: &str, mut output: ChildRunOutput<R::CompletionData>) {
+        if self.sealing.contains_key(id) {
+            return;
+        }
+        if let Some(prior) = self.terminal_outputs.get_mut(id) {
+            match Ending::from_result(&output.result).cmp(&Ending::from_result(&prior.result)) {
+                std::cmp::Ordering::Less => return,
+                std::cmp::Ordering::Equal
+                    if prior.result == output.result
+                        && prior.snapshot_ref == output.snapshot_ref =>
+                {
+                    return;
+                }
+                std::cmp::Ordering::Equal => {
+                    output.result = SubagentResult::indeterminate(
+                        id,
+                        id,
+                        "Conflicting terminal receipts require reconciliation.",
+                    );
+                }
+                std::cmp::Ordering::Greater => {}
+            }
+            *prior = output;
+            return;
+        }
         let Some(child) = self.active.get_mut(id) else {
             self.finish_child(id, output);
             return;
@@ -1379,6 +1453,70 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     }
 
     fn finish_child(&mut self, id: &str, mut output: ChildRunOutput<R::CompletionData>) {
+        if self.sealing.contains_key(id) {
+            return;
+        }
+        let (request, attempt, disposition) = if let Some(child) = self.active.get(id) {
+            (&child.request, &child.attempt_id, child.disposition)
+        } else if let Some(child) = self.pending.get(id) {
+            (&child.request, &child.attempt_id, child.disposition)
+        } else {
+            return;
+        };
+        let mut ending = Ending::from_result(&output.result);
+        if disposition != PendingDisposition::Live
+            || (output.result.success && request.cancel_token.is_cancelled())
+        {
+            ending = ending.max(Ending::Cancelled);
+        }
+        if self.retiring.get(id).is_some_and(|state| state.abandoned) {
+            ending = Ending::Abandoned;
+        }
+        if ending == Ending::Cancelled {
+            output.result.success = false;
+            output.result.cancelled = true;
+            output
+                .result
+                .error
+                .get_or_insert_with(|| "Worker cancelled.".to_owned());
+        } else if ending == Ending::Abandoned && !output.result.is_indeterminate() {
+            output.result =
+                SubagentResult::indeterminate(id, id, "Worker exit was not confirmed in time.");
+        }
+        let attempt = attempt.clone();
+        // Keep the record reachable through Stop, wait, and teardown until the owner
+        // confirms the receipt. A duplicate runner callback cannot start another seal.
+        self.sealing.insert(id.to_owned(), ending);
+        match self
+            .runner
+            .settle(request.clone(), attempt.clone(), ending, output)
+        {
+            Ok(future) => self.runs.push(TaggedFuture {
+                subagent_id: id.to_owned(),
+                attempt,
+                receipt: true,
+                future: Box::pin(std::panic::AssertUnwindSafe(future).catch_unwind()),
+            }),
+            Err(output) => self.finish_receipt(id, Some(output)),
+        }
+    }
+
+    fn finish_receipt(&mut self, id: &str, output: Option<ChildRunOutput<R::CompletionData>>) {
+        let Some(ending) = self.sealing.remove(id) else {
+            return;
+        };
+        let mut output = output.unwrap_or_else(|| ChildRunOutput {
+            result: SubagentResult::indeterminate(id, id, "The receipt writer panicked."),
+            completion_data: Default::default(),
+            snapshot_ref: None,
+        });
+        if Ending::from_result(&output.result) != ending && !output.result.is_indeterminate() {
+            output.result = SubagentResult::indeterminate(
+                id,
+                id,
+                "Terminal receipt does not match the accepted outcome.",
+            );
+        }
         // Child is leaving the registry: human parked sends must not retry.
         self.reject_spawn_ready_ids(&[id.to_owned()]);
         let mut record = if let Some(child) = self.active.remove(id) {
@@ -1389,10 +1527,27 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             return;
         };
 
+        self.retiring.remove(id);
+        if output.result.is_indeterminate() {
+            let parent = &record.request().parent_session_id;
+            self.quarantine_session(parent);
+            if let Some(prompt) = &record.request().parent_prompt_id {
+                self.usage_not_applied_prompts
+                    .insert(PromptScope::new(parent.clone(), prompt.clone()));
+            }
+        }
         let explicitly_killed = record.explicitly_killed();
-        let (was_cancelled, pending_disposition) = match &record {
-            ChildRecord::Pending(child) => (child.cancellation.is_cancelled(), child.disposition),
-            ChildRecord::Active(child) => (child.cancellation.is_cancelled(), child.disposition),
+        let (attempt_id, was_cancelled, pending_disposition) = match &record {
+            ChildRecord::Pending(child) => (
+                child.attempt_id.clone(),
+                child.cancellation.is_cancelled(),
+                child.disposition,
+            ),
+            ChildRecord::Active(child) => (
+                child.attempt_id.clone(),
+                child.cancellation.is_cancelled(),
+                child.disposition,
+            ),
         };
         if let Some(mut displaced) = record.take_failed_pre_start_wake(output.result.success) {
             tracing::warn!(
@@ -1485,6 +1640,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             .expect("subagent completion age exhausted");
         let terminal_published = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut completed = CompletedChild {
+            attempt_id,
             completion_age,
             terminal_published: Arc::clone(&terminal_published),
             request: request.clone(),
@@ -1499,14 +1655,27 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             effective_model_id,
             agent_address,
             spawner_session_id,
-            wake_eligible: !explicitly_killed && !was_cancelled && !output.result.cancelled,
+            wake_eligible: pending_disposition == PendingDisposition::Live
+                && !explicitly_killed
+                && !was_cancelled
+                && !output.result.cancelled
+                && !output.result.is_indeterminate()
+                && self.runner.can_wake(&output.completion_data)
+                && self.runner.admitted(&output.completion_data),
+            resumable: !output.result.is_indeterminate()
+                && self.runner.can_wake(&output.completion_data)
+                && self.runner.admitted(&output.completion_data),
             result: output.result.clone(),
         };
         let snapshot = completed_snapshot(&completed, None);
 
         let mut waiter_delivered = false;
         for waiter in self.waiters.remove(id).unwrap_or_default() {
-            waiter_delivered |= waiter.respond_to.send(Some(snapshot.clone())).is_ok();
+            if output.result.is_indeterminate() {
+                waiter.respond_to.abandon(Some(snapshot.clone()));
+            } else {
+                waiter_delivered |= waiter.respond_to.send(Some(snapshot.clone()));
+            }
         }
 
         let mut foreground_delivered = false;
@@ -1520,17 +1689,25 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             handle_only = true;
         }
 
-        self.buffer_completion(&request, &output.result, &snapshot);
+        if !output.result.is_indeterminate() {
+            self.buffer_completion(&request, &output.result, &snapshot);
+        }
         if completed.persisted_output_ref.is_some() {
             completed.result.output = Arc::from("");
         }
 
         // Root-scoped: the root is never woken for a grandchild.
-        let should_surface = request.surface_completion
+        let eligible = request.surface_completion
+            && pending_disposition == PendingDisposition::Live
+            && self.runner.admitted(&output.completion_data)
+            && !output.result.is_indeterminate()
             && handle_only
+            && !was_cancelled
             && !output.result.cancelled
             && !waiter_delivered
             && !explicitly_killed;
+        let should_surface = eligible && request.runtime_overrides.group.is_none();
+        let group_wake = self.groups.settle(&request, &output.result, eligible);
         let disposition = CompletionDisposition {
             foreground_delivered,
             backgrounded: handle_only,
@@ -1547,7 +1724,9 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         }
         self.purge_completions_for_spawner(&finished_session);
         self.running_count_changed();
-        let workflow_run_id = request.owner.workflow_run_id().map(str::to_owned);
+        if request.owner.is_workflow() {
+            self.resolve_workflow_cancel_waiters(id, output.result.is_indeterminate());
+        }
         let parent_session_id = request.parent_session_id.clone();
         let published_tx = self.terminal_published_tx.clone();
         let published_id = id.to_owned();
@@ -1561,11 +1740,11 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             },
             Box::new(move || {
                 terminal_published.store(true, std::sync::atomic::Ordering::Release);
-                let _ = published_tx.send(published_id);
+                let _ = published_tx.send((published_id, completion_age));
             }),
         );
-        if let Some(run_id) = workflow_run_id {
-            self.resolve_workflow_cancel_waiters(&run_id);
+        if let Some((parent, wake)) = group_wake {
+            self.runner.on_group_wake(&parent, wake);
         }
         self.resolve_teardown_drain_waiters(&parent_session_id);
         self.start_queued_within_capacity();
@@ -1577,59 +1756,39 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         parent_session_id: Option<&str>,
         explicit: bool,
     ) -> SubagentCancelOutcome {
-        if !self.is_reachable_from_session(id, parent_session_id) {
+        if !self.worker_visible(id, parent_session_id) {
             return SubagentCancelOutcome::NotFound;
         }
-        if let Some(child) = self.active.get_mut(id) {
-            child.explicitly_killed |= explicit;
-            child.disposition.cancel();
-            child.cancellation.cancel();
-            child.control.cancel();
-            return SubagentCancelOutcome::Cancelled;
+        if self.retiring.get(id).is_some_and(|state| state.abandoned)
+            || self
+                .completed
+                .get(id)
+                .is_some_and(|c| c.result.is_indeterminate())
+        {
+            return SubagentCancelOutcome::Abandoned;
         }
-        if let Some(child) = self.pending.get_mut(id) {
-            child.explicitly_killed |= explicit;
-            child.disposition.cancel();
-            child.cancellation.cancel();
-            self.reject_spawn_ready_ids(&[id.to_owned()]);
-            return SubagentCancelOutcome::Cancelled;
+        let prior = self
+            .completed
+            .get(id)
+            .map(|child| child.result.status().to_owned());
+        self.retire(|request| request.id == id, explicit, false, true);
+        match prior {
+            Some(status) => SubagentCancelOutcome::AlreadyFinished { status },
+            None => SubagentCancelOutcome::Cancelled,
         }
-        if self.remove_queued(|request| request.id == id) > 0 {
-            return SubagentCancelOutcome::Cancelled;
-        }
-        if let Some(child) = self.completed.get(id) {
-            return SubagentCancelOutcome::AlreadyFinished {
-                status: child.result.status().to_owned(),
-            };
-        }
-        SubagentCancelOutcome::NotFound
     }
 
     fn cancel_parent_prompt(&mut self, parent_prompt_id: &str, parent_session_id: Option<&str>) {
-        for child in self.active.values_mut() {
-            if child.request.parent_prompt_id.as_deref() == Some(parent_prompt_id)
-                && belongs_to_session(&child.request, parent_session_id)
-            {
-                child.disposition.cancel();
-                child.cancellation.cancel();
-                child.control.cancel();
-            }
-        }
-        let mut doomed = Vec::new();
-        for child in self.pending.values_mut() {
-            if child.request.parent_prompt_id.as_deref() == Some(parent_prompt_id)
-                && belongs_to_session(&child.request, parent_session_id)
-            {
-                child.disposition.cancel();
-                child.cancellation.cancel();
-                doomed.push(child.request.id.clone());
-            }
-        }
-        self.reject_spawn_ready_ids(&doomed);
-        self.remove_queued(|request| {
-            request.parent_prompt_id.as_deref() == Some(parent_prompt_id)
-                && belongs_to_session(request, parent_session_id)
-        });
+        self.retire(
+            |request| {
+                request.parent_prompt_id.as_deref() == Some(parent_prompt_id)
+                    && !request.owner.is_workflow()
+                    && belongs_to_session(request, parent_session_id)
+            },
+            false,
+            false,
+            true,
+        );
     }
 
     fn hand_off_prompt_foreground(
@@ -1686,44 +1845,13 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     }
 
     fn teardown_session_children(&mut self, parent_session_id: &str) {
-        let mut cancelled = self.reject_pending_wakes_for_session(parent_session_id);
-        for child in self.active.values_mut() {
-            if child.request.parent_session_id == parent_session_id {
-                // Parent is gone: do not rebuffer this completion for a later
-                // resume of the same session id.
-                child.request.surface_completion = false;
-                child.disposition = PendingDisposition::TornDown;
-                child.cancellation.cancel();
-                child.control.cancel();
-                cancelled += 1;
-            }
-        }
-        let mut doomed = Vec::new();
-        for child in self.pending.values_mut() {
-            if child.request.parent_session_id == parent_session_id {
-                child.request.surface_completion = false;
-                child.disposition = PendingDisposition::TornDown;
-                child.cancellation.cancel();
-                doomed.push(child.request.id.clone());
-                cancelled += 1;
-            }
-        }
-        self.reject_spawn_ready_ids(&doomed);
-        // Parent is gone here too: a queued spawn's cancelled completion must
-        // not be rebuffered for a later resume of the same session id.
-        for queued in self.queued.iter_mut() {
-            if queued.request.parent_session_id == parent_session_id {
-                queued.request.surface_completion = false;
-            }
-        }
-        cancelled += self.remove_queued(|request| request.parent_session_id == parent_session_id);
-        if cancelled > 0 {
-            tracing::info!(
-                parent_session_id,
-                cancelled,
-                "cancelled subagents on session teardown"
-            );
-        }
+        self.reject_pending_wakes_for_session(parent_session_id);
+        self.retire(
+            |request| request.parent_session_id == parent_session_id,
+            false,
+            true,
+            false,
+        );
     }
 
     /// Whether any child or parked wake still belongs to the session. Unlike
@@ -1743,20 +1871,38 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             })
     }
 
-    /// Latch spawn admission closed for a delete-path teardown and park the
-    /// responder until the last child drains (or the backstop deadline fires).
-    fn begin_teardown_drain(&mut self, parent_session_id: String, respond_to: oneshot::Sender<()>) {
+    fn begin_teardown_drain(
+        &mut self,
+        parent_session_id: String,
+        respond_to: Option<oneshot::Sender<SubagentDrainOutcome>>,
+    ) {
         let deadline = tokio::time::Instant::now() + TEARDOWN_DRAIN_MAX;
         self.spawn_blocked_sessions
             .insert(parent_session_id.clone());
-        self.teardown_drains
+        let drain = self
+            .teardown_drains
             .entry(parent_session_id)
             .or_insert_with(|| TeardownDrain {
                 waiters: Vec::new(),
-                deadline,
-            })
-            .waiters
-            .push(respond_to);
+                deadline: Some(deadline),
+            });
+        if let Some(tx) = respond_to {
+            if drain.deadline.is_some() {
+                drain.waiters.push(tx);
+            } else {
+                let _ = tx.send(SubagentDrainOutcome::Abandoned);
+            }
+        }
+    }
+
+    /// An indeterminate result is not evidence that ownership was released.
+    /// A fresh coordinator must reconcile this session before any reuse.
+    fn quarantine_session(&mut self, parent: &str) {
+        self.begin_teardown_drain(parent.to_owned(), None);
+        if let Some(drain) = self.teardown_drains.get_mut(parent) {
+            drain.abandon();
+        }
+        self.reject_pending_wakes_for_session(parent);
     }
 
     /// Clear a delete-path hold: reopen the session's spawn admission and
@@ -1765,7 +1911,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         self.spawn_blocked_sessions.remove(parent_session_id);
         if let Some(drain) = self.teardown_drains.remove(parent_session_id) {
             for respond_to in drain.waiters {
-                let _ = respond_to.send(());
+                let _ = respond_to.send(SubagentDrainOutcome::Drained);
             }
         }
     }
@@ -1773,7 +1919,11 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     fn resolve_teardown_drain_waiters(&mut self, parent_session_id: &str) {
         // Cheap precondition (one lookup) before the three-collection scan on
         // every child completion: only a delete-path teardown holds a drain.
-        if !self.teardown_drains.contains_key(parent_session_id) {
+        if self
+            .teardown_drains
+            .get(parent_session_id)
+            .is_none_or(|drain| drain.deadline.is_none())
+        {
             return;
         }
         if self.session_has_children(parent_session_id) {
@@ -1792,65 +1942,69 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         self.spawn_blocked_sessions
             .insert(parent_session_id.to_owned());
         self.interrupt_native_waiters_for_session(parent_session_id);
-        for child in self.active.values_mut() {
-            if child.request.parent_session_id == parent_session_id
-                && !child.request.owner.is_workflow()
-            {
-                child.disposition.cancel();
-                child.cancellation.cancel();
-                child.control.cancel();
-            }
-        }
-        let mut doomed = Vec::new();
-        for child in self.pending.values_mut() {
-            if child.request.parent_session_id == parent_session_id
-                && !child.request.owner.is_workflow()
-            {
-                child.disposition.cancel();
-                child.cancellation.cancel();
-                doomed.push(child.request.id.clone());
-            }
-        }
-        self.reject_spawn_ready_ids(&doomed);
-        self.remove_queued(|request| {
-            request.parent_session_id == parent_session_id && !request.owner.is_workflow()
-        });
+        self.retire(
+            |request| {
+                request.parent_session_id == parent_session_id && !request.owner.is_workflow()
+            },
+            false,
+            false,
+            false,
+        );
         self.reject_pending_wakes_for_session(parent_session_id);
         SubagentCancelOutcome::Cancelled
     }
 
-    fn cancel_workflow_children(&mut self, run_id: &str, parent_session_id: Option<&str>) {
-        for child in self.active.values() {
-            if child.request.owner.workflow_run_id() == Some(run_id)
-                && belongs_to_session(&child.request, parent_session_id)
-            {
-                child.cancellation.cancel();
-                child.control.cancel();
-            }
+    fn cancel_workflow_children(
+        &mut self,
+        run_id: &str,
+        parent_session_id: Option<&str>,
+        respond_to: oneshot::Sender<SubagentCancelOutcome>,
+    ) {
+        let matches = |request: &SubagentRequest| {
+            request.owner.workflow_run_id() == Some(run_id)
+                && belongs_to_session(request, parent_session_id)
+        };
+        self.retire(matches, false, false, false);
+        let remaining: HashSet<_> = self
+            .pending
+            .values()
+            .map(|child| &child.request)
+            .chain(self.active.values().map(|child| &child.request))
+            .filter(|request| matches(request))
+            .map(|request| request.id.clone())
+            .collect();
+        if remaining
+            .iter()
+            .any(|id| self.retiring.get(id).is_some_and(|state| state.abandoned))
+            || self
+                .completed
+                .values()
+                .any(|child| matches(&child.request) && child.result.is_indeterminate())
+        {
+            let _ = respond_to.send(SubagentCancelOutcome::Abandoned);
+        } else if remaining.is_empty() {
+            let _ = respond_to.send(SubagentCancelOutcome::Cancelled);
+        } else {
+            self.workflow_cancel_waiters.push(WorkflowDrain {
+                remaining,
+                respond_to,
+            });
         }
-        let mut doomed = Vec::new();
-        for child in self.pending.values() {
-            if child.request.owner.workflow_run_id() == Some(run_id)
-                && belongs_to_session(&child.request, parent_session_id)
-            {
-                child.cancellation.cancel();
-                doomed.push(child.request.id.clone());
-            }
-        }
-        self.reject_spawn_ready_ids(&doomed);
     }
 
-    fn resolve_workflow_cancel_waiters(&mut self, run_id: &str) {
-        if workflow_outstanding(&self.pending, &self.active, run_id) != 0 {
-            return;
+    fn resolve_workflow_cancel_waiters(&mut self, id: &str, abandoned: bool) {
+        let mut parked = std::mem::take(&mut self.workflow_cancel_waiters);
+        for drain in parked.extract_if(.., |drain| {
+            drain.remaining.remove(id) && (abandoned || drain.remaining.is_empty())
+        }) {
+            let outcome = if abandoned {
+                SubagentCancelOutcome::Abandoned
+            } else {
+                SubagentCancelOutcome::Cancelled
+            };
+            let _ = drain.respond_to.send(outcome);
         }
-        for respond_to in self
-            .workflow_cancel_waiters
-            .remove(run_id)
-            .unwrap_or_default()
-        {
-            let _ = respond_to.send(SubagentCancelOutcome::Cancelled);
-        }
+        self.workflow_cancel_waiters = parked;
     }
 
     fn next_deadline(&self) -> Option<tokio::time::Instant> {
@@ -1879,7 +2033,17 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     .map(|waiter| waiter.deadline),
             )
             .chain(self.native_waiters.values().map(|waiter| waiter.deadline))
-            .chain(self.teardown_drains.values().map(|drain| drain.deadline))
+            .chain(
+                self.teardown_drains
+                    .values()
+                    .filter_map(|drain| drain.deadline),
+            )
+            .chain(
+                self.retiring
+                    .values()
+                    .filter(|state| !state.abandoned)
+                    .map(|state| state.deadline),
+            )
             .chain(self.spawn_ready.deadlines())
             .min()
     }
@@ -1908,22 +2072,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         self.reap_abandoned_callers();
         let now = tokio::time::Instant::now();
         self.expire_spawn_ready_messages(now);
-        // Backstop: a delete-path hold whose drain deadline elapsed force-clears
-        // so a child that never finishes cannot block spawns forever.
-        let stale: Vec<String> = self
-            .teardown_drains
-            .iter()
-            .filter(|(_, drain)| drain.deadline <= now)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in stale {
-            tracing::warn!(
-                parent_session_id = %id,
-                still_draining = self.session_has_children(&id),
-                "teardown drain deadline elapsed; force-reopening spawn admission",
-            );
-            self.clear_teardown_drain(&id);
-        }
+        self.expire_retirements(now);
         for child in self.pending.values_mut() {
             background_at_deadline(child, now, self.config.foreground_budget);
         }
@@ -1967,11 +2116,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 if waiter.respond_to.is_closed() {
                     continue;
                 }
-                if self.active.contains_key(&id) {
-                    self.queue_active_progress(&id, ProgressTarget::Query(waiter.respond_to));
-                } else {
-                    let _ = waiter.respond_to.send(self.ready_snapshot(&id));
-                }
+                waiter.respond_to.send(self.immediate_snapshot(&id));
             }
         }
     }
@@ -1979,16 +2124,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     fn running_count_changed(&self) {
         self.runner
             .running_count_changed(self.pending.len() + self.active.len());
-    }
-
-    fn cancel_all_children(&self) {
-        for child in self.active.values() {
-            child.cancellation.cancel();
-            child.control.cancel();
-        }
-        for child in self.pending.values() {
-            child.cancellation.cancel();
-        }
     }
 
     /// `None` (an unbound backend) matches every child.
@@ -2064,20 +2199,7 @@ fn poll_caller_abandoned<C: ChildControl>(
 
 impl<R: ChildRunner> Drop for SubagentCoordinator<R> {
     fn drop(&mut self) {
-        // Not `remove_queued`: that routes through `finish_child`, which runs
-        // host completion callbacks — off-limits from a destructor (the
-        // host's storage may already be tearing down).
-        self.resolve_queued_at_drop();
-        for pending in self.pending_wakes.drain().flat_map(|(_, pending)| pending) {
-            let _ = pending
-                .ingress
-                .request
-                .respond_to
-                .send(ActiveAgentMessageOutcome::NotActiveOrFinalizing);
-        }
-        self.cancel_all_children();
-        self.active_messages.clear();
-        self.spawn_ready.clear();
+        self.abandon_tree();
     }
 }
 

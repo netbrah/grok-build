@@ -411,6 +411,8 @@ async fn spawn(mut ctx: ToolCallContext, input: SpawnAgentInput) -> Result<ToolO
                 prompt: "Complete the task in the agent message supplied with this turn."
                     .to_owned(),
                 subagent_type_specified: input.agent_type.is_some(),
+                group: None,
+                time_limit_ms: None,
                 subagent_type: input
                     .agent_type
                     .unwrap_or_else(|| "general-purpose".to_owned()),
