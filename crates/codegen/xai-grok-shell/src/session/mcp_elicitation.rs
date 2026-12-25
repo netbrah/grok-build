@@ -86,6 +86,7 @@ async fn handle_one_job(
         "mcp elicit reverse-request must carry a non-empty sessionId"
     );
 
+    let prompt_payload_json = serde_json::to_vec(&ext_req).unwrap_or_else(|_| b"{}".to_vec());
     let ext_request = match serde_json::value::to_raw_value(&ext_req) {
         Ok(raw) => acp::ExtRequest::new(MCP_ELICIT, raw.into()),
         Err(e) => {
@@ -99,31 +100,37 @@ async fn handle_one_job(
         }
     };
 
-    let _pending_guard = reservation.arm(gateway.clone());
+    let pending_guard = reservation
+        .park_and_arm(gateway.clone(), &raw_id, None, &prompt_payload_json)
+        .await;
 
     // Race the user's answer against the MCP side abandoning the job:
     // when the server cancels `elicitation/create` (or the client is torn down), the bridge drops its receiver and `response_tx.closed()` fires
-    // Returning drops `_pending_guard`, whose `InteractionResolved` broadcast dismisses the now-orphaned pager card
-    let result = tokio::select! {
+    // Returning drops `pending_guard`, whose `InteractionResolved` broadcast dismisses the now-orphaned pager card
+    let (result, resolved_bytes) = tokio::select! {
         response = gateway.ext_method(ext_request) => match response {
-            Ok(raw) => match serde_json::from_str::<McpElicitExtResponse>(raw.0.get()) {
-                Ok(typed) => elicit_result_from_wire(&typed),
-                Err(e) => {
-                    tracing::error!(
-                        server = %server_name,
-                        error = %e,
-                        "malformed mcp elicit response; cancelling"
-                    );
-                    cancel_result()
-                }
-            },
+            Ok(raw) => {
+                let bytes = raw.0.get().as_bytes().to_vec();
+                let parsed = match serde_json::from_str::<McpElicitExtResponse>(raw.0.get()) {
+                    Ok(typed) => elicit_result_from_wire(&typed),
+                    Err(e) => {
+                        tracing::error!(
+                            server = %server_name,
+                            error = %e,
+                            "malformed mcp elicit response; cancelling"
+                        );
+                        cancel_result()
+                    }
+                };
+                (parsed, Some(bytes))
+            }
             Err(e) => {
                 tracing::warn!(
                     server = %server_name,
                     error = %e,
                     "mcp elicit ACP transport error; cancelling"
                 );
-                cancel_result()
+                (cancel_result(), None)
             }
         },
         _ = response_tx.closed() => {
@@ -134,6 +141,14 @@ async fn handle_one_job(
             return;
         }
     };
+    if let Some(bytes) = resolved_bytes {
+        pending_guard
+            .resolve(
+                format!("elicit-{}", uuid::Uuid::now_v7().simple()),
+                Some(&bytes),
+            )
+            .await;
+    }
 
     let _ = response_tx.send(result);
 }

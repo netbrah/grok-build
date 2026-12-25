@@ -2012,6 +2012,9 @@ pub(crate) async fn run_shell_child(
             ),
             permission_ceiling: Some(effective_permission_caps),
             parent_pending_interactions: ctx.parent_pending_interactions.clone(),
+            parent_replay_host: completion_data.parent_store.as_ref().map(|store| {
+                crate::session::script_replay_host::SessionScriptReplayHost::new(store.tx.clone())
+            }),
             interaction_routing_session_id: ctx.interaction_routing_session_id.clone().or_else(
                 || {
                     (!ctx.parent_session_id.is_empty())

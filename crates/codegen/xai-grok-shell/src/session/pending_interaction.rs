@@ -13,6 +13,12 @@ use agent_client_protocol as acp;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 
 use crate::extensions::notification::{SessionNotification, SessionUpdate as XaiSessionUpdate};
+use crate::session::script_replay_host::{
+    ParkedHumanInteraction, ScriptReplayHost, SessionScriptReplayHost, StepIntentRequest,
+};
+use xai_grok_session_kernel::frame::{
+    PendingKind as KernelPendingKind, SignalKey, StepEffect, StepId, StepOutcome, WakeReason,
+};
 
 /// Shared per-session map of open reverse-requests, keyed by `tool_call_id`.
 /// Mirrors the `current_prompt_id` signal on [`crate::session::handle::SessionHandle`].
@@ -38,6 +44,24 @@ impl PendingKind {
             Self::Question => "question",
             Self::PlanApproval => "plan_approval",
             Self::McpElicitation => "mcp_elicitation",
+        }
+    }
+
+    pub(crate) const fn to_kernel(self) -> KernelPendingKind {
+        match self {
+            Self::Permission => KernelPendingKind::Permission,
+            Self::Question => KernelPendingKind::Question,
+            Self::PlanApproval => KernelPendingKind::PlanApproval,
+            Self::McpElicitation => KernelPendingKind::McpElicitation,
+        }
+    }
+
+    pub(crate) const fn from_kernel(kind: KernelPendingKind) -> Self {
+        match kind {
+            KernelPendingKind::Permission => Self::Permission,
+            KernelPendingKind::Question => Self::Question,
+            KernelPendingKind::PlanApproval => Self::PlanApproval,
+            KernelPendingKind::McpElicitation => Self::McpElicitation,
         }
     }
 }
@@ -70,6 +94,8 @@ pub(crate) struct PendingInteractionTarget {
     session_id: acp::SessionId,
     child_session_id: Option<String>,
     call_instance_seq: Arc<std::sync::atomic::AtomicU64>,
+    replay_host: Option<SessionScriptReplayHost>,
+    parent_mirror: Option<SessionScriptReplayHost>,
 }
 
 impl PendingInteractionTarget {
@@ -79,6 +105,8 @@ impl PendingInteractionTarget {
             session_id,
             child_session_id: None,
             call_instance_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            replay_host: None,
+            parent_mirror: None,
         }
     }
 
@@ -106,7 +134,25 @@ impl PendingInteractionTarget {
             session_id: parent_session_id,
             child_session_id: Some(child_session_id),
             call_instance_seq,
+            replay_host: None,
+            parent_mirror: None,
         }
+    }
+
+    pub(crate) fn with_optional_replay_host(
+        mut self,
+        replay_host: Option<SessionScriptReplayHost>,
+    ) -> Self {
+        self.replay_host = replay_host;
+        self
+    }
+
+    pub(crate) fn with_optional_parent_mirror(
+        mut self,
+        parent_mirror: Option<SessionScriptReplayHost>,
+    ) -> Self {
+        self.parent_mirror = parent_mirror;
+        self
     }
 
     pub(crate) fn routing_session_id(&self) -> &acp::SessionId {
@@ -139,8 +185,11 @@ impl PendingInteractionTarget {
         PendingInteractionReservation {
             pending: self.pending.clone(),
             session_id: self.session_id.clone(),
+            child_session_id: self.child_session_id.clone(),
             key,
             kind,
+            replay_host: self.replay_host.clone(),
+            parent_mirror: self.parent_mirror.clone(),
         }
     }
 }
@@ -149,8 +198,17 @@ impl PendingInteractionTarget {
 pub(crate) struct PendingInteractionReservation {
     pending: PendingInteractions,
     session_id: acp::SessionId,
+    child_session_id: Option<String>,
     key: String,
     kind: PendingKind,
+    replay_host: Option<SessionScriptReplayHost>,
+    parent_mirror: Option<SessionScriptReplayHost>,
+}
+
+struct DurableParkHandle {
+    interaction_id: String,
+    own: Option<(SessionScriptReplayHost, StepId)>,
+    parent: Option<(SessionScriptReplayHost, StepId)>,
 }
 
 impl PendingInteractionReservation {
@@ -163,14 +221,164 @@ impl PendingInteractionReservation {
     }
 
     pub(crate) fn arm(self, gateway: GatewaySender) -> PendingInteractionGuard {
-        PendingInteractionGuard::new(
+        PendingInteractionGuard::new_with_park(
             self.pending,
             gateway,
             self.session_id,
             self.key,
             self.kind,
+            None,
         )
     }
+
+    /// Durably store `prompt_payload_json` in CAS and commit `StepParked(HumanInteraction)`
+    /// (plus a parent-correlated mirrored `StepParked` on `SubagentInvocation` when running
+    /// inside a subagent) BEFORE arming the live in-memory reverse-request guard.
+    pub(crate) async fn park_and_arm(
+        self,
+        gateway: GatewaySender,
+        call_id: &str,
+        hook_name: Option<String>,
+        prompt_payload_json: &[u8],
+    ) -> PendingInteractionGuard {
+        let kernel_kind = self.kind.to_kernel();
+        let unique_suffix = uuid::Uuid::now_v7().simple();
+        let own = if let Some(host) = self.replay_host {
+            let step_id = StepId::new(format!(
+                "interaction:{}:{}:{}",
+                self.kind.as_key_segment(),
+                self.key,
+                unique_suffix
+            ));
+            let intended = host
+                .intend_and_start(StepIntentRequest {
+                    step_id: step_id.clone(),
+                    turn_id: 1,
+                    parent_step_id: None,
+                    detached: false,
+                    effect: StepEffect::HostTool {
+                        call_id: call_id.to_owned(),
+                        tool_name: self.kind.as_key_segment().to_owned(),
+                    },
+                    tool_allows_safe: false,
+                    caller_requests_safe: false,
+                    budget_lease: None,
+                    args_bytes: b"{}".to_vec(),
+                })
+                .await;
+            if intended.is_ok()
+                && host
+                    .park_human_interaction(
+                        step_id.clone(),
+                        kernel_kind,
+                        self.key.clone(),
+                        call_id.to_owned(),
+                        hook_name.clone(),
+                        prompt_payload_json,
+                    )
+                    .await
+                    .is_ok()
+            {
+                Some((host, step_id))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let parent = if let (Some(parent_host), Some(child_id)) =
+            (self.parent_mirror, self.child_session_id)
+        {
+            let parent_step_id = StepId::new(format!(
+                "subagent-interaction:{}:{}",
+                self.key, unique_suffix
+            ));
+            let intended = parent_host
+                .intend_and_start(StepIntentRequest {
+                    step_id: parent_step_id.clone(),
+                    turn_id: 1,
+                    parent_step_id: None,
+                    detached: false,
+                    effect: StepEffect::SubagentInvocation {
+                        child_session_id: child_id,
+                        detached: false,
+                    },
+                    tool_allows_safe: false,
+                    caller_requests_safe: false,
+                    budget_lease: None,
+                    args_bytes: b"{}".to_vec(),
+                })
+                .await;
+            if intended.is_ok()
+                && parent_host
+                    .park_human_interaction(
+                        parent_step_id.clone(),
+                        kernel_kind,
+                        self.key.clone(),
+                        call_id.to_owned(),
+                        hook_name,
+                        prompt_payload_json,
+                    )
+                    .await
+                    .is_ok()
+            {
+                Some((parent_host, parent_step_id))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let park_handle = (own.is_some() || parent.is_some()).then(|| DurableParkHandle {
+            interaction_id: self.key.clone(),
+            own,
+            parent,
+        });
+
+        PendingInteractionGuard::new_with_park(
+            self.pending,
+            gateway,
+            self.session_id,
+            self.key,
+            self.kind,
+            park_handle,
+        )
+    }
+}
+
+/// Unified Layer 4A reconnect re-emitter covering ALL 4 `PendingKind`s (`Permission`,
+/// `Question`, `PlanApproval`, `McpElicitation`) including parent-correlated child dialogs.
+/// Reads every `StepPhase::Parked` human interaction directly from `StepFoldState` + CAS.
+pub(crate) async fn reemit_parked_interactions(
+    host: &SessionScriptReplayHost,
+    pending: &PendingInteractions,
+    session_id: &acp::SessionId,
+    gateway: &GatewaySender,
+) -> std::io::Result<Vec<ParkedHumanInteraction>> {
+    let parked = host
+        .parked_human_interactions()
+        .await
+        .map_err(std::io::Error::other)?;
+    for item in &parked {
+        let kind = PendingKind::from_kernel(item.kind);
+        let inserted = {
+            let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(item.interaction_id.clone(), kind).is_none()
+        };
+        if inserted {
+            broadcast(
+                gateway,
+                session_id,
+                XaiSessionUpdate::PendingInteraction {
+                    tool_call_id: item.interaction_id.clone(),
+                    kind,
+                },
+            );
+        }
+    }
+    Ok(parked)
 }
 
 pub(crate) fn has_parked_plan_approval(pending: &PendingInteractions) -> bool {
@@ -205,6 +413,7 @@ pub(crate) struct PendingInteractionGuard {
     gateway: GatewaySender,
     session_id: acp::SessionId,
     tool_call_id: String,
+    durable_park: Option<DurableParkHandle>,
 }
 
 impl PendingInteractionGuard {
@@ -215,6 +424,17 @@ impl PendingInteractionGuard {
         session_id: acp::SessionId,
         tool_call_id: String,
         kind: PendingKind,
+    ) -> Self {
+        Self::new_with_park(pending, gateway, session_id, tool_call_id, kind, None)
+    }
+
+    fn new_with_park(
+        pending: PendingInteractions,
+        gateway: GatewaySender,
+        session_id: acp::SessionId,
+        tool_call_id: String,
+        kind: PendingKind,
+        durable_park: Option<DurableParkHandle>,
     ) -> Self {
         {
             let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -233,7 +453,45 @@ impl PendingInteractionGuard {
             gateway,
             session_id,
             tool_call_id,
+            durable_park,
         }
+    }
+
+    /// Commit `SignalDelivered` (OutOfBand) + `StepResumed(HumanResponse)` + `StepSettled`
+    /// on both the own journal and any parent-correlated subagent mirror when a response arrives.
+    pub(crate) async fn resolve(
+        mut self,
+        delivery_id: impl Into<String>,
+        payload_bytes: Option<&[u8]>,
+    ) {
+        let delivery_id = delivery_id.into();
+        if let Some(handle) = self.durable_park.take() {
+            let signal_key = SignalKey::new(handle.interaction_id.clone());
+            let wake = WakeReason::HumanResponse {
+                interaction_id: handle.interaction_id,
+            };
+            for target in [handle.own, handle.parent].into_iter().flatten() {
+                let (host, step_id) = target;
+                let _ = host
+                    .deliver_signal(
+                        step_id.clone(),
+                        signal_key.clone(),
+                        delivery_id.clone(),
+                        payload_bytes,
+                    )
+                    .await;
+                let _ = host.resume_step(step_id.clone(), wake.clone()).await;
+                let outcome = match payload_bytes {
+                    Some(bytes) => host
+                        .succeeded_outcome(bytes)
+                        .await
+                        .unwrap_or(StepOutcome::Succeeded { result: None }),
+                    None => StepOutcome::Succeeded { result: None },
+                };
+                let _ = host.settle_or_drain(step_id, outcome).await;
+            }
+        }
+        drop(self);
     }
 }
 
@@ -503,5 +761,214 @@ mod tests {
             resolved_ids,
             vec![key_a_perm, key_a_elicit, key_b_plan, key_b_perm]
         );
+    }
+
+    #[tokio::test]
+    async fn all_five_pending_gates_reemit_from_cas_across_restart_and_clear_on_resolve() {
+        use crate::session::persistence::{
+            TestGrokHomeGuard,
+            store_actor::{self, tests::test_store},
+        };
+        use crate::session::storage::journal_v2;
+
+        let (home, handle, _chat, dir) = test_store().await;
+        let _guard = TestGrokHomeGuard::set(home.path());
+        let host = SessionScriptReplayHost::new(handle.tx.clone());
+        let reg: PendingInteractions = Arc::new(Mutex::new(HashMap::new()));
+        let sid = acp::SessionId::new("root-reconnect");
+        let (gw_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let gw = GatewaySender::new(gw_tx);
+        let target = PendingInteractionTarget::root(reg.clone(), sid.clone())
+            .with_optional_replay_host(Some(host.clone()));
+
+        // Park all 5 live gate sites (2 Permission sites incl. HookAsk & mcp_file_input,
+        // Question, PlanApproval, and McpElicitation).
+        let cases: [(&str, PendingKind, Option<&str>, &[u8]); 5] = [
+            (
+                "perm-tool-hook",
+                PendingKind::Permission,
+                Some("PreToolUse"),
+                br#"{"tool_call_id":"perm-tool-hook","hook_ask":"confirm bash"}"#,
+            ),
+            (
+                "perm-mcp-source",
+                PendingKind::Permission,
+                None,
+                br#"{"tool_call_id":"perm-mcp-source","title":"Read MCP source: /tmp/a.txt"}"#,
+            ),
+            (
+                "question-1",
+                PendingKind::Question,
+                None,
+                br#"{"tool_call_id":"question-1","questions":[{"question":"Ship it?"}]}"#,
+            ),
+            (
+                "plan-1",
+                PendingKind::PlanApproval,
+                None,
+                br#"{"sessionId":"root-reconnect","toolCallId":"plan-1","planContent":"1. Build\n2. Test"}"#,
+            ),
+            (
+                "elicit-1",
+                PendingKind::McpElicitation,
+                None,
+                br#"{"sessionId":"root-reconnect","toolCallId":"elicit-1","serverName":"srv","message":"Enter token"}"#,
+            ),
+        ];
+
+        let mut guards = Vec::new();
+        for (id, kind, hook_name, payload) in cases {
+            let res = target.prepare(id, kind);
+            let guard = res
+                .park_and_arm(gw.clone(), id, hook_name.map(str::to_owned), payload)
+                .await;
+            guards.push((id, guard));
+        }
+
+        // Resolve one (Question) before crash; leave the other 4 parked!
+        let q_idx = guards.iter().position(|(id, _)| *id == "question-1").unwrap();
+        let (_, q_guard) = guards.remove(q_idx);
+        q_guard
+            .resolve("delivery-q-1", Some(br#"{"answers":{"0":"yes"}}"#))
+            .await;
+
+        // Drop remaining in-memory guards (simulating process disconnect without resolution).
+        drop(guards);
+
+        // Simulate writer handover / restart on disk and verify all 4 surviving parked gates
+        // plus their exact CAS prompt_payload_blob bytes survive crash recovery!
+        store_actor::retire_writer(&handle.tx);
+        drop(handle);
+        tokio::task::yield_now().await;
+
+        let recovered_journal = journal_v2::Journal::acquire(&dir).unwrap();
+        let fold = recovered_journal.lock().unwrap().step_state();
+        let mut recovered_ids: HashMap<String, (KernelPendingKind, Vec<u8>)> = HashMap::new();
+        for record in fold.steps.values() {
+            if record.phase == xai_grok_session_kernel::step_fold::StepPhase::Parked
+                && let Some(xai_grok_session_kernel::frame::ParkReason::HumanInteraction {
+                    kind,
+                    interaction_id,
+                    prompt_payload_blob,
+                    ..
+                }) = &record.park_reason
+            {
+                let bytes = journal_v2::read_cas_blob(&dir, prompt_payload_blob).unwrap();
+                recovered_ids.insert(interaction_id.clone(), (*kind, bytes));
+            }
+        }
+
+        assert!(
+            !recovered_ids.contains_key("question-1"),
+            "resolved interaction must not stay parked"
+        );
+        assert_eq!(recovered_ids.len(), 4);
+        assert_eq!(
+            recovered_ids["perm-tool-hook"],
+            (
+                KernelPendingKind::Permission,
+                br#"{"tool_call_id":"perm-tool-hook","hook_ask":"confirm bash"}"#.to_vec()
+            )
+        );
+        assert_eq!(
+            recovered_ids["perm-mcp-source"],
+            (
+                KernelPendingKind::Permission,
+                br#"{"tool_call_id":"perm-mcp-source","title":"Read MCP source: /tmp/a.txt"}"#
+                    .to_vec()
+            )
+        );
+        assert_eq!(
+            recovered_ids["plan-1"],
+            (
+                KernelPendingKind::PlanApproval,
+                br#"{"sessionId":"root-reconnect","toolCallId":"plan-1","planContent":"1. Build\n2. Test"}"#
+                    .to_vec()
+            )
+        );
+        assert_eq!(
+            recovered_ids["elicit-1"],
+            (
+                KernelPendingKind::McpElicitation,
+                br#"{"sessionId":"root-reconnect","toolCallId":"elicit-1","serverName":"srv","message":"Enter token"}"#
+                    .to_vec()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn child_parking_mirrors_exact_interaction_id_and_cas_blob_onto_parent_for_reconnect() {
+        use crate::session::persistence::{
+            TestGrokHomeGuard,
+            store_actor::tests::test_store,
+        };
+
+        let (_parent_home, parent_handle, _parent_chat, _parent_dir) = test_store().await;
+        let (_child_home, child_handle, _child_chat, _child_dir) = test_store().await;
+        let parent_host = SessionScriptReplayHost::new(parent_handle.tx.clone());
+        let child_host = SessionScriptReplayHost::new(child_handle.tx.clone());
+
+        let parent_reg: PendingInteractions = Arc::new(Mutex::new(HashMap::new()));
+        let parent_sid = acp::SessionId::new("parent-reconnect");
+        let (gw_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let gw = GatewaySender::new(gw_tx);
+
+        let child_target = PendingInteractionTarget::for_child(
+            parent_reg.clone(),
+            parent_sid.clone(),
+            "child-park-1".into(),
+        )
+        .with_optional_replay_host(Some(child_host.clone()))
+        .with_optional_parent_mirror(Some(parent_host.clone()));
+
+        let payload = br#"{"tool_call_id":"call-child-1","title":"Child bash approval"}"#;
+        let reservation = child_target.prepare("call-child-1", PendingKind::Permission);
+        let correlated_key = reservation.key().to_owned();
+        let _guard = reservation
+            .park_and_arm(gw.clone(), "call-child-1", None, payload)
+            .await;
+
+        // Verify BOTH child and parent journals have parked HumanInteraction with the EXACT same
+        // correlated interaction_id and CAS prompt_payload_blob!
+        let child_parked = child_host.parked_human_interactions().await.unwrap();
+        let parent_parked = parent_host.parked_human_interactions().await.unwrap();
+        assert_eq!(child_parked.len(), 1);
+        assert_eq!(parent_parked.len(), 1);
+        assert_eq!(child_parked[0].interaction_id, correlated_key);
+        assert_eq!(parent_parked[0].interaction_id, correlated_key);
+        assert_eq!(
+            child_parked[0].prompt_payload_blob,
+            parent_parked[0].prompt_payload_blob
+        );
+        assert_eq!(parent_parked[0].prompt_payload_bytes, payload);
+
+        // Fresh in-memory registry on parent reconnect re-emits the child dialog with zero in-memory state!
+        let fresh_reg: PendingInteractions = Arc::new(Mutex::new(HashMap::new()));
+        let (reconnect_tx, mut reconnect_rx) = tokio::sync::mpsc::unbounded_channel();
+        let reconnect_gw = GatewaySender::new(reconnect_tx);
+        let reemitted =
+            reemit_parked_interactions(&parent_host, &fresh_reg, &parent_sid, &reconnect_gw)
+                .await
+                .unwrap();
+        assert_eq!(reemitted.len(), 1);
+        assert_eq!(reemitted[0].interaction_id, correlated_key);
+        assert_eq!(
+            fresh_reg.lock().unwrap().get(&correlated_key),
+            Some(&PendingKind::Permission)
+        );
+        let msg = reconnect_rx.try_recv().unwrap();
+        match msg {
+            xai_acp_lib::AcpClientMessage::ExtNotification(notif) => {
+                let parsed: SessionNotification =
+                    serde_json::from_str(notif.params.get()).unwrap();
+                assert_eq!(parsed.session_id, parent_sid);
+                assert!(matches!(
+                    parsed.update,
+                    XaiSessionUpdate::PendingInteraction { tool_call_id, kind: PendingKind::Permission }
+                        if tool_call_id == correlated_key
+                ));
+            }
+            other => panic!("expected ExtNotification, got {other:?}"),
+        }
     }
 }

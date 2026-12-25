@@ -2018,25 +2018,58 @@ impl SessionActor {
                 let mut tool_call_update = tool_call_update;
                 tool_call_update.tool_call_id =
                     acp::ToolCallId::new(pending_reservation.key().to_owned());
-                let _pending_guard =
-                    pending_reservation.arm(self.notifications.gateway.clone());
-                self.permissions
+                let patch_accesses: Vec<_> = patch_plan
+                    .iter()
+                    .flat_map(|plan| plan.permission_accesses())
+                    .collect();
+                let subagent_type = subagent_attr.as_ref().map(|a| a.subagent_type.clone());
+                let subagent_description = subagent_attr
+                    .as_ref()
+                    .map(|a| a.subagent_description.clone());
+                let hook_name = hook_ask.as_ref().map(|_| "PreToolUse".to_owned());
+                let prompt_payload_json = serde_json::to_vec(&serde_json::json!({
+                    "session_id": pending_reservation.session_id().0.as_ref(),
+                    "tool_call_id": pending_reservation.key(),
+                    "tool_call_update": &tool_call_update,
+                    "access_kind": format!("{access_kind:?}"),
+                    "patch_accesses_count": patch_accesses.len(),
+                    "subagent_type": &subagent_type,
+                    "subagent_description": &subagent_description,
+                    "hook_ask": hook_ask.as_ref().map(|h| format!("{h:?}")),
+                }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+                let pending_guard = pending_reservation
+                    .park_and_arm(
+                        self.notifications.gateway.clone(),
+                        tool_call_id.0.as_ref(),
+                        hook_name,
+                        &prompt_payload_json,
+                    )
+                    .await;
+                let resolution = self
+                    .permissions
                     .request(PermissionRequest {
-                        patch_accesses: patch_plan
-                            .iter()
-                            .flat_map(|plan| plan.permission_accesses())
-                            .collect(),
+                        patch_accesses,
                         path_context,
                         session_id: Some(self.session_info.id.0.to_string()),
-                        subagent_type: subagent_attr.as_ref().map(|a| a.subagent_type.clone()),
-                        subagent_description: subagent_attr
-                            .as_ref()
-                            .map(|a| a.subagent_description.clone()),
+                        subagent_type,
+                        subagent_description,
                         hook_ask,
                         require_prompt,
                         ..PermissionRequest::new(access_kind.clone(), tool_call_update)
                     })
-                    .await
+                    .await;
+                let decision_payload = serde_json::to_vec(&serde_json::json!({
+                    "decision": format!("{:?}", resolution.decision),
+                }))
+                .ok();
+                pending_guard
+                    .resolve(
+                        format!("perm-{}", uuid::Uuid::now_v7().simple()),
+                        decision_payload.as_deref(),
+                    )
+                    .await;
+                resolution
             })
             .await;
             perm_wait_span
@@ -2369,6 +2402,8 @@ impl SessionActor {
             !ext_req.session_id.is_empty(),
             "exit_plan_mode reverse-request must carry a non-empty sessionId (design §5.4)"
         );
+        let prompt_payload_json =
+            serde_json::to_vec(&ext_req).unwrap_or_else(|_| b"{}".to_vec());
         let ext_request = acp::ExtRequest::new(
             "x.ai/exit_plan_mode",
             serde_json::value::to_raw_value(&ext_req)
@@ -2381,8 +2416,24 @@ impl SessionActor {
         self.persist_plan_mode_state();
         let clear_awaiting = AwaitingApprovalGuard(self);
         let resp = Box::pin(async {
-            let _pending_guard = pending_reservation.arm(self.notifications.gateway.clone());
-            self.notifications.gateway.ext_method(ext_request).await
+            let pending_guard = pending_reservation
+                .park_and_arm(
+                    self.notifications.gateway.clone(),
+                    tool_call_id.0.as_ref(),
+                    None,
+                    &prompt_payload_json,
+                )
+                .await;
+            let resp = self.notifications.gateway.ext_method(ext_request).await;
+            if let Ok(ref raw) = resp {
+                pending_guard
+                    .resolve(
+                        format!("plan-{}", uuid::Uuid::now_v7().simple()),
+                        Some(raw.0.get().as_bytes()),
+                    )
+                    .await;
+            }
+            resp
         })
         .await;
         let raw = match resp {
@@ -2414,29 +2465,63 @@ impl SessionActor {
             ));
         }
     }
-    /// Resume hook: re-issue the parked `exit_plan_mode` approval after a session restored with `awaiting_plan_approval == true`.
-    /// The client then re-shows approval chrome over a real live waiter.
-    /// Handles the decision with no in-flight turn.
+    /// Unified reconnect hook: re-emit ALL parked human interactions (`Permission`, `Question`,
+    /// `PlanApproval`, `McpElicitation`, including parent-correlated child dialogs) from Layer 4A
+    /// `ScriptReplayHost` CAS payloads, and re-drive any parked plan approval.
     pub(super) async fn resume_plan_approval(
         self: Arc<Self>,
         completion_tx: mpsc::UnboundedSender<super::turn_task::TurnCompletionMsg>,
     ) {
-        if !self.plan_mode.lock().is_awaiting_plan_approval() {
+        let mut cas_plan_content: Option<String> = None;
+        if let Some(host) = self.step_replay_host()
+            && let Ok(parked) = crate::session::pending_interaction::reemit_parked_interactions(
+                &host,
+                &self.pending_interactions,
+                &self.session_info.id,
+                &self.notifications.gateway,
+            )
+            .await
+        {
+            for item in parked {
+                if item.kind == xai_grok_session_kernel::frame::PendingKind::PlanApproval
+                    && let Ok(req) = serde_json::from_slice::<
+                        xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtRequest,
+                    >(&item.prompt_payload_bytes)
+                    && let Some(content) = req.plan_content
+                    && !content.trim().is_empty()
+                {
+                    cas_plan_content = Some(content);
+                    break;
+                }
+            }
+        }
+        let awaiting_legacy = self.plan_mode.lock().is_awaiting_plan_approval();
+        if cas_plan_content.is_none() && !awaiting_legacy {
             return;
         }
-        if crate::session::pending_interaction::has_parked_plan_approval(&self.pending_interactions)
+        if cas_plan_content.is_none()
+            && crate::session::pending_interaction::has_parked_plan_approval(
+                &self.pending_interactions,
+            )
         {
             tracing::debug!("[exit_plan_mode] resume: approval already pending; skip re-park");
             return;
         }
-        let plan_path = self.plan_mode.lock().plan_file_path().to_path_buf();
-        let plan_content = match tokio::fs::read_to_string(&plan_path).await {
-            Ok(s) if !s.trim().is_empty() => s,
-            _ => {
-                tracing::info!("[exit_plan_mode] resume: no plan.md; clearing awaiting flag");
-                self.plan_mode.lock().set_awaiting_plan_approval(false);
-                self.persist_plan_mode_state();
-                return;
+        let plan_content = match cas_plan_content {
+            Some(content) => content,
+            None => {
+                let plan_path = self.plan_mode.lock().plan_file_path().to_path_buf();
+                match tokio::fs::read_to_string(&plan_path).await {
+                    Ok(s) if !s.trim().is_empty() => s,
+                    _ => {
+                        tracing::info!(
+                            "[exit_plan_mode] resume: no plan.md; clearing awaiting flag"
+                        );
+                        self.plan_mode.lock().set_awaiting_plan_approval(false);
+                        self.persist_plan_mode_state();
+                        return;
+                    }
+                }
             }
         };
         let tool_call_id = acp::ToolCallId::new(Arc::from(

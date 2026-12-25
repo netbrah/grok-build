@@ -559,21 +559,52 @@ impl SessionActor {
                 crate::session::pending_interaction::PendingKind::Permission,
             );
             update.tool_call_id = acp::ToolCallId::new(reservation.key().to_owned());
-            let _pending = reservation.arm(self.notifications.gateway.clone());
-            self.permissions
+            let subagent_type = subagent_attr.as_ref().map(|a| a.subagent_type.clone());
+            let subagent_description = subagent_attr
+                .as_ref()
+                .map(|a| a.subagent_description.clone());
+            let prompt_payload_json = serde_json::to_vec(&serde_json::json!({
+                "session_id": reservation.session_id().0.as_ref(),
+                "tool_call_id": reservation.key(),
+                "tool_call_update": &update,
+                "access_kind": format!("Read({})", path.display()),
+                "path_context": format!("{context:?}"),
+                "subagent_type": &subagent_type,
+                "subagent_description": &subagent_description,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let pending_guard = reservation
+                .park_and_arm(
+                    self.notifications.gateway.clone(),
+                    id.0.as_ref(),
+                    None,
+                    &prompt_payload_json,
+                )
+                .await;
+            let resolution = self
+                .permissions
                 .request(PermissionRequest {
                     path_context: Some(context.clone()),
                     session_id: Some(self.session_info.id.0.to_string()),
-                    subagent_type: subagent_attr.as_ref().map(|a| a.subagent_type.clone()),
-                    subagent_description: subagent_attr
-                        .as_ref()
-                        .map(|a| a.subagent_description.clone()),
+                    subagent_type,
+                    subagent_description,
                     ..PermissionRequest::new(
                         AccessKind::Read(Some(path.to_string_lossy().into_owned())),
                         update,
                     )
                 })
-                .await
+                .await;
+            let decision_payload = serde_json::to_vec(&serde_json::json!({
+                "decision": format!("{:?}", resolution.decision),
+            }))
+            .ok();
+            pending_guard
+                .resolve(
+                    format!("mcp-perm-{}", uuid::Uuid::now_v7().simple()),
+                    decision_payload.as_deref(),
+                )
+                .await;
+            resolution
         })
         .await;
         let message = match &resolution.decision {
