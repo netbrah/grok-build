@@ -57,7 +57,13 @@ fn compact_requests(server: &MockInferenceServer) -> usize {
             r.path.contains("/responses")
                 && r.body
                     .as_ref()
-                    .is_some_and(|b| b.to_string().contains(&text))
+                    .is_some_and(|body| {
+                        let body = body.to_string();
+                        body.contains(&text)
+                            || body.contains("Summarize the older history.")
+                            || body.contains("Record recent state")
+                            || body.contains("Merge the older history")
+                    })
         })
         .count()
 }
@@ -926,7 +932,7 @@ async fn parked_429_wait_does_not_drive_refreshes() {
         .await;
 }
 
-/// Rule: two-pass prefire must not re-arm while parked — pass-1 drives auth, and each
+/// A prefire must not re-arm while parked. The first cold request drives auth and each
 /// spawn costs an extra credential-less send the runaway guard never counts.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn parked_turn_does_not_respawn_two_pass_prefire() {
@@ -969,7 +975,7 @@ async fn parked_turn_does_not_respawn_two_pass_prefire() {
                 .expect("test actor has sampling config");
             cfg.context_window = std::num::NonZeroU64::new(100_000).expect("non-zero");
             actor.chat_state_handle.update_sampling_config(cfg);
-            // ≥4 items so pass-1 survives its too-small check and reaches the auth-driving stage.
+            // Two complete exchanges give the cold operation a safe split.
             use xai_grok_sampling_types::ConversationItem;
             actor.chat_state_handle.replace_conversation(vec![
                 ConversationItem::system("you are a coding agent"),
@@ -996,10 +1002,10 @@ async fn parked_turn_does_not_respawn_two_pass_prefire() {
             let outcome = run_prompt_with_cap(&actor, "parked-prefire", 86_400).await;
             assert!(outcome.is_ok(), "parked turn must survive: {outcome:?}");
 
-            let pass1_sends = compact_requests(&server);
+            let prefire_sends = compact_requests(&server);
             assert_eq!(
-                pass1_sends, 1,
-                "parked cycles must not re-spawn prefire pass-1"
+                prefire_sends, 1,
+                "parked cycles must not re-spawn prefire"
             );
         })
         .await;

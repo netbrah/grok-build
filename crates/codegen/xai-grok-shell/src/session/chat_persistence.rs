@@ -61,6 +61,20 @@ impl ChatPersistence for ChannelChatPersistence {
         receiver
     }
 
+    fn persist_compaction(
+        &mut self,
+        expected: xai_chat_state::CompactionSnapshot,
+        commit: xai_chat_state::persistence::CompactionCommit,
+    ) -> oneshot::Receiver<io::Result<()>> {
+        let (respond_to, receiver) = oneshot::channel();
+        let _ = self.tx.send(PersistenceMsg::PublishCompaction {
+            expected,
+            commit: Box::new(commit),
+            respond_to,
+        });
+        receiver
+    }
+
     fn persist_attempt_and_ack(
         &mut self,
         items: &[ConversationItem],

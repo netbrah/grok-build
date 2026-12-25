@@ -119,6 +119,23 @@ impl SessionActor {
         }
     }
 
+    fn fence_stop(&self, state: &mut State) {
+        state
+            .finalization_gate
+            .drains
+            .begin(self.compaction.cancel.request_cancel());
+        self.sampler_handle.invalidate_prefix();
+        // An accepted stop must not promote interjections into another turn.
+        self.pending_interjections.clear();
+        if let Some(prefire) = self.compaction.prefire.take_handle() {
+            prefire.abort();
+        }
+        self.cancel_active_sampling_requests();
+        if let Some(task) = &state.running_task {
+            task.cancellation.cancel();
+        }
+    }
+
     fn abort_turn_task(&self, task: &AgentTask, epoch: super::turn_report_slot::TurnEpoch) {
         self.turn_phases.emit_pending_latency();
         task.abort();
@@ -289,7 +306,9 @@ impl SessionActor {
         if let Some(requested) = requested_prompt_id.as_deref() {
             let mut state = self.state.lock().await;
             let front_prompt_id = state.pending_inputs.front().map(|f| f.prompt_id.clone());
-            if front_prompt_id.as_deref() != Some(requested) {
+            if front_prompt_id.as_deref() != Some(requested)
+                || !Self::is_running_prompt(&state, requested)
+            {
                 // The client gave up on a prompt that landed behind the running turn: drop the row now,
                 // regardless of the rewind window, or it runs later against a client that shows Idle
                 let queued_behind_front = if Self::is_running_prompt(&state, requested) {
@@ -316,6 +335,10 @@ impl SessionActor {
                 );
                 return CancelOutcome::noop();
             }
+            if state.finalization_gate.is_active() {
+                return CancelOutcome::noop();
+            }
+            self.fence_stop(&mut state);
             let poppable = front_is_rewind_poppable(state.pending_inputs.front());
             let rewind_disposition = if state.rewindable && poppable {
                 // Drain here; a claimed rewind never reaches the generic sweep
@@ -323,7 +346,6 @@ impl SessionActor {
                 let turn_epoch = self.turn_report.epoch();
                 if let Some(task) = state.running_task.take_if(|t| t.prompt_id == requested) {
                     self.abort_turn_task(&task, turn_epoch);
-                    self.cancel_active_sampling_requests();
                 }
                 if let Some(gate) = &self.tool_context.task_wake_suppressed {
                     gate.set(false);
@@ -375,7 +397,6 @@ impl SessionActor {
         // The generic teardown targets whatever is running now and must not run; a new turn may already be promoted
         if let Some((input, epoch, target_prompt_index, message_completions)) = claimed_rewound {
             let _strip_guard = self.prepare_image_strips_for_rewind().await;
-            self.cancel_active_sampling_requests();
             self.cancel_pending_image_strips_for_rewind();
             self.cancel_pending_model_bound_strips_for_rewind();
             self.notify_turn_abort(epoch, xai_agent_lifecycle::TurnAbortReason::Interrupted)
@@ -401,16 +422,20 @@ impl SessionActor {
                 .await;
         }
         let mut finalization = if rewind_requested {
+            if requested_prompt_id.is_none() {
+                let mut state = self.state.lock().await;
+                if state.finalization_gate.is_active() {
+                    return CancelOutcome::noop();
+                }
+                self.fence_stop(&mut state);
+            }
             CancelFinalization::Rewind
         } else {
             let mut state = self.state.lock().await;
             let Some(lease) = state.claim_cancel_finalization() else {
                 return CancelOutcome::noop();
             };
-            // Terminal teardown can release a writer before the turn task itself is aborted.
-            if let Some(task) = state.running_task.as_ref() {
-                task.cancellation.cancel();
-            }
+            self.fence_stop(&mut state);
             CancelFinalization::Keep(lease)
         };
         let claimed_turn_epoch = match &finalization {
@@ -418,9 +443,6 @@ impl SessionActor {
             CancelFinalization::Keep(lease) => lease.binding.epoch(),
         };
         let suppress_task_wakes = kind == Some(crate::session::CancelKind::StopGesture);
-        // Abort in-flight `/compact` or auto-compact generation (via the stream select and the pre-replace guard)
-        // Safe when no compact is running
-        self.compaction.cancel.request_cancel();
         if suppress_task_wakes {
             self.arm_wake_barrier(trigger.as_ref());
         }
@@ -907,7 +929,6 @@ impl SessionActor {
 
         if let Some(input) = rewound_input {
             let _strip_guard = self.prepare_image_strips_for_rewind().await;
-            self.cancel_active_sampling_requests();
             self.cancel_pending_image_strips_for_rewind();
             self.cancel_pending_model_bound_strips_for_rewind();
             let result = Ok(PromptTurnOk {
@@ -1051,5 +1072,128 @@ impl SessionActor {
                 .kill_foreground_commands()
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_generation_tests {
+    use super::super::support::{build_actor, running_task_stub, user_item};
+    use super::*;
+    use crate::session::{CancelHistoryDisposition, CancelOptions, CancelTrigger};
+    use std::time::Duration;
+
+    fn rewind(id: &str) -> CancelOptions {
+        CancelOptions {
+            history: CancelHistoryDisposition::RewindIfNoOutput {
+                prompt_id: Some(id.into()),
+            },
+            trigger: Some(CancelTrigger::Esc),
+            user_initiated: true,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_the_running_rewind_claim_advances_once() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _gateway) = build_actor().await;
+                let current = actor.compaction.cancel.ticket();
+                {
+                    let mut state = actor.state.lock().await;
+                    state
+                        .pending_inputs
+                        .push_back(user_item("running", "client"));
+                    state
+                        .pending_inputs
+                        .push_back(user_item("queued", "client"));
+                    state.running_task = Some(running_task_stub("running"));
+                    state.rewindable = true;
+                }
+                let _ = actor.cancel_running_task(rewind("stale")).await;
+                let _ = actor.cancel_running_task(rewind("queued")).await;
+                assert!(current.is_current());
+                let _ = actor.cancel_running_task(rewind("running")).await;
+                assert!(current.token().is_cancelled());
+                assert_eq!(
+                    actor.compaction.cancel.ticket().generation(),
+                    current.generation() + 1
+                );
+                let _ = actor.cancel_running_task(rewind("running")).await;
+                assert_eq!(
+                    actor.compaction.cancel.ticket().generation(),
+                    current.generation() + 1
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn removing_an_unpromoted_front_preserves_a_manual_worker() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _gateway) = build_actor().await;
+                let current = actor.compaction.cancel.ticket();
+                let _worker = actor.compaction.cancel.worker();
+                actor
+                    .state
+                    .lock()
+                    .await
+                    .pending_inputs
+                    .push_back(user_item("queued", "client"));
+                let _ = actor.cancel_running_task(rewind("queued")).await;
+                assert!(current.is_current());
+                assert!(!current.token().is_cancelled());
+                let state = actor.state.lock().await;
+                assert!(state.pending_inputs.is_empty());
+                assert!(!state.finalization_gate.blocks_promotion());
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn manual_stop_blocks_queued_prompts_until_settlement_or_deadline() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for settles_early in [true, false] {
+                    let (actor, _gateway) = build_actor().await;
+                    let ticket = actor.compaction.cancel.ticket();
+                    let worker = actor.compaction.cancel.worker();
+                    let stopped = actor.cancel_running_task(CancelOptions::default()).await;
+                    assert!(stopped.settled);
+                    assert_eq!(
+                        actor.compaction.cancel.ticket().generation(),
+                        ticket.generation() + 1
+                    );
+                    {
+                        let mut state = actor.state.lock().await;
+                        assert!(!is_session_idle_for_injection(&state));
+                        state.pending_inputs.push_back(user_item("next", "client"));
+                    }
+                    let (complete, _rx) = mpsc::unbounded_channel();
+                    tokio::time::advance(Duration::from_millis(4_999)).await;
+                    actor
+                        .clone()
+                        .maybe_start_running_task(complete.clone())
+                        .await;
+                    assert!(actor.state.lock().await.running_task.is_none());
+                    let mut worker = Some(worker);
+                    if settles_early {
+                        worker.take();
+                    } else {
+                        tokio::time::advance(Duration::from_millis(1)).await;
+                    }
+                    let ready = tokio::time::Instant::now();
+                    actor.wait_for_stopped_workers().await;
+                    assert_eq!(ready, tokio::time::Instant::now());
+                    actor.clone().maybe_start_running_task(complete).await;
+                    let mut state = actor.state.lock().await;
+                    assert_eq!(state.running_prompt_id(), Some("next"));
+                    state.running_task.take().unwrap().abort();
+                    assert!(!ticket.is_current());
+                    drop(worker);
+                }
+            })
+            .await;
     }
 }

@@ -32,7 +32,7 @@ enum Reply {
     Local,
     /// Same 400, else one Codex compaction item.
     Remote,
-    /// Attempt 1 is a model-bound 400 regardless of body; later attempts succeed as remote.
+    /// The first remote call fails, another remote would succeed, and cold also fails.
     FirstThenRemote,
     /// Non-model-bound 400. Strip-once does not run.
     Plain400,
@@ -78,6 +78,11 @@ fn gpt_entry(strict: bool, codex: bool) -> crate::agent::config::ModelEntry {
     entry.info.api_backend = ApiBackend::Responses;
     if codex {
         entry.info.model_family = Some("codex".into());
+        entry
+            .info
+            .wire_capabilities
+            .get_or_insert_with(Default::default)
+            .supports_remote_compaction = true;
     }
     entry
 }
@@ -163,8 +168,7 @@ fn responses_text_events(delta: &str) -> Vec<Event> {
             "output": output
         })
     };
-    // `conversation_collect` reads the completed response's `output`, not the deltas.
-    // Local compaction reads the deltas. Both are present.
+    // Include both the live deltas and the terminal output read by the collector.
     let message = json!([{
         "type": "message",
         "id": "msg_test",
@@ -197,24 +201,17 @@ fn local_events() -> Vec<Event> {
     responses_text_events(&long_summary())
 }
 
-fn remote_events() -> Vec<Event> {
-    vec![
-        Event::default().data(
-            json!({
-                "type": "response.output_item.done",
-                "output_index": 0,
-                "item": {"type": "compaction", "encrypted_content": "opaque-compact"}
-            })
-            .to_string(),
-        ),
-        Event::default().data(
-            json!({
-                "type": "response.completed",
-                "response": {"id": "resp_completed"}
-            })
-            .to_string(),
-        ),
-    ]
+fn remote_response() -> axum::response::Response {
+    axum::Json(json!({
+        "id": "resp_completed",
+        "object": "response.compaction",
+        "output": [
+            {"type": "message", "role": "assistant", "status": "completed",
+             "content": [{"type":"output_text", "text": long_summary()}]},
+            {"type": "compaction", "encrypted_content": "opaque-compact"}
+        ]
+    }))
+    .into_response()
 }
 
 struct Hit {
@@ -225,22 +222,33 @@ struct Hit {
 struct Mock {
     reply: Reply,
     seen: AtomicU32,
+    remote: AtomicU32,
     rejects: AtomicU32,
 }
 
 impl Mock {
-    fn respond(&self, body: &str) -> axum::response::Response {
-        let n = self.seen.fetch_add(1, Ordering::SeqCst);
+    fn respond(&self, path: &str, body: &str) -> axum::response::Response {
+        self.seen.fetch_add(1, Ordering::SeqCst);
+        let remote = path == "/v1/responses/compact";
+        if remote {
+            self.remote.fetch_add(1, Ordering::SeqCst);
+            let json: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert!(json.get("stream").is_none());
+            assert!(json.get("store").is_none());
+            assert!(json.get("input").is_some_and(serde_json::Value::is_array));
+        }
         let cipher = body.contains(CLAUDE_CIPHER);
         let fail = match self.reply {
             Reply::Side | Reply::Local | Reply::Remote => cipher,
-            Reply::FirstThenRemote => n == 0,
+            Reply::FirstThenRemote => !remote || self.remote.load(Ordering::SeqCst) == 1,
             Reply::Plain400 => true,
             Reply::OkSide | Reply::OkLocal | Reply::OkRemote => false,
         };
         if fail {
             self.rejects.fetch_add(1, Ordering::SeqCst);
-            return if matches!(self.reply, Reply::Plain400) {
+            return if matches!(self.reply, Reply::Plain400)
+                || (!remote && matches!(self.reply, Reply::FirstThenRemote))
+            {
                 plain_400()
             } else {
                 enc_400()
@@ -249,7 +257,10 @@ impl Mock {
         let events = match self.reply {
             Reply::Side | Reply::OkSide => side_events(),
             Reply::Local | Reply::OkLocal => local_events(),
-            Reply::Remote | Reply::FirstThenRemote | Reply::OkRemote => remote_events(),
+            Reply::Remote | Reply::FirstThenRemote | Reply::OkRemote if remote => {
+                return remote_response();
+            }
+            Reply::Remote | Reply::FirstThenRemote | Reply::OkRemote => return plain_400(),
             Reply::Plain400 => unreachable!("plain 400 already returned"),
         };
         sse(events)
@@ -260,27 +271,28 @@ async fn serve(reply: Reply) -> (String, mpsc::UnboundedReceiver<Hit>, Arc<Mock>
     let mock = Arc::new(Mock {
         reply,
         seen: AtomicU32::new(0),
+        remote: AtomicU32::new(0),
         rejects: AtomicU32::new(0),
     });
     let (tx, rx) = mpsc::unbounded_channel::<Hit>();
     let app_mock = Arc::clone(&mock);
-    let app = Router::new().route(
-        "/v1/responses",
-        post(move |body: Bytes| {
-            let mock = Arc::clone(&app_mock);
-            let tx = tx.clone();
-            async move {
-                let text = String::from_utf8_lossy(&body).into_owned();
-                let (ack_tx, ack_rx) = oneshot::channel();
-                let _ = tx.send(Hit {
-                    body: text.clone(),
-                    ack: ack_tx,
-                });
-                let _ = ack_rx.await;
-                mock.respond(&text)
-            }
-        }),
-    );
+    let handler = post(move |uri: axum::http::Uri, body: Bytes| {
+        let mock = Arc::clone(&app_mock);
+        let tx = tx.clone();
+        async move {
+            let text = String::from_utf8_lossy(&body).into_owned();
+            let (ack_tx, ack_rx) = oneshot::channel();
+            let _ = tx.send(Hit {
+                body: text.clone(),
+                ack: ack_tx,
+            });
+            let _ = ack_rx.await;
+            mock.respond(uri.path(), &text)
+        }
+    });
+    let app = Router::new()
+        .route("/v1/responses", handler.clone())
+        .route("/v1/responses/compact", handler);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::task::spawn_local(async move {
@@ -311,6 +323,25 @@ async fn boot(
     )
     .await;
     actor.models_manager = manager;
+    actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Summary;
+    actor.compaction.verbatim_input = true;
+    {
+        let mut slot = actor.agent.borrow_mut();
+        let agent = &*slot;
+        let mut policy = agent.compaction_policy().clone();
+        policy.remote_compaction_v2 = codex;
+        policy.memory_flush_enabled = false;
+        *slot = xai_grok_agent::Agent::new(
+            agent.definition().clone(),
+            agent.prompt_context().clone(),
+            agent.system_prompt().to_string(),
+            agent.tool_bridge().clone(),
+            agent.reminder_policy().clone(),
+            policy,
+            Vec::new(),
+            true,
+        );
+    }
     // The loopback mock owns its API key. A session bearer may only be sent
     // to a trusted HTTPS endpoint, even after switching model families.
     actor.auth_method_id = super::super::support::test_auth_method_id("xai.api_key");
@@ -332,6 +363,8 @@ async fn boot(
 fn row(base_url: &str, strict: bool, codex: bool) -> xai_grok_sampler::SamplerConfig {
     xai_grok_sampler::SamplerConfig {
         model: GPT.to_owned(),
+        max_completion_tokens: codex.then_some(24_000),
+        model_family: codex.then_some(xai_grok_sampling_types::ModelFamily::Codex),
         api_backend: ApiBackend::Responses,
         base_url: base_url.to_owned(),
         api_key: Some("test-key".into()),
@@ -371,6 +404,48 @@ fn request_has_id(request: &ConversationRequest, id: &str) -> bool {
     serde_json::to_string(&request.items)
         .unwrap_or_default()
         .contains(id)
+}
+
+fn assert_cold_prefixes(
+    requests: &[ConversationRequest],
+    source: &[ConversationItem],
+    strict: bool,
+) {
+    use crate::session::helpers::session_compact::build_compaction_prompt;
+    use crate::session::two_pass::{
+        TWO_PASS_DEFAULT_SPLIT_FRACTION, split_conversation_for_two_pass,
+    };
+    let split = split_conversation_for_two_pass(source, TWO_PASS_DEFAULT_SPLIT_FRACTION);
+    let mut systems: Vec<_> = source
+        .iter()
+        .take_while(|item| matches!(item, ConversationItem::System(_)))
+        .cloned()
+        .collect();
+    let mut recent = systems.clone();
+    recent.extend_from_slice(split.tail);
+    systems.push(ConversationItem::user_meta(long_summary()));
+    systems.push(ConversationItem::user_meta(long_summary()));
+    let expected = [
+        (split.prefix.to_vec(), "Summarize the older history."),
+        (
+            recent,
+            "Record recent state, unresolved work and the latest user intent exactly.",
+        ),
+        (
+            systems,
+            "Merge the older history using the recent note to resolve conflicts. The recent note will be appended verbatim.",
+        ),
+    ];
+    assert_eq!(requests.len(), expected.len());
+    let prompt = build_compaction_prompt(None, false);
+    for (request, (mut golden, instruction)) in requests.iter().zip(expected) {
+        golden.push(ConversationItem::user(format!("{instruction}\n\n{prompt}")));
+        assert_eq!(
+            items_json(&request.items),
+            items_json(&golden),
+            "strict={strict} cold input changed before projection for {instruction}"
+        );
+    }
 }
 
 async fn snapshot_matches(
@@ -621,26 +696,14 @@ async fn local_compaction_request_unchanged_when_not_armed() {
                 )
                 .await;
                 let sent =
-                    crate::session::helpers::session_compact::take_local_compact_requests_for_test();
-                joined.expect("unarmed local compact").expect("send succeeded");
-                assert!(fx.mock.seen.load(Ordering::SeqCst) > 0);
+                    crate::session::helpers::session_compact::take_local_compact_requests_for_test(
+                    );
+                joined
+                    .expect("unarmed local compact")
+                    .expect("send succeeded");
+                assert_eq!(fx.mock.seen.load(Ordering::SeqCst), 3);
+                assert_cold_prefixes(&sent, &fx.history, strict);
                 let request = sent.first().expect("local compact sent a request");
-                let prepared = xai_chat_state::compaction_utils::prepare_conversation_for_verbatim_summarization(
-                    fx.history.clone(),
-                    false,
-                );
-                let golden = crate::session::helpers::prepared_compaction_history::build_compaction_chat_history(
-                    prepared,
-                    None,
-                    false,
-                    None,
-                    0,
-                );
-                assert_eq!(
-                    items_json(&request.items),
-                    items_json(&golden.items),
-                    "strict={strict} unarmed local compact request is not the pre-hook golden"
-                );
                 assert!(request_has_cipher(request));
                 assert!(request_has_id(request, "rs_h1_owned"));
             })
@@ -667,7 +730,8 @@ async fn remote_v2_compaction_request_unchanged_when_not_armed() {
                 .await;
                 let sent = compaction::take_remote_v2_attempts_for_test();
                 joined.expect("unarmed v2 compact").expect("send succeeded");
-                assert!(fx.mock.seen.load(Ordering::SeqCst) > 0);
+                assert_eq!(fx.mock.seen.load(Ordering::SeqCst), 1);
+                assert_eq!(fx.mock.remote.load(Ordering::SeqCst), 1);
                 let request = sent.first().expect("v2 compact sent a request");
                 let golden: Vec<_> = fx
                     .history
@@ -706,6 +770,7 @@ async fn local_compaction_request_projected_when_armed() {
                 .await;
                 let sent =
                     crate::session::helpers::session_compact::take_local_compact_requests_for_test();
+                assert_cold_prefixes(&sent, &fx.history, strict);
                 assert!(
                     fx.mock.rejects.load(Ordering::SeqCst) == 0,
                     "strict={strict} local compact saw invalid_encrypted_content rejects={}",
@@ -754,6 +819,8 @@ async fn remote_v2_compaction_request_projected_when_armed() {
                 )
                 .await;
                 let sent = compaction::take_remote_v2_attempts_for_test();
+                assert_eq!(fx.mock.seen.load(Ordering::SeqCst), 1);
+                assert_eq!(fx.mock.remote.load(Ordering::SeqCst), 1);
                 assert!(
                     fx.mock.rejects.load(Ordering::SeqCst) == 0,
                     "strict={strict} v2 compact saw invalid_encrypted_content rejects={}",
@@ -790,6 +857,13 @@ async fn remote_v2_compaction_request_projected_when_armed() {
                     items_json(&installed).contains("opaque-compact"),
                     "strict={strict} installed v2 history is missing the server compaction item"
                 );
+                let canonical = installed
+                    .iter()
+                    .find(|item| {
+                        xai_grok_sampling_types::HistoryProjector::compaction_native(item).is_some()
+                    })
+                    .expect("a native checkpoint with a canonical fallback");
+                assert!(canonical.text_content().contains(&"s".repeat(600)));
                 // #17 nit 1: the installed user tail is the raw store's user items, byte
                 // for byte. Only the request is projected; store-bound bytes stay raw.
                 let users = |items: &[ConversationItem]| {
@@ -842,6 +916,12 @@ async fn remote_v2_ambiguous_rejection_cannot_strip_or_retry() {
                     "strict={strict} ambiguous rejection must fail closed"
                 );
                 assert_eq!(sent.len(), 1);
+                assert_eq!(fx.mock.remote.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    fx.mock.seen.load(Ordering::SeqCst),
+                    2,
+                    "one remote then one failing cold pass"
+                );
                 assert_eq!(
                     items_json(&stored(&fx.actor).await),
                     items_json(&fx.history)

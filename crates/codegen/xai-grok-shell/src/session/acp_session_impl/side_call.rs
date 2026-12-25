@@ -347,11 +347,7 @@ pub(super) fn require_text_response(
             "the provider declined the auxiliary request",
         ));
     }
-    if response.stop_reason != Some(StopReason::Stop)
-        || !response.tool_calls().is_empty()
-        || response.discovery_items().next().is_some()
-        || response.backend_tool_items().next().is_some()
-    {
+    if response.completed_text().is_none() {
         return Err(SamplingError::incomplete_turn(
             "auxiliary call requires a completed text response",
         ));

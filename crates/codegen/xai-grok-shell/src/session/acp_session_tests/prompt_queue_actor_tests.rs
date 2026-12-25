@@ -4249,10 +4249,17 @@ async fn goal_yield_runs_queued_row_next_then_resumes_goal() {
                     Some("p1"),
                     "the queued user row runs as the next turn"
                 );
-                if let Some(task) = state.running_task.take() {
-                    task.handle.abort();
-                }
+                let task = state.running_task.as_ref().unwrap();
+                task.abort();
+                let epoch = task.epoch;
+                let identity = task.identity.clone();
+                let mut lease = state
+                    .claim_task_finalization("p1", epoch, &identity)
+                    .unwrap();
                 state.pending_inputs.retain(|i| i.prompt_id != "p1");
+                drop(state);
+                // Release the pinned turn context before the next promotion.
+                assert!(actor.finish_finalization_lease(&mut lease).await);
             }
 
             actor.clone().maybe_start_running_task(completion_tx).await;

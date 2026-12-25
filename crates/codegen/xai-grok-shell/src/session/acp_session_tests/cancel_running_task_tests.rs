@@ -485,10 +485,7 @@ async fn first_turn_memory_injection_persists_to_chat_history() {
             >();
             let (chat_event_tx, _chat_event_rx) = tokio::sync::mpsc::unbounded_channel();
             let chat_state_handle = xai_chat_state::ChatStateActor::spawn(
-                vec![
-                        ConversationItem::system("sys"),
-                        ConversationItem::user("<user_info>OS Version: macos</user_info>"),
-                    ],
+                vec![],
                 xai_grok_sampling_types::SamplingConfig {
                     base_url: "http://localhost".to_string(),
                     model: "test".to_string(),
@@ -503,6 +500,11 @@ async fn first_turn_memory_injection_persists_to_chat_history() {
                 chat_event_tx,
                 tokio_util::sync::CancellationToken::new(),
             );
+            // Start the actor and its checked journal at the same history.
+            assert!(chat_state_handle.replace_conversation_guarded_acked(vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("<user_info>OS Version: macos</user_info>"),
+            ]).await);
             let request = chat_state_handle
                 .build_request(
                     vec![],
@@ -596,7 +598,7 @@ async fn first_turn_memory_injection_disabled_does_not_persist_to_chat_history()
                 ),
             ];
             let chat_state_handle = xai_chat_state::ChatStateActor::spawn(
-                initial_conversation.clone(),
+                vec![],
                 xai_grok_sampling_types::SamplingConfig {
                     base_url: "http://localhost".to_string(),
                     model: "test".to_string(),
@@ -611,7 +613,11 @@ async fn first_turn_memory_injection_disabled_does_not_persist_to_chat_history()
                 chat_event_tx,
                 tokio_util::sync::CancellationToken::new(),
             );
-            chat_state_handle.replace_conversation(initial_conversation);
+            assert!(
+                chat_state_handle
+                    .replace_conversation_guarded_acked(initial_conversation)
+                    .await
+            );
             let memory_storage =
                 crate::session::memory::MemoryStorage::new(session_dir.path(), None);
             memory_storage.ensure_initialized().unwrap();

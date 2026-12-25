@@ -3160,14 +3160,17 @@ impl SessionActor {
                 && self.tool_context.task_output_token_budget.is_none()
                 && !turn_parked.is_parked()
                 && self.two_pass_active()
-                && !self.compaction.prefire.has_cache()
+                && !salvage.awaiting_continuation()
+                && !self.compaction.prefire.has_handle()
                 && self.should_prefire_two_pass().await
-                && self.compaction.prefire.try_begin()
+                && let Some(pinned) = self.pin_compaction().await
+                && self.compaction.cancel.ticket().is_current()
             {
                 let actor = std::sync::Arc::clone(self);
-                let handle = tokio::task::spawn_local(async move {
-                    actor.run_prefire_pass1().await;
-                });
+                let worker = self.compaction.cancel.worker();
+                let handle = tokio::task::spawn_local(worker.scope(async move {
+                    actor.run_prefire_pinned(Some(pinned)).await
+                }));
                 self.compaction.prefire.set_handle(handle);
             }
             if self.tool_context.task_output_token_budget.is_none() && !turn_parked.is_parked() {
@@ -3183,6 +3186,9 @@ impl SessionActor {
                 compaction_ran = true;
                 if let Err(e) = Box::pin(self.run_compact_only(trigger_info, false)).await {
                     tracing::error!(error = %e, "Pre-sampling auto-compaction failed");
+                    if crate::sampling::error::error_code_from_data(&e) == Some("compact_refused") {
+                        return Err(e);
+                    }
                     if Self::is_auth_compact_error(&e) {
                         return Err(self.surface_compact_auth_failure(e).await);
                     }
@@ -3198,6 +3204,10 @@ impl SessionActor {
                     && !salvage.awaiting_continuation(),
             )
             .await?;
+            self.compaction
+                .prefire
+                .finish_before_sample(self.compaction.cancel.ticket())
+                .await?;
             let due_reminder = if !fresh_attempt {
                 None
             } else {
@@ -4474,6 +4484,9 @@ impl SessionActor {
             {
                 if let Err(e) = Box::pin(self.run_compact_only(trigger_info, false)).await {
                     tracing::error!(error = %e, "Preflight overflow compaction failed");
+                    if crate::sampling::error::error_code_from_data(&e) == Some("compact_refused") {
+                        return Err(e);
+                    }
                     if Self::is_auth_compact_error(&e) {
                         return Err(self.surface_compact_auth_failure(e).await);
                     }

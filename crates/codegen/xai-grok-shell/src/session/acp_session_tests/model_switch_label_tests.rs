@@ -2,7 +2,6 @@ use xai_grok_sampling_types::conversation::ConversationItem;
 
 use super::support::{build_actor, running_task_stub};
 use crate::session::SwitchContextWindow;
-use crate::session::compaction_config::AsyncCompactionCache;
 
 const SWITCH_TARGET_LABEL: &str = "Aurora";
 
@@ -63,17 +62,13 @@ async fn model_switch_relabels_live_agent_and_system_head() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn relabel_staged_mid_turn_keeps_prefire_cache_until_publication() {
+async fn relabel_staged_mid_turn_keeps_prefire_task_until_publication() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let (actor, _gateway_rx) = build_actor().await;
-            actor.compaction.prefire.store(AsyncCompactionCache {
-                note1: "NOTE1".to_owned(),
-                prefix_len: 1,
-                fingerprint: xai_chat_state::CompactionSnapshot::of(&[]),
-                model_slug: "switch-target".to_owned(),
-                pass1_latency_ms: 5,
-            });
+            let task = tokio::task::spawn_local(std::future::pending());
+            let prefire = task.abort_handle();
+            actor.compaction.prefire.set_handle(task);
             actor.state.lock().await.running_task = Some(running_task_stub("running"));
 
             let mut switch = super::support::test_model_switch(xai_grok_sampler::SamplerConfig {
@@ -86,7 +81,7 @@ async fn relabel_staged_mid_turn_keeps_prefire_cache_until_publication() {
             actor.handle_set_session_model(switch).await.expect("stage switch");
 
             assert!(
-                actor.compaction.prefire.has_cache(),
+                actor.compaction.prefire.has_handle(),
                 "a staged relabel must not drop a prefire built on the still-live prompt"
             );
             assert_eq!(
@@ -95,7 +90,8 @@ async fn relabel_staged_mid_turn_keeps_prefire_cache_until_publication() {
             );
             actor.state.lock().await.running_task.take().unwrap().abort();
             actor.publish_ready_switch().await.unwrap().unwrap();
-            assert!(!actor.compaction.prefire.has_cache());
+            assert!(!actor.compaction.prefire.has_handle());
+            assert!(prefire.is_finished());
             assert_eq!(
                 SWITCH_TARGET_LABEL,
                 actor.agent.borrow().prompt_context().system_prompt_label

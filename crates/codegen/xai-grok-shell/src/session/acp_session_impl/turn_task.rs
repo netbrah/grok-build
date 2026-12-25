@@ -268,6 +268,7 @@ impl FinalizationBinding {
 
 #[derive(Default)]
 pub(super) struct FinalizationGate {
+    pub(super) drains: compaction_config::StopDrains,
     next_token: u64,
     active: Option<u64>,
 }
@@ -289,6 +290,26 @@ impl FinalizationGate {
 
     pub(super) fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub(super) fn blocks_promotion(&self) -> bool {
+        self.is_active() || self.drains.is_waiting()
+    }
+}
+
+impl SessionActor {
+    pub(super) async fn wait_for_stopped_workers(&self) {
+        let drain = self.state.lock().await.finalization_gate.drains.pending();
+        let Some(drain) = drain else {
+            return std::future::pending().await;
+        };
+        drain.wait().await;
+        self.state
+            .lock()
+            .await
+            .finalization_gate
+            .drains
+            .finish(&drain);
     }
 }
 
@@ -558,18 +579,14 @@ impl AgentTask {
         *session.turn_start_prompt_mode.lock() = request.prompt_mode;
         *session.turn_prompt_mode.lock() = request.prompt_mode;
         let identity = TaskIdentity::new(());
+        let worker = session.compaction.cancel.worker();
         Self {
             prompt_id: request.prompt_id.clone(),
             epoch,
             identity: identity.clone(),
             cancellation: tokio_util::sync::CancellationToken::new(),
-            handle: xai_grok_telemetry::session_ctx::spawn_local_in_session_ctx(run_task(
-                session,
-                request,
-                epoch,
-                identity,
-                completion_tx,
-                started_at,
+            handle: xai_grok_telemetry::session_ctx::spawn_local_in_session_ctx(worker.scope(
+                run_task(session, request, epoch, identity, completion_tx, started_at),
             ))
             .abort_handle(),
             started_at,

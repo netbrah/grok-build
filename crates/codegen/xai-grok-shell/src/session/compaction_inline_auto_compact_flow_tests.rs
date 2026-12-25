@@ -1418,17 +1418,17 @@ async fn e2e_auto_compact_413_steps_ladder_then_sticky_size_suppress() {
             let bodies = requests.lock().unwrap().clone();
             assert_eq!(
                 bodies.len(),
-                3,
-                "413 must step the input ladder exactly once per stage"
+                2,
+                "an overflowing cold slice gets one smaller retry"
             );
             assert!(
                 !at(&bodies, 0).is_empty(),
                 "server must capture request bodies"
             );
             assert_ne!(
-                at(&bodies, 2),
+                at(&bodies, 1),
                 at(&bodies, 0),
-                "lossy stage must send a degraded input, not the verbatim payload"
+                "cold overflow must rebudget the same slice"
             );
             assert_eq!(
                 actor.compaction.auto_compact_suppressed.load(Relaxed),
@@ -1825,9 +1825,11 @@ async fn compaction_keeps_last_user_turn_images_and_paths() {
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
-            let actor = Arc::new(
-                create_test_actor(50_000, 200_000, 85, gateway_tx, persistence_tx).await,
-            );
+            let mut actor = create_test_actor(50_000, 200_000, 85, gateway_tx, persistence_tx).await;
+            let (_root, _store, chat, dir) = crate::session::persistence::store_actor::tests::test_store().await;
+            chat.update_sampling_config(actor.chat_state_handle.get_sampling_config().await.unwrap());
+            actor.chat_state_handle = chat;
+            let actor = Arc::new(actor);
             let _server = route_compaction_to_mock_server(
                     &actor,
                     "Summary of prior work. ".repeat(30),
@@ -1836,7 +1838,7 @@ async fn compaction_keeps_last_user_turn_images_and_paths() {
             let filler = "x".repeat(8_000);
             actor
                 .chat_state_handle
-                .replace_conversation(
+                .replace_conversation_guarded_acked(
                     vec![
                 ConversationItem::system("sys"),
                 ConversationItem::user(format!("u0 {filler}")),
@@ -1853,7 +1855,7 @@ async fn compaction_keeps_last_user_turn_images_and_paths() {
                     },
                 ]),
             ],
-                );
+                ).await;
             let result = actor.run_compact().await;
             assert!(result.is_ok(), "compaction should succeed: {result:?}");
             let conversation = actor.chat_state_handle.get_conversation().await;
@@ -1865,13 +1867,14 @@ async fn compaction_keeps_last_user_turn_images_and_paths() {
                 text.contains("<user_query>\nwhat is in this screenshot?\n</user_query>"),
                 "{text}"
             );
-            let mut checkpoint = None;
-            while let Ok(message) = persistence_rx.try_recv() {
-                if let PersistenceMsg::CompactionCheckpoint(file) = message {
-                    checkpoint = Some(file);
-                }
-            }
-            let checkpoint = checkpoint.expect("compaction must persist a checkpoint");
+            assert!(!std::iter::from_fn(|| persistence_rx.try_recv().ok())
+                .any(|m| matches!(m, PersistenceMsg::CompactionCheckpoint(_))));
+            let reader = crate::session::SessionTranscriptReader::open(&dir).unwrap();
+            let mut checkpoints = reader.files().filter(|(name,_)| name.starts_with("compaction_checkpoints/"));
+            let (_, bytes) = checkpoints.next().expect("the store receipt contains the checkpoint");
+            assert!(checkpoints.next().is_none());
+            let checkpoint: crate::extensions::notification::CompactionCheckpointFile = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(serde_json::to_value(&checkpoint.compacted_history).unwrap(), serde_json::to_value(reader.chat_history().unwrap()).unwrap());
             let persisted = carried_image_item(&checkpoint.compacted_history)
                 .expect("checkpoint must keep the human item with the image");
             assert!(persisted.text_content().contains(IMAGE_FILES_BLOCK));
@@ -2646,9 +2649,10 @@ async fn responses_compaction_installs_a_150k_estimate_item() {
         }, false).await.expect("a large item below the request body cap must install after Responses compaction");
         let history = actor.chat_state_handle.get_conversation().await;
         assert!(history.iter().any(|item| item.text_content().contains(&query)));
-        let checkpoint = std::iter::from_fn(|| persistence_rx.try_recv().ok())
-            .any(|message| matches!(message, PersistenceMsg::CompactionCheckpoint(_)));
-        assert!(checkpoint, "the accepted large candidate is persisted");
+        assert!(history.iter().any(|item| item.text_content().contains("<recent-state-anchor>")));
+        assert!(!std::iter::from_fn(|| persistence_rx.try_recv().ok())
+            .any(|message| matches!(message, PersistenceMsg::CompactionCheckpoint(_))),
+            "there is no separate checkpoint write after the owner receipt");
     }).await;
 }
 
@@ -3012,6 +3016,68 @@ async fn compaction_legacy_mcp_hint_gated_on_supports_search_tool() {
                 arm_b,
                 arm_a.replace(&format!("\n{LEGACY_HINT}"), ""),
                 "the gated sentence must be the ONLY difference between the two arms"
+            );
+        })
+        .await;
+}
+#[tokio::test(flavor = "current_thread")]
+async fn shake_commits_with_no_request_and_keeps_canonical_bytes_on_replay() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use xai_grok_sampling_types::{HistoryProjector, ReplayPlan};
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+            let mut actor =
+                create_test_actor(50_000, 200_000, 85, gateway_tx, persistence_tx).await;
+            let (_root, _store, chat, dir) =
+                crate::session::persistence::store_actor::tests::test_store().await;
+            chat.update_sampling_config(
+                actor.chat_state_handle.get_sampling_config().await.unwrap(),
+            );
+            actor.chat_state_handle = chat;
+            let actor = Arc::new(actor);
+            let server = route_compaction_to_mock_server(&actor, "unused".to_owned()).await;
+            let mut assistant = ConversationItem::assistant("look up both files");
+            if let ConversationItem::Assistant(a) = &mut assistant {
+                a.tool_calls = ["first", "second"]
+                    .map(|id| {
+                        serde_json::from_value(serde_json::json!({
+                            "id":id,"name":"read","arguments":"{}"
+                        }))
+                        .unwrap()
+                    })
+                    .into();
+            }
+            let mut items = vec![
+                ConversationItem::system("system"),
+                ConversationItem::user("inspect files"),
+                assistant,
+                ConversationItem::tool_result("second", "x".repeat(4000)),
+                ConversationItem::tool_result("first", "y".repeat(5000)),
+            ];
+            items.extend((0..8).map(|i| ConversationItem::user(format!("tail {i}"))));
+            assert!(
+                actor
+                    .chat_state_handle
+                    .replace_conversation_guarded_acked(items.clone())
+                    .await
+            );
+            let previous = crate::session::SessionTranscriptReader::open(&dir).unwrap();
+            actor.run_compact().await.unwrap();
+            assert!(server.requests().is_empty());
+            let reader = crate::session::SessionTranscriptReader::open(&dir).unwrap();
+            assert_ne!(previous.accepted_cut(), reader.accepted_cut());
+            let mut replay = reader.chat_history().unwrap();
+            assert_eq!(replay[3].text_content(), items[3].text_content());
+            assert_eq!(replay[4].text_content(), items[4].text_content());
+            assert_eq!(ReplayPlan::capture(&replay).watermark(), 1);
+            HistoryProjector::project_shake(&mut replay);
+            assert!(replay[3].text_content().len() < 100 && replay[4].text_content().len() < 100);
+            assert_eq!(replay.last().unwrap().text_content(), "tail 7");
+            assert!(
+                !reader
+                    .files()
+                    .any(|(name, _)| name.starts_with("compaction_checkpoints/"))
             );
         })
         .await;

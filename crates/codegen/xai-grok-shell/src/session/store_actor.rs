@@ -89,6 +89,52 @@ impl PersistenceHandle {
     }
 }
 
+pub struct OutputWrite {
+    reference: String,
+    bytes: Vec<u8>,
+    ticket: crate::session::compaction_config::StopTicket,
+    reply: Reply<()>,
+}
+
+impl std::fmt::Debug for OutputWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputWrite")
+            .field("size", &self.bytes.len())
+            .finish()
+    }
+}
+
+pub(crate) async fn publish_spill(
+    tx: &mpsc::UnboundedSender<PersistenceMsg>,
+    bytes: Vec<u8>,
+    ticket: crate::session::compaction_config::StopTicket,
+) -> io::Result<String> {
+    let reference = format!("grok-output:{}", uuid::Uuid::new_v4().simple());
+    let (reply, response) = oneshot::channel();
+    tx.send(PersistenceMsg::PublishOutput(Box::new(OutputWrite {
+        reference: reference.clone(),
+        bytes,
+        ticket,
+        reply,
+    })))
+    .map_err(|_| closed())?;
+    response.await.map_err(|_| closed())??;
+    Ok(reference)
+}
+
+pub(crate) async fn read_spill(
+    tx: &mpsc::UnboundedSender<PersistenceMsg>,
+    reference: &str,
+) -> io::Result<Vec<u8>> {
+    let (reply, response) = oneshot::channel();
+    tx.send(PersistenceMsg::ReadOutput {
+        reference: reference.to_owned(),
+        reply,
+    })
+    .map_err(|_| closed())?;
+    response.await.map_err(|_| closed())?
+}
+
 enum Barrier {
     Drain,
     SyncDirty,
@@ -96,8 +142,17 @@ enum Barrier {
 }
 
 enum SessionChange {
+    Output {
+        reference: String,
+        bytes: Vec<u8>,
+        ticket: crate::session::compaction_config::StopTicket,
+    },
     Update(SessionUpdate),
     Chat(ConversationItem),
+    PublishCompaction {
+        expected: xai_chat_state::CompactionSnapshot,
+        commit: Box<xai_chat_state::persistence::CompactionCommit>,
+    },
     CheckedReplace {
         expected: xai_chat_state::CompactionSnapshot,
         items: Vec<ConversationItem>,
@@ -274,8 +329,39 @@ impl LocalIoPort {
 
     pub(crate) fn send(&self, msg: PersistenceMsg) -> io::Result<()> {
         let change = match msg {
+            PersistenceMsg::PublishOutput(write) => {
+                let OutputWrite {
+                    reference,
+                    bytes,
+                    ticket,
+                    reply,
+                } = *write;
+                return ticket
+                    .with_current(|| {
+                        self.commit(Commit::write(
+                            SessionChange::Output {
+                                reference,
+                                bytes,
+                                ticket: ticket.clone(),
+                            },
+                            Some(reply),
+                        ))
+                    })
+                    .unwrap_or_else(|| Err(io::ErrorKind::Interrupted.into()));
+            }
+            PersistenceMsg::ReadOutput { .. } => unreachable!("read at the owner cut"),
             PersistenceMsg::Update(update) => SessionChange::Update(update),
             PersistenceMsg::Chat(chat_msg) => SessionChange::Chat(chat_msg),
+            PersistenceMsg::PublishCompaction {
+                expected,
+                commit,
+                respond_to,
+            } => {
+                return self.commit(Commit::write(
+                    SessionChange::PublishCompaction { expected, commit },
+                    Some(respond_to),
+                ));
+            }
             PersistenceMsg::PersistHistoryRewriteAndAck {
                 expected,
                 items,
@@ -656,6 +742,18 @@ impl SessionStoreActor {
             msg => {
                 let Some(io) = &self.io else { return };
                 match msg {
+                    PersistenceMsg::ReadOutput { reference, reply } => {
+                        let result = match io.read(Snapshot::Pin).await {
+                            Ok(cut) => {
+                                tokio::task::spawn_blocking(move || cut.read_spill(&reference))
+                                    .await
+                                    .map_err(io::Error::other)
+                                    .and_then(|r| r)
+                            }
+                            Err(error) => Err(error),
+                        };
+                        let _ = reply.send(result);
+                    }
                     PersistenceMsg::Resume { respond_to } => {
                         let mut data = io.read(Snapshot::Resume).await;
                         if let (Ok(view), Some(chat)) = (&mut data, &mut self.chat) {
@@ -1504,6 +1602,21 @@ impl SessionStorageBackend for LocalJsonlCasStore {
 
     async fn commit(&mut self, change: SessionChange) -> io::Result<()> {
         match change {
+            SessionChange::Output {
+                reference,
+                bytes,
+                ticket,
+            } => {
+                return self
+                    .storage
+                    .publish_output(
+                        &self.info,
+                        reference,
+                        bytes,
+                        Box::new(move || ticket.is_current()),
+                    )
+                    .await;
+            }
             SessionChange::Update(update) => {
                 match update {
                     SessionUpdate::Acp(notification) => {
@@ -1549,6 +1662,16 @@ impl SessionStorageBackend for LocalJsonlCasStore {
                         self.note_write_failure(error);
                     }
                 }
+            }
+            SessionChange::PublishCompaction { expected, commit } => {
+                self.flush_and_sync().await?;
+                if !(commit.current)() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                return self
+                    .storage
+                    .publish_compaction(&self.info, expected, *commit)
+                    .await;
             }
             SessionChange::CheckedReplace {
                 expected,
@@ -1927,7 +2050,7 @@ impl SessionStorageBackend for LocalJsonlCasStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::session) mod tests {
     use super::*;
     fn projected_text(path: impl AsRef<Path>) -> io::Result<String> {
         String::from_utf8(projected(path)?).map_err(io::Error::other)
@@ -1986,7 +2109,7 @@ mod tests {
         attach(handle, vec![]).await.unwrap()
     }
 
-    async fn test_store() -> (
+    pub(in crate::session) async fn test_store() -> (
         tempfile::TempDir,
         PersistenceHandle,
         ChatStateHandle,
@@ -2709,6 +2832,64 @@ mod tests {
             .unwrap();
         assert!(response.await.unwrap().is_err());
         assert_chat_image(&chat, &dir, &first).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compaction_and_spill_stopped_behind_writer_do_not_publish_after_grace() {
+        use crate::session::compaction_config::CompactCancelGate;
+        use xai_chat_state::persistence::{CompactionChange, CompactionCommit};
+        use xai_chat_state::{CompactionInstall, CompactionSnapshot};
+        use xai_grok_sampling_types::HistoryProjector;
+
+        let (_root, handle, chat, dir) = test_store().await;
+        let original = vec![user("request"), ConversationItem::assistant("accepted")];
+        assert!(
+            chat.replace_conversation_guarded_acked(original.clone())
+                .await
+        );
+        let head = chat.capture_turn_snapshot().await.unwrap().head;
+        let release = hold_writer(&handle).await;
+        let control = CompactCancelGate::default();
+        let worker = control.worker();
+        let ticket = control.ticket();
+        let checked = Arc::new(tokio::sync::Notify::new());
+        let arrival = checked.clone();
+        let mut items = original.clone();
+        HistoryProjector::prefix_rewritten(&mut items, 1);
+        let overlay = xai_grok_session_kernel::compaction::shake(0, 2).unwrap();
+        let candidate = CompactionCommit {
+            operation_id: "shake:delayed".into(),
+            current: Box::new(move || {
+                arrival.notify_one();
+                ticket.is_current()
+            }),
+            items,
+            change: CompactionChange::Shake(overlay),
+        };
+        let snapshot = CompactionSnapshot::of(&original);
+        let actor = chat.clone();
+        let pending =
+            tokio::spawn(async move { actor.publish_compaction(head, snapshot, candidate).await });
+        checked.notified().await;
+        let mut output = Box::pin(publish_spill(
+            &handle.tx,
+            vec![b'c'; 20000],
+            control.ticket(),
+        ));
+        assert!(futures::poll!(&mut output).is_pending());
+        let drain = control.request_cancel();
+        let mut settled = Box::pin(drain.wait());
+        tokio::time::advance(std::time::Duration::from_millis(4999)).await;
+        assert!(futures::poll!(&mut settled).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert!(futures::poll!(&mut settled).is_ready());
+        release.send(()).unwrap();
+        assert_eq!(pending.await.unwrap(), CompactionInstall::NotAcked);
+        assert!(output.await.is_err());
+        assert_chat_image(&chat, &dir, &original).await;
+        assert_eq!(chat.capture_turn_snapshot().await.unwrap().head, head);
+        assert_eq!(chat.get_last_compaction_prompt_index().await, None);
+        drop(worker);
     }
 
     #[tokio::test]

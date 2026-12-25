@@ -2095,6 +2095,9 @@ impl SessionActor {
                     reason_override: None,
                 };
                 if let Err(e) = self.run_compact_only(trigger_info, false).await {
+                    if crate::sampling::error::error_code_from_data(&e) == Some("compact_refused") {
+                        return Err(e);
+                    }
                     if Self::is_auth_compact_error(&e) {
                         return Err(self.surface_compact_auth_failure(e).await);
                     }
@@ -2655,6 +2658,10 @@ impl SessionActor {
                 Some(config) => config,
                 None => self.turn_sampler_config_from_binding(binding).await,
             };
+            if !self.compaction.cancel.ticket().is_current() {
+                self.turn_stream_drained.lock().remove(&request_id);
+                return Err(revoked_sampling_info());
+            }
             self.sampler_handle
                 .submit_and_collect_with_config(request_id.clone(), request, sampler_config)
                 .await
