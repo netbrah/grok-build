@@ -536,6 +536,14 @@ pub(super) mod tests {
     pub(in crate::session::acp_session) struct AuxiliaryGuard;
 
     impl AuxiliaryGuard {
+        pub(in crate::session::acp_session) fn observe() -> Self {
+            AUXILIARY_TRACE.with(|trace| {
+                assert!(trace.borrow().is_none());
+                *trace.borrow_mut() = Some(AuxiliaryTrace::default());
+            });
+            Self
+        }
+
         pub(in crate::session::acp_session) fn new(
             next: xai_chat_state::RequestTransportBinding,
         ) -> Self {
@@ -710,10 +718,9 @@ pub(super) mod tests {
         actor
             .models_manager
             .set_current_model_id(agent_client_protocol::ModelId::new("u6-operator"));
-        actor.models_manager.insert_test_entry(
-            "u6-row-a",
-            support::entry_with_search_flag("u6-row-a", admitted),
-        );
+        let mut entry = support::entry_with_search_flag("u6-row-a", admitted);
+        entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+        actor.models_manager.insert_test_entry("u6-row-a", entry);
         actor.models_manager.insert_test_entry(
             "u6-row-b",
             support::entry_with_search_flag("u6-row-b", !admitted),
@@ -738,6 +745,7 @@ pub(super) mod tests {
         a.config.reasoning_effort = Some(ReasoningEffort::Ultra);
         a.config.ultra_wire_effort = Some(ReasoningEffort::High);
         a.config.supports_search_tool = admitted;
+        a.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
         a.config.max_completion_tokens = Some(8192);
         a.config.extra_headers = indexmap::indexmap! { "x-u6-row".into() => "a".into() };
         a.credentials = xai_chat_state::Credentials {
@@ -1200,7 +1208,9 @@ pub(super) mod tests {
                     assert_eq!(serde_json::to_value(&baseline.tools).unwrap(), serde_json::to_value(&baseline_tools).unwrap(),
                         "U6 isolated builtin request must retain the original non-MCP preparation snapshot");
                     assert!(baseline.tools.iter().any(|tool| tool.exposure == ToolExposure::Deferred));
-                    assert_eq!(baseline.tools.iter().any(|tool| tool.name == "web_search"), !backend_search);
+                    // The prepared builtin registry stays intact. Hosted web
+                    // search is a separate input to the wire projection.
+                    assert!(baseline.tools.iter().any(|tool| tool.name == "web_search"));
                     assert_eq!(!baseline.hosted_tools.is_empty(), backend_search);
                     let (prepared, _) = fixture.actor.prepare_native_tool_candidates_timed().await;
                     let bundle = fixture.actor.prepared_tool_bundle(&prepared);
@@ -1208,7 +1218,9 @@ pub(super) mod tests {
                         bundle.specs.clone(),
                         prepared.mcp_specs.iter().map(|spec| spec.name.clone()).collect(),
                     );
-                    let eligible = backend == ApiBackend::Messages && flag;
+                    // Hosted Messages retains MCP declarations even without search.
+                    // Only admitted rows mark them as deferred on the wire.
+                    let eligible = backend == ApiBackend::Messages;
                     let expected: Vec<_> = baseline.tools.iter().cloned()
                         .chain(if eligible { mcp.clone() } else { Vec::new() }).collect();
                     assert_eq!(serde_json::to_value(candidates.clone().select_for_row(&fixture.a.config)).unwrap(), serde_json::to_value(&expected).unwrap());
@@ -1229,7 +1241,7 @@ pub(super) mod tests {
                     assert_eq!(serde_json::to_value(&non_mcp).unwrap(), serde_json::to_value(&baseline.tools).unwrap(),
                         "U6 non-MCP preparation snapshot must not be re-resolved on the captured or live row");
                     assert_eq!(serde_json::to_value(&actual.tools).unwrap(), serde_json::to_value(&expected).unwrap(),
-                        "U6 auxiliary captured MCP specs must retain exact qualified schemas and Deferred suffix only on captured Messages-on");
+                        "U6 auxiliary captured MCP specs must retain exact qualified schemas and Deferred suffix on the captured Messages route");
                     assert_eq!(actual.search_admission, Some(SearchAdmission::for_row(flag, &expected)),
                         "U6 auxiliary admission must use the captured flag and actual selected tools");
                     let actor_request = auxiliary_actor_request(&setup.binding, candidates).await;
@@ -1246,14 +1258,19 @@ pub(super) mod tests {
                     if eligible {
                         let baseline_tools = control_body["tools"].as_array().unwrap();
                         let mut expected_tools = baseline_tools.clone();
-                        expected_tools.splice(baseline.tools.len()..baseline.tools.len(), mcp.iter().map(|spec| serde_json::json!({
-                            "name": spec.name, "description": spec.description,
-                            "input_schema": spec.parameters, "defer_loading": true,
-                        })));
+                        expected_tools.splice(baseline.tools.len()..baseline.tools.len(), mcp.iter().map(|spec| {
+                            let mut tool = serde_json::json!({
+                                "name": spec.name, "description": spec.description, "input_schema": spec.parameters,
+                            });
+                            if flag {
+                                tool["defer_loading"] = true.into();
+                            }
+                            tool
+                        }));
                         assert_eq!(body["tools"], serde_json::to_value(expected_tools).unwrap(),
                             "U6 actual Messages send preserves complete builtin objects and exact qualified MCP wire declarations");
-                        assert_eq!(baseline_tools.iter().filter(|tool| tool["name"] == "DeferredToolPlaceholder").count(), 1);
-                        assert!(baseline.search_admission.unwrap().admitted());
+                        assert_eq!(baseline_tools.iter().filter(|tool| tool["name"] == "DeferredToolPlaceholder").count(), usize::from(flag));
+                        assert_eq!(baseline.search_admission.unwrap().admitted(), flag);
                     } else {
                         assert_eq!(format!("{actual:?}"), format!("{baseline:?}"));
                         assert_eq!(auxiliary_lowered_body(&actual, &backend), auxiliary_lowered_body(&baseline, &backend));
@@ -1610,10 +1627,12 @@ pub(super) mod tests {
                     "input"
                 };
                 assert_eq!(actual["model"], expected["model"]);
-                assert_eq!(
-                    actual[history_key].as_array().unwrap().last(),
-                    expected[history_key].as_array().unwrap().last()
-                );
+                // Responses may place the developer mode anchor before the
+                // title suffix. Compare the exact final user item on each wire.
+                let title = expected[history_key]
+                    .as_array().unwrap().iter().rev()
+                    .find(|row| row["role"] == "user").unwrap();
+                assert_eq!(actual[history_key].as_array().unwrap().last(), Some(title));
                 return;
             }
             assert_eq!(
@@ -1792,10 +1811,9 @@ pub(super) mod tests {
         }
         let (manager, home) = support::manager_with_entries();
         for model in ["r12-parent", "r12-live"] {
-            manager.insert_test_entry(
-                model,
-                support::entry_with_deferred_tools(model, true, &["z_builtin"]),
-            );
+            let mut entry = support::entry_with_deferred_tools(model, true, &["z_builtin"]);
+            entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+            manager.insert_test_entry(model, entry);
         }
         manager.set_current_model_id(agent_client_protocol::ModelId::new("r12-parent"));
         actor.models_manager = manager;
@@ -1808,6 +1826,7 @@ pub(super) mod tests {
         binding.config.base_url = wire.url.clone();
         binding.config.api_backend = backend;
         binding.config.supports_search_tool = true;
+        binding.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
         binding.config.max_retries = Some(0);
         binding.config.max_completion_tokens = Some(512);
         binding.config.extra_headers.clear();
@@ -2248,6 +2267,7 @@ pub(super) mod tests {
             &["bridge__invoke", "builtin__renamed"],
         );
         entry.info.model_family = Some("xai".into());
+        entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
         actor.models_manager.insert_test_entry("r12-parent", entry);
         actor.turn_summary_enabled = true;
         actor
@@ -2424,8 +2444,13 @@ pub(super) mod tests {
                         .iter()
                         .filter(|tool| tool["type"] == "tool_search")
                         .count(),
-                    usize::from(admitted),
-                    "A3 auxiliary preserves original native admission: {surface}"
+                    1,
+                    "the server route declares one hosted search for deferred functions"
+                );
+                assert!(
+                    sent.parsed_body["tools"].as_array().unwrap().iter()
+                        .any(|tool| *tool == serde_json::json!({"type": "tool_search"})),
+                    "hosted search must keep its bare declaration"
                 );
             }
         }
