@@ -3,12 +3,11 @@
 use std::collections::HashMap;
 
 use xai_grok_sampling_types::{
-    ContentPart, ConversationItem, DanglingToolCallReason, dedup_duplicate_tool_results,
+    ConversationItem, DanglingToolCallReason, dedup_duplicate_tool_results,
     repair_dangling_tool_calls_stamped, synthetic_dangling_result_text,
 };
 
 use super::ChatStateActor;
-use super::request_builder::HARD_CLEAR_PLACEHOLDER;
 use crate::events::ChatStateEvent;
 use crate::types::ChatStateSnapshot;
 
@@ -24,12 +23,6 @@ fn item_kind_str(item: &ConversationItem) -> &'static str {
         ConversationItem::Reasoning(_) => "reasoning",
         ConversationItem::Discovery { .. } => "discovery",
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum HistoryRewrite {
-    IntegrityRepair,
-    RetainedPrune,
 }
 
 /// A candidate owned by the reducer until the storage owner accepts the exact
@@ -49,7 +42,6 @@ impl ChatStateActor {
 
     pub(super) fn rewrite_history(
         &mut self,
-        kind: HistoryRewrite,
         mutate: impl FnOnce(&mut Vec<ConversationItem>) -> usize,
     ) -> usize {
         if self.persistence.acked_history_rewrites() {
@@ -67,18 +59,13 @@ impl ChatStateActor {
             }
             return 0;
         }
-        let rebase = matches!(kind, HistoryRewrite::IntegrityRepair);
-        if rebase {
-            self.snapshot_turn_slice();
-        }
+        self.snapshot_turn_slice();
         let changed = mutate(&mut self.state.conversation);
         if changed > 0 {
             self.note_history_change();
             self.persistence.replace_history(&self.state.conversation);
         }
-        if rebase {
-            self.rebase_turn_capture_offset();
-        }
+        self.rebase_turn_capture_offset();
         changed
     }
 
@@ -175,7 +162,7 @@ impl ChatStateActor {
         self.replace_conversation(items, false);
     }
     /// Memory takes a committed rewrite; a compaction or a full replace also reseeds token totals.
-    fn install_rewritten_conversation(
+    pub(super) fn install_rewritten_conversation(
         &mut self,
         items: Vec<ConversationItem>,
         compaction: bool,
@@ -185,7 +172,9 @@ impl ChatStateActor {
         if compaction && let Some(cap) = &mut self.state.turn_capture {
             cap.compaction_occurred = true;
         }
-        let base_estimate = super::state::estimate_conversation_tokens(&items);
+        let mut projected = items.clone();
+        xai_grok_sampling_types::HistoryProjector::project_shake(&mut projected);
+        let base_estimate = super::state::estimate_conversation_tokens(&projected);
         let estimated_tokens = reseed.then(|| self.reseed_total_tokens(base_estimate));
         self.state.conversation = items;
         self.note_history_change();
@@ -282,7 +271,7 @@ impl ChatStateActor {
         mut answers: HashMap<String, String>,
     ) {
         let stamp = Some(xai_grok_sampling_types::ToolResultRepair::from(reason));
-        self.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
+        self.rewrite_history(|conversation| {
             let deduped = dedup_duplicate_tool_results(conversation);
             if deduped > 0 {
                 tracing::info!(
@@ -339,7 +328,7 @@ impl ChatStateActor {
         ) {
             return;
         }
-        self.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
+        self.rewrite_history(|conversation| {
             let mut stranded = 0;
             while matches!(
                 conversation.last(),
@@ -442,6 +431,44 @@ impl ChatStateActor {
         self.push_message(item);
     }
 
+    /// The journal resolves this answer to the pending call in the same transaction.
+    /// A callback for an older declaration cannot answer a reused provider ID.
+    pub(super) async fn accept_tool_result(
+        &mut self,
+        item: ConversationItem,
+        position: crate::commands::ToolCallPosition,
+    ) -> std::io::Result<bool> {
+        let ConversationItem::ToolResult(result) = &item else {
+            return Ok(false);
+        };
+        if self.actor_nonce != position.branch || self.is_late_tool_result(&item) {
+            return Ok(false);
+        }
+        let latest = self
+            .state
+            .conversation
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(entry, row)| {
+                let ConversationItem::Assistant(message) = row else {
+                    return None;
+                };
+                message
+                    .tool_calls
+                    .iter()
+                    .position(|call| call.id.as_ref() == result.tool_call_id)
+                    .map(|ordinal| (entry, ordinal))
+            });
+        if latest != Some((position.entry, position.ordinal)) {
+            return Ok(false);
+        }
+        if !self.accept_attempt(vec![item], false).await {
+            return Err(std::io::Error::other("tool result was not acknowledged"));
+        }
+        Ok(true)
+    }
+
     /// The keep-first check shared by every append path that can carry a
     /// `ToolResult`: [`Self::push_tool_result`], model output and the
     /// user-message pushes. Logs and returns `true` when `item` is a
@@ -488,7 +515,6 @@ impl ChatStateActor {
     }
 
     /// Push a user message, repairing dangling tool calls first so cancel/crash tails stay consistent.
-    /// Also runs [`prune_retained_conversation`] to hard-clear very old tool results in memory.
     pub(super) fn push_user_message(&mut self, item: ConversationItem) {
         self.push_user_message_with_repair_reason(item, DanglingToolCallReason::UserCancelled);
     }
@@ -538,122 +564,8 @@ impl ChatStateActor {
         self.persistence.persist_message(&item);
         self.state.conversation.push(item);
         self.note_history_change();
-        self.prune_retained_conversation();
     }
 
-    /// Eagerly hard-clear tool results from very old turns in the retained conversation.
-    /// Unlike API-copy pruning, this mutates `self.state.conversation` after every user turn.
-    /// `updates.jsonl` is never touched, so replay stays intact; synthetic User items raise the age threshold.
-    pub(super) fn prune_retained_conversation(&mut self) -> usize {
-        if !self.pruning_config.enabled {
-            return 0;
-        }
-        // Fast exit: not enough turns have elapsed for any hard-clear to apply.
-        if self.state.prompt_index < self.pruning_config.hard_clear_age_turns {
-            return 0;
-        }
-
-        // Synthetic User items are not real turns (they do not increment `prompt_index`).
-        // Raise the clearing threshold by their count so a result is never cleared before
-        // `hard_clear_age_turns` real turns have elapsed.
-        let total_user_items = self
-            .state
-            .conversation
-            .iter()
-            .filter(|i| matches!(i, ConversationItem::User(_)))
-            .count();
-        let synthetic_count = total_user_items.saturating_sub(self.state.prompt_index);
-        let effective_threshold = self
-            .pruning_config
-            .hard_clear_age_turns
-            .saturating_add(synthetic_count);
-
-        let before_bytes = self.conversation_content_bytes();
-        let cleared = self.rewrite_history(HistoryRewrite::RetainedPrune, |conversation| {
-            let mut cleared = 0usize;
-            let mut turn_from_end: usize = 0;
-            let mut seen_first_user = false;
-
-            for item in conversation.iter_mut().rev() {
-                if matches!(item, ConversationItem::User(_)) {
-                    if seen_first_user {
-                        turn_from_end += 1;
-                    }
-                    seen_first_user = true;
-                    continue;
-                }
-
-                let ConversationItem::ToolResult(tr) = item else {
-                    continue;
-                };
-
-                if turn_from_end < effective_threshold {
-                    continue;
-                }
-
-                if tr.content.as_ref() != HARD_CLEAR_PLACEHOLDER {
-                    tr.content = std::sync::Arc::<str>::from(HARD_CLEAR_PLACEHOLDER);
-                    cleared += 1;
-                }
-            }
-            cleared
-        });
-
-        if cleared > 0 {
-            let after_bytes = self.conversation_content_bytes();
-            tracing::debug!(
-                hard_cleared = cleared,
-                bytes_freed = before_bytes.saturating_sub(after_bytes),
-                conversation_len = self.state.conversation.len(),
-                "ChatState: in-memory tool-result prune"
-            );
-        }
-
-        cleared
-    }
-
-    /// Approximate byte footprint of all string content in the conversation.
-    /// Used for before/after measurement logging when pruning runs.
-    fn conversation_content_bytes(&self) -> usize {
-        self.state
-            .conversation
-            .iter()
-            .map(item_content_bytes)
-            .sum()
-    }
-}
-
-/// One item's byte footprint for `ChatStateActor::conversation_content_bytes`, split out
-/// so the per-variant accounting — which is a decision, not arithmetic — is testable
-/// without driving the actor (cut review R2L2-10).
-fn item_content_bytes(item: &ConversationItem) -> usize {
-    match item {
-        ConversationItem::System(s) => s.content.len(),
-        ConversationItem::User(u) => u
-            .content
-            .iter()
-            .map(|p| match p {
-                ContentPart::Text { text } => text.len(),
-                ContentPart::Image { url } => url.len(),
-            })
-            .sum::<usize>(),
-        ConversationItem::Assistant(a) => a.content.len(),
-        ConversationItem::ToolResult(tr) => tr.content.len(),
-        ConversationItem::BackendToolCall(b) => b.text_summary().len(),
-        ConversationItem::Reasoning(r) => {
-            xai_grok_sampling_types::reasoning_item_text(r).len()
-                + r.encrypted_content.as_deref().map(str::len).unwrap_or(0)
-        }
-        // The whole payload, not the ~30-byte summary: this number is the
-        // before/after signal for the retained-prune pass, and a
-        // `tool_search_output` carries the loaded tool definitions — charging
-        // it at its summary would report a multi-KB retained item as noise and
-        // hide exactly the weight the prune is measured against.
-        ConversationItem::Discovery { item } => item.estimated_model_visible_len(),
-    }
-}
-
-impl ChatStateActor {
     /// Record accumulated token usage and emit an event.
     pub(super) fn record_token_usage(&mut self, total_tokens: u64) {
         self.state.estimated_tokens_since_model = 0;
@@ -866,62 +778,5 @@ impl ChatStateActor {
             );
             &[]
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::item_content_bytes;
-    use xai_grok_sampling_types::ConversationItem;
-
-    /// A realistic loaded-tool set: the payload a `tool_search_output` carries back
-    /// after the provider answers a search.
-    fn loaded_set_output() -> ConversationItem {
-        use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
-        let tools: Vec<serde_json::Value> = (0..40)
-            .map(|i| {
-                serde_json::json!({
-                    "type": "function",
-                    "name": format!("crm_prune_fixture_tool_{i:02}"),
-                    "parameters": { "type": "object", "properties": {
-                        "customer_id": { "type": "string" } } }
-                })
-            })
-            .collect();
-        ConversationItem::Discovery {
-            item: ToolSearchItem::from_wire(serde_json::json!({
-                "type": "tool_search_output",
-                "id": "tso_prune_fixture",
-                "call_id": "call_prune_fixture",
-                "status": "completed",
-                "execution": "client",
-                "tools": tools
-            }))
-            .expect("fixture is a tool_search item"),
-        }
-    }
-
-    /// The retained-prune before/after signal must charge a discovery row at its whole
-    /// payload. Charging it at the bounded summary reports a multi-KB retained item as
-    /// noise and hides exactly the weight the prune is measured against (cut review
-    /// R2L2-10: this arm was booked as "no behavioural claim" with no test).
-    #[test]
-    fn the_prune_charge_of_a_discovery_row_is_its_payload_not_its_summary() {
-        let item = loaded_set_output();
-        let payload = item
-            .discovery()
-            .expect("fixture is a discovery row")
-            .estimated_model_visible_len();
-        assert!(
-            payload > 4_000,
-            "fixture must be a realistically large loaded set, got {payload} bytes"
-        );
-        assert_eq!(item_content_bytes(&item), payload, "the payload is the charge");
-        assert!(
-            item_content_bytes(&item) > item.text_content().len(),
-            "the summary must never be the charge: summary {} bytes vs charge {}",
-            item.text_content().len(),
-            payload
-        );
     }
 }

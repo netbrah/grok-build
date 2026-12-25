@@ -106,6 +106,7 @@ impl ChatStateActor {
             let _ = crate::conversation_util::replace_or_insert_system_head(&mut history, prompt);
         }
         self.mark_prompt_rewrite(&mut history);
+        xai_grok_sampling_types::HistoryProjector::project_shake(&mut history);
         history
     }
 
@@ -434,6 +435,19 @@ impl ChatStateActor {
             ChatStateCommand::PushToolResult { item } => {
                 self.push_tool_result(item);
             }
+            ChatStateCommand::AcceptToolResult {
+                item,
+                position,
+                stop,
+                reply,
+            } => {
+                let result = if stop.is_cancelled() || reply.is_closed() {
+                    Ok(false)
+                } else {
+                    self.accept_tool_result(item, position).await
+                };
+                let _ = reply.send(result);
+            }
             ChatStateCommand::PushModelOutput { item } => {
                 self.push_model_output(item);
             }
@@ -677,6 +691,42 @@ impl ChatStateActor {
                 self.replace_conversation_guarded(items);
                 let installed = self.settle_history_rewrite().await;
                 let _ = reply.send(installed);
+            }
+            ChatStateCommand::PublishCompaction { head, snapshot, commit, reply } => {
+                use crate::CompactionInstall;
+                use crate::persistence::CompactionChange;
+                let live = self.turn_head();
+                if head.branch != live.branch || head.install_generation != live.install_generation
+                    || head.switch_gen != live.switch_gen
+                {
+                    let _ = reply.send(CompactionInstall::OwnerChanged);
+                    return;
+                }
+                if head != live || self.has_dangling_tool_calls() || !snapshot.matches(&self.turn_history()) {
+                    let _ = reply.send(CompactionInstall::PrefixChanged);
+                    return;
+                }
+                let base = crate::CompactionSnapshot::of(&self.state.conversation);
+                let items = commit.items.clone();
+                let marker = match &commit.change {
+                    CompactionChange::Summary(summary) => Some(summary.prompt_index),
+                    CompactionChange::Shake(_) => None,
+                };
+                // Stop and this admission are ordered under the same generation lock.
+                // Once admitted, finish reconciliation even if the waiter disappears.
+                if reply.is_closed() || !(commit.current)() {
+                    let _ = reply.send(CompactionInstall::OwnerChanged);
+                    return;
+                }
+                if !matches!(self.persistence.persist_compaction(base, *commit).await, Ok(Ok(()))) {
+                    let _ = reply.send(CompactionInstall::NotAcked);
+                    return;
+                }
+                if let Some(index) = marker {
+                    self.state.last_compaction_prompt_index = Some(index);
+                }
+                self.install_rewritten_conversation(items, marker.is_some(), true);
+                let _ = reply.send(CompactionInstall::Installed);
             }
             ChatStateCommand::ReplaceConversationForCompactionAcked {
                 mut items,

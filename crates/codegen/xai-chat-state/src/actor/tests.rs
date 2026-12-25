@@ -911,7 +911,7 @@ async fn compaction_reseed_excludes_post_response_deltas_from_overhead() {
 }
 
 #[tokio::test]
-async fn compaction_overhead_unaffected_by_pruning_after_last_response() {
+async fn compaction_overhead_uses_last_response_after_history_reduction() {
     let h = TestHarness::new();
 
     // 12 turns of large tool results so default pruning (10-turn age) fires.
@@ -932,9 +932,10 @@ async fn compaction_overhead_unaffected_by_pruning_after_last_response() {
     let provider_total = estimate_at_response + estimate_at_response / 2;
     h.handle.record_token_usage(provider_total);
 
-    // Triggers pruning: old tool results are hard-cleared in place.
+    let mut reduced = h.handle.get_conversation().await;
+    crate::actor::request_builder::prune_conversation(&mut reduced, &Default::default());
     h.handle.push_user_message(ConversationItem::user("new q"));
-    let pruned_estimate = crate::estimate_conversation_tokens(&h.handle.get_conversation().await);
+    let pruned_estimate = crate::estimate_conversation_tokens(&reduced);
     assert!(
         pruned_estimate + 20_000 < estimate_at_response,
         "test setup must actually prune ({pruned_estimate} vs {estimate_at_response})"
@@ -4159,10 +4160,8 @@ async fn prune_retained_no_op_when_session_is_young() {
     }
 }
 
-/// After `hard_clear_age_turns + 1` turns, tool results from the oldest
-/// turns must be hard-cleared in the in-memory conversation.
 #[tokio::test]
-async fn prune_retained_hard_clears_old_tool_results() {
+async fn shake_preserves_old_canonical_tool_results() {
     use crate::actor::ChatStateActor;
     use crate::persistence::MockChatPersistence;
     use crate::types::PruningConfig;
@@ -4194,11 +4193,7 @@ async fn prune_retained_hard_clears_old_tool_results() {
         Some(ConversationItem::ToolResult(tr)) => tr.content.clone(),
         other => panic!("expected ToolResult at index 2, got {other:?}"),
     };
-    assert_eq!(
-        oldest_tr.as_ref(),
-        "[Tool result omitted — too old]",
-        "oldest tool result must be hard-cleared"
-    );
+    assert_eq!(oldest_tr.len(), 5_000);
 
     // Recent turns (6, 7) must be untouched.
     let recent_tr_6 = match conv.get(6 * 3 + 2) {
@@ -4346,17 +4341,14 @@ async fn apply_turn_request_pruning_keeps_items_when_actor_is_gone() {
     assert!(matches!(out.first(), Some(ConversationItem::User(_))));
 }
 
-/// Retained conversation size is bounded after many turns: old tool results
-/// are replaced with a short placeholder, not retained in full.
 #[tokio::test]
-async fn prune_retained_bounds_long_session_footprint() {
+async fn shake_canonical_history_survives_many_turns() {
     use crate::actor::ChatStateActor;
     use crate::persistence::MockChatPersistence;
     use crate::types::PruningConfig;
 
     const TURNS: usize = 50; // enough turns to clear many old tool results
     const CONTENT_LEN: usize = 50_000; // 50 KB per tool result
-    const PLACEHOLDER_LEN: usize = "[Tool result omitted — too old]".len();
 
     let (mock, _rx) = MockChatPersistence::new();
     let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
@@ -4379,27 +4371,6 @@ async fn prune_retained_bounds_long_session_footprint() {
 
     let conv = handle.get_conversation().await;
 
-    // Count how many tool results are still at full size vs. cleared.
-    let (full, cleared) = conv.iter().fold((0usize, 0usize), |(f, c), item| {
-        if let ConversationItem::ToolResult(tr) = item {
-            if tr.content.len() == PLACEHOLDER_LEN {
-                (f, c + 1)
-            } else {
-                (f + 1, c)
-            }
-        } else {
-            (f, c)
-        }
-    });
-
-    // Most tool results must be cleared; only the very recent ones (≤ keep_last_n_turns) are kept.
-    assert!(
-        cleared > full,
-        "majority of old tool results must be hard-cleared (cleared={cleared}, full={full})"
-    );
-
-    // Approximate in-memory footprint of tool results should be much less than
-    // the naive uncompressed size.
     let actual_tr_bytes: usize = conv
         .iter()
         .filter_map(|i| {
@@ -4410,15 +4381,9 @@ async fn prune_retained_bounds_long_session_footprint() {
             }
         })
         .sum();
-    let naive_bytes = TURNS * CONTENT_LEN;
-    assert!(
-        actual_tr_bytes < naive_bytes / 5,
-        "retained tool-result bytes ({actual_tr_bytes}) must be << naive ({naive_bytes})"
-    );
+    assert_eq!(actual_tr_bytes, TURNS * CONTENT_LEN);
 }
 
-/// Rewind (truncate_to_prompt_index) still produces the correct item count
-/// after in-memory pruning has cleared some old tool results.
 #[tokio::test]
 async fn prune_retained_rewind_still_correct() {
     use crate::actor::ChatStateActor;

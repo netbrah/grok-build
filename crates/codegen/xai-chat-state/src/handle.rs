@@ -228,6 +228,25 @@ impl ChatStateHandle {
         let _ = self.cmd_tx.send(ChatStateCommand::PushToolResult { item });
     }
 
+    /// True only for the first answer. A lost acknowledgement is a storage error.
+    pub async fn accept_tool_result(
+        &self,
+        item: ConversationItem,
+        position: crate::commands::ToolCallPosition,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> std::io::Result<bool> {
+        self.query("AcceptToolResult", |reply| {
+            ChatStateCommand::AcceptToolResult {
+                item,
+                position,
+                stop,
+                reply,
+            }
+        })
+        .await
+        .unwrap_or_else(|| Err(std::io::Error::other("tool result acknowledgement lost")))
+    }
+
     /// Persist model output already included in the provider's usage total.
     pub fn push_model_output(&self, item: ConversationItem) {
         let _ = self.cmd_tx.send(ChatStateCommand::PushModelOutput { item });
@@ -523,6 +542,20 @@ impl ChatStateHandle {
         cancel: tokio_util::sync::CancellationToken,
     ) -> crate::CompactionInstall {
         self.install_compaction_inner(items, snapshot, Some((head, cancel))).await
+    }
+
+    pub async fn publish_compaction(
+        &self,
+        head: crate::TurnHead,
+        snapshot: CompactionSnapshot,
+        commit: crate::persistence::CompactionCommit,
+    ) -> crate::CompactionInstall {
+        self.query("PublishCompaction", |reply| ChatStateCommand::PublishCompaction {
+            head,
+            snapshot,
+            commit: Box::new(commit),
+            reply,
+        }).await.unwrap_or(crate::CompactionInstall::NotAcked)
     }
 
     async fn install_compaction_inner(

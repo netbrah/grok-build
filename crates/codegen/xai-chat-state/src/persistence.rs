@@ -12,6 +12,43 @@ use xai_grok_sampling_types::ConversationItem;
 
 use crate::commands::{StrictAppendAck, StrictAppendError};
 
+/// One replacement and all of its replay data share a durable receipt.
+pub struct CompactionCommit {
+    /// Re-evaluated after mailbox waits, immediately before durable admission.
+    pub current: Box<dyn Fn() -> bool + Send + Sync>,
+    pub operation_id: String,
+    pub items: Vec<ConversationItem>,
+    pub change: CompactionChange,
+}
+
+impl std::fmt::Debug for CompactionCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactionCommit")
+            .field("operation_id", &self.operation_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+pub enum CompactionChange {
+    Shake(xai_grok_sampling_types::replay_compaction::ShakeOverlayCommitted),
+    Summary(Box<SummaryCommit>),
+}
+
+#[derive(Debug)]
+pub struct SummaryCommit {
+    pub checkpoint: xai_grok_sampling_types::replay_compaction::CompactionCommitted,
+    pub canonical: String,
+    pub native: Option<Vec<u8>>,
+    pub recent: Option<String>,
+    pub branch: Vec<u64>,
+    pub pairs: Vec<(u64, u64)>,
+    pub prompt_index: usize,
+    pub file_id: [u8; 16],
+    pub file: Vec<u8>,
+    pub marker: Vec<u8>,
+}
+
 /// Abstraction over chat-specific persistence. The actor owns this exclusively via `Box<dyn ChatPersistence>`.
 /// Methods take `&mut self` — no interior mutability. The real impl wraps a sender the actor solely owns.
 pub trait ChatPersistence: Send + 'static {
@@ -60,6 +97,20 @@ pub trait ChatPersistence: Send + 'static {
         )));
         receive
     }
+    fn persist_compaction(
+        &mut self,
+        expected: crate::CompactionSnapshot,
+        commit: CompactionCommit,
+    ) -> oneshot::Receiver<io::Result<()>> {
+        if self.acked_history_rewrites() {
+            return self.persist_history_rewrite_and_ack(expected, commit.items);
+        }
+        self.replace_history(&commit.items);
+        let (send, receive) = oneshot::channel();
+        let _ = send.send(Ok(()));
+        receive
+    }
+
     /// Flush pending writes to disk.
     fn flush(&mut self);
 }

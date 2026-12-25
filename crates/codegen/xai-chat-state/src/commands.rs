@@ -13,6 +13,14 @@ use crate::types::{
     TurnCapture,
 };
 
+/// Location of a tool call in the accepted response, independent of callback order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolCallPosition {
+    pub branch: u64,
+    pub entry: usize,
+    pub ordinal: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ModelMetadata {
     pub resolved_model_id: Option<String>,
@@ -277,6 +285,14 @@ pub enum ChatStateCommand {
     /// Record a tool result.
     PushToolResult { item: ConversationItem },
 
+    /// Return a receipt only for the first accepted answer at this position.
+    AcceptToolResult {
+        item: ConversationItem,
+        position: ToolCallPosition,
+        stop: tokio_util::sync::CancellationToken,
+        reply: oneshot::Sender<std::io::Result<bool>>,
+    },
+
     /// Persist model output already included in the provider's usage total.
     PushModelOutput { item: ConversationItem },
 
@@ -366,6 +382,13 @@ pub enum ChatStateCommand {
         snapshot: CompactionSnapshot,
         /// Sampling jobs must still own this exact history, binding and stop generation.
         expected: Option<(crate::TurnHead, tokio_util::sync::CancellationToken)>,
+        reply: oneshot::Sender<CompactionInstall>,
+    },
+
+    PublishCompaction {
+        head: crate::TurnHead,
+        snapshot: CompactionSnapshot,
+        commit: Box<crate::persistence::CompactionCommit>,
         reply: oneshot::Sender<CompactionInstall>,
     },
 
