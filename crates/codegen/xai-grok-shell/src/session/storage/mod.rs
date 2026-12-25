@@ -1278,7 +1278,20 @@ pub trait StorageAdapter: Send + Sync {
         messages: &[ConversationItem],
     ) -> io::Result<()>;
 
+    async fn publish_output(
+        &self,
+        info: &Info,
+        reference: String,
+        bytes: Vec<u8>,
+        current: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> io::Result<()>;
     async fn record_attempt(&self, info: &Info, items: Vec<ConversationItem>) -> io::Result<()>;
+    async fn publish_compaction(
+        &self,
+        info: &Info,
+        expected: xai_chat_state::CompactionSnapshot,
+        commit: xai_chat_state::persistence::CompactionCommit,
+    ) -> io::Result<()>;
     async fn checked_replace(
         &self,
         info: &Info,

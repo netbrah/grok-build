@@ -49,6 +49,7 @@ pub(crate) struct Journal {
     root: PathBuf,
     segment: Segment,
     files: Files,
+    outputs: super::Outputs,
     parents: Vec<u64>,
     head: u64,
     prompt_heads: Vec<u64>,
@@ -161,7 +162,7 @@ impl Journal {
                 ));
             }
         }
-        let files = project(root, &folded)?;
+        let (files, outputs) = project(root, &folded)?;
         let mut pending = BTreeMap::new();
         let mut prompt_heads = Vec::new();
         let mut prior = 0;
@@ -200,6 +201,7 @@ impl Journal {
             root: root.to_owned(),
             segment: Segment::acquire(root, last, folded.tail)?,
             files,
+            outputs,
             head: folded.head,
             parents: folded.parents,
             prompt_heads,
@@ -270,6 +272,7 @@ impl Journal {
         Ok(SessionTranscriptReader {
             root: self.root.clone(),
             files,
+            outputs: self.outputs.clone(),
             cut: Some(self.segment.tail),
             active: Some(super::segment::path(
                 &self.root,
@@ -280,6 +283,16 @@ impl Journal {
     }
 
     fn commit(&mut self, entry: Entry, changes: Changes, id: String) -> io::Result<()> {
+        self.commit_guarded(entry, changes, id, || true)
+    }
+
+    fn commit_guarded(
+        &mut self,
+        entry: Entry,
+        changes: Changes,
+        id: String,
+        current: impl FnOnce() -> bool,
+    ) -> io::Result<()> {
         if self.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -317,7 +330,21 @@ impl Journal {
             },
         )
         .map_err(invalid)?;
+        let output = match frame.operation() {
+            Some(Operation::V1 { facts, .. }) if super::is_output_key(&id) => {
+                facts.first().map(|fact| fact.payload.clone())
+            }
+            _ => None,
+        };
+        // Staging blobs may block. Recheck the worker generation at the
+        // writer's ordering point, before the referencing frame is admitted.
+        if !current() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         self.append_frame(frame)?;
+        if let Some(output) = output {
+            self.outputs.insert(id.clone(), output);
+        }
         self.operations.insert(id);
         for (kind, bytes) in changes {
             let cache = match kind {
@@ -334,6 +361,24 @@ impl Journal {
         }
         self.refresh_publication();
         Ok(())
+    }
+
+    pub(crate) fn publish_output(
+        &mut self,
+        reference: String,
+        bytes: Vec<u8>,
+        current: impl FnOnce() -> bool,
+    ) -> io::Result<()> {
+        if !super::is_output_key(&reference) || self.operations.contains(&reference) {
+            return Err(invalid("invalid or reused output reference"));
+        }
+        self.commit_guarded(
+            Entry::Standalone,
+            vec![(Kind::Receipt, bytes)],
+            reference,
+            current,
+        )?;
+        self.sync()
     }
 
     pub(crate) fn write(&mut self, kind: Kind, bytes: Vec<u8>) -> io::Result<()> {
@@ -571,6 +616,76 @@ impl Journal {
             self.pending = new_calls;
         }
         Ok(())
+    }
+
+    pub(crate) fn publish_compaction(
+        &mut self,
+        expected: &xai_chat_state::CompactionSnapshot,
+        commit: xai_chat_state::persistence::CompactionCommit,
+    ) -> io::Result<()> {
+        use xai_chat_state::persistence::{CompactionChange, SummaryCommit};
+
+        let source = self.chat()?;
+        if !self.pending.is_empty()
+            || !expected.matches(&source)
+            || self.operations.contains(&commit.operation_id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "stale compaction",
+            ));
+        }
+        let mut changes = vec![(Kind::ChatSnapshot, to_jsonl_bytes(&commit.items)?)];
+        let mut meta: Summary = serde_json::from_slice(&self.chat_meta(&commit.items, true)?.1)?;
+        let entry = match commit.change {
+            CompactionChange::Shake(overlay) => {
+                let prior = xai_grok_sampling_types::ReplayPlan::capture(&source).watermark();
+                let current =
+                    xai_grok_sampling_types::ReplayPlan::capture(&commit.items).watermark();
+                if prior.checked_add(1) != Some(overlay.prefix_binding)
+                    || overlay.prefix_binding != current
+                    || source.len() != commit.items.len()
+                {
+                    return Err(invalid("invalid shake watermark"));
+                }
+                Entry::ShakeOverlayCommitted(overlay)
+            }
+            CompactionChange::Summary(summary) => {
+                let SummaryCommit {
+                    checkpoint,
+                    canonical,
+                    native,
+                    recent,
+                    branch,
+                    pairs,
+                    file_id,
+                    file,
+                    marker,
+                    ..
+                } = *summary;
+                if branch.len() != source.len() {
+                    return Err(invalid("invalid compaction source"));
+                }
+                if let Some(note) = recent {
+                    changes.push((Kind::Receipt, note.into_bytes()));
+                }
+                changes.push((Kind::Receipt, serde_json::to_vec(&(branch, pairs))?));
+                changes.push((Kind::Receipt, canonical.into_bytes()));
+                if let Some(bytes) = native {
+                    changes.push((Kind::Receipt, bytes));
+                }
+                changes.push((Kind::Checkpoint(file_id), file));
+                changes.push((Kind::Update, marker));
+                meta.num_messages = meta
+                    .num_messages
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("message count overflow"))?;
+                super::compaction::verify(&checkpoint, &changes)?;
+                Entry::CompactionCommitted(checkpoint)
+            }
+        };
+        changes.push((Kind::Metadata, serde_json::to_vec_pretty(&meta)?));
+        self.commit_guarded(entry, changes, commit.operation_id, commit.current)
     }
 
     pub(crate) fn replace(
@@ -813,6 +928,42 @@ mod tests {
             .write(Kind::Metadata, serde_json::to_vec(&summary).unwrap())
             .unwrap();
         writer
+    }
+
+    #[test]
+    fn persisted_output_is_authorized_by_the_pinned_receipt_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = seed(dir.path());
+        let mut store = writer.lock().unwrap();
+        let before = store.snapshot().unwrap();
+        for size in [4095, INLINE_LIMIT, INLINE_LIMIT + 1] {
+            let key = format!("grok-output:{}", Uuid::new_v4().simple());
+            let bytes = vec![b'x'; size];
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            store
+                .publish_output(key.clone(), bytes.clone(), || true)
+                .unwrap();
+            let current = SessionTranscriptReader::open(dir.path()).unwrap();
+            assert_eq!(current.read_spill(&key).unwrap(), bytes);
+            assert_eq!(store.snapshot().unwrap().read_spill(&key).unwrap(), bytes);
+            assert!(before.read_spill(&key).is_err());
+            assert!(current.read_spill(&digest).is_err());
+            assert!(
+                current
+                    .read_spill("grok-output:00000000000000000000000000000000")
+                    .is_err()
+            );
+            assert!(
+                current
+                    .read_spill(&format!("<persisted-output>{key}</persisted-output>"))
+                    .is_err()
+            );
+            assert_eq!(
+                dir.path().join(format!("blobs/{digest}.bin")).exists(),
+                size > INLINE_LIMIT
+            );
+            assert!(store.publish_output(key, vec![0], || true).is_err());
+        }
     }
 
     #[test]

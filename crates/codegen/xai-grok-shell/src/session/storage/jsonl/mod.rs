@@ -1141,8 +1141,27 @@ impl StorageAdapter for JsonlStorageAdapter {
         })
         .await
     }
+    async fn publish_output(
+        &self,
+        info: &Info,
+        reference: String,
+        bytes: Vec<u8>,
+        current: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> io::Result<()> {
+        self.transact(info, move |w| w.publish_output(reference, bytes, current))
+            .await
+    }
     async fn record_attempt(&self, info: &Info, items: Vec<ConversationItem>) -> io::Result<()> {
         self.transact(info, move |w| w.append(&items, true)).await
+    }
+    async fn publish_compaction(
+        &self,
+        info: &Info,
+        expected: xai_chat_state::CompactionSnapshot,
+        commit: xai_chat_state::persistence::CompactionCommit,
+    ) -> io::Result<()> {
+        self.transact(info, move |w| w.publish_compaction(&expected, commit))
+            .await
     }
     async fn checked_replace(
         &self,
