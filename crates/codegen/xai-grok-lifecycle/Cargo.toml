@@ -30,6 +30,9 @@ tracing = { workspace = true }
 # Detached, process-group spawns for exec handlers.
 xai-tty-utils = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 pretty_assertions = { workspace = true }
 # Unix-socket end-to-end test through the diagnostics server.

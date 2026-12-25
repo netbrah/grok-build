@@ -13,8 +13,9 @@ use xai_grok_session_kernel::{
     chain::fold,
     compaction::{self, Attempt, CompactionCommitted, Response, Snapshot, carry_cut},
     frame::{
-        BranchHeadMoved, CallRef, CasBlobRef, Frame, FrameClass, JournalEntryKind as Entry,
-        LeaseAcquired, Payload, ToolCall, ToolResult, TurnBinding, TxBatch, decode_segment,
+        BranchHeadMoved, CallRef, CasBlobRef, FactKind, Frame, FrameClass,
+        JournalEntryKind as Entry, LeaseAcquired, Operation, OperationFact, Payload, ToolCall,
+        ToolResult, TurnBinding, TxBatch, decode_segment,
     },
     pairing::{
         CompletedPair, DeferredToolsLoaded, FileEditToolProfile, PatchMode, ToolCallIdFormat,
@@ -160,7 +161,31 @@ fn journal_frames() -> Vec<Frame> {
     };
     let mut disk = vec![
         acquire(1, &[]),
-        Frame::new(1, 2, turn(1, "m1", "high", &[0, 1])).unwrap(),
+        Frame::with_operation(
+            1,
+            2,
+            turn(1, "m1", "high", &[0, 1]),
+            Operation::V1 {
+                operation_id: "first-response".into(),
+                facts: [
+                    FactKind::ChatAppend,
+                    FactKind::ChatSnapshot,
+                    FactKind::UpdatesSnapshot,
+                    FactKind::RewindPoint,
+                    FactKind::Announcement,
+                    FactKind::Btw,
+                    FactKind::Event,
+                    FactKind::Checkpoint([1; 16]),
+                ]
+                .into_iter()
+                .map(|kind| OperationFact {
+                    kind,
+                    payload: Payload::new(b"opaque"),
+                })
+                .collect(),
+            },
+        )
+        .unwrap(),
         Frame::with_class(1, 3, FrameClass::OutOfBand, Entry::SignalDelivered).unwrap(),
     ];
     let torn = acquire(2, &disk);

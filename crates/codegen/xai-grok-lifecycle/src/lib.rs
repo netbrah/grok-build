@@ -41,4 +41,5 @@ mod test_support;
 pub use broker::{DEFAULT_IMAGE_HANDLER_DIR, LifecycleBroker, LifecycleConfig};
 pub use error::{LifecycleError, Result};
 pub use event::{Disk, HandlerFuture, HandlerOutcome, PreStopEvent, PreStopHandler};
+pub use persist::BootId;
 pub use token::{HandlerName, ReasonToken};
