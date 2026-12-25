@@ -29,6 +29,11 @@ impl From<&ApiBackend> for ReplayWire {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReplayMetadata {
+    /// End offsets of the ordered assistant messages in the joined text.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub message_phases: Vec<(usize, Option<crate::rs::MessagePhase>)>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub custom_calls: BTreeSet<usize>,
     pub affinity: Option<ReplayAffinity>,
     pub prefix_binding: u64,
     pub rewrite_seq: u64,
@@ -216,6 +221,25 @@ fn refusal(item: &Item) -> Option<RefusalProvenance> {
     }
 }
 
+/// Strict wires require a close before an interjection. The real result
+/// remains at its original position as an attributed, unprivileged observation.
+fn async_close(
+    items: &[Item], entry: usize, result: usize, wire: ReplayWire, name: &str, id: &str,
+) -> Option<&'static str> {
+    use xai_grok_session_kernel::pairing::{AsyncItem, AsyncTool, lower_async};
+    let tool = match name {
+        "exec" => AsyncTool::Exec,
+        "notify" => AsyncTool::Notify,
+        _ => return None,
+    };
+    if !items.get(entry + 1..result)?.iter().any(|item| matches!(item, Item::User(_))) {
+        return None;
+    }
+    let lowered = lower_async(wire, tool, id, "", Some(""));
+    matches!(lowered.as_slice(), [_, AsyncItem::Result { output: "pending", .. }, _, AsyncItem::Observation { .. }])
+        .then_some("pending")
+}
+
 impl HistoryProjector {
     /// Allocate before filtering, so omitted calls reserve their aliases too.
     pub fn wire_history(items: &[Item], target: ReplayWire, strict: bool) -> WireHistory {
@@ -279,16 +303,21 @@ impl HistoryProjector {
             ids: allocation.ids,
             calls,
         };
+        let mut late = BTreeMap::new();
         let mut resolved = BTreeMap::new();
         let mut batch = Vec::new();
         for (entry, item) in items.iter().enumerate() {
             if matches!(item, Item::User(_) | Item::System(_) | Item::ToolResult(_)) {
                 for (index, alias) in batch.drain(..) {
                     if let Some(Item::ToolResult(result)) = items.get(index) {
-                        let mut result = result.clone();
-                        result.tool_call_id = alias;
                         out.source.push(index);
-                        out.items.push(Item::ToolResult(result));
+                        if let Some((_, _, pending)) = late.get(&index) {
+                            out.items.push(Item::tool_result(alias, *pending));
+                        } else {
+                            let mut result = result.clone();
+                            result.tool_call_id = alias;
+                            out.items.push(Item::ToolResult(result));
+                        }
                     }
                 }
             }
@@ -303,6 +332,7 @@ impl HistoryProjector {
                     }
                     let mut ordinal = 0;
                     let mut item_ids = BTreeMap::new();
+                    let mut custom_calls = BTreeSet::new();
                     let mut retained = 0;
                     a.tool_calls.retain_mut(|call| {
                         let key = (entry, ordinal);
@@ -313,6 +343,9 @@ impl HistoryProjector {
                         call.id = alias.clone().into();
                         if let Some(&index) = results.get(&key) {
                             if strict {
+                                if let Some(close) = async_close(items, entry, index, target, &call.name, &alias) {
+                                    late.insert(index, (call.name.clone(), alias.clone(), close));
+                                }
                                 batch.push((index, alias));
                             } else {
                                 resolved.insert(index, alias);
@@ -328,18 +361,31 @@ impl HistoryProjector {
                         {
                             item_ids.insert(retained, id);
                         }
+                        if a.replay.as_ref().is_some_and(|meta| meta.custom_calls.contains(&key.1)) {
+                            custom_calls.insert(retained);
+                        }
                         retained += 1;
                         true
                     });
                     if let Some(meta) = &mut a.replay {
                         meta.item_ids = item_ids;
+                        meta.custom_calls = custom_calls;
                     }
                     if strict && a.tool_calls.is_empty() && a.content.is_empty() {
                         continue;
                     }
                 }
                 Item::ToolResult(t) => {
-                    if let Some(alias) = resolved
+                    if let Some((name, id, _)) = late.remove(&entry) {
+                        let status = if t.is_error { "failed" } else { "completed" };
+                        let mut observation = Item::user_meta(format!(
+                            "[{name} {id} {status}]\n{}", t.content
+                        ));
+                        if let Item::User(user) = &mut observation {
+                            user.content.append(&mut t.images);
+                        }
+                        row = observation;
+                    } else if let Some(alias) = resolved
                         .remove(&entry)
                         .or_else(|| duplicate_results.remove(&entry))
                     {

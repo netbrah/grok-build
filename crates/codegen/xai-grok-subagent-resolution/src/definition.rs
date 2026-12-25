@@ -37,10 +37,9 @@ pub struct HarnessToolsetContext<'a> {
     pub parent_model_agent_type: Option<&'a str>,
     pub file_tool_overrides: Option<&'a [ToolConfig]>,
 }
-/// Without the `cursor` feature no flavor is representable: the alternate flavors re-select toolset presets and templates that are compiled out.
-/// This stub keeps ungated call sites compiling.
-pub fn subagent_harness_flavor_is_representable(_agent_type: &str) -> bool {
-    false
+/// The two stock edit slots are available without optional harness presets.
+pub fn subagent_harness_flavor_is_representable(agent_type: &str) -> bool {
+    matches!(agent_type, "grok-build" | "codex")
 }
 /// Apply the production parent/harness-dependent child toolset selection.
 pub fn apply_harness_toolset(
@@ -48,15 +47,23 @@ pub fn apply_harness_toolset(
     context: &HarnessToolsetContext<'_>,
     definition: &mut AgentDefinition,
 ) {
-    let flavor_agent = context.harness_override.or_else(|| {
-        context
-            .parent_agent_name
-            .filter(|name| subagent_harness_flavor_is_representable(name))
-            .or(context.parent_model_agent_type)
-    });
-    if flavor_agent.is_some_and(subagent_harness_flavor_is_representable) {
-    } else if let Some(file_tools) = context.file_tool_overrides {
+    if let Some(file_tools) = context.file_tool_overrides {
         definition.override_file_tools(file_tools.to_vec());
+    }
+    // A model switch deliberately retains the parent's role. Consult the
+    // model before that role and preserve any explicit child override.
+    if let Some(target) = context.harness_override
+        .or(context.parent_model_agent_type)
+        .or(context.parent_agent_name)
+        .filter(|name| subagent_harness_flavor_is_representable(name))
+    {
+        // Probe and spawn select the same tool. The final request chooses the
+        // encoding after child model resolution and route negotiation.
+        let profile = xai_grok_sampling_types::FileEditToolProfile::for_model(
+            target,
+            xai_grok_sampling_types::PatchMode::Json,
+        );
+        let _ = definition.select_file_edit_profile(profile);
     }
 }
 /// Discover the same project/builtin/user/plugin definition used by production, with session CLI definitions as the final fallback.
@@ -314,6 +321,30 @@ pub async fn render_subagent_initial_user_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_edit_profile_child_follows_live_model_and_keeps_its_ceiling() {
+        let context = HarnessToolsetContext {
+            harness_override: None,
+            parent_agent_name: Some("grok-build"),
+            parent_model_agent_type: Some("codex"),
+            file_tool_overrides: None,
+        };
+        let mut child = AgentDefinition::general_purpose();
+        let original = child.to_json_value();
+        apply_harness_toolset("general-purpose", &context, &mut child);
+        assert!(child.tool_config.tools.iter().any(|tool| tool.id == "Codex:apply_patch"));
+        let override_context = HarnessToolsetContext {
+            harness_override: Some("grok-build"),
+            ..context
+        };
+        apply_harness_toolset("general-purpose", &override_context, &mut child);
+        assert_eq!(child.to_json_value(), original);
+        for mut restricted in [AgentDefinition::plan(), AgentDefinition::explore()] {
+            let original = restricted.to_json_value();
+            apply_harness_toolset("read-only", &context, &mut restricted);
+            assert_eq!(restricted.to_json_value(), original);
+        }
+    }
     fn context<'a>(
         cwd: &'a Path,
         toggles: &'a HashMap<String, bool>,

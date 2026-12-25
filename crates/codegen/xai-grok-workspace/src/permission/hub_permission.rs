@@ -301,6 +301,29 @@ pub async fn request_permission_via_hub(
     policy: ToolApprovalPolicy,
 ) -> PromptOutcome {
     let payload = build_permission_payload(access, tool_call_id, hook_ask, subagent, policy);
+    request_permission_with_payload(transport, access, payload).await
+}
+
+pub(crate) fn attach_patch_preview(
+    payload: &mut Value,
+    locations: &[agent_client_protocol::ToolCallLocation],
+    content: &[agent_client_protocol::ToolCallContent],
+) {
+    payload["edit_file_paths"] = Value::from(
+        locations
+            .iter()
+            .map(|location| location.path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    );
+    payload["locations"] = serde_json::json!(locations);
+    payload["content"] = serde_json::json!(content);
+}
+
+pub(crate) async fn request_permission_with_payload(
+    transport: &dyn PermissionHookTransport,
+    access: &AccessKind,
+    payload: Value,
+) -> PromptOutcome {
     match transport.request_permission(payload).await {
         Ok(reply) => match reply_to_outcome(&reply, access) {
             PromptOutcome::AllowAlways if matches!(access, AccessKind::Edit(_)) => {

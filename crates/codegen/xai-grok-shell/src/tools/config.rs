@@ -203,6 +203,7 @@ impl ShellToolsetConfig {
     pub fn new(base: Option<Self>, sampling_config: Option<SamplerConfig>) -> Self {
         let default_base = SamplerConfig {
             session_betas: Default::default(),
+            codex_child: None,
             api_key: None,
             base_url: "https://api.x.ai/v1".to_string(),
             mtls_cert_dir: None,

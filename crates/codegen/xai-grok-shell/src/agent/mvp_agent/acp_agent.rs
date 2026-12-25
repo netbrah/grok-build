@@ -1171,6 +1171,9 @@ impl acp::Agent for MvpAgent {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if prompt_id.starts_with(xai_grok_sampling_types::INTERNAL_REMINDER_PREFIX) {
+            return Err(acp::Error::invalid_params().data("reserved internal prompt ID"));
+        }
         let turn_number = self.allocate_turn_number(&arguments.session_id);
         tracing::Span::current().record("turn_number", turn_number);
         tracing::info!("Setting up prompt tracing");

@@ -78,7 +78,12 @@ fn function_call_namespace_survives_capture_storage_and_replay() {
         );
         if namespace.is_some() {
             assert_eq!(body["input"][1]["type"], "tool_search_output");
-            assert_eq!(body["input"][1]["tools"][0], loaded_definition);
+            let dependency = &body["input"][1]["tools"][0];
+            assert_eq!(dependency["name"], loaded_definition["name"]);
+            assert!(!dependency.to_string().contains("parameters"));
+            if namespace == Some("ops") {
+                assert_eq!(dependency["tools"][0]["name"], name);
+            }
         }
         assert_eq!(serde_json::to_vec(&request.items).unwrap(), saved);
     }
@@ -206,7 +211,7 @@ fn test_conversation_request_to_responses_api() {
 }
 
 #[test]
-fn function_tool_colliding_with_hosted_web_search_is_dropped() {
+fn function_tool_colliding_with_hosted_web_search_survives_for_aliasing() {
     let mut req =
         ConversationRequest::from_items(vec![ConversationItem::user("hi")]).with_tools(vec![
             ToolSpec {
@@ -250,8 +255,8 @@ fn function_tool_colliding_with_hosted_web_search_is_dropped() {
         .collect();
     assert_eq!(
         function_names,
-        vec!["read_file"],
-        "colliding function tool must be dropped"
+        vec!["web_search", "read_file"],
+        "the sampler must see both client functions"
     );
 
     // The hosted web_search is emitted as a raw entry instead.
@@ -3945,26 +3950,21 @@ fn decoding_the_same_response_twice_yields_identical_carriers_with_no_synthesise
     assert_eq!(
         first
             .iter()
-            .filter(|line| line.contains("\"tool_search_output\""))
+            .filter(|line| line.contains("tool_deps"))
             .count(),
         1,
         "no duplicate output carrier: {first:?}"
     );
 
-    // Store round-trip: `chat_history.jsonl` re-enters through `Deserialize`,
-    // which re-runs `ToolSearchItem::from_wire` on the same bytes.
+    // Repeat storage preserves neutral evidence without provider handles.
     let items =
         response_to_conversation_items(response_of(&[HOSTED_CALL_ITEM, HOSTED_OUTPUT_ITEM]))
             .expect("the pair decodes");
     for item in items.iter().filter(|i| i.discovery().is_some()) {
         let json = serde_json::to_string(item).expect("carrier serialises");
         let back: ConversationItem = serde_json::from_str(&json).expect("carrier re-enters");
-        let raw_out = item.discovery().expect("item is a carrier").raw();
-        let raw_back = back
-            .discovery()
-            .expect("round-tripped item is a carrier")
-            .raw();
-        assert_eq!(raw_out, raw_back, "store round-trip is a byte round-trip");
+        assert_eq!(json, serde_json::to_string(&back).unwrap());
+        assert!(!json.contains("parameters"));
         assert!(
             !json.contains("tsc_synthetic") && !json.contains("tso_synthetic"),
             "the decode mints nothing: {json}"
@@ -4417,7 +4417,8 @@ fn client_answer_splice_omits_legacy_drop_metadata_without_rewriting_storage() {
     let ConversationItem::Discovery { item } = &request.items[1] else {
         panic!("stored client answer");
     };
-    assert_eq!(item.raw(), &stored);
+    assert_eq!(item.raw(), &wire);
+    assert!(!String::from_utf8(saved).unwrap().contains("tools_dropped"));
 }
 
 #[test]

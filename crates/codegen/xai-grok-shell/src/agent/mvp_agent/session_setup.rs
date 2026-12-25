@@ -1234,7 +1234,10 @@ impl MvpAgent {
                     (summary.agent_profile().cloned(), None)
                 }
                 Some(crate::session::persistence::PersistedAgent::Named(name)) => {
-                    (None, Some(name.clone()))
+                    // A saved editable role is independent of the current model.
+                    // Resolve it explicitly so the cold-start default stays in Plan.
+                    let profile = self.restore_editable_agent(name, cwd.as_path());
+                    (profile, Some(name.clone()))
                 }
                 None => (
                     None,

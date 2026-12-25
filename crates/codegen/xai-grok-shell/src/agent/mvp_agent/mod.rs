@@ -919,9 +919,8 @@ pub(crate) fn inherited_harness_template(
     (!matches!(harness.user_message_template, UserMessageTemplate::Default))
         .then_some(harness.user_message_template)
 }
-/// The `agent_name` a [`crate::session::SessionHandle`] should hold after a model switch. `SessionHandle.agent_name` is the harness identity that subagent spawning reads as `parent_agent_name`.
-/// It decides the child's harness (alternate vs stock), while the child's *model* is read from the parent's live sampling config. The two must stay consistent: a strict-harness model implies the alternate harness.
-/// When a zero-turn switch rebuilds the harness (`did_rebuild`), the handle must adopt the rebuilt harness's agent type. Otherwise the name is left unchanged.
+/// Subagents inherit the parent's role identity. Replacing the whole role
+/// updates its name, while exchanging only the edit tool preserves it.
 pub(crate) fn agent_name_after_model_switch(
     did_rebuild: bool,
     rebuilt_agent_type: &str,
@@ -933,11 +932,18 @@ pub(crate) fn agent_name_after_model_switch(
         current_agent_name.to_owned()
     }
 }
-/// Harness compatibility for zero-turn / mid-turn model switching. Two stock (non-strict) agents are interchangeable: they share the default wire format and toolset.
-/// So switching e.g. `grok-build` to `grok-build-plan` doesn't require rebuilding the harness. A rebuild would destroy a client-supplied `_meta.agentProfile`.
-/// Strict harnesses (`codex`, …) are only compatible with themselves. Transitions between strict and stock are never compatible.
+/// The actor independently checks the built-in definition, live slot and grants.
+pub(crate) fn editable_harness_pair(active: &str, required: &str) -> bool {
+    matches!(active, "grok-build" | "codex") && matches!(required, "grok-build" | "codex")
+}
+
+/// Editable stock roles can exchange their edit slot. Other strict harnesses
+/// retain their own toolsets and require a matching identity.
 pub(crate) fn harnesses_are_compatible(active: &str, required: &str) -> bool {
     use xai_grok_agent::config::is_strict_harness_agent_type;
+    if editable_harness_pair(active, required) {
+        return true;
+    }
     match (
         is_strict_harness_agent_type(active),
         is_strict_harness_agent_type(required),
@@ -2481,5 +2487,7 @@ mod replay;
 mod replay_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{build_minimal_agent_for_tests, make_live_session_handle};
 #[cfg(test)]
 mod prompt_response_meta_tests;

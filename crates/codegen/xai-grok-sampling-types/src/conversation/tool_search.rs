@@ -1,129 +1,5 @@
-//! Native tool-discovery representation (A-24, apex-waj.1).
-//!
-//! A-24: `ConversationItem` had six variants and none of them can hold a
-//! `tool_search_call` / `tool_search_output` item, so discovery state had no
-//! home in the conversation IR. On a Responses->Responses model switch — the
-//! seam where the preemptive family-switch compaction is deliberately skipped
-//! (`xai-grok-shell/src/session/acp_session_impl/model_switch.rs:519-526`,
-//! `family_switch_compact_required`, so that the switch-time projection runs on
-//! the real history) and the switch projector is therefore the only actor that
-//! rewrites history at the boundary —
-//! state the IR cannot represent is simply dropped, while A-19/A-23 forbid
-//! re-declaring those definitions in `tools[]`. The model then loses every
-//! discovered tool silently. This module is that missing home.
-//!
-//! # Where the evidence cited below lives
-//!
-//! Four forms of cite appear below. Forms 1 and 2 resolve against two different
-//! roots; form 3 is an abbreviation of a form-1 cite and so shares form 1's root;
-//! form 4 resolves against neither of the first two.
-//!
-//! 1. Campaign artifacts, deliberately OUTSIDE this repository, under the corpus
-//!    root `grok-plans/harness/hosted-tool-search/`:
-//!    `captures/…`, `ratchet-capture/…` and a root script such as
-//!    `probe_wire_grounding.py` resolve against that root; a bare `fixtures/…`
-//!    resolves against its `ratchet-capture/` subdirectory (that is where the
-//!    fixture tree actually sits). Capture bytes are campaign state, not product
-//!    code, which is why they are not vendored here.
-//! 2. In-repo paths, inside this checkout: `PLAN:` cites are line numbers in
-//!    `docs/superpowers/plans/2026-09-25-s3a-responses-native-tool-search.md`;
-//!    sibling source is crate-relative (`xai-grok-shell/src/session/…` above), or it
-//!    is this crate's own tree and resolves from
-//!    `crates/codegen/xai-grok-sampling-types/src/`. Those are the only file paths
-//!    below cite this crate's own tree: `conversation/responses.rs`,
-//!    `conversation/responses_tests.rs`, this file's own
-//!    `conversation/tool_search.rs`, and a bare `conversation.rs` (the module this
-//!    one is declared in). The one in-crate FIXTURE cite instead starts at the crate
-//!    dir — `src/conversation/fixtures/…` — and an item path joined with `::`
-//!    (e.g. `conversation::responses_tests::json_keys`) names an item, not a file.
-//! 3. Abbreviated fixture cites — a fixture id plus a location inside it, e.g.
-//!    `CX3…/next-turn.json` `input[11]`. The file is a form-1 file, under
-//!    `ratchet-capture/fixtures/`; the suffix is a path into that document. The id
-//!    may also appear bare, with the `fixtures/<family>/` prefix dropped —
-//!    `R6-client-loop/next-turn.json` for
-//!    `fixtures/grok-probe/R6-client-loop/next-turn.json`. The 8 fixture ids under
-//!    `ratchet-capture/fixtures/` are unique across its 3 families, so the elision
-//!    cannot be ambiguous. The id may also be shortened to its short prefix
-//!    (`CX3/response.sse`), that prefix being unique per fixture.
-//! 4. One file sits outside both of those roots: the campaign's operating-rules
-//!    file, cited as `grok-build-responses/Agents.md`, which lives in a SIBLING
-//!    worktree at
-//!    `Agents.md` — not in
-//!    this checkout and not under the corpus root. A cite to it names the section and
-//!    restates the part of that rule this code actually depends on — the cite is a
-//!    pointer for a reader, not a transcription — because this crate cannot depend on
-//!    a file outside it.
-//!
-//! A cite that does not resolve is stale, not approximate: re-resolve it before
-//! repeating the claim.
-//!
-//! # Shape: verbatim `raw` is the contract, typed views are derived
-//!
-//! This module was drafted against `async-openai` 0.33.1, which modelled neither
-//! item. `crate::rs` is 0.42.1 now (`Cargo.lock:524-526`) and it DOES model both
-//! (`async-openai-0.42.1/src/types/responses/response.rs:3259`, `:3261`), but the
-//! shape below still holds for a reason that survived the re-pin: each typed struct
-//! is CLOSED — no `#[serde(flatten)]` escape hatch — so a provider key the dependency
-//! has never heard of is gone before this crate ever sees the item. The key sets and
-//! the SDK lines that pin them belong to the field doc below, not to this section, so
-//! a re-pin of async-openai has one paragraph to reconcile.
-//! The decode seam's own battery shows the loss happening
-//! (`responses_tests::decoded_carriers_copy_provider_handles_and_attach_no_foreign_encrypted_content`).
-//! The house answer for a provider-native Responses item the dependency cannot
-//! carry whole is [`crate::CodexRawInputItem`]: persist the provider JSON and
-//! derive every decision from it. Same discipline here; where the decode seam's
-//! bytes come from, and which keys they have already lost, is stated once, on
-//! [`ToolSearchItem::raw`]:
-//!
-//! * [`ToolSearchItem::raw`] is the single source of truth for what the harness
-//!   stores and the only thing a replay path starts from. Nothing here mutates
-//!   it — and nothing here claims it is wire-ready either: the echoed
-//!   `tool_search_call` carries `created_by`, which the boundary 400s on replay
-//!   (PLAN:1325-1328), and the strip-list that owns that is T15's
-//!   (PLAN:1421). Storing bytes verbatim and sending bytes verbatim are
-//!   different obligations; this module discharges the first.
-//! * Every typed accessor (status, arguments, definitions, names) is derived
-//!   from `raw` on demand, so the typed view and the stored bytes cannot
-//!   drift apart. A typed view that round-trips lossily (e.g. an unknown
-//!   `status` string collapsing to [`ToolSearchStatus::Unknown`]) therefore
-//!   cannot corrupt a request, and a shape this build does not model degrades
-//!   the VIEW instead of being refused at the door — refusing an item hands the
-//!   caller a decision whose only easy answer is to drop it, which A-26 forbids.
-//! * Opaque ids are handles, not content (wire invariant 6): `tsc_*` /
-//!   `tso_*` are copied verbatim and never rewritten. Nothing here mints an
-//!   id **in this cut**, and **who mints them depends on the quadrant**: on the
-//!   client-executed side the harness authors `tool_search_output` (no fixture
-//!   response FILE ever contains that item — `ratchet-capture/_recon-fixtures.md`
-//!   §6b, re-measured here over all
-//!   7 of its rows and all 7 are zero-hit; that doc's G-e row at :920 says "0 of 6"
-//!   under its own inline "SSE census" label (not a heading — §6b's is
-//!   "Response-stream census"), and the table's non-streaming row reconciles that
-//!   to the six streamed files; either reading, all 7 are clean here), where donor
-//!   codex mints a `tso_*` and our own probe omits the field and is a scored
-//!   live window; on the server-executed side the PROVIDER mints both halves
-//!   (`tso_0ce980d5…` in
-//!   `captures/2026-09-25-wire-grounding/wire_resp_20260925T062640Z_R1_SOL_HOSTED.json`).
-//!   This module takes the omitting side for items IT authors, and preserves
-//!   whoever's id is already on an item it received; see [`ToolSearchItem::id`].
-//!   The one planned exception is outside this cut: Task 15 schedules
-//!   `tso_synthetic_id` (PLAN:948, "Modify: … `conversation/tool_search.rs`
-//!   (the `tso_` id derivation helper)", PLAN:940) into this file — a derived
-//!   id for the output of an interrupted call. That is a NEW mint with its own
-//!   rules (v5 over the call's ITEM id, idempotent across resume, never entering
-//!   the function-call id domain), not an exception to the no-rewrite rule above.
-//!
-//! # The two wire families are inverted (A-19 / A-23)
-//!
-//! * **Responses**: the discovered definitions live in `tool_search_output`
-//!   history and MUST NOT be re-declared in `tools[]`.
-//! * **Messages**: a discovered tool must be DECLARED in `tools[]`
-//!   (`defer_loading` is an optimisation, not a validity condition).
-//!
-//! Which side a target is on is a wire/projector decision, not a discovery
-//! fact, so nothing here takes a family/boundary parameter — A-24 warns that
-//! `CatalogFamily` / `ResponsesWireDialect` / `Boundary` must not gain a
-//! fourth vocabulary for discovery. The accessors are family-neutral and
-//! callers decide.
+//! Search item accessors for live streams and legacy rows. The branch codec
+//! writes versioned neutral records. Provider schemas exist on the wire only.
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -522,56 +398,30 @@ impl std::fmt::Display for ToolSearchItemError {
 
 impl std::error::Error for ToolSearchItemError {}
 
-/// One native tool-discovery item: a `tool_search_call` or a
-/// `tool_search_output`.
-///
-/// The exact provider JSON is the payload; every typed projection is derived
-/// from it (see the [module docs](self)). That is deliberate: these items must
-/// go back onto the Responses wire byte-for-byte, and a struct that re-emits
-/// its own idea of the shape is how a field gets dropped or reordered out of a
-/// cached prefix.
-/// The fields are private and there is no derived `Deserialize`: the derived
-/// pair was a second, unvalidated constructor, and `ToolSearchItem { kind: Call,
-/// raw: <a tool_search_output> }` compiles — which would have made the
-/// "`kind` cannot disagree with the bytes" claim false on every path except
-/// [`Self::from_wire`]. `Serialize`/`Deserialize` below carry `raw` verbatim, so
-/// a store round-trip is a byte round-trip and still lands in `from_wire`.
+/// A provisional search item, or a normalized item from the branch reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolSearchItem {
-    /// Which half of the pair this is. Read from `raw`'s `type` tag by
-    /// [`Self::from_wire`] — the only constructor anywhere outside this module.
     kind: ToolSearchKind,
-    /// Exact provider item, as received. This is what the STORE keeps.
-    /// A caller that has the frame bytes must pass those to [`Self::from_wire`]; this type
-    /// neither reorders nor augments them. This paragraph is the one home for what that
-    /// costs: `responses::discovery_carrier` hands over a RE-SERIALIZATION of the SDK's
-    /// typed item, and both structs are CLOSED with no `#[serde(flatten)]` hatch
-    /// (`async-openai-0.42.1/src/types/responses/response.rs:147-161` = `ToolSearchCall`'s
-    /// six keys, `:185-199` = `ToolSearchOutput`'s six), so a key the SDK never modelled
-    /// (`encrypted_content`) is gone before those bytes land here, and a modelled optional
-    /// the provider sent null (`created_by`, nested `output_schema`) re-emits absent.
-    ///
-    /// It is **not** automatically what goes back on the wire: the echoed
-    /// `tool_search_call` carries `created_by`, and replaying it verbatim returns
-    /// `400 Unknown parameter: 'input[1].created_by'` (PLAN:1325-1328, observed on
-    /// live provider bytes). The replayable key set observed there is
-    /// `{arguments, call_id, execution, id, status, type}`, and PLAN:1421 assigns
-    /// the strip-list to the pairing/repair path (T15), not to the item type —
-    /// so this module's obligation is to keep the bytes and not to claim they are
-    /// wire-ready.
-    raw: Value,
+    pub(super) raw: Value,
+    pub(super) record_source: Option<super::deferred::SearchSource>,
+    pub(super) instance: u64,
+    pub(super) mixed: bool,
+    pub(super) portable_text: Option<String>,
 }
 
 impl Serialize for ToolSearchItem {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.raw.serialize(serializer)
+        let line = self.encode_record().map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&line)
     }
 }
 
 impl<'de> Deserialize<'de> for ToolSearchItem {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = Value::deserialize(deserializer)?;
-        Self::from_wire(raw).map_err(serde::de::Error::custom)
+        match Value::deserialize(deserializer)? {
+            Value::String(line) => Self::decode_record(&line).map_err(serde::de::Error::custom),
+            legacy => Self::from_wire(legacy).map_err(serde::de::Error::custom),
+        }
     }
 }
 
@@ -621,7 +471,14 @@ impl ToolSearchItem {
                 item_type: item_type.map(str::to_owned),
             });
         };
-        Ok(Self { kind, raw })
+        Ok(Self {
+            kind,
+            raw,
+            record_source: None,
+            instance: 0,
+            mixed: false,
+            portable_text: None,
+        })
     }
 
     /// R2/R6: the one constructor for a CLIENT-AUTHORED answer to a client-executed
@@ -1291,6 +1148,9 @@ impl ToolSearchItem {
             if allowed.iter().any(|name| *name == key.as_str()) {
                 kept.insert(key.clone(), value.clone());
             }
+        }
+        if self.kind == ToolSearchKind::Call && self.is_client_executed() && self.query().is_none() {
+            kept.insert("arguments".into(), serde_json::json!({"query":""}));
         }
         Value::Object(kept)
     }
@@ -2440,65 +2300,12 @@ impl<'a> LoadedDefinition<'a> {
     }
 }
 
-/// Every definition the conversation has already loaded, in first-seen order,
-/// with namespace children flattened out of their groups.
-///
-/// A-14 is the identity: "The loaded-tool set IS the `tool_search_output.tools`
-/// payload carried in history" (PLAN:1532-1533) — note it carries no completion
-/// qualifier. The completion rule is A-22's (PLAN:1749-1757, the loader that
-/// fingerprinted the IN-PROGRESS item and scored an empty arguments object).
-///
-/// A-14's own scope is narrower than this function's name suggests, and reading it
-/// as the warrant for cross-wire materialisation is the mistake PLAN:1577-1578
-/// records: "**Correction to A-14's scope:** A-14's "loaded set survives a model
-/// switch" is INTRA-FAMILY only (gpt-5.5 / gpt-5.6-sol / gpt-5.4). It does NOT
-/// extend across families; A-15 is the cross-family answer." The amendment that
-/// makes a *set* be materialised onto the Messages wire is A-15/A-23, which PLAN:1851-1852
-/// states as the two sides of the projection arm ("A-15/A-23 say the Messages arm
-/// must MATERIALISE declarations while the Responses arm must NOT"). What A-14
-/// supplies is the identity this function reads — the set IS the `tools` payload —
-/// nothing more.
-///
-/// That makes this the one projection both wire arms need and disagree about:
-/// Messages must see all of it DECLARED in `tools[]` (A-23 — a `tool_reference`
-/// naming an undeclared tool is a 400), Responses must keep all of it OUT of
-/// `tools[]` (A-19/A-23). It is also the direct test for A-24's silent-loss
-/// failure mode: non-empty here plus nothing declared on a Messages target means
-/// the model has been left without its discovered tools.
-///
-/// Only a COMPLETED **output** contributes: a skeleton claims nothing and an
-/// `error` answer carries `tools: []` by contract (PLAN:22), while the kind check
-/// stops a malformed `tool_search_call` that grew a `tools` array from granting
-/// definitions nobody searched for. That kind check is deliberately redundant with
-/// [`ToolSearchItem::tools`], which gates on kind too, and the redundancy is
-/// deliberate: with this check deleted, `tools()` has already returned an empty `Vec`
-/// for a call, so **no input distinguishes the two today** and this guard has no test of
-/// its own — it is a local invariant, not tested behaviour, and the accessor's gate is
-/// what the suite pins (`a_call_never_contributes_definitions_whatever_it_carries`).
-/// It stays so that this primitive
-/// is safe on its own terms: a future change to `tools()` must not be able to
-/// silently turn THIS function into the one that grants definitions from a call.
-///
-/// De-duplicated on `(definition VALUE, namespace)` — a deep `serde_json::Value`
-/// comparison of the whole definition object, NOT a name or a byte compare — so
-/// one definition surfaced
-/// under two different namespace groups appears twice — the flat form and the
-/// namespaced form are different names to invoke (A-16), not one duplicate.
-/// Equality is a deep `serde_json::Value` compare against everything accepted so
-/// far, which is fine at the tens-of-definitions this slice reaches for and is
-/// NOT the function to call per-request over a large catalogue.
+/// Legacy definition reader. An output alone never proves discovery.
 pub fn loaded_tool_set<'a>(
     items: impl IntoIterator<Item = &'a ToolSearchItem>,
 ) -> Vec<LoadedDefinition<'a>> {
     let mut loaded: Vec<LoadedDefinition<'a>> = Vec::new();
-    for item in items {
-        if !matches!(
-            item.kind,
-            ToolSearchKind::Output | ToolSearchKind::InteractionsOutput
-        ) || !item.is_completed()
-        {
-            continue;
-        }
+    for (_, (_, item)) in super::deferred::accepted_pairs(items.into_iter().enumerate()) {
         for tool in item.tools() {
             let namespace = match tool.kind {
                 DiscoveredToolKind::Namespace => tool.name(),
@@ -3246,6 +3053,10 @@ mod tests {
         item(output_raw(call_id, status.map(|status| json!(status))))
     }
 
+    fn call_for(output: &ToolSearchItem) -> ToolSearchItem {
+        keyed_call(output.call_id().expect("fixture join key"), Some("completed"))
+    }
+
     /// R2/R6: the client-authored answer to a client-executed call. The pairing key
     /// is the call's `call_id` echoed verbatim (a `call_*`, never a `tsc_*`/`tso_*`
     /// item id); the answer carries a readable terminal `status` (an output may not
@@ -3632,7 +3443,7 @@ mod tests {
             defs["call_id"] = json!(CX3_KEY);
             let defs = item(defs);
             assert_eq!(
-                loaded_tool_set([&defs]).len(),
+                loaded_tool_set([&call_for(&defs), &defs]).len(),
                 0,
                 "only `completed` loads definitions, under {status:?} or any other"
             );
@@ -3643,7 +3454,7 @@ mod tests {
         completed["call_id"] = json!(CX3_KEY);
         let completed = item(completed);
         assert_eq!(
-            loaded_tool_set([&completed]).len(),
+            loaded_tool_set([&call_for(&completed), &completed]).len(),
             3,
             "the group's 3 children load when the status says `completed`, so the \
              zero above is the gate working, not an empty fixture"
@@ -4453,7 +4264,8 @@ mod tests {
             group.description(),
             Some("Deterministic fixture server for wire-fingerprint capture.")
         );
-        let loaded = loaded_tool_set([&output]);
+        let output_call = call_for(&output);
+        let loaded = loaded_tool_set([&output_call, &output]);
         let first = &loaded[0];
         assert_eq!(
             first.definition()["name"].as_str(),
@@ -4557,12 +4369,12 @@ mod tests {
             "tools": [{ "type": "function", "parameters": {} }]
         }));
         assert_eq!(
-            loaded_tool_set([&nameless]).len(),
+            loaded_tool_set([&call_for(&nameless), &nameless]).len(),
             1,
             "the bytes are still loaded"
         );
         assert!(
-            invocable_names([&nameless]).is_empty(),
+            invocable_names([&call_for(&nameless), &nameless]).is_empty(),
             "but a definition with no name has no invocation form"
         );
     }
@@ -4630,7 +4442,8 @@ mod tests {
             .map(|definition| definition["name"].as_str().unwrap())
             .collect();
         assert_eq!(callables, vec!["known_child"]);
-        let loaded: Vec<&str> = loaded_tool_set([&output])
+        let output_call = call_for(&output);
+        let loaded: Vec<&str> = loaded_tool_set([&output_call, &output])
             .iter()
             .filter_map(LoadedDefinition::name)
             .collect();
@@ -4653,7 +4466,9 @@ mod tests {
         let flat = item(r6_flat_output());
         let grouped = item(cx1_namespaced_output());
 
-        let loaded = loaded_tool_set([&flat, &grouped]);
+        let flat_call = call_for(&flat);
+        let grouped_call = call_for(&grouped);
+        let loaded = loaded_tool_set([&flat_call, &flat, &grouped_call, &grouped]);
         let names: Vec<Option<&str>> = loaded.iter().map(|l| l.name()).collect();
         assert_eq!(
             names,
@@ -4678,7 +4493,8 @@ mod tests {
     #[test]
     fn invocable_names_reports_both_forms_without_joining_them() {
         let grouped = item(cx1_namespaced_output());
-        let names = invocable_names([&grouped]);
+        let grouped_call = call_for(&grouped);
+        let names = invocable_names([&grouped_call, &grouped]);
         assert_eq!(names.len(), 3);
         for (short, namespace) in &names {
             assert!(
@@ -4696,12 +4512,14 @@ mod tests {
         // exactly that shape.
         let flat = item(r6_flat_output());
         assert_eq!(
-            invocable_names([&flat]),
+            invocable_names([&call_for(&flat), &flat]),
             vec![("lookup_shipping_eta", None)],
             "a flat definition is invocable by its own name, group-less"
         );
         // Both shapes in one history stay two entries, not one joined name.
-        let both = invocable_names([&flat, &grouped]);
+        let flat_call = call_for(&flat);
+        let grouped_call = call_for(&grouped);
+        let both = invocable_names([&flat_call, &flat, &grouped_call, &grouped]);
         assert_eq!(both.len(), 4);
         assert!(
             both.iter().all(|(name, _)| !name.contains("__")),
@@ -4736,12 +4554,12 @@ mod tests {
         streaming["status"] = json!("in_progress");
         let streaming = item(streaming);
         assert_eq!(
-            loaded_tool_set(std::slice::from_ref(&streaming)).len(),
+            loaded_tool_set([&call_for(&streaming), &streaming]).len(),
             0,
             "an in_progress output defines nothing yet"
         );
         assert_eq!(
-            loaded_tool_set(std::slice::from_ref(&item(cx1_namespaced_output()))).len(),
+            loaded_tool_set([&call_for(&streaming), &item(cx1_namespaced_output())]).len(),
             3,
             "the same bytes DO load once the terminal state is claimed"
         );
@@ -4766,7 +4584,7 @@ mod tests {
             );
             assert!(!parsed.is_completed());
             assert_eq!(
-                loaded_tool_set([&parsed]).len(),
+                loaded_tool_set([&call_for(&parsed), &parsed]).len(),
                 0,
                 "a {status} result is not the loaded-tool set"
             );
@@ -4828,7 +4646,7 @@ mod tests {
         assert_eq!(output.status(), ToolSearchStatus::Error);
         assert!(!output.is_completed());
         assert_eq!(
-            loaded_tool_set([&output]).len(),
+            loaded_tool_set([&call_for(&output), &output]).len(),
             0,
             "an error copy is never the loaded-tool set, definitions or not"
         );
@@ -4905,26 +4723,17 @@ mod tests {
             Vec::<Vec<usize>>::new(),
             "keyless items belong to no group"
         );
-        // Still real discovery state: the definitions are loadable and replayable.
-        assert_eq!(loaded_tool_set(&items).len(), 1);
+        assert!(loaded_tool_set(&items).is_empty(), "unkeyed output has no authority");
         assert_eq!(
             items[1].id().unwrap(),
             "tso_0ce980d5c6afd41f016ab61424031481908982e2c788dcc429"
         );
-        // Key order is the capture's, and it is neither alphabetical nor the
-        // codex donor's — the provider's own field order survives the store
-        // round-trip (asserting this on a fixture I wrote proves the round-trip,
-        // not the fixture: the vector came off
-        // `wire_resp_20260925T062640Z_R1_SOL_HOSTED.json`).
         for (index, discovery) in items.iter().enumerate() {
-            let reread: ToolSearchItem =
-                serde_json::from_str(&serde_json::to_string(discovery).unwrap())
-                    .expect("an item must re-read from its own wire bytes");
-            assert_eq!(
-                key_vector(reread.raw()),
-                SOL_HOSTED_KEY_ORDERS[index],
-                "half {index} keeps the provider's key order through the store"
-            );
+            assert_eq!(key_vector(discovery.raw()), SOL_HOSTED_KEY_ORDERS[index]);
+            let line = serde_json::to_string(discovery).unwrap();
+            assert!(!line.contains("created_by"));
+            let reread = serde_json::from_str::<ToolSearchItem>(&line).unwrap();
+            assert!(reread.call_id().is_none());
         }
     }
 
@@ -5112,50 +4921,18 @@ mod tests {
         assert!(OUTPUT_REPLAYABLE_KEYS.contains(&"tools"));
     }
 
-    /// `from_wire` is the only constructor: the `{kind, raw}` envelope that
-    /// derived `Deserialize` used to accept — and which could make `kind`
-    /// contradict the bytes — is refused, while the wire form round-trips
-    /// byte-exactly.
     #[test]
-    fn only_the_wire_form_deserializes_and_preserves_the_bytes() {
-        let envelope = json!({"kind": "call", "raw": cx3_call()});
-        assert!(
-            serde_json::from_value::<ToolSearchItem>(envelope).is_err(),
-            "the store envelope is no longer a way past from_wire"
-        );
-
+    fn legacy_rows_validate_and_migrate_to_the_neutral_codec() {
+        let envelope = json!({"kind":"call","raw":cx3_call()});
+        assert!(serde_json::from_value::<ToolSearchItem>(envelope).is_err());
         let original = cx1_namespaced_output();
-        let text = serde_json::to_string(&item(original.clone())).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&text).unwrap(),
-            original,
-            "serialising an item IS serialising its raw bytes"
-        );
+        let parsed: ToolSearchItem = serde_json::from_value(original).unwrap();
+        assert_eq!(key_vector(parsed.raw()), CX1_OUTPUT_KEY_ORDER);
+        let text = serde_json::to_string(&parsed).unwrap();
         let reread: ToolSearchItem = serde_json::from_str(&text).unwrap();
         assert_eq!(reread.kind(), ToolSearchKind::Output);
-        assert_eq!(reread.raw(), &original);
-        // `Value` equality is key-order-INSENSITIVE (see the `preserve_order`
-        // canary in `conversation.rs`), so the asserts above cannot see a
-        // re-ordering. Pin the ORDER against `CX1_OUTPUT_KEY_ORDER`:
-        // type,id,call_id,status,execution,tools,internal_chat_message_metadata_passthrough
-        // — deliberately not alphabetical, which is what makes this a real test:
-        // without `preserve_order` the map re-emits in sorted order and both
-        // asserts below fire. Note what this test does NOT do: it reads no capture
-        // (the corpus is outside this repo and tests stay hermetic), it compares
-        // two in-file artifacts — the fixture and the transcription vector — so it
-        // pins the STORE's order-preservation, and the transcription's fidelity is
-        // a report-level fact, not a test-level one. A re-ordered prefix is a
-        // cache-break ($), not cosmetics.
-        assert_eq!(
-            key_vector(&original),
-            CX1_OUTPUT_KEY_ORDER,
-            "the fixture itself is capture-ordered"
-        );
-        assert_eq!(
-            key_vector(reread.raw()),
-            CX1_OUTPUT_KEY_ORDER,
-            "and the store round-trip preserves that order"
-        );
+        assert_eq!(reread.call_id(), parsed.call_id());
+        assert_eq!(invocable_names([&call_for(&parsed), &parsed]), invocable_names([&call_for(&reread), &reread]));
     }
 
     /// The key order recorded from `CX1…/next-turn.json` `input[4]` and transcribed
@@ -5426,19 +5203,11 @@ mod tests {
         assert_eq!(partner_indices(&items), vec![Some(1), Some(0), None]);
         assert_eq!(
             loaded_tool_set(items.iter()).len(),
-            2,
-            "the over-answered output still contributes its definitions"
+            1,
+            "the duplicate answer has no matching open call"
         );
     }
 
-    /// The trap inside the over-answered case, pinned because the two halves of
-    /// this system read it differently: when an `error` answer and a `completed`
-    /// answer share one `call_id`, the 1:1 pair lands on the FIRST (the empty
-    /// `error` copy — it is pairable, see `ToolSearchItem::is_pairable`), while
-    /// the definitions live in the second. So `partner_indices` is NOT a way to
-    /// find "the output that loaded the tools" — `loaded_tool_set` scans every
-    /// completed copy independently and gets all of them, and a caller that
-    /// walked only the partner would silently drop the tool set.
     #[test]
     fn a_pair_and_a_tool_set_are_different_questions() {
         let key = "call_error_then_ok";
@@ -5466,12 +5235,7 @@ mod tests {
                 ToolSearchPairing::CounterpartPresent,
             ]
         );
-        assert_eq!(
-            invocable_names(&items),
-            vec![("late_answer", None)],
-            "and the loaded set comes from the UNPAIRED copy — follow the pair \
-             alone and the tool set is lost"
-        );
+        assert!(invocable_names(&items).is_empty(), "a failed answer consumes its call");
     }
 
     /// A call leaves pairing for exactly ONE reason: it is the `in_progress`
@@ -5624,7 +5388,7 @@ mod tests {
         statusless_output.as_object_mut().unwrap().remove("status");
         let output = item(statusless_output);
         assert_eq!(
-            loaded_tool_set([&output]).len(),
+            loaded_tool_set([&call_for(&output), &output]).len(),
             0,
             "an output that never claimed completion defines nothing"
         );
@@ -5677,37 +5441,14 @@ mod tests {
         );
     }
 
-    /// The STORE round-trip is byte-exact: every field this type has no named
-    /// accessor for must come back unchanged. This fixture carries ONE such field,
-    /// `internal_chat_message_metadata_passthrough` — a mock-driven-dry-run artifact
-    /// (PLAN:1492-1495 — absent from the live items, "seen only behind
-    /// mock_upstream"), and the only accessor-less key on `cx1_namespaced_output()`.
-    /// The second such field this module knows about, `created_by`, is a different
-    /// story — observed on live provider bytes and a proven replay hazard
-    /// (PLAN:1325-1328) — and it is round-tripped where it is actually carried:
-    /// `an_unknown_status_degrades_the_view_not_the_bytes` adds it to a call, and the
-    /// hosted halves in `SOL_HOSTED_KEY_ORDERS` end with it. This asserts the STORE
-    /// only — it is deliberately not a claim that these bytes are wire-ready: the
-    /// echoed call's `created_by` 400s on replay and the strip-list that removes it
-    /// belongs to T15 (PLAN:1421).
     #[test]
-    fn unknown_fields_survive_the_store_round_trip() {
-        let original = cx1_namespaced_output();
-        let parsed = item(original.clone());
-
+    fn unknown_provider_fields_are_excluded_from_the_neutral_record() {
+        let parsed = item(cx1_namespaced_output());
         let stored = serde_json::to_string(&parsed).unwrap();
         let reread: ToolSearchItem = serde_json::from_str(&stored).unwrap();
-        assert_eq!(reread, parsed);
-        assert_eq!(reread.raw(), &original);
-        assert_eq!(
-            serde_json::to_string(&reread).unwrap(),
-            stored,
-            "key order survives too — Value equality alone would not catch a reorder"
-        );
-        // The passthrough object's turn_id string and its create_time FLOAT need no
-        // asserts of their own: the whole-`Value` equality above compares them, and a value
-        // re-serialised out of its JSON type would fail THAT compare. The byte-order assert
-        // is the one equality alone cannot make.
+        assert!(!stored.contains("internal_chat_message_metadata_passthrough"));
+        assert!(!stored.contains("customer_id"));
+        assert_eq!(serde_json::to_string(&reread).unwrap(), stored);
     }
 
     /// A status this enum does not model is a VIEW loss, never a byte loss.
@@ -5726,10 +5467,8 @@ mod tests {
         let with_author = item(raw.clone());
         let reread: ToolSearchItem =
             serde_json::from_str(&serde_json::to_string(&with_author).unwrap()).unwrap();
-        // Whole-`Value` equality is the pin: `created_by` is a key of `raw`, so losing it
-        // fails this compare. An assert naming the key by hand could only fail if the line
-        // above changed.
-        assert_eq!(reread.raw(), &raw);
+        assert!(!reread.is_completed());
+        assert!(reread.raw().get("created_by").is_none());
     }
 
     /// The three reach claims on the derived `Deserialize`, measured rather than
@@ -5791,21 +5530,15 @@ mod tests {
         let tools = parsed.tools();
         assert_eq!(tools[0].kind, DiscoveredToolKind::Other);
         assert!(tools[0].callable_definitions().is_empty());
-        let loaded = loaded_tool_set([&parsed]);
+        let parsed_call = call_for(&parsed);
+        let loaded = loaded_tool_set([&parsed_call, &parsed]);
         assert_eq!(
             loaded.iter().filter_map(|l| l.name()).collect::<Vec<_>>(),
             vec!["lookup_shipping_eta"]
         );
-        // ...and the RETENTION half of the name, which the assertions above do
-        // not touch: the shape we do not model must still be replayable verbatim.
-        let reread: ToolSearchItem =
-            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
-        assert_eq!(reread.raw(), parsed.raw());
-        assert_eq!(
-            reread.raw()["tools"][0],
-            json!({ "type": "toolset", "name": "mystery", "members": ["a"] }),
-            "the unmodelled entry survives intact — no drop-to-null, no rewrite"
-        );
+        let text = serde_json::to_string(&parsed).unwrap();
+        assert!(!text.contains("mystery"));
+        assert!(text.contains("lookup_shipping_eta"));
     }
 
     /// Token accounting must see the payload, not the one-line summary: on
@@ -5823,7 +5556,8 @@ mod tests {
         // payload and the measure must fall by (about) the definitions' own bytes.
         // An implementation that measured the summary, or that counted items
         // instead of bytes, cannot satisfy this.
-        let definitions: usize = loaded_tool_set([&grouped])
+        let grouped_call = call_for(&grouped);
+        let definitions: usize = loaded_tool_set([&grouped_call, &grouped])
             .iter()
             .map(LoadedDefinition::estimated_model_visible_len)
             .sum();
@@ -6046,7 +5780,7 @@ mod tests {
     fn duplicate_definitions_across_searches_load_once() {
         let first = item(r6_flat_output());
         let second = item(r6_flat_output());
-        assert_eq!(loaded_tool_set([&first, &second]).len(), 1);
+        assert_eq!(loaded_tool_set([&call_for(&first), &first, &call_for(&second), &second]).len(), 1);
     }
 
     /// The dedup key is `(definition value, namespace)` — deep `Value` equality,
@@ -6072,7 +5806,9 @@ mod tests {
         };
         let alpha = item(group("mcp__alpha"));
         let beta = item(group("mcp__beta"));
-        let both = loaded_tool_set([&alpha, &beta]);
+        let alpha_call = call_for(&alpha);
+        let beta_call = call_for(&beta);
+        let both = loaded_tool_set([&alpha_call, &alpha, &beta_call, &beta]);
         assert_eq!(
             both.iter()
                 .map(|l| (l.name().unwrap(), l.namespace()))
@@ -6084,7 +5820,7 @@ mod tests {
             "two groups, two invocable forms"
         );
         assert_eq!(
-            loaded_tool_set([&alpha, &alpha]).len(),
+            loaded_tool_set([&call_for(&alpha), &alpha, &call_for(&alpha), &alpha]).len(),
             1,
             "but the SAME group twice is still one entry — the key is not a no-op"
         );
@@ -6268,7 +6004,7 @@ mod tests {
                 "a group with no children declares nothing ({shape})"
             );
             assert!(
-                loaded_tool_set([&output]).is_empty(),
+                loaded_tool_set([&call_for(&output), &output]).is_empty(),
                 "and the loaded set gains no phantom tool ({shape})"
             );
             // No `invocable_names` assert here on purpose: it is a `filter_map` over the
@@ -6339,12 +6075,12 @@ mod tests {
             "…different bytes"
         );
         assert_eq!(
-            loaded_tool_set([&first, &second]).len(),
+            loaded_tool_set([&call_for(&first), &first, &call_for(&second), &second]).len(),
             2,
             "both load: the dedup key is the definition, not its name (A-14)"
         );
         assert_eq!(
-            invocable_names([&first, &second]),
+            invocable_names([&call_for(&first), &first, &call_for(&second), &second]),
             vec![("same_name", None), ("same_name", None)],
             "the ambiguity is REPORTED as two entries, not resolved by deleting one"
         );
@@ -6391,7 +6127,8 @@ mod tests {
                 _ => raw["tools"][0]["name"] = json!(7),
             }
             let output = item(raw);
-            let loaded = loaded_tool_set([&output]);
+            let output_call = call_for(&output);
+            let loaded = loaded_tool_set([&output_call, &output]);
             assert_eq!(loaded.len(), 3, "the children still load ({shape})");
             for entry in &loaded {
                 assert_eq!(
@@ -6403,7 +6140,7 @@ mod tests {
                 assert!(!entry.name().unwrap_or_default().is_empty(), "{shape}");
             }
             assert!(
-                invocable_names([&output])
+                invocable_names([&call_for(&output), &output])
                     .iter()
                     .all(|(_, ns)| ns.is_none()),
                 "and the invocation pair carries no empty group ({shape})"
@@ -6425,7 +6162,7 @@ mod tests {
         group["tools"][0]["name"] = json!("");
         let group = item(group);
         assert_eq!(
-            invocable_names([&group]),
+            invocable_names([&call_for(&group), &group]),
             vec![
                 ("crm_fixture_tool_00", None),
                 ("crm_fixture_tool_06", None),
@@ -6440,12 +6177,12 @@ mod tests {
             "tools": [{ "type": "function", "name": "", "parameters": {} }]
         }));
         assert_eq!(
-            invocable_names([&nameless]),
+            invocable_names([&call_for(&nameless), &nameless]),
             Vec::<(&str, Option<&str>)>::new(),
             "an empty name is not an invocation form, exactly as a missing one is not"
         );
         assert_eq!(
-            loaded_tool_set([&nameless]).len(),
+            loaded_tool_set([&call_for(&nameless), &nameless]).len(),
             1,
             "the bytes are still loaded — only the invocation form is refused"
         );
@@ -6579,8 +6316,8 @@ mod tests {
         );
         assert_eq!(
             loaded_tool_set(&items).len(),
-            3,
-            "…while the search's 3 definitions ARE in the slice"
+            0,
+            "an unkeyed answer cannot grant tools"
         );
         assert_eq!(
             call_id_groups(&items),
@@ -6791,7 +6528,7 @@ mod tests {
             vec![None, None, Some("ok_name")],
             "only a real string is a name"
         );
-        let items = [output];
+        let items = [call_for(&output), output];
         assert_eq!(
             loaded_tool_set(&items).len(),
             3,
@@ -6825,7 +6562,7 @@ mod tests {
 
         let stored = serde_json::to_string(&items[0]).expect("a discovery item serialises");
         let reread: ToolSearchItem = serde_json::from_str(&stored).expect("and re-reads");
-        assert_eq!(reread.raw(), &raw, "decode tolerant, encode strict");
+        assert!(reread.tools().is_empty());
     }
 
     /// `description()` is the text accessor that does NOT filter `""`: an empty description
@@ -6966,75 +6703,11 @@ mod tests {
     /// ride under a named field — a flattened newtype emits two `type` keys (see
     /// [`a_newtype_discovery_variant_would_emit_two_type_tags_and_a_loader_would_drop_them`]).
     #[test]
-    fn discovery_envelope_nests_the_provider_item_under_a_named_field() {
-        let json = serde_json::to_string(&disc(cx3_call())).unwrap();
-        let value: Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            value["type"],
-            json!("discovery"),
-            "the IR tag is `discovery`; `item_kind_str` in xai-chat-state and the \
-             jsonl loader both read this spelling"
-        );
-        assert_eq!(
-            value["item"],
-            cx3_call(),
-            "the provider item rides verbatim under `item`"
-        );
-        let top_level_keys: Vec<&str> = value
-            .as_object()
-            .expect("envelope is an object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            top_level_keys,
-            vec!["type", "item"],
-            "the envelope adds exactly one key beside the tag — nothing of the \
-             provider item is hoisted or re-wrapped"
-        );
-        assert_eq!(
-            json.matches("\"type\":").count(),
-            2,
-            "exactly two `type` keys: the IR tag and the provider tag inside `item`"
-        );
-    }
-
-    /// M-D1 witness for the shape decision, pinned rather than argued: the
-    /// internally-tagged NEWTYPE form serialises with two `type` keys, and a
-    /// reader that has already parsed the line into a `Value` sees only the
-    /// LAST one — the provider's tag — so `from_value::<ConversationItem>` fails
-    /// with "unknown variant" and the jsonl loader's `skip_line`
-    /// (`xai-grok-shell/src/session/storage/jsonl/mod.rs`) drops the row with a
-    /// warning. That is a silent A-26 drop of one half of the pair, which is why
-    /// the variant is a named-field struct variant instead.
-    #[test]
-    fn a_newtype_discovery_variant_would_emit_two_type_tags_and_a_loader_would_drop_them() {
-        #[derive(Debug, serde::Serialize, serde::Deserialize)]
-        #[serde(tag = "type", rename_all = "snake_case")]
-        enum NaiveConversationItem {
-            Discovery(ToolSearchItem),
-        }
-
-        let naive = NaiveConversationItem::Discovery(item(cx3_call()));
-        let json = serde_json::to_string(&naive).unwrap();
-        assert_eq!(
-            json.matches("\"type\":").count(),
-            2,
-            "the newtype form flattens `raw` beside the injected tag: {json}"
-        );
-
-        let as_value: Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            as_value["type"],
-            json!("tool_search_call"),
-            "a duplicate key collapses to the LAST occurrence, so the IR tag is gone"
-        );
-        let reloaded: Result<NaiveConversationItem, _> = serde_json::from_value(as_value.clone());
-        assert!(
-            reloaded.is_err(),
-            "and the collapsed line is not a known variant — the loader's path for it \
-             is `skip_line`, i.e. the pair loses a half in silence: {reloaded:?}"
-        );
+    fn discovery_envelope_nests_the_neutral_line_under_a_named_field() {
+        let row = serde_json::to_value(disc(cx3_call())).unwrap();
+        assert_eq!(row["type"], "discovery");
+        assert!(row["item"].as_str().unwrap().starts_with("tool-search-v1 "));
+        assert!(!row["item"].as_str().unwrap().contains("tool_search_call"));
     }
 
     /// The exact bytes `chat_history.jsonl` carries for one pair, as a checked-in
@@ -7070,13 +6743,9 @@ mod tests {
             .iter()
             .map(|item| serde_json::to_string(item).expect("a discovery row serialises"))
             .collect();
-        assert_eq!(
-            stored, STORED_PAIR_LINES,
-            "the spelling a `chat_history.jsonl` row carries is a contract with every \
-             file already on disk: a renamed tag or a re-wrapped payload makes the \
-             loader's `skip_line` drop a whole pair in silence (apex-waj.18 A-26)"
-        );
-        // And the literal is live, not decorative: it re-reads to the same items.
+        let legacy: Vec<ConversationItem> = STORED_PAIR_LINES.iter()
+            .map(|row| serde_json::from_str(row).unwrap()).collect();
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), serde_json::to_value(&items).unwrap());
         let reread: Vec<ConversationItem> = stored
             .iter()
             .map(|line| serde_json::from_str(line).expect("the checked-in literal parses"))
@@ -7111,8 +6780,8 @@ mod tests {
         assert_eq!(discovery.len(), 2, "both halves survive");
         assert_eq!(discovery[0].kind(), ToolSearchKind::Call);
         assert_eq!(discovery[1].kind(), ToolSearchKind::Output);
-        assert_eq!(discovery[0].raw(), &cx3_call());
-        assert_eq!(discovery[1].raw(), &paired_output_raw());
+        assert_eq!(discovery[0].query(), item(cx3_call()).query());
+        assert!(discovery[1].is_completed());
         assert_eq!(
             discovery[0].call_id(),
             discovery[1].call_id(),

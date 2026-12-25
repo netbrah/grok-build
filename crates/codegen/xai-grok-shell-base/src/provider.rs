@@ -164,6 +164,34 @@ impl ProviderConfig {
         )
     }
 
+    /// A private extension must be bound to this exact authenticated endpoint.
+    /// Public BYOK and the managed OpenAI proxy always use Standard.
+    pub fn admits_lite(&self, base_url: &str) -> bool {
+        self.quirks.sends_internal_lite_header
+            && self.profile == RouteProfile::XaiFirstParty
+            && self.deployment == Deployment::Direct
+            && self.auth_method != AuthMethod::Anonymous
+            && self.matches_endpoint(base_url)
+            && is_trusted_xai_https_url(base_url)
+            && !is_trusted_cli_chat_proxy_url(base_url)
+    }
+
+    pub fn admits_openai(&self, base_url: &str) -> bool {
+        self.matches_endpoint(base_url)
+            && match (self.profile, self.deployment) {
+                (RouteProfile::OpenAiProxy, Deployment::ManagedProxy) => {
+                    is_trusted_cli_chat_proxy_url(base_url)
+                }
+                (RouteProfile::OpenAiPublicApi, Deployment::Direct) => {
+                    self.endpoint.as_ref().is_some_and(|url| {
+                        url.scheme() == "https" && url.host_str() == Some("api.openai.com")
+                            && url.port().is_none()
+                    })
+                }
+                _ => self.admits_lite(base_url),
+            }
+    }
+
     pub fn matches_endpoint(&self, base_url: &str) -> bool {
         self.endpoint
             .as_ref()
@@ -185,7 +213,9 @@ impl ProviderConfig {
         };
         let name = name.to_ascii_lowercase();
         match name.as_str() {
-            "anthropic-beta" | "x-openai-internal-codex-responses-lite" => false,
+            "anthropic-beta" | "x-openai-internal-codex-responses-lite"
+            | "x-openai-subagent" | "x-codex-parent-thread-id"
+            | "x-codex-window-id" | "x-codex-turn-metadata" => false,
             "x-xai-token-auth" | "x-authenticateresponse" => {
                 self.quirks.sends_proxy_auth_headers
                     && self.auth_method == AuthMethod::SessionToken

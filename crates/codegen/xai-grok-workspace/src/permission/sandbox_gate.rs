@@ -25,7 +25,7 @@ use xai_grok_sandbox::command::{
     BackendName, CallId, SandboxMode, Violation, canonical_path, is_same_path,
 };
 use xai_grok_telemetry::events::SandboxSettlement;
-use xai_grok_tools::implementations::codex::apply_patch::{Hunk, parse_patch};
+use xai_grok_tools::implementations::codex::apply_patch::parse_patch;
 use xai_grok_tools::types::ToolInput;
 use xai_grok_tools::types::resources::resolve_model_path;
 use xai_grok_tools::types::tool::{ToolKind, ToolNamespace};
@@ -123,21 +123,25 @@ pub(crate) async fn refuse_mode_layer_write(
     session: &WorkspaceSession,
     tool_name: &str,
     args: &Value,
+    patch: Option<&xai_grok_tools::implementations::codex::apply_patch::PatchPlan>,
 ) -> Result<(), ToolError> {
     if sandbox.mode() != SandboxMode::Enforce {
         return Ok(());
     }
-    let args = match session.path_virtualization() {
-        Some(virt) => virt.rewrite_json_inbound(args.clone()),
-        None => args.clone(),
-    };
-    let Ok(input) = session.toolset().try_parse(tool_name, &args).await else {
-        return Ok(());
+    let paths = if let Some(plan) = patch {
+        plan.edits().map(|edit| edit.path.to_owned()).collect()
+    } else {
+        let args = match session.path_virtualization() {
+            Some(virt) => virt.rewrite_json_inbound(args.clone()),
+            None => args.clone(),
+        };
+        let input = session.toolset().try_parse(tool_name, &args).await?;
+        written_paths(&input, session.cwd())?
     };
     let layers = sandbox
         .mode_layers()
         .map(|layer| write_target(&layer).unwrap_or(layer));
-    let refused = written_paths(&input, session.cwd()).iter().any(|path| {
+    let refused = paths.iter().any(|path| {
         write_target(path)
             .is_none_or(|target| layers.iter().any(|layer| is_same_path(layer, &target)))
     });
@@ -150,28 +154,34 @@ pub(crate) async fn refuse_mode_layer_write(
     Ok(())
 }
 /// The files `input` writes, deletes or moves, resolved against `cwd` as its tool resolves them.
-fn written_paths(input: &ToolInput, cwd: &Path) -> Vec<PathBuf> {
+fn written_paths(input: &ToolInput, cwd: &Path) -> Result<Vec<PathBuf>, ToolError> {
     if let ToolInput::ApplyPatch(patch) = input {
-        let Ok(parsed) = parse_patch(&patch.patch) else {
-            return Vec::new();
-        };
-        return parsed
-            .hunks
-            .iter()
-            .flat_map(|hunk| match hunk {
-                Hunk::AddFile { path, .. } | Hunk::DeleteFile { path } => vec![path],
-                Hunk::UpdateFile {
-                    path, move_path, ..
-                } => std::iter::once(path).chain(move_path).collect(),
-            })
-            .map(|path| cwd.join(path))
-            .collect();
+        let parsed = parse_patch(&patch.patch)
+            .map_err(|err| ToolError::invalid_arguments(err.to_string()))?;
+        return Ok(parsed.paths().map(|path| cwd.join(path)).collect());
     }
-    match AccessKind::from(input) {
+    Ok(match AccessKind::from(input) {
         AccessKind::Edit(path) => vec![resolve_model_path(cwd, None, &path)],
         _ => Vec::new(),
-    }
+    })
 }
+#[test]
+fn apply_patch_sandbox_rejects_invalid_input_and_checks_both_move_paths() {
+    use xai_grok_tools::implementations::codex::apply_patch::ApplyPatchInput;
+    let input = |body: &str| {
+        ToolInput::ApplyPatch(ApplyPatchInput {
+            patch: format!("*** Begin Patch\n{body}\n*** End Patch"),
+        })
+    };
+    let cwd = Path::new("root");
+    assert!(written_paths(&input("*** Add File: x"), cwd).is_err());
+    let patch = input("*** Update File: a\n*** Move to: b\n-old\n+new");
+    assert_eq!(
+        written_paths(&patch, cwd).unwrap(),
+        [cwd.join("a"), cwd.join("b")]
+    );
+}
+
 /// Where a write to `path` lands: every link followed, a missing leaf included, in the floor's
 /// spelling; `None` when that cannot be told.
 fn write_target(path: &Path) -> Option<PathBuf> {

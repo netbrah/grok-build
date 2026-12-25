@@ -4,6 +4,7 @@
 //! Each backend owns its own wire conversion in a sibling module.
 
 mod chat_completions;
+pub mod deferred;
 mod gemini;
 mod messages;
 pub mod local_tool_search_guard;
@@ -76,7 +77,10 @@ pub fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
 
 /// A provider that validates `function.arguments` rejects the whole request, so one malformed call from an earlier turn breaks every turn after it.
 /// The matching `tool_result` keeps the original text, so the model can recover.
-fn sanitize_tool_arguments(id: &str, name: &str, arguments: Arc<str>) -> Arc<str> {
+fn sanitize_tool_arguments(kind: crate::ToolCallKind, id: &str, name: &str, arguments: Arc<str>) -> Arc<str> {
+    if kind != crate::ToolCallKind::Function {
+        return arguments;
+    }
     // `IgnoredAny` avoids building a DOM on a path that runs for every call.
     if serde_json::from_str::<serde::de::IgnoredAny>(&arguments).is_err() {
         tracing::warn!(
@@ -310,36 +314,8 @@ pub enum ConversationItem {
     /// XW-ENC-AFFINITY-1 mint provenance) so no field is dropped on the
     /// way through and the mint tag round-trips with the storage form.
     Reasoning(ReasoningItemStore),
-    /// One native tool-discovery item (`tool_search_call` or
-    /// `tool_search_output`), held verbatim (apex-waj.1, variant per apex-waj.18).
-    ///
-    /// WHY A VARIANT AND NOT A FIELD (ruling:
-    /// `plans/harness/hosted-tool-search/ratchet-capture/RULING-apex-waj-18-ir-shape.md`):
-    /// the provider reads `tool_search_output` back out of the conversation history
-    /// and reconstructs the loaded tool set SERVER-side (A-26, measured in
-    /// `ratchet-capture/captures/2026-09-25-ratchet-live/wire2-live3/req-004.json`:
-    /// 12 tools sent, 14 echoed, and the two extras appear ONLY inside that item).
-    /// A payload that can ride along silently inside another item can therefore be
-    /// dropped silently, and the corruption is invisible on our side — the provider
-    /// simply behaves as though different tools exist. A variant forces every
-    /// consumer to decide; an `Option<ToolDiscovery>` field does not.
-    ///
-    /// A-26 is binding on every arm that sees this variant: NEVER strip or drop a
-    /// discovery item on any path (persist, compact, project, switch, encode,
-    /// render). An arm that discards one must be a deliberate, commented, tested
-    /// decision.
-    ///
-    /// SHAPE: `item` is a NAMED FIELD, not a newtype payload. This enum is
-    /// internally tagged on `type`, and [`tool_search::ToolSearchItem`] serialises
-    /// its provider bytes verbatim — bytes that already carry `type`. A flattened
-    /// newtype would therefore emit two `type` keys, and a reader that has parsed
-    /// the line into a `Value` keeps only the LAST one (the provider's tag), so the
-    /// row no longer names a known variant and `chat_history.jsonl`'s `skip_line`
-    /// loses that half of the pair with nothing but a warning. Pinned by
-    /// `tool_search::tests::a_newtype_discovery_variant_would_emit_two_type_tags_and_a_loader_would_drop_them`.
-    ///
-    /// The bytes are handles, not content (wire invariant 6): the ids (`tsc_*`,
-    /// `tso_*`) and the `call_id` join key are copied, never rewritten.
+    /// Ordered discovery half, stored as an escaped neutral tool-search-v1 record.
+    /// The nested item also reads legacy provider envelopes for replay and migration.
     Discovery { item: tool_search::ToolSearchItem },
 }
 
@@ -371,6 +347,10 @@ pub enum SyntheticReason {
     CompactionMeta,
     /// Runtime-injected `<system-reminder>` message.
     SystemReminder,
+    /// A process-local mint. Dormant transcripts and imported metadata can
+    /// only deserialize the ordinary, unprivileged SystemReminder variant.
+    #[serde(rename(serialize = "system_reminder"), skip_deserializing)]
+    HarnessReminder,
     /// Continue reminder after a salvaged Length truncation.
     /// Distinct from [`Self::SystemReminder`] so report assembly joins segments around exactly this reminder and no other.
     LengthContinue,
@@ -429,6 +409,8 @@ pub enum SyntheticReason {
     Unknown,
 }
 
+pub const INTERNAL_REMINDER_PREFIX: &str = "grok-internal-reminder-";
+
 impl SyntheticReason {
     /// Serde default for `SystemItem.synthetic_reason`; `#[serde(default = "...")]` takes a function path, not a variant.
     pub fn primary() -> Self {
@@ -463,6 +445,7 @@ impl SyntheticReason {
             | Self::SessionPrefix
             | Self::CompactionMeta
             | Self::SystemReminder
+            | Self::HarnessReminder
             | Self::LengthContinue
             | Self::ProjectInstructions
             | Self::AutoContinue
@@ -1067,6 +1050,27 @@ pub struct ToolCall {
     pub arguments: Arc<str>,
 }
 
+impl ToolCall {
+    /// Custom input is never JSON-repaired. Convert a raw V4A import once at
+    /// the function boundary. New accepted calls already carry this envelope.
+    fn function_arguments(&self, replay: Option<&ReplayMetadata>, ordinal: usize) -> Arc<str> {
+        let raw_patch = self.name == "apply_patch"
+            && self.namespace.as_deref().is_none_or(|ns| ns == "functions")
+            && self.arguments.trim_start().starts_with("*** Begin Patch");
+        let kind = if raw_patch || replay.is_some_and(|meta| meta.custom_calls.contains(&ordinal)) {
+            crate::ToolCallKind::Custom
+        } else {
+            crate::ToolCallKind::Function
+        };
+        let arguments = sanitize_tool_arguments(kind, &self.id, &self.name, self.arguments.clone());
+        if raw_patch {
+            serde_json::json!({"patch": arguments.as_ref()}).to_string().into()
+        } else {
+            arguments
+        }
+    }
+}
+
 /// How a tool is exposed to the model on the Responses wire.
 /// `Immediate` (default) = declared in `tools[]` today; `Deferred` =
 /// discoverable only via native `tool_search` (S3a) / `tool_reference` (S3b).
@@ -1232,6 +1236,12 @@ impl LengthPolicy {
 pub struct ConversationRequest {
     /// Clones of a compiled prefix share a generation until the prefix changes.
     pub prefix_generation: Option<Arc<()>>,
+    pub deferred_seeds: Vec<ToolSpec>,
+    pub deferred_projection: Option<deferred::DeferredProjection>,
+    pub developer_reminders: bool,
+    pub service_tier: Option<rs::ServiceTierResponses>,
+    pub verbosity: Option<rs::Verbosity>,
+    pub prompt_cache_retention: Option<rs::PromptCacheRetention>,
     pub prefix_purpose: Option<PrefixPurpose>,
     /// The conversation items (messages)
     pub items: Vec<ConversationItem>,
@@ -2250,6 +2260,15 @@ impl ConversationItem {
         })
     }
 
+    /// Only call for first-party instructions without interpolated external content.
+    pub fn harness_reminder(content: impl Into<String>) -> Self {
+        let mut item = Self::system_reminder(content);
+        if let Self::User(user) = &mut item {
+            user.synthetic_reason = SyntheticReason::HarnessReminder;
+        }
+        item
+    }
+
     /// The synthetic continue reminder, tagged [`SyntheticReason::LengthContinue`].
     pub fn length_continue_reminder(content: impl Into<String>) -> Self {
         Self::User(UserItem {
@@ -3031,23 +3050,13 @@ impl ConversationRequest {
                     // conversation variant — the outer `match item` names all seven.
                     _ => None,
                 },
-                // Native tool-discovery replay (apex-waj.21; U17-adjudicated form).
-                // The flattened typed item is a bounded placeholder. The Codex arm
-                // splices [`tool_search::ToolSearchItem::responses_replay_value`],
-                // not `raw()`: storage keeps response-only keys such as
-                // `created_by`, and the wire must not. `Other` and `Xai` splice
-                // nothing.
                 ConversationItem::Discovery { item: discovery } => match dialect {
-                    // U17 (coordinator ruling, ADJUDICATION round 3, 2026-10-01T19:55Z; bead apex-lkqs 2026-10-01T21:05Z): the
-                    // splice as written (`Some(discovery.raw().clone())`) is REFUSED
-                    // for this arm — it put provider-minted `tsc_`/`tso_` bytes on
-                    // the row class this arm serves (the Strict family / `model_family
-                    // ∉ {codex, xai}`), and the only banked pair (`wire2-live3/req-004.json`)
-                    // is a Codex-dialect request: its headers (`originator: codex_exec`,
-                    // `x-codex-beta-features`) prove the Codex arm, not this one.
-                    // Fail-closed until a per-row-class replay decision lands. The gate
-                    // row pinned to `gemini-3.8-flash` is CONDITIONAL on that row
-                    // declaring `supports_search_tool` (an unowned config change, N2).
+                    ResponsesReplayDialect::Other
+                        if matches!(self.deferred_projection, Some(deferred::DeferredProjection::Responses))
+                            && matches!(discovery.kind(), tool_search::ToolSearchKind::Call | tool_search::ToolSearchKind::Output) =>
+                    {
+                        Some(discovery.responses_replay_value())
+                    }
                     ResponsesReplayDialect::Other => None,
                     // Donor parity: codex replays its own Responses pairs on this wire
                     // (`fixtures/codex/CX1-toolsearch-mcp-dryrun/next-turn.json`
@@ -3088,6 +3097,18 @@ impl ConversationRequest {
                     // per row class is what would change this arm (invariant C4).
                     ResponsesReplayDialect::Xai => None,
                 },
+                ConversationItem::User(user)
+                    if self.developer_reminders && user.synthetic_reason == SyntheticReason::HarnessReminder =>
+                {
+                    match user.content.as_slice() {
+                        [ContentPart::Text { text }] => {
+                            let id = format!("{INTERNAL_REMINDER_PREFIX}{input_item_index}");
+                            Some(serde_json::json!({"type":"message", "id":id, "role":"developer",
+                                "content":[{"type":"input_text","text":text.as_ref()}]}))
+                        }
+                        _ => None,
+                    }
+                }
                 // Every other item type is fully modelled by the typed encoder, so
                 // there is nothing to splice.
                 ConversationItem::System(_)

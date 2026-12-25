@@ -790,7 +790,7 @@ async fn sample_primary(session: &NativeHistorySession, domain: &NativeReplayDom
                         .expect("primary bound build");
                     request.x_grok_turn_idx = Some(actor.current_turn_number.get().to_string());
                     if selected {
-                        request = actor
+                        (request, _) = actor
                             .finalize_native_history_primary(request, &mut binding)
                             .await
                             .unwrap_or_else(|error| panic!("finalize: {}", error.message));

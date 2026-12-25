@@ -170,9 +170,29 @@ pub struct SubagentAttribution {
     pub subagent_description: String,
 }
 
+/// Ordered file operations shown on both ACP and hub approval transports.
+pub fn patch_preview(
+    plan: &xai_grok_tools::implementations::codex::apply_patch::PatchPlan,
+) -> (Vec<acp::ToolCallLocation>, Vec<acp::ToolCallContent>) {
+    plan.edits()
+        .map(|edit| {
+            let path = edit.path.to_owned();
+            let diff = acp::Diff::new(path.clone(), edit.after.unwrap_or_default().to_owned())
+                .old_text(edit.before.map(str::to_owned));
+            (
+                acp::ToolCallLocation::new(path),
+                acp::ToolCallContent::from(diff),
+            )
+        })
+        .unzip()
+}
+
 #[derive(Debug, Clone)]
 pub struct PermissionRequest {
     pub access: AccessKind,
+    /// Additional paths from the checked patch plan. Display content is never
+    /// interpreted as authority.
+    pub patch_accesses: Vec<AccessKind>,
     pub tool_call_update: acp::ToolCallUpdate,
     pub path_context: Option<RequestPathContext>,
     pub session_id: Option<String>,
@@ -190,6 +210,7 @@ impl PermissionRequest {
     pub fn new(access: AccessKind, tool_call_update: acp::ToolCallUpdate) -> Self {
         Self {
             access,
+            patch_accesses: Vec::new(),
             tool_call_update,
             path_context: None,
             session_id: None,

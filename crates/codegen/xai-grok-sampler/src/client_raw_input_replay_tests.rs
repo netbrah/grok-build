@@ -72,29 +72,22 @@ fn native_output() -> Value {
     })
 }
 
-fn native_call_wire() -> Value {
+// A loopback endpoint has no admitted native search and this request has
+// no registry. Replay the real pair as a portable call with no stale schema.
+fn portable_call_wire() -> Value {
     json!({
-        "type": "tool_search_call",
-        "id": "tsc_5nnr_opaque_call",
+        "type": "function_call",
         "call_id": "call_5nnr_native",
-        "execution": "client",
-        "status": "completed",
-        "arguments": {"query": "ordinary and native must coexist", "limit": 3}
+        "name": "search_tool",
+        "arguments": r#"{"query":"ordinary and native must coexist","limit":3}"#
     })
 }
 
-fn native_output_wire() -> Value {
+fn portable_output_wire() -> Value {
     json!({
-        "type": "tool_search_output",
-        "id": "tso_5nnr_opaque_output",
+        "type": "function_call_output",
         "call_id": "call_5nnr_native",
-        "execution": "client",
-        "status": "completed",
-        "tools": [{
-            "type": "function",
-            "name": "shipping__lookup_eta",
-            "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}}
-        }]
+        "output": "No matching tools."
     })
 }
 
@@ -120,14 +113,14 @@ fn mixed_items() -> Vec<ConversationItem> {
 
 fn mixed_wire() -> Vec<Value> {
     vec![
-        native_call_wire(),
+        portable_call_wire(),
         json!({
             "type": "function_call",
             "call_id": ORDINARY_ID,
             "name": "read_file",
             "arguments": ORDINARY_ARGUMENTS
         }),
-        native_output_wire(),
+        portable_output_wire(),
         json!({
             "type": "function_call_output",
             "call_id": ORDINARY_ID,
@@ -171,6 +164,11 @@ async fn capture_conversation(
 ) -> Value {
     let (mut client, body_rx, server) = spawn_capture_client(streaming).await;
     client.defaults.model_family = Some("codex".into());
+    // Simulate one binding even though each one-shot server has a new port.
+    // Cross-origin reset is exercised by the xAI and strict cases below.
+    if let Some(a) = anchor.as_mut() {
+        a.binding = Some((CONVERSATION_ID.into(), client.replay_affinity(&request)));
+    }
     if streaming {
         let (mut stream, ..) = client
             .conversation_stream_responses(request, anchor)
@@ -223,17 +221,15 @@ async fn assert_anchored_mixed_builder(streaming: bool) {
         &mut anchor,
     )
     .await;
-    assert_eq!(
-        anchor,
-        Some(first_anchor),
-        "the actual unchanged prefix pins the same policy anchor"
-    );
+    let second_anchor = anchor.unwrap();
+    assert_eq!(second_anchor.position, first_anchor.position);
+    assert_eq!(second_anchor.prefix_sha, first_anchor.prefix_sha);
     let mut expected = first_expected;
     expected.extend(mixed_wire());
     assert_eq!(
         second["input"],
         json!(expected),
-        "complete mixed input must preserve prefix, pinned policy, both native values on the allow-list, ordinary call and ordinary result; streaming={streaming}"
+        "complete mixed input must preserve prefix, pinned policy, the portable search pair, ordinary call and ordinary result; streaming={streaming}"
     );
     assert_wire_drops_opaque_extension(&second);
     assert_storage_keeps_opaque_extension(&items);
@@ -384,23 +380,23 @@ async fn both_builders_restore_xai_native_carrier_without_changing_ordinary_item
         println!("apex-5nnr xai captured streaming={streaming} body={body}");
         let mut expected = prefix_wire();
         expected.push(json!({
-            "type": "message", "role": "developer", "content": [{
-                "type": "input_text",
-                "text": "<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"
-            }]
-        }));
-        expected.push(json!({
             "type": "x_search_call", "id": "xsc_5nnr", "call_id": "call_xai_5nnr",
             "name": "x_search", "status": "completed", "arguments": arguments,
             "action": {"type": "search", "query": "opaque xai query"}
         }));
         expected.extend([mixed_wire()[1].clone(), mixed_wire()[3].clone()]);
+        expected.push(json!({
+            "type": "message", "role": "developer", "content": [{
+                "type": "input_text",
+                "text": "<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"
+            }]
+        }));
         assert_eq!(body["input"], json!(expected));
         assert_eq!(
             &body["input"].as_array().unwrap()[..2],
             &first["input"].as_array().unwrap()[..2]
         );
-        assert_eq!(anchor.unwrap().position, 2);
+        assert_eq!(anchor.unwrap().position, 5, "a new route starts at the tail");
     }
 }
 
@@ -479,18 +475,18 @@ async fn both_builders_keep_native_content_raw_and_project_strict_reasoning_last
         let mut expected = prefix_wire();
         let mut normalized_policy = policy_wire();
         normalized_policy["content"][0]["type"] = json!("text");
-        expected.push(normalized_policy);
         expected.push(raw_message);
         let mut strict_reasoning = raw_reasoning;
         strict_reasoning.as_object_mut().unwrap().remove("id");
         strict_reasoning.as_object_mut().unwrap().remove("content");
         expected.push(strict_reasoning);
+        expected.push(normalized_policy);
         assert_eq!(
             body["input"],
             json!(expected),
             "normalization precedes raw restore; strict replay follows it"
         );
-        assert_eq!(anchor.unwrap().position, 2);
+        assert_eq!(anchor.unwrap().position, 4, "a new route starts at the tail");
     }
 }
 
@@ -594,12 +590,12 @@ fn rebasing_uses_actual_removals_and_insertion_on_both_sides() {
     );
     let original = json!({"input": [
         retained[0],
-        stale_policy("prefix <multi_agent_mode>old-one</multi_agent_mode>"),
+        stale_policy("<multi_agent_mode>proactive</multi_agent_mode>"),
         retained[1],
-        stale_policy("<multi_agent_mode>old-two</multi_agent_mode>"),
+        stale_policy("<multi_agent_mode>proactive</multi_agent_mode>"),
         retained[2],
         retained[3],
-        stale_policy("<multi_agent_mode>old-three</multi_agent_mode>"),
+        stale_policy("<multi_agent_mode>proactive</multi_agent_mode>"),
         retained[4]
     ]});
     let raw_values = [
@@ -675,7 +671,7 @@ fn duplicate_replacements_preserve_original_order_and_last_write_semantics() {
 fn invalid_original_targets_are_rejected_before_any_write() {
     let body = json!({"input": [
         {"type": "message", "role": "assistant", "content": "unrelated"},
-        stale_policy("<multi_agent_mode>remove-me</multi_agent_mode>")
+        stale_policy("<multi_agent_mode>proactive</multi_agent_mode>")
     ]});
     for index in [1, 2, usize::MAX] {
         let before = body.clone();
@@ -726,7 +722,7 @@ fn unexpected_provider_length_or_policy_shape_cannot_partially_overwrite() {
     zero_policies["input"][2] =
         json!({"type": "message", "role": "assistant", "content": "not a policy"});
     let mut multiple_policies = valid;
-    multiple_policies["input"][1] = stale_policy("<multi_agent_mode>extra</multi_agent_mode>");
+    multiple_policies["input"][1] = stale_policy("<multi_agent_mode>proactive</multi_agent_mode>");
     for mut body in [
         wrong_length,
         zero_policies,

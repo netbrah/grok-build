@@ -11,11 +11,59 @@ use std::time::Duration;
 use xai_grok_login::{AuthManager, AuthMode, GrokAuth, GrokComConfig};
 use xai_grok_test_support::{MockInferenceServer, MockModelEntry, ScriptedResponse};
 
-/// The token the mock server accepts and the refresher mints on success.
+/// The mock server and the simulated session each own a distinct test credential.
+const MOCK_SESSION: &str = "synthetic-refreshed-session";
 const FRESH_TOKEN: &str = "refreshed-test-token";
 
+/// Port zero is never a listening endpoint. Only the in-memory auth gate sees it.
+pub(super) fn mock_session_origin() -> String {
+    let mut origin = reqwest::Url::parse(crate::agent::config::XAI_API_BASE_URL_DEFAULT).unwrap();
+    origin.set_port(Some(0)).unwrap();
+    origin.to_string()
+}
+
+/// Bind both direct clients and the turn sampler to the fixture before either
+/// can construct an HTTP client. Discard all original credentials and headers.
+pub(super) fn loopback_config(
+    server: &str,
+    mut cfg: xai_grok_sampler::SamplerConfig,
+) -> xai_grok_sampler::SamplerConfig {
+    if cfg.base_url == mock_session_origin() {
+        let resolver = cfg.bearer_resolver.take().expect("session resolver");
+        assert!(resolver.is_session_token());
+        cfg = xai_grok_sampler::SamplerConfig {
+            base_url: server.to_owned(),
+            model: cfg.model,
+            api_backend: cfg.api_backend,
+            context_window: cfg.context_window,
+            max_retries: cfg.max_retries,
+            idle_timeout_secs: cfg.idle_timeout_secs,
+            bearer_resolver: Some(Arc::new(MockServerKey(resolver))),
+            ..Default::default()
+        };
+    }
+    let url = reqwest::Url::parse(&cfg.base_url).expect("mock endpoint");
+    assert_eq!(url.host_str(), Some("127.0.0.1"));
+    cfg
+}
+
+fn compact_requests(server: &MockInferenceServer) -> usize {
+    let prompt = crate::session::helpers::session_compact::build_compaction_prompt(None, false);
+    let text = serde_json::to_string(&prompt).unwrap();
+    server
+        .requests()
+        .into_iter()
+        .filter(|r| {
+            r.path.contains("/responses")
+                && r.body
+                    .as_ref()
+                    .is_some_and(|b| b.to_string().contains(&text))
+        })
+        .count()
+}
+
 /// With `fail_pre_request`, mimics the post-wake sequence: `PreRequest` refreshes fail (the send
-/// goes out fail-closed) while 401 recovery mints [`FRESH_TOKEN`] for `mint_ttl` — a TTL inside
+/// goes out fail-closed) while 401 recovery mints [`MOCK_SESSION`] for `mint_ttl` — a TTL inside
 /// the pre-request buffer (< 5 min) stays wire-valid yet keeps later prepares observable in `calls`.
 struct WakeGapRefresher {
     calls: Arc<AtomicU32>,
@@ -36,7 +84,7 @@ impl xai_grok_login::refresh::TokenRefresher for WakeGapRefresher {
             };
         }
         xai_grok_login::refresh::RefreshOutcome::success(GrokAuth {
-            key: FRESH_TOKEN.to_string(),
+            key: MOCK_SESSION.to_string(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt-new".into()),
             expires_at: Some(chrono::Utc::now() + self.mint_ttl),
@@ -175,8 +223,28 @@ struct ActorShape {
     park_disabled: bool,
 }
 
-/// Actor wired for session-token auth against the mock server: a real sampler, the `cached_token` method, and the supplied auth manager.
-/// `NotByok` model facts keep the session-token gate active against the loopback URL.
+/// Run the session's actual refresh hooks. The loopback server receives only
+/// its own fixture key, never a credential supplied by the session.
+#[derive(Debug)]
+struct MockServerKey(xai_grok_sampler::SharedBearerResolver);
+
+impl xai_grok_sampler::BearerResolver for MockServerKey {
+    fn current_bearer(&self) -> Option<String> {
+        match self.0.current_bearer().as_deref() {
+            None => None,
+            Some(MOCK_SESSION) => Some(FRESH_TOKEN.to_owned()),
+            Some(_) => panic!("unexpected credential in mock session"),
+        }
+    }
+
+    fn prepare_for_send(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.0.prepare_for_send()
+    }
+}
+
+/// Use an eligible logical session origin and a separate loopback transport.
 async fn session_token_actor(
     server: &MockInferenceServer,
     auth_manager: Arc<AuthManager>,
@@ -208,6 +276,7 @@ async fn session_token_actor(
     drain_persistence(persistence_rx);
 
     let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
+    actor.switches.mock_session_server = Some(server.url());
     actor.sampler_handle = sampler_handle;
     actor.auth_manager = Some(auth_manager);
     actor.auth_method_id = test_auth_method_id("cached_token");
@@ -230,7 +299,7 @@ async fn session_token_actor(
         .get_sampling_config()
         .await
         .expect("test actor has sampling config");
-    cfg.base_url = server.url();
+    cfg.base_url = mock_session_origin();
     cfg.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
     cfg.model = "test".to_string();
     actor.chat_state_handle.update_sampling_config(cfg);
@@ -239,7 +308,7 @@ async fn session_token_actor(
     creds.auth_type = xai_chat_state::AuthType::SessionToken;
     actor.chat_state_handle.update_credentials(creds);
 
-    // Definite NotByok: the session-token gate must stay active against the loopback mock URL (an `Unknown` would demand a first-party host)
+    // Session-token fixture with no BYOK override.
     actor
         .model_auth_memo
         .replace(Some(crate::session::acp_session::ModelAuthMemo {
@@ -592,7 +661,7 @@ async fn deferred_recovery_credential_less_401_parks_and_survives() {
             tokio::task::spawn_local(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 waker.hot_swap(GrokAuth {
-                    key: FRESH_TOKEN.to_string(),
+                    key: MOCK_SESSION.to_string(),
                     auth_mode: AuthMode::Oidc,
                     refresh_token: Some("rt-new".into()),
                     expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
@@ -753,7 +822,7 @@ async fn api_5xx_during_park_does_not_unpark_or_redispatch() {
             tokio::task::spawn_local(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 waker.hot_swap(GrokAuth {
-                    key: FRESH_TOKEN.to_string(),
+                    key: MOCK_SESSION.to_string(),
                     auth_mode: AuthMode::Oidc,
                     refresh_token: Some("rt-new".into()),
                     expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
@@ -915,7 +984,7 @@ async fn parked_turn_does_not_respawn_two_pass_prefire() {
             tokio::task::spawn_local(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 waker.hot_swap(GrokAuth {
-                    key: FRESH_TOKEN.to_string(),
+                    key: MOCK_SESSION.to_string(),
                     auth_mode: AuthMode::Oidc,
                     refresh_token: Some("rt-new".into()),
                     expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
@@ -927,13 +996,7 @@ async fn parked_turn_does_not_respawn_two_pass_prefire() {
             let outcome = run_prompt_with_cap(&actor, "parked-prefire", 86_400).await;
             assert!(outcome.is_ok(), "parked turn must survive: {outcome:?}");
 
-            // Pass-1 sends: /responses requests without the foreground turn header.
-            let pass1_sends = server
-                .requests()
-                .into_iter()
-                .filter(|r| r.path.contains("/responses"))
-                .filter(|r| r.header("x-grok-turn-idx").is_none())
-                .count();
+            let pass1_sends = compact_requests(&server);
             assert_eq!(
                 pass1_sends, 1,
                 "parked cycles must not re-spawn prefire pass-1"
@@ -993,7 +1056,7 @@ async fn parked_turn_past_compact_threshold_does_not_auto_compact() {
             tokio::task::spawn_local(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 waker.hot_swap(GrokAuth {
-                    key: FRESH_TOKEN.to_string(),
+                    key: MOCK_SESSION.to_string(),
                     auth_mode: AuthMode::Oidc,
                     refresh_token: Some("rt-new".into()),
                     expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
@@ -1012,14 +1075,7 @@ async fn parked_turn_past_compact_threshold_does_not_auto_compact() {
                 terminal_failure(&updates).is_none(),
                 "a surviving turn must not report a terminal retryState"
             );
-            // Compact sends are the only /responses requests without the
-            // foreground turn header (two-pass prefire stays off here).
-            let compact_sends = server
-                .requests()
-                .into_iter()
-                .filter(|r| r.path.contains("/responses"))
-                .filter(|r| r.header("x-grok-turn-idx").is_none())
-                .count();
+            let compact_sends = compact_requests(&server);
             assert_eq!(
                 compact_sends, 0,
                 "parked iterations must not send a credential-less compact"
@@ -1028,7 +1084,7 @@ async fn parked_turn_past_compact_threshold_does_not_auto_compact() {
         .await;
 }
 
-/// Fails transiently until `recovers` flips, then mints [`FRESH_TOKEN`]; counts
+/// Fails transiently until `recovers` flips, then mints [`MOCK_SESSION`]; counts
 /// `ServerRejected` dispatches throughout.
 #[derive(Default)]
 struct DeferredThenRecovers {
@@ -1051,7 +1107,7 @@ impl xai_grok_login::refresh::TokenRefresher for DeferredThenRecovers {
             };
         }
         xai_grok_login::refresh::RefreshOutcome::success(GrokAuth {
-            key: FRESH_TOKEN.to_string(),
+            key: MOCK_SESSION.to_string(),
             auth_mode: AuthMode::Oidc,
             refresh_token: Some("rt-new".into()),
             expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
@@ -1087,7 +1143,7 @@ async fn parked_turn_authenticated_rejection_dispatches_and_exhausts_charged() {
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 recovers.store(true, Ordering::SeqCst);
                 waker.hot_swap(GrokAuth {
-                    key: FRESH_TOKEN.to_string(),
+                    key: MOCK_SESSION.to_string(),
                     auth_mode: AuthMode::Oidc,
                     refresh_token: Some("rt-new".into()),
                     expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
@@ -1376,6 +1432,7 @@ async fn recovered_provider_default_is_consumed() {
         .await
         .unwrap();
     a.config.max_retries = Some(0);
+    a.config.base_url = server_a.url();
     a.config
         .extra_headers
         .insert("x-u5-source".into(), "recovery-a".into());

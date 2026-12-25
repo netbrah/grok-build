@@ -15213,6 +15213,7 @@ dependencies = [
  "xai-grok-image",
  "xai-grok-otel",
  "xai-grok-permission-rules",
+ "xai-grok-sampling-types",
  "xai-grok-sandbox",
  "xai-grok-shell-base",
  "xai-grok-test-support",

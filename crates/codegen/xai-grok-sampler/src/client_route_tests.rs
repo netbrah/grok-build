@@ -101,14 +101,16 @@ fn extended_retention_only_on_managed_openai_with_cache_key() {
         "https://api.openai.com/v1",
         "https://example.openai.azure.com",
     ] {
-        let client = SamplingClient::new(SamplerConfig {
+        let mut client = SamplingClient::new(SamplerConfig {
             base_url: url.into(),
+            uses_session_token: url == PROD_CLI_CHAT_PROXY_BASE_URL,
             model_family: Some(ModelFamily::OpenAi),
             api_backend: ApiBackend::Responses,
             ..Default::default()
         })
         .unwrap();
         let managed = url == PROD_CLI_CHAT_PROXY_BASE_URL;
+        client.wire.supports_prompt_cache_options = true;
         assert_eq!(
             client
                 .apply_route_options(&mut serde_json::json!({}))

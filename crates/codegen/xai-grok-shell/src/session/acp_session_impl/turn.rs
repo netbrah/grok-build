@@ -21,6 +21,45 @@ const MAX_DISCOVERY_FOLLOWUPS_WITHOUT_PROGRESS: u32 = 4;
 /// constant cap the number of tool definitions the answer carries.
 pub(crate) const DISCOVERY_ANSWER_TOOL_CEILING: u64 = 8;
 
+/// A cancelled Messages exchange can leave an unanswered hosted search next
+/// to completed client calls. After a fresh user prompt it is history, never
+/// a tool load. Only the send copy is lowered. Live continuations, ambiguous
+/// IDs and orphan results still go through the local guard.
+pub(super) fn project_interrupted_messages_search(
+    items: &mut [ConversationItem],
+    previous_len: usize,
+) {
+    use xai_grok_sampling_types::conversation::{
+        lone_server_tool_use_indices, tool_search::ToolSearchKind,
+    };
+    let Some(last_user) = items
+        .iter()
+        .rposition(|row| matches!(row, ConversationItem::User(_)))
+    else {
+        return;
+    };
+    let mut counts = std::collections::HashMap::new();
+    for item in items.iter().filter_map(ConversationItem::discovery) {
+        if item.kind() == ToolSearchKind::ServerToolUse
+            && let Some(id) = item.call_id()
+        {
+            *counts.entry(id.to_owned()).or_insert(0usize) += 1;
+        }
+    }
+    if counts.is_empty() {
+        return;
+    }
+    for i in lone_server_tool_use_indices(items, false) {
+        if i < previous_len.min(last_user)
+            && let Some(row) = items.get_mut(i)
+            && let Some(item) = row.discovery()
+            && item.call_id().is_some_and(|id| counts.get(id) == Some(&1))
+        {
+            *row = ConversationItem::assistant(item.text_summary());
+        }
+    }
+}
+
 /// Catalog key executed for a stored call, applied before `execute_tool_calls`.
 /// A `mcp__<server>` namespace becomes `<server>__<tool>`; an empty one, or one equal to the name
 /// (a flat discovered tool, as in `resolve_function_call`), is none. An unknown namespace or a key
@@ -550,6 +589,9 @@ impl SessionActor {
         self: &Arc<Self>,
         request: TurnInputRequest,
     ) -> PromptTurnResult {
+        if request.prompt_id.starts_with(xai_grok_sampling_types::INTERNAL_REMINDER_PREFIX) {
+            return Err(acp::Error::invalid_params().data("reserved internal prompt ID"));
+        }
         let span = tracing::info_span!(
             "session.handle_prompt",
             session_id = %self.session_info.id.0,
@@ -2968,9 +3010,7 @@ impl SessionActor {
         let mut discovery_searches_without_progress: u32 = 0;
         let mut discovery_followups_without_progress: u32 = 0;
         let mut discovery_pause_reminded: bool = false;
-        // Committed provider outputs and harness answers share the same per-call guard.
-        let mut answered_discovery_call_ids: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let mut answered_searches = std::collections::HashSet::<String>::new();
         let mut length_salvage_streak = LengthSalvageStreak::default();
         let mut auth_retry_schedule = AuthRetrySchedule::new();
         let mut rate_limit_waits = self.rate_limit_wait_budget(
@@ -3188,7 +3228,7 @@ impl SessionActor {
                         "delay": self.long_reasoning_reminder.delay,
                     })),
                 );
-                self.push_system_reminder(crate::session::long_reasoning_reminder::REMINDER);
+                self.push_harness_reminder(crate::session::long_reasoning_reminder::REMINDER);
             }
             let backend_search_active = self.backend_search_active();
             tracing::debug!(
@@ -3268,7 +3308,8 @@ impl SessionActor {
                 .is_some_and(|cfg| cfg.supports_search_tool);
             let strip_names = super::switch_projection::messages_bridge_strip_names(
                 &backend,
-                supports_search_tool,
+                supports_search_tool && sampling_config.as_ref().is_some_and(|cfg|
+                    cfg.tool_search == xai_grok_sampling_types::ToolSearchMode::Server),
             );
             let effective_tools = if strip_names.is_empty() {
                 effective_tools
@@ -3367,7 +3408,7 @@ impl SessionActor {
                     build_request_ms = tracing::field::Empty,
                     item_count = tracing::field::Empty,
                 ));
-            let (request, mut binding, attempt_head) = self.chat_state_handle
+            let (request, mut binding, mut attempt_head) = self.chat_state_handle
                 .build_pinned_conversation(
                     &turn.snapshot,
                     retry_head.take(),
@@ -3473,38 +3514,6 @@ impl SessionActor {
                     native_requirement,
                 )
                 .map_err(crate::sampling::error::map_sampling_err_to_acp)?;
-                // After the identity check: an admitted Responses row declares
-                // its MCP tools deferred so tool_search can name a callable tool.
-                // Eligible Codex+Server rows emit typed `namespace` params instead,
-                // so never re-insert dropped MCP members there.
-                if binding.config.api_backend == xai_grok_sampling_types::ApiBackend::Responses
-                    && !binding.config.mcp_namespace_defer_eligible()
-                    && request
-                        .search_admission
-                        .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted)
-                {
-                    for spec in projection.responses_deferred_mcp_specs() {
-                        if request.tools.iter().any(|tool| tool.name == spec.name) {
-                            continue;
-                        }
-                        request.tools.push(spec);
-                    }
-                }
-            }
-            // Defense-in-depth post-projection strip: `effective_tools` was already
-            // stripped before the bound build, and this retain guarantees bridge
-            // projection cannot re-expose `search_tool`/`use_tool` on admitted Messages.
-            // Admitted Messages search is the vendor tool. The old registry
-            // bridge (search_tool / use_tool) stays off that offer so the
-            // model cannot answer a search by calling it.
-            if binding.config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
-                && request
-                    .search_admission
-                    .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted)
-            {
-                request
-                    .tools
-                    .retain(|tool| tool.name != "search_tool" && tool.name != "use_tool");
             }
             #[cfg(test)]
             super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| {
@@ -3523,6 +3532,11 @@ impl SessionActor {
                     projection::discovery_kind_belongs_on_target,
                     tool_search::{ToolSearchKind, unpaired_discovery_indices},
                 };
+                if backend == xai_grok_sampling_types::ApiBackend::Messages
+                    && request.tool_search == xai_grok_sampling_types::ToolSearchMode::Server
+                {
+                    project_interrupted_messages_search(&mut request.items, turn.snapshot.head.item_count);
+                }
                 // A foreign client search has no executor here. Preserve closed
                 // groups for normal lowering and leave live calls to the guard.
                 for index in unpaired_discovery_indices(&request.items) {
@@ -3612,7 +3626,12 @@ impl SessionActor {
                     }
                 }
                 match self.finalize_native_history_primary(request, &mut binding).await {
-                    Ok(finalized) => request = finalized,
+                    Ok((finalized, committed_head)) => {
+                        // The authenticated projection itself advances the
+                        // branch. A later append still invalidates this send.
+                        request = finalized;
+                        attempt_head = committed_head;
+                    }
                     Err(error)
                         if crate::sampling::error::error_code_from_data(&error)
                             == Some("native_history_stale_race")
@@ -3658,7 +3677,7 @@ impl SessionActor {
                 Vec::new()
             };
             if let Err(block) = xai_grok_sampling_types::conversation::local_tool_search_guard::local_tool_search_guard_with_live_pending(
-                &request,
+                &request.deferred_guard_view(),
                 binding.credentials.route.as_ref().is_none_or(|route| {
                     !route.provider.quirks.accepts_client_tool_search
                         || route.wire_capabilities.tool_search != xai_grok_sampling_types::ToolSearchMode::Client
@@ -3798,7 +3817,7 @@ impl SessionActor {
                 Ok((outcome, receipt)) => (Ok(outcome), receipt),
                 Err(error) => (Err(error), None),
             };
-            let (response, latency) = match model_sampler_outcome {
+            let (mut response, latency) = match model_sampler_outcome {
                 Ok(SamplerTurnOutcome::Response(r, latency)) => {
                     salvage.response_arrived();
                     (r, latency)
@@ -4164,7 +4183,8 @@ impl SessionActor {
                 stop_reason == Some(xai_grok_sampling_types::StopReason::ContentFilter);
             let turn_context_full =
                 stop_reason == Some(xai_grok_sampling_types::StopReason::ContextWindowExceeded);
-            if turn_refused || (turn_context_full && !response.tool_calls().is_empty()) {
+            if turn_refused || (turn_context_full && (!response.tool_calls().is_empty()
+                || response.discovery_items().next().is_some())) {
                 metrics_drop_guard.record_model_response(0);
                 self.turn_phases.commit_first_token();
                 self.turn_phases.commit_first_meaningful();
@@ -4227,6 +4247,43 @@ impl SessionActor {
                         CompletedStop::ContextWindowExceeded
                     },
                 });
+            }
+            if request.tool_search != xai_grok_sampling_types::ToolSearchMode::Server {
+                let visible = request.visible_deferred_tools();
+                for call in response.items.iter().filter_map(|row| match row {
+                    ConversationItem::Assistant(a) => Some(&a.tool_calls),
+                    _ => None,
+                }).flatten() {
+                    let mut name = execution_tool_name(call.namespace.as_deref(), &call.name);
+                    if name == "use_tool" && let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                        && let Some(target) = args.get("tool_name").and_then(serde_json::Value::as_str)
+                    {
+                        name = target.to_owned();
+                    }
+                    if request.tools.iter().any(|tool| tool.exposure == ToolExposure::Deferred
+                        && tool.deferred_name() == name)
+                        && !visible.contains(&name)
+                    {
+                        self.resolve_primary_native(
+                            primary_receipt,
+                            xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
+                        ).await;
+                        return Err(crate::sampling::error::local_error(
+                            "unloaded_tool", "A deferred tool was called before it was loaded.",
+                        ));
+                    }
+                }
+                request.normalize_client_search_calls(&mut response.items, attempt_head.item_count);
+                // A provider can redeliver an acknowledged call in a later
+                // sample of this turn. It must not spend a second search or
+                // leave a second, unpaired call in the transcript.
+                for row in &mut response.items {
+                    if row.discovery().is_some_and(|call| call.is_client_call()
+                        && call.call_id().is_some_and(|id| answered_searches.contains(id)))
+                    {
+                        *row = ConversationItem::assistant("[Repeated tool search]");
+                    }
+                }
             }
             let mut tool_calls = response.tool_calls().to_vec();
             let over_cap = self.media_gen_over_cap(&tool_calls);
@@ -4316,41 +4373,43 @@ impl SessionActor {
             };
             let usage_reported = response.usage.is_some();
             let response_item_count = response.items.len() as i64;
-            // Capture before response.items moves; seed the guard only after commitment.
-            use xai_grok_sampling_types::conversation::tool_search::ToolSearchKind;
-            let answered_in_response: std::collections::HashSet<String> = response
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    ConversationItem::Discovery { item } if item.is_client_output() => {
-                        item.call_id().map(str::to_string)
-                    }
-                    _ => None,
-                })
-                .collect();
-            let pending_discovery_calls: Vec<(ToolSearchKind, String, Option<String>, String, u64)> =
-                response
-                    .items
-                    .iter()
-                    .filter_map(|item| match item {
-                        ConversationItem::Discovery { item } if item.is_client_call() => {
-                            let call_id = item.call_id()?.to_string();
-                            if answered_in_response.contains(&call_id) {
-                                return None;
-                            }
-                            let query = item.query().unwrap_or("").to_string();
-                            let limit = item.limit().unwrap_or(DISCOVERY_ANSWER_TOOL_CEILING);
-                            Some((
-                                item.kind(),
-                                call_id,
-                                item.interactions_tool_name().map(str::to_string),
-                                query,
-                                limit,
-                            ))
-                        }
-                        _ => None,
-                    })
-                    .collect();
+            // Resolve the bounded, read-only search from this attempt's
+            // immutable registry. Commit calls and results together. No send
+            // or notification can expose the result before the actor replies.
+            if !tool_calls.is_empty() {
+                discovery_searches_without_progress = 0;
+                discovery_followups_without_progress = 0;
+                discovery_pause_reminded = false;
+            }
+            let mut search_answers = Vec::new();
+            let mut discovery_search_paused = false;
+            for call in response.discovery_items().filter(|item| item.is_client_call()) {
+                let Some(id) = call.call_id() else { continue };
+                let results = if discovery_searches_without_progress < MAX_DISCOVERY_SEARCHES_WITHOUT_PROGRESS {
+                    discovery_searches_without_progress += 1;
+                    let limit = call.limit().unwrap_or(DISCOVERY_ANSWER_TOOL_CEILING)
+                        .min(DISCOVERY_ANSWER_TOOL_CEILING) as usize;
+                    self.search_pinned_tools(&request.tools, call.query().unwrap_or_default(), limit)
+                } else {
+                    discovery_search_paused = true;
+                    Vec::new()
+                };
+                let answer = request.deferred_answer(
+                    call, results.iter().map(|tool| tool.tool_name.as_str()),
+                );
+                let retained = answer.tools().len();
+                let mut display = tool_search_answer_display(results.get(..retained).unwrap_or_default());
+                if retained < results.len() && let Some(fields) = display.as_object_mut() {
+                    fields.insert("tools_dropped".into(), (results.len() - retained).into());
+                }
+                search_answers.push((id.to_owned(), display, answer));
+            }
+            let answered_any = !search_answers.is_empty();
+            let mut search_closes = Vec::new();
+            for (id, display, answer) in search_answers {
+                response.items.push(ConversationItem::Discovery { item: answer });
+                search_closes.push((id, display));
+            }
             let record_response_span = xai_grok_telemetry::region::Region::from_span(
                 tracing::info_span!("turn.record_response", item_count = response_item_count),
             );
@@ -4383,87 +4442,9 @@ impl SessionActor {
                         ));
                 }
             }
-            if !tool_calls.is_empty() {
-                discovery_searches_without_progress = 0;
-                discovery_followups_without_progress = 0;
-                discovery_pause_reminded = false;
-            }
-            answered_discovery_call_ids.extend(answered_in_response);
-            // Pair committed client calls before Length retry or ordinary-tool dispatch.
-            let mut answered_any = false;
-            let mut discovery_search_paused = false;
-            for (kind, call_id, tool_name, query, limit) in &pending_discovery_calls {
-                if answered_discovery_call_ids.contains(call_id) {
-                    continue;
-                }
-                let results = if discovery_searches_without_progress
-                    < MAX_DISCOVERY_SEARCHES_WITHOUT_PROGRESS
-                {
-                    discovery_searches_without_progress += 1;
-                    let capped = (*limit).min(DISCOVERY_ANSWER_TOOL_CEILING) as usize;
-                    if recovery_policy == NativeMcpRecoveryPolicy::Responses {
-                        self.retry_native_mcp_auth(&mut turn_sampling.native_mcp_recovery)
-                            .await;
-                    }
-                    self.tool_search_results(query, capped)
-                } else {
-                    discovery_search_paused = true;
-                    Vec::new()
-                };
-                let tools: Vec<serde_json::Value> = results
-                    .iter()
-                    .map(|tool| {
-                        serde_json::json!({
-                            "type": "function",
-                            "name": tool.tool_name,
-                            "description": tool.description,
-                            "parameters": if tool.input_schema.is_object() {
-                                tool.input_schema.clone()
-                            } else {
-                                serde_json::json!({"type": "object"})
-                            },
-                        })
-                    })
-                    .collect();
-                let answer = match *kind {
-                    ToolSearchKind::InteractionsCall => {
-                        xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::interactions_answer(
-                            call_id,
-                            tool_name.as_deref().unwrap_or(
-                                xai_grok_sampling_types::conversation::INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
-                            ),
-                            tools,
-                        )
-                    }
-                    _ => {
-                        xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::client_answer(
-                            call_id,
-                            tools,
-                        )
-                    }
-                };
-                let result_count = answer.tools().len();
-                let tools_dropped = results.len() - result_count;
-                let (kept, _) = results.split_at(result_count);
-                let mut raw_output = tool_search_answer_display(kept);
-                if tools_dropped > 0 && let Some(fields) = raw_output.as_object_mut() {
-                    fields.insert("tools_dropped".into(), serde_json::json!(tools_dropped));
-                }
-                // Harness-authored definitions are not included in provider token usage.
-                self.chat_state_handle
-                    .push_unreported_model_output(ConversationItem::Discovery { item: answer });
-                answered_discovery_call_ids.insert(call_id.clone());
-                answered_any = true;
-                self.send_tool_search_close(call_id, acp::ToolCallStatus::Completed, raw_output)
-                    .await;
-                tracing::info!(
-                    prompt_id = %req_id,
-                    call_id = %call_id,
-                    result_count,
-                    tools_dropped,
-                    discovery_searches_without_progress,
-                    "tool_search answer arm: appended paired tool_search_output"
-                );
+            for (id, display) in search_closes {
+                answered_searches.insert(id.clone());
+                self.send_tool_search_close(&id, acp::ToolCallStatus::Completed, display).await;
             }
             if discovery_search_paused
                 && !discovery_pause_reminded
@@ -5624,7 +5605,7 @@ impl SessionActor {
         &self,
         mut request: ConversationRequest,
         binding: &mut xai_chat_state::RequestTransportBinding,
-    ) -> Result<ConversationRequest, acp::Error> {
+    ) -> Result<(ConversationRequest, xai_chat_state::TurnHead), acp::Error> {
         use xai_grok_sampling_types::conversation::native_search_history::*;
         use xai_grok_sampling_types::conversation::projection::{TargetRoute, model_boundary_class};
         let preparation = request.native_bound_preparation.clone().ok_or_else(|| {
@@ -5721,6 +5702,6 @@ impl SessionActor {
             ),
         );
         normalized.encoded = Some(encoded);
-        Ok(normalized)
+        Ok((normalized, completion.head))
     }
 }

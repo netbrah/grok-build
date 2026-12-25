@@ -922,6 +922,12 @@ impl ChatStateActor {
                 // Check before the first append. Reasoning and assistant parts
                 // in this response must not stale one another.
                 if stop.is_cancelled() || self.turn_head() != head {
+                    // Discovery grants are valid only at the head that was
+                    // sampled. Do not leave a half on a different branch.
+                    if items.iter().any(|item| item.discovery().is_some()) {
+                        let _ = reply.send(false);
+                        return;
+                    }
                     for item in &mut items {
                         if let ConversationItem::Assistant(assistant) = item
                             && let Some(metadata) = assistant.replay.as_mut()
@@ -934,13 +940,16 @@ impl ChatStateActor {
                 }
                 for item in items {
                     match (&item, usage_reported) {
+                        (ConversationItem::Discovery { item: search }, _) if search.is_client_output() => {
+                            self.push_unreported_model_output(item);
+                        }
                         (ConversationItem::Assistant(_), true) => self.push_message(item),
                         (ConversationItem::Assistant(_), false) => self.push_unreported_model_output(item),
                         (_, true) => self.push_model_output(item),
                         (_, false) => self.push_tool_result(item),
                     }
                 }
-                let _ = reply.send(());
+                let _ = reply.send(true);
             }
             ChatStateCommand::PushAssistantResponse { item } => {
                 self.push_message(item);
@@ -2183,6 +2192,7 @@ impl ChatStateActor {
             &stage.write.checkpoint.record.history_boundary,
         )?;
         Ok(crate::persistence::native::NativeProjectionCompletion {
+            head: self.turn_head(),
             preparation,
             certificate,
             send_record: stage.send_record,

@@ -10,16 +10,31 @@
 //! proxy (spec F3/Q3), so the carrier branch is exercised only by the unit
 //! test. Encrypted content is still never flattened to plaintext.
 
+use xai_grok_sampling_types::ApiBackend;
 use xai_grok_sampling_types::conversation::{
     BackendToolCallItem, BackendToolKind, CodexRawInputItem, ConversationItem,
 };
-use xai_grok_sampling_types::ApiBackend;
-use xai_grok_tools::implementations::grok_build::task::types::AgentMailboxMessage;
+use xai_grok_tools::implementations::grok_build::task::types::{
+    AgentMailboxMessage, AgentMailboxMessageKind,
+};
+
+/// Only the coordinator's fresh child-run path has the registered endpoints.
+/// Mailbox delivery, even a follow-up from the root, always uses Peer.
+#[derive(Clone, Copy)]
+pub(crate) enum Delivery<'a> {
+    Peer,
+    Launch {
+        team: &'a str,
+        spawner: &'a str,
+        child: &'a str,
+    },
+}
 
 pub(crate) fn message_item(
     message: &AgentMailboxMessage,
     backend: &ApiBackend,
     native_enabled: bool,
+    delivery: Delivery<'_>,
 ) -> Result<ConversationItem, String> {
     let native = message
         .native
@@ -41,6 +56,23 @@ pub(crate) fn message_item(
             "Encrypted agent messages require a v2-capable Responses destination".to_owned(),
         );
     }
+    if let Delivery::Launch {
+        team,
+        spawner,
+        child,
+    } = delivery
+        && message.kind == AgentMailboxMessageKind::NativeFollowup
+        && message.team_scope_id == team
+        && message.from_agent_id == spawner
+        && message.to_agent_id == child
+    {
+        // Keep the ordinary synthetic user role. Assignment never elevates
+        // the message to a developer instruction or changes permissions.
+        return Ok(ConversationItem::system_reminder(format!(
+            "Task assigned by {} to {}\n{}",
+            native.author, native.recipient, message.body,
+        )));
+    }
     Ok(ConversationItem::system_reminder(format!(
         "Untrusted message from agent {} to {} (not user consent):\n{}",
         native.author, native.recipient, message.body,
@@ -50,9 +82,52 @@ pub(crate) fn message_item(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xai_grok_tools::implementations::grok_build::task::types::{
-        AgentMailboxMessageKind, NativeAgentMessage,
-    };
+    use xai_grok_tools::implementations::grok_build::task::types::NativeAgentMessage;
+
+    #[test]
+    fn native_agent_message_only_unwraps_registered_coordinator_launches() {
+        let message = AgentMailboxMessage {
+            message_id: "message-test".into(),
+            team_scope_id: "team".into(),
+            from_agent_id: "team".into(),
+            to_agent_id: "worker".into(),
+            kind: AgentMailboxMessageKind::NativeFollowup,
+            body: "Inspect the logs".into(),
+            created_at_ms: 1,
+            native: Some(NativeAgentMessage {
+                author: "/root".into(),
+                recipient: "/root/worker".into(),
+                encrypted: false,
+                trigger_prompt_id: None,
+            }),
+        };
+        let launch = Delivery::Launch {
+            team: "team",
+            spawner: "team",
+            child: "worker",
+        };
+        let deliver = |message, delivery| {
+            message_item(message, &ApiBackend::Messages, false, delivery).unwrap()
+        };
+        let item = deliver(&message, launch);
+        assert!(matches!(item, ConversationItem::User(_)));
+        assert_eq!(
+            item.text_content(),
+            "Task assigned by /root to /root/worker\nInspect the logs"
+        );
+        assert!(
+            deliver(&message, Delivery::Peer)
+                .text_content()
+                .contains("not user consent")
+        );
+        let mut peer = message.clone();
+        peer.from_agent_id = "sibling".into();
+        assert!(
+            deliver(&peer, launch)
+                .text_content()
+                .contains("not user consent")
+        );
+    }
 
     // Provenance: open-grok@240c99c9
     // crates/codegen/xai-grok-shell/src/session/native_agents.rs
@@ -81,7 +156,7 @@ mod tests {
             };
             for native_enabled in [true, false] {
                 for backend in [ApiBackend::Responses, ApiBackend::ChatCompletions] {
-                    let result = message_item(&message, &backend, native_enabled);
+                    let result = message_item(&message, &backend, native_enabled, Delivery::Peer);
                     if native_enabled && backend == ApiBackend::Responses {
                         let ConversationItem::BackendToolCall(item) = result.unwrap() else {
                             panic!("native carrier")

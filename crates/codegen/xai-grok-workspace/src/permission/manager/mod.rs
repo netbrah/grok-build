@@ -700,6 +700,7 @@ pub fn spawn_permission_manager_with_pin(
                     request:
                         PermissionRequest {
                             access,
+                            patch_accesses,
                             tool_call_update,
                             path_context,
                             session_id: request_session_id,
@@ -921,20 +922,47 @@ pub fn spawn_permission_manager_with_pin(
 
                     let recovered_classification = effective_auto_mode
                         && requires_recovered_classification(bash_evaluation.as_ref());
-                    let protected_edit = protected_target(
+                    let mut protected_edit = protected_target(
                         &access,
                         bash_evaluation.as_ref(),
                         cwd.as_path(),
                         path_context.as_ref(),
                     );
 
-                    let preflight = GatePreflight::evaluate(
+                    let mut preflight = GatePreflight::evaluate(
                         compiled_policy.as_ref(),
                         &access,
                         request_cwd,
                         effective_auto_mode,
                     );
-                    let policy_decision = preflight.policy_decision();
+                    // The enclosing tool permission cannot override a deny or
+                    // confirmation requirement on any file in a patch.
+                    for edit in &patch_accesses {
+                        protected_edit = protected_edit.or_else(|| {
+                            protected_target(edit, None, cwd.as_path(), path_context.as_ref())
+                        });
+                        let gate = GatePreflight::evaluate(
+                            compiled_policy.as_ref(),
+                            edit,
+                            request_cwd,
+                            effective_auto_mode,
+                        );
+                        if matches!(preflight.policy_decision(), Some(Decision::Reject(_))) {
+                            break;
+                        }
+                        if matches!(gate.policy_decision(), Some(Decision::Reject(_)))
+                            || gate.shell_forced_prompt()
+                            || (gate.policy_forced_prompt() && !preflight.shell_forced_prompt())
+                        {
+                            preflight = gate;
+                        }
+                    }
+                    let policy_decision =
+                        if !patch_accesses.is_empty() && state.edit_policy == EditPolicy::Reject {
+                            Some(Decision::Reject("edits prohibited".into()))
+                        } else {
+                            preflight.policy_decision()
+                        };
                     let policy_forced_prompt = preflight.policy_forced_prompt();
                     let shell_forced_prompt = preflight.shell_forced_prompt();
                     let explicit_prompt = require_prompt || hook_ask.is_some();
@@ -2041,6 +2069,48 @@ mod tests {
                     1,
                     "child protected target prompts; ordinary displayed child path stays auto"
                 );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn apply_patch_permission_checks_every_path_before_bypass() {
+        use crate::permission::types::{
+            PatternMode, PermissionConfig, PermissionRule, RuleAction, ToolFilter,
+        };
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let tmp = tempfile::tempdir().unwrap();
+                let cwd = AbsPathBuf::new(tmp.path().to_path_buf()).unwrap();
+                let config = PermissionConfig::new(vec![PermissionRule {
+                    action: RuleAction::Deny,
+                    tool: ToolFilter::Edit,
+                    pattern: Some("protected/**".into()),
+                    pattern_mode: PatternMode::Glob,
+                }]);
+                let (manager, _events) = test_manager_with_config(&cwd, config, true);
+                for targets in [["allowed", "protected/file"], ["protected/file", "allowed"]] {
+                    let request = PermissionRequest {
+                        patch_accesses: targets
+                            .into_iter()
+                            .map(|name| {
+                                AccessKind::Edit(
+                                    tmp.path().join(name).to_string_lossy().into_owned(),
+                                )
+                            })
+                            .collect(),
+                        ..PermissionRequest::new(
+                            AccessKind::Tool("apply_patch".into()),
+                            tool_call(),
+                        )
+                    };
+                    let resolution = manager.request(request).await;
+                    assert!(
+                        matches!(resolution.decision, Decision::PolicyDeny(_)),
+                        "{:?}",
+                        resolution.decision
+                    );
+                }
             })
             .await;
     }

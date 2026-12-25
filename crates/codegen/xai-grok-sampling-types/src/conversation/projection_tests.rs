@@ -318,9 +318,8 @@ fn xw_proj_boundary_decision_table() {
             "sonnet→sonnet: same-model T0 must be verbatim"
         );
     }
-    // (f) sonnet→qwen — family-None T1 empty-id (the FRESH-CATCH class:
-    // is_family_switch is false for family-unset rows, but the projector must
-    // still fire; the empty-id mint is stream/messages.rs:543-549).
+    // (f) sonnet→qwen. Rows with no declared model family also need a
+    // projected ID for the empty ID minted by Messages.
     {
         let (items, _) = boundary_row("claude-sonnet-5", "", "enc_sonnet_empty");
         let history = project_switch_history(

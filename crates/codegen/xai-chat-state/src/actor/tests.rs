@@ -6160,6 +6160,55 @@ async fn switch_projection_watermark_advances_only_for_changed_prompts_and_survi
 }
 
 #[tokio::test]
+async fn deferred_search_acknowledgement_requires_the_sampled_head_and_a_live_turn() {
+    use xai_grok_sampling_types::{
+        ConversationRequest, ToolExposure, ToolSpec, conversation::tool_search::ToolSearchItem,
+    };
+    for (changed, stopped) in [(true, false), (false, true), (false, false)] {
+        let harness = TestHarness::with_conversation(vec![ConversationItem::user("weather")]);
+        let handle = &harness.handle;
+        let head = handle.capture_turn_snapshot().await.unwrap().head;
+        let stop = tokio_util::sync::CancellationToken::new();
+        if changed {
+            handle.push_model_output(ConversationItem::assistant("another response"));
+        }
+        if stopped {
+            stop.cancel();
+        }
+        let mut request = ConversationRequest::default();
+        request.tools.push(ToolSpec {
+            name: "forecast".into(),
+            namespace: None,
+            exposure: ToolExposure::Deferred,
+            description: Some("weather".into()),
+            parameters: serde_json::json!({"type":"object","properties":{}}),
+        });
+        let call = ToolSearchItem::search_call("search", "weather", Some(1)).with_instance(2);
+        let result = request.deferred_answer(&call, ["forecast"]);
+        let accepted = handle.push_attempt_response_status(
+            vec![
+                ConversationItem::Discovery { item: call },
+                ConversationItem::Discovery { item: result },
+            ],
+            true,
+            head,
+            stop,
+        ).await.expect("the live actor must acknowledge either decision");
+        assert_eq!(accepted, !changed && !stopped);
+        let history = handle.get_conversation().await;
+        assert_eq!(history.len(), head.item_count + usize::from(changed) + 2 * usize::from(accepted));
+        let bytes = serde_json::to_vec(&history).unwrap();
+        request.items = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request.visible_deferred_tools().contains("forecast"), accepted);
+        if accepted {
+            let text = String::from_utf8(bytes).unwrap();
+            assert_eq!(text.matches("tool-search-v1 ").count(), 2);
+            assert!(!text.contains("properties"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn switch_projection_overlay_acceptance_checks_head_and_stop_once_per_response() {
     use xai_grok_sampling_types::{ReplayPlan, ReplayWire};
     for (changed, stopped) in [(true, false), (false, true), (false, false)] {

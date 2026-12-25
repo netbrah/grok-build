@@ -286,6 +286,20 @@ impl ChatStateHandle {
         head: crate::TurnHead,
         stop: tokio_util::sync::CancellationToken,
     ) -> Option<()> {
+        self.push_attempt_response_status(items, usage_reported, head, stop)
+            .await?
+            .then_some(())
+    }
+
+    /// Some(false) means the actor rejected the response before appending
+    /// any item. None means the mailbox did not return a decision.
+    pub async fn push_attempt_response_status(
+        &self,
+        items: Vec<ConversationItem>,
+        usage_reported: bool,
+        head: crate::TurnHead,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Option<bool> {
         self.query("PushAttemptResponse", |reply| ChatStateCommand::PushAttemptResponse {
             items,
             usage_reported,

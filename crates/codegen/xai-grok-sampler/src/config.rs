@@ -21,12 +21,21 @@ pub use xai_grok_sampling_types::AuthScheme;
 
 pub use xai_grok_shell_base::provider::RequestCompression;
 
+/// Created by the shell from a real child session, never from header overrides.
+#[derive(Debug, Clone)]
+pub struct CodexChild {
+    pub parent_thread_id: String,
+    pub window_id: String,
+}
+
 /// All knobs that control a single sampling request.
 /// Auth is selected separately via `auth_scheme`, while `api_backend` controls only the request/response protocol shape.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SamplerConfig {
     #[serde(skip)]
     pub session_betas: SessionBetas,
+    #[serde(skip)]
+    pub codex_child: Option<CodexChild>,
     #[serde(skip)]
     pub route: Option<std::sync::Arc<xai_grok_shell_base::provider::ModelBinding>>,
     pub api_key: Option<String>,
@@ -257,6 +266,7 @@ impl Default for SamplerConfig {
             mcp_servers: None,
             mcp_toolset_server: None,
             session_betas: SessionBetas::default(),
+            codex_child: None,
             route: None,
             uses_session_token: false,
         }

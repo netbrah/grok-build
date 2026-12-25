@@ -1068,13 +1068,12 @@ async fn tool_dispatch_pathless_writers_queue_only_after_approval_and_cancel_wit
         let reader = lock.read().await;
         let token = CancellationToken::new();
         let mut ctx = ToolCallContext::default();
-        ctx.insert(
-            inventory
-                .validate_call(name, &args)
-                .unwrap()
-                .approve(true)
-                .unwrap(),
-        );
+        let mut request = inventory.validate_call(name, &args).unwrap();
+        request
+            .prepare_patch(&session.toolset().resources, session.cwd(), false, || true)
+            .await
+            .unwrap();
+        ctx.insert(request.approve(true).unwrap());
         ctx.insert(xai_tool_runtime::Cancellation(token.clone()));
         let mut call = Box::pin(ops.call_tool_with_context(name, args, Some("child"), ctx));
         assert!(futures::poll!(&mut call).is_pending(), "{name}");

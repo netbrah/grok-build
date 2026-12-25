@@ -62,13 +62,14 @@
    "supports_reasoning_effort": true,
    "supports_search_tool": true,
    "system_prompt_label": "Claude Opus 5.5",
+   "tool_search": "client",
    "wire_capabilities": {
     "responses_framing": "standard",
     "custom_tools": "none",
     "thinking": true,
     "structured_output": "prompt_guided_json",
     "embeddings": "none",
-    "tool_search": "server",
+    "tool_search": "client",
     "hosted_tools": {
      "backend_search": false,
      "code_execution": false
@@ -163,13 +164,14 @@
    "supports_reasoning_effort": true,
    "supports_search_tool": true,
    "system_prompt_label": "Claude Sonnet 5.5",
+   "tool_search": "client",
    "wire_capabilities": {
     "responses_framing": "standard",
     "custom_tools": "none",
     "thinking": true,
     "structured_output": "prompt_guided_json",
     "embeddings": "none",
-    "tool_search": "server",
+    "tool_search": "client",
     "hosted_tools": {
      "backend_search": false,
      "code_execution": false
@@ -713,7 +715,7 @@
    "system_prompt_label": "GPT-6 Luna",
    "wire_capabilities": {
     "responses_framing": "standard",
-    "custom_tools": "none",
+    "custom_tools": "responses_custom_grammar",
     "thinking": true,
     "structured_output": "native_json_schema",
     "embeddings": "open_ai_compatible",
@@ -804,7 +806,7 @@
    "system_prompt_label": "GPT-6.1 Sol",
    "wire_capabilities": {
     "responses_framing": "standard",
-    "custom_tools": "none",
+    "custom_tools": "responses_custom_grammar",
     "thinking": true,
     "structured_output": "native_json_schema",
     "embeddings": "open_ai_compatible",
@@ -895,7 +897,7 @@
    "system_prompt_label": "GPT-5.6 Terra",
    "wire_capabilities": {
     "responses_framing": "standard",
-    "custom_tools": "none",
+    "custom_tools": "responses_custom_grammar",
     "thinking": true,
     "structured_output": "native_json_schema",
     "embeddings": "open_ai_compatible",

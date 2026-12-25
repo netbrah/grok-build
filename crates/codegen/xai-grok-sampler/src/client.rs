@@ -64,6 +64,9 @@ use crate::stream_classify::{
 use crate::types::ResponsesStreamItem;
 use xai_grok_auth::bearer_suffix;
 
+#[path = "responses_wire.rs"]
+mod responses_wire;
+
 pub use xai_grok_sampling_types::ApiBackend;
 
 const STOP_EXTENSION_DIAGNOSTIC: &[u8] = b"\"[REDACTED_STOP_EXTENSION]\"";
@@ -1858,6 +1861,8 @@ fn retain_codex_remote_compaction_v2_request_fields(
                 | "reasoning"
                 | "service_tier"
                 | "prompt_cache_key"
+                | "prompt_cache_retention"
+                | "prompt_cache_options"
                 | "text"
                 | "include"
                 | "store"
@@ -2082,6 +2087,7 @@ pub struct SamplingClient {
     // Only set on the private client owned by a single sampler request task.
     attempt_status: Option<Arc<std::sync::atomic::AtomicU16>>,
     betas: crate::beta::RouteBetas,
+    codex_child: Option<crate::config::CodexChild>,
     provider: xai_grok_shell_base::provider::ProviderConfig,
     wire: xai_grok_sampling_types::WireCapabilities,
     http: reqwest::Client,
@@ -2580,7 +2586,7 @@ impl SamplingClient {
                 .bearer_resolver
                 .as_ref()
                 .is_some_and(|resolver| resolver.is_session_token());
-        let (provider, wire) = match &config.route {
+        let (provider, mut wire) = match &config.route {
             Some(route) => {
                 if !route.provider.matches_endpoint(&config.base_url)
                     || route.provider.auth_scheme != config.auth_scheme
@@ -2618,6 +2624,9 @@ impl SamplingClient {
             return Err(SamplingError::InvalidConfiguration(
                 "session token requires a trusted HTTPS bearer endpoint",
             ));
+        }
+        if !provider.admits_lite(&config.base_url) {
+            wire.responses_framing = xai_grok_sampling_types::ResponsesFraming::Standard;
         }
         let betas = crate::beta::RouteBetas::new(&config, &provider);
         let mut headers = HeaderMap::new();
@@ -2797,6 +2806,7 @@ impl SamplingClient {
             attribution_callback: config.attribution_callback,
             bearer_resolver: config.bearer_resolver,
             header_injector: config.header_injector,
+            codex_child: config.codex_child,
             endpoint,
             first_use_noted: Arc::new(AtomicBool::new(false)),
         })
@@ -3278,6 +3288,7 @@ impl SamplingClient {
             ));
         }
         Self::filter_headers(&self.provider, url.as_str(), request.headers_mut());
+        self.stamp_responses_headers(request)?;
         let headers: Vec<_> = request.headers().iter()
             .map(|(name, value)| (name.as_str(), value.to_str().unwrap_or_default()))
             .collect();
@@ -3571,7 +3582,7 @@ impl SamplingClient {
             ));
         }
         if let Some(object) = body.as_object_mut()
-            && !quirks.allow_24h_cache_retention
+            && !self.allow_24h()
         {
             if object
                 .get("prompt_cache_retention")
@@ -3717,7 +3728,6 @@ impl SamplingClient {
             SamplingError::Serialization(e)
         })?;
         splice_extra_tool_entries(&mut request_body, extra_tool_entries);
-        self.apply_route_options(&mut request_body)?;
         // async-openai's ReasoningTextContent struct omits the `type` discriminator that the Responses API requires on input
         // Patch it in after serializing
         xai_grok_sampling_types::patch_reasoning_text_types(&mut request_body);
@@ -3753,18 +3763,9 @@ impl SamplingClient {
             &mut request_body,
             self.defaults.strict_responses_input,
         );
-        self.guard_native_responses(&mut request.native_history, &request_body)?;
-        self.outbound_lint_gate(&model_id, &request_body, false)?;
-        self.prepare_bearer().await;
-        let SentRequest {
-            builder,
-            sent_bearer,
-        } = self.post(self.endpoint("responses"));
-        let built_request = self
-            .build_json_request(grok_headers.apply(builder), &request_body)
-            .await?;
-        let response = self.send(built_request).await?;
-
+        let (response, sent_bearer, attempt, request_body) = self.post_responses(
+            request_body, &grok_headers, &mut request.native_history, &request.deferred_seeds, None, self.patch_mode(),
+        ).await?;
         let status = response.status();
         request_region
             .span()
@@ -3810,7 +3811,7 @@ impl SamplingClient {
             });
         }
 
-        let response_obj = serde_json::from_slice::<rs::Response>(&bytes).map_err(|e| {
+        let mut response_obj = serde_json::from_slice::<rs::Response>(&bytes).map_err(|e| {
             if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
                 && let Some(policy) = responses_policy_error("", &serde_json::json!({"response": raw}))
             {
@@ -3825,6 +3826,7 @@ impl SamplingClient {
             SamplingError::Serialization(e)
         })?;
         crate::stream::responses::validate_unary_terminal(&response_obj)?;
+        attempt.terminal(&mut response_obj)?;
         Ok(response_obj)
     }
 
@@ -3910,7 +3912,6 @@ impl SamplingClient {
             obj.insert("stream_tool_calls".to_owned(), serde_json::json!(true));
         }
         splice_extra_tool_entries(&mut request_body, extra_tool_entries);
-        self.apply_route_options(&mut request_body)?;
         xai_grok_sampling_types::patch_reasoning_text_types(&mut request_body);
         // apex-ayl.69 (XW-EMPTYID-1): the streaming send path — same
         // first-send empty-id repair as `create_response` above.
@@ -3943,41 +3944,10 @@ impl SamplingClient {
             &mut request_body,
             self.defaults.strict_responses_input,
         );
-        self.guard_native_responses(&mut request.native_history, &request_body)?;
-        self.outbound_lint_gate(&model_id, &request_body, true)?;
-        // Fresh per attempt so signals never leak across retries; `None` (check disabled) sends no header and does no peek work per event
-        let doom_loop = self
-            .defaults
-            .doom_loop_recovery
-            .map(crate::doom_loop::DoomLoopSignalCollector::new);
-        self.prepare_bearer().await;
-        let SentRequest {
-            builder,
-            sent_bearer,
-        } = self.post(self.endpoint("responses"));
-        let mut http_request = grok_headers
-            .apply(builder)
-            .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
-        if let Some(policy) = self.defaults.doom_loop_recovery {
-            http_request = http_request
-                .header(DOOM_LOOP_CHECK_HEADER, policy.window_tokens.to_string())
-                .header(
-                    EXACT_REPETITION_CHECK_HEADER,
-                    DEFAULT_EXACT_REPETITION_MIN_TOKENS.to_string(),
-                );
-        }
-        let built_request = self.build_json_request(http_request, &request_body).await?;
-
-        tracing::debug!(
-            url = %built_request.url(),
-            method = %built_request.method(),
-            "Sending responses API stream request"
-        );
-        Self::log_request_headers(&built_request, "responses");
-        let response = self
-            .execute_stream_request(built_request, &mut span_timing)
-            .await?;
-
+        let doom_loop = self.defaults.doom_loop_recovery.map(crate::doom_loop::DoomLoopSignalCollector::new);
+        let (response, sent_bearer, mut attempt, request_body) = self.post_responses(
+            request_body, &grok_headers, &mut request.native_history, &request.deferred_seeds, Some(&mut span_timing), self.patch_mode(),
+        ).await?;
         let status = response.status();
         if let Some(received) = &self.attempt_status {
             received.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
@@ -4087,7 +4057,7 @@ impl SamplingClient {
                                 data,
                                 responses_wire_dialect,
                                 &requested_model,
-                            ))
+                            ).and_then(|item| attempt.normalize_event(item)))
                         }
                     }
                     Err(e) => {
@@ -4155,12 +4125,7 @@ impl SamplingClient {
         d_anchor: &mut DAnchorState,
     ) -> Result<serde_json::Value> {
         xai_grok_sampling_types::debug_assert_namespaced_tools_are_codex(request);
-        let extra_tool_entries = xai_grok_sampling_types::extra_tool_entries_for_route(
-            &request.hosted_tools,
-            request.search_admission,
-            request.tool_search,
-            &request.tools,
-        );
+        let extra_tool_entries = request.responses_tool_entries();
         let raw_input_replacements = request.raw_responses_input_replacements(
             xai_grok_sampling_types::ResponsesReplayDialect::Codex,
         );
@@ -4194,7 +4159,6 @@ impl SamplingClient {
             tracing::error!(%error, "failed to serialize Codex compaction v2 request");
             SamplingError::Serialization(error)
         })?;
-        self.apply_route_options(&mut request_body)?;
         // Splice before any input mutation: replacement indexes are computed
         // against the full typed input.
         patch_raw_input_replacements(&mut request_body, &raw_input_replacements)?;
@@ -4249,6 +4213,12 @@ impl SamplingClient {
             );
         }
         retain_codex_remote_compaction_v2_request_fields(&mut request_body)?;
+        self.frame_responses(
+            &mut request_body,
+            request.x_grok_conv_id.as_deref().or(request.x_grok_session_id.as_deref()).unwrap_or_default(),
+            &request.deferred_seed_entries(),
+            self.patch_mode(),
+        )?;
         let input = request_body
             .get_mut("input")
             .and_then(serde_json::Value::as_array_mut)
@@ -4665,10 +4635,16 @@ impl SamplingClient {
     fn project_messages(&self, request: &ConversationRequest) -> messages::MessagesRequest {
         let model = request.model.as_deref().unwrap_or(&self.defaults.model);
         let attempt = self.betas.snapshot(model, &self.wire.anthropic_betas);
+        let mut sent = attempt.sent;
+        if self.wire.tool_search != xai_grok_sampling_types::ToolSearchMode::Client
+            || self.provider.auth_method == xai_grok_shell_base::provider::AuthMethod::Anonymous
+        {
+            sent.retain(|beta| *beta != xai_grok_sampling_types::AnthropicBeta::MidConversationToolChanges);
+        }
         xai_grok_sampling_types::build_messages_request_for_route(
             request,
             &attempt.demoted,
-            &attempt.sent,
+            &sent,
             self.wire.context_management,
         )
     }
@@ -4747,8 +4723,17 @@ impl SamplingClient {
 
     async fn create_message_with_history(
         &self,
+        request: MessagesRequestWrapper,
+        native: NativeHistoryRequest,
+    ) -> Result<messages::MessagesResponse> {
+        self.create_message_attempt(request, native, None).await
+    }
+
+    async fn create_message_attempt(
+        &self,
         mut request: MessagesRequestWrapper,
         mut native: NativeHistoryRequest,
+        source: Option<&ConversationRequest>,
     ) -> Result<messages::MessagesResponse> {
         self.apply_message_defaults(&mut request.inner);
 
@@ -4860,7 +4845,16 @@ impl SamplingClient {
                 ));
             }
 
-            self.betas.observe(&attempt, status, &bytes);
+            if self.betas.observe(&attempt, status, &bytes)
+                == Some(xai_grok_sampling_types::AnthropicBeta::MidConversationToolChanges)
+                && let Some(source) = source
+                && source.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
+                && self.wire.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
+                && native.context().requirement() == NativeHistoryRequirement::Inactive
+            {
+                request.inner = self.project_messages(source);
+                return Box::pin(self.create_message_attempt(request, native, None)).await;
+            }
             let message = user_facing_api_error_message(status, bytes.as_ref());
             tracing::warn!(
                 status = %status,
@@ -4918,6 +4912,20 @@ impl SamplingClient {
         BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
         Option<ResponseModelMetadata>,
     )> {
+        self.create_message_stream_attempt(request, carrier, dispatch, native, None).await
+    }
+
+    async fn create_message_stream_attempt(
+        &self,
+        request: MessagesRequestWrapper,
+        carrier: Option<EncodedMessagesRequest>,
+        dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        native: NativeHistoryRequest,
+        source: Option<&ConversationRequest>,
+    ) -> Result<(
+        BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
+        Option<ResponseModelMetadata>,
+    )> {
         let region = crate::span_timing::stream_span!(
             "http.create_message_stream",
             endpoint = %self.endpoint("messages"),
@@ -4926,11 +4934,11 @@ impl SamplingClient {
         // merge: origin/main parents the messages stream span on request.traceparent
         self.adopt_traceparent(region.span(), request.traceparent.as_deref());
         if region.span().is_disabled() {
-            self.create_message_stream_inner(request, carrier, dispatch, native, region)
+            self.create_message_stream_inner(request, carrier, dispatch, native, region, source)
                 .await
         } else {
             let span = region.span().clone();
-            self.create_message_stream_inner(request, carrier, dispatch, native, region)
+            self.create_message_stream_inner(request, carrier, dispatch, native, region, source)
                 .instrument(span)
                 .await
         }
@@ -4959,6 +4967,7 @@ impl SamplingClient {
         dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         mut native: NativeHistoryRequest,
         region: crate::span_timing::Region,
+        source: Option<&ConversationRequest>,
     ) -> Result<(
         BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
         Option<ResponseModelMetadata>,
@@ -5113,7 +5122,18 @@ impl SamplingClient {
                     sent_bearer.as_deref(),
                 ));
             }
-            self.betas.observe(&attempt, status, &bytes);
+            if self.betas.observe(&attempt, status, &bytes)
+                == Some(xai_grok_sampling_types::AnthropicBeta::MidConversationToolChanges)
+                && let Some(source) = source
+                && source.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
+                && self.wire.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
+                && native.context().requirement() == NativeHistoryRequirement::Inactive
+            {
+                // Only a pre-output, explicitly named beta rejection can rebuild.
+                // The second request has no source and cannot retry again.
+                request.inner = self.project_messages(source);
+                return Box::pin(self.create_message_stream_attempt(request, None, None, native, None)).await;
+            }
             let message = user_facing_api_error_message(status, bytes.as_ref());
             span_timing.span().record(ERROR, message.as_str());
             tracing::error!(
@@ -5236,6 +5256,16 @@ impl SamplingClient {
     fn apply_defaults_for(&self, request: &mut ConversationRequest, backend: &ApiBackend) {
         let mut target = self.replay_affinity(request);
         target.wire = backend.into();
+        request.developer_reminders = *backend == ApiBackend::Responses && self.openai_responses();
+        // Messages projects a fresh copy with the exact beta snapshot at encode.
+        // Keep the source intact for one rejected-beta rebuild.
+        if *backend != ApiBackend::Messages {
+            let tier1 = *backend == ApiBackend::Responses
+                && self.openai_responses()
+                && self.wire.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
+                && xai_grok_sampling_types::gpt_at_least(&target.wire_model_id, 5, 4);
+            request.project_deferred_tools(backend, tier1, false, tier1 && self.responses_lite());
+        }
         xai_grok_sampling_types::HistoryProjector::project(request, &target, &self.wire);
         if request.model.is_none() {
             request.model = Some(self.defaults.model.clone());
@@ -5360,12 +5390,7 @@ impl SamplingClient {
 
         // The hosted tools travel as raw JSON, spliced in after serialization by `splice_extra_tool_entries`, whose doc explains why each one does
         xai_grok_sampling_types::debug_assert_namespaced_tools_are_codex(&request);
-        let extra_tools = xai_grok_sampling_types::extra_tool_entries_for_route(
-            &request.hosted_tools,
-            request.search_admission,
-            request.tool_search,
-            &request.tools,
-        );
+        let extra_tools = request.responses_tool_entries();
 
         // Codex compaction carriers splice their opaque provider items back in
         // back in per wire dialect (apex-ayl.76): Codex restores the opaque
@@ -5383,7 +5408,8 @@ impl SamplingClient {
         // computed before the wrapper below takes ownership of
         // `x_grok_conv_id` (Anchor for non-empty conv-id — including
         // conv-id-carrying side calls; Legacy only for empty conv-id).
-        let has_conv_id = x_grok_conv_id.as_deref().is_some_and(|id| !id.is_empty());
+        let anchor_binding = x_grok_conv_id.as_ref().filter(|id| !id.is_empty())
+            .map(|id| (id.clone(), self.replay_affinity(&request)));
 
         let mut wrapper = CreateResponseWrapper::new(responses_request);
         wrapper.x_grok_conv_id = x_grok_conv_id;
@@ -5393,6 +5419,7 @@ impl SamplingClient {
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
         wrapper.extra_tool_entries = extra_tools;
+        wrapper.deferred_seeds = request.deferred_seed_entries();
         wrapper.raw_input_replacements = raw_input_replacements;
         wrapper.traceparent = request.traceparent.take();
         wrapper.native_history = request.native_history.clone();
@@ -5409,15 +5436,18 @@ impl SamplingClient {
         // keeps the pre-cut Legacy placement byte-identical (SDD §4(a)
         // acceptance subset). The post-egress anchor is written back only
         // into the caller's own slot (gate2-110-qwen-r2 M1).
-        let mut d_anchor_state = if has_conv_id {
-            DAnchorState::Anchor(std::mem::take(d_anchor))
+        let mut d_anchor_state = if anchor_binding.is_some() {
+            DAnchorState::Anchor(d_anchor.take().filter(|a| a.binding == anchor_binding))
         } else {
             DAnchorState::Legacy
         };
         let result = self
             .create_response_stream(wrapper, &mut d_anchor_state)
             .await;
-        if let DAnchorState::Anchor(anchor) = d_anchor_state {
+        if let DAnchorState::Anchor(mut anchor) = d_anchor_state {
+            if let Some(a) = &mut anchor {
+                a.binding = anchor_binding;
+            }
             *d_anchor = anchor;
         }
         result
@@ -5464,12 +5494,7 @@ impl SamplingClient {
 
         // The hosted tools travel as raw JSON, spliced in by `create_response` via `splice_extra_tool_entries`, whose doc explains why
         xai_grok_sampling_types::debug_assert_namespaced_tools_are_codex(&request);
-        let extra_tools = xai_grok_sampling_types::extra_tool_entries_for_route(
-            &request.hosted_tools,
-            request.search_admission,
-            request.tool_search,
-            &request.tools,
-        );
+        let extra_tools = request.responses_tool_entries();
 
         // Codex compaction carriers splice their opaque provider items back in
         // back in per wire dialect (apex-ayl.76): Codex restores the opaque
@@ -5486,7 +5511,8 @@ impl SamplingClient {
         // STABLE-REMINDER-1 (apex-ayl.110): conv-id gate decision (see
         // `conversation_stream_responses` above) — computed before the
         // wrapper takes ownership of `x_grok_conv_id`.
-        let has_conv_id = x_grok_conv_id.as_deref().is_some_and(|id| !id.is_empty());
+        let anchor_binding = x_grok_conv_id.as_ref().filter(|id| !id.is_empty())
+            .map(|id| (id.clone(), self.replay_affinity(&request)));
 
         let mut wrapper = CreateResponseWrapper::new(responses_request);
         wrapper.x_grok_conv_id = x_grok_conv_id;
@@ -5496,6 +5522,7 @@ impl SamplingClient {
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
         wrapper.extra_tool_entries = extra_tools;
+        wrapper.deferred_seeds = request.deferred_seed_entries();
         wrapper.raw_input_replacements = raw_input_replacements;
         wrapper.native_history = request.native_history.clone();
 
@@ -5506,13 +5533,16 @@ impl SamplingClient {
         // STABLE-REMINDER-1 (apex-ayl.110): conv-id gating — see
         // `conversation_stream_responses` above (Anchor for non-empty
         // conv-id, incl. conv-id-carrying side calls; Legacy for empty).
-        let mut d_anchor_state = if has_conv_id {
-            DAnchorState::Anchor(std::mem::take(d_anchor))
+        let mut d_anchor_state = if anchor_binding.is_some() {
+            DAnchorState::Anchor(d_anchor.take().filter(|a| a.binding == anchor_binding))
         } else {
             DAnchorState::Legacy
         };
         let result = self.create_response(wrapper, &mut d_anchor_state).await;
-        if let DAnchorState::Anchor(anchor) = d_anchor_state {
+        if let DAnchorState::Anchor(mut anchor) = d_anchor_state {
+            if let Some(a) = &mut anchor {
+                a.binding = anchor_binding;
+            }
             *d_anchor = anchor;
         }
         result
@@ -5562,6 +5592,13 @@ impl SamplingClient {
 
         // A cached inactive body already carries its wire facts. Selected
         // history still requires a fresh candidate for the byte comparison.
+        let model = request.model.as_deref().unwrap_or(&self.defaults.model);
+        let demoted = self.betas.snapshot(model, &self.wire.anthropic_betas).demoted;
+        if request.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
+            && demoted.contains(&xai_grok_sampling_types::AnthropicBeta::MidConversationToolChanges)
+        {
+            request.invalidate_encoded();
+        }
         let carrier = request.encoded.take();
 
         let trace = request.trace.take();
@@ -5596,7 +5633,7 @@ impl SamplingClient {
         }
 
         let result = self
-            .create_message_stream_with_carrier(wrapper, carrier, dispatch, native)
+            .create_message_stream_attempt(wrapper, carrier, dispatch, native, Some(&request))
             .await;
         if result.is_err() {
             request.invalidate_encoded();
@@ -5635,7 +5672,7 @@ impl SamplingClient {
             wrapper.trace = Some(trace);
         }
 
-        let result = self.create_message_with_history(wrapper, native).await;
+        let result = self.create_message_attempt(wrapper, native, Some(&request)).await;
         if result.is_err() {
             request.invalidate_encoded();
         }
@@ -8595,6 +8632,8 @@ mod tests {
                     namespace: None,
                 }).collect();
             let mut request = ConversationRequest::from_items(items).with_tools(tools);
+            // These frozen bytes are for the explicitly hosted legacy dialect.
+            request.tool_search = k0_types::ToolSearchMode::Server;
             request.cache_ttl = Some("1h".into());
             request.tool_cache_breakpoint = Some(k0_types::ToolCacheBreakpoint::Last);
             (name, request)
@@ -10508,10 +10547,25 @@ mod tests {
     /// Site 1 of 3: `codex_compaction_request_body`.
     #[test]
     fn admitted_route_sends_the_declaration_on_the_codex_compaction_body() {
-        let client = codex_compaction_body_test_client();
+        use xai_grok_sampling_types::{ToolExposure, ToolSearchMode};
+        let mut client = SamplingClient::new(SamplerConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5.6-sol".into(),
+            api_backend: ApiBackend::Responses,
+            model_family: Some("codex".into()),
+            ..SamplerConfig::default()
+        }).unwrap();
+        client.wire.tool_search = ToolSearchMode::Client;
+        let mut request = route_request(Some(ADMITTED));
+        let mut deferred = request.tools.first().unwrap().clone();
+        deferred.exposure = ToolExposure::Deferred;
+        deferred.name = "hidden".into();
+        request.tools.push(deferred);
+        request.tool_search = ToolSearchMode::Client;
+        client.apply_conversation_defaults(&mut request).unwrap();
         let body = client
             .codex_compaction_request_body(
-                &route_request(Some(ADMITTED)),
+                &request,
                 "",
                 /* include_compaction_trigger */ true,
                 &mut DAnchorState::default(),
@@ -10913,7 +10967,7 @@ mod tests {
     /// Sites 2 and 3 of 3: `conversation_responses` and `conversation_stream_responses`,
     /// asserted on the bytes that actually leave the crate.
     #[tokio::test]
-    async fn admitted_route_sends_the_declaration_on_both_responses_send_paths() {
+    async fn static_only_route_omits_search_despite_legacy_admission_on_both_responses_send_paths() {
         for streaming in [false, true] {
             let (client, body_rx, server) = spawn_capture_client(streaming).await;
             let mut anchor = None;
@@ -10933,8 +10987,8 @@ mod tests {
             server.abort();
             assert_eq!(
                 wire_tool_types(&body),
-                ["tool_search", "function", "web_search"],
-                "the admitted route must lead tools[] on the {side} wire",
+                ["function", "web_search"],
+                "a static-only registry cannot admit search on the {side} wire",
                 side = if streaming { "streaming" } else { "unary" }
             );
         }

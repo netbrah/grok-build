@@ -288,8 +288,20 @@ async fn encoded_replay(
         completed.next().is_none(),
         "one fixture response has one completion"
     );
+    // Legacy transcripts contain the provider block. Exercise the migration
+    // reader against that shape and independently check today's neutral codec.
     let stored = serde_json::to_vec(&response.items).unwrap();
-    let reloaded: Vec<ConversationItem> = serde_json::from_slice(&stored).unwrap();
+    let neutral: Vec<ConversationItem> = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(serde_json::to_vec(&neutral).unwrap(), stored);
+    let legacy: Vec<_> = response.items.iter().map(|row| {
+        let mut value = serde_json::to_value(row).unwrap();
+        if let Some(discovery) = row.discovery() {
+            assert!(value["item"].is_string());
+            value["item"] = discovery.raw().clone();
+        }
+        value
+    }).collect();
+    let reloaded: Vec<ConversationItem> = serde_json::from_value(Value::Array(legacy)).unwrap();
     let mut items = vec![ConversationItem::user("replay-order probe")];
     items.extend(reloaded);
     for raw in provider {

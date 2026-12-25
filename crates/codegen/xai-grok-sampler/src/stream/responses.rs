@@ -717,6 +717,18 @@ where
                         // X search results arrive as CustomToolCall with names like x_keyword_search, x_semantic_search, etc
                         // Use "x_search" consistently (matching the Started event)
                         // The specific sub-type is in the serialized result payload and extracted by the pager from raw_output.name
+                        rs::OutputItem::CustomToolCall(ct) if ct.name == "apply_patch" => {
+                            // Only the reconciled terminal item becomes executable.
+                            let tool_index = next_tool_index;
+                            next_tool_index += 1;
+                            yield SamplingEvent::ToolCallDelta {
+                                request_id: request_id.clone(),
+                                tool_index,
+                                id: Some(ct.call_id.clone()),
+                                name: Some(ct.name.clone()),
+                                arguments_delta: Some(serde_json::json!({"patch":ct.input}).to_string()),
+                            };
+                        }
                         rs::OutputItem::CustomToolCall(ct) => {
                             let result = serde_json::to_value(ct).ok();
                             yield SamplingEvent::BackendToolCallCompleted {

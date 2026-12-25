@@ -3,7 +3,8 @@
 //! Internal callers (`new_session`, `load_session`) call `apply` directly.
 use crate::agent::config;
 use crate::agent::mvp_agent::{
-    MvpAgent, agent_name_after_model_switch, harnesses_are_compatible, resolve_required_agent_type,
+    MvpAgent, agent_name_after_model_switch, editable_harness_pair, harnesses_are_compatible,
+    resolve_required_agent_type,
 };
 use crate::sampling::EffortTarget;
 pub(crate) use crate::session::SwitchContextWindow;
@@ -74,18 +75,8 @@ pub(crate) async fn apply(
         .as_ref()
         .map(|cfg| cfg.model.as_str())
         .unwrap_or(handle.model_id.0.as_ref());
-    let is_family_switch = {
-        let models = agent.models_manager.models();
-        let old_family = config::find_model_by_id(&models, previous_model_id).and_then(|e| {
-            e.info
-                .model_family
-                .map(xai_grok_sampling_types::ModelFamily::as_str)
-        });
-        matches!(
-            (old_family, model.info().model_family.map(xai_grok_sampling_types::ModelFamily::as_str)),
-            (Some(a), Some(b)) if a != b
-        )
-    };
+    let active = active_agent_type.as_deref().unwrap_or(&handle.agent_name);
+    let select_edit_profile = editable_harness_pair(active, &required_agent_type);
     let mut pending_rebuild_definition: Option<xai_grok_agent::AgentDefinition> = None;
     {
         let required = &required_agent_type;
@@ -95,9 +86,7 @@ pub(crate) async fn apply(
             .await
             .map(|s| s.turn_count)
             .unwrap_or(0);
-        let is_mismatch = active_agent_type
-            .as_ref()
-            .is_some_and(|active| !harnesses_are_compatible(active, required));
+        let is_mismatch = !harnesses_are_compatible(active, required);
         tracing::info!(
             session_id = %session_id.0,
             model_id = %model_id.0,
@@ -107,7 +96,9 @@ pub(crate) async fn apply(
             is_mismatch,
             "set_session_model: agent type compatibility check"
         );
-        if is_mismatch && turn_count > 0 {
+        // An initial rebuild must not promote a read-only or custom role
+        // into an editable profile before its first turn.
+        if is_mismatch && (turn_count > 0 || required == "codex" || active == "codex") {
             tracing::warn!(
                 session_id = %session_id.0,
                 model_id = %model_id.0,
@@ -171,6 +162,13 @@ pub(crate) async fn apply(
         &session_id,
         EffortTarget::ModelSwitch,
     );
+    model_sampling.session_betas = handle.replay_scopes.clone();
+    let file_edit_profile = select_edit_profile.then(|| {
+        xai_grok_sampling_types::FileEditToolProfile::for_model(
+            &required_agent_type,
+            model_sampling.effective_patch_mode(),
+        )
+    });
     let applied_effort = model_sampling.reasoning_effort;
     let supported_context_windows = std::iter::once(model.info().context_window)
         .chain(model.info().context_windows.iter().copied())
@@ -206,7 +204,7 @@ pub(crate) async fn apply(
     let switch = SessionModelSwitch {
         sampling_config: model_sampling,
         use_concise,
-        is_family_switch,
+        file_edit_profile,
         apply_prompt_override,
         skip_prompt_rewrite: did_rebuild,
         auto_compact_threshold_percent: new_threshold,

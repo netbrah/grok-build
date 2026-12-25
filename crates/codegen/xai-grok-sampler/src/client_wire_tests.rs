@@ -363,16 +363,16 @@ async fn beta_state_survives_actor_overrides_and_config_refresh_but_isolates_new
 }
 
 #[test]
-fn beta_reprojection_drops_deferred_search_without_promoting_hidden_tools() {
+fn beta_reprojection_uses_ordinary_search_without_promoting_hidden_tools() {
     use xai_grok_sampling_types::{SearchAdmission, ToolExposure, ToolSpec};
     let mut cfg = config("https://example.test");
     let beta = AnthropicBeta::MidConversationToolChanges;
-    Arc::make_mut(cfg.route.as_mut().unwrap())
-        .wire_capabilities
-        .anthropic_betas
-        .push(beta);
+    let wire = &mut Arc::make_mut(cfg.route.as_mut().unwrap()).wire_capabilities;
+    wire.anthropic_betas.push(beta);
+    wire.tool_search = xai_grok_sampling_types::ToolSearchMode::Client;
     let client = SamplingClient::new(cfg).unwrap();
     let mut req = request();
+    req.tool_search = xai_grok_sampling_types::ToolSearchMode::Client;
     req.tools = [
         ("read", ToolExposure::Immediate),
         ("hidden", ToolExposure::Deferred),
@@ -407,8 +407,10 @@ fn beta_reprojection_drops_deferred_search_without_promoting_hidden_tools() {
     ));
     let fresh = client.encode_conversation_messages(&req).unwrap();
     let body: Value = serde_json::from_slice(fresh.as_bytes()).unwrap();
-    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["tools"].as_array().unwrap().len(), 2);
     assert_eq!(body["tools"][0]["name"], "read");
+    assert_eq!(body["tools"][1]["name"], "search_tool");
+    assert!(!body.to_string().contains("defer_loading"));
     assert_eq!(req.tools.len(), 3);
 }
 
@@ -614,4 +616,73 @@ async fn review_2a_responses_rejection_uses_final_input_after_policy_orphan_and_
         assert_eq!(serde_json::to_vec(&source.items).unwrap(), canonical);
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn deferred_beta_rejection_rebuilds_once_and_sticks_on_unary_and_cached_streams() {
+    use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
+    use xai_grok_sampling_types::{ToolExposure, ToolSearchMode, ToolSpec};
+
+    for streaming in [false, true] {
+        let beta = AnthropicBeta::MidConversationToolChanges;
+        let received = Received::default();
+        let capture = received.clone();
+        let app = Router::new().route("/messages", post(move |headers: HeaderMap, body: Bytes| {
+            let capture = capture.clone();
+            async move {
+                let mut calls = capture.lock().unwrap();
+                calls.push((headers, serde_json::from_slice(&body).unwrap()));
+                // Reject even the retry. A diagnosis for an absent beta cannot loop.
+                let error = json!({"error":{"type":"unsupported_beta","beta":beta}});
+                (reqwest::StatusCode::BAD_REQUEST, axum::Json(error))
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = config(&format!("http://{}", listener.local_addr().unwrap()));
+        let wire = &mut Arc::make_mut(cfg.route.as_mut().unwrap()).wire_capabilities;
+        wire.anthropic_betas = vec![AnthropicBeta::ClaudeCode, beta];
+        wire.tool_search = ToolSearchMode::Client;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut req = request();
+        req.tool_search = ToolSearchMode::Client;
+        req.tools = ["ready", "hidden"].into_iter().map(|name| ToolSpec {
+            name: name.into(),
+            description: Some(format!("live {name}")),
+            parameters: json!({"type":"object"}),
+            namespace: None,
+            exposure: ToolExposure::Deferred,
+        }).collect();
+        req.items.extend([
+            ConversationItem::Discovery { item: ToolSearchItem::search_call("search_id", "ready", None) },
+            ConversationItem::Discovery { item: ToolSearchItem::client_answer("search_id",
+                vec![json!({"type":"function","name":"ready"})]) },
+        ]);
+        let client = SamplingClient::new(cfg.clone()).unwrap();
+        req.encoded = Some(client.encode_conversation_messages(&req).unwrap());
+        if streaming {
+            assert!(client.conversation_stream_messages(req.clone()).await.is_err());
+        } else {
+            assert!(client.conversation_messages(req.clone()).await.is_err());
+        }
+        let rebuilt = SamplingClient::new(cfg).unwrap();
+        assert!(rebuilt.conversation_stream_messages(req).await.is_err());
+        let calls = received.lock().unwrap();
+        assert_eq!(calls.len(), 3, "one rebuild and one subsequent request");
+        for (i, (headers, body)) in calls.iter().enumerate() {
+            let sent = headers.get("anthropic-beta").unwrap().to_str().unwrap();
+            assert!(sent.contains("claude-code-20250219"));
+            assert_eq!(sent.contains("mid-conversation-tool-changes"), i == 0);
+            let tools = body["tools"].as_array().unwrap();
+            assert_eq!(tools.iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(),
+                ["search_tool", "ready"]);
+            let text = body.to_string();
+            assert_eq!(text.contains("tool_reference"), i == 0);
+            assert_eq!(text.contains("defer_loading"), i == 0);
+            assert!(!text.contains("tool_search_tool_bm25"));
+            if i > 0 {
+                assert!(body["messages"].to_string().contains("live ready"));
+            }
+        }
+        server.abort();
+    }
 }

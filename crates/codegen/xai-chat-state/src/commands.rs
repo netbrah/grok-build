@@ -267,7 +267,7 @@ pub enum ChatStateCommand {
         usage_reported: bool,
         head: crate::TurnHead,
         stop: tokio_util::sync::CancellationToken,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<bool>,
     },
 
     /// Record the assistant's response (text + tool calls).

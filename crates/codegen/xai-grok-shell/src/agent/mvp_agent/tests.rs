@@ -1092,8 +1092,59 @@ fn harnesses_are_compatible_for_stock_family_pairs() {
 #[test]
 fn harnesses_are_compatible_rejects_strict_mismatches() {
     assert!(harnesses_are_compatible("codex", "codex"));
+    assert!(harnesses_are_compatible("codex", "grok-build"));
+    assert!(harnesses_are_compatible("grok-build", "codex"));
     assert!(!harnesses_are_compatible("grok-build-plan", "codex"));
+    for restricted in ["explore", "plan", "grok-build-orchestrator", "remote-sidebar"] {
+        assert!(!harnesses_are_compatible(restricted, "codex"));
+        assert!(!harnesses_are_compatible("codex", restricted));
+    }
 }
+
+#[test]
+fn file_edit_profile_bundled_rows_declare_their_edit_slots() {
+    use xai_grok_sampling_types::ModelFamily;
+    for row in crate::models::default_model_rows() {
+        let entry = config::entry_config_from_default_row(row, &EndpointsConfig::default());
+        match row.model_family {
+            Some(ModelFamily::Codex) => assert_eq!(entry.agent_type, "codex"),
+            Some(ModelFamily::Xai | ModelFamily::Anthropic | ModelFamily::Google) => {
+                assert_eq!(entry.agent_type, "grok-build");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(config::default_agent_type(), "grok-build-plan");
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn file_edit_profile_restore_preserves_explicit_role_and_stock_startup_default() {
+    use xai_grok_sampling_types::{FileEditToolProfile, PatchMode};
+    let _env = xai_grok_test_support::EnvGuard::unset("GROK_AGENT");
+    let cwd = tempfile::tempdir().unwrap();
+    let agent = build_minimal_agent_for_tests();
+    let resolve = |profile, target| MvpAgent::resolve_agent_definition(
+        cwd.path(),
+        None,
+        &config::AgentSelectionConfig::default(),
+        profile,
+        Some(target),
+    );
+    assert_eq!(resolve(None, "grok-build").name, config::DEFAULT_AGENT_TYPE);
+    for (original, target, edit) in [
+        ("grok-build", "codex", "Codex:apply_patch"),
+        ("codex", "grok-build", "GrokBuild:search_replace"),
+    ] {
+        let saved = agent.restore_editable_agent(original, cwd.path()).unwrap();
+        let mut restored = resolve(Some(saved), target);
+        let profile = FileEditToolProfile::for_model(target, PatchMode::Json);
+        assert!(restored.select_file_edit_profile(profile).unwrap());
+        assert_eq!(restored.name, original);
+        assert!(restored.tool_config.tools.iter().any(|tool| tool.id == edit));
+    }
+}
+
 #[test]
 fn explicit_agent_type_wins_over_session_default() {
     assert_eq!(
@@ -2497,7 +2548,7 @@ fn assert_root_views(
         None => assert!(live.iter().all(|root| root.session_id != *sid)),
     }
 }
-fn build_minimal_agent_for_tests() -> MvpAgent {
+pub(crate) fn build_minimal_agent_for_tests() -> MvpAgent {
     use crate::agent::config::Config as AgentConfig;
     use xai_grok_login::{AuthManager, GrokComConfig};
     let temp_dir = tempfile::tempdir().unwrap();
@@ -6366,7 +6417,7 @@ use crate::session::SessionCommand as TestSessionCommand;
 /// Build a session handle wired to a *live* command channel.
 /// Returns the handle (move into `sessions`) plus a probe `cmd_tx`/`cmd_rx`.
 /// A test can observe what the agent sends to the actor and prove the channel is live.
-fn make_live_session_handle(
+pub(crate) fn make_live_session_handle(
     sid: &acp::SessionId,
     running_prompt: Option<&str>,
 ) -> (

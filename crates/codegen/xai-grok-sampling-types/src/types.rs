@@ -1246,8 +1246,8 @@ impl ApiBackend {
 /// [`ApiBackend`] family, so the enum does not carry an endpoint class or a
 /// search-implementation variant. `Off` advertises nothing. `Server` is
 /// Anthropic bm25 on Messages and hosted Responses search. `Client` is
-/// today's Responses `execution:"client"` declaration. Messages `client`
-/// is rejected at config load; that `tool_reference` arm is unimplemented.
+/// client-side search on Responses and Messages. The latter needs the
+/// mid-conversation-tool-changes beta. Both can fall back to ordinary search.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
 )]
@@ -1258,7 +1258,7 @@ pub enum ToolSearchMode {
     Off,
     /// Server-executed search for this row's wire family.
     Server,
-    /// Client-executed search. Valid on Responses and Gemini Interactions. Rejected on Messages.
+    /// Client-executed discovery, subject to effective route capabilities.
     Client,
 }
 
@@ -1281,33 +1281,18 @@ impl ToolSearchMode {
     /// Admission bit today's client declaration already reads.
     ///
     /// Responses `server` stays false. Opening the bit would emit the client
-    /// shape through `tool_search_declaration_entry`. The request's
-    /// `tool_search` mode selects the bare hosted entry instead. Messages
-    /// `client` stays closed because config load rejects it.
+    /// shape. Messages client rows are gated again at the final send.
     pub fn legacy_admission_bit(self, backend: ApiBackend) -> bool {
         matches!(
             (self, backend),
-            (Self::Client, ApiBackend::Responses | ApiBackend::Interactions)
+            (Self::Client, ApiBackend::Responses | ApiBackend::Messages | ApiBackend::Interactions)
                 | (Self::Server, ApiBackend::Messages)
         )
     }
 
     /// Hard error for an explicit mode the wire cannot carry.
     ///
-    /// Messages `client` is unimplemented (`tool_reference`). Gemini Interactions
-    /// supports only `client` or `off` (`server` is rejected). Chat Completions
-    /// and Gemini `generateContent` have no tool_search declaration, so any
-    /// explicit value other than `off` is a contradiction. An unset mode never
-    /// reaches this check. A Responses or Messages `server`/`client` pair that
-    /// the wire does carry is allowed here; a user row aimed at an xAI backend
-    /// is not rejected.
     pub fn reject_unsupported(self, model_id: &str, backend: ApiBackend) -> Result<(), String> {
-        if self == Self::Client && backend == ApiBackend::Messages {
-            return Err(format!(
-                "model.{model_id}.tool_search = \"client\" is not supported on the Messages wire \
-                 (only \"server\" (Anthropic bm25) or \"off\"); the tool_reference client mode is unimplemented"
-            ));
-        }
         if self == Self::Server && backend == ApiBackend::Interactions {
             return Err(format!(
                 "model.{model_id}.tool_search = \"server\" is not supported on the Gemini Interactions wire \
@@ -1557,6 +1542,8 @@ impl SamplingConfig {
 pub struct CreateResponseWrapper {
     /// The inner Responses API request.
     pub inner: crate::rs::CreateResponse,
+    /// Permitted preloads without a visible discovery pair on a Lite request.
+    pub deferred_seeds: Vec<serde_json::Value>,
 
     /// Custom header: conversation ID for tracking.
     pub x_grok_conv_id: Option<String>,
@@ -1604,6 +1591,7 @@ impl CreateResponseWrapper {
             trace: None,
             traceparent: None,
             extra_tool_entries: vec![],
+            deferred_seeds: vec![],
             raw_input_replacements: vec![],
             native_history: None,
         }

@@ -34,7 +34,7 @@ async fn model_switch_relabels_live_agent_and_system_head() {
                         ..xai_grok_sampler::SamplerConfig::default()
                     },
                     use_concise: false,
-                    is_family_switch: false,
+                    file_edit_profile: None,
                     apply_prompt_override: true,
                     skip_prompt_rewrite: false,
                     auto_compact_threshold_percent: 85,

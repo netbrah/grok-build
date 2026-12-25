@@ -706,6 +706,10 @@ pub struct AgentDefinition {
     pub prompt_mode: PromptMode,
     #[serde(default = "default_agent_toolset")]
     pub tool_config: ToolServerConfig,
+    /// Keep the exact stock slot (including hashline parameters) while the
+    /// live tool is apply_patch. This is never a client-supplied grant.
+    #[serde(skip)]
+    pub(crate) stock_edit_tool: Option<ToolConfig>,
     /// Runtime capability mode that constrains which tool kinds the agent can use.
     /// Applied during subagent spawn in `handle_subagent_request` by filtering the definition's `tool_config` before session creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1449,6 +1453,97 @@ impl AgentDefinition {
         let toolset_is_curated = !self.inject_default_tools;
         prompt_is_custom || user_template_is_custom || toolset_is_curated
     }
+    /// A project definition shadowing a built-in name cannot opt into a switch.
+    pub fn supports_file_edit_switch(&self) -> bool {
+        matches!(
+            self.builtin_name,
+            Some(BuiltinAgentName::GrokBuild | BuiltinAgentName::Codex)
+        ) && self.inject_default_tools
+            && matches!(
+                self.system_prompt,
+                TemplateOverride::None | TemplateOverride::Codex
+            )
+    }
+
+    /// A parent's read-only ceiling also applies to slots without kind metadata.
+    pub fn remove_file_edit_tools(&mut self) {
+        use xai_grok_tools::types::tool::ToolKind;
+        self.tool_config.tools.retain(|tool| {
+            !matches!(tool.kind, Some(ToolKind::Edit | ToolKind::Write))
+                && !matches!(
+                    tool.id.as_str(),
+                    "GrokBuild:search_replace"
+                        | "GrokBuildHashline:hashline_edit"
+                        | "Codex:apply_patch"
+                )
+        });
+        self.stock_edit_tool = None;
+        if matches!(self.system_prompt, TemplateOverride::Codex) {
+            self.system_prompt = TemplateOverride::None;
+        }
+    }
+
+    /// Select a wire-compatible edit slot while preserving the role, all
+    /// non-edit tools, user template and permission restrictions. Both the
+    /// source and the destination must be granted independently.
+    pub fn select_file_edit_profile(
+        &mut self,
+        profile: xai_grok_sampling_types::FileEditToolProfile,
+    ) -> Result<bool, &'static str> {
+        if !(self.supports_file_edit_switch()
+            || (self.builtin_name == Some(BuiltinAgentName::GeneralPurpose)
+                && self.inject_default_tools))
+            || !self.child_permission_ceiling().allow_mutations
+        {
+            return Err("the active agent cannot switch edit tools");
+        }
+        let mut slots = self.tool_config.tools.iter().enumerate().filter(|(_, t)| {
+            matches!(
+                t.id.as_str(),
+                "GrokBuild:search_replace"
+                    | "GrokBuildHashline:hashline_edit"
+                    | "Codex:apply_patch"
+            )
+        });
+        let Some((index, current)) = slots.next() else {
+            return Err("the active agent has no file edit tool");
+        };
+        if slots.next().is_some()
+            || current.name_override.is_some()
+            || current.params_name_overrides.is_some()
+        {
+            return Err("the configured edit tool cannot be represented on the target model");
+        }
+        if !self.hosted_tool_allowed(&current.id) {
+            return Err("the active file edit tool is restricted");
+        }
+        if (current.id == "Codex:apply_patch") == profile.uses_apply_patch() {
+            return Ok(false);
+        }
+        let replacement = if profile.uses_apply_patch() {
+            ToolConfig::for_tool::<codex::ApplyPatchTool>()
+        } else {
+            self.stock_edit_tool
+                .clone()
+                .unwrap_or_else(ToolConfig::for_tool::<grok_build::SearchReplaceTool>)
+        };
+        if !self.hosted_tool_allowed(&replacement.id) {
+            return Err("the target file edit tool is restricted");
+        }
+        if profile.uses_apply_patch() {
+            self.stock_edit_tool = Some(current.clone());
+            self.system_prompt = TemplateOverride::Codex;
+        } else {
+            self.system_prompt = TemplateOverride::None;
+        }
+        *self
+            .tool_config
+            .tools
+            .get_mut(index)
+            .expect("index from tool_config") = replacement;
+        Ok(true)
+    }
+
     /// Swap the definition's file tools for the equivalents in `file_tools` (hashline vs standard), slot by slot.
     /// Never grants a slot the definition doesn't already have (read-only toolsets stay read-only).
     pub fn override_file_tools(
@@ -1463,7 +1558,23 @@ impl AgentDefinition {
             ],
             ["GrokBuild:grep", "GrokBuildHashline:hashline_grep"],
         ];
+        let stock_edit_allowed = self.hosted_tool_allowed("GrokBuild:search_replace");
         for tool in self.tool_config.tools.iter_mut() {
+            if tool.id == "Codex:apply_patch" {
+                self.stock_edit_tool = file_tools
+                    .iter()
+                    .find(|t| {
+                        matches!(
+                            t.id.as_str(),
+                            "GrokBuild:search_replace" | "GrokBuildHashline:hashline_edit"
+                        )
+                    })
+                    .cloned();
+                continue;
+            }
+            if tool.id == "GrokBuild:search_replace" && !stock_edit_allowed {
+                continue;
+            }
             let Some(slot) = FILE_TOOL_SLOTS
                 .iter()
                 .find(|slot| slot.contains(&tool.id.as_str()))
@@ -1491,6 +1602,7 @@ impl AgentDefinition {
             builtin_name: None,
             prompt_mode: PromptMode::Extend,
             tool_config: default_agent_toolset(),
+            stock_edit_tool: None,
             capability_mode: None,
             permission_mode: PermissionMode::Default,
             permission_mode_explicit: false,
@@ -1706,6 +1818,57 @@ fn yaml_declares_permission_mode(yaml_content: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_edit_profile_preserves_role_custom_names_and_hashline_parameters() {
+        use xai_grok_sampling_types::FileEditToolProfile::*;
+        let mut def = AgentDefinition::default_grok_build();
+        def.user_message_template = UserMessageTemplate::Custom("User text".into());
+        def.prompt_body = Some("Review before editing".into());
+        def.tool_config.tools.first_mut().unwrap().name_override = Some("my_shell".into());
+        def.override_file_tools(vec![
+            ToolConfig::from_id("GrokBuildHashline:hashline_edit").with_param("hash_len", 8),
+        ]);
+        let original = def.to_json_value();
+        assert!(def.select_file_edit_profile(ApplyPatchFreeform).unwrap());
+        assert!(!def.select_file_edit_profile(ApplyPatchJson).unwrap());
+        assert!(def.tool_config.tools.iter().any(|t| t.id == "Codex:apply_patch"));
+        assert!(def.tool_config.tools.iter().all(|t| !t.id.contains("hashline_edit")));
+        assert_eq!(def.name, "grok-build");
+        assert_eq!(def.prompt_body.as_deref(), Some("Review before editing"));
+        assert_eq!(def.user_message_template, UserMessageTemplate::Custom("User text".into()));
+        assert_eq!(def.tool_config.tools.first().unwrap().name_override.as_deref(), Some("my_shell"));
+        assert!(def.select_file_edit_profile(StockEdit).unwrap());
+        assert_eq!(def.to_json_value(), original);
+    }
+
+    #[test]
+    fn file_edit_profile_cannot_widen_grants_or_retype_custom_agents() {
+        use xai_grok_sampling_types::FileEditToolProfile::ApplyPatchJson;
+        let mut denied = AgentDefinition::default_grok_build();
+        denied.session_tools_denylist = Some(vec!["search_replace".into()]);
+        denied.override_file_tools(vec![ToolConfig::from_id("GrokBuildHashline:hashline_edit")]);
+        let mut excluded = AgentDefinition::default_grok_build();
+        excluded.disallowed_tools.push("apply_patch".into());
+        let mut restricted = AgentDefinition::default_grok_build();
+        restricted.session_tools_allowlist = Some(vec!["search_replace".into()]);
+        let mut curated = AgentDefinition::default_grok_build();
+        curated.inject_default_tools = false;
+        let mut plan = AgentDefinition::default_grok_build();
+        plan.permission_mode = PermissionMode::Plan;
+        for mut def in [
+            AgentDefinition::explore(),
+            AgentDefinition::plan(),
+            AgentDefinition::grok_build_plan(),
+            AgentDefinition::grok_build_orchestrator(),
+            AgentDefinition::builtin_defaults("grok-build", "shadow"),
+            curated, plan, denied, restricted, excluded,
+        ] {
+            let original = def.to_json_value();
+            assert!(def.select_file_edit_profile(ApplyPatchJson).is_err(), "{}", def.name);
+            assert_eq!(def.to_json_value(), original);
+        }
+    }
     /// Pins the `spawn_subagent` rename to the shared predicate.
     #[test]
     fn task_tool_rename_matches_task_tool_id_predicate() {

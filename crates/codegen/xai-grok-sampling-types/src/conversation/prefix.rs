@@ -86,6 +86,7 @@ impl HistoryProjector {
             return request;
         }
 
+        crate::file_edit::append_transition_note(&mut request);
         request.search_admission.get_or_insert_with(|| {
             SearchAdmission::for_row(config.supports_search_tool, &request.tools)
         });

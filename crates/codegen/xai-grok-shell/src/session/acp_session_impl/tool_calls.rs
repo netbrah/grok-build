@@ -5,6 +5,9 @@ use super::*;
 use futures::StreamExt;
 use tracing::Instrument;
 use xai_grok_hooks::result::HookDecision;
+use xai_grok_tools::implementations::codex::apply_patch::{ApplyPatchInput, PatchPlan};
+
+use xai_grok_workspace::permission::types::patch_preview;
 #[path = "wait_interrupt.rs"]
 mod wait_interrupt;
 use wait_interrupt::{
@@ -1681,6 +1684,27 @@ impl SessionActor {
         let args_str = crate::session::helpers::tool_input_parsing::normalize_empty_arguments(
             &call.function.arguments,
         );
+        // Patch arguments never pass through JSON concatenation recovery. Decode
+        // the struct before a generic JSON map can erase duplicate keys.
+        if matches!(
+            inventory.tool_identity(&call.function.name),
+            Some((
+                xai_grok_tools::types::tool::ToolKind::Edit,
+                xai_grok_tools::types::tool::ToolNamespace::Codex
+            ))
+        ) && let Err(error) = serde_json::from_str::<ApplyPatchInput>(args_str)
+        {
+            self.handle_tool_parse_error(
+                &tool_call_id,
+                &call.id,
+                &call.function.name,
+                xai_tool_runtime::ToolError::invalid_arguments(error.to_string()),
+                &call.function.arguments,
+                model_id_str,
+            )
+            .await?;
+            return Ok(Err(ToolLoop::ToolParsingError));
+        }
         let parse_result = serde_json::from_str::<serde_json::Value>(args_str);
         let mut concatenated_json_count: usize = 0;
         let mut raw_input = match &parse_result {
@@ -1867,7 +1891,7 @@ impl SessionActor {
             }
         }
         // Coercion, file resolution and hook rewrites must finish before a prompt binds its arguments.
-        let validated = match inventory.validate_call(&call.function.name, &raw_input) {
+        let mut validated = match inventory.validate_call(&call.function.name, &raw_input) {
             Ok(validated) => validated,
             Err(error) => {
                 self.handle_tool_parse_error(
@@ -1903,10 +1927,46 @@ impl SessionActor {
                 .await?;
             return Ok(Err(ToolLoop::Continue));
         }
-        let tool_call_display = mcp_preparation
-            .approval(self, &tool_call_id, &call.function.name, &mut tool_input)
-            .await;
-        if mcp_preparation.requires_resolved_permission()
+        let patch_plan = if validated.patch().is_some() {
+            let resources = bridge.shared_resources().await;
+            let permissions = self.permissions.clone();
+            let mode = (permissions.is_yolo_mode(), permissions.is_auto_mode());
+            let plan_mode = self.plan_mode.clone();
+            match Box::pin(validated.prepare_patch(
+                &resources,
+                self.tool_context.cwd.as_path(),
+                self.startup_hints.is_subagent,
+                move || {
+                    !plan_mode.lock().is_active()
+                        && mode == (permissions.is_yolo_mode(), permissions.is_auto_mode())
+                },
+            ))
+            .await
+            {
+                Ok(plan) => plan,
+                Err(error) => {
+                    self.handle_tool_not_executed(&call.id, &tool_call_id, error.to_string())
+                        .await?;
+                    return Ok(Err(ToolLoop::Continue));
+                }
+            }
+        } else {
+            None
+        };
+        let tool_call_display = if let Some(plan) = &patch_plan {
+            self.send_tool_call_start_with_plan(
+                &tool_call_id,
+                &call.function.name,
+                tool_input.clone(),
+                Some(plan),
+            )
+            .await
+        } else {
+            mcp_preparation
+                .approval(self, &tool_call_id, &call.function.name, &mut tool_input)
+                .await
+        };
+        if (patch_plan.is_some() || mcp_preparation.requires_resolved_permission())
             && let Err(error) = &tool_call_display
         {
             self.handle_tool_not_executed(&call.id, &tool_call_id, error.to_string())
@@ -1936,9 +1996,12 @@ impl SessionActor {
                 .as_ref()
                 .map(|(t, k, r)| (Some(t.clone()), Some(*k), Some(r.clone())))
                 .unwrap_or((None, None, None));
+            let (locations, content) = patch_plan.as_deref().map(patch_preview).unzip();
             let tool_call_update = acp::ToolCallUpdate::new(
                 tool_call_id.clone(),
                 acp::ToolCallUpdateFields::new()
+                    .locations(locations)
+                    .content(content)
                     .title(perm_title)
                     .kind(perm_kind)
                     .raw_input(perm_raw_input),
@@ -2032,6 +2095,10 @@ impl SessionActor {
                     pending_reservation.arm(self.notifications.gateway.clone());
                 self.permissions
                     .request(PermissionRequest {
+                        patch_accesses: patch_plan
+                            .iter()
+                            .flat_map(|plan| plan.permission_accesses())
+                            .collect(),
                         path_context,
                         session_id: Some(self.session_info.id.0.to_string()),
                         subagent_type: subagent_attr.as_ref().map(|a| a.subagent_type.clone()),
@@ -2494,6 +2561,16 @@ impl SessionActor {
         wire_name: &str,
         tool_call_input: ToolInput,
     ) -> Result<(String, acp::ToolKind, serde_json::Value), acp::Error> {
+        self.send_tool_call_start_with_plan(tool_call_id, wire_name, tool_call_input, None)
+            .await
+    }
+    async fn send_tool_call_start_with_plan(
+        &self,
+        tool_call_id: &acp::ToolCallId,
+        wire_name: &str,
+        tool_call_input: ToolInput,
+        plan: Option<&PatchPlan>,
+    ) -> Result<(String, acp::ToolKind, serde_json::Value), acp::Error> {
         #[allow(unused_mut)]
         let mut raw_input = match &tool_call_input {
             ToolInput::SendSubagentMessage(message) => serde_json::to_value(message)?,
@@ -2665,12 +2742,17 @@ impl SessionActor {
                     vec![],
                 )
             }
-            ToolInput::ApplyPatch(_) => (
-                "Apply patch".to_string(),
-                acp::ToolKind::Edit,
-                vec![],
-                vec![],
-            ),
+            ToolInput::ApplyPatch(_) => {
+                let plan =
+                    plan.ok_or_else(|| acp::Error::internal_error().data("Missing patch preview"))?;
+                let (locations, content) = patch_preview(plan);
+                (
+                    "Apply patch".to_string(),
+                    acp::ToolKind::Edit,
+                    locations,
+                    content,
+                )
+            }
             ToolInput::SendFeedback(_) => (
                 "Feedback drafted".to_string(),
                 acp::ToolKind::Other,

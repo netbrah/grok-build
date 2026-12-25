@@ -1608,21 +1608,48 @@ impl SessionActor {
         crate::session::tool_index::Bm25ToolSearchIndex::new(self.tool_metadata_snapshot.clone())
             .list_server_summaries()
     }
-    /// The session's tool-search results for a query, over the live tool-metadata snapshot.
-    /// H2 executor (apex-waj.57, D7): the answer corpus for a client-executed
-    /// `tool_search_call`. Sibling of [`Self::connected_server_summaries`], which reads
-    /// the same `tool_metadata_snapshot` clone. An empty snapshot yields an empty result
-    /// list (the honest zero R3 requires), not an error.
-    pub(crate) fn tool_search_results(
+    /// Evaluate both ordinary and native search against the exact turn
+    /// inventory. A list-change notification during inference cannot widen it.
+    pub(crate) fn search_pinned_tools(
         &self,
+        tools: &[xai_grok_sampling_types::ToolSpec],
         query: &str,
         limit: usize,
     ) -> Vec<xai_grok_tools::types::tool_index::ToolSearchResult> {
+        use crate::session::tool_index::{
+            Bm25ToolSearchIndex, ToolMetadata, ToolMetadataSnapshot, extract_parameter_names,
+        };
         use xai_grok_tools::types::tool_index::ToolSearchIndex;
-        crate::session::tool_index::Bm25ToolSearchIndex::new(self.tool_metadata_snapshot.clone())
-            .search_snapshot(query, limit)
-            .results
+        if query.trim().is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let tools = tools.iter()
+            .filter(|tool| tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred)
+            .map(|tool| {
+                let qualified = tool.deferred_name();
+                let (server, name) = qualified.split_once("__").unwrap_or(("", &qualified));
+                ToolMetadata {
+                    qualified_name: qualified.clone(),
+                    server_name: server.to_owned(),
+                    tool_name: name.to_owned(),
+                    description: tool.description.clone().unwrap_or_default(),
+                    parameters: extract_parameter_names(&tool.parameters),
+                    input_schema: tool.parameters.clone(),
+                }
+            }).collect();
+        let index = Bm25ToolSearchIndex::new(std::sync::Arc::new(std::sync::Mutex::new(
+            ToolMetadataSnapshot { tools, servers: Vec::new(), mcp_initialized: true },
+        )));
+        if let Some(names) = query.trim().strip_prefix("select:") {
+            let mut seen = std::collections::HashSet::new();
+            return names.split(',').map(str::trim)
+                .filter_map(|name| index.search_snapshot(name, 1).results.into_iter().next()
+                    .filter(|hit| hit.tool_name == name && seen.insert(hit.tool_name.clone())))
+                .take(limit).collect();
+        }
+        index.search_snapshot(query, limit).results
     }
+
     /// True when this bound row withholds `search_tool` and `use_tool`.
     /// That is the C3 rule: eligible Codex Server row, and selection keeps at
     /// least one namespaced MCP member. An empty C3 set leaves the bridge.

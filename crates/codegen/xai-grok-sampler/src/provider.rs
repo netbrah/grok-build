@@ -304,6 +304,7 @@ pub struct MultiAgentModeAnchor {
     /// Index at which D was injected into the request's `input` array.
     pub(crate) position: usize,
     pub(crate) prefix_sha: [u8; 32],
+    pub(crate) binding: Option<(String, xai_grok_sampling_types::ReplayAffinity)>,
 }
 
 /// Per-request placement state for the unified `<multi_agent_mode>`
@@ -402,6 +403,7 @@ fn inject_multi_agent_mode_item(
         // request must reproduce byte-identically.
         *anchor = Some(MultiAgentModeAnchor {
             position: insert_at,
+            binding: None,
             prefix_sha: prefix_fingerprint(
                 input
                     .get(..insert_at)
@@ -509,20 +511,26 @@ fn ensure_reasoning_object(request_body: &mut Value) -> &mut serde_json::Map<Str
         .expect("responses request reasoning field must be a JSON object")
 }
 
-/// Whether a developer input item carries the multi_agent_mode marker.
+/// Only the policy writer emits an anonymous developer message with this
+/// exact body before raw replay and trusted reminders are restored.
 pub(crate) fn is_multi_agent_mode_item(item: &Value) -> bool {
-    let role = item.get("role").and_then(Value::as_str);
-    if role != Some("developer") {
+    if item.get("role").and_then(Value::as_str) != Some("developer")
+        || item.get("type").and_then(Value::as_str) != Some("message")
+        || item.get("id").is_some()
+    {
         return false;
     }
-    let Some(content) = item.get("content").and_then(Value::as_array) else {
+    let Some([part]) = item.get("content").and_then(Value::as_array).map(Vec::as_slice) else {
         return false;
     };
-    content.iter().any(|part| {
-        part.get("text")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.contains(MULTI_AGENT_MODE_OPEN_TAG))
-    })
+    matches!(part.get("type").and_then(Value::as_str), Some("input_text" | "text"))
+        && matches!(
+            part.get("text").and_then(Value::as_str)
+                .and_then(|text| text.strip_prefix(MULTI_AGENT_MODE_OPEN_TAG))
+                .and_then(|text| text.strip_suffix(MULTI_AGENT_MODE_CLOSE_TAG)),
+            Some(PROACTIVE_MULTI_AGENT_MODE_TEXT | EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT
+                | PROACTIVE_MULTI_AGENT_MODE_TEXT_EXPANDED | EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT_EXPANDED)
+        )
 }
 
 /// Provenance: netbrah/codex@b4d4b125cc codex-rs/codex-api/src/endpoint/content_type_compat.rs:16 :: normalize_content_types (re-expressed — the wire-shim half of the R0 item; the fork's companion 197ea1642c flatten half was NOT ported; ledger §R0)
@@ -660,7 +668,7 @@ mod tests {
     fn codex_v2_replaces_stale_mode_item() {
         let mut body = serde_json::json!({
             "input": [
-                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "<multi_agent_mode>stale</multi_agent_mode>"}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "<multi_agent_mode>explicit_request_only</multi_agent_mode>"}]},
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
             ]
         });

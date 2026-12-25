@@ -1,4 +1,13 @@
 use xai_grok_permission_rules::types::AccessKind;
+impl crate::implementations::codex::apply_patch::PatchPlan {
+    /// A patch is a single permission dialog, intersected with the rules for
+    /// each individual file, including both sides of every move.
+    pub fn permission_accesses(&self) -> impl Iterator<Item = AccessKind> {
+        self.edits()
+            .map(|edit| AccessKind::Edit(edit.path.to_string_lossy().into_owned()))
+    }
+}
+
 /// Classification is an allowlist of read-only tools: a tool is `Read`/`Grep`/`WebSearch` only when it
 /// reads state or touches nothing but the session's own bookkeeping. Every other tool prompts as an
 /// edit, a command, an MCP call, or a fetch, so a new `ToolInput` variant cannot run unasked.

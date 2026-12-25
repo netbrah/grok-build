@@ -497,10 +497,6 @@ impl ToolServerHandler for SessionRoutedToolHandler {
             Some(v) => v.rewrite_json_inbound(args.clone()),
             None => args.clone(),
         };
-        let request = match inventory.validate_call(self.name(), &dispatch_args) {
-            Ok(request) => request,
-            Err(error) => return terminal_only(Err(error)),
-        };
         let tool = inventory.tool_identity(self.name());
         let path = crate::permission::SandboxPath::for_tool(tool, mode)
             .for_call(
@@ -517,22 +513,50 @@ impl ToolServerHandler for SessionRoutedToolHandler {
             && let Some(supplied) = ctx.get::<xai_grok_tools::registry::types::ToolApproval>()
         {
             Ok((*supplied).clone())
-        } else if enforced || request.requires_prompt() {
-            crate::permission::approve_hub_call(
-                &self.workspace,
-                &session,
-                self.name(),
-                &call_id,
-                &args,
-                request,
-                path.prompt_gate(),
-            )
-            .await
         } else {
-            request.approve(false)
+            let mut request = match inventory.validate_call(self.name(), &dispatch_args) {
+                Ok(request) => request,
+                Err(error) => return terminal_only(Err(error)),
+            };
+            if request.patch().is_some() {
+                let live = Arc::downgrade(&session);
+                let policy = session.approval.policy();
+                let yolo = session.yolo_mode();
+                let sandbox = self.workspace.shared.sandbox();
+                let sandbox_mode = sandbox.as_ref().map(|s| s.mode());
+                if let Err(error) = request
+                    .prepare_patch(
+                        &toolset.resources,
+                        session.cwd(),
+                        session.depth() > 0,
+                        move || {
+                            live.upgrade().is_some_and(|session| {
+                                session.approval.policy() == policy && session.yolo_mode() == yolo
+                            }) && sandbox.as_ref().map(|s| s.mode()) == sandbox_mode
+                        },
+                    )
+                    .await
+                {
+                    return terminal_only(Err(error));
+                }
+            }
+            if enforced || request.requires_prompt() {
+                crate::permission::approve_hub_call(
+                    &self.workspace,
+                    &session,
+                    self.name(),
+                    &call_id,
+                    &args,
+                    request,
+                    path.prompt_gate(),
+                )
+                .await
+            } else {
+                request.approve(false)
+            }
         };
-        match approval {
-            Ok(approval) => dispatch_ctx.insert(approval),
+        let approval = match approval {
+            Ok(approval) => approval,
             Err(error) => return terminal_only(Err(error)),
         };
         if path.follows_result_path()
@@ -567,12 +591,18 @@ impl ToolServerHandler for SessionRoutedToolHandler {
         }
         if path == crate::permission::SandboxPath::None
             && let Some(sandbox) = &sandbox
-            && let Err(refused) =
-                crate::permission::refuse_mode_layer_write(sandbox, &session, self.name(), &args)
-                    .await
+            && let Err(refused) = crate::permission::refuse_mode_layer_write(
+                sandbox,
+                &session,
+                self.name(),
+                &args,
+                approval.patch_plan(),
+            )
+            .await
         {
             return terminal_only(Err(refused));
         }
+        dispatch_ctx.insert(approval);
         tracing::debug!(
             tool = %self.name(),
             call_id = %call_id,

@@ -8,6 +8,7 @@ use crate::prompt::agents_md::{self, AgentConfigFile};
 use crate::prompt::template::{apply_patch_template, base_template, subagent_template};
 use serde::de;
 use serde::{Deserialize, Serialize};
+use xai_grok_sampling_types::PatchMode;
 /// Selects which base template to use for `Extend` mode rendering.
 ///
 /// Built-in variants decrypt the template on demand and never store the plaintext persistently, ensuring it is zeroed after use.
@@ -231,7 +232,13 @@ impl PromptContext {
     ///
     /// These are the agent-specific values that get merged with the tool context in `TemplateRenderer::render_with_extra()`.
     pub fn placeholders(&self) -> serde_json::Value {
+        self.placeholders_for_patch_mode(PatchMode::Json)
+    }
+
+    fn placeholders_for_patch_mode(&self, mode: PatchMode) -> serde_json::Value {
         serde_json::json!({
+            "patch_freeform": mode == PatchMode::Freeform,
+            "memory_read_only": self.audience == PromptAudience::Subagent,
             "memory_enabled": self.memory_enabled,
             "memory_v2_enabled": self.memory_v2_enabled,
             "memory_global_path": self.memory_global_path.as_deref().unwrap_or(""),
@@ -266,7 +273,17 @@ impl PromptContext {
     ///
     /// Hosts that do not own a [`ToolBridge`] use this path so they still consume the production base-template and prompt-body composition.
     pub fn render_with_renderer(&self, renderer: &TemplateRenderer) -> Option<String> {
-        let placeholders = self.placeholders();
+        self.render_with_patch_mode(renderer, PatchMode::Json)
+    }
+
+    /// JSON is the portable form. An admitted custom-tool attempt can select
+    /// the matching raw example without changing the persisted context.
+    pub fn render_with_patch_mode(
+        &self,
+        renderer: &TemplateRenderer,
+        mode: PatchMode,
+    ) -> Option<String> {
+        let placeholders = self.placeholders_for_patch_mode(mode);
         let render = |template: &str| renderer.render_with_extra(template, &placeholders).ok();
         let prompt = match self.prompt_mode {
             PromptMode::Extend => {

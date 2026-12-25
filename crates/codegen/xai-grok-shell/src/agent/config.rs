@@ -5071,7 +5071,18 @@ pub(crate) fn entry_config_from_default_row(
             .or_else(|| row.max_output_tokens.and_then(|v| u32::try_from(v).ok())),
         api_backend,
         auth_scheme: row.auth_scheme,
-        agent_type: default_agent_type(),
+        // Only catalog declarations select these built-in edit profiles.
+        // User-configured rows keep their explicit agent or the normal default.
+        agent_type: match row.model_family {
+            Some(xai_grok_sampling_types::ModelFamily::Codex) => "codex".to_owned(),
+            Some(
+                xai_grok_sampling_types::ModelFamily::Xai
+                | xai_grok_sampling_types::ModelFamily::Anthropic
+                | xai_grok_sampling_types::ModelFamily::Google
+                | xai_grok_sampling_types::ModelFamily::OpenAi,
+            ) => "grok-build".to_owned(),
+            _ => default_agent_type(),
+        },
         inference_idle_timeout_secs: None,
         max_retries: None,
         rate_limit_retry_threshold: None,
@@ -5479,7 +5490,7 @@ pub struct ConfigModelOverride {
     pub supports_search_tool: Option<bool>,
     /// Per-row tool search mode (`off` | `server` | `client`).
     /// Absent inherits the resolved row. An explicit value replaces it and
-    /// is the switch. Messages `client` is rejected at config load.
+    /// selects the mode. Messages client projection also requires its beta.
     /// `supports_search_tool = true` still maps when this is absent
     /// (Messages → server, Responses → client).
     #[serde(default)]
@@ -6655,8 +6666,19 @@ impl ModelInfo {
             self.auth_scheme,
         );
         let mut wire = self.wire_capabilities.clone().unwrap_or_default();
-        // No deployment currently admits the internal Lite envelope.
-        wire.responses_framing = xai_grok_sampling_types::ResponsesFraming::Standard;
+        if !provider.admits_lite(url) {
+            wire.responses_framing = xai_grok_sampling_types::ResponsesFraming::Standard;
+        }
+        if self.api_backend == ApiBackend::Responses && provider.admits_openai(url) {
+            if self.id.iter().chain(std::iter::once(&self.model))
+                .any(|name| xai_grok_sampling_types::gpt_at_least(name, 6, 2))
+            {
+                wire.prompt_profile = xai_grok_sampling_types::PromptProfile::Developer;
+            }
+            if self.wire_capabilities.is_none() {
+                wire.custom_tools = xai_grok_sampling_types::CustomTools::ResponsesCustomGrammar;
+            }
+        }
         wire.context_window = Some(self.context_window);
         wire.max_request_bytes = Some(
             self.max_request_bytes
@@ -7617,6 +7639,7 @@ pub(crate) fn sampling_config_for_model(
     let allowed = route.provider.allows_session(&credentials.base_url);
     SamplerConfig {
         session_betas: Default::default(),
+        codex_child: None,
         route: Some(route),
         api_key: credentials.api_key.filter(|_| !session || allowed),
         model: model_name,
