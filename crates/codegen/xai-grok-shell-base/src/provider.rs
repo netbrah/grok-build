@@ -3,7 +3,7 @@
 use crate::util::{is_trusted_cli_chat_proxy_url, is_trusted_xai_https_url, is_xai_api_bearer_url};
 use url::Url;
 pub use xai_grok_config::{RequestCompression, RouteProfile};
-use xai_grok_sampling_types::{AuthScheme, ModelFamily, WireCapabilities};
+use xai_grok_sampling_types::{ApiBackend, AuthScheme, ModelFamily, WireCapabilities};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthMethod {
@@ -166,7 +166,8 @@ impl ProviderConfig {
                     || (profile == OpenAiPublicApi
                         && deployment == Deployment::Direct
                         && auth_method == AuthMethod::ApiKey
-                        && is_pinned_chatgpt_plan_url(endpoint.as_ref()))),
+                        && auth_scheme == AuthScheme::Bearer
+                        && is_exact_openai_public_v1_url(endpoint.as_ref()))),
         };
         Self {
             provider_id: id.to_owned(),
@@ -235,6 +236,39 @@ impl ProviderConfig {
             }
     }
 
+    /// Strict route, credential, and wire eligibility gate for OpenAI Responses WebSocket v2.
+    /// Permits WS ONLY when `backend == ApiBackend::Responses` and one of:
+    /// - `RouteProfile::OpenAiProxy` with `Deployment::ManagedProxy` and `AuthMethod::SessionToken`, OR
+    /// - `RouteProfile::OpenAiPublicApi` with `Deployment::Direct`, exact URL
+    ///   `https://api.openai.com/v1` (zero userinfo, query string, or fragment), and static
+    ///   `AuthMethod::ApiKey`.
+    /// Explicitly rejects `ExecCommand`, `LeasedCredential` (`ChatGptPlan`/`CopilotPlan`),
+    /// `Custom`, Azure/Bedrock/Vertex, and any mismatched origin or auth method.
+    pub fn admits_responses_ws(
+        &self,
+        base_url: &str,
+        auth_method: AuthMethod,
+        backend: ApiBackend,
+    ) -> bool {
+        if backend != ApiBackend::Responses
+            || !self.quirks.supports_websockets
+            || self.auth_method != auth_method
+            || !self.matches_endpoint(base_url)
+        {
+            return false;
+        }
+        match (self.profile, self.deployment, auth_method) {
+            (RouteProfile::OpenAiProxy, Deployment::ManagedProxy, AuthMethod::SessionToken) => {
+                self.session_token_allowed && is_trusted_cli_chat_proxy_url(base_url)
+            }
+            (RouteProfile::OpenAiPublicApi, Deployment::Direct, AuthMethod::ApiKey) => {
+                self.auth_scheme == AuthScheme::Bearer
+                    && is_exact_openai_public_v1_url(self.endpoint.as_ref())
+            }
+            _ => false,
+        }
+    }
+
     pub fn matches_endpoint(&self, base_url: &str) -> bool {
         self.endpoint
             .as_ref()
@@ -300,6 +334,14 @@ fn has_clean_https_origin(url: &Url) -> bool {
         && url.port().is_none()
         && url.query().is_none()
         && url.fragment().is_none()
+}
+
+fn is_exact_openai_public_v1_url(url: Option<&Url>) -> bool {
+    url.is_some_and(|u| {
+        has_clean_https_origin(u)
+            && u.host_str() == Some("api.openai.com")
+            && u.path() == "/v1"
+    })
 }
 
 fn is_pinned_chatgpt_plan_url(url: Option<&Url>) -> bool {
@@ -537,5 +579,164 @@ mod tests {
             !copilot.permits_header("Copilot-Integration-Id", "https://api.githubcopilot.com"),
             "user extra_headers copy of Copilot-Integration-Id must be stripped"
         );
+    }
+
+    #[test]
+    fn admits_responses_ws_enforces_strict_route_and_credential_restrictions() {
+        let proxy_url = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
+        let openai_proxy = ProviderConfig::resolve(
+            &ProviderSelection::default(),
+            proxy_url,
+            Some(ModelFamily::Codex),
+            AuthMethod::SessionToken,
+            AuthScheme::Bearer,
+        );
+        assert!(openai_proxy.admits_responses_ws(
+            proxy_url,
+            AuthMethod::SessionToken,
+            ApiBackend::Responses
+        ));
+        assert!(!openai_proxy.admits_responses_ws(
+            proxy_url,
+            AuthMethod::SessionToken,
+            ApiBackend::ChatCompletions
+        ));
+        assert!(!openai_proxy.admits_responses_ws(
+            proxy_url,
+            AuthMethod::ApiKey,
+            ApiBackend::Responses
+        ));
+        assert!(!openai_proxy.admits_responses_ws(
+            "https://api.openai.com/v1",
+            AuthMethod::SessionToken,
+            ApiBackend::Responses
+        ));
+
+        let openai_proxy_apikey = ProviderConfig::resolve(
+            &ProviderSelection::default(),
+            proxy_url,
+            Some(ModelFamily::OpenAi),
+            AuthMethod::ApiKey,
+            AuthScheme::Bearer,
+        );
+        assert!(!openai_proxy_apikey.admits_responses_ws(
+            proxy_url,
+            AuthMethod::ApiKey,
+            ApiBackend::Responses
+        ));
+
+        let openai_public = ProviderConfig::resolve(
+            &ProviderSelection::default(),
+            "https://api.openai.com/v1",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::ApiKey,
+            AuthScheme::Bearer,
+        );
+        assert!(openai_public.admits_responses_ws(
+            "https://api.openai.com/v1",
+            AuthMethod::ApiKey,
+            ApiBackend::Responses
+        ));
+        assert!(!openai_public.admits_responses_ws(
+            "https://api.openai.com/v1",
+            AuthMethod::ApiKey,
+            ApiBackend::Messages
+        ));
+        assert!(!openai_public.admits_responses_ws(
+            "https://evil.example.com/v1",
+            AuthMethod::ApiKey,
+            ApiBackend::Responses
+        ));
+
+        // Reject dynamic ExecCommand, LeasedCredential (ChatGptPlan / CopilotPlan), Custom,
+        // Azure/Vertex/Anthropic, and any URL with userinfo, query, fragment, port, or extra path.
+        for (selection, url, auth) in [
+            (
+                ProviderSelection::default(),
+                "https://api.openai.com/v1",
+                AuthMethod::ExecCommand,
+            ),
+            (
+                ProviderSelection::default(),
+                "https://api.openai.com/v1",
+                AuthMethod::SessionToken,
+            ),
+            (
+                ProviderSelection {
+                    profile: Some(RouteProfile::ChatGptPlan),
+                    ..Default::default()
+                },
+                "https://api.openai.com/v1",
+                AuthMethod::LeasedCredential,
+            ),
+            (
+                ProviderSelection {
+                    profile: Some(RouteProfile::CopilotPlan),
+                    ..Default::default()
+                },
+                "https://api.githubcopilot.com",
+                AuthMethod::LeasedCredential,
+            ),
+            (
+                ProviderSelection {
+                    profile: Some(RouteProfile::Custom),
+                    ..Default::default()
+                },
+                "https://api.openai.com/v1",
+                AuthMethod::ApiKey,
+            ),
+            (
+                ProviderSelection::default(),
+                "https://example.openai.azure.com/v1",
+                AuthMethod::ApiKey,
+            ),
+            (
+                ProviderSelection::default(),
+                "https://us-east1-aiplatform.googleapis.com/v1",
+                AuthMethod::ApiKey,
+            ),
+            (
+                ProviderSelection::default(),
+                "https://bedrock-runtime.us-east-1.amazonaws.com/v1",
+                AuthMethod::ApiKey,
+            ),
+            (
+                ProviderSelection::default(),
+                "https://user:pass@api.openai.com/v1",
+                AuthMethod::ApiKey,
+            ),
+            (
+                ProviderSelection::default(),
+                "https://api.openai.com/v1?foo=bar",
+                AuthMethod::ApiKey,
+            ),
+            (
+                ProviderSelection::default(),
+                "https://api.openai.com/v1#frag",
+                AuthMethod::ApiKey,
+            ),
+            (
+                ProviderSelection::default(),
+                "https://api.openai.com:8443/v1",
+                AuthMethod::ApiKey,
+            ),
+            (
+                ProviderSelection::default(),
+                "https://api.openai.com/v1/extra",
+                AuthMethod::ApiKey,
+            ),
+        ] {
+            let route = ProviderConfig::resolve(
+                &selection,
+                url,
+                Some(ModelFamily::OpenAi),
+                auth,
+                AuthScheme::Bearer,
+            );
+            assert!(
+                !route.admits_responses_ws(url, auth, ApiBackend::Responses),
+                "route {selection:?} url={url} auth={auth:?} must not admit Responses WS"
+            );
+        }
     }
 }

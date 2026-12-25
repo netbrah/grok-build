@@ -1556,6 +1556,7 @@ impl SessionActor {
             model_family,
             strict_responses_input,
             normalize_content_types,
+            ws_config: crate::util::config::resolve_responses_ws_config(),
         };
         #[cfg(test)]
         let sampler_config = match &self.switches.mock_session_server {

@@ -966,6 +966,7 @@ async fn read_parent_sampling_config(
                 // runtime overrides; a None here would downgrade an ultra
                 // parent's children to the "max" no-menu fallback on the wire).
                 ultra_wire_effort: cfg.ultra_wire_effort,
+                ws_config: ctx.sampling_config.ws_config.clone(),
             };
             let model_id = ctx.model_id.clone();
             let global_model_id = ctx.models_manager.current_model_id();

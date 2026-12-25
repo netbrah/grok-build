@@ -80,6 +80,10 @@ fn registered_settings() {
             ("terminal_theme", ("GROK_TERMINAL_THEME", false)),
             ("multi_agent_v2", ("GROK_MULTI_AGENT_V2", false)),
             ("file_acceleration", ("GROK_FILE_ACCELERATION", false)),
+            (
+                "responses_websocket_v2",
+                ("GROK_RESPONSES_WEBSOCKET_V2", false),
+            ),
         ]),
     );
 }
@@ -124,6 +128,10 @@ fn every_registered_feature_reads_its_own_remote_setting() {
             // No remote tier: the proxy catalog carries no capability field;
             // the per-model row lives on the model entry (MA-3, spec Q1.1/Q1.2).
             Feature::MultiAgentV2 => {
+                assert!(spec.remote.is_none(), "{} grew a remote tier", spec.key);
+                continue;
+            }
+            Feature::ResponsesWebsocketV2 => {
                 assert!(spec.remote.is_none(), "{} grew a remote tier", spec.key);
                 continue;
             }
