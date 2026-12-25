@@ -179,7 +179,7 @@ mod session_kernel {
 
     use xai_grok_session_kernel::{
         chain::{advance_in_band, handover_valid, retract_cursor, sealed_prefix_len},
-        compaction::carry_cut,
+        compaction::{carry_cut, validate_cut, CompactionError},
         frame::{BranchHeadMoved, FrameClass, SegmentCutRef},
     };
 
@@ -200,7 +200,9 @@ mod session_kernel {
         assert_eq!(first + count as u64, end + 1);
 
         let classes: [bool; 6] = kani::any();
-        let mut in_band = 0;
+        let prior = u64::from(kani::any::<u8>());
+        kani::assume(prior < first && (first == 1 || prior > 0));
+        let mut in_band = prior;
         let mut out_of_band = 0;
         for i in 0..count {
             let class = if i > 0 && classes[i] {
@@ -211,10 +213,11 @@ mod session_kernel {
             };
             in_band = advance_in_band(in_band, class).unwrap();
         }
-        assert_eq!(in_band + out_of_band, count as u64);
+        assert_eq!(in_band + out_of_band, prior + count as u64);
 
+        let predecessor = if first == 1 { 1 } else { 2 };
         let actual = SegmentCutRef {
-            prev_gen: 1,
+            prev_gen: predecessor,
             prev_writer_uuid: kani::any(),
             accepted_through_seq: end,
             accepted_through_in_band_seq: in_band,
@@ -227,28 +230,28 @@ mod session_kernel {
             accepted_through_in_band_seq: kani::any(),
             accepted_tail_crc32c: kani::any(),
         };
-        let valid = handover_valid(2, end + 1, seal, actual);
+        let valid = handover_valid(predecessor + 1, end + 1, seal, actual);
         assert_eq!(
             valid,
-            seal.prev_gen == 1
+            seal.prev_gen == predecessor
                 && seal.prev_writer_uuid == actual.prev_writer_uuid
                 && seal.accepted_through_seq == end
                 && seal.accepted_through_in_band_seq == in_band
                 && seal.accepted_tail_crc32c == actual.accepted_tail_crc32c
         );
-        assert!(!handover_valid(1, end + 1, seal, actual));
-        assert!(!handover_valid(2, end, seal, actual));
+        assert!(!handover_valid(predecessor, end + 1, seal, actual));
+        assert!(!handover_valid(predecessor + 1, end, seal, actual));
 
-        // EmptyIntermediateLeaseGen: g3 can seal g1 only if g2 has no header.
-        let sparse = handover_valid(3, end + 1, seal, actual);
+        let sparse = handover_valid(predecessor + 2, end + 1, seal, actual);
         assert_eq!(sparse, valid);
         let populated = SegmentCutRef {
-            prev_gen: 2,
+            prev_gen: predecessor + 1,
             ..actual
         };
-        assert!(!handover_valid(3, end + 1, actual, populated));
+        assert!(!handover_valid(predecessor + 2, end + 1, actual, populated));
         kani::cover!(valid && count < physical);
         kani::cover!(sparse && first == 1 && out_of_band > 0 && count + 2 <= physical);
+        kani::cover!(sparse && prior > 0 && out_of_band > 0 && count < physical);
         kani::cover!(!valid && seal.accepted_tail_crc32c != actual.accepted_tail_crc32c);
     }
 
@@ -284,6 +287,13 @@ mod session_kernel {
         }
         let cut = carry_cut(6, candidate, &pairs).unwrap();
         assert!(candidate <= cut && cut <= 6);
+        assert!(validate_cut(6, cut, &pairs).is_ok());
+        let recorded = validate_cut(6, candidate, &pairs);
+        assert_eq!(recorded.is_ok(), candidate == cut);
+        assert_eq!(
+            matches!(recorded, Err(CompactionError::SplitPair)),
+            candidate < cut
+        );
         for i in candidate..=cut {
             let split = (pairs[0].0 <= i && i < pairs[0].1) || (pairs[1].0 <= i && i < pairs[1].1);
             assert_eq!(split, i != cut);

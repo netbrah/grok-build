@@ -4,9 +4,13 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use crate::frame::{
-    BranchHeadMoved, Frame, FrameClass, JournalEntryKind, LeaseAcquired, SegmentCursor,
-    SegmentCutRef,
+use crate::{
+    affinity::ReplayOverlay,
+    frame::{
+        BranchHeadMoved, CallRef, Frame, FrameClass, JournalEntryKind, LeaseAcquired, Operation,
+        SegmentCursor, SegmentCutRef, ToolResult, TxBatch,
+    },
+    pairing::DeferredToolsLoaded,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -21,6 +25,12 @@ pub enum ChainError {
     PartialBatch,
     #[error("unknown entry or inconsistent branch parent")]
     InvalidBranch,
+    #[error("pending tool calls must be settled before advancing the branch")]
+    PendingCalls,
+    #[error("tool result does not match a pending call and its recovery generation")]
+    InvalidResult,
+    #[error("operation ID was already committed")]
+    DuplicateOperation,
 }
 
 /// The physical tail may include delayed writes beyond this inclusive seal.
@@ -87,6 +97,55 @@ pub struct Journal<'a> {
     pub head: u64,
     /// Indexed by entry ID, including root. A rewind changes only `head`.
     pub parents: Vec<u64>,
+    /// A call can only finish normally in the generation that recorded it.
+    pub pending: BTreeMap<CallRef, u64>,
+    pub operations: BTreeMap<&'a str, &'a Frame>,
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct BranchView<'a> {
+    pub entries: Vec<&'a TxBatch>,
+    pub results: Vec<&'a ToolResult>,
+    pub loads: Vec<(u64, &'a DeferredToolsLoaded)>,
+    pub overlays: Vec<(u64, &'a ReplayOverlay)>,
+}
+
+impl<'a> Journal<'a> {
+    pub fn active_branch(&self) -> BranchView<'a> {
+        use JournalEntryKind as Entry;
+        let mut active = vec![false; self.parents.len()];
+        let mut head = self.head;
+        active[0] = true;
+        while head != 0 {
+            active[head as usize] = true;
+            head = self.parents[head as usize];
+        }
+        let mut view = BranchView::default();
+        for frame in &self.frames {
+            match frame.entry() {
+                Entry::TxBatch(batch) => {
+                    head = batch.entry_id;
+                    if active[head as usize] {
+                        view.entries.push(batch);
+                        view.loads.push((head, &batch.loads));
+                        view.overlays.push((head, &batch.overlays));
+                    }
+                }
+                Entry::BranchHeadMoved(moved) => head = moved.entry_id,
+                Entry::ToolResult(result) if active[result.call.entry_id as usize] => {
+                    view.results.push(result);
+                }
+                Entry::DeferredToolsLoaded(loads) if active[head as usize] => {
+                    view.loads.push((head, loads));
+                }
+                Entry::ReplayOverlayCommitted(overlay) if active[head as usize] => {
+                    view.overlays.push((head, overlay));
+                }
+                _ => {}
+            }
+        }
+        view
+    }
 }
 
 /// Input preserves physical order within each generation. Delivery across
@@ -128,6 +187,8 @@ pub fn fold(frames: &[Frame]) -> Result<Journal<'_>, ChainError> {
         frames: Vec::new(),
         head: 0,
         parents: vec![0],
+        pending: BTreeMap::new(),
+        operations: BTreeMap::new(),
     };
     for generation in generations {
         let mut segment = SegmentCursor::default();
@@ -139,9 +200,22 @@ pub fn fold(frames: &[Frame]) -> Result<Journal<'_>, ChainError> {
             segment
                 .accept(frame)
                 .map_err(|_| ChainError::InvalidSegment)?;
+            if let Some(Operation::V1 { operation_id, .. }) = frame.operation()
+                && journal.operations.insert(operation_id, frame).is_some()
+            {
+                return Err(ChainError::DuplicateOperation);
+            }
             match frame.entry() {
                 JournalEntryKind::LeaseAcquired(_) if index != 0 => {
                     return Err(ChainError::InvalidSequence);
+                }
+                JournalEntryKind::TurnOpened { .. }
+                | JournalEntryKind::TxBatch(_)
+                | JournalEntryKind::BranchHeadMoved(_)
+                | JournalEntryKind::LeaseReleased
+                    if !journal.pending.is_empty() =>
+                {
+                    return Err(ChainError::PendingCalls);
                 }
                 JournalEntryKind::LeaseReleased => released = true,
                 JournalEntryKind::TxBatch(batch) => {
@@ -152,6 +226,24 @@ pub fn fold(frames: &[Frame]) -> Result<Journal<'_>, ChainError> {
                     }
                     journal.parents.push(batch.parent_entry_id);
                     journal.head = batch.entry_id;
+                    for call in &batch.calls {
+                        let key = CallRef {
+                            entry_id: batch.entry_id,
+                            ordinal: call.ordinal,
+                        };
+                        journal.pending.insert(key, frame.generation());
+                    }
+                }
+                JournalEntryKind::ToolResult(result) => {
+                    let owner = journal
+                        .pending
+                        .remove(&result.call)
+                        .ok_or(ChainError::InvalidResult)?;
+                    if result.call.entry_id != journal.head
+                        || result.interrupted != (owner != frame.generation())
+                    {
+                        return Err(ChainError::InvalidResult);
+                    }
                 }
                 JournalEntryKind::TurnCommitted | JournalEntryKind::TurnClosed => {
                     return Err(ChainError::PartialBatch);
@@ -171,7 +263,7 @@ pub fn fold(frames: &[Frame]) -> Result<Journal<'_>, ChainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{INLINE_LIMIT, Payload, SEGMENT_LIMIT, TxBatch};
+    use crate::frame::{INLINE_LIMIT, Payload, SEGMENT_LIMIT, ToolCall, TurnBinding};
     use JournalEntryKind as Entry;
 
     fn lease(generation: u64, seq: u64, prev_cut: Option<SegmentCutRef>) -> Frame {
@@ -182,8 +274,20 @@ mod tests {
         Frame::new(generation, seq, Entry::LeaseAcquired(header)).unwrap()
     }
 
+    fn binding() -> TurnBinding {
+        TurnBinding {
+            model: "model".into(),
+            effort: "high".into(),
+        }
+    }
+
     fn batch(seq: u64, id: u64, parent: u64) -> Frame {
-        Frame::new(1, seq, Entry::TxBatch(TxBatch::new(id, parent, vec![]))).unwrap()
+        Frame::new(
+            1,
+            seq,
+            Entry::TxBatch(TxBatch::new(id, parent, binding(), vec![])),
+        )
+        .unwrap()
     }
 
     fn rewind(seq: u64, entry_id: u64, parent_entry_id: u64) -> Frame {
@@ -196,6 +300,148 @@ mod tests {
             }),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn only_unanswered_calls_can_be_interrupted_after_each_crash() {
+        let mut turn = TxBatch::new(1, 0, binding(), vec![]);
+        turn.calls = [0, 1]
+            .map(|ordinal| ToolCall {
+                ordinal,
+                input: Payload::new(b"request"),
+            })
+            .into();
+        let mut disk = vec![
+            lease(1, 1, None),
+            Frame::new(1, 2, Entry::TxBatch(turn)).unwrap(),
+        ];
+        let key = |entry_id, ordinal| CallRef { entry_id, ordinal };
+        let answer = |generation, seq, call, interrupted| {
+            Frame::new(
+                generation,
+                seq,
+                Entry::ToolResult(ToolResult {
+                    call,
+                    interrupted,
+                    output: Payload::new(b"result"),
+                }),
+            )
+            .unwrap()
+        };
+        let reject = |prefix: &[Frame], record, error| {
+            let mut invalid = prefix.to_vec();
+            invalid.push(record);
+            assert_eq!(fold(&invalid), Err(error));
+        };
+        for orphan in [key(0, 0), key(1, 2), key(2, 0)] {
+            reject(
+                &disk,
+                answer(1, 3, orphan, false),
+                ChainError::InvalidResult,
+            );
+        }
+        reject(
+            &disk,
+            answer(1, 3, key(1, 0), true),
+            ChainError::InvalidResult,
+        );
+        disk.push(lease(2, 3, fold(&disk).unwrap().tail));
+        reject(
+            &disk,
+            answer(2, 4, key(1, 1), false),
+            ChainError::InvalidResult,
+        );
+        disk.push(answer(2, 4, key(1, 1), true));
+        disk.push(lease(3, 5, fold(&disk).unwrap().tail));
+        assert_eq!(
+            fold(&disk).unwrap().pending,
+            BTreeMap::from([(key(1, 0), 1)])
+        );
+        reject(
+            &disk,
+            answer(3, 6, key(1, 1), true),
+            ChainError::InvalidResult,
+        );
+        for entry in [
+            Entry::TurnOpened {
+                prompt_id: "p".into(),
+                input: Payload::new(b"prompt"),
+            },
+            Entry::TxBatch(TxBatch::new(2, 1, binding(), vec![])),
+            Entry::BranchHeadMoved(BranchHeadMoved {
+                entry_id: 0,
+                parent_entry_id: 0,
+            }),
+            Entry::LeaseReleased,
+        ] {
+            reject(
+                &disk,
+                Frame::new(3, 6, entry).unwrap(),
+                ChainError::PendingCalls,
+            );
+        }
+        disk.push(answer(3, 6, key(1, 0), true));
+        let journal = fold(&disk).unwrap();
+        assert!(journal.pending.is_empty());
+        assert_eq!(journal.active_branch().results.len(), 2);
+        disk.push(Frame::new(3, 7, Entry::LeaseReleased).unwrap());
+        assert!(fold(&disk).is_ok());
+    }
+
+    #[test]
+    fn a_sibling_cannot_claim_an_old_result_or_inherit_branch_metadata() {
+        let turn = |id| {
+            let mut turn = TxBatch::new(id, 0, binding(), vec![]);
+            turn.calls.push(ToolCall {
+                ordinal: 4,
+                input: Payload::new(b"call"),
+            });
+            Entry::TxBatch(turn)
+        };
+        let answer = |id| {
+            Entry::ToolResult(ToolResult {
+                call: CallRef {
+                    entry_id: id,
+                    ordinal: 4,
+                },
+                interrupted: false,
+                output: Payload::new(b"ok"),
+            })
+        };
+        let mut disk = vec![
+            lease(1, 1, None),
+            Frame::new(1, 2, turn(1)).unwrap(),
+            Frame::new(1, 3, answer(1)).unwrap(),
+            Frame::new(
+                1,
+                4,
+                Entry::DeferredToolsLoaded(DeferredToolsLoaded {
+                    names: vec!["tool".into()],
+                }),
+            )
+            .unwrap(),
+            Frame::new(
+                1,
+                5,
+                Entry::ReplayOverlayCommitted(ReplayOverlay::default()),
+            )
+            .unwrap(),
+            rewind(6, 0, 0),
+            Frame::new(1, 7, turn(2)).unwrap(),
+            Frame::new(1, 8, answer(1)).unwrap(),
+        ];
+        assert_eq!(fold(&disk), Err(ChainError::InvalidResult));
+        disk[7] = Frame::new(1, 8, answer(2)).unwrap();
+        let branch = fold(&disk).unwrap().active_branch();
+        assert_eq!(branch.entries.len(), 1);
+        assert_eq!(branch.results.len(), 1);
+        assert_eq!(branch.results[0].call.entry_id, 2);
+        assert!(branch.loads.iter().all(|(id, _)| *id == 2));
+        assert!(branch.overlays.iter().all(|(id, _)| *id == 2));
+        disk.push(rewind(9, 1, 0));
+        let restored = fold(&disk).unwrap().active_branch();
+        assert_eq!(restored.results[0].call.entry_id, 1);
+        assert_eq!(restored.loads.last().unwrap().1.names, ["tool"]);
     }
 
     #[test]
@@ -313,7 +559,7 @@ mod tests {
             decode_segment(2, b"bad header"),
             Err(FrameError::CorruptFrame)
         );
-        for orphan in [second, Frame::new(2, 2, Entry::TurnOpened).unwrap()] {
+        for orphan in [second, Frame::new(2, 2, Entry::SignalDelivered).unwrap()] {
             assert_eq!(
                 fold(&[first.clone(), orphan, third.clone()]),
                 Err(ChainError::InvalidSeal)
@@ -389,7 +635,7 @@ mod tests {
         let payload = Payload::new(&[0xff; INLINE_LIMIT]);
         let mut bytes = disk[0].encode().len();
         for id in 1..=256 {
-            let batch = TxBatch::new(id, id - 1, vec![payload.clone()]);
+            let batch = TxBatch::new(id, id - 1, binding(), vec![payload.clone()]);
             let frame = cursor
                 .append(Frame::new(1, id + 1, Entry::TxBatch(batch)).unwrap())
                 .unwrap();

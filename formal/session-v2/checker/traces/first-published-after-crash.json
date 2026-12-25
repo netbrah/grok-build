@@ -1,0 +1,10 @@
+{
+  "model": "JournalAtomicity",
+  "events": [
+    {"op": "reserve", "gen": 1, "writer_uuid": "u1"},
+    {"op": "crash", "gen": 1, "fenced": true},
+    {"op": "reserve", "gen": 2, "writer_uuid": "u2"},
+    {"op": "lease", "gen": 2, "writer_uuid": "u2", "crc": 201, "computed_crc": 201, "cut": null},
+    {"op": "read", "frames": [[2, 1, 201]]}
+  ]
+}

@@ -132,11 +132,20 @@ pub enum ToolCallIdFormat {
 }
 
 impl ToolCallIdFormat {
-    fn call_id(self, id: &str) -> &str {
-        match self {
+    pub fn provider_id(self, id: &str) -> Result<&str, PairingError> {
+        let stem = match self {
             Self::Opaque => id,
-            Self::ResponsesComposite => id.split_once('|').map_or(id, |(call, _)| call),
-        }
+            Self::ResponsesComposite => {
+                let (call, item) = id.split_once('|').ok_or(PairingError::InvalidPair)?;
+                if item.is_empty() || item.contains('|') {
+                    return Err(PairingError::InvalidPair);
+                }
+                call
+            }
+        };
+        (!stem.is_empty())
+            .then_some(stem)
+            .ok_or(PairingError::InvalidPair)
     }
 }
 
@@ -256,12 +265,65 @@ pub enum PairingError {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ToolProjection<'a> {
     pub pairs: Vec<ProjectedPair>,
-    originals: BTreeMap<String, &'a CompletedPair>,
+    history: &'a [CompletedPair],
+    ids: ToolCallIdNormalizer,
 }
 
 impl<'a> ToolProjection<'a> {
     pub fn original(&self, wire_id: &str) -> Option<&'a CompletedPair> {
-        self.originals.get(wire_id).copied()
+        let (_, index) = *self.ids.by_wire.get(wire_id)?;
+        self.history.get(index)
+    }
+}
+
+/// Allocate in canonical encounter order, including any prefix omitted from the send.
+/// The call instance identifies a single occurrence even when a provider reuses an ID.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ToolCallIdNormalizer {
+    target: Wire,
+    by_instance: BTreeMap<u64, String>,
+    by_wire: BTreeMap<String, (u64, usize)>,
+}
+
+impl ToolCallIdNormalizer {
+    pub fn new(target: Wire) -> Self {
+        Self {
+            target,
+            by_instance: BTreeMap::new(),
+            by_wire: BTreeMap::new(),
+        }
+    }
+
+    /// Register a call once. Omit the result ID only while the call is pending.
+    pub fn normalize(
+        &mut self,
+        instance: u64,
+        format: ToolCallIdFormat,
+        call_id: &str,
+        result_id: Option<&str>,
+    ) -> Result<&str, PairingError> {
+        let stem = format.provider_id(call_id)?;
+        if let Some(result) = result_id
+            && format.provider_id(result)? != stem
+        {
+            return Err(PairingError::InvalidPair);
+        }
+        let std::collections::btree_map::Entry::Vacant(slot) = self.by_instance.entry(instance)
+        else {
+            return Err(PairingError::DuplicateCall);
+        };
+        let id = allocate_tool_call_id(self.target, instance, stem, &self.by_wire);
+        self.by_wire
+            .insert(id.clone(), (instance, self.by_wire.len()));
+        Ok(slot.insert(id))
+    }
+
+    pub fn wire_id(&self, instance: u64) -> Option<&str> {
+        self.by_instance.get(&instance).map(String::as_str)
+    }
+
+    pub fn call_instance(&self, wire_id: &str) -> Option<u64> {
+        self.by_wire.get(wire_id).map(|&(instance, _)| instance)
     }
 }
 
@@ -269,7 +331,7 @@ fn allocate_tool_call_id(
     target: Wire,
     instance: u64,
     stem: &str,
-    used: &BTreeMap<String, &CompletedPair>,
+    used: &BTreeMap<String, (u64, usize)>,
 ) -> String {
     let valid = match target {
         Wire::Responses => true,
@@ -307,18 +369,16 @@ pub fn project_pairs<'a>(
     loaded: &DeferredToolsLoaded,
     patch: PatchMode,
 ) -> Result<ToolProjection<'a>, PairingError> {
-    let mut instances = BTreeSet::new();
-    let mut originals = BTreeMap::new();
+    let mut ids = ToolCallIdNormalizer::new(target);
     let loaded = loaded.names.iter().collect();
     let mut pairs = Vec::with_capacity(history.len());
     for item in history {
-        let call = item.id_format.call_id(&item.call_id);
-        if call.is_empty() || call != item.id_format.call_id(&item.result_id) {
-            return Err(PairingError::InvalidPair);
-        }
-        if !instances.insert(item.call_instance) {
-            return Err(PairingError::DuplicateCall);
-        }
+        let id = ids.normalize(
+            item.call_instance,
+            item.id_format,
+            &item.call_id,
+            Some(&item.result_id),
+        )?;
         let name = item.name.as_str();
         if name.is_empty()
             || (matches!(name, "Create" | "Edit" | "apply_patch")
@@ -326,8 +386,6 @@ pub fn project_pairs<'a>(
         {
             return Err(PairingError::InvalidTool);
         }
-        let id = allocate_tool_call_id(target, item.call_instance, call, &originals);
-        originals.insert(id.clone(), item);
         let kind = patch.kind(target, name);
         let mut result = item.result.clone();
         let (result_images, user_images) = match target {
@@ -346,8 +404,8 @@ pub fn project_pairs<'a>(
         pairs.push(ProjectedPair {
             call_instance: item.call_instance,
             name: item.name.clone(),
-            call_id: id.clone(),
-            result_id: id,
+            call_id: id.to_owned(),
+            result_id: id.to_owned(),
             kind,
             arguments: item.encode_arguments(target, kind),
             result,
@@ -357,7 +415,11 @@ pub fn project_pairs<'a>(
             discovery: item.discovery(target, &loaded),
         });
     }
-    Ok(ToolProjection { pairs, originals })
+    Ok(ToolProjection {
+        pairs,
+        history,
+        ids,
+    })
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -440,6 +502,36 @@ mod tests {
         )
         .unwrap()
         .pairs
+    }
+
+    #[test]
+    fn pending_and_completed_calls_share_a_reversible_wire_namespace() {
+        let mut ids = ToolCallIdNormalizer::new(Wire::Chat);
+        for bad in ["", "stem", "|item", "stem|", "stem|item|extra"] {
+            assert_eq!(
+                ids.normalize(7, ResponsesComposite, bad, None),
+                Err(PairingError::InvalidPair)
+            );
+        }
+        let first = ids
+            .normalize(7, ResponsesComposite, "a.b|item", None)
+            .unwrap()
+            .to_owned();
+        for (instance, raw) in [(8, first.as_str()), (9, "a.b")] {
+            let id = ids
+                .normalize(instance, Opaque, raw, Some(raw))
+                .unwrap()
+                .to_owned();
+            assert_ne!(id, first);
+            assert_eq!(ids.call_instance(&id), Some(instance));
+            assert_eq!(ids.wire_id(instance), Some(id.as_str()));
+        }
+        assert_eq!(
+            ids.normalize(7, Opaque, "new", None),
+            Err(PairingError::DuplicateCall)
+        );
+        assert_eq!(ids.wire_id(7), Some(first.as_str()));
+        assert_eq!(ids.call_instance(&first), Some(7));
     }
 
     #[test]

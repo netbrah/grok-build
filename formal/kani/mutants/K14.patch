@@ -1,6 +1,6 @@
 --- a/crates/codegen/xai-grok-session-kernel/src/chain.rs
 +++ b/crates/codegen/xai-grok-session-kernel/src/chain.rs
-@@ -42,3 +42,3 @@
+@@ -52,3 +52,3 @@
          && seal.accepted_through_seq.checked_add(1) == Some(seq)
 -        && seal == actual
 +        && SegmentCutRef { prev_writer_uuid: actual.prev_writer_uuid, ..seal } == actual

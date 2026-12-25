@@ -10,7 +10,7 @@ use xai_grok_session_kernel::{
         CanonicalBlock, NativeKind, ReplayOverlay, RetryContext, RetryTerminal,
         SKIP_THOUGHT_SIGNATURE_VALIDATOR, begin_retry, project,
     },
-    frame::{Frame, FrameError, INLINE_LIMIT, JournalEntryKind, Payload, TxBatch},
+    frame::{Frame, FrameError, INLINE_LIMIT, JournalEntryKind, Payload, TurnBinding, TxBatch},
     pairing::{
         CompletedPair, DeferredToolsLoaded, FileEditToolProfile, PatchMode, ToolCallIdFormat,
         project_pairs,
@@ -40,7 +40,8 @@ proptest! {
                 prop_assert_eq!(&blob.blake3, &blake3::hash(&data).to_hex().to_string());
             }
         }
-        let batch = TxBatch::new(1, 0, vec![payload]);
+        let binding = TurnBinding {model: "base".into(), effort: "high".into()};
+        let batch = TxBatch::new(1, 0, binding, vec![payload]);
         let frame = Frame::new(generation, seq, JournalEntryKind::TxBatch(batch)).unwrap();
         let line = frame.encode();
         let decoded = Frame::decode(line).unwrap();
@@ -188,6 +189,7 @@ proptest! {
         for (wire, kind) in [
             (Wire::Messages, NativeKind::AnthropicThinking { prefix_binding: watermark.into() }),
             (Wire::GenerateContent, NativeKind::GeminiThought),
+            (Wire::Interactions, NativeKind::GeminiThought),
             (Wire::Responses, NativeKind::EncryptedContent),
         ] {
             let source = route(wire, "base");
@@ -214,7 +216,6 @@ proptest! {
             let prefix = project(&history, &target, &edits, &overlay);
             let visible = match wire {
                 Wire::Messages => (changed >= 9 || changed == 3) && earlier <= watermark,
-                Wire::GenerateContent => changed >= 4,
                 _ => changed >= 9,
             };
             prop_assert_eq!(prefix.len(), 2);

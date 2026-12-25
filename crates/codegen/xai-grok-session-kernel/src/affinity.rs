@@ -20,6 +20,25 @@ pub struct ReplayAffinity {
     pub replay_affecting_betas: BTreeSet<String>,
 }
 
+impl ReplayAffinity {
+    pub fn opaque_compatible(&self, target: &Self) -> bool {
+        self == target && self.is_complete()
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        !self.provider_id.is_empty()
+            && !self.endpoint_origin.is_empty()
+            && !self.wire_model_id.is_empty()
+            && !self.account_scope.is_empty()
+            && !self.enc_affinity_pin.is_empty()
+            && !self.responses_framing.is_empty()
+            && self
+                .replay_affecting_betas
+                .iter()
+                .all(|beta| !beta.is_empty())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum NativeKind {
     AnthropicThinking { prefix_binding: u64 },
@@ -91,13 +110,9 @@ impl ReplayOverlay {
     }
 }
 
-/// Gemini thought signatures are scoped to the model, endpoint, provider and protocol.
 pub fn gc_sig_compat(source: &ReplayAffinity, target: &ReplayAffinity) -> bool {
     matches!(source.wire, Wire::GenerateContent | Wire::Interactions)
-        && source.wire == target.wire
-        && source.provider_id == target.provider_id
-        && source.endpoint_origin == target.endpoint_origin
-        && source.wire_model_id == target.wire_model_id
+        && source.opaque_compatible(target)
 }
 
 /// `prior_rewrite` is the highest rewrite sequence strictly before this block.
@@ -121,7 +136,7 @@ pub fn affinity_compatible(
                 && source.replay_affecting_betas == target.replay_affecting_betas
         }
         NativeKind::GeminiThought => gc_sig_compat(source, target),
-        NativeKind::EncryptedContent | NativeKind::Opaque => source == target,
+        NativeKind::EncryptedContent | NativeKind::Opaque => source.opaque_compatible(target),
     }
 }
 
@@ -324,6 +339,14 @@ mod tests {
         for (source, kind) in [
             (route("Anthropic", Wire::Messages, "Sonnet"), THINKING),
             (
+                route("Google", Wire::GenerateContent, "Pro"),
+                NativeKind::GeminiThought,
+            ),
+            (
+                route("Google", Wire::Interactions, "Pro"),
+                NativeKind::GeminiThought,
+            ),
+            (
                 route("OpenAI", Wire::Responses, "Codex"),
                 NativeKind::EncryptedContent,
             ),
@@ -369,20 +392,14 @@ mod tests {
     }
 
     #[test]
-    fn gemini_scopes_signatures_to_provider_wire_model_and_endpoint() {
-        let source = route("Google", Wire::GenerateContent, "Pro");
-        assert!(gc_sig_compat(&source, &source));
-        for target in [
-            route("other", Wire::GenerateContent, "Pro"),
-            route("Google", Wire::Interactions, "Pro"),
-            route("Google", Wire::GenerateContent, "Flash"),
-            ReplayAffinity {
-                endpoint_origin: "Vertex".into(),
-                ..source.clone()
-            },
-        ] {
-            assert!(!gc_sig_compat(&source, &target));
-        }
+    fn gemini_requires_a_known_scope_and_the_same_google_wire() {
+        let mut source = route("Google", Wire::GenerateContent, "Pro");
+        let interactions = route("Google", Wire::Interactions, "Pro");
+        assert!(!gc_sig_compat(&source, &interactions));
+        source.account_scope.clear();
+        assert!(!gc_sig_compat(&source, &source));
+        let other = route("other", Wire::Chat, "Pro");
+        assert!(!gc_sig_compat(&other, &other));
     }
 
     #[test]

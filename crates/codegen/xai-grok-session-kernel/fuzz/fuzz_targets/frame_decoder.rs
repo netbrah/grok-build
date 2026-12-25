@@ -69,7 +69,17 @@ fn check_handovers(steps: &[u8]) {
             accepted_tail_crc32c: frames.last().unwrap().crc32c(),
         });
         if byte & 2 != 0 {
-            frames.push(Frame::new(generation, seq + 1, JournalEntryKind::TurnOpened).unwrap());
+            frames.push(
+                Frame::new(
+                    generation,
+                    seq + 1,
+                    JournalEntryKind::TurnOpened {
+                        prompt_id: "p".into(),
+                        input: xai_grok_session_kernel::frame::Payload::new(b"input"),
+                    },
+                )
+                .unwrap(),
+            );
         }
     }
     let result = fold(&frames);
