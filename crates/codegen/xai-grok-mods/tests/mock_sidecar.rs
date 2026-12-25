@@ -13,10 +13,12 @@ use xai_grok_tools::implementations::grok_build::task::types::{
     AgentMailboxMessage, AgentMailboxMessageKind,
 };
 
+#[derive(Default)]
 struct RecordingHost {
     admit_start: bool,
     inject_on_finalizing: Option<String>,
     control: Mutex<Option<ModChildControl>>,
+    events: Mutex<Vec<&'static str>>,
 }
 
 impl ModHost for RecordingHost {
@@ -32,7 +34,12 @@ impl ModHost for RecordingHost {
 
     fn on_progress(&self, _progress: &SubagentProgress, _tool: Option<&VendorToolActivity>) {}
 
+    fn on_idle(&self) {
+        self.events.lock().push("idle");
+    }
+
     fn finalizing<'a>(&'a self) -> BorrowedSendFuture<'a, bool> {
+        self.events.lock().push("finalizing");
         if let Some(ref body) = self.inject_on_finalizing {
             if let Some(ref ctrl) = *self.control.lock() {
                 ctrl.deliver_followup(&AgentMailboxMessage {
@@ -99,7 +106,7 @@ async fn t6_normal_lifecycle_crash_and_cancel_reaps_grandchild() {
     let host = Arc::new(RecordingHost {
         admit_start: true,
         inject_on_finalizing: None,
-        control: Mutex::new(None),
+        ..Default::default()
     });
     let out = run_mod_child_with_store(
         ModRunInput {
@@ -134,7 +141,7 @@ async fn t6_normal_lifecycle_crash_and_cancel_reaps_grandchild() {
     let host_miss = Arc::new(RecordingHost {
         admit_start: true,
         inject_on_finalizing: None,
-        control: Mutex::new(None),
+        ..Default::default()
     });
     let out_miss = run_mod_child_with_store(
         ModRunInput {
@@ -166,7 +173,7 @@ async fn t6_normal_lifecycle_crash_and_cancel_reaps_grandchild() {
     let host_refuse = Arc::new(RecordingHost {
         admit_start: false,
         inject_on_finalizing: None,
-        control: Mutex::new(None),
+        ..Default::default()
     });
     let out_refuse = run_mod_child_with_store(
         ModRunInput {
@@ -196,7 +203,7 @@ async fn t6_normal_lifecycle_crash_and_cancel_reaps_grandchild() {
     let host_crash = Arc::new(RecordingHost {
         admit_start: true,
         inject_on_finalizing: None,
-        control: Mutex::new(None),
+        ..Default::default()
     });
     let out_crash = run_mod_child_with_store(
         ModRunInput {
@@ -240,7 +247,7 @@ async fn t6_normal_lifecycle_crash_and_cancel_reaps_grandchild() {
         let host_hang = Arc::new(RecordingHost {
             admit_start: true,
             inject_on_finalizing: None,
-            control: Mutex::new(None),
+            ..Default::default()
         });
         let out_hang = run_mod_child_with_store(
             ModRunInput {
@@ -286,7 +293,7 @@ async fn t7_idle_finalizing_drain_consumes_pending_messages() {
     let host = Arc::new(RecordingHost {
         admit_start: true,
         inject_on_finalizing: Some("extra-work".into()),
-        control: Mutex::new(None),
+        ..Default::default()
     });
     let out = run_mod_child_with_store(
         ModRunInput {
@@ -297,7 +304,7 @@ async fn t7_idle_finalizing_drain_consumes_pending_messages() {
             agent_name: "composer-2".into(),
             vendor_model: "composer-2".into(),
             cwd: dir.path().to_path_buf(),
-            prompt: "initial".into(),
+            prompt: "DUPLICATE_IDLE".into(),
             system_prompt: None,
             resume_key: None,
             read_only: false,
@@ -305,13 +312,14 @@ async fn t7_idle_finalizing_drain_consumes_pending_messages() {
             bridged_tools: Vec::new(),
             cancellation: CancellationToken::new(),
         },
-        host,
+        host.clone(),
         &store,
     )
     .await;
     assert!(out.error.is_none());
     assert_eq!(out.turns, 2);
     assert!(out.final_text.contains("|steered:followup:extra-work"));
+    assert_eq!(&*host.events.lock(), &["finalizing", "idle", "idle"]);
 }
 
 #[tokio::test(flavor = "current_thread")]

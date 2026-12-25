@@ -72,6 +72,9 @@ fn hook_spec_to_info_with(
         HookEventName::Notification => HookEvent::Notification,
         HookEventName::SubagentStart => HookEvent::SubagentStart,
         HookEventName::SubagentStop | HookEventName::SubagentEnd => HookEvent::SubagentStop,
+        HookEventName::TaskCreated => HookEvent::TaskCreated,
+        HookEventName::TeammateIdle => HookEvent::TeammateIdle,
+        HookEventName::TaskCompleted => HookEvent::TaskCompleted,
         HookEventName::PreCompact => HookEvent::PreCompact,
         HookEventName::PostCompact => HookEvent::PostCompact,
     };

@@ -93,6 +93,12 @@ pub enum HookEvent {
     // Subagent
     SubagentStart,
     SubagentStop,
+    #[serde(alias = "TaskCreated", alias = "taskCreated")]
+    TaskCreated,
+    #[serde(alias = "TeammateIdle", alias = "teammateIdle")]
+    TeammateIdle,
+    #[serde(alias = "TaskCompleted", alias = "taskCompleted")]
+    TaskCompleted,
     // Compaction
     PreCompact,
     PostCompact,
@@ -127,6 +133,9 @@ impl HookEvent {
             | Self::Notification
             | Self::SubagentStart
             | Self::SubagentStop
+            | Self::TaskCreated
+            | Self::TeammateIdle
+            | Self::TaskCompleted
             | Self::PreCompact
             | Self::PostCompact
             | Self::Unknown => false,
@@ -150,6 +159,9 @@ impl std::fmt::Display for HookEvent {
             Self::PermissionDenied => write!(f, "Permission Denied"),
             Self::SubagentStart => write!(f, "Subagent Start"),
             Self::SubagentStop => write!(f, "Subagent Stop"),
+            Self::TaskCreated => write!(f, "Task Created"),
+            Self::TeammateIdle => write!(f, "Teammate Idle"),
+            Self::TaskCompleted => write!(f, "Task Completed"),
             Self::PreCompact => write!(f, "Pre-Compact"),
             Self::PostCompact => write!(f, "Post-Compact"),
             Self::Unknown => write!(f, "Unknown"),
@@ -862,6 +874,35 @@ mod tests {
     }
 
     #[test]
+    fn worker_events_are_observers_in_plugin_lists() {
+        for (pascal, camel, event, title) in [
+            (
+                "TaskCreated",
+                "taskCreated",
+                HookEvent::TaskCreated,
+                "Task Created",
+            ),
+            (
+                "TeammateIdle",
+                "teammateIdle",
+                HookEvent::TeammateIdle,
+                "Teammate Idle",
+            ),
+            (
+                "TaskCompleted",
+                "taskCompleted",
+                HookEvent::TaskCompleted,
+                "Task Completed",
+            ),
+        ] {
+            assert_eq!(HookEvent::from_wire(pascal), event);
+            assert_eq!(HookEvent::from_wire(camel), event);
+            assert_eq!(event.to_string(), title);
+            assert!(!event.is_turn_end());
+        }
+    }
+
+    #[test]
     fn hook_event_serde_snake_case() {
         for (event, expected) in [
             (HookEvent::SessionStart, r#""session_start""#),
@@ -877,6 +918,9 @@ mod tests {
             (HookEvent::PermissionDenied, r#""permission_denied""#),
             (HookEvent::SubagentStart, r#""subagent_start""#),
             (HookEvent::SubagentStop, r#""subagent_stop""#),
+            (HookEvent::TaskCreated, r#""task_created""#),
+            (HookEvent::TeammateIdle, r#""teammate_idle""#),
+            (HookEvent::TaskCompleted, r#""task_completed""#),
             (HookEvent::PreCompact, r#""pre_compact""#),
             (HookEvent::PostCompact, r#""post_compact""#),
         ] {

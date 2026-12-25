@@ -92,6 +92,20 @@ pub async fn run_mod_child_with_store(
         None
     };
 
+    if input.cancellation.is_cancelled() {
+        return ModRunOutcome {
+            promoted: false,
+            final_text: String::new(),
+            error: Some("Subagent was cancelled".into()),
+            cancelled: true,
+            turns: 0,
+            tool_calls: 0,
+            tokens_used: 0,
+            vendor_session_id: None,
+            admission_uncertain: false,
+            warnings,
+        };
+    }
     let mut proc = match SidecarProcess::spawn(&input.validated, &input.subagent_id, &input.cwd) {
         Ok(p) => p,
         Err(e) => {
@@ -131,17 +145,27 @@ pub async fn run_mod_child_with_store(
         },
     };
 
-    if !write_frame(&mut proc.stdin, &start_frame).await {
+    let started = tokio::select! {
+        biased;
+        _ = input.cancellation.cancelled() => false,
+        wrote = write_frame(&mut proc.stdin, &start_frame) => wrote,
+    };
+    if !started {
+        let cancelled = input.cancellation.is_cancelled();
         proc.terminate_group(input.validated.config.runtime.graceful_kill_ms)
             .await;
         return ModRunOutcome {
             promoted: false,
             final_text: String::new(),
-            error: Some(format!(
-                "failed to write run.start to '{ns}': {}",
-                proc.stderr_tail()
-            )),
-            cancelled: false,
+            error: Some(if cancelled {
+                "Subagent was cancelled".into()
+            } else {
+                format!(
+                    "failed to write run.start to '{ns}': {}",
+                    proc.stderr_tail()
+                )
+            }),
+            cancelled,
             turns: 0,
             tool_calls: 0,
             tokens_used: 0,
@@ -207,6 +231,8 @@ pub async fn run_mod_child_with_store(
     });
 
     let mut promoted = false;
+    let mut busy = false;
+    let mut last_tool = None;
     let mut finalizing_called = false;
     let mut admission_uncertain = false;
     let mut vendor_session_id: Option<String> = None;
@@ -215,7 +241,7 @@ pub async fn run_mod_child_with_store(
     let mut tool_calls = 0u32;
     let mut tokens_used = 0u64;
 
-    let outcome = loop {
+    let mut outcome = loop {
         tokio::select! {
             biased;
             _ = input.cancellation.cancelled() => {
@@ -271,6 +297,10 @@ pub async fn run_mod_child_with_store(
                 };
             }
             Some(out_frame) = rx.recv() => {
+                if matches!(out_frame, HostFrame::Message { .. }) {
+                    busy = true;
+                    host.on_work();
+                }
                 queue_frame(&io_tx, out_frame);
             }
             maybe_line = line_rx.recv() => {
@@ -329,8 +359,17 @@ pub async fn run_mod_child_with_store(
                             };
                         }
                         promoted = true;
+                        busy = true;
                     }
                     SidecarFrame::Progress { turns: t, tool_calls: tc, tokens_used: tok, tool } => {
+                        let tool_changed = tool.is_some() && tool != last_tool;
+                        if tool_changed {
+                            last_tool.clone_from(&tool);
+                        }
+                        if promoted && (tool_changed || (t, tc, tok) != (turns, tool_calls, tokens_used)) {
+                            busy = true;
+                            host.on_work();
+                        }
                         turns = t;
                         tool_calls = tc;
                         tokens_used = tok;
@@ -349,18 +388,28 @@ pub async fn run_mod_child_with_store(
                         host.on_progress(&snap, tool.as_ref());
                     }
                     SidecarFrame::Consumed { message_id } => {
-                        pending.lock().remove(&message_id);
+                        if pending.lock().remove(&message_id) && promoted {
+                            busy = true;
+                            host.on_work();
+                        }
                     }
                     SidecarFrame::Idle { final_text } => {
+                        if !promoted || !busy {
+                            continue;
+                        }
                         last_idle_text = final_text;
                         if !finalizing_called {
                             finalizing_called = true;
-                            if promoted && !host.finalizing().await {
+                            if !host.finalizing().await {
                                 admission_uncertain = true;
                             }
                         }
                         while let Ok(queued) = rx.try_recv() {
                             queue_frame(&io_tx, queued);
+                        }
+                        busy = false;
+                        if !admission_uncertain {
+                            host.on_idle();
                         }
                         if pending.lock().is_empty() {
                             queue_frame(&io_tx, HostFrame::Finish);
@@ -414,6 +463,11 @@ pub async fn run_mod_child_with_store(
         }
     };
 
+    // A sidecar may fail or terminate directly without an idle frame.
+    // Close admissions in that path too, without inventing an idle epoch.
+    if outcome.promoted && !finalizing_called && !host.finalizing().await {
+        outcome.admission_uncertain = true;
+    }
     drop(bridge_handle);
     outcome
 }

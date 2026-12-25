@@ -70,6 +70,13 @@ pub trait ModHost: Send + Sync + 'static {
 
     fn on_progress(&self, progress: &SubagentProgress, tool: Option<&VendorToolActivity>);
 
+    /// Actual progress or an accepted message, excluding unchanged frames.
+    fn on_work(&self) {}
+
+    /// The admission fence settled and a busy worker became idle. A drain can
+    /// lead to more work and another idle transition before completion.
+    fn on_idle(&self) {}
+
     fn finalizing<'a>(&'a self) -> BorrowedSendFuture<'a, bool>;
 
     fn call_mcp_tool<'a>(

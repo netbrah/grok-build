@@ -2194,6 +2194,9 @@ mod tests {
             (HookEventName::SubagentStart, "hook.subagent_start"),
             (HookEventName::SubagentStop, "hook.subagent_stop"),
             (HookEventName::SubagentEnd, "hook.subagent_stop"),
+            (HookEventName::TaskCreated, "hook.task_created"),
+            (HookEventName::TeammateIdle, "hook.teammate_idle"),
+            (HookEventName::TaskCompleted, "hook.task_completed"),
             (HookEventName::PreCompact, "hook.pre_compact"),
             (HookEventName::PostCompact, "hook.post_compact"),
         ];
@@ -2214,8 +2217,11 @@ mod tests {
                 | HookEventName::SubagentStart
                 | HookEventName::SubagentStop
                 | HookEventName::SubagentEnd
+                | HookEventName::TaskCreated
+                | HookEventName::TeammateIdle
+                | HookEventName::TaskCompleted
                 | HookEventName::PreCompact
-                | HookEventName::PostCompact => 16,
+                | HookEventName::PostCompact => 19,
             }
         };
         assert_eq!(

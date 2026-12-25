@@ -162,6 +162,21 @@ hook_events! {
         aliases: ["SubagentEnd", "subagent_end", "subagentEnd"],
         traits: (Stop, Tested, true),
     },
+    TaskCreated {
+        display: "task_created",
+        aliases: ["TaskCreated", "task_created", "taskCreated"],
+        traits: (Observe, Tested, true),
+    },
+    TeammateIdle {
+        display: "teammate_idle",
+        aliases: ["TeammateIdle", "teammate_idle", "teammateIdle"],
+        traits: (Observe, Tested, true),
+    },
+    TaskCompleted {
+        display: "task_completed",
+        aliases: ["TaskCompleted", "task_completed", "taskCompleted"],
+        traits: (Observe, Tested, true),
+    },
     PreCompact {
         display: "pre_compact",
         aliases: ["PreCompact", "pre_compact", "preCompact"],
@@ -407,6 +422,33 @@ impl HookEventEnvelope {
     }
 }
 
+/// Identifies an admitted task attempt. The spawner can differ from the
+/// parent when the coordinator routes a nested request to the root.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskIdentity {
+    pub parent_session_id: String,
+    pub spawner_session_id: String,
+    pub subagent_id: String,
+    pub attempt_id: String,
+    pub tier: u8,
+    pub subagent_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskUsage {
+    pub turns: u32,
+    pub tool_calls: u32,
+    pub tokens_used: u64,
+    pub output_tokens_used: u64,
+    pub total_tokens_used: u64,
+    pub output_usage_incomplete: bool,
+    pub duration_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum HookPayload {
@@ -571,6 +613,31 @@ pub enum HookPayload {
         last_assistant_message: Option<String>,
     },
 
+    TaskCreated {
+        #[serde(flatten)]
+        task: TaskIdentity,
+        #[serde(rename = "deliveryId")]
+        delivery_id: String,
+    },
+    TeammateIdle {
+        #[serde(flatten)]
+        task: TaskIdentity,
+        #[serde(rename = "deliveryId")]
+        delivery_id: String,
+        #[serde(rename = "idleEpoch")]
+        idle_epoch: u64,
+    },
+    TaskCompleted {
+        #[serde(flatten)]
+        task: TaskIdentity,
+        #[serde(rename = "deliveryId")]
+        delivery_id: String,
+        outcome: String,
+        rank: u8,
+        usage: TaskUsage,
+        #[serde(rename = "outputRef", skip_serializing_if = "Option::is_none")]
+        output_ref: Option<String>,
+    },
     PreCompact {
         source: String,
     },
@@ -602,6 +669,9 @@ impl HookPayload {
             } => notification_type,
             Self::SubagentStart { subagent_type, .. }
             | Self::SubagentStop { subagent_type, .. } => subagent_type,
+            Self::TaskCreated { task, .. }
+            | Self::TeammateIdle { task, .. }
+            | Self::TaskCompleted { task, .. } => &task.subagent_type,
             Self::SessionStart { source, .. }
             | Self::PreCompact { source }
             | Self::PostCompact { source } => source,
@@ -674,6 +744,13 @@ mod tests {
             ),
             ("SubagentStop", "subagent_stop", HookEventName::SubagentStop),
             ("SubagentEnd", "subagent_end", HookEventName::SubagentEnd),
+            ("TaskCreated", "task_created", HookEventName::TaskCreated),
+            ("TeammateIdle", "teammate_idle", HookEventName::TeammateIdle),
+            (
+                "TaskCompleted",
+                "task_completed",
+                HookEventName::TaskCompleted,
+            ),
             ("PreCompact", "pre_compact", HookEventName::PreCompact),
             ("PostCompact", "post_compact", HookEventName::PostCompact),
         ];
@@ -708,6 +785,9 @@ mod tests {
             ("beforeSubmitPrompt", HookEventName::UserPromptSubmit),
             ("subagentStop", HookEventName::SubagentStop),
             ("subagentEnd", HookEventName::SubagentEnd),
+            ("taskCreated", HookEventName::TaskCreated),
+            ("teammateIdle", HookEventName::TeammateIdle),
+            ("taskCompleted", HookEventName::TaskCompleted),
             ("preCompact", HookEventName::PreCompact),
             ("stopFailure", HookEventName::StopFailure),
             ("stopCancelled", HookEventName::StopCancelled),
@@ -715,6 +795,72 @@ mod tests {
         for (spelling, expected) in cases {
             let parsed: HookEventName = serde_json::from_str(&format!("\"{spelling}\"")).unwrap();
             assert_eq!(parsed, *expected, "alias deser failed for {spelling}");
+        }
+    }
+
+    #[test]
+    fn task_observers_match_type_and_serialize_delivery_identity() {
+        let task = TaskIdentity {
+            parent_session_id: "root".into(),
+            spawner_session_id: "direct".into(),
+            subagent_id: "worker".into(),
+            attempt_id: "attempt".into(),
+            tier: 2,
+            subagent_type: "explore".into(),
+            group: Some("review".into()),
+        };
+        let events = [
+            (
+                HookEventName::TaskCreated,
+                HookPayload::TaskCreated {
+                    task: task.clone(),
+                    delivery_id: "created".into(),
+                },
+            ),
+            (
+                HookEventName::TeammateIdle,
+                HookPayload::TeammateIdle {
+                    task: task.clone(),
+                    delivery_id: "idle".into(),
+                    idle_epoch: 1,
+                },
+            ),
+            (
+                HookEventName::TaskCompleted,
+                HookPayload::TaskCompleted {
+                    task,
+                    delivery_id: "receipt".into(),
+                    outcome: "completed".into(),
+                    rank: 0,
+                    usage: TaskUsage {
+                        total_tokens_used: 150,
+                        ..Default::default()
+                    },
+                    output_ref: Some("spill".into()),
+                },
+            ),
+        ];
+        for (event, payload) in events {
+            assert_eq!(event.traits().gate, GateKind::Observe);
+            assert_eq!(event.traits().matcher, MatcherPolicy::Tested);
+            assert_eq!(payload.match_value(), Some("explore"));
+            let json = serde_json::to_value(payload).unwrap();
+            assert_eq!(json["parentSessionId"], "root");
+            assert_eq!(json["spawnerSessionId"], "direct");
+            assert_eq!(json["subagentId"], "worker");
+            assert_eq!(json["attemptId"], "attempt");
+            assert_eq!(json["tier"], 2);
+            assert_eq!(json["group"], "review");
+            assert_eq!(json["subagentType"], "explore");
+            assert!(json["deliveryId"].is_string());
+            if event == HookEventName::TeammateIdle {
+                assert_eq!(json["idleEpoch"], 1);
+            }
+            if event == HookEventName::TaskCompleted {
+                assert_eq!(json["outputRef"], "spill");
+                assert_eq!(json["usage"]["totalTokensUsed"], 150);
+                assert_eq!(json["rank"], 0);
+            }
         }
     }
 
