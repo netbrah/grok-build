@@ -1,0 +1,38 @@
+{
+  "model": "SubagentTopology",
+  "events": [
+    {
+      "op": "spawn",
+      "worker": "a1",
+      "parent": "root",
+      "plane": "Team",
+      "team_scope": "t1",
+      "cap_mode": "Write",
+      "depth": 1,
+      "has_team_tools": true,
+      "group_id": null
+    },
+    {
+      "op": "register_waiter",
+      "waiter_id": "w1",
+      "targets": [
+        "a1"
+      ]
+    },
+    {
+      "op": "complete",
+      "worker": "a1",
+      "journaled_lanes": [
+        "a1"
+      ],
+      "released_name": true,
+      "rejected_msg_ids": [],
+      "dropped_msg_ids": []
+    },
+    {
+      "op": "teardown_root",
+      "woken_waiters": [],
+      "remaining_names": []
+    }
+  ]
+}

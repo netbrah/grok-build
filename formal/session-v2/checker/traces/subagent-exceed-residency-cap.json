@@ -1,0 +1,34 @@
+{
+  "model": "SubagentTopology",
+  "events": [
+    {
+      "op": "config",
+      "topology": "HubAndSpoke",
+      "max_depth": 2,
+      "max_resident": 1,
+      "root_team": "t1"
+    },
+    {
+      "op": "spawn",
+      "worker": "a1",
+      "parent": "root",
+      "plane": "Team",
+      "team_scope": "t1",
+      "cap_mode": "Write",
+      "depth": 1,
+      "has_team_tools": true,
+      "group_id": null
+    },
+    {
+      "op": "spawn",
+      "worker": "a2",
+      "parent": "root",
+      "plane": "Team",
+      "team_scope": "t1",
+      "cap_mode": "Write",
+      "depth": 1,
+      "has_team_tools": true,
+      "group_id": null
+    }
+  ]
+}
