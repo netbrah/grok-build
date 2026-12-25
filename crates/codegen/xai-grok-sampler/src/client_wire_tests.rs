@@ -411,3 +411,104 @@ fn beta_reprojection_drops_deferred_search_without_promoting_hidden_tools() {
     assert_eq!(body["tools"][0]["name"], "read");
     assert_eq!(req.tools.len(), 3);
 }
+
+#[test]
+fn context_management_is_typed_opt_in_and_demotes_with_the_sent_beta() {
+    use xai_grok_sampling_types::messages::{ContextEdit, ContextManagement};
+    use xai_grok_sampling_types::{ContextManagementCapabilities, PrefixPurpose};
+
+    let mut cfg = config("https://example.test");
+    let wire = &mut Arc::make_mut(cfg.route.as_mut().unwrap()).wire_capabilities;
+    let beta = AnthropicBeta::ContextManagement;
+    wire.anthropic_betas.push(beta);
+    wire.thinking = true;
+    wire.context_management = ContextManagementCapabilities {
+        clear_thinking_20251015: true,
+        clear_tool_uses_20250919: true,
+    };
+    let client = SamplingClient::new(cfg).unwrap();
+    let mut req = request();
+    req.reasoning_effort = Some(ReasoningEffort::Medium);
+    let cached = client.encode_conversation_messages(&req).unwrap();
+    let body: Value = serde_json::from_slice(cached.as_bytes()).unwrap();
+    assert_eq!(
+        body.get("context_management"),
+        Some(&json!({"edits":[
+            {"type":"clear_thinking_20251015"}, {"type":"clear_tool_uses_20250919"}
+        ]}))
+    );
+    let mut plain = req.clone();
+    plain.reasoning_effort = None;
+    let projected = client.encode_conversation_messages(&plain).unwrap();
+    let plain_body: Value = serde_json::from_slice(projected.as_bytes()).unwrap();
+    assert_eq!(
+        plain_body.get("context_management"),
+        Some(&json!({
+            "edits":[{"type":"clear_tool_uses_20250919"}]
+        }))
+    );
+    let mut utility = req.clone();
+    utility.prefix_purpose = Some(PrefixPurpose::Utility);
+    assert!(
+        client
+            .project_messages(&utility)
+            .context_management()
+            .is_none()
+    );
+
+    let no_beta = SamplingClient::new(config("https://example.test")).unwrap();
+    assert!(
+        no_beta
+            .project_messages(&req)
+            .context_management()
+            .is_none()
+    );
+    assert!(matches!(
+        no_beta.validate_messages("wire-test", true, &cached, None),
+        Err(SamplingError::RequestValidation(
+            RequestValidationError::WirePolicyMismatch {
+                field: "context_management"
+            }
+        ))
+    ));
+    let typed = builder(8)
+        .context_management(ContextManagement {
+            edits: vec![ContextEdit::ClearToolUses],
+        })
+        .build()
+        .unwrap();
+    let encoded = validate_and_encode_messages_request(&typed).unwrap();
+    assert!(
+        client
+            .validate_messages("wire-test", false, &encoded, None)
+            .is_ok()
+    );
+    assert!(
+        no_beta
+            .validate_messages("wire-test", false, &encoded, None)
+            .is_err()
+    );
+
+    let attempt = client
+        .betas
+        .snapshot("wire-test", &client.wire.anthropic_betas);
+    client.betas.observe(
+        &attempt,
+        reqwest::StatusCode::BAD_REQUEST,
+        json!({"error":{"unsupported_beta":beta}})
+            .to_string()
+            .as_bytes(),
+    );
+    assert!(matches!(
+        client.validate_messages("wire-test", true, &cached, None),
+        Err(SamplingError::RequestValidation(
+            RequestValidationError::DemotedBetaRequired {
+                beta: AnthropicBeta::ContextManagement
+            }
+        ))
+    ));
+    let fresh = client.encode_conversation_messages(&req).unwrap();
+    let body: Value = serde_json::from_slice(fresh.as_bytes()).unwrap();
+    assert!(body.get("context_management").is_none());
+    assert_eq!(body.pointer("/thinking/type"), Some(&json!("adaptive")));
+}

@@ -22,9 +22,25 @@ pub async fn collect_response(
     while let Some(event) = stream.next().await {
         match event {
             SamplingEvent::Completed {
-                response, metrics, ..
-            } => return Ok((*response, metrics)),
+                mut response,
+                metrics,
+                ..
+            } => {
+                if response.stop_reason == Some(xai_grok_sampling_types::StopReason::ContentFilter)
+                {
+                    super::discard_refused_items(&mut response);
+                }
+                return Ok((*response, metrics));
+            }
             SamplingEvent::Failed { error, .. } => return Err(error),
+            SamplingEvent::FirstToken { .. }
+            | SamplingEvent::ChannelToken { .. }
+            | SamplingEvent::ToolCallDelta { .. }
+            | SamplingEvent::BackendToolCallStarted { .. }
+            | SamplingEvent::BackendToolCallCompleted { .. }
+            | SamplingEvent::ToolSearchCallReceived { .. }
+            | SamplingEvent::ToolSearchCompleted { .. }
+            | SamplingEvent::MessagesToolSearchDisplay { .. } => crate::cache_monitor::PromptCacheFanout::release(),
             // Drop intermediate events; this is a buffered collector.
             _ => {}
         }
@@ -73,6 +89,7 @@ mod tests {
             choices: vec![ChatChunkChoice {
                 index: 0,
                 delta: ChatChunkDelta {
+                    refusal: None,
                     role: Some(Role::Assistant),
                     content: Some(text.to_string()),
                     reasoning_content: None,

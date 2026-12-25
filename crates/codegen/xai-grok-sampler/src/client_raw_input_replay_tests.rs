@@ -431,6 +431,7 @@ async fn both_builders_keep_native_content_raw_and_project_strict_reasoning_last
         let raw_item = |raw: Value| {
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                    source_affinity: None,
                     id: raw["id"].as_str().unwrap().to_owned(),
                     raw,
                     cross_provider_fallback: None,
@@ -447,6 +448,14 @@ async fn both_builders_keep_native_content_raw_and_project_strict_reasoning_last
         client.defaults.model_family = Some("codex".into());
         client.defaults.normalize_content_types = true;
         client.defaults.strict_responses_input = true;
+        let config = SamplerConfig {
+            base_url: client.base_url.clone(),
+            api_key: Some("fixture".into()),
+            ..Default::default()
+        };
+        client.betas = crate::beta::RouteBetas::new(&config, &client.provider);
+        let binding = client.replay_affinity(&Default::default());
+        xai_grok_sampling_types::HistoryProjector::stamp(&mut items, &binding, 0, &Default::default());
         let request = with_delegation_tool(
             ConversationRequest::from_items(items).with_conv_id(CONVERSATION_ID),
         );

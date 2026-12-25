@@ -2,7 +2,7 @@
 //!
 //! INVARIANT: This is the **only** place in the shell crate that calls [`xai_grok_agent::AgentBuilder::new`].
 //! Initial session spawn ([`crate::session::acp_session::spawn_session_actor`]) goes through [`AgentRebuildSpec::build_agent`].
-//! So does the zero-turn harness rebuild ([`crate::session::acp_session::SessionActor::handle_rebuild_agent_for_definition`]).
+//! Zero-turn harness changes prepare a private candidate via [`AgentRebuildSpec::build_agent_for_model`].
 //!
 //! ## Why this exists
 //!
@@ -29,8 +29,8 @@
 //! On rebuild, we must reuse the **same** senders so the existing coordinator keeps receiving requests.
 //! A fresh channel would orphan the running coordinator.
 use crate::agent::remote_config::task_model_policy::{
-    LatchedTaskModelSelection, TaskModelPolicyInputs, latch_task_model_presentation,
-    presentation_applied_event, rejection_sink,
+    LatchedTaskModelSelection, TaskModelPolicyInputs, TaskModelPresentation,
+    latch_task_model_presentation, presentation_applied_event, rejection_sink,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -217,10 +217,33 @@ impl AgentRebuildSpec {
         system_prompt_label: impl Into<String>,
     ) -> Result<Agent, AgentBuildError> {
         let (agent, _build_elapsed) = self
-            .build_agent_inner(definition, system_prompt_label.into(), None, None)
+            .build_agent_with_initial_overrides(definition, system_prompt_label, None, None)
             .await?;
         Ok(agent)
     }
+    /// Resolve gates against the candidate's own row without touching the active slot.
+    pub(crate) async fn build_agent_for_model(
+        self: &Arc<Self>,
+        definition: AgentDefinition,
+        system_prompt_label: String,
+        model: agent_client_protocol::ModelId,
+    ) -> Result<(Agent, TaskModelPresentation), AgentBuildError> {
+        self.build_agent_inner(definition, system_prompt_label, None, None, Some(model))
+            .await
+            .map(|(agent, _, presentation)| (agent, presentation))
+    }
+
+    /// The shared latch feeds both fork snapshots and workflow spawns. Only
+    /// publish the profile of an agent that has won the generation check.
+    pub(crate) fn publish_task_model_selection(&self, presentation: &TaskModelPresentation) {
+        self.task_model_selection.set(presentation.selection);
+        xai_grok_telemetry::session_ctx::log_event(presentation_applied_event(
+            presentation,
+            &self.task_model_policy,
+            self.prompt_audience,
+        ));
+    }
+
     /// `persisted_skill_names`: restored into the `SkillManager` before `seed()` to prevent duplicate system-reminder injection on resume.
     /// `preloaded_skills`: parent-discovered skills passed to `AgentBuilder::with_preloaded_skills()` to bypass filesystem discovery in subagents.
     /// Returns the built agent and the pure construction time (entry to `SB_BUILDER_DONE`, before the batched resource seed).
@@ -231,13 +254,17 @@ impl AgentRebuildSpec {
         persisted_skill_names: Option<std::collections::HashSet<String>>,
         preloaded_skills: Option<Vec<xai_grok_tools::implementations::skills::types::SkillInfo>>,
     ) -> Result<(Agent, std::time::Duration), AgentBuildError> {
-        self.build_agent_inner(
-            definition,
-            system_prompt_label.into(),
-            persisted_skill_names,
-            preloaded_skills,
-        )
-        .await
+        let (agent, elapsed, presentation) = self
+            .build_agent_inner(
+                definition,
+                system_prompt_label.into(),
+                persisted_skill_names,
+                preloaded_skills,
+                None,
+            )
+            .await?;
+        self.publish_task_model_selection(&presentation);
+        Ok((agent, elapsed))
     }
     #[deny(unused_variables)]
     async fn build_agent_inner(
@@ -246,7 +273,8 @@ impl AgentRebuildSpec {
         system_prompt_label: String,
         persisted_skill_names: Option<std::collections::HashSet<String>>,
         preloaded_skills: Option<Vec<xai_grok_tools::implementations::skills::types::SkillInfo>>,
-    ) -> Result<(Agent, std::time::Duration), AgentBuildError> {
+        candidate_model: Option<agent_client_protocol::ModelId>,
+    ) -> Result<(Agent, std::time::Duration, TaskModelPresentation), AgentBuildError> {
         let build_phase_start = std::time::Instant::now();
         let Self {
             working_directory,
@@ -257,7 +285,7 @@ impl AgentRebuildSpec {
             session_env,
             models_manager,
             task_model_policy,
-            task_model_selection,
+            task_model_selection: _,
             compaction_policy,
             reminder_policy,
             memory_enabled,
@@ -355,10 +383,12 @@ impl AgentRebuildSpec {
         // switch path never moves (`agent/handlers/model_switch.rs`). A
         // mid-session switch thus re-evaluates the gate against this
         // session's row (Q1.3/D-4) even when the cursor lags.
-        let session_model = session_model_id
-            .read()
-            .expect("session model lock poisoned")
-            .clone();
+        let session_model = candidate_model.unwrap_or_else(|| {
+            session_model_id
+                .read()
+                .expect("session model lock poisoned")
+                .clone()
+        });
         let session_model_key = session_model.0.as_ref();
         let model_row = models_manager
             .models()
@@ -492,12 +522,6 @@ impl AgentRebuildSpec {
         }
         crate::waterfall::mark(session_id_str, crate::waterfall::stage::SB_BUILDER_DONE);
         let agent_build_elapsed = build_phase_start.elapsed();
-        task_model_selection.set(presentation.selection);
-        xai_grok_telemetry::session_ctx::log_event(presentation_applied_event(
-            &presentation,
-            task_model_policy,
-            *prompt_audience,
-        ));
         let model_validator = models_manager.clone();
         let effort_model_validator = model_validator.clone();
         agent
@@ -608,7 +632,7 @@ impl AgentRebuildSpec {
                 }
             })
             .await;
-        Ok((agent, agent_build_elapsed))
+        Ok((agent, agent_build_elapsed, presentation))
     }
 }
 /// Every field is set to a minimal default suitable for test `SessionActor` literals and focused `build_agent` tests.
@@ -911,13 +935,7 @@ mod legacy_tests {
                 for native_child in [false, true] {
                     for row in [None, Some(false), Some(true)] {
                         assert!(
-                            !native_agents_enabled_for(
-                                subagents,
-                                depth,
-                                native_child,
-                                false,
-                                row,
-                            ),
+                            !native_agents_enabled_for(subagents, depth, native_child, false, row,),
                             "feature dark must keep the gate dark ({subagents}/{depth}/{native_child}/{row:?})"
                         );
                     }

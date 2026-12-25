@@ -128,6 +128,9 @@ impl SessionActor {
         self: Arc<Self>,
         completion_tx: mpsc::UnboundedSender<super::turn_task::TurnCompletionMsg>,
     ) {
+        if self.switches.pending() {
+            return;
+        }
         // Fast path under the lock: nothing to promote.
         let may_combine;
         let queued_wake_ids: Vec<String>;
@@ -210,9 +213,11 @@ impl SessionActor {
             );
         }
 
+        self.maybe_refresh_model_metadata_on_resume().await;
         let mut state = self.state.lock().await;
         // Re-check after the await gap.
-        if state.running_task.is_some()
+        if self.switches.pending()
+            || state.running_task.is_some()
             || state.finalization_gate.is_active()
             || state.pending_inputs.is_empty()
         {
@@ -380,6 +385,16 @@ impl SessionActor {
             )
         };
         self.apply_tool_overrides_update(tool_overrides_update);
+        // This mailbox query performs no network I/O. Keep the queue front
+        // reserved until the context and running task are both visible.
+        let epoch = self.turn_report.start_next_turn();
+        if let Err(error) = self.capture_turn_context(epoch).await {
+            if let Some(front) = state.pending_inputs.pop_front() {
+                let _ = front.respond_to.send(Err(error));
+            }
+            self.broadcast_queue_changed(&state);
+            return;
+        }
         if input_origin.policy().authority.is_human_intent() {
             if let Some(gate) = &self.tool_context.task_wake_suppressed {
                 gate.set(false);
@@ -427,9 +442,6 @@ impl SessionActor {
         // Promote broadcast before spawn so clients paint (and enable echo-skip) before the user-message chunk can race in
         self.broadcast_queue_changed_promoting(&state, running_display);
 
-        // Bump the epoch here rather than in `handle_prompt`: a cancel reads the slot as soon as
-        // `running_task` is set on the next line.
-        let epoch = self.turn_report.start_next_turn();
         let (publication_release, start_gate) = if initial_child_prompt_ready.is_some() {
             let (release, released) = oneshot::channel();
             (Some(release), Some(released))

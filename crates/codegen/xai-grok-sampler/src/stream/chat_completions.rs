@@ -59,6 +59,7 @@ pub fn stream_chat_completions<'a>(
         let mut usage: Option<TokenUsage> = None;
         let mut cost_usd_ticks: Option<i64> = None;
         let mut finish_reason: Option<StopReason> = None;
+        let mut refusal: Option<String> = None;
 
         let mut content_acc = String::new();
         let mut reasoning_acc = String::new();
@@ -81,7 +82,8 @@ pub fn stream_chat_completions<'a>(
         loop {
             let next = match tokio::time::timeout(idle_timeout, stream.next()).await {
                 Ok(Some(next)) => next,
-                Ok(None) => break, // stream ended normally
+                Ok(None) => break,
+                _ if refusal.is_some() => break,
                 Err(_elapsed) => {
                     let err = SamplingError::IdleTimeout {
                         elapsed_secs: idle_timeout.as_secs(),
@@ -95,6 +97,7 @@ pub fn stream_chat_completions<'a>(
             };
             let chunk = match next {
                 Ok(chunk) => chunk,
+                Err(_) if refusal.is_some() => break,
                 Err(err) => {
                     yield SamplingEvent::Failed {
                         request_id: request_id.clone(),
@@ -130,12 +133,21 @@ pub fn stream_chat_completions<'a>(
 
             for choice in chunk.choices.into_iter() {
                 first_choice_seen = true;
-                if let Some(fr) = choice.finish_reason {
-                    finish_reason = Some(fr.into());
+                let delta = choice.delta;
+                if let Some(text) = delta.refusal {
+                    refusal.get_or_insert_with(String::new).push_str(&text);
                     chunk_has_content = true;
                 }
-
-                let delta = choice.delta;
+                if let Some(fr) = choice.finish_reason {
+                    finish_reason = Some(fr.into());
+                    if finish_reason == Some(StopReason::ContentFilter) {
+                        refusal.get_or_insert_with(String::new);
+                    }
+                    chunk_has_content = true;
+                }
+                if refusal.is_some() {
+                    continue;
+                }
 
                 if let Some(text) = delta.content
                     && !text.is_empty()
@@ -217,7 +229,8 @@ pub fn stream_chat_completions<'a>(
 
             if chunk_has_content {
                 last_content_chunk_at = Instant::now();
-            } else if last_content_chunk_at.elapsed() > idle_timeout {
+            } else if refusal.is_none()
+                && last_content_chunk_at.elapsed() > idle_timeout {
                 let err = SamplingError::IdleTimeout {
                     elapsed_secs: idle_timeout.as_secs(),
                 };
@@ -227,6 +240,25 @@ pub fn stream_chat_completions<'a>(
                 };
                 return;
             }
+        }
+
+        if finish_reason.is_none() {
+            if refusal.is_some() {
+                yield super::refusal_without_terminal(request_id);
+            } else {
+                yield super::invalid_terminal(request_id, "Chat stream ended without a finish_reason");
+            }
+            return;
+        }
+        if let Some(refusal) = refusal {
+            yield SamplingEvent::Completed {
+                request_id,
+                response: Box::new(super::refusal_response(
+                    usage, cost_usd_ticks, Some(model), (!refusal.is_empty()).then_some(refusal),
+                )),
+                metrics: InferenceLatencyStats::from_timestamps(stream_start, &chunk_timestamps, Instant::now()),
+            };
+            return;
         }
 
         // ── Build the final response ─────────────────────────────────
@@ -262,6 +294,7 @@ pub fn stream_chat_completions<'a>(
                 ));
             }
             items.push(ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: std::sync::Arc::<str>::from(content_acc),
                 tool_calls,
                 model_id: Some(model),
@@ -357,6 +390,7 @@ mod tests {
 
     fn text_chunk(text: &str) -> ChatCompletionChunk {
         make_chunk(vec![ChatChunkDelta {
+            refusal: None,
             role: Some(Role::Assistant),
             content: Some(text.to_string()),
             reasoning_content: None,
@@ -384,7 +418,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_stream_yields_started_then_completed() {
+    async fn empty_stream_yields_started_then_failed() {
         let raw = stream::iter(Vec::<Result<ChatCompletionChunk, SamplingError>>::new()).boxed();
         let events = collect(stream_chat_completions(
             raw,
@@ -399,12 +433,60 @@ mod tests {
             nth(&events, 0),
             SamplingEvent::StreamStarted { .. }
         ));
-        match &nth(&events, 1) {
-            SamplingEvent::Completed { response, .. } => {
-                assert!(response.is_empty());
-            }
-            other => panic!("expected Completed, got {other:?}"),
-        }
+        assert!(
+            matches!(events.last(), Some(SamplingEvent::Failed { error, .. }) if !error.is_retryable)
+        );
+    }
+
+    #[tokio::test]
+    async fn refusal_latches_over_tools_and_later_stop_but_text_only_eof_fails() {
+        let delta: ChatChunkDelta = serde_json::from_value(serde_json::json!({
+            "refusal": "declined",
+            "tool_calls": [{"index": 0, "id": "call", "function": {"name": "search", "arguments": "{"}}]
+        })).unwrap();
+        let raw = stream::iter(vec![
+            Ok(make_chunk(vec![delta.clone()])),
+            Ok(final_chunk(FinishReason::Stop)),
+        ])
+        .boxed();
+        let events = collect(stream_chat_completions(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(1),
+        ))
+        .await;
+        let Some(SamplingEvent::Completed { response, .. }) = events.last() else {
+            panic!("refusal terminal expected");
+        };
+        assert_eq!(response.stop_reason, Some(StopReason::ContentFilter));
+        assert_eq!(response.stop_message.as_deref(), Some("declined"));
+        assert!(response.tool_calls().is_empty());
+
+        let raw = stream::iter(vec![Ok(make_chunk(vec![delta]))]).boxed();
+        let events = collect(stream_chat_completions(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(1),
+        ))
+        .await;
+        assert!(matches!(
+            events.last(), Some(SamplingEvent::Failed { error, .. })
+                if !error.is_retryable && error.error_code.as_ref().is_some_and(|code| code.is_policy_refusal())
+        ));
+
+        let raw = stream::iter(vec![Ok(text_chunk("partial"))]).boxed();
+        let events = collect(stream_chat_completions(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(1),
+        ))
+        .await;
+        assert!(
+            matches!(events.last(), Some(SamplingEvent::Failed { error, .. }) if !error.is_retryable)
+        );
     }
 
     #[tokio::test]
@@ -457,6 +539,7 @@ mod tests {
     #[tokio::test]
     async fn reasoning_chunk_emits_reasoning_channel_and_first_token_once() {
         let mut reasoning_chunk = make_chunk(vec![ChatChunkDelta {
+            refusal: None,
             role: Some(Role::Assistant),
             content: None,
             reasoning_content: Some("thinking...".into()),
@@ -556,6 +639,7 @@ mod tests {
     #[tokio::test]
     async fn tool_calls_override_length_finish() {
         let tool_chunk = make_chunk(vec![ChatChunkDelta {
+            refusal: None,
             role: None,
             content: None,
             reasoning_content: None,
@@ -596,6 +680,7 @@ mod tests {
     async fn tool_call_stream_emits_deltas_and_assembles_final_call() {
         // First chunk has id, name, and part of arguments
         let chunk1 = make_chunk(vec![ChatChunkDelta {
+            refusal: None,
             role: None,
             content: None,
             reasoning_content: None,
@@ -612,6 +697,7 @@ mod tests {
         }]);
         // Second chunk has only an argument fragment
         let chunk2 = make_chunk(vec![ChatChunkDelta {
+            refusal: None,
             role: None,
             content: None,
             reasoning_content: None,
@@ -630,6 +716,7 @@ mod tests {
         let raw = stream::iter::<Vec<Result<ChatCompletionChunk, SamplingError>>>(vec![
             Ok(chunk1),
             Ok(chunk2),
+            Ok(final_chunk(FinishReason::ToolCalls)),
         ])
         .boxed();
         let events = collect(stream_chat_completions(

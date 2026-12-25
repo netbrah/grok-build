@@ -23,6 +23,7 @@ fn user_text(text: &str) -> ConversationItem {
 
 fn assistant_text(text: &str) -> ConversationItem {
     ConversationItem::Assistant(AssistantItem {
+        replay: None,
         content: text.into(),
         tool_calls: vec![],
         model_id: None,
@@ -33,6 +34,7 @@ fn assistant_text(text: &str) -> ConversationItem {
 
 fn assistant_with_tool_call(text: &str, name: &str, args: &str) -> ConversationItem {
     ConversationItem::Assistant(AssistantItem {
+        replay: None,
         content: text.into(),
         tool_calls: vec![ToolCall {
             namespace: None,
@@ -72,6 +74,7 @@ fn assistant_with_reasoning_items(
         ));
     }
     out.push(ConversationItem::Assistant(AssistantItem {
+        replay: None,
         content: content.into(),
         tool_calls,
         model_id: None,
@@ -197,6 +200,7 @@ fn flatten_skips_reasoning_when_encrypted_only() {
             status: None,
         }.into()),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "ok".into(),
             tool_calls: vec![],
             model_id: None,
@@ -229,6 +233,7 @@ fn flatten_skips_reasoning_when_text_is_empty() {
             status: None,
         }.into()),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "ok".into(),
             tool_calls: vec![],
             model_id: None,
@@ -505,6 +510,7 @@ fn window_assistant_text_pin_skips_empty_assistant_turns() {
     // Assistant items with empty `.content` (tool-call-only routing turns) MUST NOT count toward min_assistant_turns
     // They have no prose for the classifier to interpret
     let empty_asst = ConversationItem::Assistant(xai_grok_sampling_types::AssistantItem {
+        replay: None,
         content: String::new().into(),
         tool_calls: vec![xai_grok_sampling_types::ToolCall {
             namespace: None,

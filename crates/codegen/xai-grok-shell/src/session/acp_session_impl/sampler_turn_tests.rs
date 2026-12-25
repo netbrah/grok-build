@@ -930,6 +930,8 @@ async fn install_session_binding(
 ) {
     actor.auth_manager = Some(manager);
     actor.auth_method_id = support::test_auth_method_id("cached_token");
+    binding.credentials.auth_type = xai_chat_state::AuthType::SessionToken;
+    binding.credentials.route = None;
     binding.config.base_url = "https://api.x.ai/v1".into();
     actor
         .model_auth_memo
@@ -1024,6 +1026,49 @@ async fn legacy_reconstruction_uses_one_atomic_pair() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn switch_gen_turn_bearer_refreshes_only_within_the_opening_account() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (mut actor, mut binding) = binding_test_actor().await;
+            let (_home, manager, _) = binding_auth_manager(false);
+            let mut first = binding_auth("binding-first-valid", false);
+            first.user_id = "account-owner".into();
+            manager.hot_swap(first);
+            install_session_binding(&mut actor, &mut binding, manager.clone()).await;
+            let pin = actor.pin_turn().await.unwrap();
+            let config = actor.assemble_sampler_config_without_refresh(&binding).await;
+            let resolver = config.bearer_resolver.as_ref().unwrap();
+            let scope = resolver.replay_account_scope().expect("known account");
+            assert!(!scope.contains("account-owner"));
+
+            let mut refreshed = binding_auth("binding-second-valid", false);
+            refreshed.user_id = "account-owner".into();
+            manager.hot_swap(refreshed);
+            assert!(actor.check_turn_account().is_ok());
+            assert_eq!(resolver.current_bearer().as_deref(), Some("binding-second-valid"));
+
+            let after_refresh = actor.assemble_sampler_config_without_refresh(&binding).await;
+            assert_eq!(after_refresh.bearer_resolver.unwrap().replay_account_scope().as_deref(),
+                Some(scope.as_str()));
+            let mut changed = binding_auth("binding-second-valid", false);
+            changed.user_id = "account-owner".into();
+            changed.team_id = Some("other-team".to_owned());
+            manager.hot_swap(changed);
+            assert!(actor.check_turn_account().is_err());
+            assert!(resolver.current_bearer().is_none());
+            let rebuilt = actor.assemble_sampler_config_without_refresh(&binding).await;
+            assert!(rebuilt.api_key.is_none());
+            pin.finish().await;
+            let next = actor.pin_turn().await.unwrap();
+            let assembled = actor.assemble_sampler_config_without_refresh(&binding).await;
+            let next_scope = assembled.bearer_resolver.unwrap().replay_account_scope().unwrap();
+            assert_ne!(next_scope, scope);
+            next.finish().await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn bound_assembly_preserves_live_resolver_and_transport_fields() {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -1081,7 +1126,9 @@ async fn bound_assembly_preserves_live_resolver_and_transport_fields() {
             assert_eq!(a.credentials.api_key.as_deref(), Some("writer-a-key"));
 
             let mut api_row = a.clone();
+            api_row.credentials.auth_type = xai_chat_state::AuthType::ApiKey;
             api_row.config.base_url = "https://binding-api-key.example/v1".into();
+            api_row.credentials.route = None;
             actor.auth_method_id = support::test_auth_method_id("xai.api_key");
             let api_config = actor
                 .assemble_sampler_config_without_refresh(&api_row)
@@ -1331,6 +1378,13 @@ async fn bound_preparation_refreshes_captured_row_once() {
 
             let mut api_row = a.clone();
             api_row.config.base_url = "https://binding-api-key.example/v1".into();
+            api_row.credentials.auth_type = xai_chat_state::AuthType::ApiKey;
+            api_row.credentials.route = None;
+            let mut route = crate::agent::config::captured_route(
+                &api_row.credentials, &api_row.config, &actor.models_manager.models(),
+            );
+            std::sync::Arc::make_mut(&mut route).provider.auth_scheme = xai_grok_sampler::AuthScheme::XApiKey;
+            api_row.credentials.route = Some(route);
             actor
                 .model_auth_memo
                 .replace(Some(crate::session::acp_session::ModelAuthMemo {
@@ -1482,7 +1536,7 @@ pub(super) async fn observe_outer_bound_build(
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn new_outer_request_uses_new_installed_row() {
+async fn new_outer_request_rejects_out_of_band_install_under_active_turn() {
     use super::super::rate_limit_backoff_tests::{drain_gateway, drain_persistence};
     use std::sync::Arc;
     use xai_grok_sampling_types::{ApiBackend, ToolSpec};
@@ -1568,25 +1622,17 @@ async fn new_outer_request_uses_new_installed_row() {
                     None, None, None, None, true, false, None, None, None,
                 )),
             ).await.expect("outer loop completes");
-            assert!(outcome.is_ok(), "outer resubmit must complete: {outcome:?}");
-            assert_eq!(server_a.request_count_for("/v1/responses"), 1,
-                "new outer build must send A then newly installed B");
-            assert_eq!(server_b.request_count_for("/v1/messages"), 1,
-                "new outer build must send A then newly installed B");
-            let a_send = server_a.requests().into_iter().find(|r| r.path == "/v1/responses").unwrap();
-            let b_send = server_b.requests().into_iter().find(|r| r.path == "/v1/messages").unwrap();
-            assert_eq!(a_send.authorization.as_deref(), Some("Bearer u4-outer-a-key"));
-            assert_eq!(b_send.authorization.as_deref(), Some("Bearer u4-outer-b-key"));
-            assert_eq!(a_send.body.as_ref().unwrap()["model"], "outer-a");
-            assert_eq!(b_send.body.as_ref().unwrap()["model"], "outer-b");
-            let builds = OUTER_BOUND_TRACE.with(|trace| std::mem::take(&mut trace.borrow_mut().as_mut().unwrap().builds));
-            assert_eq!(builds.len(), 2, "one atomic build per outer iteration");
-            for ((request, binding), expected) in builds.iter().zip([&a, &b]) {
-                assert_eq!(request.model.as_ref(), Some(&expected.config.model));
-                assert_eq!(serde_json::to_value(&request.tools).unwrap(), serde_json::to_value(&tools).unwrap(), "prepared inherited specs must stay unchanged");
-                assert_eq!(request.search_admission.unwrap().admitted(), expected.config.supports_search_tool);
-                assert_binding_eq(binding, expected);
-            }
+            assert!(outcome.is_err(), "an uncoordinated install invalidates the pinned turn");
+            assert_eq!(server_a.request_count_for("/v1/responses"), 1);
+            assert_eq!(server_b.request_count_for("/v1/messages"), 0);
+            let sent = server_a.requests().into_iter().find(|r| r.path == "/v1/responses").unwrap();
+            assert_eq!(sent.authorization.as_deref(), Some("Bearer u4-outer-a-key"));
+            assert_eq!(sent.body.unwrap()["model"], "outer-a");
+            let builds = super::SessionActor::a3_take_outer_builds();
+            assert_eq!(builds.len(), 1);
+            let (request, binding) = builds.first().unwrap();
+            assert_binding_eq(binding, &a);
+            assert_native_specs(&request.tools, &tools, "the old turn retains its original tools");
             assert_binding_eq(&actor.chat_state_handle.capture_transport_binding().await.unwrap(), &b);
             drain_task.abort();
             let _ = drain_task.await;
@@ -1672,6 +1718,8 @@ async fn failed_binding_selects_originating_recovery_arm() {
                     } else {
                         a.config.base_url = "https://api.x.ai/v1".into();
                         a.credentials.api_key = Some("u5-expired-session".into());
+                        a.credentials.route = None;
+                        a.credentials.auth_type = xai_chat_state::AuthType::SessionToken;
                         b.config.model.clone()
                     };
                     actor.model_auth_memo.replace(Some(crate::session::acp_session::ModelAuthMemo {
@@ -2228,6 +2276,15 @@ fn assert_native_specs(actual: &[ToolSpec], expected: &[ToolSpec], marker: &str)
     );
 }
 
+fn messages_expected(mut specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    for spec in &mut specs {
+        if spec.name == "search_tool" {
+            spec.parameters = xai_grok_sampling_types::conversation::tool_search_d2_input_schema();
+        }
+    }
+    specs
+}
+
 fn native_selected_mcp(specs: &[ToolSpec]) -> Vec<ToolSpec> {
     specs
         .iter()
@@ -2255,6 +2312,8 @@ async fn assert_native_membership(
         plan_active,
     );
     let builtins = actor.turn_base_tool_specs(&builtin_defs);
+    let full = actor.tool_bridge_handle().tool_definitions_builtins_only().await;
+    let full = actor.turn_base_tool_specs(&super::filter_cursor_tools_by_plan_mode(full, plan_active));
     let mut mcp: Vec<_> = super::filter_cursor_tools_by_plan_mode(
         snapshot
             .iter()
@@ -2310,7 +2369,7 @@ async fn assert_native_membership(
     );
     assert_native_specs(
         &excluded,
-        &builtins,
+        &full,
         "U3 non-Messages builtin prefix must remain complete",
     );
     let expected: Vec<_> = builtins
@@ -2319,7 +2378,7 @@ async fn assert_native_membership(
         .collect();
     assert_native_specs(
         &admitted,
-        &expected,
+        &messages_expected(expected),
         "U3 qualified suffix must preserve lexical order and complete schemas",
     );
 }
@@ -2404,20 +2463,20 @@ async fn candidate_removal_and_reregistration_refresh_snapshot() {
         let row = actor.chat_state_handle.capture_transport_binding().await.unwrap().config;
         let original_selected = original_candidates.clone().select_for_row(&row);
         let expected: Vec<_> = actor.turn_base_tool_specs(&original.for_backend(&row.api_backend).builtin_defs).into_iter().chain(native_selected_mcp(&pair)).collect();
-        assert_native_specs(&original_selected, &expected, "U3 lifecycle starts with the registered qualified schemas");
+        assert_native_specs(&original_selected, &messages_expected(expected), "U3 lifecycle starts with the registered qualified schemas");
         let bridge = actor.agent.borrow().tool_bridge().clone();
         assert!(bridge.unregister_tool_by_name("alpha__lookup"));
         let (removed, _) = actor.prepare_native_tool_candidates_timed().await;
         let removed_candidates = actor.turn_native_tool_candidates(&removed);
         let remaining: Vec<_> = actor.turn_base_tool_specs(&original.for_backend(&row.api_backend).builtin_defs).into_iter().chain(native_selected_mcp(&pair[1..])).collect();
-        assert_native_specs(&removed_candidates.clone().select_for_row(&row), &remaining, "U3 removal must refresh the owned candidate snapshot");
+        assert_native_specs(&removed_candidates.clone().select_for_row(&row), &messages_expected(remaining), "U3 removal must refresh the owned candidate snapshot");
         let replacement = register_native_fixture(actor, "alpha__lookup", ToolNamespace::MCP, "Changed lookup schema",
             serde_json::json!({"type":"object","properties":{"query":{"type":"integer"},"exact":{"type":"boolean"}},"required":["query","exact"],"additionalProperties":false}));
         let (updated, _) = actor.prepare_native_tool_candidates_timed().await;
         let updated_candidates = actor.turn_native_tool_candidates(&updated);
         let changed: Vec<_> = actor.turn_base_tool_specs(&original.for_backend(&row.api_backend).builtin_defs).into_iter()
             .chain(native_selected_mcp(&[replacement, pair[1].clone()])).collect();
-        assert_native_specs(&updated_candidates.clone().select_for_row(&row), &changed, "U3 reregistration must expose the changed schema in lexical order");
+        assert_native_specs(&updated_candidates.clone().select_for_row(&row), &messages_expected(changed), "U3 reregistration must expose the changed schema in lexical order");
         assert_native_specs(&original_candidates.clone().select_for_row(&row), &original_selected, "U3 an old owned candidate snapshot must remain stable");
         let snapshots = observed_native_snapshots();
         assert_eq!(snapshots.len(), 3);
@@ -2719,7 +2778,7 @@ async fn install_native_loop_row(
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn normal_turn_reprepares_non_mcp_tools_after_model_switch() {
+async fn normal_turn_retries_with_pinned_non_mcp_tools_after_model_switch() {
     use super::super::rate_limit_backoff_tests::{drain_gateway, drain_persistence};
     use std::sync::Arc;
     use xai_grok_test_support::{
@@ -2755,6 +2814,7 @@ async fn normal_turn_reprepares_non_mcp_tools_after_model_switch() {
             manager.insert_test_entry("native-loop-a", support::entry_with_deferred_tools("native-loop-a", true, &["z_builtin"]));
             manager.insert_test_entry("native-loop-b", support::entry_with_deferred_tools("native-loop-b", true, &["builtin__renamed"]));
             actor.models_manager = manager;
+            actor.auth_method_id = support::test_auth_method_id("xai.api_key");
             actor.max_retries = 0;
             actor.transient_retry_enabled = true;
             assert!(actor.forked_tool_override.is_none());
@@ -2769,10 +2829,13 @@ async fn normal_turn_reprepares_non_mcp_tools_after_model_switch() {
                 actor.tool_context.hunk_tracker_handle.clone(), actor.agent.borrow().tool_bridge().toolset(), None,
             ).unwrap();
             let actor = Arc::new(actor);
-            actor.state.lock().await.running_task = Some(support::running_task_stub("native-loop"));
+            let mut initial = actor.chat_state_handle.capture_transport_binding().await.unwrap();
+            initial.credentials.auth_type = xai_chat_state::AuthType::ApiKey;
+            initial.credentials.route = None;
+            actor.chat_state_handle.install_transport_binding(initial).await.unwrap();
             let a = install_native_loop_row(&actor, "native-loop-a", server_a.url(), first_backend_search).await;
             actor.chat_state_handle.replace_conversation(vec![ConversationItem::user("answer after the row switch")]);
-            server_b.set_response("normal row-switch completed");
+            server_a.set_response("normal row-switch completed");
             let drainer = actor.clone();
             let drain_task = tokio::task::spawn_local(async move {
                 while let Some(event) = event_rx.recv().await { drainer.handle_sampling_event(event).await; }
@@ -2794,20 +2857,23 @@ async fn normal_turn_reprepares_non_mcp_tools_after_model_switch() {
             }
             assert_eq!(server_a.messages_request_count(), 1);
             assert_eq!(server_b.messages_request_count(), 0);
-            let b = install_native_loop_row(&actor, "native-loop-b", server_b.url(), !first_backend_search).await;
+            let staged = install_native_loop_row(&actor, "native-loop-b", server_b.url(), !first_backend_search).await;
+            assert_binding_eq(&staged, &a);
             first_response.release();
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(300), turn).await.expect("normal turn finishes");
             drain_task.abort();
             let _ = drain_task.await;
             assert!(outcome.is_ok(), "normal turn must complete after one outer retry: {:?}", outcome.err());
             first_response.assert_satisfied();
-            assert_eq!(server_a.messages_request_count(), 1);
-            assert_eq!(server_b.messages_request_count(), 1);
+            assert_eq!(server_a.messages_request_count(), 2);
+            assert_eq!(server_b.messages_request_count(), 0);
+            let installed = actor.chat_state_handle.capture_transport_binding().await.unwrap();
+            assert_eq!(installed.config.model, "native-loop-b");
             let builds = OUTER_BOUND_TRACE.with(|trace| std::mem::take(&mut trace.borrow_mut().as_mut().unwrap().builds));
             assert_eq!(builds.len(), 2, "exactly one bound build for each normal iteration");
             for (index, ((request, binding), (server, expected_binding, backend_search, deferred))) in builds.iter().zip([
                 (&server_a, &a, first_backend_search, "z_builtin"),
-                (&server_b, &b, !first_backend_search, "builtin__renamed"),
+                (&server_a, &a, first_backend_search, "z_builtin"),
             ]).enumerate() {
                 assert_binding_eq(binding, expected_binding);
                 assert!(request.search_admission.unwrap().admitted());
@@ -2820,14 +2886,14 @@ async fn normal_turn_reprepares_non_mcp_tools_after_model_switch() {
                 assert_native_specs(&request.tools, &expected_tools, if index == 0 {
                     "U3-R1 first normal iteration must send the registered qualified MCP declarations"
                 } else {
-                    "U3-R1 next normal iteration must reprepare builtin filtering and deferral from its new row"
+                    "the retry must preserve builtin filtering and deferral from the opening row"
                 });
                 let expected_hosted = if backend_search { hosted.clone() } else { Vec::new() };
                 let mut expected_request = request.clone();
                 expected_request.tools = expected_tools;
                 expected_request.hosted_tools = expected_hosted;
                 let expected_body = native_lowered_body(&expected_request, &ApiBackend::Messages);
-                let sent = server.requests().into_iter().find(|sent| sent.path == "/v1/messages").unwrap();
+                let sent = server.requests().into_iter().filter(|sent| sent.path == "/v1/messages").nth(index).unwrap();
                 assert_eq!(sent.authorization, Some(format!("Bearer {}-fixture-key", expected_binding.config.model)));
                 let body = sent.body.unwrap();
                 assert_eq!(body["model"], expected_binding.config.model);
@@ -3541,6 +3607,16 @@ fn parent_golden_assert_lifecycle(
         case,
         "lifecycle-compaction/two-pass" | "lifecycle-compaction/full"
     ) {
+        // The shared Messages builder now carries auto tool choice on both passes.
+        for body in expected["bodies"].as_array_mut().unwrap() {
+            let parsed = body["parsed_body"].as_object_mut().unwrap();
+            assert_eq!(parsed.remove("temperature"), Some(serde_json::json!(1.0)));
+            parsed.insert("tool_choice".into(), serde_json::json!({"type":"auto"}));
+            let raw = body["raw_body"].as_str().unwrap().replace(
+                r#""temperature":1.0"#, r#""tool_choice":{"type":"auto"}"#,
+            );
+            body["raw_body"] = raw.into();
+        }
         let text = actual
             .pointer("/after/1/content/0/text")
             .unwrap()
@@ -3569,6 +3645,27 @@ fn parent_golden_assert_lifecycle(
         .unwrap();
         parent_golden_map_compaction_host(&mut actual);
         parent_golden_map_compaction_host(&mut expected);
+    }
+    if case.starts_with("lifecycle-refusals/") && !case.ends_with("/invalid") {
+        // Capture now observes admitted Messages after removing the bridge
+        // pair. Body bytes and the parent's inventory must still agree.
+        let selected = expected["selected_specs"].as_array_mut().unwrap();
+        assert_eq!(selected.remove(0)["name"], "search_tool");
+        assert_eq!(selected.remove(0)["name"], "use_tool");
+    }
+    if case == "lifecycle-compaction/remote" {
+        // The canonical row is now the readable summary. Validate the native
+        // checkpoint independently before comparing the old wire fixture.
+        let row = actual["after"].as_array_mut().unwrap().pop().unwrap();
+        let old = expected["after"].as_array_mut().unwrap().pop().unwrap();
+        let summary: ConversationItem = serde_json::from_value(row).unwrap();
+        let native = xai_grok_sampling_types::conversation::HistoryProjector::compaction_native(&summary)
+            .expect("verified native checkpoint");
+        assert_eq!(old["type"], "backend_tool_call");
+        assert_eq!(old["kind"]["tool_type"], "codex_raw_input");
+        assert_eq!(native.raw, old["kind"]["raw"]);
+        assert_eq!(native.id, old["kind"]["id"]);
+        assert_eq!(summary.text_content(), old["kind"]["cross_provider_fallback"]);
     }
     assert_eq!(actual, expected, "frozen parent lifecycle outcome: {case}");
 }
@@ -4499,7 +4596,9 @@ async fn interim_messages_discovery_holds_cleanup_and_refusals() {
             assert_eq!(builds.len(), 1, "one actual bound fork build");
             let (request, binding) = &builds[0];
             assert_binding_eq(binding, &fixture.binding);
-            assert_native_specs(&request.tools, &bundle.for_backend(&binding.config.api_backend).specs,
+            let mut expected_tools = bundle.for_backend(&binding.config.api_backend).specs.clone();
+            expected_tools.retain(|tool| !matches!(tool.name.as_str(), "search_tool" | "use_tool"));
+            assert_native_specs(&request.tools, &expected_tools,
                 "fork lifecycle preserves the captured-row parent capabilities");
             assert!(request.native_bound_preparation.is_none());
             assert_eq!(serde_json::to_value(&fixture.actor.forked_tool_override.as_ref().unwrap().specs).unwrap(), serde_json::to_value(&snapshot).unwrap());
@@ -4793,6 +4892,7 @@ fn identity_snapshot_handle(
         info: actor.session_info.clone(),
         max_turns: None,
         resolved_tool_overrides: actor.resolved_tool_overrides.clone(),
+        replay_scopes: Default::default(),
         spawn_snapshot: crate::session::SpawnSnapshot {
             applied_tool_overrides: None,
             memory_mode: None,
@@ -5273,7 +5373,7 @@ async fn a2_received_body(
         config
             .model_family
             .map(xai_grok_sampling_types::ModelFamily::as_str),
-        Some(family),
+        Some(xai_grok_sampling_types::ModelFamily::from(family).as_str()),
         "A2 lowering uses the captured model family"
     );
     assert_eq!(config.api_backend, binding.config.api_backend);
@@ -5778,7 +5878,8 @@ async fn responses_fork_projection_uses_parent_provenance() {
                 let (mut request, binding) = a2_build_fork_request(child, &projection).await;
                 let original = request.clone();
                 let result = child.project_bound_bridge_declarations(&mut request, &binding, &projection);
-                if matches!(backend, ApiBackend::Responses | ApiBackend::Messages) && flag {
+                if flag && (backend == ApiBackend::Responses
+                    || (backend == ApiBackend::Messages && request.tools.iter().any(|tool| tool.exposure == ToolExposure::Deferred))) {
                     assert!(request.search_admission.unwrap().admitted(), "invalid fork must reach the admission guard");
                     assert!(matches!(&result, Err(crate::sampling::error::SamplingError::InvalidConfiguration(message)) if *message == "fork bridge identity is unavailable or mismatched"), "A2 eligible fork explicitly refuses {state} companion: {result:?}");
                     assert!(wire.exchanges.borrow().is_empty(), "A2 refused fork has no wire submission");
@@ -5877,6 +5978,19 @@ async fn a3_sampler_for_surface(
         )
         .unwrap();
     receiver
+}
+
+fn a3_flat_mcp() -> impl Iterator<Item = ToolSpec> {
+    [
+        ("alpha__lookup", "Look up one exact query", native_alpha_schema()),
+        ("zeta__fetch", "Fetch one URL with an optional limit", native_zeta_schema()),
+    ].into_iter().map(|(name, description, parameters)| ToolSpec {
+        name: name.into(),
+        description: Some(description.into()),
+        exposure: ToolExposure::Deferred,
+        namespace: None,
+        parameters,
+    })
 }
 
 async fn a3_main_surface(rebuilt: bool) {
@@ -5979,6 +6093,7 @@ async fn a3_main_surface(rebuilt: bool) {
     );
     let mut original = request.clone();
     original.hosted_tools = fixture.actor.hosted_tools_for_turn();
+    original.tools.extend(a3_flat_mcp());
     let baseline = a2_received_body(&fixture.actor, &original, binding, &fixture.wire, "xai").await;
     let mut expected = baseline.parsed_body;
     expected["tools"].as_array_mut().unwrap().retain(|tool| {
@@ -6051,6 +6166,12 @@ async fn a3_unprojected_wire(
 ) -> serde_json::Value {
     let mut original = original.clone();
     original.hosted_tools = actor.hosted_tools_for_turn();
+    if binding.config.api_backend == ApiBackend::Responses
+        && original.search_admission.is_some_and(xai_grok_sampling_types::SearchAdmission::admitted)
+        && !original.mcp_namespace_defer_eligible()
+    {
+        original.tools.extend(a3_flat_mcp());
+    }
     let client = xai_grok_sampler::SamplingClient::new(
         actor.turn_sampler_config_from_binding(binding).await,
     )
@@ -6415,12 +6536,23 @@ async fn a3_bound_auth_resubmit() {
         .expect("A3-F1 actual 401 recovery finishes");
         drain.abort();
         let _ = drain.await;
-        assert!(
-            outcome.is_ok(),
-            "A3-F1 actual 401 recovery succeeds: install_next={install_next}, error={:?}",
-            outcome.err()
-        );
         let builds = super::SessionActor::a3_take_outer_builds();
+        if install_next {
+            // This hook forces an out-of-band transport install, bypassing
+            // switch staging. A retry must never send A's history through B.
+            let error = outcome.err().expect("foreign install invalidates the bound retry");
+            assert_eq!(
+                crate::sampling::error::error_code_from_data(&error),
+                Some("native_history_build_refused"),
+                "{error}"
+            );
+            assert_eq!(builds.len(), 1);
+            assert_binding_eq(&builds[0].1, &fixture.binding);
+            assert_eq!(first_server.requests().len(), 1);
+            assert!(next_server.requests().is_empty());
+            continue;
+        }
+        assert!(outcome.is_ok(), "A3-F1 same-authority recovery: {:?}", outcome.err());
         assert_eq!(builds.len(), 2, "A3-F1 one bound build per auth attempt");
         assert_eq!(
             observed_native_snapshots().len(),
@@ -6428,14 +6560,8 @@ async fn a3_bound_auth_resubmit() {
             "A3-F1 registry preparation remains once per logical turn"
         );
         assert_binding_eq(&builds[0].1, &fixture.binding);
-        let mut expected_resubmit = if install_next {
-            next.clone()
-        } else {
-            fixture.binding.clone()
-        };
-        if !install_next {
-            expected_resubmit.credentials.api_key = Some("tok-2".into());
-        }
+        let mut expected_resubmit = fixture.binding.clone();
+        expected_resubmit.credentials.api_key = Some("tok-2".into());
         assert_binding_eq(&builds[1].1, &expected_resubmit);
         assert_binding_eq(
             &fixture
@@ -6447,20 +6573,11 @@ async fn a3_bound_auth_resubmit() {
             &expected_resubmit,
         );
         assert!(builds[0].0.search_admission.unwrap().admitted());
-        assert_eq!(
-            builds[1].0.search_admission.unwrap().admitted(),
-            !install_next,
-            "A3-F1 rebuilt admission belongs to its own binding"
-        );
+        assert!(builds[1].0.search_admission.unwrap().admitted());
         let first_sends = first_server.requests();
-        let next_sends = next_server.requests();
-        assert_eq!(first_sends.len(), if install_next { 1 } else { 2 });
-        assert_eq!(next_sends.len(), usize::from(install_next));
-        let resubmitted = if install_next {
-            &next_sends[0]
-        } else {
-            &first_sends[1]
-        };
+        assert_eq!(first_sends.len(), 2);
+        assert!(next_server.requests().is_empty());
+        let resubmitted = &first_sends[1];
         assert_eq!(first_sends[0].path, "/v1/responses");
         assert_eq!(
             first_sends[0].authorization.as_deref(),
@@ -6472,28 +6589,22 @@ async fn a3_bound_auth_resubmit() {
         );
         assert_eq!(
             resubmitted.authorization.as_deref(),
-            Some(if install_next {
-                "Bearer a3-next-fixture-key"
-            } else {
-                "Bearer tok-2"
-            })
+            Some("Bearer tok-2")
         );
-        if !install_next {
-            assert_eq!(
-                first_sends[0].body, resubmitted.body,
-                "A3-F1 no-install resubmit preserves the complete first body"
-            );
-            assert_eq!(
-                serde_json::to_value((&builds[0].0.items, &builds[0].0.tools)).unwrap(),
-                serde_json::to_value((&builds[1].0.items, &builds[1].0.tools)).unwrap(),
-                "A3-F1 no-install rebuild preserves complete history and selected specs"
-            );
-            assert_eq!(
-                (&builds[0].0.hosted_tools, builds[0].0.search_admission),
-                (&builds[1].0.hosted_tools, builds[1].0.search_admission),
-                "A3-F1 no-install rebuild preserves hosted tools and original admission"
-            );
-        }
+        assert_eq!(
+            first_sends[0].body, resubmitted.body,
+            "A3-F1 no-install resubmit preserves the complete first body"
+        );
+        assert_eq!(
+            serde_json::to_value((&builds[0].0.items, &builds[0].0.tools)).unwrap(),
+            serde_json::to_value((&builds[1].0.items, &builds[1].0.tools)).unwrap(),
+            "A3-F1 no-install rebuild preserves complete history and selected specs"
+        );
+        assert_eq!(
+            (&builds[0].0.hosted_tools, builds[0].0.search_admission),
+            (&builds[1].0.hosted_tools, builds[1].0.search_admission),
+            "A3-F1 no-install rebuild preserves hosted tools and original admission"
+        );
         let mut reference_anchor = None;
         for (index, sent) in [&first_sends[0], resubmitted].into_iter().enumerate() {
             let (original, binding) = &builds[index];
@@ -6506,16 +6617,11 @@ async fn a3_bound_auth_resubmit() {
                 }),
                 "A3-F1 received model and sampling fields belong to the same binding"
             );
-            let server = if install_next && index == 1 {
-                &next_server
-            } else {
-                &first_server
-            };
             let baseline = a3_unprojected_wire(
                 &fixture.actor,
                 original,
                 binding,
-                server,
+                &first_server,
                 &mut reference_anchor,
             )
             .await;
@@ -6524,11 +6630,7 @@ async fn a3_bound_auth_resubmit() {
                 baseline,
                 &binding.config.api_backend,
                 original.search_admission.unwrap().admitted(),
-                if install_next && index == 1 {
-                    "A3-F1 B resubmit uses B declarations and admission, not A"
-                } else {
-                    "A3-F1 A attempt uses its own captured declarations"
-                },
+                "A3-F1 A attempt uses its own captured declarations",
             );
         }
         assert!(fixture.wire.exchanges.borrow().is_empty());
@@ -6700,9 +6802,11 @@ async fn a3_post_compaction_build() {
     assert!(builds[0].0.search_admission.unwrap().admitted());
     assert_eq!(fixture.live_wire.exchanges.borrow().len(), 1);
     let sent = fixture.live_wire.exchanges.borrow()[0].parsed_body.clone();
+    let mut original = builds[0].0.clone();
+    original.tools.extend(a3_flat_mcp());
     let baseline = a2_received_body(
         &fixture.actor,
-        &builds[0].0,
+        &original,
         &next,
         &fixture.live_wire,
         "xai",
@@ -6903,14 +7007,15 @@ async fn a4_lifecycle_companion_scenarios() {
             assert_eq!(builds.len(), 1, "one actual bound fork build");
             let (request, binding) = &builds[0];
             assert_binding_eq(binding, &fixture.binding);
-            let expected_selected = if bundle.has_valid_identity() {
-                &bundle.for_backend(&binding.config.api_backend).specs[..]
+            let mut expected_selected = if bundle.has_valid_identity() {
+                bundle.for_backend(&binding.config.api_backend).specs.clone()
             } else {
-                &[]
+                Vec::new()
             };
+            expected_selected.retain(|tool| !matches!(tool.name.as_str(), "search_tool" | "use_tool"));
             assert_native_specs(
                 &request.tools,
-                expected_selected,
+                &expected_selected,
                 "A4 fork uses only the captured-row parent companion's capabilities",
             );
             assert!(bundle.native_inputs.is_none());
@@ -7125,6 +7230,7 @@ async fn a5_fixture(backend: ApiBackend, admitted: bool, rebuilt: bool) -> A5Fix
     parent.binding.config.base_url = server.url();
     parent.binding.config.supports_search_tool = admitted;
     let actor = std::sync::Arc::get_mut(&mut parent.actor).unwrap();
+    support::approve_permission_prompts(actor);
     actor.max_retries = 0;
     actor.transient_retry_enabled = false;
     actor.startup_hints.is_subagent = rebuilt;
@@ -7308,9 +7414,7 @@ async fn responses_native_auth_recovery_precedes_committed_answer() {
         {
             let fixture = a5_fixture(ApiBackend::Responses, false, false).await;
             let trace = a5_trace_recovery(true);
-            let mut admitted = fixture.parent.binding.clone();
-            admitted.config.supports_search_tool = true;
-            let _outer = super::SessionActor::a3_trace_outer(Some(admitted));
+            let _outer = super::SessionActor::a3_trace_outer(None);
             fixture.server.enqueue_response("/v1/responses", a5_response((0..4).map(|n| a5_native_call(&format!("a5-unadmitted-{n}"))).collect(), false));
             fixture.server.enqueue_response("/v1/responses", a5_response(vec![a5_native_call("a5-exhausted")], false));
             a5_run_turn(&fixture, &mut Default::default()).await;
@@ -7320,7 +7424,7 @@ async fn responses_native_auth_recovery_precedes_committed_answer() {
             let builds = super::SessionActor::a3_take_outer_builds();
             assert_eq!(builds.len(), 3);
             assert!(!builds[0].0.search_admission.unwrap().admitted());
-            assert!(builds[1].0.search_admission.unwrap().admitted());
+            assert!(builds.iter().all(|(req, _)| !req.search_admission.unwrap().admitted()));
         }
     }).await;
 }
@@ -7470,36 +7574,14 @@ async fn a5_bound_recovery_row_flip(
     fixture
         .server
         .enqueue_response(a3_backend_path(&first), first_response);
-    if next == ApiBackend::Responses {
-        let item = if next_admitted {
-            a5_native_call("a5-flip-next")
-        } else {
-            a5_bridge_call("a5-flip-fallback")
-        };
-        fixture
-            .server
-            .enqueue_response("/v1/responses", a5_response(vec![item], false));
-    } else if native_first {
-        for id in ["a5-after-native-messages-1", "a5-after-native-messages-2"] {
-            fixture.server.enqueue_response(
-                "/v1/messages",
-                xai_grok_test_support::ScriptedResponse::sse(
-                    xai_grok_test_support::sse::messages_api_tool_use_events(
-                        id,
-                        "search_tool",
-                        r#"{"query":"shipping ETA lookup by order ID","limit":8}"#,
-                        "r12-live",
-                    ),
-                ),
-            );
-        }
-    }
-    a5_run_turn(&fixture, &mut Default::default()).await;
-    assert_eq!(
-        trace.0.borrow().entries,
-        if native_first { 3 } else { 2 },
-        "A5 lookup and dispatch policy belongs to each bound build, not the installed row"
-    );
+    let outcome = fixture.parent.actor.process_conversation_turn_with_recovery(
+        "a5-logical-turn", None, None, None,
+        &mut super::super::length_salvage::LengthSalvage::new(Some(2)),
+        &mut Default::default(),
+    ).await;
+    assert!(outcome.is_err(), "the out-of-band install invalidates the retry");
+    assert_eq!(fixture.server.request_count_for(a3_backend_path(&first)), 1);
+    assert_eq!(trace.0.borrow().entries, 1);
     if native_first {
         let answers = a5_answers(&fixture.parent.actor, "a5-flip-native").await;
         assert_eq!(answers.len(), 1);
@@ -7515,12 +7597,8 @@ async fn a5_bound_recovery_row_flip(
         builds[0].0.search_admission.unwrap().admitted(),
         first_admitted
     );
-    assert_eq!(builds[1].1.config.model, binding.config.model);
-    assert_eq!(builds[1].1.config.api_backend, next);
-    assert_eq!(
-        builds[1].0.search_admission.unwrap().admitted(),
-        next_admitted
-    );
+    assert_eq!(builds.len(), 1, "a changed binding cannot own this turn");
+    assert_binding_eq(&fixture.parent.actor.chat_state_handle.capture_transport_binding().await.unwrap(), &binding);
 }
 
 async fn a5_retry_budget(kind: &str) {
@@ -7814,15 +7892,6 @@ async fn a6_bound_fixture(
     assert_eq!(summary.surface, surface, "A6 last-bound origin is explicit");
     assert_eq!(summary.selected_functions, builds[0].0.tools.len());
     assert_eq!(
-        summary.removed_functions, 2,
-        "A6 prepared inventory is not the last-bound declaration count"
-    );
-    assert_eq!(
-        summary.retained_functions,
-        builds[0].0.tools.len() - 2,
-        "A6 retained count describes the actual projected request"
-    );
-    assert_eq!(
         summary.vendor_entries, None,
         "A6 uncaptured vendor entries are unknown, not inferred"
     );
@@ -7833,6 +7902,11 @@ async fn a6_bound_fixture(
     expected
         .tools
         .retain(|t| !["bridge__discover", "bridge__invoke"].contains(&t.name.as_str()));
+    if surface != BoundProjectionSurface::Fork {
+        expected.tools.extend(a3_flat_mcp());
+    }
+    assert_eq!(summary.retained_functions, expected.tools.len());
+    assert_eq!(summary.removed_functions, summary.selected_functions.saturating_sub(expected.tools.len()));
     assert_eq!(
         summary.declaration_view,
         expected
@@ -8253,9 +8327,23 @@ async fn bridge_cutover_preserves_prose_history_and_dispatch() {
             ("a6-dispatch-direct","shipping__lookup_eta",serde_json::json!({"order_id":"direct"})),
         ];
         for (id,name,args) in calls {
+            actor.chat_state_handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
+                xai_grok_sampling_types::ToolCall {
+                    namespace: None,
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: args.to_string().into(),
+                },
+            ]));
             let tool_call = crate::sampling::types::ToolCallResponse { id:id.into(),kind:"function".into(),function:crate::sampling::types::ToolCallFunction {name:name.into(),arguments:args.to_string()} };
             let result=actor.execute_tool_calls(vec![tool_call], Some(fixture.parent.binding.config.model.clone())).await.unwrap();
             assert!(matches!(result,super::super::ToolLoop::Continue),"A6 registered undeclared bridge/direct dispatch still executes: {name}: {result:?}");
+            let history = actor.chat_state_handle.get_conversation().await;
+            let reply = history.iter().find_map(|item| match item {
+                ConversationItem::ToolResult(t) if t.tool_call_id == id => Some(t),
+                _ => None,
+            }).expect("each dispatch must answer its own call");
+            assert!(!reply.is_error, "A6 {name} failed: {}", reply.content);
         }
         assert_eq!(*dispatches.lock().unwrap(),vec![serde_json::json!({"order_id":"via-bridge"}),serde_json::json!({"order_id":"direct"})],"A6 bridge and qualified MCP dispatch preserve arguments and cardinality");
         let steering = "Tool not available. Use search_tool to find available tools.";
@@ -8575,16 +8663,18 @@ impl U3IdentitySession {
 
 fn u3_identity_frames(names: &[&str]) -> xai_grok_test_support::ScriptedResponse {
     use serde_json::json;
+    // Distinct provider turns must not reuse a live discovery join.
+    let call_id = format!("srvtoolu_u3_{}", uuid::Uuid::new_v4().simple());
     let references: Vec<_> = names
         .iter()
         .map(|name| json!({"type":"tool_reference","tool_name":name}))
         .collect();
     let frames = vec![
         json!({"type":"message_start","message":{"id":"msg_u3","type":"message","role":"assistant","model":"u3-identity","content":[],"stop_reason":null,"usage":{"input_tokens":11,"output_tokens":0}}}),
-        json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_u3","name":"tool_search_tool_regex","input":{}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":call_id,"name":"tool_search_tool_regex","input":{}}}),
         json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"lookup\"}"}}),
         json!({"type":"content_block_stop","index":0}),
-        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_search_tool_result","tool_use_id":"srvtoolu_u3","content":{"type":"tool_search_tool_search_result","tool_references":references}}}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_search_tool_result","tool_use_id":call_id,"content":{"type":"tool_search_tool_search_result","tool_references":references}}}),
         json!({"type":"content_block_stop","index":1}),
         json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":"Both tools found."}}),
         json!({"type":"content_block_stop","index":2}),
@@ -9463,6 +9553,9 @@ async fn u3_bridge_identity_surfaces() {
                 .map(|spec| spec.name.clone())
                 .collect(),
         );
+        // Compare the Messages-selected registry on both sides of the append.
+        // Its carrier specializes search_tool as well as the inline MCP schema.
+        let registry = projection.candidates();
         if matches!(inventory, A2Inventory::Mixed) {
             projection.append_structured_output(child_structured_output_spec().parameters);
         }
@@ -9514,7 +9607,9 @@ async fn u3_bridge_identity_surfaces() {
                 format!("{:x}", sha2::Sha256::digest(&schema)),
                 "NJ22E A-1 independently computed schema digest"
             );
-            let prefix = projection.bundle.native_inputs.as_ref().unwrap();
+            let (registry_specs, prefix) = registry.select_with_identity(&candidate_row);
+            let prefix = prefix.expect("Messages registry identity before appending");
+            assert!(prefix.matches_specs(&registry_specs));
             assert_eq!(
                 inputs.entries().len(),
                 prefix.entries().len() + 1,
@@ -9540,16 +9635,9 @@ async fn u3_bridge_identity_surfaces() {
                     ),
                     "NJ22E A-1 registry prefix identity unchanged"
                 );
-                let mut expected_declaration = original.declaration().clone();
-                if projection
-                    .mcp_membership
-                    .contains(&expected_declaration.name)
-                {
-                    expected_declaration.exposure = ToolExposure::Deferred;
-                }
                 assert_native_specs(
                     std::slice::from_ref(actual.declaration()),
-                    std::slice::from_ref(&expected_declaration),
+                    std::slice::from_ref(original.declaration()),
                     "NJ22E A-1 registry prefix declaration unchanged under the existing exposure selector",
                 );
             }
@@ -9601,16 +9689,10 @@ async fn u3_bridge_identity_surfaces() {
             items: request.items.clone(),
             tools,
             hosted_tools: Vec::new(),
-            model: binding.config.model.clone(),
-            supports_search_tool: true,
-            tool_search_variants: binding.config.tool_search_variants.clone(),
-            reasoning_effort: binding.config.reasoning_effort,
-            ultra_wire_effort: binding.config.ultra_wire_effort,
-            backend: ApiBackend::Responses,
+            config: binding.config.clone(),
+            latch: Default::default(),
             conv_id: "u3-aux".into(),
             req_id: "u3-aux-request".into(),
-            pending_switch: None,
-            responses_dialect: binding.config.responses_dialect,
         });
         let auxiliary_identity = auxiliary.native_eligible_inputs.as_ref().unwrap();
         assert!(
@@ -9768,7 +9850,32 @@ async fn pre_upgrade_use_tool_loaded_history_degrades_on_resume() {
         register_native_fixture(&session.actor, "alpha__lookup", ToolNamespace::MCP,
             "Unchanged resume companion", native_alpha_schema());
         let _outer = super::SessionActor::a3_trace_outer(None);
-        session.primary("pre-upgrade-use-tool").await;
+        // Replay the pre-upgrade producer directly. The current turn path
+        // removes use_tool from admitted Messages before invoking the sampler.
+        let actor = &session.actor;
+        actor.chat_state_handle.push_user_message_and_ack(
+            ConversationItem::user("find both registered tools"),
+        ).await;
+        let (request, binding) = u7_current_build(&session).await;
+        assert!(request.tools.iter().any(|tool| tool.name == "use_tool"));
+        actor.observe_outer_bound_build(&request, &binding).await;
+        let mut budget = actor.rate_limit_wait_budget(None);
+        let (outcome, receipt) = actor.run_primary_turn_via_sampler(
+            request,
+            binding,
+            &mut budget,
+            super::TransientRetryState { enabled: false, ..originating_transient_state() },
+            false,
+            super::super::TurnParkState::Fresh,
+        ).await.unwrap();
+        let super::super::SamplerTurnOutcome::Response(response, _) = outcome else {
+            panic!("legacy Messages capture did not complete");
+        };
+        actor.record_response_items(response.items, response.usage.is_some()).await;
+        actor.resolve_primary_native(
+            receipt, xai_chat_state::persistence::native::NativePrimaryDecision::Committed,
+        ).await;
+        assert_eq!(server.messages_request_count(), 1);
         let builds = super::SessionActor::a3_take_outer_builds();
         assert_eq!(builds.len(), 1);
         let checkpoint = u3_reload(&session).await;
@@ -9917,6 +10024,12 @@ async fn native_history_loaded_authority_and_accounting_core() {
 }
 
 async fn u7_current_request(session: &U3IdentitySession) -> ConversationRequest {
+    u7_current_build(session).await.0
+}
+
+async fn u7_current_build(
+    session: &U3IdentitySession,
+) -> (ConversationRequest, xai_chat_state::RequestTransportBinding) {
     let (prepared, _) = session.actor.prepare_native_tool_candidates_timed().await;
     let bundle = session.actor.prepared_tool_bundle(&prepared);
     let projection = super::BridgeDeclarationProjection::prepared(
@@ -9927,7 +10040,7 @@ async fn u7_current_request(session: &U3IdentitySession) -> ConversationRequest 
             .map(|spec| spec.name.clone())
             .collect(),
     );
-    let request = session
+    let (request, binding) = session
         .actor
         .chat_state_handle
         .build_request_with_binding(
@@ -9939,8 +10052,7 @@ async fn u7_current_request(session: &U3IdentitySession) -> ConversationRequest 
             "u7-current-request".into(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
     assert!(
         request
             .native_eligible_inputs
@@ -9948,7 +10060,7 @@ async fn u7_current_request(session: &U3IdentitySession) -> ConversationRequest 
             .is_some_and(|inputs| inputs.matches_specs(&request.tools)),
         "U7 re-registration fixture preserves the actual opaque companion"
     );
-    request
+    (request, binding)
 }
 
 fn u7_assert_demoted(
@@ -10364,10 +10476,15 @@ async fn ctx_u2_check_actual_bound_report(
             omitted: 0,
         },
     );
+    // The count is the net reduction. Main and rebuilt sends replace the
+    // two missing bridge functions with the two flat MCP declarations.
     assert_eq!(
-        expected.counts.removed, 2,
-        "real A6 cutover removed the bridge pair"
+        expected.counts.removed,
+        if surface == super::super::context_snapshot::BoundProjectionSurface::Fork { 2 } else { 0 }
     );
+    assert!(!summary.declaration_view.lines().any(|name| {
+        matches!(name, "bridge__discover" | "bridge__invoke")
+    }));
     assert_eq!(expected.vendor_entries, None);
     let _outer = super::SessionActor::a3_trace_outer(None);
     let info = fixture.actor.build_session_info().await;
@@ -10924,7 +11041,11 @@ async fn native_history_identity_invalidates_loaded_authority() {
     tokio::task::LocalSet::new().run_until(async {
         let primary = crate::session::acp_session::native_history_policy_tests::native_late_a_first_b_scenario("pass").await;
         let switch = super::SessionActor::native_idle_switch_observation("captured").await;
-        for (site,observation) in [("owning_primary",primary),("switch_store",switch)] {
+        assert_eq!(switch["site"], "switch_view");
+        assert!(switch["notifications"].as_array().unwrap().is_empty());
+        assert_eq!(switch["loaded_definitions"], 0);
+        {
+            let (site, observation) = ("owning_primary", primary);
             assert_eq!(observation["loaded_definitions"],0);
             assert!(observation["resolution_names"].as_array().unwrap().is_empty());
             assert!(observation["promotion_names"].as_array().unwrap().is_empty());
@@ -11778,6 +11899,7 @@ async fn construction_sites_carry_the_row_dialect() {
             // family so the override re-derives Codex from the row, not a slug.
             let mut restored = super::super::support::entry_with_search_flag("f2-codex", false);
             restored.info.model_family = Some("codex".into());
+            restored.info.tool_search = ToolSearchMode::Server;
             restored.info.api_backend = ApiBackend::Responses;
             restored.info.base_url = "https://example.invalid/v1".into();
             actor.models_manager.insert_test_entry("f2-codex", restored);
@@ -11854,16 +11976,17 @@ async fn aux_side_call_matches_the_eligible_turn_tools() {
                 items: Vec::new(),
                 tools: bundle,
                 hosted_tools: Vec::new(),
-                model: "f2-aux".into(),
-                supports_search_tool: false,
-                tool_search_variants: None,
-                reasoning_effort: None,
-                ultra_wire_effort: None,
-                backend: ApiBackend::Responses,
+                config: xai_grok_sampling_types::SamplingConfig {
+                    model: "f2-aux".into(),
+                    tool_search: ToolSearchMode::Server,
+                    api_backend: ApiBackend::Responses,
+                    supports_search_tool: false,
+                    responses_dialect: Some(ResponsesReplayDialect::Codex),
+                    ..Default::default()
+                },
+                latch: Default::default(),
                 conv_id: "aux".into(),
                 req_id: "aux".into(),
-                pending_switch: None,
-                responses_dialect: Some(ResponsesReplayDialect::Codex),
             });
             assert!(
                 !super::super::side_call::AUX_BRIDGE_PROJECTION_FAILED.with(|failed| failed.get()),
@@ -11975,19 +12098,24 @@ async fn local_compaction_request_copies_the_bound_dialect() {
                 exposure: ToolExposure::Deferred,
                 namespace: Some("mcp__crm".into()),
             }];
-            let request = crate::session::helpers::session_compact::responses_compaction_conversation_request(
-                vec![xai_grok_sampling_types::ConversationItem::user("pin")],
+            let request = crate::session::helpers::session_compact::CompactionToolSurface {
                 tools,
-                Vec::new(),
-                Some(SearchAdmission {
+                search_admission: Some(SearchAdmission {
                     supports_search_tool: false,
                     has_searchable_tools: true,
                 }),
-                ToolSearchMode::Server,
-                Some(ResponsesReplayDialect::Codex),
-                ConversationToolChoice::None,
-                &sampling,
+                ..Default::default()
+            }.compile(
+                &xai_grok_sampling_types::SamplingConfig {
+                    model: sampling.model,
+                    api_backend: sampling.api_backend,
+                    tool_search: ToolSearchMode::Server,
+                    responses_dialect: Some(ResponsesReplayDialect::Codex),
+                    ..Default::default()
+                },
+                vec![xai_grok_sampling_types::ConversationItem::user("pin")],
                 &actor.session_info.id,
+                Some(ConversationToolChoice::None),
             );
             assert_eq!(request.responses_dialect, Some(ResponsesReplayDialect::Codex));
             let mut body = serde_json::to_value(xai_grok_sampling_types::rs::CreateResponse::from(&request))

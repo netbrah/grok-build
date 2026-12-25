@@ -79,77 +79,8 @@
 
 use super::*;
 
-/// D5 stage 1 — item-level orphan cleanup (pre-translation).
-///
-/// A tool call with no matching result, and a result with no matching call,
-/// is unsendable: the Anthropic API rejects unpaired tool_use/tool_result
-/// with a 400, so both sides are removed before translation. Pairing is by
-/// the stored (unsanitized) id, mirroring the port source; the message-level
-/// stage re-checks pairing on the sanitized wire ids.
 pub(crate) fn clean_orphaned_items(items: &[ConversationItem]) -> Vec<ConversationItem> {
-    use std::collections::HashSet;
-
-    let mut call_ids: HashSet<&str> = HashSet::new();
-    let mut result_ids: HashSet<&str> = HashSet::new();
-    for item in items {
-        match item {
-            ConversationItem::Assistant(a) => {
-                for tc in &a.tool_calls {
-                    call_ids.insert(&tc.id);
-                }
-            }
-            ConversationItem::ToolResult(t) => {
-                result_ids.insert(&t.tool_call_id);
-            }
-            // A discovery pair is NOT part of this pairing vocabulary: a
-            // `tool_search_call` is answered by a `tool_search_output`, which the
-            // /messages wire has no typed item for. Naming the arm so it can never
-            // satisfy or defeat an owner pairing by falling through. (`Assistant`
-            // and `ToolResult` are bound by their own arms above.)
-            ConversationItem::Discovery { .. }
-            | ConversationItem::System(_)
-            | ConversationItem::User(_)
-            | ConversationItem::BackendToolCall(_)
-            | ConversationItem::Reasoning(_) => {}
-        }
-    }
-    let paired: HashSet<&str> = call_ids.intersection(&result_ids).map(|id| *id).collect();
-
-    items
-        .iter()
-        .filter_map(|item| match item {
-            ConversationItem::Assistant(a) => {
-                let kept_calls: Vec<ToolCall> = a
-                    .tool_calls
-                    .iter()
-                    .filter(|tc| paired.contains(&tc.id[..]))
-                    .cloned()
-                    .collect();
-                if kept_calls.is_empty() && a.content.is_empty() {
-                    // The item carries nothing wire-visible once the orphaned
-                    // calls are gone; drop it rather than emit an empty turn.
-                    None
-                } else {
-                    Some(ConversationItem::Assistant(AssistantItem {
-                        tool_calls: kept_calls,
-                        ..a.clone()
-                    }))
-                }
-            }
-            ConversationItem::ToolResult(t) => paired
-                .contains(t.tool_call_id.as_str())
-                .then(|| item.clone()),
-            // Every remaining item type is kept verbatim. A discovery pair is kept
-            // unconditionally: its own pairing (`call_id` → `tool_search_output`) is
-            // outside this Assistant↔ToolResult vocabulary, and dropping a half of it
-            // is the A-26 desync this pass must never cause.
-            ConversationItem::Discovery { .. }
-            | ConversationItem::System(_)
-            | ConversationItem::User(_)
-            | ConversationItem::BackendToolCall(_)
-            | ConversationItem::Reasoning(_) => Some(item.clone()),
-        })
-        .collect()
+    super::HistoryProjector::wire_history(items, super::ReplayWire::Messages, true).items
 }
 
 /// D5 stage 3 — message-level adjacency cleanup (post-translation).
@@ -846,7 +777,7 @@ Query forms:
 /// `#[serde(alias = "max_results")]`) rather than by re-spelling this schema —
 /// the alternative silently discarded the key the declaration requires.
 /// `declared_max_results_spelling_reaches_the_limit_field` pins the pairing.
-pub(super) fn tool_search_d2_input_schema() -> serde_json::Value {
+pub fn tool_search_d2_input_schema() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -872,7 +803,7 @@ pub(super) fn tool_search_d2_input_schema() -> serde_json::Value {
 /// namespace group flattens to `<ns>__<name>`); `tool_search_tool_result`
 /// names come verbatim from the provider's `content.tool_references`
 /// (already FLAT). Call halves contribute nothing.
-fn d2_answer_reference_names(item: &tool_search::ToolSearchItem) -> Vec<String> {
+pub fn d2_answer_reference_names(item: &tool_search::ToolSearchItem) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     match item.kind() {
@@ -1212,7 +1143,7 @@ pub fn build_messages_request_for_session(
     // Use the local `items` (already F3-dropped when Selected) so a now-unpending
     // history still gets adjacency cleanup.
     let items = if native_live_pending {
-        items
+        super::HistoryProjector::wire_history(&items, super::ReplayWire::Messages, false).items
     } else {
         clean_orphaned_items(&items)
     };
@@ -1393,18 +1324,6 @@ pub fn build_messages_request_for_session(
         projection::model_boundary_class(model_slug) == projection::Boundary::Vertex;
     let owner_models = projection::forward_owner_models(&items);
 
-    let sanitize_tool_call_id = |id: &str| -> String {
-        id.chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
-    };
-
     let content_parts_to_anthropic_blocks = |parts: &[ContentPart]| -> Vec<ContentBlock> {
         parts
             .iter()
@@ -1505,7 +1424,7 @@ pub fn build_messages_request_for_session(
                 for tc in &a.tool_calls {
                     let input = tool_call_input(&tc.arguments, &tc.name);
                     pending_assistant.push(ContentBlock::ToolUse {
-                        id: sanitize_tool_call_id(&tc.id),
+                        id: tc.id.to_string(),
                         name: crate::project_stored_tool_call_name(tc.namespace.as_deref(), &tc.name),
                         input,
                         caller: None,
@@ -1515,7 +1434,10 @@ pub fn build_messages_request_for_session(
             }
             ConversationItem::ToolResult(t) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
-                let content = if t.images.is_empty() {
+                if t.is_error {
+                    pending_user.extend(content_parts_to_anthropic_blocks(&t.images));
+                }
+                let content = if t.is_error || t.images.is_empty() {
                     ToolResultContent::Text(t.content.as_ref().to_owned())
                 } else {
                     let mut blocks = vec![ContentBlock::Text {
@@ -1549,7 +1471,7 @@ pub fn build_messages_request_for_session(
                 };
                 // R1: tool results accumulate in the shared user buffer.
                 pending_user.push(ContentBlock::ToolResult {
-                    tool_use_id: sanitize_tool_call_id(&t.tool_call_id),
+                    tool_use_id: t.tool_call_id.clone(),
                     content,
                     // Provenance: fresh — spec L3898-3902 (GAP-B4): failed
                     // executions project as `"is_error": true`.
@@ -2192,6 +2114,7 @@ pub fn build_messages_request_for_session(
         top_k: req.top_k,
         stream: None, // The caller sets this
         stop_sequences: req.stop_sequences.clone(),
+        context_management: None,
         thinking,
         output_config,
         metadata: req.user_id.clone().map(|uid| crate::messages::Metadata {
@@ -2212,6 +2135,24 @@ pub fn build_messages_request_for_session(
                 .collect()
         }),
     })
+}
+
+/// Context edits require explicit route capabilities and a live beta header.
+/// Independent utility calls have no parent history to edit.
+pub fn build_messages_request_for_route(
+    req: &ConversationRequest,
+    demoted: &[crate::AnthropicBeta],
+    sent: &[crate::AnthropicBeta],
+    capabilities: crate::ContextManagementCapabilities,
+) -> crate::messages::MessagesRequest {
+    let mut request = build_messages_request_for_session(req, demoted);
+    if req.prefix_purpose != Some(crate::PrefixPurpose::Utility)
+        && sent.contains(&crate::AnthropicBeta::ContextManagement)
+        && !demoted.contains(&crate::AnthropicBeta::ContextManagement)
+    {
+        request.enable_context_edits(capabilities);
+    }
+    request
 }
 
 /// `Thinking` is dropped because this `From` returns a single item; the streaming consumer emits the sibling `Reasoning` item instead.
@@ -2249,6 +2190,7 @@ impl From<crate::messages::MessagesResponse> for ConversationItem {
         }
 
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: Arc::<str>::from(content),
             tool_calls,
             model_id: Some(resp.model),

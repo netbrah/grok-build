@@ -2011,6 +2011,7 @@ async fn build_compacted_history_multi_turn_with_parallel_tool_calls() {
         ),
         // [3] Assistant with 2 parallel tool calls
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "I'll read both files for you.".into(),
             tool_calls: vec![
                 ToolCall {
@@ -2046,6 +2047,7 @@ async fn build_compacted_history_multi_turn_with_parallel_tool_calls() {
         ),
         // [8] Assistant with 2 parallel tool calls
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "I'll fix the typo and run tests.".into(),
             tool_calls: vec![
                 ToolCall {
@@ -2786,6 +2788,7 @@ fn conversation_item_preserves_reasoning_siblings() {
             .into(),
         ),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "response".into(),
             tool_calls: vec![],
             model_id: None,
@@ -2813,6 +2816,7 @@ fn strip_reasoning_blocks_drops_reasoning_siblings() {
             .into(),
         ),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "response".into(),
             tool_calls: vec![],
             model_id: None,
@@ -2859,6 +2863,7 @@ fn prepare_for_summarization_drops_reasoning_sibling_on_mutated_assistant() {
         ConversationItem::user("do stuff"),
         mk_reasoning(),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "I'll search.".into(),
             tool_calls: vec![ToolCall {
                 namespace: None,
@@ -2910,6 +2915,7 @@ fn prepare_for_summarization_drops_standalone_reasoning_sibling() {
             .into(),
         ),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "plain text response".into(),
             tool_calls: vec![],
             model_id: None,
@@ -2945,6 +2951,7 @@ fn prepare_for_summarization_handles_multi_assistant_mixed_conversation() {
         ConversationItem::user("first turn"),
         mk_reasoning(),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "calling grep".into(),
             tool_calls: vec![ToolCall {
                 namespace: None,
@@ -2960,6 +2967,7 @@ fn prepare_for_summarization_handles_multi_assistant_mixed_conversation() {
         ConversationItem::user("second turn"),
         mk_reasoning(),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "thinking only".into(),
             tool_calls: vec![],
             model_id: None,
@@ -2969,6 +2977,7 @@ fn prepare_for_summarization_handles_multi_assistant_mixed_conversation() {
         ConversationItem::tool_result("tc2", "stray"),
         ConversationItem::user("third turn"),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "plain reply".into(),
             tool_calls: vec![],
             model_id: None,
@@ -3035,6 +3044,7 @@ fn prepare_for_summarization_is_idempotent() {
             .into(),
         ),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "hi".into(),
             tool_calls: vec![ToolCall {
                 namespace: None,

@@ -243,6 +243,7 @@ pub(crate) fn stream_messages_tracked<'a>(
             let event_result = match tokio::time::timeout(idle_timeout, stream.next()).await {
                 Ok(Some(event_result)) => event_result,
                 Ok(None) => break,
+                Err(_) if final_stop_reason == Some(StopReason::ContentFilter) => break,
                 Err(_elapsed) => {
                     let err = SamplingError::IdleTimeout {
                         elapsed_secs: idle_timeout.as_secs(),
@@ -257,6 +258,7 @@ pub(crate) fn stream_messages_tracked<'a>(
 
             let event = match event_result {
                 Ok(event) => event,
+                Err(_) if final_stop_reason == Some(StopReason::ContentFilter) => break,
                 Err(err) => {
                     yield SamplingEvent::Failed {
                         request_id: request_id.clone(),
@@ -719,12 +721,10 @@ pub(crate) fn stream_messages_tracked<'a>(
                     if terminal_delta_seen {
                         block_event_after_terminal = true;
                     }
-                    if let Some(v) =
-                        super::messages_invariants::check_content_block_stop(
-                            index,
-                            blocks.contains_key(&index),
-                        )
-                    {
+                    if super::messages_invariants::check_content_block_stop(
+                        index,
+                        blocks.contains_key(&index),
+                    ).is_some() {
                         // xli StopForUnknownIndex: true corruption (the index
                         // never received a start — every start, including
                         // unknown-kind phantoms, records its index).
@@ -867,7 +867,8 @@ pub(crate) fn stream_messages_tracked<'a>(
                     if let Some(container) = delta.container.as_ref() {
                         final_container = WirePresence::value(container.clone());
                     }
-                    if let Some(sr) = delta.stop_reason.as_ref() {
+                    if final_stop_reason != Some(StopReason::ContentFilter)
+                        && let Some(sr) = delta.stop_reason.as_ref() {
                         final_stop_details = delta.stop_details.clone();
                         final_raw_stop_reason = Some(sr.wire_str());
                         final_wire_stop_reason = Some(sr.clone());
@@ -958,7 +959,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                     // R3: `message_stop` while any block is still open is a
                     // truncation — the provider never closed the block it
                     // (claiming) finished (xli eq-11/eq-19 shape).
-                    if !blocks.is_empty() {
+                    if !blocks.is_empty() && final_stop_reason != Some(StopReason::ContentFilter) {
                         // L1976-1978 carve-out (scope option approved in this cut): a
                         // `max_tokens` terminal with exactly ONE open final `tool_use`
                         // block is the spec's pinned exception — the provider cut the
@@ -1012,15 +1013,13 @@ pub(crate) fn stream_messages_tracked<'a>(
                 }
 
                 MessageStreamEvent::Error { error } => {
-                    let error_message = format!("{}: {}", error.r#type, error.message);
-                    let err = SamplingError::Api {
-                        status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-                        message: error_message,
-                        model_metadata: None,
-                        retry_after_secs: None,
-                        should_retry: None,
-                        // Messages-style error events carry no code slot.
-                        error_code: None,
+                    if final_stop_reason == Some(StopReason::ContentFilter) {
+                        break;
+                    }
+                    let err = SamplingError::StreamError {
+                        error_type: error.r#type,
+                        message: error.message,
+                        code: None,
                     };
                     yield SamplingEvent::Failed {
                         request_id: request_id.clone(),
@@ -1049,7 +1048,11 @@ pub(crate) fn stream_messages_tracked<'a>(
         // spec G6: NEW hard failure, live-verified at A6.
         if !message_stop_seen {
             let err = SamplingError::StreamError {
-                error_type: "stream_truncated".to_owned(),
+                error_type: if final_stop_reason == Some(StopReason::ContentFilter) {
+                    "content_filter"
+                } else {
+                    "stream_truncated"
+                }.to_owned(),
                 message: "stream ended without done (no message_stop)".to_owned(),
                 code: None,
             };
@@ -1153,7 +1156,7 @@ pub(crate) fn stream_messages_tracked<'a>(
         // through unvalidated.
         if !matches!(
             stop_reason,
-            Some(StopReason::Length) | Some(StopReason::ContextWindowExceeded)
+            Some(StopReason::Length | StopReason::ContextWindowExceeded | StopReason::ContentFilter)
         ) {
             for tc in &assistant_tool_calls {
                 if !tc.arguments.is_empty()
@@ -1177,6 +1180,7 @@ pub(crate) fn stream_messages_tracked<'a>(
         }
 
         let assistant_item = ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: std::sync::Arc::<str>::from(assistant_text),
             tool_calls: assistant_tool_calls,
             model_id: Some(model_id),
@@ -1227,7 +1231,8 @@ pub(crate) fn stream_messages_tracked<'a>(
             stop_sequence: final_stop_sequence,
         };
 
-        if let Some(capture) = capture.as_deref_mut()
+        if stop_reason != Some(StopReason::ContentFilter)
+            && let Some(capture) = capture.as_deref_mut()
             && (!capture.is_passive() || capture.failure.is_none()) {
             match capture.finish(&response) {
                 Ok(content) => capture.completed = Some(CompletedAttempt {

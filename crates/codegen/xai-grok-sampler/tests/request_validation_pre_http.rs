@@ -110,10 +110,31 @@ fn messages_request(messages: Vec<Message>) -> MessagesRequest {
 }
 
 fn messages_config(base_url: &str) -> xai_grok_sampler::SamplerConfig {
-    xai_grok_sampler::SamplerConfig {
+    use xai_grok_sampling_types::{InputModality, WireCapabilities};
+    use xai_grok_shell_base::provider::{AuthMethod, ModelBinding, ProviderConfig, ProviderSelection};
+    let mut config = xai_grok_sampler::SamplerConfig {
         api_backend: ApiBackend::Messages,
         ..support::test_config(base_url, "test-key")
-    }
+    };
+    // Upload and 413 recovery require a route that accepts images on the first send.
+    let mut wire_capabilities = WireCapabilities::default();
+    wire_capabilities.input_modalities.insert(InputModality::Image);
+    config.route = Some(Arc::new(ModelBinding {
+        provider: ProviderConfig::resolve(
+            &ProviderSelection::default(),
+            base_url,
+            None,
+            AuthMethod::ApiKey,
+            config.auth_scheme,
+        ),
+        wire_capabilities,
+        helper_scope: None,
+        model_family: None,
+        compression: None,
+        strict_responses_input: false,
+        normalize_content_types: false,
+    }));
+    config
 }
 
 fn user_text_conv() -> ConversationRequest {
@@ -148,9 +169,15 @@ fn image_conv(image_b64: &str) -> ConversationRequest {
 fn spawn_messages_actor(
     base_url: &str,
 ) -> (SamplerHandle, mpsc::UnboundedReceiver<SamplingEvent>) {
+    spawn_actor_with_config(messages_config(base_url))
+}
+
+fn spawn_actor_with_config(
+    config: xai_grok_sampler::SamplerConfig,
+) -> (SamplerHandle, mpsc::UnboundedReceiver<SamplingEvent>) {
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let handle = SamplerActor::spawn(
-        messages_config(base_url),
+        config,
         RetryPolicy {
             max_retries: 3,
             ..Default::default()
@@ -380,6 +407,35 @@ async fn upload_reset_retry_reencodes_stripped() {
         expected.as_bytes(),
         "re-sent body must be a fresh encode of the stripped conversation"
     );
+    support::settle_pool().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_only_messages_retry_reuses_the_already_projected_body() {
+    support::pin_env();
+    let _guard = ENCODE_TEST_LOCK.lock().await;
+    let (base_url, bodies, hits) = start_status_then_sse_mock(500).await;
+    let mut config = messages_config(&base_url);
+    config.route = None;
+    let (handle, _events) = spawn_actor_with_config(config);
+    reset_encode_call_count();
+    let original = image_conv("QUJD");
+    let before = serde_json::to_vec(&original.items).unwrap();
+    handle
+        .submit_and_collect(RequestId::random(), original.clone())
+        .await
+        .expect("transient failure retries the projected send");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(encode_call_count(), 1);
+    assert_eq!(before, serde_json::to_vec(&original.items).unwrap());
+    {
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], bodies[1]);
+        let body = String::from_utf8_lossy(&bodies[0]);
+        assert!(body.contains("Image omitted"));
+        assert!(!body.contains("QUJD"));
+    }
     support::settle_pool().await;
 }
 

@@ -508,6 +508,24 @@ impl CapturedBlock {
     }
 }
 
+/// Hash a single view in the same one-element JSON array as the native checkpoint.
+pub(crate) fn native_view_digest(item: &xai_grok_sampling_types::ConversationItem) -> Option<String> {
+    use sha2::Digest;
+    struct ViewHasher(sha2::Sha256);
+    impl std::io::Write for ViewHasher {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = ViewHasher(sha2::Sha256::new());
+    serde_json::to_writer(&mut writer, std::slice::from_ref(item)).ok()?;
+    Some(format!("{:x}", writer.0.finalize()))
+}
+
 #[derive(Default, PartialEq, Eq)]
 enum CapturePhase {
     #[default]
@@ -1108,17 +1126,6 @@ impl AttemptCapture {
             outcome
         };
         if let Some(mut completed) = self.completed.take() {
-            use sha2::Digest;
-            struct ViewHasher(sha2::Sha256);
-            impl std::io::Write for ViewHasher {
-                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                    self.0.update(bytes);
-                    Ok(bytes.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
             let digest_bytes = (completed.response.items.len() as u64)
                 .checked_mul(67)?
                 .checked_add(2)?;
@@ -1129,9 +1136,7 @@ impl AttemptCapture {
                     mint_tag,
                 );
                 for item in &completed.response.items {
-                    let mut writer = ViewHasher(sha2::Sha256::new());
-                    serde_json::to_writer(&mut writer, std::slice::from_ref(item)).ok()?;
-                    view_digests.push(format!("{:x}", writer.0.finalize()));
+                    view_digests.push(native_view_digest(item)?);
                 }
             } else {
                 self.failure = Some(CaptureError::LimitExceeded);

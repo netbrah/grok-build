@@ -1,6 +1,6 @@
 use super::*;
 use crate::remote::DEFAULT_CONTEXT_WINDOW;
-use xai_chat_state::conversation_util::replace_or_insert_system_head;
+#[cfg(test)]
 use xai_grok_sampling_types::conversation::projection::TargetRoute;
 #[cfg(test)]
 thread_local! {
@@ -8,20 +8,123 @@ thread_local! {
 }
 #[cfg(test)]
 async fn observe_model_pair_seam(actor: &SessionActor) {
-    #[cfg(test)]
+    let probe = MODEL_PAIR_PROBE.with(|probe| probe.borrow_mut().take());
+    if let Some(probe) = probe
+        && let Some(binding) = actor.chat_state_handle.capture_transport_binding().await
     {
-        let probe = MODEL_PAIR_PROBE.with(|probe| probe.borrow_mut().take());
-        if let Some(probe) = probe {
-            if let Some(binding) = actor.chat_state_handle.capture_transport_binding().await {
-                let _ = probe.send(binding);
-            }
-        }
+        let _ = probe.send(binding);
     }
 }
 #[cfg(test)]
 thread_local! {
     static EFFORT_PAIR_PROBE: std::cell::RefCell<Option<xai_chat_state::RequestTransportBinding>> = const { std::cell::RefCell::new(None) };
 }
+type SwitchResult = Result<acp::ModelId, acp::Error>;
+type SwitchReply = oneshot::Sender<SwitchResult>;
+
+pub(super) enum SwitchIntent {
+    Model(
+        oneshot::Receiver<(
+            crate::session::SessionModelSwitch,
+            Option<xai_grok_agent::AgentDefinition>,
+        )>,
+    ),
+    Effort(xai_grok_sampling_types::ReasoningEffort),
+    Override(
+        String,
+        indexmap::IndexMap<String, String>,
+        Option<std::num::NonZeroU64>,
+    ),
+    Prompt(String),
+    Rebuild(Box<xai_grok_agent::AgentDefinition>, String),
+}
+
+#[cfg(test)]
+fn resolved_model(switch: crate::session::SessionModelSwitch) -> SwitchIntent {
+    let (tx, rx) = oneshot::channel();
+    assert!(tx.send((switch, None)).is_ok());
+    SwitchIntent::Model(rx)
+}
+
+/// A reservation stays pending while the winning candidate prepares, even
+/// across the boundary. A superseded callback can never reopen a reservation.
+#[derive(Default)]
+pub(crate) struct SwitchCoordinator {
+    highest: std::cell::Cell<u64>,
+    active: std::cell::Cell<u64>,
+    pending: std::cell::Cell<bool>,
+    ready: std::cell::RefCell<Option<PreparedSwitch>>,
+    reply: std::cell::RefCell<Option<SwitchReply>>,
+    pub(super) turn: std::cell::RefCell<Option<std::rc::Rc<super::turn_task::TurnContext>>>,
+}
+
+impl SwitchCoordinator {
+    pub(super) fn pending(&self) -> bool {
+        self.pending.get()
+    }
+
+    fn reserve(&self, reply: Option<SwitchReply>) -> Result<u64, acp::Error> {
+        let next = self
+            .highest
+            .get()
+            .checked_add(1)
+            .ok_or_else(|| acp::Error::internal_error().data("switch generation exhausted"))?;
+        self.highest.set(next);
+        self.pending.set(true);
+        self.ready.take();
+        if let Some(old) = self.reply.replace(reply) {
+            let _ = old.send(Err(superseded()));
+        }
+        Ok(next)
+    }
+
+    fn current(&self, generation: u64) -> bool {
+        self.pending() && self.highest.get() == generation
+    }
+
+    fn finish(&self, generation: u64, result: SwitchResult) -> SwitchResult {
+        if !self.current(generation) {
+            return Err(superseded());
+        }
+        self.pending.set(false);
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(result.clone());
+        }
+        result
+    }
+}
+
+fn superseded() -> acp::Error {
+    acp::Error::invalid_params().data("model switch superseded or cancelled")
+}
+
+fn unavailable() -> acp::Error {
+    acp::Error::internal_error().data("session binding unavailable or changed")
+}
+
+struct PreparedSwitch {
+    source: xai_chat_state::TurnSnapshot,
+    binding: xai_chat_state::RequestTransportBinding,
+    model: Option<(
+        crate::session::SessionModelSwitch,
+        Option<std::num::NonZeroU64>,
+    )>,
+    prompt: Option<String>,
+    rendered: Option<xai_grok_agent::prompt::context::RenderedPrompt>,
+    rebuilt: Option<(
+        xai_grok_agent::Agent,
+        crate::agent::remote_config::task_model_policy::TaskModelPresentation,
+    )>,
+    inventory: Arc<xai_grok_tools::contract::ToolInventory>,
+    effort: bool,
+    override_model: bool,
+}
+
+pub(super) struct SwitchCompletion {
+    generation: u64,
+    result: Result<PreparedSwitch, acp::Error>,
+}
+
 impl SessionActor {
     /// Resolve the full row together. Only conversation identity and local
     /// client metadata can cross endpoint boundaries.
@@ -75,531 +178,503 @@ impl SessionActor {
         }))
     }
 
-    pub(super) async fn handle_set_session_model(
-        self: &std::sync::Arc<Self>,
-        switch: crate::session::SessionModelSwitch,
-    ) -> Result<acp::ModelId, acp::Error> {
-        let crate::session::SessionModelSwitch {
-            mut sampling_config,
-            use_concise,
-            is_family_switch,
-            apply_prompt_override,
-            skip_prompt_rewrite,
-            auto_compact_threshold_percent,
-            system_prompt_label,
-            context_window_selection,
-            supported_context_windows,
-        } = switch;
-        let prev_config = self.chat_state_handle.get_sampling_config().await;
-        let prev_model = prev_config.as_ref().map(|c| c.model.clone());
-        if let Some(id) = prev_config.and_then(|c| c.conversation_group_id) {
-            sampling_config.conversation_group_id = Some(id);
+    /// Called only by the session loop. Keep that loop available to accept a
+    /// newer intent and to finalize/cancel the turn while a rebuild awaits I/O.
+    pub(super) fn begin_switch(
+        self: &Arc<Self>,
+        intent: SwitchIntent,
+        reply: Option<SwitchReply>,
+        completed: &mpsc::UnboundedSender<SwitchCompletion>,
+    ) {
+        if matches!(intent, SwitchIntent::Effort(_)) && self.switches.pending() {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(acp::Error::invalid_params()
+                    .data("reasoning effort requires a settled target model")));
+            }
+            return;
         }
-        let model_id = acp::ModelId::new(sampling_config.model.clone());
-        // MA-3.1 (M-1): keep the spec's session-model slot in sync so a
-        // later agent rebuild re-evaluates the v2 gate against THIS
-        // session's row (D-4) — the process-shared cursor is not the gate
-        // input (the TUI/Leader switch path never moves it).
+        let Ok(generation) = self.switches.reserve(reply) else {
+            tracing::error!("switch generation exhausted");
+            return;
+        };
+        let session = self.clone();
+        let completed = completed.clone();
+        tokio::task::spawn_local(async move {
+            let result = session.prepare_switch(intent).await;
+            let _ = completed.send(SwitchCompletion { generation, result });
+        });
+    }
+
+    async fn prepare_switch(&self, intent: SwitchIntent) -> Result<PreparedSwitch, acp::Error> {
+        let source = self
+            .chat_state_handle
+            .capture_turn_snapshot()
+            .await
+            .ok_or_else(unavailable)?;
+        let mut candidate = PreparedSwitch {
+            binding: source.binding.clone(),
+            source,
+            inventory: self.tool_bridge_handle().inventory(),
+            model: None,
+            prompt: None,
+            rendered: None,
+            rebuilt: None,
+            effort: false,
+            override_model: false,
+        };
+        let mut rebuild = None;
+        match intent {
+            SwitchIntent::Model(receiver) => {
+                let (switch, definition) = receiver.await.map_err(|_| superseded())?;
+                let sampler = &switch.sampling_config;
+                let selection = match switch.context_window_selection {
+                    crate::session::SwitchContextWindow::Preserve => {
+                        crate::session::handle::load_context_window_selection(
+                            &self.compaction.context_window_selection,
+                        )
+                    }
+                    crate::session::SwitchContextWindow::Set(selection) => {
+                        selection.filter(|w| switch.supported_context_windows.contains(w))
+                    }
+                };
+                let window = self
+                    .compaction
+                    .context_window_override
+                    .or_else(|| selection.filter(|w| switch.supported_context_windows.contains(w)))
+                    .or_else(|| std::num::NonZeroU64::new(sampler.context_window))
+                    .unwrap_or_else(|| {
+                        std::num::NonZeroU64::new(DEFAULT_CONTEXT_WINDOW).expect("nonzero window")
+                    });
+                let mut config = super::chat_state_sampling_config(
+                    sampler,
+                    xai_grok_sampler::resolve_max_retries(sampler.max_retries),
+                    window,
+                    &self.models_manager,
+                );
+                if let Some(id) = candidate
+                    .source
+                    .binding
+                    .config
+                    .conversation_group_id
+                    .clone()
+                {
+                    config.conversation_group_id = Some(id);
+                }
+                config.responses_dialect = Some(
+                    xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
+                        self.models_manager.model_family(&config.model),
+                    ),
+                );
+                let session_key = self
+                    .auth_manager
+                    .as_ref()
+                    .and_then(|am| am.current_or_expired().map(|auth| auth.key));
+                let existing = &candidate.source.binding.credentials;
+                candidate.binding = xai_chat_state::RequestTransportBinding {
+                    config,
+                    credentials: xai_chat_state::Credentials {
+                        route: sampler.route.clone(),
+                        api_key: sampler.api_key.clone(),
+                        auth_type: crate::agent::config::resolve_chat_state_auth_type(
+                            sampler.model.as_str(),
+                            session_key.as_deref(),
+                            existing.auth_type,
+                        ),
+                        alpha_test_key: existing.alpha_test_key.clone(),
+                        client_version: sampler.client_version.clone(),
+                    },
+                };
+                if let Some(definition) = definition {
+                    rebuild = Some((definition, switch.system_prompt_label.clone()));
+                } else if switch.apply_prompt_override && !switch.skip_prompt_rewrite {
+                    let (mut context, bridge, mut prompt) = {
+                        let agent = self.agent.borrow();
+                        (
+                            agent.prompt_context().clone(),
+                            agent.tool_bridge().clone(),
+                            agent.system_prompt().to_owned(),
+                        )
+                    };
+                    if context.system_prompt_label != switch.system_prompt_label {
+                        context
+                            .system_prompt_label
+                            .clone_from(&switch.system_prompt_label);
+                        let rendered = context.render_paired(&bridge).await.ok_or_else(|| {
+                            acp::Error::internal_error().data("model prompt rendering failed")
+                        })?;
+                        prompt = rendered.system_prompt().to_owned();
+                        candidate.rendered = Some(rendered);
+                    }
+                    candidate.prompt = Some(if switch.use_concise {
+                        xai_grok_agent::prompt::template::COMPACT_SYSTEM_PROMPT.to_owned()
+                    } else {
+                        prompt
+                    });
+                }
+                candidate.model = Some((switch, selection));
+            }
+            SwitchIntent::Effort(effort) => {
+                let captured = &candidate.source.binding;
+                let model = &captured.config.model;
+                if !self.models_manager.model_supports_reasoning_effort(model) {
+                    return Err(acp::Error::invalid_params()
+                        .data("the session's current model does not support reasoning effort"));
+                }
+                let routed = self
+                    .models_manager
+                    .model_for_effort(model, effort)
+                    .unwrap_or_else(|| model.clone());
+                #[cfg(test)]
+                {
+                    let updated = EFFORT_PAIR_PROBE.with(|probe| probe.borrow_mut().take());
+                    if let Some(updated) = updated {
+                        self.chat_state_handle
+                            .install_transport_binding(updated)
+                            .await;
+                    }
+                }
+                if &routed != model
+                    && let Some(binding) =
+                        self.transport_for_model(captured, &routed).map_err(|()| {
+                            acp::Error::internal_error()
+                                .data("routed model credential resolution failed")
+                        })?
+                {
+                    candidate.binding = binding;
+                }
+                let config = &mut candidate.binding.config;
+                config.model = routed;
+                config.reasoning_effort = Some(effort);
+                config.ultra_wire_effort = self.models_manager.ultra_wire_effort_for(&config.model);
+                self.refresh_switch_capabilities(config);
+                candidate.effort = true;
+            }
+            SwitchIntent::Override(name, headers, window) => {
+                if let Some(binding) = self
+                    .transport_for_model(&candidate.source.binding, &name)
+                    .map_err(|()| unavailable())?
+                {
+                    candidate.binding = binding;
+                }
+                let cfg = &mut candidate.binding.config;
+                cfg.model = name;
+                cfg.extra_headers.extend(headers);
+                self.refresh_switch_capabilities(cfg);
+                if let Some(w) = window
+                    && self.compaction.context_window_override.is_none()
+                {
+                    cfg.context_window = w;
+                }
+                candidate.override_model = true;
+            }
+            SwitchIntent::Prompt(prompt) => candidate.prompt = Some(prompt),
+            SwitchIntent::Rebuild(definition, label) => rebuild = Some((*definition, label)),
+        }
+        if let Some((definition, label)) = rebuild {
+            let (agent, presentation) = self
+                .rebuild_spec
+                .build_agent_for_model(
+                    definition,
+                    label,
+                    acp::ModelId::new(candidate.binding.config.model.clone()),
+                )
+                .await
+                .map_err(|_| acp::Error::internal_error().data("model agent rebuild failed"))?;
+            self.prepare_rebuilt_bridge(&agent).await;
+            candidate.prompt = Some(agent.system_prompt().to_owned());
+            candidate.rebuilt = Some((agent, presentation));
+        }
+        Ok(candidate)
+    }
+
+    fn refresh_switch_capabilities(&self, cfg: &mut xai_grok_sampling_types::SamplingConfig) {
+        cfg.supports_search_tool = self.models_manager.model_supports_search_tool(&cfg.model);
+        cfg.tool_search = self.models_manager.model_tool_search(&cfg.model);
+        cfg.tool_search_variants = self.models_manager.model_tool_search_variants(&cfg.model);
+        cfg.responses_dialect = Some(
+            xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
+                self.models_manager.model_family(&cfg.model),
+            ),
+        );
+    }
+
+    pub(super) async fn complete_switch(&self, completion: SwitchCompletion) -> SwitchResult {
+        let SwitchCompletion { generation, result } = completion;
+        if !self.switches.current(generation) {
+            return Err(superseded());
+        }
+        let candidate = match result {
+            Ok(candidate) => candidate,
+            Err(error) => return self.switches.finish(generation, Err(error)),
+        };
+        let id = acp::ModelId::new(candidate.binding.config.model.clone());
+        self.switches.ready.replace(Some(candidate));
+        let busy = {
+            let state = self.state.lock().await;
+            state.running_task.is_some() || state.finalization_gate.is_active()
+        };
+        if busy || self.switches.turn.borrow().is_some() {
+            // A staging acknowledgement is local. Only finish() replies to ACP.
+            return Ok(id);
+        }
+        self.publish_ready_switch()
+            .await
+            .unwrap_or_else(|| Err(superseded()))
+    }
+
+    pub(super) async fn publish_ready_switch(&self) -> Option<SwitchResult> {
+        if self.switches.turn.borrow().is_some() {
+            return None;
+        }
+        let candidate = self.switches.ready.take()?;
+        let generation = self.switches.highest.get();
+        let result = self.publish_switch(generation, candidate).await;
+        Some(self.switches.finish(generation, result))
+    }
+
+    async fn publish_switch(&self, generation: u64, mut candidate: PreparedSwitch) -> SwitchResult {
+        let source = &candidate.source;
+        let target = &candidate.binding.config;
+        let old_family = self
+            .models_manager
+            .model_family(&source.binding.config.model);
+        let new_family = self.models_manager.model_family(&target.model);
+        let family_changed = candidate
+            .model
+            .as_ref()
+            .is_some_and(|(m, _)| m.is_family_switch)
+            || matches!((old_family, new_family), (Some(a), Some(b)) if a != b);
+        if family_changed
+            && family_switch_compact_required(target.api_backend.clone())
+            && self.history_has_model_minted_items().await
+        {
+            return Err(acp::Error::invalid_params()
+                .data("model switch requires lossy compaction; start a new session"));
+        }
+        if candidate.rebuilt.is_some()
+            && candidate.model.is_some()
+            && self
+                .signals_handle()
+                .snapshot()
+                .await
+                .is_none_or(|s| s.turn_count > 0)
+        {
+            return Err(
+                acp::Error::invalid_params().data("cannot change harness after the first turn")
+            );
+        }
+        // A finishing turn may have appended to its own branch. Rebase only
+        // the winning prompt view, never an old copy of the conversation.
+        let latest = self
+            .chat_state_handle
+            .capture_turn_snapshot()
+            .await
+            .ok_or_else(unavailable)?;
+        let same_row = source.binding.config.model == latest.binding.config.model
+            && source.binding.config.base_url == latest.binding.config.base_url
+            && source.binding.config.api_backend == latest.binding.config.api_backend
+            && source.binding.credentials.route == latest.binding.credentials.route
+            && source.binding.credentials.auth_type == latest.binding.credentials.auth_type;
+        let same_row_patch = candidate.effort && target.model == latest.binding.config.model;
+        let same_route_patch = candidate.effort
+            && latest.binding.config.base_url == target.base_url
+            && latest.binding.config.api_backend == target.api_backend
+            && latest.binding.credentials.auth_type == candidate.binding.credentials.auth_type
+            && latest.binding.credentials.api_key == candidate.binding.credentials.api_key
+            && latest
+                .binding
+                .credentials
+                .route
+                .as_ref()
+                .is_none_or(|route| Some(route) == candidate.binding.credentials.route.as_ref());
+        if latest.head.branch != source.head.branch
+            || latest.head.switch_gen != self.switches.active.get()
+            || !same_row
+            || (latest.head.install_generation != source.head.install_generation
+                && !same_row_patch
+                && !same_route_patch)
+            || ((candidate.rebuilt.is_some() || candidate.rendered.is_some())
+                && !Arc::ptr_eq(&candidate.inventory, &self.tool_bridge_handle().inventory()))
+        {
+            return Err(unavailable());
+        }
+        if same_row_patch {
+            let mut merged = latest.binding.clone();
+            merged.config.reasoning_effort = target.reasoning_effort;
+            merged.config.ultra_wire_effort = target.ultra_wire_effort;
+            self.refresh_switch_capabilities(&mut merged.config);
+            candidate.binding = merged;
+        } else if same_route_patch {
+            if latest.binding.config.temperature != source.binding.config.temperature {
+                candidate.binding.config.temperature = latest.binding.config.temperature;
+            }
+            if latest.binding.config.extra_headers != source.binding.config.extra_headers {
+                candidate.binding.config.extra_headers =
+                    latest.binding.config.extra_headers.clone();
+            }
+        } else if target.model == source.binding.config.model
+            && target.base_url == source.binding.config.base_url
+            && target.api_backend == source.binding.config.api_backend
+            && candidate.binding.credentials == source.binding.credentials
+        {
+            candidate
+                .binding
+                .credentials
+                .clone_from(&latest.binding.credentials);
+        }
+        if let Some(prompt) = candidate.prompt.as_mut()
+            && let Some(existing) = latest.system_prompt.as_deref()
+            && let Some(start) = existing.find(xai_chat_state::MEMORY_CONTEXT_OPEN_TAG)
+            && let Some(memory) = existing.get(start..)
+        {
+            if let Some(start) = prompt.find(xai_chat_state::MEMORY_CONTEXT_OPEN_TAG) {
+                prompt.truncate(start);
+            }
+            *prompt = format!("{}\n\n{memory}", prompt.trim_end_matches('\n'));
+        }
+        if !self.switches.current(generation)
+            || self
+                .switches
+                .reply
+                .borrow()
+                .as_ref()
+                .is_some_and(|reply| reply.is_closed())
+        {
+            return Err(superseded());
+        }
+        let id = acp::ModelId::new(candidate.binding.config.model.clone());
+        let effort = candidate.binding.config.reasoning_effort;
+        let published = self
+            .chat_state_handle
+            .publish_turn_binding(
+                latest,
+                generation,
+                candidate.binding,
+                candidate.prompt.as_deref().map(Arc::<str>::from),
+            )
+            .await;
+        match published {
+            Some(xai_chat_state::SwitchInstall::Installed) => {}
+            None if self
+                .chat_state_handle
+                .capture_turn_snapshot()
+                .await
+                .is_some_and(|s| s.head.switch_gen == generation) => {}
+            _ => return Err(unavailable()),
+        }
+
+        // No yield between successful CAS and the shell-side swap.
+        self.switches.active.set(generation);
         *self
             .rebuild_spec
             .session_model_id
             .write()
-            .expect("session model lock poisoned") = model_id.clone();
-        let supported = |window: &std::num::NonZeroU64| supported_context_windows.contains(window);
-        let selection = match context_window_selection {
-            crate::session::SwitchContextWindow::Preserve => {
-                crate::session::handle::load_context_window_selection(
-                    &self.compaction.context_window_selection,
-                )
-            }
-            crate::session::SwitchContextWindow::Set(selection) => {
-                let selection = selection.filter(supported);
-                self.compaction.context_window_selection.store(
-                    selection.map_or(0, std::num::NonZeroU64::get),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                selection
-            }
-        };
-        if let Some(window) = selection.filter(supported) {
-            sampling_config.context_window = window.get();
-        }
-        let new_context_window = self.compaction.context_window_override.unwrap_or_else(|| {
-            std::num::NonZeroU64::new(sampling_config.context_window).unwrap_or_else(|| {
-                std::num::NonZeroU64::new(DEFAULT_CONTEXT_WINDOW)
-                    .expect("DEFAULT_CONTEXT_WINDOW is non-zero")
-            })
-        });
-        let prev_threshold = self.compaction.threshold_percent.get();
-        if prev_threshold != auto_compact_threshold_percent {
-            tracing::info!(
-                session_id = %self.session_info.id.0,
-                new_model = %sampling_config.model,
-                old_threshold = prev_threshold,
-                new_threshold = auto_compact_threshold_percent,
-                "auto_compact_threshold_percent updated for model switch"
+            .expect("session model lock poisoned") = id.clone();
+        if let Some((switch, selection)) = &candidate.model {
+            let sampler = &switch.sampling_config;
+            self.compaction.context_window_selection.store(
+                selection.map_or(0, std::num::NonZeroU64::get),
+                std::sync::atomic::Ordering::Relaxed,
             );
+            self.compaction
+                .threshold_percent
+                .set(switch.auto_compact_threshold_percent);
+            self.supports_backend_search
+                .set(sampler.supports_backend_search);
+            self.compactions_remaining
+                .set(sampler.compactions_remaining);
+            self.compaction_at_tokens.set(sampler.compaction_at_tokens);
+            self.signals_handle().record_model_usage(&sampler.model);
         }
-        self.compaction
-            .threshold_percent
-            .set(auto_compact_threshold_percent);
-        self.supports_backend_search
-            .set(sampling_config.supports_backend_search);
-        self.compactions_remaining
-            .set(sampling_config.compactions_remaining);
-        self.compaction_at_tokens
-            .set(sampling_config.compaction_at_tokens);
-        xai_grok_telemetry::unified_log::info(
-            "backend_search: model switch",
-            Some(self.session_info.id.0.as_ref()),
-            Some(serde_json::json!({
-                "new_model": &sampling_config.model,
-                "api_backend": format!("{:?}", sampling_config.api_backend),
-                "supports_backend_search": sampling_config.supports_backend_search,
-            })),
-        );
-        // apex-waj.35 (ruling `map/RULINGS-o1o5.md` §"O3, run 5"): the target row's
-        // `supports_search_tool` flag, read once for both readers — the config installed just
-        // below (which is what actually moves the session's admission) and the route tuple the
-        // switch projection carries. A catalog lookup only; the expensive part (the tool-bridge
-        // snapshot the route tuple needs) stays inside the projection window, and a row that
-        // declines the declaration never pays for it.
-        let row_supports_search_tool = self
-            .models_manager
-            .model_supports_search_tool(&sampling_config.model);
-        let row_tool_search = self.models_manager.model_tool_search(&sampling_config.model);
-        let replacement_config = xai_grok_sampling_types::SamplingConfig {
-            base_url: sampling_config.base_url.clone(),
-            mtls_cert_dir: sampling_config.mtls_cert_dir.clone(),
-            model: sampling_config.model.clone(),
-            max_completion_tokens: sampling_config.max_completion_tokens,
-            temperature: sampling_config.temperature,
-            top_p: sampling_config.top_p,
-            max_retries: Some(xai_grok_sampler::resolve_max_retries(
-                sampling_config.max_retries,
-            )),
-            rate_limit_retry_threshold: sampling_config.rate_limit_retry_threshold,
-            api_backend: sampling_config.api_backend.clone(),
-            extra_headers: sampling_config.extra_headers.clone(),
-            conversation_group_id: sampling_config.conversation_group_id.clone(),
-            query_params: sampling_config.query_params.clone(),
-            env_http_headers: sampling_config.env_http_headers.clone(),
-            context_window: new_context_window,
-            max_request_bytes: sampling_config.max_request_bytes,
-            reasoning_effort: sampling_config.reasoning_effort,
-            reasoning_summary: sampling_config.reasoning_summary,
-            ultra_wire_effort: sampling_config.ultra_wire_effort,
-            stream_tool_calls: Some(sampling_config.stream_tool_calls),
-            cache_ttl: sampling_config.cache_ttl.clone(),
-            thinking_replay: sampling_config.thinking_replay.clone(),
-            top_k: sampling_config.top_k,
-            stop_sequences: sampling_config.stop_sequences.clone(),
-            disable_parallel_tool_use: sampling_config.disable_parallel_tool_use,
-            tool_cache_breakpoint: sampling_config.tool_cache_breakpoint,
-            supports_search_tool: row_supports_search_tool,
-            tool_search: row_tool_search,
-            tool_search_variants: sampling_config.tool_search_variants.clone(),
-            // MGW F1 (apex-ayl.115): the config-selected server-tool
-            // surface rides the sampler carrier (F2 carrier precedent).
-            server_tools: sampling_config.server_tools.clone(),
-            mcp_servers: sampling_config.mcp_servers.clone(),
-            mcp_toolset_server: sampling_config.mcp_toolset_server.clone(),
-            responses_dialect: Some(
-                xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
-                    self.models_manager.model_family(&sampling_config.model),
-                ),
-            ),
-        };
-        let existing = self.chat_state_handle.get_credentials().await;
-        let session_key = self
-            .auth_manager
-            .as_ref()
-            .and_then(|am| am.current_or_expired().map(|a| a.key));
-        let replacement_credentials = xai_chat_state::Credentials {
-            route: sampling_config.route.clone(),
-            api_key: sampling_config.api_key.clone(),
-            auth_type: crate::agent::config::resolve_chat_state_auth_type(
-                sampling_config.model.as_str(),
-                session_key.as_deref(),
-                existing.auth_type,
-            ),
-            alpha_test_key: existing.alpha_test_key,
-            client_version: sampling_config.client_version.clone(),
-        };
-        self.chat_state_handle
-            .install_transport_binding(xai_chat_state::RequestTransportBinding {
-                config: replacement_config,
-                credentials: replacement_credentials,
-            })
-            .await;
+        if candidate.override_model {
+            self.signals_handle().set_primary_model(id.0.as_ref());
+        }
+        let previous = candidate.rebuilt.map(|(agent, presentation)| {
+            self.rebuild_spec
+                .publish_task_model_selection(&presentation);
+            let previous = self.agent.borrow().definition().mcp_servers.clone();
+            *self.active_agent_type.lock() = Some(agent.definition().name.clone());
+            *self.agent.borrow_mut() = agent;
+            previous
+        });
+        if let Some(rendered) = candidate.rendered {
+            self.agent.borrow_mut().set_rendered_prompt(rendered);
+        }
+        self.invalidate_model_auth_memo();
+        if let Some(prompt) = candidate.prompt {
+            let mut context = self.agent.borrow().prompt_context().clone();
+            context.normalize_for_persistence();
+            save_prompt_context(&self.session_info, &context);
+            save_system_prompt(&self.session_info, &prompt);
+        }
+        if candidate.model.is_some() || candidate.effort {
+            let _ = self
+                .notifications
+                .persistence_tx
+                .send(PersistenceMsg::CurrentModel {
+                    model_id: id.clone(),
+                    agent: crate::session::persistence::PersistedAgent::Named(
+                        self.agent.borrow().definition().name.clone(),
+                    ),
+                    reasoning_effort: Some(effort),
+                    context_window: candidate.model.map(|(_, selection)| selection),
+                });
+        }
+        self.abort_and_clear_prefire().await;
         #[cfg(test)]
         observe_model_pair_seam(self).await;
-        self.invalidate_model_auth_memo();
-        self.signals_handle()
-            .record_model_usage(&sampling_config.model);
-        if apply_prompt_override && !skip_prompt_rewrite {
-            if self.state.lock().await.running_task.is_some() {
-                tracing::warn!(
-                    session_id = %self.session_info.id.0,
-                    model_id = %model_id.0,
-                    "system_prompt_label relabel skipped: turn in flight"
-                );
-            } else {
-                self.relabel_agent_system_prompt(system_prompt_label).await;
-            }
-            let mut conversation = self.chat_state_handle.get_conversation().await;
-            for item in conversation.iter_mut() {
-                if let ConversationItem::System(sys) = item {
-                    if use_concise {
-                        sys.content = std::sync::Arc::<str>::from(
-                            xai_grok_agent::prompt::template::COMPACT_SYSTEM_PROMPT,
-                        );
-                    } else {
-                        sys.content =
-                            std::sync::Arc::<str>::from(self.agent.borrow().system_prompt());
-                    }
-                    break;
-                }
-            }
-            self.chat_state_handle.replace_conversation_guarded(conversation);
-        } else if !apply_prompt_override {
-            tracing::info!(
-                session_id = %self.session_info.id.0,
-                model_id = %model_id.0,
-                "handle_set_session_model: skipping prompt override (apply_prompt_override=false)"
-            );
-        } else {
-            tracing::info!(
-                session_id = %self.session_info.id.0,
-                model_id = %model_id.0,
-                "handle_set_session_model: skipping prompt rewrite (just rebuilt harness)"
-            );
+        if let Some(previous_mcp_servers) = previous {
+            self.finish_bridge_publication(previous_mcp_servers).await;
         }
-        let agent_name = self.agent.borrow().definition().name.clone();
-        let _ = self
-            .notifications
-            .persistence_tx
-            .send(PersistenceMsg::CurrentModel {
-                model_id: model_id.clone(),
-                agent: crate::session::persistence::PersistedAgent::Named(agent_name),
-                reasoning_effort: Some(sampling_config.reasoning_effort),
-                context_window: Some(crate::session::handle::load_context_window_selection(
-                    &self.compaction.context_window_selection,
-                )),
-            });
         self.emit_status_snapshot_detached();
-        let turn_in_flight = self.state.lock().await.running_task.is_some();
-        if turn_in_flight && is_family_switch {
-            tracing::warn!("Family-switch compact skipped: turn in flight");
-        }
-        // apex-waj.35: the row's backend now has two readers (this gate and the route tuple below),
-        // so the gate clones instead of moving the field out of `sampling_config` the way it did
-        // before the tuple existed; the shipped by-value signature of the gate is unchanged.
-        if is_family_switch
-            && !turn_in_flight
-            && family_switch_compact_required(sampling_config.api_backend.clone())
-            && self.history_has_model_minted_items().await
-        {
-            self.abort_and_clear_prefire().await;
-            let estimated_total_tokens = self.chat_state_handle.get_estimated_total_tokens().await;
-            let context_window = new_context_window.get();
-            let trigger_info = compaction::AutoCompactTriggerInfo {
-                tokens_used: estimated_total_tokens,
-                context_window,
-                percentage: xai_token_estimation::usage_percentage_u8(
-                    estimated_total_tokens,
-                    context_window,
-                ),
-                reason_override: Some(
-                    crate::extensions::notification::MODEL_FAMILY_SWITCH_COMPACT_BANNER,
-                ),
-            };
-            tracing::info!("Family-switch compact: -> {}", sampling_config.model);
-            if let Err(e) = self.run_compact_only(trigger_info, true).await {
-                tracing::error!(error = %e, "Family-switch compaction failed; switching anyway");
-            }
-        }
-        // apex-waj.35: the row's `supports_search_tool` flag already rode the config installed
-        // at the top of this handler, so there is nothing to publish here — and deliberately no
-        // gate on `turn_in_flight`: a switch taken mid-turn moves the row AND its admission
-        // together, rather than moving the row and leaving the previous row's flag behind.
-        // XW-PROJECT-1 (apex-ayl.71): proactive switch-time projection for the
-        // cross-wire switch; the actor no-ops (NoMatch) when the history is
-        // already in the target form. Gated: real model-id change, no turn in flight.
-        // h1: a real model-id change declined ONLY because a turn is in flight arms
-        // a pending projection. The next request build recomputes the target from
-        // the row installed above and projects once. A later mid-turn switch leaves
-        // the marker armed, so that one projection targets the latest row.
-        let model_changed = prev_model.as_deref() != Some(sampling_config.model.as_str());
-        if model_changed && turn_in_flight {
-            self.arm_pending_switch_projection();
-        } else if model_changed {
-            // XW-ENC-AFFINITY-1 (apex-mf6): the target row's affinity pin
-            // (empty header = unpin → None) feeds the switch-time gate.
-            let target_pin = sampling_config
-                .extra_headers
-                .get(xai_grok_sampling_types::ENC_AFFINITY_PIN_HEADER)
-                .map(|value| value.as_str())
-                .filter(|value| !value.is_empty());
-            // apex-waj.35: the route tuple, assembled from this one target row and threaded
-            // to the projector. `target_route_from_row` reads the row's own `api_backend` and
-            // `model` off the config it is handed — never `infer_api_backend` — takes `Boundary`
-            // from that same id, and admits the row's `supports_search_tool` flag over the
-            // session's declared tool surface. Cloning the Arc so the borrow is gone before the
-            // await.
-            //
-            // The snapshot is taken only on a row that can be admitted. `tool_definitions()`
-            // clones every tool definition on the bridge, and the surface feeds nothing but
-            // `has_searchable_tools`, which `admitted()` ANDs with this same flag — so on a
-            // row that declines the declaration the clone cannot change any answer and a
-            // non-admitting row pays nothing for it. The request path does not read this
-            // value either: it recomputes the surface from `ConversationRequest::tools`.
-            let declared_tools = if row_supports_search_tool {
-                let tool_bridge = self.agent.borrow().tool_bridge().clone();
-                tool_bridge.tool_definitions().await
-            } else {
-                Vec::new()
-            };
-            let route =
-                target_route_from_row(&sampling_config, row_supports_search_tool, &declared_tools);
-            // Same post-strip vote and history demote as the primary turn (n9),
-            // so the switch arm agrees with the next turn's stored mode.
-            let vote = super::switch_projection::vote_native_history(
-                &sampling_config.api_backend,
-                row_supports_search_tool,
-                &declared_tools,
-                |tool| tool.function.name.as_str(),
-            );
-            let native_requirement = self.settle_native_mode(vote).await;
-            let outcome = self
-                .apply_switch_projection(
-                    &sampling_config.model,
-                    target_pin,
-                    &route,
-                    native_requirement,
-                )
-                .await;
-            // The idle projection already ran. Drop a marker left by an earlier
-            // mid-turn switch when this projection settled, so the next send does
-            // not project a second time. Applied, NoMatch, and a native Ok settle.
-            // WriteFailed, ActorUnavailable, and a native Err leave the marker
-            // armed. A same-model switch (resume onto the persisted target) does
-            // not reach this arm and must leave a pending marker in place (h1 p4).
-            if outcome.clears_pending_marker() {
-                self.clear_pending_switch_projection();
-            }
-        }
-        Ok(model_id)
+        Ok(id)
     }
-    /// `running_task` is re-checked with no await before the `borrow_mut`: a running turn pins `Ref<Agent>`.
-    pub(super) async fn relabel_agent_system_prompt(&self, system_prompt_label: String) {
-        let (mut prompt_context, tool_bridge) = {
-            let agent = self.agent.borrow();
-            if agent.prompt_context().system_prompt_label == system_prompt_label {
-                return;
-            }
-            (
-                agent.prompt_context().clone(),
-                std::sync::Arc::clone(agent.tool_bridge()),
-            )
-        };
-        prompt_context.system_prompt_label = system_prompt_label.clone();
-        let Some(rendered) = prompt_context.render_paired(&tool_bridge).await else {
-            tracing::warn!(
-                session_id = %self.session_info.id.0,
-                %system_prompt_label,
-                "system prompt re-render failed; keeping the previous identity label"
-            );
-            return;
-        };
-        if self.state.lock().await.running_task.is_some() {
-            tracing::warn!(
-                session_id = %self.session_info.id.0,
-                "system_prompt_label relabel skipped: turn started during re-render"
-            );
-            return;
-        }
-        self.agent.borrow_mut().set_rendered_prompt(rendered);
-        self.abort_and_clear_prefire().await;
-        let agent = self.agent.borrow();
-        let mut persisted_context = agent.prompt_context().clone();
-        persisted_context.normalize_for_persistence();
-        save_prompt_context(&self.session_info, &persisted_context);
-        save_system_prompt(&self.session_info, agent.system_prompt());
-        tracing::info!(
-            session_id = %self.session_info.id.0,
-            system_prompt_label = %agent.prompt_context().system_prompt_label,
-            "system_prompt_label updated for model switch"
-        );
+
+    // Direct commands and tests enter through the same reservation and CAS.
+    pub(super) async fn switch_direct(&self, intent: SwitchIntent) -> SwitchResult {
+        let generation = self.switches.reserve(None)?;
+        let result = self.prepare_switch(intent).await;
+        self.complete_switch(SwitchCompletion { generation, result })
+            .await
     }
-    /// Set the reasoning effort on the live sampling config, applying the same
-    /// support check and per-effort model routing as `apply_supported_effort`.
+
+    #[cfg(test)]
+    pub(super) async fn handle_set_session_model(
+        &self,
+        switch: crate::session::SessionModelSwitch,
+    ) -> SwitchResult {
+        self.switch_direct(resolved_model(switch)).await
+    }
+
+    #[cfg(test)]
     pub(super) async fn handle_set_reasoning_effort(
-        self: &std::sync::Arc<Self>,
+        &self,
         effort: xai_grok_sampling_types::ReasoningEffort,
-    ) -> Result<acp::ModelId, acp::Error> {
-        let Some(captured) = self.chat_state_handle.capture_transport_binding().await else {
-            return Err(acp::Error::internal_error().data("session has no sampling config"));
-        };
-        let mut cfg = captured.config.clone();
-        if !self
-            .models_manager
-            .model_supports_reasoning_effort(&cfg.model)
-        {
-            return Err(acp::Error::invalid_params()
-                .data("the session's current model does not support reasoning effort"));
-        }
-        if let Some(routed) = self.models_manager.model_for_effort(&cfg.model, effort) {
-            cfg.model = routed;
-        }
-        cfg.reasoning_effort = Some(effort);
-        // PROACTIVE-ULTRA-1 (apex-ayl.86, M1): the /effort writer is the
-        // second session-effort writer — it maintains the sibling
-        // menu-derived field against the POST-routing model (the same
-        // post-routing anchor as the seed writer's second assignment), so
-        // both writers produce identical egress for the same (effort, menu).
-        cfg.ultra_wire_effort = self.models_manager.ultra_wire_effort_for(&cfg.model);
-        let model_id = acp::ModelId::new(cfg.model.clone());
-        // apex-waj.35 (ruling `map/RULINGS-o1o5.md` §"O3, run 5"): this handler is a writer that
-        // rewrites `cfg.model` (the re-route above), and the config it installs carries the row's
-        // `supports_search_tool` flag, so the flag is re-read against the POST-routing id in the
-        // same breath — the actor takes the admission from this config, not from a second
-        // message. `model_supports_search_tool` answers the routed id's OWN row (its exact key
-        // wins — `agent/remote_config/resolution.rs:16`), and a baked `-1m` row routes to the base
-        // row it names (`default_models.json:425-426`), where the flag can differ.
-        cfg.supports_search_tool = self
-            .models_manager
-            .model_supports_search_tool(cfg.model.as_str());
-        cfg.responses_dialect = Some(
-            xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
-                self.models_manager.model_family(cfg.model.as_str()),
-            ),
-        );
-        cfg.tool_search_variants = self.models_manager.model_tool_search_variants(&cfg.model);
-        #[cfg(test)]
-        {
-            let updated = EFFORT_PAIR_PROBE.with(|probe| probe.borrow_mut().take());
-            if let Some(updated) = updated {
-                self.chat_state_handle
-                    .install_transport_binding(updated)
-                    .await;
-            }
-        }
-        let replacement = if cfg.model == captured.config.model {
-            None
-        } else {
-            self.transport_for_model(&captured, &cfg.model)
-                .map_err(|()| {
-                    acp::Error::internal_error().data("routed model credential resolution failed")
-                })?
-        };
-        if let Some(mut binding) = replacement {
-            binding.config.reasoning_effort = cfg.reasoning_effort;
-            binding.config.ultra_wire_effort = cfg.ultra_wire_effort;
-            binding.config.supports_search_tool = cfg.supports_search_tool;
-            binding.config.responses_dialect = cfg.responses_dialect;
-            binding.config.tool_search_variants = cfg.tool_search_variants;
-            self.chat_state_handle
-                .replace_expected_transport_binding(captured.clone(), binding)
-                .await;
-        } else {
-            self.chat_state_handle
-                .patch_sampling_fields(
-                    captured.clone(),
-                    xai_chat_state::SamplingFieldPatch {
-                        model: Some(cfg.model),
-                        reasoning_effort: Some(cfg.reasoning_effort),
-                        ultra_wire_effort: Some(cfg.ultra_wire_effort),
-                        supports_search_tool: Some(cfg.supports_search_tool),
-                        responses_dialect: Some(cfg.responses_dialect),
-                        tool_search_variants: Some(cfg.tool_search_variants),
-                        ..Default::default()
-                    },
-                )
-                .await;
-        }
-        let agent_name = self.agent.borrow().definition().name.clone();
-        let _ = self
-            .notifications
-            .persistence_tx
-            .send(PersistenceMsg::CurrentModel {
-                model_id: model_id.clone(),
-                agent: crate::session::persistence::PersistedAgent::Named(agent_name),
-                reasoning_effort: Some(Some(effort)),
-                context_window: None,
-            });
-        self.emit_status_snapshot_detached();
-        Ok(model_id)
+    ) -> SwitchResult {
+        self.switch_direct(SwitchIntent::Effort(effort)).await
     }
-    /// Handle [`SessionCommand::RebuildAgentForDefinition`].
-    /// Builds a fresh [`xai_grok_agent::Agent`] from the cached [`crate::session::agent_rebuild::AgentRebuildSpec`] and the supplied definition.
-    /// Triggered from `MvpAgent::set_session_model` only when the new model's `agent_type` differs from the session's `active_agent_type`.
+
+    #[cfg(test)]
     pub(super) async fn handle_rebuild_agent_for_definition(
         &self,
         definition: xai_grok_agent::AgentDefinition,
         system_prompt_label: String,
     ) -> Result<(), acp::Error> {
-        {
-            let state = self.state.lock().await;
-            if state.running_task.is_some() {
-                tracing::warn!(
-                    session_id = %self.session_info.id.0,
-                    new_agent_type = %definition.name,
-                    "handle_rebuild_agent_for_definition: turn in flight, rejecting rebuild"
-                );
-                return Err(acp::Error::internal_error()
-                    .data("rebuild_agent: turn in flight, refusing to rebuild harness"));
-            }
-        }
-        let new_agent_name = definition.name.clone();
-        let previous_mcp_servers = self.agent.borrow().definition().mcp_servers.clone();
-        tracing::info!(
-            session_id = %self.session_info.id.0,
-            new_agent_type = %new_agent_name,
-            "handle_rebuild_agent_for_definition: rebuilding harness"
-        );
-        let new_agent = self
-            .rebuild_spec
-            .build_agent(definition, system_prompt_label)
-            .await
-            .map_err(|e| {
-                tracing::error!(
-                    session_id = %self.session_info.id.0,
-                    new_agent_type = %new_agent_name,
-                    error = %e,
-                    "handle_rebuild_agent_for_definition: AgentBuilder::build failed"
-                );
-                acp::Error::internal_error().data(format!(
-                    "rebuild_agent: build failed for agent_type={new_agent_name}: {e}"
-                ))
-            })?;
-        let new_system_prompt = new_agent.system_prompt().to_string();
-        let mut new_prompt_context = new_agent.prompt_context().clone();
-        new_prompt_context.normalize_for_persistence();
-        self.abort_and_clear_prefire().await;
+        self.switch_direct(SwitchIntent::Rebuild(
+            Box::new(definition),
+            system_prompt_label,
+        ))
+        .await
+        .map(|_| ())
+    }
+    async fn prepare_rebuilt_bridge(&self, new_agent: &xai_grok_agent::Agent) {
         let projection_slot = self.last_bound_projection_slot().await;
         new_agent
             .tool_bridge()
             .update_resource(projection_slot)
             .await;
-        *self.agent.borrow_mut() = new_agent;
-        *self.active_agent_type.lock() = Some(new_agent_name.clone());
-        self.emit_resolved_tool_overrides();
-        self.queue_exit_reminder_on_approved_exit.store(
-            self.is_cursor_harness(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        if let Err(e) = self.workspace_ops.bind_local_session(
-            &self.session_id_string(),
-            self.tool_context.cwd.as_path().to_path_buf(),
-            self.tool_context.hunk_tracker_handle.clone(),
-            self.agent.borrow().tool_bridge().toolset(),
-            None,
-        ) {
-            tracing::warn!(error = %e, "failed to rebind local session toolset after agent rebuild");
-        }
         {
-            let bridge = self.agent.borrow().tool_bridge().clone();
+            let bridge = new_agent.tool_bridge().clone();
             let snapshot = self.tool_metadata_snapshot.clone();
             let tool_index = crate::session::tool_index::Bm25ToolSearchIndex::new(snapshot);
             bridge
@@ -641,8 +716,28 @@ impl SessionActor {
             if let Some(gate) = self.tool_context.task_wake_suppressed.clone() {
                 bridge.update_resource(gate).await;
             }
-            self.inject_deny_read_globs().await;
         }
+    }
+
+    async fn finish_bridge_publication(
+        &self,
+        previous_mcp_servers: Vec<xai_grok_agent::config::McpServerRef>,
+    ) {
+        self.emit_resolved_tool_overrides();
+        self.queue_exit_reminder_on_approved_exit.store(
+            self.is_cursor_harness(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if let Err(e) = self.workspace_ops.bind_local_session(
+            &self.session_id_string(),
+            self.tool_context.cwd.as_path().to_path_buf(),
+            self.tool_context.hunk_tracker_handle.clone(),
+            self.agent.borrow().tool_bridge().toolset(),
+            None,
+        ) {
+            tracing::warn!(error = %e, "failed to rebind local session toolset after agent rebuild");
+        }
+        self.inject_deny_read_globs().await;
         let overlay_definition = self.agent.borrow().definition().clone();
         let both_seats_empty =
             previous_mcp_servers.is_empty() && overlay_definition.mcp_servers.is_empty();
@@ -681,81 +776,22 @@ impl SessionActor {
         self.re_register_mcp_tools_on_rebuilt_bridge().await;
         self.run_mcp_init_with_claim(claim).await;
         self.deferred_prefix.cancel();
-        let new_user_prefix = self
-            .build_prefix_after_mcp_wait(self.requires_full_mcp_wait())
-            .await;
-        {
-            let mut conversation = self.chat_state_handle.get_conversation().await;
-            let _ = replace_or_insert_system_head(&mut conversation, &new_system_prompt);
-            let drop_startup_skill_reminder = false;
-            Self::rewrite_zero_turn_prefix(
-                &mut conversation,
-                new_user_prefix,
-                drop_startup_skill_reminder,
-            );
-            if !conversation_has_project_instructions(&conversation)
-                && let Some(agents_md_reminder) = self.agent.borrow().agents_md_user_reminder()
-            {
-                let agents_md_at = conversation.len().min(2);
-                conversation.insert(
-                    agents_md_at,
-                    ConversationItem::project_instructions(agents_md_reminder),
-                );
-            }
-            self.inject_baseline_skill_reminder(&mut conversation).await;
-            self.chat_state_handle.replace_conversation_guarded(conversation);
-        }
-        save_prompt_context(&self.session_info, &new_prompt_context);
-        save_system_prompt(&self.session_info, &new_system_prompt);
-        let snapshot = self.chat_state_handle.get_conversation().await;
-        persist_chat_history_jsonl_sync(&self.session_info, &snapshot);
         self.mcp_reminder_dirty
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.send_available_commands_update(AdvertiseTrigger::HarnessRebuild)
             .await;
-        tracing::info!(
-            session_id = %self.session_info.id.0,
-            new_agent_type = %new_agent_name,
-            "handle_rebuild_agent_for_definition: harness rebuild complete"
-        );
-        Ok(())
     }
-    /// Apply a client-supplied `systemPromptOverride` on attach without wiping user/assistant history: swap only the leading `System` message.
-    /// The swap happens atomically inside the `ChatStateActor`.
-    /// `system_prompt.txt` (not owned by the persistence actor) is saved directly, even on a head no-op, so a diverged secondary artifact self-heals.
+
     pub(super) async fn handle_replace_system_prompt(&self, system_prompt: String) {
-        if self.startup_hints.preserve_inherited_system {
-            tracing::debug!(
-                session_id = %self.session_info.id.0,
-                "handle_replace_system_prompt: skipped (preserve_inherited_system)"
-            );
-            return;
-        }
-        let Some(changed) = self
-            .chat_state_handle
-            .replace_system_head_guarded(&system_prompt)
-            .await
-        else {
-            tracing::error!(
-                session_id = %self.session_info.id.0,
-                "handle_replace_system_prompt: chat-state actor unavailable; override not applied"
-            );
-            return;
-        };
-        save_system_prompt(&self.session_info, &system_prompt);
-        if changed {
-            tracing::info!(
-                session_id = %self.session_info.id.0,
-                prompt_len = system_prompt.len(),
-                "handle_replace_system_prompt: client override applied"
-            );
-        } else {
-            tracing::debug!(
-                session_id = %self.session_info.id.0,
-                "handle_replace_system_prompt: head already matches, no-op"
-            );
+        if !self.startup_hints.preserve_inherited_system
+            && let Err(error) = self
+                .switch_direct(SwitchIntent::Prompt(system_prompt))
+                .await
+        {
+            tracing::warn!(?error, "prompt replacement was not published");
         }
     }
+
     /// Whether the conversation has anything a family switch must compact away.
     async fn history_has_model_minted_items(&self) -> bool {
         self.chat_state_handle
@@ -843,6 +879,7 @@ fn family_switch_compact_required(api_backend: xai_grok_sampling_types::ApiBacke
 /// reads just the persisted row flag and recomputes `has_searchable_tools` over
 /// `ConversationRequest::tools` (see `has_searchable_tools`). That is why the snapshot is taken only
 /// on a row whose `supports_search_tool` is set.
+#[cfg(test)]
 pub(super) fn target_route_from_row(
     row: &xai_grok_sampler::SamplerConfig,
     row_supports_search_tool: bool,
@@ -865,6 +902,275 @@ mod tests {
         actor_on_row, entry_with_search_flag, manager_with_entries, test_model_switch, turn_request,
     };
     use xai_grok_sampling_types::{ReasoningEffort, ReasoningEffortOption};
+
+    fn row_intent(name: &str, label: &str, limit: u8) -> SwitchIntent {
+        let mut sampler = row_config(name, xai_grok_sampling_types::ApiBackend::Responses);
+        sampler.base_url = format!("https://{name}.example/v1");
+        sampler.reasoning_effort = Some(ReasoningEffort::High);
+        let mut switch = test_model_switch(sampler);
+        switch.apply_prompt_override = true;
+        switch.system_prompt_label = label.to_owned();
+        switch.auto_compact_threshold_percent = limit;
+        resolved_model(switch)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn switch_gen_reverse_completion_pins_retry_prompt_inventory_and_model() {
+        tokio::task::LocalSet::new().run_until(async {
+            let (gateway, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence, mut records) = mpsc::unbounded_channel();
+            let actor = Arc::new(super::super::support::create_test_actor(
+                0, 256_000, 85, gateway, persistence,
+            ).await);
+            actor.chat_state_handle.replace_conversation(vec![
+                ConversationItem::system("original\n\n<memory-context>\nfrozen\n</memory-context>"),
+                ConversationItem::user("question"),
+            ]);
+            actor.switches.highest.set(6);
+            actor.switch_direct(row_intent("row-a", "Alpha", 80)).await.unwrap();
+            while records.try_recv().is_ok() {}
+            let epoch = actor.turn_report.epoch();
+            let turn = actor.capture_turn_context(epoch).await.unwrap();
+            let original = &turn.snapshot;
+            assert_eq!(original.head.switch_gen, 7);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (b_tx, b_rx) = oneshot::channel();
+            let (c_tx, mut c_rx) = oneshot::channel();
+            actor.begin_switch(row_intent("row-b", "Beta", 70), Some(b_tx), &tx);
+            actor.begin_switch(row_intent("row-c", "Gamma", 60), Some(c_tx), &tx);
+            assert!(b_rx.await.unwrap().is_err());
+            let mut results = [rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+            results.sort_by_key(|completion| completion.generation);
+            let [b, c] = results;
+            assert_eq!((b.generation, c.generation), (8, 9));
+            actor.complete_switch(c).await.unwrap();
+            assert!(actor.complete_switch(b).await.is_err());
+            assert!(matches!(c_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+            assert_eq!(actor.current_model_id().await, "row-a");
+            assert_eq!(actor.compaction.threshold_percent.get(), 80);
+            assert!(Arc::ptr_eq(&turn.inventory, &actor.turn_inventory()));
+            assert_eq!(actor.rebuild_spec.session_model_id.read().unwrap().0.as_ref(), "row-a");
+            assert_eq!(actor.agent.borrow().prompt_context().system_prompt_label, "Alpha");
+            assert_eq!(
+                actor.chat_state_handle.patch_api_key(
+                    original.binding.clone(), Some("same-authority-refresh".into()),
+                ).await,
+                Some(true),
+            );
+            let (side, side_items) = actor.capture_turn_history().await.unwrap();
+            assert_eq!(side.head, original.head);
+            assert_eq!(side.binding.config.model, "row-a");
+            assert_eq!(side.binding.credentials.api_key.as_deref(), Some("same-authority-refresh"));
+            assert!(matches!(side_items.first(), Some(ConversationItem::System(system))
+                if system.content.contains("Alpha") && system.content.contains("frozen")));
+            let candidates = || xai_chat_state::NativeToolCandidates::builtins_only(Vec::new())
+                .with_history_entry(xai_chat_state::NativeHistoryEntry::send_only(
+                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
+                )).unwrap();
+            let mut expected = None;
+            for attempt in ["first", "retry"] {
+                let (request, binding, head) = actor.chat_state_handle.build_pinned_conversation(
+                    original, expected, candidates(), None, false, None, "lineage".into(), attempt.into(),
+                ).await.unwrap();
+                assert_eq!(binding.config.model, "row-a");
+                assert_eq!(binding.credentials.api_key.as_deref(), Some("same-authority-refresh"));
+                assert_eq!(request.reasoning_effort, Some(ReasoningEffort::High));
+                assert!(matches!(request.items.first(), Some(ConversationItem::System(system))
+                    if system.content.contains("Alpha") && system.content.contains("frozen")));
+                expected = Some(head);
+            }
+            actor.chat_state_handle.push_model_output(ConversationItem::assistant("accepted"));
+            assert!(actor.chat_state_handle.build_pinned_conversation(
+                original, expected, candidates(), None, false, None, "lineage".into(), "stale".into(),
+            ).await.is_none());
+            let canonical = serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap();
+            while let Ok(record) = records.try_recv() {
+                assert!(!matches!(record, PersistenceMsg::CurrentModel { .. }));
+            }
+            actor.switches.turn.take();
+            actor.publish_ready_switch().await.unwrap().unwrap();
+            assert_eq!(c_rx.await.unwrap().unwrap().0.as_ref(), "row-c");
+            let installed = actor.chat_state_handle.capture_turn_snapshot().await.unwrap();
+            assert_eq!(installed.head.switch_gen, 9);
+            assert_eq!(installed.head.install_generation, original.head.install_generation + 1);
+            assert_eq!(installed.binding.config.model, "row-c");
+            assert_ne!(installed.binding.credentials.api_key.as_deref(), Some("same-authority-refresh"));
+            assert_eq!(actor.agent.borrow().prompt_context().system_prompt_label, "Gamma");
+            assert_eq!(actor.compaction.threshold_percent.get(), 60);
+            assert_eq!(actor.rebuild_spec.session_model_id.read().unwrap().0.as_ref(), "row-c");
+            assert!(installed.system_prompt.unwrap().contains("frozen"));
+            assert_eq!(canonical, serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap());
+            let mut persisted = Vec::new();
+            while let Ok(record) = records.try_recv() {
+                if let PersistenceMsg::CurrentModel { model_id, .. } = record {
+                    persisted.push(model_id.0.to_string());
+                }
+            }
+            assert_eq!(persisted, ["row-c"]);
+        }).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn switch_gen_delayed_settings_rebuild_and_prompt_share_one_boundary() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _updates) = super::super::support::build_actor().await;
+                use crate::agent::remote_config::task_model_policy::TaskModelSelection;
+                actor
+                    .rebuild_spec
+                    .task_model_selection
+                    .set(TaskModelSelection::Inherited);
+                let old_bridge = actor.agent.borrow().tool_bridge().clone();
+                let old_slot = actor.rebuild_spec.session_model_id.read().unwrap().clone();
+                let pin = actor.pin_turn().await.unwrap();
+                let (send, mut prepared) = mpsc::unbounded_channel();
+                let (settings, pending) = oneshot::channel();
+                let (reply, result) = oneshot::channel();
+                actor.begin_switch(SwitchIntent::Model(pending), Some(reply), &send);
+                assert_eq!(actor.switches.highest.get(), 1);
+                actor
+                    .handle_rebuild_agent_for_definition(
+                        xai_grok_agent::AgentDefinition::default_grok_build(),
+                        "Candidate".to_owned(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(result.await.unwrap().is_err());
+                assert!(
+                    actor
+                        .switches
+                        .ready
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|candidate| candidate.rebuilt.is_some())
+                );
+                assert!(Arc::ptr_eq(&old_bridge, actor.agent.borrow().tool_bridge()));
+                assert_eq!(
+                    old_slot,
+                    *actor.rebuild_spec.session_model_id.read().unwrap()
+                );
+                assert_eq!(
+                    actor.rebuild_spec.task_model_selection.get(),
+                    TaskModelSelection::Inherited
+                );
+
+                actor
+                    .handle_replace_system_prompt("published prompt".into())
+                    .await;
+                assert_eq!(actor.switches.highest.get(), 3);
+                assert!(Arc::ptr_eq(&old_bridge, actor.agent.borrow().tool_bridge()));
+                assert_eq!(
+                    actor
+                        .chat_state_handle
+                        .capture_turn_snapshot()
+                        .await
+                        .unwrap()
+                        .head,
+                    pin.context.snapshot.head
+                );
+                let sampler =
+                    row_config("late-row", xai_grok_sampling_types::ApiBackend::Responses);
+                assert!(settings.send((test_model_switch(sampler), None)).is_ok());
+                assert!(
+                    actor
+                        .complete_switch(prepared.recv().await.unwrap())
+                        .await
+                        .is_err()
+                );
+                pin.finish().await;
+                let installed = actor
+                    .chat_state_handle
+                    .capture_turn_snapshot()
+                    .await
+                    .unwrap();
+                assert_eq!(installed.head.switch_gen, 3);
+                assert_eq!(installed.system_prompt.as_deref(), Some("published prompt"));
+                assert_eq!(
+                    actor.rebuild_spec.task_model_selection.get(),
+                    TaskModelSelection::Inherited
+                );
+                assert!(Arc::ptr_eq(&old_bridge, actor.agent.borrow().tool_bridge()));
+
+                let pin = actor.pin_turn().await.unwrap();
+                actor
+                    .handle_rebuild_agent_for_definition(
+                        xai_grok_agent::AgentDefinition::default_grok_build(),
+                        "Winner".into(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(Arc::ptr_eq(&old_bridge, actor.agent.borrow().tool_bridge()));
+                pin.finish().await;
+                assert!(!Arc::ptr_eq(
+                    &old_bridge,
+                    actor.agent.borrow().tool_bridge()
+                ));
+                assert_eq!(
+                    actor.rebuild_spec.task_model_selection.get(),
+                    TaskModelSelection::Selectable
+                );
+                assert_eq!(
+                    actor.agent.borrow().prompt_context().system_prompt_label,
+                    "Winner"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn switch_gen_failure_cancellation_and_late_completion_never_revive_an_older_intent() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _) = super::super::support::build_actor().await;
+                let original = actor
+                    .chat_state_handle
+                    .capture_turn_snapshot()
+                    .await
+                    .unwrap();
+                for late in [true, false] {
+                    let b_gen = actor.switches.reserve(None).unwrap();
+                    let b = SwitchCompletion {
+                        generation: b_gen,
+                        result: actor.prepare_switch(row_intent("row-b", "Beta", 70)).await,
+                    };
+                    let c_gen = actor.switches.reserve(None).unwrap();
+                    let c = SwitchCompletion {
+                        generation: c_gen,
+                        result: Err(unavailable()),
+                    };
+                    if late {
+                        assert!(actor.complete_switch(c).await.is_err());
+                        assert!(actor.complete_switch(b).await.is_err());
+                    } else {
+                        assert!(actor.complete_switch(b).await.is_err());
+                        assert!(actor.publish_ready_switch().await.is_none());
+                        assert!(actor.switches.pending());
+                        assert!(actor.complete_switch(c).await.is_err());
+                    }
+                    assert!(!actor.switches.pending());
+                }
+                let (tx, rx) = oneshot::channel();
+                let generation = actor.switches.reserve(Some(tx)).unwrap();
+                drop(rx);
+                let result = actor.prepare_switch(row_intent("row-c", "Gamma", 60)).await;
+                assert!(
+                    actor
+                        .complete_switch(SwitchCompletion { generation, result })
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    actor
+                        .chat_state_handle
+                        .capture_turn_snapshot()
+                        .await
+                        .unwrap()
+                        .head,
+                    original.head
+                );
+            })
+            .await;
+    }
 
     fn entry_with_menu(id: &str, supports: bool, menu: &[(ReasoningEffort, bool)]) -> ModelEntry {
         let mut info = ModelInfo::fallback(id);
@@ -1255,10 +1561,7 @@ mod tests {
                     "and the next request must ride the un-admitted route"
                 );
 
-                // Stage 3: a switch taken while a turn is in flight — the case the projection
-                // gate at `model_switch.rs:201` skips, and the case admission deliberately
-                // does not gate. This row IS flagged and a turn is in flight, and the row and
-                // its flag arrive in one message: the next request is admitted, not `None`.
+                // The old declaration stays active through the turn boundary.
                 {
                     let mut state = actor.state.lock().await;
                     state.running_task = Some(super::super::support::running_task_stub("running"));
@@ -1269,7 +1572,18 @@ mod tests {
                         xai_grok_sampling_types::ApiBackend::Responses,
                     )))
                     .await
-                    .expect("switching with a turn in flight must still switch the row");
+                    .expect("switch stages during a turn");
+                let before = turn_request(&actor).await;
+                assert!(!before.search_admission.unwrap().supports_search_tool);
+                actor
+                    .state
+                    .lock()
+                    .await
+                    .running_task
+                    .take()
+                    .unwrap()
+                    .abort();
+                actor.publish_ready_switch().await.unwrap().unwrap();
                 let request = turn_request(&actor).await;
                 assert_eq!(
                     request.search_admission,
@@ -1463,7 +1777,7 @@ mod tests {
             let mut newer=actor.chat_state_handle.capture_transport_binding().await.unwrap();
             newer.config.model="newer-row".into();newer.config.base_url="https://newer.example/v1".into();newer.config.api_backend=xai_grok_sampling_types::ApiBackend::ChatCompletions;newer.credentials.api_key=Some("newer-key".into());
             EFFORT_PAIR_PROBE.with(|probe| *probe.borrow_mut()=Some(newer.clone()));
-            actor.handle_set_reasoning_effort(ReasoningEffort::Ultra).await.unwrap();
+            assert!(actor.handle_set_reasoning_effort(ReasoningEffort::Ultra).await.is_err());
             let result=actor.chat_state_handle.capture_transport_binding().await.unwrap();
             assert_eq!(result.config.model,newer.config.model,"routed effort refusal must not overwrite a newer source row");
             assert_eq!(result.config.base_url,newer.config.base_url);assert_eq!(result.config.api_backend,newer.config.api_backend);assert_eq!(result.credentials,newer.credentials);
@@ -1496,7 +1810,9 @@ mod tests {
             let result=actor.chat_state_handle.capture_transport_binding().await.unwrap();
             assert_eq!(result.config.model,"effort-b");
             assert_eq!(result.config.temperature,newer.config.temperature,"equal resolved route must preserve concurrent unrelated fields");
-            assert_eq!(result.config.extra_headers,newer.config.extra_headers);assert_eq!(result.credentials,newer.credentials);
+            assert_eq!(result.config.extra_headers,newer.config.extra_headers);
+            assert_eq!(result.credentials.api_key,newer.credentials.api_key);
+            assert_eq!(result.credentials.auth_type,newer.credentials.auth_type);
 
         }).await;
     }

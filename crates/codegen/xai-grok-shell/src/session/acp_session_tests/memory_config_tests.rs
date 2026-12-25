@@ -157,8 +157,7 @@ pub(super) async fn create_test_actor_with_memory(
         vcs_root: None,
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
-        pending_switch_projection: std::cell::Cell::new(false),
-        switch_projection_unacked: std::cell::Cell::new(false),
+        switches: Default::default(),
         native_form_latch: Default::default(),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
@@ -1377,6 +1376,7 @@ async fn memory_flush_outgoing_request_is_text_only() {
             sampling.model = "offline-flush".into();
             actor.chat_state_handle.update_sampling_config(sampling);
             let mut credentials = actor.chat_state_handle.get_credentials().await;
+            credentials.auth_type = xai_chat_state::AuthType::ApiKey;
             credentials.api_key = Some("test-key".into());
             actor.chat_state_handle.update_credentials(credentials);
             let discoveries = [

@@ -289,6 +289,7 @@ fn local_tail(items: &[ConversationItem]) -> Vec<ConversationItem> {
 fn compaction_item() -> ConversationItem {
     ConversationItem::BackendToolCall(BackendToolCallItem {
         kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+            source_affinity: None,
             id: "cmp_u4".into(),
             raw: json!({
                 "type": "compaction",

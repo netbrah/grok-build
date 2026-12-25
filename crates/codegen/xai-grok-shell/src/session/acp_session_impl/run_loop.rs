@@ -19,47 +19,9 @@ impl SessionActor {
         extra_headers: indexmap::IndexMap<String, String>,
         context_window: Option<std::num::NonZeroU64>,
     ) {
-        let Some(captured) = self.chat_state_handle.capture_transport_binding().await else {
-            return;
-        };
-        let mut binding = match self.transport_for_model(&captured, &model_name) {
-            Ok(Some(binding)) => binding,
-            Ok(None) => captured.clone(),
-            Err(()) => return,
-        };
-        let cfg = &mut binding.config;
-        tracing::info!(
-            target: SESSION_LOG,
-            session_id = %self.session_info.id,
-            old_model = %captured.config.model,
-            new_model = %model_name,
-            extra_header_count = extra_headers.len(),
-            old_context_window = captured.config.context_window.get(),
-            new_context_window = ?context_window.map(|cw| cw.get()),
-            "OVERRIDE_MODEL: changing model name in sampling config"
-        );
-        self.signals_handle().set_primary_model(&model_name);
-        cfg.model = model_name.clone();
-        cfg.supports_search_tool = self
-            .models_manager
-            .model_supports_search_tool(model_name.as_str());
-        cfg.responses_dialect = Some(
-            xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
-                self.models_manager.model_family(model_name.as_str()),
-            ),
-        );
-        cfg.tool_search = self.models_manager.model_tool_search(&model_name);
-        cfg.tool_search_variants = self.models_manager.model_tool_search_variants(&model_name);
-        cfg.extra_headers.extend(extra_headers);
-        if let Some(cw) = context_window
-            && self.compaction.context_window_override.is_none()
-        {
-            cfg.context_window = cw;
-        }
-        self.chat_state_handle
-            .replace_expected_transport_binding(captured, binding)
-            .await;
-        self.invalidate_model_auth_memo();
+        let _ = self.switch_direct(super::model_switch::SwitchIntent::Override(
+            model_name, extra_headers, context_window,
+        )).await;
     }
 }
 #[cfg(test)]
@@ -415,6 +377,7 @@ pub(super) async fn run_session(
 ) {
     let (completion_tx, mut completion_rx) =
         mpsc::unbounded_channel::<super::turn_task::TurnCompletionMsg>();
+    let (switch_tx, mut switch_rx) = mpsc::unbounded_channel();
     let mut turn_end_queue = super::turn_end_hooks::TurnEndQueue::spawn(session.clone());
     tracing::debug!("fs_notify_config: {:?}", fs_notify_config);
     let mut replay_buffer = ReplayBuffer::new(session.buffering_settings.clone());
@@ -1014,17 +977,29 @@ pub(super) async fn run_session(
                             session.handle_session_mode(session_mode).await;
                             let _ = responds_to.send(());
                         }
-                        SessionCommand::SetSessionModel { switch, responds_to } => {
-                            let updated_model_id = session.handle_set_session_model(switch).await;
-                            let _ = responds_to.send(updated_model_id);
+                        SessionCommand::SetSessionModel { switch, active_agent, responds_to } => {
+                            session.begin_switch(super::model_switch::SwitchIntent::Model(switch), Some(responds_to), &switch_tx);
+                            let _ = active_agent.send(session.active_agent_type.lock().clone());
                         }
                         SessionCommand::SetReasoningEffort { effort, responds_to } => {
-                            let updated_model_id = session.handle_set_reasoning_effort(effort).await;
-                            let _ = responds_to.send(updated_model_id);
+                            session.begin_switch(super::model_switch::SwitchIntent::Effort(effort), Some(responds_to), &switch_tx);
                         }
                         SessionCommand::RebuildAgentForDefinition { definition, system_prompt_label, responds_to } => {
-                            let outcome = session.handle_rebuild_agent_for_definition(definition, system_prompt_label).await;
-                            let _ = responds_to.send(outcome);
+                            let (tx, rx) = oneshot::channel();
+                            session.begin_switch(
+                                super::model_switch::SwitchIntent::Rebuild(Box::new(definition), system_prompt_label),
+                                Some(tx),
+                                &switch_tx,
+                            );
+                            tokio::task::spawn_local(async move {
+                                let mut responds_to = responds_to;
+                                tokio::select! {
+                                    result = rx => if let Ok(outcome) = result {
+                                        let _ = responds_to.send(outcome.map(|_| ()));
+                                    },
+                                    _ = responds_to.closed() => {}
+                                }
+                            });
                         }
                         SessionCommand::OverrideModelName { model_name, extra_headers, context_window } => {
                             session
@@ -2204,10 +2179,6 @@ pub(super) async fn run_session(
                                 let _ = responds_to.send(ctx);
                             });
                         }
-                        SessionCommand::GetActiveAgent { responds_to } => {
-                            let agent_type = session.active_agent_type.lock().clone();
-                            let _ = responds_to.send(agent_type);
-                        }
                         SessionCommand::SideQuestion {
                             question,
                             images,
@@ -2482,6 +2453,11 @@ pub(super) async fn run_session(
                         }
                     }
             }
+                // A queued switch intent supersedes an earlier prepared candidate.
+                Some(completion) = switch_rx.recv() => {
+                    let _ = session.complete_switch(completion).await;
+                    SessionActor::maybe_start_running_task(session.clone(), completion_tx.clone()).await;
+                }
                 // Prefer cmd_rx when both are already waiting so a queued hold/edit can land before the turn-end promotion (biased select)
                 maybe_completion = completion_rx.recv() => {
                     let Some(super::turn_task::TurnCompletionMsg {

@@ -466,7 +466,7 @@ impl SessionActor {
         }
         let mut final_result: Option<ToolLoop> = None;
         let mut deferred_followups: Vec<ConversationItem> = Vec::new();
-        let inventory = self.tool_bridge_handle().inventory();
+        let inventory = self.turn_inventory();
         let tool_calls = self.reject_excess_media_gen_calls(tool_calls).await?;
         if !tool_calls.is_empty() {
             if tool_calls.len() > 1 {

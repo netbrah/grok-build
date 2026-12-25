@@ -488,56 +488,18 @@ fn clean_orphaned_items_with_owners(
         }
     }
 
-    let mut call_ids: HashSet<&str> = HashSet::new();
-    let mut result_ids: HashSet<&str> = HashSet::new();
-    for item in raw_items {
-        match item {
-            ConversationItem::Assistant(a) => {
-                for tc in &a.tool_calls {
-                    call_ids.insert(&tc.id);
-                }
-            }
-            ConversationItem::ToolResult(t) => {
-                result_ids.insert(&t.tool_call_id);
-            }
-            _ => {}
-        }
-    }
-    let paired: HashSet<&str> = call_ids.intersection(&result_ids).copied().collect();
-
-    let mut items = Vec::with_capacity(raw_items.len());
-    let mut owners = Vec::with_capacity(raw_items.len());
-    for (item, owner) in raw_items.iter().zip(raw_owners) {
-        match item {
-            ConversationItem::Assistant(a) => {
-                let kept_calls: Vec<crate::ToolCall> = a
-                    .tool_calls
-                    .iter()
-                    .filter(|tc| paired.contains(tc.id.as_ref()))
-                    .cloned()
-                    .collect();
-                if kept_calls.is_empty() && a.content.is_empty() {
-                    continue;
-                }
-                items.push(ConversationItem::Assistant(super::AssistantItem {
-                    tool_calls: kept_calls,
-                    ..a.clone()
-                }));
-                owners.push(owner);
-            }
-            ConversationItem::ToolResult(t) => {
-                if paired.contains(t.tool_call_id.as_str()) {
-                    items.push(item.clone());
-                    owners.push(owner);
-                }
-            }
-            _ => {
-                items.push(item.clone());
-                owners.push(owner);
-            }
-        }
-    }
+    let view = super::HistoryProjector::wire_history(raw_items, super::ReplayWire::Interactions, true);
+    let owners = view.source.into_iter().map(|i| raw_owners.get(i).copied().flatten()).collect();
+    let items = view.items;
     (items, owners)
+}
+
+fn append_user(steps: &mut Vec<Step>, parts: Vec<InteractionContent>) {
+    if let Some(Step::UserInput { content }) = steps.last_mut() {
+        content.extend(parts);
+    } else if !parts.is_empty() {
+        steps.push(Step::UserInput { content: parts });
+    }
 }
 
 fn build_interactions_request_with_options(
@@ -642,9 +604,7 @@ fn build_interactions_request_with_options(
         if !matches!(item, ConversationItem::ToolResult(_))
             && !pending_tool_result_media.is_empty()
         {
-            steps.push(Step::UserInput {
-                content: std::mem::take(&mut pending_tool_result_media),
-            });
+            append_user(&mut steps, std::mem::take(&mut pending_tool_result_media));
         }
         match item {
             ConversationItem::System(s) => {
@@ -663,9 +623,7 @@ fn build_interactions_request_with_options(
                 thought_emitted_for_next_assistant = false;
                 drop_next_assistant_fc_turn = false;
                 let content = content_parts_to_interactions(&u.content);
-                if !content.is_empty() {
-                    steps.push(Step::UserInput { content });
-                }
+                append_user(&mut steps, content);
             }
             ConversationItem::Reasoning(r) => {
                 seen_non_system = true;
@@ -960,9 +918,7 @@ fn build_interactions_request_with_options(
         }
     }
     if !pending_tool_result_media.is_empty() {
-        steps.push(Step::UserInput {
-            content: pending_tool_result_media,
-        });
+        append_user(&mut steps, pending_tool_result_media);
     }
 
     let system_instruction = (!leading_system.is_empty()).then(|| leading_system.join("\n\n"));
@@ -1919,6 +1875,7 @@ mod tests {
                 ),
             }),
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: Arc::from("Calling helper"),
                 tool_calls: vec![ToolCall {
                     namespace: None,
@@ -2014,6 +1971,7 @@ mod tests {
                 .into(),
             ),
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: Arc::from("answer"),
                 tool_calls: vec![],
                 model_id: Some("gemini-helium".to_owned()),
@@ -2040,6 +1998,7 @@ mod tests {
         let mut req_no_reasoning = ConversationRequest::from_items(vec![
             ConversationItem::user("check"),
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: Arc::from(""),
                 tool_calls: vec![ToolCall {
                     namespace: None,
@@ -2094,6 +2053,7 @@ mod tests {
                 source_backend: Some(ApiBackend::Interactions),
             }),
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: Arc::from("ok"),
                 tool_calls: vec![],
                 model_id: Some("gemini-4-carbon".to_owned()),
@@ -2410,6 +2370,7 @@ mod tests {
                 .into(),
             ),
             ConversationItem::Assistant(crate::conversation::AssistantItem {
+                replay: None,
                 content: "hi".into(),
                 tool_calls: vec![],
                 model_id: Some("claude-opus-4-6".to_owned()),
@@ -2444,6 +2405,7 @@ mod tests {
                 .into(),
             ),
             ConversationItem::Assistant(crate::conversation::AssistantItem {
+                replay: None,
                 content: "".into(),
                 tool_calls: vec![crate::conversation::ToolCall {
                     namespace: None,
@@ -2514,6 +2476,7 @@ mod tests {
                 ),
             }),
             ConversationItem::Assistant(crate::conversation::AssistantItem {
+                replay: None,
                 content: "4".into(),
                 tool_calls: vec![],
                 model_id: Some("gemini-4-argon".to_owned()),
@@ -2549,6 +2512,7 @@ mod tests {
                 .into(),
             ),
             ConversationItem::Assistant(crate::conversation::AssistantItem {
+                replay: None,
                 content: "".into(),
                 tool_calls: vec![crate::conversation::ToolCall {
                     namespace: None,
@@ -2607,6 +2571,7 @@ mod tests {
             ),
             ConversationItem::user("fresh turn"),
             ConversationItem::Assistant(crate::conversation::AssistantItem {
+                replay: None,
                 content: "".into(),
                 tool_calls: vec![crate::conversation::ToolCall {
                     namespace: None,
@@ -2635,6 +2600,7 @@ mod tests {
         let mut req = ConversationRequest::from_items(vec![
             ConversationItem::user("inspect two files"),
             ConversationItem::Assistant(crate::conversation::AssistantItem {
+                replay: None,
                 content: "".into(),
                 tool_calls: vec![
                     crate::conversation::ToolCall {
@@ -2915,6 +2881,7 @@ mod tests {
             source_backend: None,
         });
         let owner_assistant = ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "ok".into(),
             tool_calls: vec![],
             model_id: Some("gemini-4-carbon".to_owned()),
@@ -3178,6 +3145,7 @@ mod tests {
             ConversationItem::Discovery { item: i_call },
             // Text-free Turn-1 Assistant shell emitted by stream_interactions carrying model_id
             ConversationItem::Assistant(crate::conversation::AssistantItem {
+                replay: None,
                 content: "".into(),
                 tool_calls: vec![],
                 model_id: Some("gemini-helium".to_owned()),
@@ -3359,6 +3327,7 @@ mod tests {
             }),
             ConversationItem::Discovery { item: i_call },
             ConversationItem::Assistant(crate::conversation::AssistantItem {
+                replay: None,
                 content: "".into(),
                 tool_calls: vec![],
                 model_id: Some("gemini-4-carbon".to_owned()),

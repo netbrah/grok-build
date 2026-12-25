@@ -980,6 +980,7 @@ mod tests {
 
     fn assistant(text: &str) -> ConversationItem {
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: text.into(),
             tool_calls: Vec::new(),
             model_id: None,
@@ -990,6 +991,7 @@ mod tests {
 
     fn assistant_tool_call_only() -> ConversationItem {
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "".into(),
             tool_calls: vec![xai_grok_sampling_types::ToolCall {
                 namespace: None,

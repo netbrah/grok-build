@@ -34,11 +34,6 @@ pub(crate) async fn apply(
     config_notice: ConfigNotice,
 ) -> Result<acp::SetSessionModelResponse, acp::Error> {
     tracing::info!("Received set session model request {args:?}");
-    xai_grok_telemetry::unified_log::info(
-        "model changed",
-        Some(args.session_id.0.as_ref()),
-        Some(serde_json::json!({"model": args.model_id.0.as_ref()})),
-    );
     tracing::debug!("session_session_model::mvp_agent: {:?}", &args);
     let acp::SetSessionModelRequest {
         session_id,
@@ -51,6 +46,20 @@ pub(crate) async fn apply(
         .ok_or_else(|| acp::Error::invalid_params().data("unknown session id"))?;
     let _config_guard = agent.config_mutation_lock(&session_id).lock_owned().await;
     let handle = agent.resident_handle(&session_id).unwrap_or(handle);
+    // Reserve in command order, before any asynchronous resolution. The actor
+    // remains available for a newer request, turn completion, or cancellation.
+    let (active_agent, agent_rx) = oneshot::channel();
+    let (prepared, switch) = oneshot::channel();
+    let (tx, rx) = oneshot::channel();
+    handle
+        .cmd_tx
+        .send(SessionCommand::SetSessionModel {
+            switch,
+            active_agent,
+            responds_to: tx,
+        })
+        .map_err(|_| acp::Error::internal_error().data("session unavailable"))?;
+    drop(_config_guard);
     let model = agent.resolve_model_id(&model_id)?;
     let use_concise = model.info().use_concise;
     let session_default = handle
@@ -81,10 +90,6 @@ pub(crate) async fn apply(
             .await
             .map(|s| s.turn_count)
             .unwrap_or(0);
-        let (agent_tx, agent_rx) = oneshot::channel();
-        let _ = handle.cmd_tx.send(SessionCommand::GetActiveAgent {
-            responds_to: agent_tx,
-        });
         let active_agent_type = agent_rx.await.ok().flatten();
         let is_mismatch = active_agent_type
             .as_ref()
@@ -144,12 +149,8 @@ pub(crate) async fn apply(
                     pending_rebuild_definition = Some(def);
                 }
                 None => {
-                    tracing::warn!(
-                        session_id = %session_id.0,
-                        model_id = %model_id.0,
-                        required_agent_type = %required,
-                        "set_session_model: zero-turn harness switch — could not resolve agent definition; proceeding with stale harness"
-                    );
+                    return Err(acp::Error::invalid_params()
+                        .data("model switch requires an unavailable agent definition"));
                 }
             }
         }
@@ -201,69 +202,43 @@ pub(crate) async fn apply(
         );
         pending_rebuild_definition = None;
     }
-    let did_rebuild = if let Some(def) = pending_rebuild_definition {
-        let (rebuild_tx, rebuild_rx) = oneshot::channel();
-        let _ = handle
-            .cmd_tx
-            .send(SessionCommand::RebuildAgentForDefinition {
-                definition: def,
-                system_prompt_label: system_prompt_label.clone(),
-                responds_to: rebuild_tx,
-            });
-        let rebuild_result = rebuild_rx
-            .await
-            .map_err(|_| acp::Error::internal_error().data("rebuild_agent: actor closed"))?;
-        match rebuild_result {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::error!(
-                    session_id = %session_id.0,
-                    model_id = %model_id.0,
-                    error = ?e,
-                    "set_session_model: zero-turn harness rebuild failed; aborting model switch"
-                );
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::ModelSwitched {
-                        session_id: session_id.0.to_string(),
-                        previous_model_id: previous_model_id.to_string(),
-                        new_model_id: model_id.0.to_string(),
-                        success: false,
-                        error_code: Some(config::MODEL_SWITCH_REBUILD_FAILED.to_string()),
-                        required_agent_type: Some(required_agent_type.clone()),
-                        current_agent_type: None,
-                    },
-                );
-                return Err(e);
-            }
-        }
-    } else {
-        false
-    };
+    let did_rebuild = pending_rebuild_definition.is_some();
     let model_unchanged = previous_model_id == model_id.0;
-    let (tx, rx) = oneshot::channel();
-    let _ = handle.cmd_tx.send(SessionCommand::SetSessionModel {
-        switch: SessionModelSwitch {
-            sampling_config: model_sampling,
-            use_concise,
-            is_family_switch,
-            apply_prompt_override,
-            skip_prompt_rewrite: did_rebuild || model_unchanged,
-            auto_compact_threshold_percent: new_threshold,
-            system_prompt_label,
-            context_window_selection: context_window,
-            supported_context_windows,
-        },
-        responds_to: tx,
-    });
+    let switch = SessionModelSwitch {
+        sampling_config: model_sampling,
+        use_concise,
+        is_family_switch,
+        apply_prompt_override,
+        skip_prompt_rewrite: did_rebuild || model_unchanged,
+        auto_compact_threshold_percent: new_threshold,
+        system_prompt_label,
+        context_window_selection: context_window,
+        supported_context_windows,
+    };
+    prepared
+        .send((switch, pending_rebuild_definition))
+        .map_err(|_| acp::Error::invalid_params().data("model switch superseded or cancelled"))?;
+    // The actor acknowledges only the winning publication at the turn boundary.
     let updated_model = rx
         .await
-        .map_err(|_| acp::Error::internal_error().data("failed to set session model"))?;
-    agent.with_resident_mut(&session_id, |handle| {
-        handle.model_id = model_id.clone();
-        handle.reasoning_effort = applied_effort;
-        handle.agent_name =
-            agent_name_after_model_switch(did_rebuild, &required_agent_type, &handle.agent_name);
-    });
+        .map_err(|_| acp::Error::internal_error().data("failed to set session model"))??;
+    let model_id = updated_model.clone();
+    agent
+        .with_resident_mut(&session_id, |resident| {
+            if !resident.cmd_tx.same_channel(&handle.cmd_tx) {
+                return Err(acp::Error::invalid_params().data("session reloaded"));
+            }
+            let handle = resident;
+            handle.model_id = model_id.clone();
+            handle.reasoning_effort = applied_effort;
+            handle.agent_name = agent_name_after_model_switch(
+                did_rebuild,
+                &required_agent_type,
+                &handle.agent_name,
+            );
+            Ok(())
+        })
+        .ok_or_else(|| acp::Error::invalid_params().data("session unloaded"))??;
     notify_model_changed(
         agent,
         &session_id,
@@ -272,9 +247,6 @@ pub(crate) async fn apply(
         crate::session::handle::load_context_window_selection(&handle.context_window_selection)
             .map(NonZeroU64::get),
     );
-    if config_notice == ConfigNotice::Send {
-        notify_config_options(agent, &session_id).await;
-    }
     xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::ModelSwitched {
         session_id: session_id.0.to_string(),
         previous_model_id: previous_model_id.to_string(),
@@ -291,6 +263,9 @@ pub(crate) async fn apply(
             .set_current_reasoning_effort(applied_effort);
     }
     agent.sync_process_static_api_key(Some(model_id.0.as_ref()));
+    if config_notice == ConfigNotice::Send {
+        notify_config_options(agent, &session_id).await;
+    }
     Ok(acp::SetSessionModelResponse::new().meta(
         serde_json::json!({
             "model": updated_model,
@@ -322,11 +297,21 @@ pub(crate) async fn apply_reasoning_effort(
         effort,
         responds_to: tx,
     });
-    rx.await
+    drop(_config_guard);
+    let model_id = rx
+        .await
         .map_err(|_| acp::Error::internal_error().data("failed to set reasoning effort"))??;
-    agent.with_resident_mut(&session_id, |handle| {
-        handle.reasoning_effort = Some(effort);
-    });
+    agent
+        .with_resident_mut(&session_id, |resident| {
+            if !resident.cmd_tx.same_channel(&handle.cmd_tx) {
+                return Err(acp::Error::invalid_params().data("session reloaded"));
+            }
+            let handle = resident;
+            handle.model_id = model_id.clone();
+            handle.reasoning_effort = Some(effort);
+            Ok(())
+        })
+        .ok_or_else(|| acp::Error::invalid_params().data("session unloaded"))??;
     notify_model_changed(
         agent,
         &session_id,
@@ -335,13 +320,14 @@ pub(crate) async fn apply_reasoning_effort(
         crate::session::handle::load_context_window_selection(&handle.context_window_selection)
             .map(NonZeroU64::get),
     );
-    if config_notice == ConfigNotice::Send {
-        notify_config_options(agent, &session_id).await;
-    }
     if agent.cfg.borrow().mode != config::AgentMode::Leader {
         agent
             .models_manager
             .set_current_reasoning_effort(Some(effort));
+        agent.models_manager.set_current_model_id(model_id.clone());
+    }
+    if config_notice == ConfigNotice::Send {
+        notify_config_options(agent, &session_id).await;
     }
     Ok(acp::SetSessionModelResponse::new().meta(
         serde_json::json!({ "model" : model_id.0.as_ref() })

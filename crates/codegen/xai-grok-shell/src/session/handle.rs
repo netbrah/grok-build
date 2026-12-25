@@ -64,6 +64,8 @@ pub struct SessionHandle {
     pub resolved_tool_overrides:
         std::sync::Arc<arc_swap::ArcSwapOption<xai_grok_sampling_types::ToolOverrides>>,
     pub spawn_snapshot: SpawnSnapshot,
+    /// Route-scoped replay identities shared with forks of this session.
+    pub(crate) replay_scopes: xai_grok_sampler::config::SessionBetas,
     pub hunk_tracker_handle: HunkTrackerHandle,
     pub chat_state_handle: xai_chat_state::ChatStateHandle,
     /// Handle to session signals (used for completion tracking)

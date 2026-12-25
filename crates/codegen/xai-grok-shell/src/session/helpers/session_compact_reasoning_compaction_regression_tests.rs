@@ -1,9 +1,11 @@
 use super::*;
-use crate::sampling::{Client, ContentPart, ConversationItem, SamplerConfig, ToolCall, ToolExposure, rs};
+use crate::sampling::{
+    Client, ContentPart, ConversationItem, SamplerConfig, ToolCall, ToolExposure, rs,
+};
 use axum::Router;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::post;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -117,12 +119,11 @@ async fn chat_completions_compaction_extracts_summary_after_reasoning_delta() {
         CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
-        &config,
+        &compact_test_row(&config),
         std::time::Duration::from_secs(30),
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
-        None,
     )
     .await
     .unwrap_or_else(|_| panic!("compaction must succeed"));
@@ -219,15 +220,18 @@ async fn chat_completions_compaction_does_not_panic_on_reasoning_sibling() {
     let chat_history = vec![
         ConversationItem::system("You are a helpful assistant."),
         ConversationItem::user("<user_query>\nfix the bug\n</user_query>"),
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: Some("r1".to_string()),
-            summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                text: "thinking about the bug".to_string(),
-            })],
-            content: None,
-            encrypted_content: None,
-            status: None,
-        }.into()),
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r1".to_string()),
+                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                    text: "thinking about the bug".to_string(),
+                })],
+                content: None,
+                encrypted_content: None,
+                status: None,
+            }
+            .into(),
+        ),
         ConversationItem::assistant("I fixed it."),
         ConversationItem::user("Summarize the conversation so far."),
     ];
@@ -238,12 +242,11 @@ async fn chat_completions_compaction_does_not_panic_on_reasoning_sibling() {
         CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
-        &config,
+        &compact_test_row(&config),
         std::time::Duration::from_secs(30),
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
-        None,
     )
     .await;
 
@@ -252,6 +255,20 @@ async fn chat_completions_compaction_does_not_panic_on_reasoning_sibling() {
     assert_eq!(output.content, "<summary>ok</summary>");
 
     let _ = shutdown_tx.send(());
+}
+
+pub(super) fn image_config(base_url: &str, backend: ApiBackend) -> SamplerConfig {
+    let mut config = test_config(base_url);
+    config.api_backend = backend.clone();
+    let mut model = crate::agent::config::ModelInfo::fallback(&config.model);
+    model.api_backend = backend;
+    model.supports_backend_search = true;
+    let wire = model.wire_capabilities.get_or_insert_with(Default::default);
+    wire.input_modalities
+        .insert(xai_grok_sampling_types::InputModality::Image);
+    wire.hosted_tools.backend_search = true;
+    config.route = Some(model.bind(base_url, xai_grok_shell_base::provider::AuthMethod::ApiKey));
+    config
 }
 
 #[tokio::test]
@@ -289,7 +306,7 @@ async fn chat_completions_below_trigger_preserves_images_and_tools() {
     });
 
     let base_url = format!("http://{addr}/v1");
-    let config = test_config(&base_url);
+    let config = image_config(&base_url, ApiBackend::ChatCompletions);
 
     let chat_history = image_compaction_history();
     let tools = vec![ToolSpec {
@@ -310,12 +327,11 @@ async fn chat_completions_below_trigger_preserves_images_and_tools() {
         },
         client,
         acp::SessionId::new("test-session"),
-        &config,
+        &compact_test_row(&config),
         std::time::Duration::from_secs(30),
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
-        None,
     )
     .await
     .unwrap_or_else(|_| panic!("compaction with tools must succeed"));
@@ -328,12 +344,11 @@ async fn chat_completions_below_trigger_preserves_images_and_tools() {
         CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
-        &config,
+        &compact_test_row(&config),
         std::time::Duration::from_secs(30),
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
-        None,
     )
     .await
     .unwrap_or_else(|_| panic!("compaction without tools must succeed"));
@@ -370,58 +385,6 @@ async fn chat_completions_below_trigger_preserves_images_and_tools() {
     let _ = shutdown_tx.send(());
 }
 
-fn responses_summary_stream() -> Vec<Event> {
-    vec![
-        Event::default().data(
-            json!({
-                "type": "response.created",
-                "sequence_number": 0,
-                "response": {
-                    "id": "resp_test",
-                    "object": "response",
-                    "created_at": 1234567890,
-                    "model": "test-model",
-                    "status": "in_progress",
-                    "output": []
-                }
-            })
-            .to_string(),
-        ),
-        Event::default().data(
-            json!({
-                "type": "response.output_text.delta",
-                "sequence_number": 1,
-                "item_id": "msg_test",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "<summary>ok</summary>"
-            })
-            .to_string(),
-        ),
-        Event::default().data(
-            json!({
-                "type": "response.completed",
-                "sequence_number": 2,
-                "response": {
-                    "id": "resp_test",
-                    "object": "response",
-                    "created_at": 1234567890,
-                    "model": "test-model",
-                    "status": "completed",
-                    "output": []
-                }
-            })
-            .to_string(),
-        ),
-    ]
-}
-
-fn test_config_responses(base_url: &str) -> SamplerConfig {
-    let mut config = test_config(base_url);
-    config.api_backend = ApiBackend::Responses;
-    config
-}
-
 #[tokio::test]
 async fn responses_below_trigger_preserves_images_and_tools() {
     use std::sync::{Arc, Mutex};
@@ -435,7 +398,7 @@ async fn responses_below_trigger_preserves_images_and_tools() {
             async move {
                 cap.lock().unwrap().push(body.0);
                 let stream = stream::iter(
-                    responses_summary_stream()
+                    super::reasoning_effort_tests::responses_stream()
                         .into_iter()
                         .map(Ok::<_, std::convert::Infallible>),
                 );
@@ -456,7 +419,7 @@ async fn responses_below_trigger_preserves_images_and_tools() {
     });
 
     let base_url = format!("http://{addr}/v1");
-    let config = test_config_responses(&base_url);
+    let config = image_config(&base_url, ApiBackend::Responses);
 
     let chat_history = image_compaction_history();
     let tools = vec![ToolSpec {
@@ -476,20 +439,18 @@ async fn responses_below_trigger_preserves_images_and_tools() {
             tools,
             hosted_tools: hosted,
             search_admission: None,
-            tool_search: Default::default(),
-            responses_dialect: None,
+            ..Default::default()
         },
         client,
         acp::SessionId::new("test-session"),
-        &config,
+        &compact_test_row(&config),
         std::time::Duration::from_secs(30),
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
-        None,
     )
     .await
-    .unwrap_or_else(|_| panic!("Responses compaction with tools must succeed"));
+    .expect("Responses compaction with tools must succeed");
 
     let client = Client::new(config.clone()).unwrap();
     generate_session_compact(
@@ -498,15 +459,14 @@ async fn responses_below_trigger_preserves_images_and_tools() {
         CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
-        &config,
+        &compact_test_row(&config),
         std::time::Duration::from_secs(30),
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
-        None,
     )
     .await
-    .unwrap_or_else(|_| panic!("Responses compaction without tools must succeed"));
+    .expect("Responses compaction without tools must succeed");
 
     let bodies = captured.lock().unwrap();
     assert_eq!(bodies.len(), 2, "mock must have served both requests");
@@ -588,12 +548,11 @@ async fn stalled_compaction_stream_times_out_as_transient() {
         CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
-        &config,
+        &compact_test_row(&config),
         std::time::Duration::from_millis(150),
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
-        None,
     )
     .await;
 
@@ -611,11 +570,14 @@ async fn stalled_compaction_stream_times_out_as_transient() {
         }
         Err(
             CompactFailure::Deterministic(_)
+            | CompactFailure::Refusal
             | CompactFailure::Overflow(_)
             | CompactFailure::Cancelled
             | CompactFailure::ModelBound(_),
         ) => {
-            panic!("a stalled stream must be retryable (Transient), not Deterministic/Cancelled/ModelBound")
+            panic!(
+                "a stalled stream must be retryable (Transient), not Deterministic/Cancelled/ModelBound"
+            )
         }
         Ok(_) => panic!("a stalled stream must not produce a summary"),
     }
@@ -675,12 +637,11 @@ async fn completed_then_stalled_stream_errors_no_salvage() {
         CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
-        &config,
+        &compact_test_row(&config),
         std::time::Duration::from_millis(150),
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
-        None,
     )
     .await;
 
@@ -698,6 +659,7 @@ async fn completed_then_stalled_stream_errors_no_salvage() {
         }
         Err(
             CompactFailure::Deterministic(_)
+            | CompactFailure::Refusal
             | CompactFailure::Overflow(_)
             | CompactFailure::Cancelled
             | CompactFailure::ModelBound(_),
@@ -764,12 +726,11 @@ async fn substantial_partial_errors_no_salvage() {
         CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
-        &config,
+        &compact_test_row(&config),
         std::time::Duration::from_millis(150),
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
-        None,
     )
     .await;
 
@@ -787,6 +748,7 @@ async fn substantial_partial_errors_no_salvage() {
         }
         Err(
             CompactFailure::Deterministic(_)
+            | CompactFailure::Refusal
             | CompactFailure::Overflow(_)
             | CompactFailure::Cancelled
             | CompactFailure::ModelBound(_),
@@ -850,12 +812,11 @@ async fn thin_partial_retries_on_stall() {
         CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
-        &config,
+        &compact_test_row(&config),
         std::time::Duration::from_millis(150),
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
-        None,
     )
     .await;
 
@@ -865,4 +826,68 @@ async fn thin_partial_retries_on_stall() {
     }
 
     let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn chat_compact_refusal_without_text_after_partial_and_unknown_eof_are_terminal() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    for (partial, refused) in [(false, true), (true, true), (true, false)] {
+        let sends = Arc::new(AtomicUsize::new(0));
+        let count = sends.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    let mut events = Vec::new();
+                    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+                        Event::default().data(
+                            json!({
+                                "id":"chatcmpl-filter", "object":"chat.completion.chunk",
+                                "created":1234567890, "model":"test-model",
+                                "choices":[{"index":0,"delta":delta,"finish_reason":finish}]
+                            })
+                            .to_string(),
+                        )
+                    };
+                    if partial {
+                        events.push(chunk(json!({"content":"<summary>partial"}), None));
+                    }
+                    if refused {
+                        events.push(chunk(json!({"refusal":"declined"}), Some("content_filter")));
+                        events.push(Event::default().data("[DONE]"));
+                    }
+                    Sse::new(stream::iter(
+                        events.into_iter().map(Ok::<_, std::convert::Infallible>),
+                    ))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = test_config(&format!("http://{}/v1", listener.local_addr().unwrap()));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = generate_session_compact(
+            vec![ConversationItem::user("summarize")],
+            0,
+            CompactionToolSurface::default(),
+            Client::new(config.clone()).unwrap(),
+            acp::SessionId::new("test-session"),
+            &compact_test_row(&config),
+            std::time::Duration::from_secs(10),
+            0,
+            crate::util::config::CompactionToolChoice::Auto,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        task.abort();
+        if refused {
+            assert!(matches!(result, Err(CompactFailure::Refusal)));
+        } else {
+            assert!(matches!(result, Err(CompactFailure::Deterministic(_))));
+        }
+        assert_eq!(sends.load(Ordering::Relaxed), 1);
+    }
 }

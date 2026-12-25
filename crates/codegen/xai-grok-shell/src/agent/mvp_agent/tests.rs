@@ -1240,6 +1240,7 @@ pub(super) fn make_test_handle(
         },
         max_turns: None,
         resolved_tool_overrides: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
+        replay_scopes: Default::default(),
         spawn_snapshot: crate::session::SpawnSnapshot {
             applied_tool_overrides: None,
             memory_mode: None,
@@ -1742,9 +1743,12 @@ async fn restore_effort_via_load(
         while let Some(cmd) = cmd_rx.recv().await {
             if let crate::session::SessionCommand::SetSessionModel {
                 switch,
+                active_agent,
                 responds_to,
             } = cmd
             {
+                let _ = active_agent.send(None);
+                let (switch, _) = switch.await.expect("model switch settings");
                 let _ = responds_to.send(Ok(acp::ModelId::new(switch.sampling_config.model)));
             }
         }
@@ -1793,9 +1797,12 @@ async fn restore_applies_the_saved_context_window_selection() {
         while let Some(cmd) = cmd_rx.recv().await {
             if let crate::session::SessionCommand::SetSessionModel {
                 switch,
+                active_agent,
                 responds_to,
             } = cmd
             {
+                let _ = active_agent.send(None);
+                let (switch, _) = switch.await.expect("model switch settings");
                 let _ = switch_tx.send((
                     switch.context_window_selection,
                     switch
@@ -1839,9 +1846,12 @@ async fn restore_keeps_the_saved_context_window_selection_without_a_catalog() {
         while let Some(cmd) = cmd_rx.recv().await {
             if let crate::session::SessionCommand::SetSessionModel {
                 switch,
+                active_agent,
                 responds_to,
             } = cmd
             {
+                let _ = active_agent.send(None);
+                let (switch, _) = switch.await.expect("model switch settings");
                 let _ = switch_tx.send((
                     switch.context_window_selection,
                     switch.sampling_config.context_window,

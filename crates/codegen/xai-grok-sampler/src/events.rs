@@ -123,11 +123,8 @@ pub enum SamplingEvent {
         reason: StripReason,
     },
 
-    /// Model-bound history items (Reasoning + BackendToolCall) were stripped
-    /// from the in-flight request before the recovery retry
-    /// (`RetryDecision::RetryWithModelBoundStateStrip`). XSWITCH-1
-    /// (apex-ayl.58): persist the strip to stored history when the request
-    /// terminals, so the next turn does not re-send the markers and re-fail.
+    /// A bound recovery attempt omitted a rejected history sidecar.
+    /// This notification carries no authority to change stored history.
     ModelBoundStateStripped {
         request_id: RequestId,
         /// Items actually dropped from this request.
@@ -417,6 +414,13 @@ impl From<&SamplingError> for SamplingErrorInfo {
         };
         let error_code = match err {
             SamplingError::Api { error_code, .. } => error_code.clone(),
+            SamplingError::StreamError {
+                code, error_type, ..
+            } if err.is_policy_refusal() => code
+                .as_ref()
+                .filter(|c| c.is_policy_refusal())
+                .cloned()
+                .or_else(|| Some(xai_grok_sampling_types::ApiErrorCode::parse(error_type))),
             SamplingError::StreamError { code, .. } => code.clone(),
             _ => None,
         };

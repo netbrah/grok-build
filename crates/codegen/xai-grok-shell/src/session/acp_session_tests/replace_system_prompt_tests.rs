@@ -39,7 +39,9 @@ async fn handle_replace_system_prompt_replaces_head_and_preserves_turns() {
                 .handle_replace_system_prompt("client override".to_string())
                 .await;
 
-            let conv = actor.chat_state_handle.get_conversation().await;
+            let canonical = actor.chat_state_handle.get_conversation().await;
+            assert_eq!(head_text(&canonical).as_deref(), Some("composer default"));
+            let (_, conv) = actor.chat_state_handle.capture_turn_history().await.unwrap();
             assert_eq!(head_text(&conv).as_deref(), Some("client override"));
             assert_eq!(conv.len(), 3, "must not wipe user/assistant turns");
             assert!(matches!(conv.get(1), Some(ConversationItem::User(_))));

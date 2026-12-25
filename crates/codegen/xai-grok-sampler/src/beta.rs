@@ -11,6 +11,7 @@ use crate::config::SamplerConfig;
 struct Account {
     deployment: Option<String>,
     user: Option<String>,
+    authority: Option<String>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -32,13 +33,19 @@ type Demotions = HashMap<Scope, BTreeSet<AnthropicBeta>>;
 #[derive(Clone, Default)]
 pub struct SessionBetas {
     demotions: Arc<Mutex<Demotions>>,
+    // Local credentials have no durable account identifier. An opaque nonce
+    // allows exact reuse within this session without persisting key material.
+    local_scopes: Arc<Mutex<HashMap<Arc<RouteScope>, uuid::Uuid>>>,
     account: Option<Arc<Account>>,
 }
 
 impl SamplerConfig {
     fn beta_account(&self) -> Option<Arc<Account>> {
         let inherited = self.session_betas.account.as_ref();
-        if self.deployment_id.is_none() && self.user_id.is_none() {
+        let authority = self.bearer_resolver.as_ref()
+            .filter(|resolver| resolver.is_session_token())
+            .and_then(|resolver| resolver.replay_account_scope());
+        if self.deployment_id.is_none() && self.user_id.is_none() && authority.is_none() {
             return inherited.cloned();
         }
         Some(Arc::new(Account {
@@ -47,15 +54,34 @@ impl SamplerConfig {
                 .clone()
                 .or_else(|| inherited?.deployment.clone()),
             user: self.user_id.clone().or_else(|| inherited?.user.clone()),
+            authority,
         }))
+    }
+
+    /// A fork may reuse local replay scopes for matching routes and credentials.
+    /// Account authority and beta negotiation remain specific to each actor.
+    pub fn inherit_replay_scopes(&mut self, parent: &Self) {
+        self.session_betas.local_scopes = parent.session_betas.local_scopes.clone();
     }
 
     /// Auxiliary requests can omit attribution headers while using the same account.
     pub fn inherit_session_betas(&mut self, active: &Self) {
         self.session_betas = SessionBetas {
             demotions: active.session_betas.demotions.clone(),
+            local_scopes: active.session_betas.local_scopes.clone(),
             account: active.beta_account(),
         };
+    }
+}
+
+impl SessionBetas {
+    /// Each actor negotiates independently. Its config and handle still refer
+    /// to the same authenticated route for replay.
+    pub(crate) fn fresh_session(&self) -> Self {
+        Self {
+            local_scopes: self.local_scopes.clone(),
+            ..Self::default()
+        }
     }
 }
 
@@ -81,13 +107,14 @@ impl RouteBetas {
     pub fn new(config: &SamplerConfig, provider: &ProviderConfig) -> Self {
         let origin = reqwest::Url::parse(&config.base_url)
             .map(|url| url.origin().ascii_serialization())
-            .unwrap_or_else(|_| config.base_url.clone());
+            .unwrap_or_default();
         // Session and helper refreshes keep the same scope. A different
         // static key must not inherit the previous credential's rejections.
         let static_key = if provider.auth_method == AuthMethod::ApiKey {
             config
                 .api_key
                 .as_deref()
+                .filter(|key| !key.is_empty())
                 .map(|key| blake3::hash(key.as_bytes()))
         } else {
             None
@@ -105,6 +132,32 @@ impl RouteBetas {
                 mtls_dir: config.mtls_cert_dir.clone(),
             }),
         }
+    }
+
+    pub(crate) fn account_scope(&self) -> String {
+        if self.scope.auth_method != AuthMethod::SessionToken {
+            if self.scope.static_key.is_none() || self.scope.helper.is_some() {
+                return String::new();
+            }
+            let mut scopes = self.session.local_scopes.lock().unwrap_or_else(|e| e.into_inner());
+            let id = scopes.entry(self.scope.clone()).or_insert_with(uuid::Uuid::new_v4);
+            return format!("local:{id}");
+        }
+        let Some(account) = self.scope.account.as_ref() else { return String::new() };
+        let identity = if let Some(scope) = &account.authority {
+            format!("authority:{scope}")
+        } else if let Some(user) = account.user.as_ref().filter(|s| !s.is_empty()) {
+            format!("user:{user}")
+        } else {
+            return String::new();
+        };
+        // Non-secret account identity only. No bearer, helper output or key digest.
+        let deployment = account.deployment.as_deref().unwrap_or_default();
+        format!("session:{}:{}:{}", deployment.len(), deployment, identity)
+    }
+
+    pub(crate) fn origin(&self) -> &str {
+        &self.scope.origin
     }
 
     pub fn snapshot(&self, model: &str, declared: &[AnthropicBeta]) -> BetaAttempt {
@@ -201,6 +254,38 @@ fn unsupported_beta(body: &[u8]) -> Option<AnthropicBeta> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn child_reuses_only_matching_local_replay_scopes_and_negotiates_its_own_betas() {
+        let config = || SamplerConfig {
+            base_url: "https://example.test".into(),
+            api_key: Some("fixture-key".into()),
+            ..Default::default()
+        };
+        let parent = config();
+        let provider = ProviderConfig::utility(&parent.base_url, false);
+        let route = RouteBetas::new(&parent, &provider);
+        let scope = route.account_scope();
+        assert!(!scope.is_empty());
+        let declared = [AnthropicBeta::Effort];
+        let attempt = route.snapshot("model", &declared);
+        let unsupported = json!({"error":{"unsupported_beta": declared[0]}}).to_string();
+        route.observe(&attempt, StatusCode::BAD_REQUEST, unsupported.as_bytes());
+        assert!(route.snapshot("model", &declared).sent.is_empty());
+
+        let mut child = config();
+        assert_ne!(RouteBetas::new(&child, &provider).account_scope(), scope);
+        child.inherit_replay_scopes(&parent);
+        let inherited = RouteBetas::new(&child, &provider);
+        assert_eq!(inherited.account_scope(), scope);
+        assert_eq!(inherited.snapshot("model", &declared).sent, declared);
+        child.api_key = Some("different-fixture-key".into());
+        assert_ne!(RouteBetas::new(&child, &provider).account_scope(), scope);
+        child.api_key = parent.api_key.clone();
+        child.base_url = "https://other.test".into();
+        let other = ProviderConfig::utility(&child.base_url, false);
+        assert_ne!(RouteBetas::new(&child, &other).account_scope(), scope);
+    }
 
     #[test]
     fn anthropic_beta_header_error_demotes_only_one_recognized_value() {

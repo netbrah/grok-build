@@ -90,8 +90,7 @@ async fn create_test_actor(
         vcs_root: None,
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
-        pending_switch_projection: std::cell::Cell::new(false),
-        switch_projection_unacked: std::cell::Cell::new(false),
+        switches: Default::default(),
         native_form_latch: Default::default(),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
@@ -1109,12 +1108,8 @@ async fn family_switch_responses_target_preserves_reasoning_for_projection() {
                     );
                 }
             }
-            // (b) the .71 projection must have re-keyed the items exactly as
-            // the pub ST oracle computes (the actor calls the same function).
-            // apex-waj.35 (PA-1) added the route as the 5th argument; this row is a
-            // /v1/responses target and the case pins the T1 reasoning re-key only, so
-            // the tuple carries the row's backend with an inert (un-admitted) route —
-            // exactly what the actor would assemble for a row without the flag.
+            // The projection is a request view. Switching retains the original IDs.
+            assert_eq!(serde_json::to_vec(&pre_switch).unwrap(), serde_json::to_vec(&post_switch).unwrap());
             let oracle = project_switch_history(
                 &pre_switch,
                 "gpt-5.6-sol",
@@ -1137,13 +1132,6 @@ async fn family_switch_responses_target_preserves_reasoning_for_projection() {
                     _ => None,
                 })
                 .collect();
-            let post_reasoning: Vec<_> = post_switch
-                .iter()
-                .filter_map(|item| match item {
-                    ConversationItem::Reasoning(store) => Some(store),
-                    _ => None,
-                })
-                .collect();
             let oracle_reasoning: Vec<_> = oracle
                 .iter()
                 .filter_map(|item| match item {
@@ -1152,23 +1140,18 @@ async fn family_switch_responses_target_preserves_reasoning_for_projection() {
                 })
                 .collect();
             assert_eq!(
-                post_reasoning.len(),
+                pre_reasoning.len(),
                 oracle_reasoning.len(),
                 "the projected history must carry the same reasoning items as the oracle"
             );
-            for idx in 0..post_reasoning.len() {
-                let got = post_reasoning[idx];
+            for idx in 0..pre_reasoning.len() {
+                let got = oracle_reasoning[idx];
                 let pre = pre_reasoning[idx];
-                let want = oracle_reasoning[idx];
+
                 assert!(
                     got.id.as_deref().is_some_and(|id| id.starts_with("xw_")),
                     "the T1 re-key must mint an xw_ id, got {:?}",
                     got.id
-                );
-                assert_eq!(
-                    got.item,
-                    want.item,
-                    "item {idx} must match the ST projection oracle (id/summary/content/encrypted_content)"
                 );
                 assert_eq!(
                     got.mint_tag,
@@ -1179,18 +1162,9 @@ async fn family_switch_responses_target_preserves_reasoning_for_projection() {
         })
         .await;
 }
-/// XW-XREPLAY-1 (apex-ayl.123) GUARD-1 (cf M2, session-level): a Messages
-/// (/v1/messages) target KEEPS the preemptive family-switch compact — the
-/// signed-thinking invariant makes foreign reasoning non-portable on that
-/// wire (compaction strips reasoning text for the summarizer and the
-/// /messages build has no portable foreign-reasoning site). The monorepo
-/// compact rides the TARGET wire: one POST /v1/messages to the new model;
-/// the history is replaced by the continuation summary; and the messages-wire
-/// body carries ZERO <multi_agent_mode> items — wire-correct absence (the .86
-/// injection is responses-wire-only, provider.rs:181; its byte-exact presence
-/// pins live in the .86 lane's sampler tests).
+/// A family switch requiring lossy compaction must preserve the original binding and branch.
 #[tokio::test(flavor = "current_thread")]
-async fn family_switch_messages_target_still_compacts_guard() {
+async fn family_switch_refuses_lossy_messages_guard() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1222,6 +1196,8 @@ async fn family_switch_messages_target_still_compacts_guard() {
                 api_backend: crate::sampling::ApiBackend::Messages,
                 ..Default::default()
             };
+            let before = serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap();
+            let original = actor.chat_state_handle.capture_turn_snapshot().await.unwrap();
             actor
                 .handle_set_session_model(crate::session::SessionModelSwitch {
                     is_family_switch: true,
@@ -1229,44 +1205,18 @@ async fn family_switch_messages_target_still_compacts_guard() {
                     ..test_model_switch(target)
                 })
                 .await
-                .expect("compact failure is log-only; the switch must succeed");
-            let requests = server.requests();
-            assert!(
-                !requests.is_empty(),
-                "a Messages-target family switch must still fire a compaction sample"
-            );
-            let request = &requests[0];
-            assert_eq!(
-                request.path, "/v1/messages",
-                "the monorepo compact rides the TARGET wire"
-            );
-            let body = request.body.as_ref().expect("captured body");
-            assert_eq!(
-                body["model"], "claude-sonnet-5",
-                "summarizer must be the NEW model"
-            );
-            assert!(
-                !body.to_string().contains("<multi_agent_mode>"),
-                "the messages-wire summarizer body must carry zero <multi_agent_mode> items (responses-wire-only injection)"
-            );
-            let conversation = actor.chat_state_handle.get_conversation().await;
-            assert!(
-                conversation_text(&conversation)
-                    .contains("This session is being continued from a previous conversation"),
-                "the continuation summary must replace the compacted history"
-            );
-            assert!(
-                !conversation
-                    .iter()
-                    .any(|item| matches!(item, ConversationItem::Reasoning(_))),
-                "the foreign reasoning item must be compacted away on the Messages target"
-            );
+                .expect_err("unsupported family switch must be rejected");
+            assert!(server.requests().is_empty());
+            let current = actor.chat_state_handle.capture_turn_snapshot().await.unwrap();
+            assert_eq!(original.head, current.head);
+            assert_eq!(original.binding.config.model, current.binding.config.model);
+            assert_eq!(before, serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap());
         })
         .await;
 }
-/// A family switch compacts with the new model over the lossy view: the request must contain nothing but plain `{role, content}` text messages.
+/// A foreign tool pair must stay available for a return to its originating model.
 #[tokio::test(flavor = "current_thread")]
-async fn family_switch_compacts_lossy_with_new_model() {
+async fn family_switch_refuses_lossy_chat_with_tool_history() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1305,6 +1255,8 @@ async fn family_switch_compacts_lossy_with_new_model() {
             let server = xai_grok_test_support::MockInferenceServer::start()
                 .await
                 .expect("mock inference server");
+            let before = serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap();
+            let original = actor.chat_state_handle.capture_turn_snapshot().await.unwrap();
             actor
                 .handle_set_session_model(crate::session::SessionModelSwitch {
                     sampling_config: xai_grok_sampler::SamplerConfig {
@@ -1321,36 +1273,12 @@ async fn family_switch_compacts_lossy_with_new_model() {
                     supported_context_windows: Vec::new(),
                 })
                 .await
-                .expect("compact failure is log-only; the switch must succeed");
-            let requests = server.requests();
-            assert!(
-                !requests.is_empty(),
-                "family switch must fire a compaction sample"
-            );
-            let body = at(&requests, 0).body.as_ref().unwrap();
-            assert_eq!(
-                j(body, "model"),
-                "new-model",
-                "summarizer must be the NEW model"
-            );
-            for message in j(body, "messages").as_array().unwrap() {
-                let keys: Vec<&String> = message.as_object().unwrap().keys().collect();
-                assert!(
-                    keys.iter().all(|k| *k == "role" || *k == "content"),
-                    "lossy view must send plain text messages, got keys {keys:?} in {message}"
-                );
-                assert!(
-                    matches!(
-                        j(message, "role").as_str(),
-                        Some("system" | "user" | "assistant")
-                    ),
-                    "non-message item: {message}"
-                );
-                assert!(
-                    j(message, "content").is_string(),
-                    "non-text content in {message}"
-                );
-            }
+                .expect_err("unsupported family switch must be rejected");
+            assert!(server.requests().is_empty());
+            let current = actor.chat_state_handle.capture_turn_snapshot().await.unwrap();
+            assert_eq!(original.head, current.head);
+            assert_eq!(original.binding.config.model, current.binding.config.model);
+            assert_eq!(before, serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap());
         })
         .await;
 }
@@ -2619,24 +2547,9 @@ async fn get_transcript_path_returns_some_when_file_exists() {
         .await;
 }
 
-/// .82 (redcycle fold of the .74 RED-only cycle): a model-bound 400 on the
-/// compact path must arm the model-bound strip + a stripped retry — not fail
-/// closed with the model-bound state still in the request. Today (GAP, glm
-/// preplan I-A "wall, not bridge"): the compact error path has zero
-/// `RetryWithModelBoundStateStrip` arms — re-derived at 40ffad1: `run_compact_only`
-/// error arm compaction.rs:2686-2710 (notification + `Err(e)`, no classify),
-/// the Codex v2 loop compaction.rs:993-1104 (auth-refresh + `is_retryable`
-/// arms only), and the local path's `classify_sampling_error`
-/// (session_compact.rs:125) maps a 400 to `CompactFailure::Deterministic`
-/// ("re-sending cannot fix it") — so the loop bails after ONE unstripped
-/// attempt and `run_compact_only` returns Err. The TRIGGER wall
-/// (acp_session_impl/model_switch.rs:148-163) then logs "switching anyway"
-/// and the next post-switch turn re-sends the same model-bound history
-/// (COMP-3 retry-storm class, ledger L350-355). The same 400 on the ordinary
-/// turn path routes to the reactive strip (sampler retry.rs:121-122) — the
-/// asymmetry this pin captures.
+/// Provider prose cannot identify an opaque block or authorize a destructive retry.
 #[tokio::test(flavor = "current_thread")]
-async fn xw_orphan_compact_model_bound_400_arms_strip_retry() {
+async fn compact_unstructured_400_preserves_source_without_retry() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -2644,9 +2557,6 @@ async fn xw_orphan_compact_model_bound_400_arms_strip_retry() {
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
             let actor =
                 Arc::new(create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await);
-            // F1-family phrasing: classified model-bound by
-            // `is_model_bound_history_error` (the ordinary turn path routes
-            // it to RetryWithModelBoundStateStrip, sampler retry.rs:121-122).
             let (base_url, requests) = spawn_capturing_status_body_server(
                 400,
                 r#"{"error":{"type":"invalid_request_error","message":"Could not decrypt the provided encrypted_content"}}"#,
@@ -2689,16 +2599,10 @@ async fn xw_orphan_compact_model_bound_400_arms_strip_retry() {
                 "the deterministic model-bound 400 still fails the compact (the mock never recovers)"
             );
             let bodies = requests.lock().unwrap().clone();
-            assert!(
-                bodies.len() >= 2,
-                ".82 GAP (I-A: wall, not bridge): the model-bound 400 must arm the model-bound strip + a stripped retry on the compact path; attempts today: {}",
-                bodies.len()
-            );
-            let last = bodies.last().expect("at least two attempts");
-            assert!(
-                !last.contains("xw_orphan_model_bound_reasoning"),
-                "the retry after the model-bound strip must not carry the model-bound reasoning; the last attempt still did"
-            );
+            assert_eq!(bodies.len(), 1);
+            assert!(!bodies[0].contains("encitem_xw_orphan"));
+            let source = actor.chat_state_handle.get_conversation().await;
+            assert!(serde_json::to_string(&source).unwrap().contains("encitem_xw_orphan"));
         })
         .await;
 }

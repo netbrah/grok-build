@@ -354,14 +354,13 @@ impl From<SkillUpdateKind> for AdvertiseTrigger {
 pub struct SessionModelSwitch {
     pub sampling_config: xai_grok_sampler::SamplerConfig,
     pub use_concise: bool,
-    /// The two models declare differing `model_family`s, so a lossy compaction runs at switch end.
+    /// The two models declare differing families. Refuse a switch requiring lossy compaction.
     pub is_family_switch: bool,
     /// When `false`, skip the system prompt rewrite (concise/default swap).
     /// Set to `false` for forked sessions so mid-session model switches cannot contaminate the inherited prompt configuration.
     pub apply_prompt_override: bool,
     /// When `true`, suppress the system prompt rewrite even though `apply_prompt_override` may be `true`.
-    /// Set by the model-switch orchestrator immediately after a successful `RebuildAgentForDefinition`.
-    /// The rebuild handler already installed the fresh harness's prompt; the concise/default swap must not clobber it.
+    /// A private harness rebuild supplies its own prompt in the same generation.
     pub skip_prompt_rewrite: bool,
     /// Computed by `MvpAgent` against the new model id.
     /// Per-model remote settings and per-model user TOML overrides then target the right model after a `/model` switch.
@@ -389,9 +388,7 @@ pub enum SessionCommand {
     Initialize {
         system_prompt: String,
     },
-    /// Non-destructive system-prompt sync on session attach: swaps only the leading `System` message, keeping user/assistant turns.
-    /// Backed by the atomic `ChatStateCommand::ReplaceSystemHead` (see its doc for the serialization guarantees).
-    /// No-op when the live head already matches.
+    /// Stage a new prompt view for the next turn. Canonical history is retained.
     ReplaceSystemPrompt {
         system_prompt: String,
     },
@@ -476,8 +473,11 @@ pub enum SessionCommand {
         session_mode: acp::SessionModeId,
         responds_to: oneshot::Sender<()>,
     },
+    /// Reserve the generation and return the current harness before the
+    /// caller resolves model settings. Dropping the input cancels the intent.
     SetSessionModel {
-        switch: SessionModelSwitch,
+        switch: oneshot::Receiver<(SessionModelSwitch, Option<xai_grok_agent::AgentDefinition>)>,
+        active_agent: oneshot::Sender<Option<String>>,
         responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
     },
     /// Set only the reasoning effort on the session's live model. Carrying no
@@ -486,9 +486,7 @@ pub enum SessionCommand {
         effort: xai_grok_sampling_types::ReasoningEffort,
         responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
     },
-    /// Zero-turn harness rebuild: build a brand-new `Agent` from the session's `AgentRebuildSpec` and the new `AgentDefinition`.
-    /// Re-register MCP tools, swap the live `Agent`, and rewrite the system message in the conversation.
-    /// Triggered by `MvpAgent::set_session_model` when the new model's `agent_type` differs from the session's current one.
+    /// Standalone zero-turn harness rebuild, staged with the live binding.
     RebuildAgentForDefinition {
         definition: xai_grok_agent::AgentDefinition,
         system_prompt_label: String,
@@ -496,7 +494,7 @@ pub enum SessionCommand {
     },
     /// Signals then report the override model rather than the agent-level default.
     /// `SetSessionModel` does NOT update `primaryModelId` in signals; the resolved model is already tracked via inference responses.
-    /// Keeps the existing base_url, api_key, and other config; only the `model` field in the `x-grok-model-override` header changes.
+    /// Resolve the override's full endpoint and credential policy together.
     OverrideModelName {
         model_name: String,
         extra_headers: indexmap::IndexMap<String, String>,
@@ -932,11 +930,6 @@ pub enum SessionCommand {
     GetFeedbackContext {
         turn_number: Option<i64>,
         responds_to: oneshot::Sender<FeedbackContext>,
-    },
-    /// Returns the name of the `AgentDefinition` that was used to initialize this session (or the most recent one applied via `handle_session_mode`).
-    /// Used by `mvp_agent.set_session_model` to check whether a model's `agent_type` is compatible with the current session before switching.
-    GetActiveAgent {
-        responds_to: oneshot::Sender<Option<String>>,
     },
     /// Ask a side question without interrupting the current turn.
     /// The session snapshots the conversation context, makes a single tool-free model call, and returns the response text.

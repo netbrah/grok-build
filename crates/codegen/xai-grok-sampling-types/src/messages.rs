@@ -95,6 +95,46 @@ pub struct MessagesRequest {
         skip_serializing_if = "Option::is_none"
     )]
     mcp_servers: Option<Vec<McpServerParam>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_helpers::rejecting_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    context_management: Option<ContextManagement>,
+}
+
+/// Only the catalog's two versioned edits are representable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum ContextEdit {
+    #[serde(rename = "clear_thinking_20251015")]
+    ClearThinking,
+    #[serde(rename = "clear_tool_uses_20250919")]
+    ClearToolUses,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextManagement {
+    pub edits: Vec<ContextEdit>,
+}
+
+impl ContextManagement {
+    pub(crate) fn supported(
+        capabilities: crate::ContextManagementCapabilities,
+        thinking: Option<&ThinkingConfig>,
+    ) -> Option<Self> {
+        let mut edits = Vec::new();
+        if capabilities.clear_thinking_20251015
+            && crate::request_validation::thinking_active(thinking)
+        {
+            edits.push(ContextEdit::ClearThinking);
+        }
+        if capabilities.clear_tool_uses_20250919 {
+            edits.push(ContextEdit::ClearToolUses);
+        }
+        (!edits.is_empty()).then_some(Self { edits })
+    }
 }
 
 impl MessagesRequest {
@@ -153,6 +193,14 @@ impl MessagesRequest {
 
     pub fn output_config(&self) -> Option<&OutputConfig> {
         self.output_config.as_ref()
+    }
+
+    pub fn context_management(&self) -> Option<&ContextManagement> {
+        self.context_management.as_ref()
+    }
+
+    pub(crate) fn enable_context_edits(&mut self, capabilities: crate::ContextManagementCapabilities) {
+        self.context_management = ContextManagement::supported(capabilities, self.thinking());
     }
 
     pub fn metadata(&self) -> Option<&Metadata> {
@@ -231,6 +279,7 @@ pub(crate) struct MessagesRequestParts {
     pub(crate) output_config: Option<OutputConfig>,
     pub(crate) metadata: Option<Metadata>,
     pub(crate) mcp_servers: Option<Vec<McpServerParam>>,
+    pub(crate) context_management: Option<ContextManagement>,
 }
 
 impl MessagesRequest {
@@ -254,6 +303,7 @@ impl MessagesRequest {
             output_config: parts.output_config,
             metadata: parts.metadata,
             mcp_servers: parts.mcp_servers,
+            context_management: parts.context_management,
         }
     }
 }

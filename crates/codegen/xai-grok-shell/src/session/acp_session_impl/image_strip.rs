@@ -1,14 +1,5 @@
-//! Shell policy for sampler image strips: which strips may rewrite stored history, when, and what the user is told.
-//!
-//! - Only `ServerRejected` with unambiguous blame (exactly one unique URL in the rejected request) may touch history.
-//!   The server's verdict names the request, not an image.
-//! - The rewrite waits for that request to terminal (`Completed` or `Failed`). The write is awaited
-//!   before the drain barrier releases so the next prompt cannot reread the image. Heuristic strips stay request-local.
-//! - The write is gated on a backup and acknowledged from disk ([`StripOutcome`]); only `Applied` claims the stored conversation changed.
-//! - Scope: `chat_history.jsonl` only.
-//!   A rebuild replaying `updates.jsonl` (e.g. a remote pull) restores the image and pays one more strip cycle.
+//! Request-local image recovery never rewrites accepted history.
 
-use xai_chat_state::StripOutcome;
 use xai_grok_sampler::{RequestId, StripReason};
 
 use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
@@ -124,8 +115,8 @@ impl SessionActor {
             .timed_out = true;
         enforce_pending_image_strip_bound(&mut pending, Some(request_id));
         // XSWITCH-1: a buffered model-bound strip for this request outlives the waiter
-        // timeout so its late terminal can still resolve the persist. No placeholder is
-        // inserted: without a buffered strip event there is nothing to persist.
+        // timeout so its late terminal can still resolve the notice. No placeholder is
+        // inserted: without a buffered strip event there is nothing to notify.
         let mut pending = self.pending_model_bound_strip.lock();
         if let Some(strip) = pending.get_mut(request_id) {
             strip.timed_out = true;
@@ -158,7 +149,7 @@ impl SessionActor {
         self.image_strip_rewrite_barrier.lock_rewind().await
     }
 
-    /// Handle `SamplingEvent::ImagesStripped`: buffer a persistable strip for [`Self::apply_pending_image_strip`].
+    /// Handle `SamplingEvent::ImagesStripped`: buffer a request-local strip for [`Self::apply_pending_image_strip`].
     /// A request-local strip instead notifies the user immediately.
     pub(crate) async fn handle_images_stripped(
         &self,
@@ -169,11 +160,11 @@ impl SessionActor {
         let stripped = stripped_urls.len();
         // Blame is judged on unique URLs: the same image attached twice is still one suspect
         // Distinct images are ambiguous, so the strip stays request-local
-        let persist_deferred = Self::should_defer_image_strip(&stripped_urls, &reason);
+        let notification_deferred = Self::should_defer_image_strip(&stripped_urls, &reason);
         let mut unique = stripped_urls;
         unique.sort();
         unique.dedup();
-        if persist_deferred {
+        if notification_deferred {
             let mut pending = self.pending_image_strip.lock();
             let timed_out = pending
                 .get(&request_id)
@@ -195,10 +186,10 @@ impl SessionActor {
                 "sampler_request_id": request_id.as_str(),
                 "stripped": stripped,
                 "reason": reason.as_ref(),
-                "persist_deferred": persist_deferred,
+                "notification_deferred": notification_deferred,
             })),
         );
-        if !persist_deferred {
+        if !notification_deferred {
             // Request-local only: tell the user now, on the same channel as load-time image drops, rendered as a system scrollback note
             self.send_xai_notification(XaiSessionUpdate::ImageDropped {
                 notes: vec![format!(
@@ -210,68 +201,14 @@ impl SessionActor {
         }
     }
 
-    /// Persist a buffered `ServerRejected` strip once the stripped retry terminals (`Completed` or `Failed`).
     pub(crate) async fn apply_pending_image_strip(&self, request_id: &RequestId) {
-        // Acquire rewrite ownership before claiming URLs
-        // Rewind either clears queued work first, or waits until this proven strip finishes
-        let _rewrite_guard = self.image_strip_rewrite_barrier.lock_strip().await;
-        let urls = {
-            let mut pending = self.pending_image_strip.lock();
-            let Some(strip) = pending.get_mut(request_id) else {
-                return;
-            };
-            if strip.urls.is_empty() {
-                if !strip.applying {
-                    pending.remove(request_id);
-                }
-                return;
-            }
-            strip.applying = true;
-            std::mem::take(&mut strip.urls)
-        };
-        let outcome = self.chat_state_handle.strip_conversation_images(urls).await;
-        // h1 N4: a failed strip write leaves the disk behind memory.
-        self.note_strip_rewrite_outcome(&outcome);
-        let still_owned = self
-            .pending_image_strip
-            .lock()
-            .remove(request_id)
-            .is_some_and(|strip| strip.applying);
-        if !still_owned {
-            return;
-        }
-        let (outcome_label, persisted) = match outcome {
-            StripOutcome::Applied { stripped } => ("applied", stripped),
-            StripOutcome::NoMatch => ("no_match", 0),
-            StripOutcome::WriteFailed { .. } => ("write_failed", 0),
-            StripOutcome::ActorUnavailable => ("actor_unavailable", 0),
-        };
-        xai_grok_telemetry::unified_log::warn(
-            "shell.turn.images_strip_persisted",
-            Some(self.session_info.id.0.as_ref()),
-            Some(serde_json::json!({
-                "sampler_request_id": request_id.as_str(),
-                "outcome": outcome_label,
-                "persisted": persisted,
-            })),
-        );
-        // Every outcome answered without the user's image, so every outcome says so
-        // Only `Applied` may also claim the stored conversation changed (a failed or missed write leaves the image on disk)
-        let notes = match outcome {
-            StripOutcome::Applied { .. } => vec![
-                "The server could not process an image, so it was removed from \
-                 the conversation. Re-attach it if it is still needed."
-                    .to_string(),
-            ],
-            StripOutcome::NoMatch
-            | StripOutcome::WriteFailed { .. }
-            | StripOutcome::ActorUnavailable => vec![
-                "The server could not process an image, so it was left out of \
-                 this request."
-                    .to_string(),
-            ],
-        };
-        self.send_xai_notification(XaiSessionUpdate::ImageDropped { notes })
+        let _guard = self.image_strip_rewrite_barrier.lock_strip().await;
+        let strip = self.pending_image_strip.lock().remove(request_id);
+        if strip.is_some_and(|strip| !strip.urls.is_empty()) {
+            self.send_xai_notification(XaiSessionUpdate::ImageDropped {
+                notes: vec!["The server could not process an image, so it was left out of the retry.".into()],
+            })
             .await;
+        }
     }
 }

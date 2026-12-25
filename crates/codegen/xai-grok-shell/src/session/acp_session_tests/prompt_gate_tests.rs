@@ -89,6 +89,7 @@ async fn configure_responses_sampler(
     config.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
     actor.chat_state_handle.update_sampling_config(config);
     let mut credentials = actor.chat_state_handle.get_credentials().await;
+    credentials.auth_type = xai_chat_state::AuthType::ApiKey;
     credentials.api_key = Some("test-key".into());
     actor.chat_state_handle.update_credentials(credentials);
     sampler_event_rx

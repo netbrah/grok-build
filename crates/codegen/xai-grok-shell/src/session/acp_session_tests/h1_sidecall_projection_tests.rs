@@ -1,9 +1,8 @@
-//! Side-call and compaction request copies while a switch projection is pending.
-//! s1–s6, s8, s5b, s3b, s3c. s7 is owed at the hosted merge (no u4 arm on this base).
+//! A legacy marker changes neither source history nor per-target wire projection.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -20,8 +19,8 @@ use super::super::side_call::tests::{set_side_build_capture, take_captured_side_
 use super::super::support::{
     create_test_actor_with_chat_persistence, entry_with_search_flag, manager_with_entries,
 };
-use super::super::{compaction, SessionActor};
-use super::{arm_turn, has_ciphertext, next_send, seed, signed_reasoning, stored, C1, GPT};
+use super::super::{SessionActor, compaction};
+use super::{C1, GPT, has_ciphertext, next_send, seed, signed_reasoning, stored};
 
 const CLAUDE_CIPHER: &str = "h1-side-claude-encrypted-content";
 
@@ -310,21 +309,25 @@ async fn boot(
     manager.insert_test_entry(GPT, gpt_entry(strict, codex));
     let (gateway_tx, _gateway_rx) =
         tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-    let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel::<
-        crate::session::persistence::PersistenceMsg,
-    >();
+    let (persistence_tx, _persistence_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::session::persistence::PersistenceMsg>();
     let (mut actor, _events) = create_test_actor_with_chat_persistence(
         0,
         256_000,
         85,
         gateway_tx,
         persistence_tx,
-        Box::new(FileHistory {
-            path: history_path,
-        }),
+        Box::new(FileHistory { path: history_path }),
     )
     .await;
     actor.models_manager = manager;
+    // The loopback mock owns its API key. A session bearer may only be sent
+    // to a trusted HTTPS endpoint, even after switching model families.
+    actor.auth_method_id = super::super::support::test_auth_method_id("xai.api_key");
+    let mut credentials = actor.chat_state_handle.get_credentials().await;
+    credentials.auth_type = xai_chat_state::AuthType::ApiKey;
+    credentials.route = None;
+    actor.chat_state_handle.update_credentials(credentials);
     let mut cfg = actor
         .chat_state_handle
         .get_sampling_config()
@@ -336,30 +339,28 @@ async fn boot(
     (Arc::new(actor), tmp)
 }
 
-fn row(base_url: &str) -> xai_grok_sampler::SamplerConfig {
+fn row(base_url: &str, strict: bool, codex: bool) -> xai_grok_sampler::SamplerConfig {
     xai_grok_sampler::SamplerConfig {
         model: GPT.to_owned(),
         api_backend: ApiBackend::Responses,
         base_url: base_url.to_owned(),
         api_key: Some("test-key".into()),
+        route: Some(
+            gpt_entry(strict, codex)
+                .info
+                .bind(base_url, xai_grok_shell_base::provider::AuthMethod::ApiKey),
+        ),
         ..Default::default()
     }
 }
 
-async fn install_armed_then_maybe_clear(actor: &Arc<SessionActor>, base_url: &str, armed: bool) {
-    arm_turn(actor).await;
+async fn install_target(actor: &Arc<SessionActor>, base_url: &str, strict: bool, codex: bool) {
     actor
-        .handle_set_session_model(super::super::support::test_model_switch(row(base_url)))
+        .handle_set_session_model(super::super::support::test_model_switch(row(
+            base_url, strict, codex,
+        )))
         .await
-        .expect("mid-turn switch");
-    assert!(
-        actor.pending_switch_projection.get(),
-        "mid-turn switch arms the marker"
-    );
-    if !armed {
-        actor.clear_pending_switch_projection();
-        assert!(!actor.pending_switch_projection.get());
-    }
+        .expect("idle switch");
 }
 
 fn disk_bytes(path: &std::path::Path) -> Vec<u8> {
@@ -382,13 +383,6 @@ fn request_has_id(request: &ConversationRequest, id: &str) -> bool {
         .contains(id)
 }
 
-fn no_reasoning(request: &ConversationRequest) -> bool {
-    request
-        .items
-        .iter()
-        .all(|item| !matches!(item, ConversationItem::Reasoning(_)))
-}
-
 async fn snapshot_matches(
     actor: &SessionActor,
     pre: &[ConversationItem],
@@ -407,26 +401,6 @@ async fn snapshot_matches(
     );
 }
 
-/// A lenient AzStrict slug keeps reasoning ids. The debug outbound lint then panics when the
-/// wire still has `id` and `encrypted_content` together (strict rows strip `id` first). The
-/// captured request is recorded before that send, so the golden still stands.
-fn assert_survived<T>(
-    strict: bool,
-    joined: Result<T, tokio::task::JoinError>,
-    label: &str,
-) -> Option<T> {
-    match joined {
-        Ok(value) => Some(value),
-        Err(error) => {
-            assert!(
-                !strict && error.is_panic(),
-                "strict={strict} {label} ended in {error}"
-            );
-            None
-        }
-    }
-}
-
 /// Pause the mock on each request so the store can be read before install.
 async fn drive<T>(
     op: impl std::future::Future<Output = T>,
@@ -443,6 +417,8 @@ async fn drive<T>(
             biased;
             hit = hits.recv() => {
                 let hit = hit.expect("mock closed before the call finished");
+                assert!(!hit.body.contains(CLAUDE_CIPHER));
+                assert!(!hit.body.contains("rs_h1_owned"));
                 snapshot_matches(actor, pre, path, pre_disk).await;
                 let _ = hit.ack.send(());
             }
@@ -464,7 +440,12 @@ async fn fixture(
     let (actor, manager_tmp) = boot(strict, codex, path.clone()).await;
     let history = claude_turns(with_gpt_reasoning);
     seed(&actor, history.clone()).await;
-    install_armed_then_maybe_clear(&actor, &base_url, armed).await;
+    install_target(&actor, &base_url, strict, codex).await;
+    super::set_pending_switch_projection_dir_for_test(Some(dir.path().to_owned()));
+    let marker = dir.path().join(super::PENDING_SWITCH_PROJECTION_FILE);
+    if armed {
+        std::fs::write(&marker, b"1").unwrap();
+    }
     assert_eq!(
         items_json(&stored(&actor).await),
         items_json(&history),
@@ -483,6 +464,8 @@ async fn fixture(
         history,
         path,
         pre_disk,
+        marker,
+        _guard: super::MarkerDirGuard,
         _dir: dir,
         _manager_tmp: manager_tmp,
     }
@@ -495,14 +478,18 @@ struct Fixture {
     history: Vec<ConversationItem>,
     path: PathBuf,
     pre_disk: Vec<u8>,
+    marker: PathBuf,
+    _guard: super::MarkerDirGuard,
     _dir: tempfile::TempDir,
     _manager_tmp: tempfile::TempDir,
 }
 
 fn assert_projected_side(request: &ConversationRequest, strict: bool) {
+    // The send-only projector runs in the sampler after this capture.
+    // The mock inspects the final bytes before sending its reply.
     assert!(
-        !request_has_cipher(request) && !request_has_id(request, "rs_h1_owned"),
-        "strict={strict} side request still carries Claude ciphertext or rs_h1_owned"
+        request_has_cipher(request),
+        "strict={strict} source copy lost opaque data"
     );
 }
 
@@ -533,9 +520,12 @@ async fn btw_projects_request_locally_when_armed() {
                 let request = builds.first().expect("btw built a request");
                 assert_projected_side(request, strict);
                 assert!(result.is_ok(), "strict={strict} /btw: {result:?}");
-                assert_eq!(items_json(&stored(&fx.actor).await), items_json(&fx.history));
+                assert_eq!(
+                    items_json(&stored(&fx.actor).await),
+                    items_json(&fx.history)
+                );
                 assert_eq!(disk_bytes(&fx.path), fx.pre_disk);
-                assert!(fx.actor.pending_switch_projection.get());
+                assert!(fx.marker.exists());
             })
             .await;
     }
@@ -549,9 +539,8 @@ async fn title_refresh_projects_request_locally_when_armed() {
                 let mut fx = fixture(strict, false, true, Reply::Side, false).await;
                 set_side_build_capture(true);
                 let actor = Arc::clone(&fx.actor);
-                let conversation = fx.history.clone();
                 let title = drive(
-                    async move { actor.generate_refreshed_title(conversation).await },
+                    async move { actor.generate_refreshed_title().await },
                     &mut fx.hits,
                     &fx.actor,
                     &fx.history,
@@ -568,10 +557,16 @@ async fn title_refresh_projects_request_locally_when_armed() {
                 );
                 let request = builds.first().expect("title refresh built a request");
                 assert_projected_side(request, strict);
-                assert!(title.is_some(), "strict={strict} title refresh returned nothing");
-                assert_eq!(items_json(&stored(&fx.actor).await), items_json(&fx.history));
+                assert!(
+                    title.is_some(),
+                    "strict={strict} title refresh returned nothing"
+                );
+                assert_eq!(
+                    items_json(&stored(&fx.actor).await),
+                    items_json(&fx.history)
+                );
                 assert_eq!(disk_bytes(&fx.path), fx.pre_disk);
-                assert!(fx.actor.pending_switch_projection.get());
+                assert!(fx.marker.exists());
             })
             .await;
     }
@@ -598,9 +593,8 @@ async fn side_call_bytes_unchanged_when_not_armed() {
                 .await;
                 let builds = take_captured_side_builds();
                 set_side_build_capture(false);
-                if let Some(result) = assert_survived(strict, joined, "unarmed /btw") {
-                    assert!(result.is_ok(), "strict={strict} unarmed /btw: {result:?}");
-                }
+                joined.expect("unarmed /btw").expect("send succeeded");
+                assert!(fx.mock.seen.load(Ordering::SeqCst) > 0);
                 let request = builds.first().expect("unarmed btw built a request");
                 assert!(
                     request.items.len() > fx.history.len(),
@@ -613,7 +607,7 @@ async fn side_call_bytes_unchanged_when_not_armed() {
                 );
                 assert!(request_has_cipher(request));
                 assert!(request_has_id(request, "rs_h1_owned"));
-                assert!(!fx.actor.pending_switch_projection.get());
+                assert!(!fx.marker.exists());
             })
             .await;
     }
@@ -638,12 +632,8 @@ async fn local_compaction_request_unchanged_when_not_armed() {
                 .await;
                 let sent =
                     crate::session::helpers::session_compact::take_local_compact_requests_for_test();
-                if let Some(result) = assert_survived(strict, joined, "unarmed local compact") {
-                    assert!(
-                        result.is_ok(),
-                        "strict={strict} unarmed local compact: {result:?}"
-                    );
-                }
+                joined.expect("unarmed local compact").expect("send succeeded");
+                assert!(fx.mock.seen.load(Ordering::SeqCst) > 0);
                 let request = sent.first().expect("local compact sent a request");
                 let prepared = xai_chat_state::compaction_utils::prepare_conversation_for_verbatim_summarization(
                     fx.history.clone(),
@@ -686,9 +676,8 @@ async fn remote_v2_compaction_request_unchanged_when_not_armed() {
                 )
                 .await;
                 let sent = compaction::take_remote_v2_attempts_for_test();
-                if let Some(result) = assert_survived(strict, joined, "unarmed v2 compact") {
-                    assert!(result.is_ok(), "strict={strict} unarmed v2 compact: {result:?}");
-                }
+                joined.expect("unarmed v2 compact").expect("send succeeded");
+                assert!(fx.mock.seen.load(Ordering::SeqCst) > 0);
                 let request = sent.first().expect("v2 compact sent a request");
                 let golden: Vec<_> = fx
                     .history
@@ -714,7 +703,6 @@ async fn local_compaction_request_projected_when_armed() {
         tokio::task::LocalSet::new()
             .run_until(async move {
                 let mut fx = fixture(strict, false, true, Reply::Local, false).await;
-                super::reset_switch_projection_calls_for_test();
                 crate::session::helpers::session_compact::reset_local_compact_requests_for_test();
                 let actor = Arc::clone(&fx.actor);
                 let result = drive(
@@ -735,10 +723,9 @@ async fn local_compaction_request_projected_when_armed() {
                 );
                 let request = sent.first().expect("local compact sent a request");
                 assert!(
-                    !request_has_cipher(request),
-                    "strict={strict} local compact request kept Claude ciphertext"
+                    request_has_cipher(request),
+                    "strict={strict} local compact request must retain the source before wire projection"
                 );
-                assert_eq!(super::switch_projection_calls_for_test(), 0);
                 assert!(result.is_ok(), "strict={strict} local compact: {result:?}");
                 let installed = stored(&fx.actor).await;
                 assert!(
@@ -751,9 +738,9 @@ async fn local_compaction_request_projected_when_armed() {
                         .all(|item| !matches!(item, ConversationItem::Reasoning(_))),
                     "installed history still holds Reasoning"
                 );
-                assert!(fx.actor.pending_switch_projection.get());
+                assert!(fx.marker.exists());
                 let _ = next_send(&fx.actor).await;
-                assert!(!fx.actor.pending_switch_projection.get());
+                assert!(!fx.marker.exists());
             })
             .await;
     }
@@ -765,7 +752,6 @@ async fn remote_v2_compaction_request_projected_when_armed() {
         tokio::task::LocalSet::new()
             .run_until(async move {
                 let mut fx = fixture(strict, true, true, Reply::Remote, false).await;
-                super::reset_switch_projection_calls_for_test();
                 compaction::reset_remote_v2_attempts_for_test();
                 let actor = Arc::clone(&fx.actor);
                 let result = drive(
@@ -785,10 +771,9 @@ async fn remote_v2_compaction_request_projected_when_armed() {
                 );
                 let request = sent.first().expect("v2 compact sent a request");
                 assert!(
-                    !request_has_cipher(request),
-                    "strict={strict} v2 request kept Claude ciphertext"
+                    request_has_cipher(request),
+                    "strict={strict} v2 request must retain the source before wire projection"
                 );
-                assert_eq!(super::switch_projection_calls_for_test(), 0);
                 assert!(result.is_ok(), "strict={strict} v2 compact: {result:?}");
                 let installed = stored(&fx.actor).await;
                 let systems = fx
@@ -836,16 +821,16 @@ async fn remote_v2_compaction_request_projected_when_armed() {
                         .iter()
                         .all(|item| !matches!(item, ConversationItem::Reasoning(_)))
                 );
-                assert!(fx.actor.pending_switch_projection.get());
+                assert!(fx.marker.exists());
                 let _ = next_send(&fx.actor).await;
-                assert!(!fx.actor.pending_switch_projection.get());
+                assert!(!fx.marker.exists());
             })
             .await;
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn remote_v2_strip_once_survives_retry_when_armed() {
+async fn remote_v2_ambiguous_rejection_cannot_strip_or_retry() {
     for strict in [true, false] {
         tokio::task::LocalSet::new()
             .run_until(async move {
@@ -862,17 +847,16 @@ async fn remote_v2_strip_once_survives_retry_when_armed() {
                 )
                 .await;
                 let sent = compaction::take_remote_v2_attempts_for_test();
-                assert!(result.is_ok(), "strict={strict} s5b: {result:?}");
-                assert_eq!(sent.len(), 2, "strict={strict} s5b sent {} v2 requests", sent.len());
                 assert!(
-                    request_has_id(&sent[0], "rs_gpt_kept"),
-                    "strict={strict} attempt 1 dropped the target-owned reasoning the projection keeps"
+                    result.is_err(),
+                    "strict={strict} ambiguous rejection must fail closed"
                 );
-                assert!(
-                    no_reasoning(&sent[1]),
-                    "strict={strict} retry brought Reasoning back after strip-once"
+                assert_eq!(sent.len(), 1);
+                assert_eq!(
+                    items_json(&stored(&fx.actor).await),
+                    items_json(&fx.history)
                 );
-                assert!(!request_has_id(&sent[1], "rs_gpt_kept"));
+                assert_eq!(disk_bytes(&fx.path), fx.pre_disk);
             })
             .await;
     }
@@ -885,7 +869,6 @@ async fn compaction_failure_leaves_store_raw_and_marker_armed() {
             tokio::task::LocalSet::new()
                 .run_until(async move {
                     let mut fx = fixture(strict, codex, true, Reply::Plain400, false).await;
-                    super::reset_switch_projection_calls_for_test();
                     let actor = Arc::clone(&fx.actor);
                     let result = drive(
                         async move { actor.run_compact().await },
@@ -896,16 +879,21 @@ async fn compaction_failure_leaves_store_raw_and_marker_armed() {
                         &fx.pre_disk,
                     )
                     .await;
-                    assert!(result.is_err(), "strict={strict} codex={codex} compact should fail");
-                    assert_eq!(items_json(&stored(&fx.actor).await), items_json(&fx.history));
+                    assert!(
+                        result.is_err(),
+                        "strict={strict} codex={codex} compact should fail"
+                    );
+                    assert_eq!(
+                        items_json(&stored(&fx.actor).await),
+                        items_json(&fx.history)
+                    );
                     assert_eq!(disk_bytes(&fx.path), fx.pre_disk);
-                    assert_eq!(super::switch_projection_calls_for_test(), 0);
-                    assert!(fx.actor.pending_switch_projection.get());
+                    assert!(fx.marker.exists());
                     assert!(has_ciphertext(&stored(&fx.actor).await, CLAUDE_CIPHER));
                     let request = next_send(&fx.actor).await;
-                    assert!(!has_ciphertext(&request.items, CLAUDE_CIPHER));
-                    assert!(!has_ciphertext(&stored(&fx.actor).await, CLAUDE_CIPHER));
-                    assert!(!fx.actor.pending_switch_projection.get());
+                    assert!(has_ciphertext(&request.items, CLAUDE_CIPHER));
+                    assert!(has_ciphertext(&stored(&fx.actor).await, CLAUDE_CIPHER));
+                    assert!(!fx.marker.exists());
                 })
                 .await;
         }
@@ -913,19 +901,18 @@ async fn compaction_failure_leaves_store_raw_and_marker_armed() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn hook_after_failed_consume() {
+async fn side_call_after_marker_consumption_still_projects_for_target() {
     for strict in [true, false] {
         tokio::task::LocalSet::new()
             .run_until(async move {
-                let _stub = super::OutcomeStubGuard;
                 let mut fx = fixture(strict, false, true, Reply::Side, false).await;
-                super::stub_next_chat_state_switch_outcome(
-                    xai_chat_state::StripOutcome::ActorUnavailable,
+                assert!(fx.marker.exists());
+                let _ = next_send(&fx.actor).await;
+                assert!(!fx.marker.exists());
+                assert_eq!(
+                    items_json(&stored(&fx.actor).await),
+                    items_json(&fx.history)
                 );
-                let leaked = next_send(&fx.actor).await;
-                assert!(has_ciphertext(&leaked.items, CLAUDE_CIPHER));
-                assert!(fx.actor.pending_switch_projection.get());
-                assert_eq!(items_json(&stored(&fx.actor).await), items_json(&fx.history));
                 set_side_build_capture(true);
                 let actor = Arc::clone(&fx.actor);
                 let result = drive(
@@ -941,15 +928,17 @@ async fn hook_after_failed_consume() {
                 set_side_build_capture(false);
                 assert!(
                     fx.mock.rejects.load(Ordering::SeqCst) == 0,
-                    "strict={strict} /btw after ActorUnavailable saw invalid_encrypted_content"
+                    "strict={strict} /btw after marker consumption saw invalid_encrypted_content"
                 );
                 let request = builds.first().expect("btw built a request");
                 assert_projected_side(request, strict);
                 assert!(result.is_ok(), "strict={strict} s8 /btw: {result:?}");
-                assert!(fx.actor.pending_switch_projection.get());
-                assert_eq!(items_json(&stored(&fx.actor).await), items_json(&fx.history));
+                assert!(!fx.marker.exists());
+                assert_eq!(
+                    items_json(&stored(&fx.actor).await),
+                    items_json(&fx.history)
+                );
             })
             .await;
     }
 }
-

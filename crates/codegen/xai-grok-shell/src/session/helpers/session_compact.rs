@@ -1,15 +1,17 @@
 use std::path::{Component, Path};
 
 use crate::sampling::{
-    ApiBackend, ChatCompletionRequest, ChatRequestMessage, Client as OaiCompatClient,
-    ConversationRequest, ConversationToolChoice, HostedTool, SamplingError, ToolChoice,
-    ToolDefinition, ToolSpec, conversation_to_chat_messages,
+    Client as OaiCompatClient, ConversationRequest, ConversationToolChoice, HostedTool,
+    SamplingError, ToolSpec,
 };
 use agent_client_protocol as acp;
-use async_openai::types::responses::ResponseStreamEvent;
-use futures_util::StreamExt;
 use reqwest::StatusCode;
-use xai_grok_sampler::{ResponsesStreamItem, SamplerConfig as SamplingConfig};
+#[cfg(test)]
+use xai_grok_sampler::{ApiBackend, ResponsesStreamItem};
+use xai_grok_sampling_types::{
+    ConversationItem, ConversationResponse, HistoryProjector, PrefixPurpose, SamplingConfig,
+    StopReason,
+};
 
 // Re-export compaction utilities from xai-chat-state so existing callers that import from this module continue to work
 pub use xai_chat_state::compaction_utils::{
@@ -23,11 +25,50 @@ pub(crate) struct CompactionToolSurface {
     pub tools: Vec<ToolSpec>,
     pub hosted_tools: Vec<HostedTool>,
     pub search_admission: Option<xai_grok_sampling_types::SearchAdmission>,
-    pub tool_search: xai_grok_sampling_types::ToolSearchMode,
-    /// Copied from the same binding that selected `tools`. Not re-derived.
-    pub responses_dialect: Option<xai_grok_sampling_types::ResponsesReplayDialect>,
+    pub thinking_cut_after_item: Option<usize>,
+    pub native_eligible_inputs: Option<
+        std::sync::Arc<
+            xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
+        >,
+    >,
 }
 
+impl CompactionToolSurface {
+    pub(crate) fn compile(
+        self,
+        config: &SamplingConfig,
+        items: Vec<ConversationItem>,
+        session_id: &acp::SessionId,
+        choice: Option<ConversationToolChoice>,
+    ) -> ConversationRequest {
+        let has_tools = !self.tools.is_empty()
+            || !self.hosted_tools.is_empty()
+            || config
+                .server_tools
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty());
+        HistoryProjector::compile_prefix(
+            config,
+            ConversationRequest {
+                items,
+                tools: self.tools,
+                hosted_tools: self.hosted_tools,
+                search_admission: self.search_admission,
+                native_eligible_inputs: self.native_eligible_inputs,
+                thinking_cut_after_item: self.thinking_cut_after_item,
+                tool_choice: choice.filter(|_| has_tools),
+                x_grok_conv_id: Some(session_id.to_string()),
+                x_grok_session_id: Some(session_id.to_string()),
+                x_grok_req_id: Some(format!("xai-compact-{}", uuid::Uuid::new_v4())),
+                x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
+                ..Default::default()
+            },
+            PrefixPurpose::Compact,
+        )
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn send_compact_responses_request(
     client: &OaiCompatClient,
     request: ConversationRequest,
@@ -53,6 +94,7 @@ pub(crate) async fn send_compact_responses_request(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn send_compact_messages_request(
     client: &OaiCompatClient,
     request: ConversationRequest,
@@ -94,6 +136,8 @@ your response.
 /// The caller can short-circuit retries without re-parsing free-form error strings.
 #[derive(Debug)]
 pub(crate) enum CompactFailure {
+    /// Policy evidence wins over partial text, empty output, tool calls and truncation.
+    Refusal,
     /// Retrying the same payload will hit the same failure.
     /// The retry loop in `run_compact_inner` should bail without sleeping or re-issuing.
     Deterministic(acp::Error),
@@ -103,15 +147,7 @@ pub(crate) enum CompactFailure {
     /// Failure may resolve on retry. The caller follows its existing
     /// N-attempt + backoff loop.
     Transient(acp::Error),
-    /// The upstream rejected provider-boundary state carried in the request
-    /// (a model-bound 400/401/503 per
-    /// [`SamplingError::is_model_bound_history_error`]). Re-sending the same
-    /// payload cannot fix it, but the compact retry loop can strip the
-    /// model-bound items ONCE (pair-atomic, XW-ORPHAN-1 semantics) and
-    /// re-issue — the same arm the ordinary turn path takes
-    /// (`RetryWithModelBoundStateStrip`). A second model-bound failure after
-    /// the strip reports-and-stops: never replay a byte-identical failing
-    /// request (COMPACT-BOUNDARM-1, apex-ayl.82 — the compact-400 storm).
+    /// A model-bound rejection with no further safe request-local correction.
     ModelBound(acp::Error),
     /// User/stop cancelled the in-flight compact. Do not retry or suppress AUTO.
     Cancelled,
@@ -176,6 +212,24 @@ pub fn compact_error_kind(err: &acp::Error) -> Option<CompactErrorKind> {
 }
 
 impl CompactFailure {
+    pub(crate) fn into_acp_error(self) -> acp::Error {
+        match self {
+            Self::Refusal => Self::refusal_error(),
+            Self::Cancelled => Self::cancelled_error(),
+            Self::Deterministic(err)
+            | Self::ModelBound(err)
+            | Self::Overflow(err)
+            | Self::Transient(err) => err,
+        }
+    }
+
+    pub(crate) fn refusal_error() -> acp::Error {
+        crate::sampling::error::local_error(
+            "compact_refused",
+            "The provider declined the compaction request.",
+        )
+    }
+
     pub(crate) fn cancelled_error() -> acp::Error {
         acp::Error::internal_error().data(compact_error_data(
             CompactErrorKind::Cancelled,
@@ -232,13 +286,23 @@ pub(crate) async fn retain_session_asset_files(
 /// Local pre-HTTP size-family cap violations (N1 message count, N2 encoded-body size, REQVALID-1 47a-fix) classify the same way: shrinking the compaction input shrinks the offending request.
 /// Re-issuing the same request cannot change the outcome: auth state, config, payload shape, and stuck-model conditions all persist.
 fn classify_sampling_error(err: SamplingError) -> CompactFailure {
+    if err.is_policy_refusal() {
+        return CompactFailure::Refusal;
+    }
     let acp_err = acp::Error::internal_error().data(format!("{COMPACT_FAILED_PREFIX}{err}"));
     // Size beats the generic 4xx rule so the input ladder sees it; 413 matches by status because proxies send it with generic body text.
     // Deliberately not laddering on `is_likely_body_rejected()`: the same signal fires on real network resets.
     // Local pre-HTTP SIZE-FAMILY cap violations (N1 message count, N2 encoded-body cap — REQVALID-1 47a-fix R-2) are the same class:
     // shrinking the compaction input shrinks the offending request, so they engage the ladder. The other RequestValidation
     // variants stay deterministic: shrinking other items cannot shrink the offending item.
-    if err.is_payload_too_large()
+    let status = match &err {
+        SamplingError::Api { status, .. } => Some(*status),
+        SamplingError::StreamError {
+            code: Some(code), ..
+        } => StatusCode::from_bytes(code.as_str().as_bytes()).ok(),
+        _ => None,
+    };
+    if status == Some(StatusCode::PAYLOAD_TOO_LARGE)
         || err.is_context_length_error()
         || matches!(
             &err,
@@ -256,100 +320,21 @@ fn classify_sampling_error(err: SamplingError) -> CompactFailure {
     {
         return CompactFailure::Overflow(acp_err);
     }
-    // COMPACT-BOUNDARM-1 (apex-ayl.82): a model-bound rejection (encrypted
-    // continuation content, a strict-schema item shape, the proxy's
-    // unsupported-`compaction_trigger`-item 400, the 401 tags-config arm)
-    // is deterministic for the SAME payload — the generic arm below would
-    // call it `Deterministic` and the loop would bail after ONE unstripped
-    // attempt — but the strip-once-retry arm can change the payload: the
-    // ordinary turn path routes the same error to
-    // `RetryWithModelBoundStateStrip`, and the compact loop now does the
-    // same, bounded to one strip per run (a second model-bound failure
-    // reports-and-stops — never a byte-identical replay, the compact-400
-    // storm class).
+    // The collector already tried any uniquely identified replay correction.
     if err.is_model_bound_history_error() {
         return CompactFailure::ModelBound(acp_err);
     }
-    // Deterministic in-stream text (opaque proxy failures / over-capacity):
-    // `Transient` would be retried by the sampler's retry loop AND the
-    // compaction engine, turning one upstream failure into a retry storm
-    // (C3: 3 attempts, all transient)
-    if err.is_deterministic_in_stream_error() {
-        return CompactFailure::Deterministic(acp_err);
-    }
-    let deterministic = match &err {
-        SamplingError::Auth { .. }
-        | SamplingError::InvalidConfiguration(_)
-        | SamplingError::MtlsConfiguration(_)
-        | SamplingError::Serialization(_)
-        | SamplingError::IdleTimeout { .. }
-        // Local pre-HTTP cap violation: deterministic — re-sending cannot fix it.
-        // Unsupported stop control (pause_turn): deterministic typed terminal — re-sending
-        // the same payload cannot change the control the model requested.
-        | SamplingError::RequestValidation(_)
-        | SamplingError::UnsupportedStopControl { .. }
-        | SamplingError::IncompleteTurn { .. } => true,
-        SamplingError::Api { status, .. } => {
-            status.is_client_error()
-                && *status != StatusCode::REQUEST_TIMEOUT
-                && *status != StatusCode::TOO_MANY_REQUESTS
-        }
-        SamplingError::MaxTokensTruncation => true,
-        // Loops are stochastic at sampling temperature; a retry may differ.
-        SamplingError::Http(_)
-        | SamplingError::EventStreamError(_)
-        | SamplingError::StreamError { .. }
-        | SamplingError::EmptyResponse { .. }
-        | SamplingError::DoomLoopDetected { .. } => false,
-    };
-    if deterministic {
-        CompactFailure::Deterministic(acp_err)
-    } else {
+    // Direct compact calls have no outer sampler retry. Explicit timeouts
+    // and throttling are transient within the compact budget unless vetoed.
+    let transient_status = matches!(
+        status,
+        Some(StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS)
+    ) && !err.is_retry_vetoed();
+    if transient_status || err.is_retryable() || matches!(err, SamplingError::IdleTimeout { .. }) {
         CompactFailure::Transient(acp_err)
+    } else {
+        CompactFailure::Deterministic(acp_err)
     }
-}
-
-/// Classify a provider-style stream error event (`ResponseError` / `ResponseFailed.error`) for the compaction retry loop.
-/// `code` is the structured `code` field on the event (typically a numeric HTTP status as a string, or an error-type string like `"invalid_request_error"`).
-/// `message` is the human-readable detail.
-fn classify_response_event_error(code: Option<&str>, message: &str) -> CompactFailure {
-    let acp_err = acp::Error::internal_error().data(match code {
-        Some(c) => format!("{COMPACT_FAILED_PREFIX}{c}: {message}"),
-        None => format!("{COMPACT_FAILED_PREFIX}{message}"),
-    });
-
-    // Size intentionally outranks the `invalid_request_error` marker below: real overflows wear that marker WITH size text, so letting the marker veto the text would strand them off the ladder.
-    // Residual echo risk is accepted — sticky Size is recoverable via manual /compact or rewind.
-    if code.is_some_and(xai_grok_sampling_types::is_size_overflow_error_code)
-        || is_context_length_error(message)
-    {
-        return CompactFailure::Overflow(acp_err);
-    }
-
-    if matches!(code, Some("invalid_request_error")) || message.contains("invalid_request_error") {
-        return CompactFailure::Deterministic(acp_err);
-    }
-
-    if let Some(status_code) = code.and_then(|c| c.parse::<u16>().ok())
-        && (400..500).contains(&status_code)
-        && status_code != 408
-        && status_code != 429
-    {
-        return CompactFailure::Deterministic(acp_err);
-    }
-
-    // Residual opaque in-stream text with no structured code to key on: the same
-    // deterministic class as `SamplingError::StreamError` above. 408/429 are
-    // excluded above and stay excluded here — a rate-limit or timeout status
-    // says "try again later" regardless of the text.
-    let excluded_status = code
-        .and_then(|c| c.parse::<u16>().ok())
-        .is_some_and(|s| s == 408 || s == 429);
-    if !excluded_status && xai_grok_sampling_types::is_deterministic_in_stream_message(message) {
-        return CompactFailure::Deterministic(acp_err);
-    }
-
-    CompactFailure::Transient(acp_err)
 }
 
 /// Build the bare summarization prompt text without appending it to history.
@@ -443,95 +428,7 @@ pub(crate) enum CompactionOutcome {
     Degenerate,
     Failed,
 }
-/// O(1) streaming-latency accumulator: time-to-first-token, total stream span, delta count, and worst inter-token gap.
-/// Everything is computed online so we never buffer per-token timestamps.
-/// Fleet percentiles are computed at query time in log analytics.
-struct StreamTiming {
-    start: std::time::Instant,
-    first: Option<std::time::Instant>,
-    last: Option<std::time::Instant>,
-    count: u64,
-    max_gap_ms: u64,
-}
-
-impl StreamTiming {
-    fn new() -> Self {
-        Self {
-            start: std::time::Instant::now(),
-            first: None,
-            last: None,
-            count: 0,
-            max_gap_ms: 0,
-        }
-    }
-
-    fn record_delta(&mut self) {
-        let now = std::time::Instant::now();
-        if self.first.is_none() {
-            self.first = Some(now);
-        }
-        if let Some(prev) = self.last {
-            self.max_gap_ms = self
-                .max_gap_ms
-                .max(now.duration_since(prev).as_millis() as u64);
-        }
-        self.last = Some(now);
-        self.count += 1;
-    }
-
-    fn ttft_ms(&self) -> Option<u64> {
-        self.first
-            .map(|f| f.duration_since(self.start).as_millis() as u64)
-    }
-
-    fn stream_ms(&self) -> Option<u64> {
-        match (self.first, self.last) {
-            (Some(f), Some(l)) => Some(l.duration_since(f).as_millis() as u64),
-            _ => None,
-        }
-    }
-
-    /// Worst inter-token gap; `None` until there are at least two deltas.
-    fn itl_max_ms(&self) -> Option<u64> {
-        if self.count >= 2 {
-            Some(self.max_gap_ms)
-        } else {
-            None
-        }
-    }
-
-    /// Wall-clock seconds since the stream started; drives the compaction wall-clock budget (the backstop against runaway reasoning).
-    fn elapsed_secs(&self) -> u64 {
-        self.start.elapsed().as_secs()
-    }
-}
-
-enum StreamStep<T> {
-    Item(T),
-    Ended,
-    IdleTimeout,
-}
-
-async fn next_stream_step<S, T>(
-    stream: &mut S,
-    idle_timeout: std::time::Duration,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<StreamStep<T>, CompactFailure>
-where
-    S: futures_util::Stream<Item = T> + Unpin,
-{
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(CompactFailure::Cancelled),
-        step = tokio::time::timeout(idle_timeout, stream.next()) => Ok(match step {
-            Ok(Some(item)) => StreamStep::Item(item),
-            Ok(None) => StreamStep::Ended,
-            Err(_) => StreamStep::IdleTimeout,
-        }),
-    }
-}
-
-/// Abort `fut` if stop wins while the compact HTTP stream is still opening.
+/// Cancellation covers opening the HTTP request and reading the entire stream.
 async fn await_unless_cancelled<F, T>(
     cancel: &tokio_util::sync::CancellationToken,
     fut: F,
@@ -550,42 +447,8 @@ where
 #[path = "session_compact_compact_cancel_await_tests.rs"]
 mod compact_cancel_await_tests;
 
-/// `chat_history` must already include the summarization prompt as its final user message.
-/// The split lets callers persist the exact request payload before issuing it.
-/// Omitting them would shift the entire prefix and force a full prefill on the summarizer call.
-/// The session's reasoning effort is sent for the same reason: effort changes the prompt ahead of the history.
-/// Local Responses compaction request. Dialect is the surface's copy of the
-/// binding that selected `tools`, not a fresh read of the sampler family.
-pub(crate) fn responses_compaction_conversation_request(
-    chat_history: Vec<crate::sampling::ConversationItem>,
-    tools: Vec<ToolSpec>,
-    hosted_tools: Vec<HostedTool>,
-    search_admission: Option<xai_grok_sampling_types::SearchAdmission>,
-    tool_search: xai_grok_sampling_types::ToolSearchMode,
-    responses_dialect: Option<xai_grok_sampling_types::ResponsesReplayDialect>,
-    conversation_tool_choice: ConversationToolChoice,
-    sampling_config: &SamplingConfig,
-    session_id: &acp::SessionId,
-) -> ConversationRequest {
-    ConversationRequest {
-        items: chat_history,
-        tool_choice: (!tools.is_empty()).then_some(conversation_tool_choice),
-        tools,
-        hosted_tools,
-        search_admission,
-        tool_search,
-        responses_dialect,
-        model: Some(sampling_config.model.to_owned()),
-        temperature: Some(1.0),
-        reasoning_effort: sampling_config.reasoning_effort,
-        x_grok_conv_id: Some(session_id.to_string()),
-        x_grok_req_id: Some(format!("xai-compact-{}", uuid::Uuid::new_v4())),
-        x_grok_session_id: Some(session_id.to_string()),
-        x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
-        ..Default::default()
-    }
-}
-
+/// Send the same compiled conversation through the normal five-wire collector.
+/// It owns terminal event validation, including refusal, incomplete and EOF.
 pub(crate) async fn generate_session_compact(
     chat_history: impl Into<
         crate::session::helpers::prepared_compaction_history::CompactionHistoryInput,
@@ -599,7 +462,6 @@ pub(crate) async fn generate_session_compact(
     wall_clock_budget_secs: u64,
     tool_choice: crate::util::config::CompactionToolChoice,
     cancel: &tokio_util::sync::CancellationToken,
-    pending_switch: Option<&crate::session::acp_session::SwitchTarget>,
 ) -> Result<CompactOutput, CompactFailure> {
     if cancel.is_cancelled() {
         return Err(CompactFailure::Cancelled);
@@ -618,617 +480,109 @@ pub(crate) async fn generate_session_compact(
             "Applied image budget to compaction request"
         );
     }
-    let chat_history = prepared_history.items;
-    let CompactionToolSurface {
-        tools,
-        hosted_tools,
-        search_admission,
-        tool_search,
-        responses_dialect,
-    } = tool_surface;
-    let num_messages = chat_history.len();
-    let wire_tool_choice = match tool_choice {
-        crate::util::config::CompactionToolChoice::Auto => ToolChoice::auto(),
-        crate::util::config::CompactionToolChoice::None => ToolChoice::none(),
-    };
-    let conversation_tool_choice = match tool_choice {
+    let choice = match tool_choice {
         crate::util::config::CompactionToolChoice::Auto => ConversationToolChoice::Auto,
         crate::util::config::CompactionToolChoice::None => ConversationToolChoice::None,
     };
-
-    let output = match sampling_config.api_backend {
-        ApiBackend::ChatCompletions => {
-            // Fold `Reasoning` siblings into the following assistant via `conversation_to_chat_messages`.
-            let chat_messages: Vec<ChatRequestMessage> =
-                conversation_to_chat_messages(chat_history);
-            let mut message =
-                ChatCompletionRequest::new(sampling_config.model.to_owned(), chat_messages)
-                    .with_temperature(1.0);
-            message.reasoning_effort = sampling_config.reasoning_effort;
-            // Prefix-cache alignment (see doc comment)
-            // `tool_choice` is set only when tools are present; Chat Completions rejects it otherwise
-            if !tools.is_empty() {
-                message = message
-                    .with_tools(
-                        tools
-                            .into_iter()
-                            .map(|t| ToolDefinition::function(t.name, t.description, t.parameters))
-                            .collect(),
-                    )
-                    .with_tool_choice(wire_tool_choice);
-            }
-
-            let sid = session_id.to_string();
-            message.x_grok_conv_id = Some(sid.clone());
-            message.x_grok_req_id = Some(format!("xai-compact-{}", uuid::Uuid::new_v4()));
-            message.x_grok_session_id = Some(sid);
-            message.x_grok_agent_id = Some(xai_grok_telemetry::id::agent_id());
-
-            tracing::info!(
-                compact_model = %sampling_config.model,
-                num_messages = num_messages,
-                "Sending compact request (streaming)"
-            );
-            let stream_result =
-                await_unless_cancelled(cancel, client.chat_completion_stream(message)).await?;
-
-            let mut stream = match stream_result {
-                Ok((s, _metadata)) => s,
-                Err(e) => return Err(classify_sampling_error(e)),
-            };
-            // Collect the streamed response
-            let mut timing = StreamTiming::new();
-            let mut truncated = false;
-            let mut stop_reason: Option<String> = None;
-            let mut content = String::new();
-            let mut last_progress_at = std::time::Instant::now();
-            loop {
-                let idle_remaining = idle_timeout.saturating_sub(last_progress_at.elapsed());
-                let chunk_result = match next_stream_step(&mut stream, idle_remaining, cancel)
-                    .await?
-                {
-                    StreamStep::Item(item) => item,
-                    StreamStep::Ended => break,
-                    StreamStep::IdleTimeout => {
-                        return Err(CompactFailure::Transient(
-                            acp::Error::internal_error().data(format!(
-                                "{COMPACT_FAILED_PREFIX}stream idle timeout after {idle_timeout:?} ({} chars received)",
-                                content.chars().count()
-                            )),
-                        ));
-                    }
-                };
-                // Wall-clock backstop (0 disables it): cut a runaway, including a reasoning spiral that token limits miss, and let it retry
-                if wall_clock_budget_secs > 0 && timing.elapsed_secs() >= wall_clock_budget_secs {
-                    return Err(CompactFailure::Transient(
-                        acp::Error::internal_error().data(format!(
-                            "{COMPACT_FAILED_PREFIX}exceeded wall-clock budget {wall_clock_budget_secs}s (runaway generation)"
-                        )),
-                    ));
-                }
-                match chunk_result {
-                    Ok(chunk) => {
-                        if let Some(choice) = chunk.choices.first() {
-                            let delta = &choice.delta;
-                            if choice.finish_reason.is_some()
-                                || delta.content.as_deref().is_some_and(|s| !s.is_empty())
-                                || delta
-                                    .reasoning_content
-                                    .as_deref()
-                                    .is_some_and(|s| !s.is_empty())
-                                || !delta.tool_calls.is_empty()
-                            {
-                                last_progress_at = std::time::Instant::now();
-                            }
-                            if let Some(delta_content) = &choice.delta.content {
-                                timing.record_delta();
-                                content.push_str(delta_content);
-                            }
-                            if let Some(fr) = choice.finish_reason {
-                                let sr = xai_grok_sampling_types::StopReason::from(fr);
-                                truncated =
-                                    matches!(sr, xai_grok_sampling_types::StopReason::Length);
-                                stop_reason = Some(sr.as_ref().to_string());
-                            }
-                        }
-                    }
-                    Err(e) => return Err(classify_sampling_error(e)),
-                }
-            }
-            CompactOutput {
-                content,
-                stop_reason,
-                truncated,
-                ttft_ms: timing.ttft_ms(),
-                stream_ms: timing.stream_ms(),
-                delta_count: timing.count,
-                itl_max_ms: timing.itl_max_ms(),
-            }
-        }
-        ApiBackend::Responses => {
-            // Send `ConversationItem`s directly; this preserves encrypted reasoning.
-            // Request-local projection of an armed switch. The attempt's own input
-            // is the source, so a later strip-once retry has no Reasoning left to project.
-            let items = match pending_switch {
-                Some(target) => {
-                    crate::session::acp_session::project_request_items(chat_history, target)
-                }
-                None => chat_history,
-            };
-            let request = responses_compaction_conversation_request(
-                items,
-                tools,
-                hosted_tools,
-                search_admission,
-                tool_search,
-                responses_dialect,
-                conversation_tool_choice,
-                sampling_config,
-                &session_id,
-            );
+    let mut request = tool_surface.compile(
+        sampling_config,
+        prepared_history.items,
+        &session_id,
+        Some(choice),
+    );
+    let result = await_unless_cancelled(cancel, async {
+        let send = async {
             #[cfg(test)]
             record_local_compact_request(&request);
-            let stream_result = send_compact_responses_request(&client, request, cancel).await?;
-            let mut stream = match stream_result {
-                Ok((s, _metadata, _doom_loop)) => s,
-                Err(e) => return Err(classify_sampling_error(e)),
-            };
-            let mut timing = StreamTiming::new();
-            let mut truncated = false;
-            let mut stop_reason: Option<String> = None;
-            let mut content = String::new();
-            let mut last_progress_at = std::time::Instant::now();
-            loop {
-                let idle_remaining = idle_timeout.saturating_sub(last_progress_at.elapsed());
-                let chunk_result = match next_stream_step(&mut stream, idle_remaining, cancel)
-                    .await?
-                {
-                    StreamStep::Item(item) => item,
-                    StreamStep::Ended => break,
-                    StreamStep::IdleTimeout => {
-                        return Err(CompactFailure::Transient(
-                            acp::Error::internal_error().data(format!(
-                                "{COMPACT_FAILED_PREFIX}stream idle timeout after {idle_timeout:?} ({} chars received)",
-                                content.chars().count()
-                            )),
-                        ));
-                    }
-                };
-                // Wall-clock backstop (0 disables it): cut a runaway, including a reasoning spiral that token limits miss, and let it retry
-                if wall_clock_budget_secs > 0 && timing.elapsed_secs() >= wall_clock_budget_secs {
-                    return Err(CompactFailure::Transient(
-                        acp::Error::internal_error().data(format!(
-                            "{COMPACT_FAILED_PREFIX}exceeded wall-clock budget {wall_clock_budget_secs}s (runaway generation)"
-                        )),
-                    ));
-                }
-                match chunk_result {
-                    Ok(ResponsesStreamItem::Heartbeat) => {
-                        last_progress_at = std::time::Instant::now();
-                    }
-                    Ok(ResponsesStreamItem::Event(chunk)) => {
-                        if !matches!(
-                            &chunk,
-                            ResponseStreamEvent::ResponseCreated(_)
-                                | ResponseStreamEvent::ResponseInProgress(_)
-                                | ResponseStreamEvent::ResponseQueued(_)
-                        ) {
-                            last_progress_at = std::time::Instant::now();
-                        }
-                        match &chunk {
-                            ResponseStreamEvent::ResponseOutputTextDelta(text_delta_event) => {
-                                timing.record_delta();
-                                content.push_str(&text_delta_event.delta);
-                            }
-                            ResponseStreamEvent::ResponseFailed(failed_event) => {
-                                let event_error = failed_event.response.error.as_ref();
-                                // async-openai 0.42.1 types the error code as `ResponseErrorCode`
-                                // (the fork carried a bare string); its serialized form is the
-                                // wire spelling the classifier expects.
-                                let code = event_error.and_then(|e| {
-                                    serde_json::to_value(&e.code)
-                                        .ok()
-                                        .and_then(|v| v.as_str().map(str::to_owned))
-                                });
-                                let message = event_error
-                                    .map(|e| e.message.as_str())
-                                    .unwrap_or("unknown error");
-                                tracing::warn!(
-                                    code = code.as_deref().unwrap_or("none"),
-                                    message = %message,
-                                    status = ?failed_event.response.status,
-                                    "compact: response.failed event"
-                                );
-                                return Err(classify_response_event_error(
-                                    code.as_deref(),
-                                    message,
-                                ));
-                            }
-                            ResponseStreamEvent::ResponseError(error_event) => {
-                                let code = error_event.code.as_deref();
-                                tracing::warn!(
-                                    code = code.unwrap_or("none"),
-                                    message = %error_event.message,
-                                    "compact: stream error event"
-                                );
-                                return Err(classify_response_event_error(
-                                    code,
-                                    &error_event.message,
-                                ));
-                            }
-                            ResponseStreamEvent::ResponseIncomplete(incomplete_event) => {
-                                let reason = incomplete_event
-                                    .response
-                                    .incomplete_details
-                                    .as_ref()
-                                    .map(|d| d.reason.clone())
-                                    .unwrap_or_else(|| "unknown".to_string());
-                                tracing::warn!(
-                                    reason = %reason,
-                                    "compact: response.incomplete event"
-                                );
-                                stop_reason = Some(reason);
-                                truncated = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    Err(e) => return Err(classify_sampling_error(e)),
-                }
+            let result = client
+                .conversation_collect_with_metrics(request.clone(), idle_timeout)
+                .await;
+            if let Err(error) = &result
+                && !error.is_policy_refusal()
+                && client.retry_replay(&mut request, error)
+            {
+                request.x_grok_req_id = Some(format!("xai-compact-{}", uuid::Uuid::new_v4()));
+                #[cfg(test)]
+                record_local_compact_request(&request);
+                return client
+                    .conversation_collect_with_metrics(request, idle_timeout)
+                    .await;
             }
-            CompactOutput {
-                content,
-                // No incomplete event on a normal completion: treat as a clean stop.
-                stop_reason: stop_reason.or_else(|| Some("stop".to_string())),
-                truncated,
-                ttft_ms: timing.ttft_ms(),
-                stream_ms: timing.stream_ms(),
-                delta_count: timing.count,
-                itl_max_ms: timing.itl_max_ms(),
-            }
+            result
+        };
+        if wall_clock_budget_secs == 0 {
+            return Ok(send.await);
         }
-        ApiBackend::Messages => {
-            // Messages API uses similar streaming to Responses.
-            let request = ConversationRequest {
-                items: chat_history,
-                // Prefix-cache alignment (see doc comment).
-                tools,
-                hosted_tools,
-                search_admission,
-                tool_search,
-                tool_search_variants: sampling_config.tool_search_variants.clone(),
-                model: Some(sampling_config.model.to_owned()),
-                temperature: (!xai_grok_sampling_types::request_validation::thinking_active(
-                    xai_grok_sampling_types::messages_thinking_config(
-                        &sampling_config.model,
-                        sampling_config.reasoning_effort,
-                    )
-                    .as_ref(),
-                ))
-                .then_some(1.0),
-                reasoning_effort: sampling_config.reasoning_effort,
-                x_grok_conv_id: Some(session_id.to_string()),
-                x_grok_req_id: Some(format!("xai-compact-{}", uuid::Uuid::new_v4())),
-                x_grok_session_id: Some(session_id.to_string()),
-                x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
-                ..Default::default()
-            };
-            let (mut stream, _metadata) =
-                send_compact_messages_request(&client, request, cancel).await?;
-            // Collect the streamed response (Messages API event types)
-            let mut timing = StreamTiming::new();
-            let mut truncated = false;
-            let mut stop_reason: Option<String> = None;
-            let mut content = String::new();
-            let mut last_progress_at = std::time::Instant::now();
-            loop {
-                let idle_remaining = idle_timeout.saturating_sub(last_progress_at.elapsed());
-                let chunk_result = match next_stream_step(&mut stream, idle_remaining, cancel)
-                    .await?
-                {
-                    StreamStep::Item(item) => item,
-                    StreamStep::Ended => break,
-                    StreamStep::IdleTimeout => {
-                        return Err(CompactFailure::Transient(
-                            acp::Error::internal_error().data(format!(
-                                "{COMPACT_FAILED_PREFIX}stream idle timeout after {idle_timeout:?} ({} chars received)",
-                                content.chars().count()
-                            )),
-                        ));
-                    }
-                };
-                // Wall-clock backstop (0 disables it): cut a runaway, including a reasoning spiral that token limits miss, and let it retry
-                if wall_clock_budget_secs > 0 && timing.elapsed_secs() >= wall_clock_budget_secs {
-                    return Err(CompactFailure::Transient(
-                        acp::Error::internal_error().data(format!(
-                            "{COMPACT_FAILED_PREFIX}exceeded wall-clock budget {wall_clock_budget_secs}s (runaway generation)"
-                        )),
-                    ));
-                }
-                match chunk_result {
-                    Ok(event) => {
-                        if !matches!(
-                            &event,
-                            xai_grok_sampling_types::messages::MessageStreamEvent::Ping
-                        ) {
-                            last_progress_at = std::time::Instant::now();
-                        }
-                        match event {
-                        xai_grok_sampling_types::messages::MessageStreamEvent::ContentBlockDelta {
-                            delta: xai_grok_sampling_types::messages::StreamDelta::TextDelta { text },
-                            ..
-                        } => {
-                            timing.record_delta();
-                            content.push_str(&text);
-                        }
-                        xai_grok_sampling_types::messages::MessageStreamEvent::MessageDelta { delta, .. } => {
-                            if let Some(sr) = delta.stop_reason.as_ref() {
-                                truncated = matches!(
-                                    sr,
-                                    xai_grok_sampling_types::messages::StopReason::MaxTokens
-                                        | xai_grok_sampling_types::messages::StopReason::ModelContextWindowExceeded
-                                );
-                                stop_reason = Some(sr.wire_str());
-                            }
-                        }
-                        _ => {}
-                        }
-                    }
-                    Err(e) => return Err(classify_sampling_error(e)),
-                }
-            }
-            CompactOutput {
-                content,
-                stop_reason,
-                truncated,
-                ttft_ms: timing.ttft_ms(),
-                stream_ms: timing.stream_ms(),
-                delta_count: timing.count,
-                itl_max_ms: timing.itl_max_ms(),
-            }
+        tokio::time::timeout(std::time::Duration::from_secs(wall_clock_budget_secs), send)
+            .await
+            .map_err(|_| {
+                CompactFailure::Transient(acp::Error::internal_error().data(format!(
+                    "{COMPACT_FAILED_PREFIX}exceeded wall-clock budget {wall_clock_budget_secs}s"
+                )))
+            })
+    })
+    .await??;
+    let (response, metrics) = result.map_err(classify_sampling_error)?;
+    compact_output(response, metrics)
+}
+
+fn compact_output(
+    response: ConversationResponse,
+    metrics: xai_grok_sampler::InferenceLatencyStats,
+) -> Result<CompactOutput, CompactFailure> {
+    let terminal = match response.stop_reason {
+        Some(StopReason::ContentFilter) => return Err(CompactFailure::Refusal),
+        Some(StopReason::Stop | StopReason::Length) => response.stop_reason,
+        Some(StopReason::ContextWindowExceeded) => {
+            return Err(CompactFailure::Overflow(
+                acp::Error::internal_error()
+                    .data(format!("{COMPACT_FAILED_PREFIX}context window exceeded")),
+            ));
         }
-        ApiBackend::GenerateContent => {
-            // Gemini streams complete `GenerateContentResponse` chunks; the
-            // summary is the concatenation of non-thought text parts.
-            let request = ConversationRequest {
-                items: chat_history,
-                // Prefix-cache alignment (see doc comment).
-                tools,
-                hosted_tools,
-                search_admission,
-                tool_search,
-                tool_choice: Some(conversation_tool_choice),
-                model: Some(sampling_config.model.to_owned()),
-                temperature: Some(1.0),
-                x_grok_conv_id: Some(session_id.to_string()),
-                x_grok_req_id: Some(format!("xai-compact-{}", uuid::Uuid::new_v4())),
-                x_grok_session_id: Some(session_id.to_string()),
-                x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
-                ..Default::default()
-            };
-            let (mut stream, _metadata) = await_unless_cancelled(
-                cancel,
-                client.conversation_stream_generate_content(request),
-            )
-            .await?
-            .map_err(classify_sampling_error)?;
-            let mut timing = StreamTiming::new();
-            let mut truncated = false;
-            let mut stop_reason: Option<String> = None;
-            let mut content = String::new();
-            let mut last_progress_at = std::time::Instant::now();
-            loop {
-                let idle_remaining = idle_timeout.saturating_sub(last_progress_at.elapsed());
-                let chunk_result = match next_stream_step(&mut stream, idle_remaining, cancel)
-                    .await?
-                {
-                    StreamStep::Item(item) => item,
-                    StreamStep::Ended => break,
-                    StreamStep::IdleTimeout => {
-                        return Err(CompactFailure::Transient(
-                            acp::Error::internal_error().data(format!(
-                                "{COMPACT_FAILED_PREFIX}stream idle timeout after {idle_timeout:?} ({} chars received)",
-                                content.chars().count()
-                            )),
-                        ));
-                    }
-                };
-                // Wall-clock backstop (0 disables it): cut a runaway, including a reasoning spiral that token limits miss, and let it retry
-                if wall_clock_budget_secs > 0 && timing.elapsed_secs() >= wall_clock_budget_secs {
-                    return Err(CompactFailure::Transient(
-                        acp::Error::internal_error().data(format!(
-                            "{COMPACT_FAILED_PREFIX}exceeded wall-clock budget {wall_clock_budget_secs}s (runaway generation)"
-                        )),
-                    ));
-                }
-                match chunk_result {
-                    Ok(chunk) => {
-                        // The wire has no ping frame: every chunk is progress.
-                        last_progress_at = std::time::Instant::now();
-                        for candidate in chunk.candidates {
-                            if let Some(candidate_content) = candidate.content {
-                                for part in candidate_content.parts {
-                                    if part.is_thought() {
-                                        continue;
-                                    }
-                                    if let Some(text) = part.text
-                                        && !text.is_empty()
-                                    {
-                                        timing.record_delta();
-                                        content.push_str(&text);
-                                    }
-                                }
-                            }
-                            if let Some(reason) = candidate.finish_reason {
-                                truncated = matches!(
-                                    reason,
-                                    xai_grok_sampling_types::gemini::FinishReason::MaxTokens
-                                );
-                                stop_reason = Some(reason.wire_str());
-                            }
-                        }
-                        if stop_reason.is_none()
-                            && let Some(blocked) = chunk
-                                .prompt_feedback
-                                .and_then(|feedback| feedback.block_reason)
-                        {
-                            stop_reason = Some(format!("BLOCKED_{blocked}"));
-                        }
-                    }
-                    Err(e) => return Err(classify_sampling_error(e)),
-                }
-            }
-            CompactOutput {
-                content,
-                stop_reason,
-                truncated,
-                ttft_ms: timing.ttft_ms(),
-                stream_ms: timing.stream_ms(),
-                delta_count: timing.count,
-                itl_max_ms: timing.itl_max_ms(),
-            }
-        }
-        ApiBackend::Interactions => {
-            use xai_grok_sampling_types::interactions::{InteractionStatus, Step, StepDelta};
-            let request = ConversationRequest {
-                items: chat_history,
-                // Prefix-cache alignment (see doc comment).
-                tools,
-                hosted_tools,
-                search_admission,
-                tool_search,
-                tool_choice: Some(conversation_tool_choice),
-                model: Some(sampling_config.model.to_owned()),
-                temperature: Some(1.0),
-                x_grok_conv_id: Some(session_id.to_string()),
-                x_grok_req_id: Some(format!("xai-compact-{}", uuid::Uuid::new_v4())),
-                x_grok_session_id: Some(session_id.to_string()),
-                x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
-                ..Default::default()
-            };
-            let (mut stream, _metadata) = await_unless_cancelled(
-                cancel,
-                client.conversation_stream_interactions(request),
-            )
-            .await?
-            .map_err(classify_sampling_error)?;
-            let mut timing = StreamTiming::new();
-            let mut truncated = false;
-            let mut stop_reason: Option<String> = None;
-            let mut content = String::new();
-            let mut last_progress_at = std::time::Instant::now();
-            loop {
-                let idle_remaining = idle_timeout.saturating_sub(last_progress_at.elapsed());
-                let ev_result = match next_stream_step(&mut stream, idle_remaining, cancel).await? {
-                    StreamStep::Item(item) => item,
-                    StreamStep::Ended => break,
-                    StreamStep::IdleTimeout => {
-                        return Err(CompactFailure::Transient(
-                            acp::Error::internal_error().data(format!(
-                                "{COMPACT_FAILED_PREFIX}stream idle timeout after {idle_timeout:?} ({} chars received)",
-                                content.chars().count()
-                            )),
-                        ));
-                    }
-                };
-                if wall_clock_budget_secs > 0 && timing.elapsed_secs() >= wall_clock_budget_secs {
-                    return Err(CompactFailure::Transient(
-                        acp::Error::internal_error().data(format!(
-                            "{COMPACT_FAILED_PREFIX}exceeded wall-clock budget {wall_clock_budget_secs}s (runaway generation)"
-                        )),
-                    ));
-                }
-                match ev_result {
-                    Ok(ev) => {
-                        last_progress_at = std::time::Instant::now();
-                        match ev.event_type.as_str() {
-                            "step.start" => {
-                                if let Some(Step::ModelOutput {
-                                    content: step_content,
-                                }) = ev.step
-                                {
-                                    for part in step_content {
-                                        if let Some(text) = part.as_text()
-                                            && !text.is_empty()
-                                        {
-                                            timing.record_delta();
-                                            content.push_str(text);
-                                        }
-                                    }
-                                }
-                            }
-                            "step.delta" => {
-                                if let Some(StepDelta::Text { text, .. }) = ev.delta
-                                    && !text.is_empty()
-                                {
-                                    timing.record_delta();
-                                    content.push_str(&text);
-                                }
-                            }
-                            "interaction.completed" => {
-                                if let Some(inter) = ev.interaction {
-                                    if content.is_empty() {
-                                        for step in inter.steps {
-                                            if let Step::ModelOutput {
-                                                content: step_content,
-                                            } = step
-                                            {
-                                                for part in step_content {
-                                                    if let Some(text) = part.as_text()
-                                                        && !text.is_empty()
-                                                    {
-                                                        timing.record_delta();
-                                                        content.push_str(text);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if let Some(status) = inter.status {
-                                        truncated = matches!(status, InteractionStatus::Incomplete);
-                                        stop_reason = Some(format!("{status:?}"));
-                                    }
-                                }
-                            }
-                            "error" => {
-                                let msg = ev
-                                    .error
-                                    .and_then(|e| e.message)
-                                    .unwrap_or_else(|| "Interactions compaction stream error".to_owned());
-                                return Err(CompactFailure::Transient(
-                                    acp::Error::internal_error()
-                                        .data(format!("{COMPACT_FAILED_PREFIX}{msg}")),
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
-                    Err(e) => return Err(classify_sampling_error(e)),
-                }
-            }
-            CompactOutput {
-                content,
-                stop_reason,
-                truncated,
-                ttft_ms: timing.ttft_ms(),
-                stream_ms: timing.stream_ms(),
-                delta_count: timing.count,
-                itl_max_ms: timing.itl_max_ms(),
-            }
+        Some(StopReason::ToolCalls) | None => {
+            return Err(CompactFailure::Deterministic(
+                acp::Error::internal_error()
+                    .data(format!("{COMPACT_FAILED_PREFIX}missing summary terminal")),
+            ));
         }
     };
-
-    if output.content.is_empty() {
-        // Empty response is treated as transient: sampling variance and mid-stream drops are both plausible and may resolve on retry.
-        // Content-filter refusals (provider returns 200 with no body) are a known counterexample.
-        // They are not currently distinguishable from stream blips at this layer; revisit if stop_reason or finish_reason gets threaded through.
-        Err(CompactFailure::Transient(
+    let content = response.assistant_text();
+    if content.trim().is_empty()
+        || !response.tool_calls().is_empty()
+        || response.discovery_items().next().is_some()
+        || response.backend_tool_items().next().is_some()
+    {
+        return Err(CompactFailure::Deterministic(
             acp::Error::internal_error().data(format!(
-                "{COMPACT_FAILED_PREFIX}model returned empty response"
+                "{COMPACT_FAILED_PREFIX}expected a nonempty text summary without tools"
             )),
-        ))
-    } else {
-        Ok(output)
+        ));
+    }
+    let ttft_ms = metrics.time_to_first_token_ms;
+    Ok(CompactOutput {
+        content,
+        stop_reason: response
+            .raw_stop_reason
+            .or_else(|| terminal.map(|r| r.as_ref().to_owned())),
+        truncated: terminal == Some(StopReason::Length),
+        ttft_ms,
+        stream_ms: ttft_ms.map(|first| metrics.time_to_last_byte_ms.saturating_sub(first)),
+        delta_count: u64::from(metrics.chunk_count),
+        itl_max_ms: metrics.itl_max_ms,
+    })
+}
+
+#[cfg(test)]
+fn compact_test_row(config: &xai_grok_sampler::SamplerConfig) -> SamplingConfig {
+    SamplingConfig {
+        api_backend: config.api_backend.clone(),
+        model: config.model.clone(),
+        max_completion_tokens: config.max_completion_tokens,
+        max_request_bytes: config.max_request_bytes,
+        temperature: config.temperature,
+        reasoning_effort: config.reasoning_effort,
+        ultra_wire_effort: config.ultra_wire_effort,
+        ..Default::default()
     }
 }
 
@@ -1253,9 +607,6 @@ pub(crate) fn take_local_compact_requests_for_test() -> Vec<ConversationRequest>
     LOCAL_COMPACT_REQUESTS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
 }
 
-/// Tests for `classify_sampling_error` and `classify_response_event_error`.
-/// Pin the deterministic-vs-transient mapping for every `SamplingError` variant and for the meaningful branches of the response-event classifier.
-/// Also covers `StreamTiming` boundaries and `CompactionOutcome::as_str`.
 #[cfg(test)]
 #[path = "session_compact_classify_tests.rs"]
 mod classify_tests;

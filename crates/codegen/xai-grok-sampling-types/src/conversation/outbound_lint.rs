@@ -38,9 +38,8 @@
 //! the row at send time — no row-class inference (RULE-DRIFT parity note:
 //! A1 infers the class from capture data, A2 derives it from the row; D-2).
 //!
-//! Observe-only: this module NEVER mutates the request and NEVER blocks it.
-//! The caller (`xai-grok-sampler` send boundary) decides debug-panic vs
-//! release telemetry (spec D-1).
+//! These checks never mutate the request. The send boundary turns violations
+//! into typed validation errors in every build.
 
 use std::collections::{HashMap, HashSet};
 
@@ -66,8 +65,7 @@ pub struct LintViolation {
 /// [`lint_outbound_headers`]).
 ///
 /// `boundary` is the row's boundary class at send time (no inference).
-/// Returns every violation observed — the caller decides what to do with
-/// them (debug-panic / release telemetry; D-1). Never mutates `body`.
+/// Returns every violation without mutating the body.
 pub fn lint_outbound_request(boundary: Boundary, body: &Value) -> Vec<LintViolation> {
     lint_body_rules(HARD_RULES, boundary, body)
 }
@@ -455,6 +453,145 @@ fn check_h10(body: &Value) -> Vec<LintViolation> {
         }
     }
     out
+}
+
+/// H-11 and H-12 on the Messages DTO. Capture these facts once alongside
+/// the encoded bytes without serializing or parsing the prompt again.
+pub(crate) fn messages_tool_violation(
+    request: &crate::messages::MessagesRequest,
+) -> Option<&'static str> {
+    use crate::messages::{
+        ContentBlock, MessageContent, ToolParam, ToolResultContent, ToolServer::*,
+    };
+
+    let tools = request.tools().unwrap_or_default();
+    let mut all_deferred = !tools.is_empty();
+    let mut declared = HashSet::new();
+    for tool in tools {
+        let (name, deferred) = match tool {
+            ToolParam::Custom(tool) => (&tool.name, tool.defer_loading),
+            ToolParam::Server(server) => match server {
+                Bash20250124 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | CodeExecution20250522 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | CodeExecution20250825 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | CodeExecution20260120 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | CodeExecution20260521 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | Memory20250818 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | TextEditor20250124 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | TextEditor20250429 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | TextEditor20250728 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | WebSearch20250305 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | WebFetch20250910 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | WebSearch20260209 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | WebFetch20260209 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | WebFetch20260309 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | WebSearch20260318 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | WebFetch20260318 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | ToolSearchToolBm2520251119 {
+                    name,
+                    defer_loading,
+                    ..
+                }
+                | ToolSearchToolRegex20251119 {
+                    name,
+                    defer_loading,
+                    ..
+                } => (name, *defer_loading),
+                BrowserToolset20260801 { .. }
+                | ComputerToolset20260801 { .. }
+                | McpToolset { .. } => {
+                    all_deferred = false;
+                    continue;
+                }
+            },
+        };
+        all_deferred &= deferred == Some(true);
+        if !name.is_empty() {
+            declared.insert(name.as_str());
+        }
+    }
+    if all_deferred {
+        return Some("H-12");
+    }
+    for message in request.messages() {
+        let MessageContent::Blocks(blocks) = &message.content else {
+            continue;
+        };
+        for block in blocks {
+            if let ContentBlock::ToolResult {
+                content: ToolResultContent::Blocks(nested), ..
+            } = block && nested.iter().any(|part| {
+                matches!(part, ContentBlock::ToolReference { tool_name } if !declared.contains(tool_name.as_str()))
+            }) {
+                return Some("H-11");
+            }
+        }
+    }
+    None
 }
 
 /// H-11 (all messages-wire, EV-18): every `tool_reference.tool_name` nested

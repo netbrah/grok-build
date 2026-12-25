@@ -1,20 +1,5 @@
-//! Shell policy for the sampler's model-bound strip (XSWITCH-1, apex-ayl.58): which strips may
-//! rewrite stored history, when, and what the user is told.
-//!
-//! - The sampler emits `ModelBoundStateStripped` only after the strip actually removed items
-//!   (the `RetryWithModelBoundStateStrip` arm is fail-closed: `strip_model_bound_state`
-//!   returned > 0), so every event is persistable — no reason-based gating like images.
-//! - The rewrite waits for that request to terminal (`Completed` or `Failed`). The write is
-//!   awaited before the drain barrier releases so the next prompt cannot reread the markers.
-//! - The write is gated on a backup and acknowledged from disk ([`StripOutcome`]); only
-//!   `Applied` claims the stored conversation changed.
-//! - Scope: `chat_history.jsonl` only.
-//!   A rebuild replaying `updates.jsonl` (e.g. a remote pull) restores the markers and pays
-//!   one more 503 + strip cycle.
-//! - Silent recovery: no user notification (CROSSWIRE-1 — the user already sees the transient
-//!   `RetryState::Retrying`; the one-shot strip notification is the carried N1 follow-up).
+//! Request-local model-bound recovery never rewrites accepted history.
 
-use xai_chat_state::StripOutcome;
 use xai_grok_sampler::RequestId;
 
 use crate::session::acp_session::{PendingModelBoundStrip, SessionActor};
@@ -27,7 +12,7 @@ fn enforce_pending_model_bound_strip_bound(
     if pending.len() <= MAX_PENDING_MODEL_BOUND_STRIPS {
         return;
     }
-    // Retain in-flight writes and timed-out requests (their terminal still owes a persist);
+    // Retain in-flight notices and timed-out requests (their terminal still owes a notification);
     // drop fresh entries until the bound holds.
     let excess = pending.len() - MAX_PENDING_MODEL_BOUND_STRIPS;
     let mut dropped = 0;
@@ -82,7 +67,7 @@ impl SessionActor {
         self.pending_model_bound_strip.lock().clear();
     }
 
-    /// Handle `SamplingEvent::ModelBoundStateStripped`: buffer a persistable strip for
+    /// Handle `SamplingEvent::ModelBoundStateStripped`: buffer a request-local strip for
     /// [`Self::apply_pending_model_bound_strip`].
     pub(crate) async fn handle_model_bound_stripped(
         &self,
@@ -109,52 +94,13 @@ impl SessionActor {
             Some(serde_json::json!({
                 "sampler_request_id": request_id.as_str(),
                 "stripped": stripped,
-                "persist_deferred": true,
+                "notification_deferred": true,
             })),
         );
     }
 
-    /// Persist a buffered model-bound strip once the stripped retry terminals
-    /// (`Completed` or `Failed`).
     pub(crate) async fn apply_pending_model_bound_strip(&self, request_id: &RequestId) {
-        // Acquire rewrite ownership before claiming the entry:
-        // rewind either clears queued work first, or waits until this proven strip finishes.
-        let _rewrite_guard = self.image_strip_rewrite_barrier.lock_strip().await;
-        {
-            let mut pending = self.pending_model_bound_strip.lock();
-            let Some(strip) = pending.get_mut(request_id) else {
-                return;
-            };
-            if strip.applying {
-                return;
-            }
-            strip.applying = true;
-        }
-        let outcome = self.chat_state_handle.strip_model_bound_history().await;
-        // h1 N4: a failed strip write leaves the disk behind memory.
-        self.note_strip_rewrite_outcome(&outcome);
-        let still_owned = self
-            .pending_model_bound_strip
-            .lock()
-            .remove(request_id)
-            .is_some_and(|strip| strip.applying);
-        if !still_owned {
-            return;
-        }
-        let (outcome_label, persisted) = match outcome {
-            StripOutcome::Applied { stripped } => ("applied", stripped),
-            StripOutcome::NoMatch => ("no_match", 0),
-            StripOutcome::WriteFailed { .. } => ("write_failed", 0),
-            StripOutcome::ActorUnavailable => ("actor_unavailable", 0),
-        };
-        xai_grok_telemetry::unified_log::warn(
-            "shell.turn.model_bound_strip_persisted",
-            Some(self.session_info.id.0.as_ref()),
-            Some(serde_json::json!({
-                "sampler_request_id": request_id.as_str(),
-                "outcome": outcome_label,
-                "persisted": persisted,
-            })),
-        );
+        let _guard = self.image_strip_rewrite_barrier.lock_strip().await;
+        self.pending_model_bound_strip.lock().remove(request_id);
     }
 }

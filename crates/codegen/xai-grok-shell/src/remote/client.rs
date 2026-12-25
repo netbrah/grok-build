@@ -402,6 +402,27 @@ impl BackendClient {
                     None,
                 ),
             );
+        // Writeback fixtures install a thread-scoped mock. Never give a
+        // loopback server access to session credentials, even in test builds.
+        #[cfg(test)]
+        let credentials: std::sync::Arc<dyn xai_grok_auth::AuthCredentialProvider> =
+            if TEST_BACKEND_BASE_URL_OVERRIDE
+                .with(|slot| slot.borrow().as_ref() == Some(&self.base_url))
+                && reqwest::Url::parse(&self.base_url).is_ok_and(|url| {
+                    url.scheme() == "http"
+                        && url.host_str().is_some_and(|host| {
+                            host.parse::<std::net::IpAddr>()
+                                .is_ok_and(|ip| ip.is_loopback())
+                        })
+                })
+            {
+                std::sync::Arc::new(xai_grok_auth::StaticAuthCredentialProvider::new(
+                    Box::new(crate::util::grok_auth_credentials::GrokAuthCredentials::new(None)),
+                    None,
+                ))
+            } else {
+                credentials
+            };
         self.client = reqwest_middleware::ClientBuilder::new(self.reqwest_client.clone())
             .with(xai_grok_auth::AuthRetryMiddleware::new(
                 credentials,

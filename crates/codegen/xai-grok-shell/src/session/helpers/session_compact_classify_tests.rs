@@ -19,6 +19,15 @@ fn api_error(status: StatusCode, message: &str) -> SamplingError {
     }
 }
 
+// The Responses stream parser carries even numeric codes in a stream error.
+fn classify_response_event_error(code: Option<&str>, message: &str) -> CompactFailure {
+    classify_sampling_error(SamplingError::StreamError {
+        error_type: "response.error".to_owned(),
+        message: message.to_owned(),
+        code: code.map(xai_grok_sampling_types::ApiErrorCode::parse),
+    })
+}
+
 #[test]
 fn sampling_api_4xx_is_deterministic_except_408_and_429() {
     let det = |s: StatusCode| is_det(&classify_sampling_error(api_error(s, "test")));
@@ -31,6 +40,21 @@ fn sampling_api_4xx_is_deterministic_except_408_and_429() {
     assert!(!det(StatusCode::INTERNAL_SERVER_ERROR));
     assert!(!det(StatusCode::BAD_GATEWAY));
     assert!(!det(StatusCode::SERVICE_UNAVAILABLE));
+}
+
+#[test]
+fn sampling_timeout_and_throttling_honor_retry_veto() {
+    for status in [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS] {
+        assert!(matches!(
+            classify_sampling_error(api_error(status, "timed out")),
+            CompactFailure::Transient(_)
+        ));
+        let mut vetoed = api_error(status, "timed out");
+        if let SamplingError::Api { should_retry, .. } = &mut vetoed {
+            *should_retry = Some(false);
+        }
+        assert!(is_det(&classify_sampling_error(vetoed)));
+    }
 }
 
 #[test]
@@ -133,32 +157,40 @@ fn sampling_deterministic_in_stream_error_is_deterministic_not_transient() {
     // C3 wire shape: LiteLLM opaque in-stream failure with no structured code.
     // `Transient` here would be retried by the compaction engine (3-attempt
     // storm); `Deterministic` short-circuits the pass on attempt 1.
-    assert!(is_det(&classify_sampling_error(SamplingError::StreamError {
-        error_type: "unknown".into(),
-        message: "litellm.APIError: Response API in-stream error".into(),
-        code: None,
-    })));
+    assert!(is_det(&classify_sampling_error(
+        SamplingError::StreamError {
+            error_type: "unknown".into(),
+            message: "litellm.APIError: Response API in-stream error".into(),
+            code: None,
+        }
+    )));
     // Over-capacity in-stream text is the same class.
-    assert!(is_det(&classify_sampling_error(SamplingError::StreamError {
-        error_type: "unknown".into(),
-        message: "litellm.APIError: over capacity".into(),
-        code: None,
-    })));
+    assert!(is_det(&classify_sampling_error(
+        SamplingError::StreamError {
+            error_type: "unknown".into(),
+            message: "litellm.APIError: over capacity".into(),
+            code: None,
+        }
+    )));
     // EventStreamError carries the same text set.
-    assert!(is_det(&classify_sampling_error(SamplingError::EventStreamError(
-        "litellm.APIError: Response API in-stream error".into()
-    ))));
-    // Narrowness: opaque blips and overload text stay transient.
-    assert!(!is_det(&classify_sampling_error(SamplingError::StreamError {
-        error_type: "unknown".into(),
-        message: "stream interrupted".into(),
-        code: None,
-    })));
-    assert!(!is_det(&classify_sampling_error(SamplingError::StreamError {
-        error_type: "overloaded_error".into(),
-        message: "The server is overloaded.".into(),
-        code: None,
-    })));
+    assert!(is_det(&classify_sampling_error(
+        SamplingError::EventStreamError("litellm.APIError: Response API in-stream error".into())
+    )));
+    // Unknown failures stop. A typed overload can retry.
+    assert!(is_det(&classify_sampling_error(
+        SamplingError::StreamError {
+            error_type: "unknown".into(),
+            message: "stream interrupted".into(),
+            code: None,
+        }
+    )));
+    assert!(!is_det(&classify_sampling_error(
+        SamplingError::StreamError {
+            error_type: "overloaded_error".into(),
+            message: "The server is overloaded.".into(),
+            code: None,
+        }
+    )));
 }
 
 #[test]
@@ -174,10 +206,18 @@ fn response_event_deterministic_in_stream_text_is_deterministic() {
         "over capacity"
     )));
     // Structured signals keep priority: 408/429 stay transient whatever the text.
-    assert!(!is_det(&classify_response_event_error(Some("429"), "over capacity")));
-    assert!(!is_det(&classify_response_event_error(Some("408"), "over capacity")));
-    // Opaque non-deterministic text stays transient.
-    assert!(!is_det(&classify_response_event_error(None, "stream interrupted")));
+    assert!(!is_det(&classify_response_event_error(
+        Some("429"),
+        "over capacity"
+    )));
+    assert!(!is_det(&classify_response_event_error(
+        Some("408"),
+        "over capacity"
+    )));
+    assert!(is_det(&classify_response_event_error(
+        None,
+        "stream interrupted"
+    )));
 }
 
 #[test]
@@ -188,11 +228,11 @@ fn sampling_non_api_variants_classify_correctly() {
     assert!(is_det(&classify_sampling_error(
         SamplingError::InvalidConfiguration("missing key")
     )));
-    assert!(is_det(&classify_sampling_error(
+    assert!(!is_det(&classify_sampling_error(
         SamplingError::IdleTimeout { elapsed_secs: 60 }
     )));
     assert!(!is_det(&classify_sampling_error(
-        SamplingError::EventStreamError("conn reset".into())
+        SamplingError::EventStreamError("connection reset".into())
     )));
     assert!(!is_det(&classify_sampling_error(
         SamplingError::StreamError {
@@ -252,13 +292,9 @@ fn response_event_size_codes_are_overflow() {
 }
 
 #[test]
-fn response_event_unknown_code_defaults_to_transient() {
-    // Uncertainty defaults to retry so we don't swallow blips
-    assert!(!is_det(&classify_response_event_error(None, "msg")));
-    assert!(!is_det(&classify_response_event_error(
-        Some("error"),
-        "msg"
-    )));
+fn response_event_unknown_code_is_terminal() {
+    assert!(is_det(&classify_response_event_error(None, "msg")));
+    assert!(is_det(&classify_response_event_error(Some("error"), "msg")));
     assert!(!is_det(&classify_response_event_error(
         Some("overloaded_error"),
         "msg"
@@ -358,21 +394,63 @@ fn classifier_preserves_acp_error_data() {
     assert!(data.contains("Request failed (HTTP 413)."));
 }
 
+fn summary_response(text: &str, stop_reason: Option<StopReason>) -> ConversationResponse {
+    ConversationResponse {
+        items: vec![ConversationItem::assistant(text.to_owned())],
+        stop_reason,
+        usage: None,
+        cost_usd_ticks: None,
+        message_chunks_emitted: 0,
+        doom_loop_signals: Vec::new(),
+        stop_message: None,
+        message_id: None,
+        raw_stop_reason: None,
+        stop_sequence: None,
+    }
+}
+
 #[test]
-fn stream_timing_boundaries() {
-    let mut t = StreamTiming::new();
-    assert_eq!(t.count, 0);
-    assert_eq!(t.ttft_ms(), None);
-    assert_eq!(t.stream_ms(), None);
-    assert_eq!(t.itl_max_ms(), None);
-    t.record_delta();
-    assert_eq!(t.count, 1);
-    assert!(t.ttft_ms().is_some());
-    assert!(t.stream_ms().is_some());
-    assert_eq!(t.itl_max_ms(), None); // A gap needs at least 2 deltas
-    t.record_delta();
-    assert_eq!(t.count, 2);
-    assert!(t.itl_max_ms().is_some());
+fn compact_refusal_precedes_empty_partial_and_size_recovery() {
+    for text in ["", "<summary>partial"] {
+        assert!(matches!(
+            compact_output(
+                summary_response(text, Some(StopReason::ContentFilter)),
+                Default::default()
+            ),
+            Err(CompactFailure::Refusal)
+        ));
+        assert!(matches!(
+            compact_output(summary_response(text, None), Default::default()),
+            Err(CompactFailure::Deterministic(_))
+        ));
+    }
+    assert!(matches!(
+        classify_response_event_error(Some("content_filter"), "prompt is too long"),
+        CompactFailure::Refusal
+    ));
+    assert!(matches!(
+        classify_sampling_error(SamplingError::IdleTimeout { elapsed_secs: 10 }),
+        CompactFailure::Transient(_)
+    ));
+}
+
+#[test]
+fn compact_output_retains_stream_timing() {
+    let output = compact_output(
+        summary_response("summary", Some(StopReason::Stop)),
+        xai_grok_sampler::InferenceLatencyStats {
+            time_to_first_token_ms: Some(7),
+            time_to_last_byte_ms: 20,
+            chunk_count: 2,
+            itl_max_ms: Some(13),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(output.model_wait_ms(), Some(20));
+    assert_eq!(output.ttft_ms, Some(7));
+    assert_eq!(output.delta_count, 2);
+    assert_eq!(output.itl_max_ms, Some(13));
 }
 
 #[test]

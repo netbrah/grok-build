@@ -364,6 +364,27 @@ async fn max_tokens_maps_to_length_even_with_calls() {
 }
 
 #[tokio::test]
+async fn prompt_block_precedes_stop_and_malformed_tool_arguments() {
+    let mut response = chunk(
+        vec![call("search", serde_json::json!("not an object"))],
+        Some(FinishReason::Stop),
+    );
+    response.prompt_feedback = Some(PromptFeedback {
+        block_reason: Some("SAFETY".into()),
+        block_reason_message: None,
+    });
+    let events = run(vec![response]).await;
+    let response = completed(&events);
+    assert_eq!(response.stop_reason, Some(StopReason::ContentFilter));
+    assert!(response.tool_calls().is_empty());
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, SamplingEvent::ToolCallDelta { .. }))
+    );
+}
+
+#[tokio::test]
 async fn safety_finish_maps_to_content_filter_with_message() {
     let mut c = chunk(vec![], Some(FinishReason::Safety));
     c.candidates[0].finish_message = Some("harm category".into());
@@ -418,15 +439,13 @@ async fn malformed_function_call_fails_the_stream() {
 }
 
 #[tokio::test]
-async fn unknown_finish_reason_completes_as_stop_with_raw_value() {
+async fn unknown_finish_reason_fails_closed() {
     let events = run(vec![chunk(
         vec![Part::text("x")],
         Some(FinishReason::Unknown("SOME_NEW_REASON".into())),
     )])
     .await;
-    let resp = completed(&events);
-    assert_eq!(resp.stop_reason, Some(StopReason::Stop));
-    assert_eq!(resp.raw_stop_reason.as_deref(), Some("SOME_NEW_REASON"));
+    assert!(failed_type(&events).contains("unrecognized generateContent finishReason"));
 }
 
 #[tokio::test]

@@ -283,15 +283,17 @@ pub fn fold_interactions_sse_step(mut state: StepFoldState, ev: StepSseEvent) ->
         StepSseEvent::Stop => {
             state.stopped = true;
             if state.has_streamed_args {
-                let parsed = serde_json::from_str::<serde_json::Value>(&state.raw_arguments_buf)
-                    .unwrap_or_else(|_| serde_json::json!({}));
-                state.parsed_arguments = Some(parsed.clone());
-                if let Some(Step::FunctionCall { arguments, .. }) = state.step.as_mut() {
-                    *arguments = parsed;
+                state.parsed_arguments =
+                    serde_json::from_str::<serde_json::Value>(&state.raw_arguments_buf)
+                        .ok()
+                        .filter(serde_json::Value::is_object);
+                if let Some(parsed) = &state.parsed_arguments
+                    && let Some(Step::FunctionCall { arguments, .. }) = state.step.as_mut()
+                {
+                    *arguments = parsed.clone();
                 }
-            } else if state.kind == Some(StepKind::FunctionCall) && state.parsed_arguments.is_none()
-            {
-                state.parsed_arguments = Some(serde_json::json!({}));
+            } else if let Some(Step::FunctionCall { arguments, .. }) = &state.step {
+                state.parsed_arguments = arguments.is_object().then(|| arguments.clone());
             }
             if let Some(sig) = state.signature.clone() {
                 if let Some(
@@ -432,13 +434,13 @@ pub fn stream_interactions<'a>(
         let mut final_model: Option<String> = None;
         let mut final_interaction_id: Option<String> = None;
         let mut final_usage: Option<InteractionUsage> = None;
-        let mut final_error: Option<InteractionErrorDetail> = None;
         let mut completed_steps: Vec<Step> = Vec::new();
 
         let mut chunk_index: u64 = 0;
         let mut message_chunk_count: u64 = 0;
         let mut first_token_emitted = false;
-        let mut any_event_seen = false;
+        let mut terminal_seen = false;
+        let mut malformed_steps = false;
         let mut next_tool_index: u32 = 0;
         let mut tool_index_by_step: BTreeMap<usize, u32> = BTreeMap::new();
 
@@ -470,13 +472,33 @@ pub fn stream_interactions<'a>(
                 }
             };
 
-            any_event_seen = true;
-
-            if let Some(usage) = ev.usage.clone() {
+            if let Some(usage) = ev.usage.clone().or_else(|| ev.interaction.as_ref()?.usage.clone()) {
                 final_usage = Some(usage);
             }
-            if let Some(status) = ev.status.clone() {
-                final_status = status;
+            let detail = ev.error.as_ref().or_else(|| ev.interaction.as_ref()?.error.as_ref());
+            let status = ev.interaction.as_ref().and_then(|i| i.status.as_ref()).or(ev.status.as_ref());
+            if detail.is_some() || matches!(ev.event_type.as_str(), "error" | "interaction.failed")
+                || matches!(status, Some(InteractionStatus::Failed))
+            {
+                let err = interactions_error_to_sampling_error(detail.cloned(), "Interaction failed");
+                if err.is_policy_refusal() {
+                    yield SamplingEvent::Completed {
+                        request_id,
+                        response: Box::new(super::refusal_response(
+                            final_usage.as_ref().map(InteractionUsage::to_token_usage), None, Some(canonical_requested_model), None,
+                        )),
+                        metrics: InferenceLatencyStats::from_timestamps(stream_start, &chunk_timestamps, Instant::now()),
+                    };
+                } else {
+                    yield SamplingEvent::Failed { request_id, error: SamplingErrorInfo::from(&err) };
+                }
+                return;
+            }
+            if terminal_seen || matches!(ev.event_type.as_str(), "interaction.cancelled" | "interaction.canceled")
+                || matches!(status, Some(InteractionStatus::Cancelled))
+            {
+                yield super::invalid_terminal(request_id, "cancelled or inconsistent Interactions terminal");
+                return;
             }
 
             match ev.event_type.as_str() {
@@ -488,23 +510,11 @@ pub fn stream_interactions<'a>(
                         if inter.model.is_some() {
                             final_model = inter.model;
                         }
-                        if let Some(st) = inter.status {
-                            final_status = st;
-                        }
-                    }
-                }
-                "interaction.status_update" => {
-                    if let Some(inter) = ev.interaction {
-                        if let Some(st) = inter.status {
-                            final_status = st;
-                        }
-                        if inter.usage.is_some() {
-                            final_usage = inter.usage;
-                        }
                     }
                 }
                 "step.start" => {
-                    let idx = ev.index.unwrap_or_else(|| steps_by_index.len());
+                    let idx = ev.index.unwrap_or(steps_by_index.len());
+                    malformed_steps |= ev.step.is_none() || steps_by_index.contains_key(&idx);
                     if let Some(step) = ev.step {
                         let prev = steps_by_index.remove(&idx).unwrap_or_default();
                         let next = fold_interactions_sse_step(prev, StepSseEvent::Start(step.clone()));
@@ -644,6 +654,7 @@ pub fn stream_interactions<'a>(
                             _ => {}
                         }
                         let prev = steps_by_index.remove(&idx).unwrap_or_default();
+                        malformed_steps |= prev.stopped || prev.step.is_none();
                         let next = fold_interactions_sse_step(prev, StepSseEvent::Delta(delta));
                         steps_by_index.insert(idx, next);
                     }
@@ -651,6 +662,7 @@ pub fn stream_interactions<'a>(
                 "step.stop" => {
                     let idx = ev.index.unwrap_or_else(|| steps_by_index.len().saturating_sub(1));
                     let prev = steps_by_index.remove(&idx).unwrap_or_default();
+                    malformed_steps |= prev.stopped || prev.step.is_none();
                     let next = fold_interactions_sse_step(prev, StepSseEvent::Stop);
                     if let Some(Step::CodeExecutionResult { call_id, result, .. }) = &next.step {
                         yield SamplingEvent::BackendToolCallCompleted {
@@ -677,6 +689,8 @@ pub fn stream_interactions<'a>(
                     steps_by_index.insert(idx, next);
                 }
                 "interaction.completed" => {
+                    terminal_seen = true;
+                    final_status = status.cloned().unwrap_or(InteractionStatus::Unknown);
                     if let Some(inter) = ev.interaction {
                         if let Some(id) = inter.id.filter(|s| !s.is_empty()) {
                             final_interaction_id = Some(id);
@@ -684,55 +698,19 @@ pub fn stream_interactions<'a>(
                         if inter.model.is_some() {
                             final_model = inter.model;
                         }
-                        if let Some(st) = inter.status {
-                            final_status = st;
-                        }
-                        if inter.usage.is_some() {
-                            final_usage = inter.usage;
-                        }
-                        if inter.error.is_some() {
-                            final_error = inter.error;
-                        }
                         if !inter.steps.is_empty() {
                             completed_steps = inter.steps;
                         }
                     }
                 }
-                "error" => {
-                    let err = interactions_error_to_sampling_error(
-                        ev.error,
-                        "Interactions stream error",
-                    );
-                    yield SamplingEvent::Failed {
-                        request_id: request_id.clone(),
-                        error: SamplingErrorInfo::from(&err),
-                    };
-                    return;
-                }
                 _ => {}
             }
         }
 
-        if !any_event_seen {
-            let err = SamplingError::StreamError {
-                error_type: "stream_truncated".to_owned(),
-                message: "stream ended without any interactions event".to_owned(),
-                code: None,
-            };
-            yield SamplingEvent::Failed {
-                request_id: request_id.clone(),
-                error: SamplingErrorInfo::from(&err),
-            };
-            return;
-        }
-
-        if final_status == InteractionStatus::Failed || final_error.is_some() {
-            let err =
-                interactions_error_to_sampling_error(final_error, "Interaction failed");
-            yield SamplingEvent::Failed {
-                request_id: request_id.clone(),
-                error: SamplingErrorInfo::from(&err),
-            };
+        if !terminal_seen || !matches!(final_status, InteractionStatus::Completed | InteractionStatus::RequiresAction)
+            || malformed_steps || steps_by_index.values().any(|step| !step.stopped || step.step.is_none())
+        {
+            yield super::invalid_terminal(request_id, "Interactions stream ended without a valid terminal and closed steps");
             return;
         }
 
@@ -845,10 +823,10 @@ pub fn stream_interactions<'a>(
                         &canonical_requested_model,
                     );
                     let id = resolve_call_id(folded.call_id, &assistant_tool_calls);
-                    let name = folded.name.unwrap_or_default();
-                    let args_val = folded
-                        .parsed_arguments
-                        .unwrap_or_else(|| serde_json::json!({}));
+                    let (Some(name), Some(args_val)) = (folded.name, folded.parsed_arguments) else {
+                        yield super::invalid_terminal(request_id, "Interactions function_call needs a name and complete object arguments");
+                        return;
+                    };
                     let sig_opt = folded.signature.filter(|s| !s.is_empty());
                     if !thought_seen_for_pending_fc
                         && let Some(sig) = sig_opt.as_ref()
@@ -882,8 +860,7 @@ pub fn stream_interactions<'a>(
                         discovery_call_events.push((id, query, limit));
                         items.push(ConversationItem::Discovery { item: disc });
                     } else {
-                        let args_str =
-                            serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_owned());
+                        let args_str = args_val.to_string();
                         assistant_tool_calls.push(ToolCall {
                             namespace: None,
                             id: std::sync::Arc::<str>::from(id.as_str()),
@@ -933,6 +910,7 @@ pub fn stream_interactions<'a>(
         }
 
         items.push(ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: std::sync::Arc::<str>::from(assistant_text),
             tool_calls: assistant_tool_calls,
             model_id: Some(canonical_requested_model),
@@ -945,15 +923,11 @@ pub fn stream_interactions<'a>(
         let stop_reason = if has_client_calls {
             Some(StopReason::ToolCalls)
         } else {
-            match final_status {
-                InteractionStatus::Incomplete => Some(StopReason::Length),
-                InteractionStatus::Completed
-                | InteractionStatus::InProgress
-                | InteractionStatus::RequiresAction
-                | InteractionStatus::Cancelled
-                | InteractionStatus::Unknown => Some(StopReason::Stop),
-                InteractionStatus::Failed => unreachable!("handled above"),
+            if final_status == InteractionStatus::RequiresAction {
+                yield super::invalid_terminal(request_id, "Interactions requires_action missing client function call");
+                return;
             }
+            Some(StopReason::Stop)
         };
 
         let usage = final_usage.as_ref().map(InteractionUsage::to_token_usage);
@@ -1005,6 +979,90 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+
+    async fn terminal(frames: Vec<serde_json::Value>) -> SamplingEvent {
+        let events = frames
+            .into_iter()
+            .map(|event| crate::client::parse_interactions_event("", &event.to_string()))
+            .collect::<Vec<_>>();
+        let raw = futures_util::stream::iter(events).boxed();
+        stream_interactions(
+            raw,
+            None,
+            "test".into(),
+            RequestId::random(),
+            Duration::from_secs(1),
+        )
+        .collect::<Vec<_>>()
+        .await
+        .pop()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn interactions_requires_a_valid_terminal_and_closed_steps() {
+        let start = json!({"event_type":"step.start","index":0,
+            "step":{"type":"function_call","name":"lookup","arguments":{}}});
+        let stop = json!({"event_type":"step.stop","index":0});
+        let completed = json!({"event_type":"interaction.completed","interaction":{"status":"requires_action"}});
+        for frames in [
+            vec![start.clone(), stop.clone()],
+            vec![start.clone(), completed.clone()],
+            vec![
+                start.clone(),
+                json!({"event_type":"step.delta","index":0,
+                "delta":{"type":"arguments_delta","arguments":"{"}}),
+                stop.clone(),
+                completed.clone(),
+            ],
+        ] {
+            assert!(
+                matches!(terminal(frames).await, SamplingEvent::Failed { error, .. } if !error.is_retryable)
+            );
+        }
+        for status in [
+            "in_progress",
+            "failed",
+            "cancelled",
+            "incomplete",
+            "unknown",
+        ] {
+            let end = json!({"event_type":"interaction.completed","interaction":{"status":status}});
+            assert!(
+                matches!(terminal(vec![start.clone(), stop.clone(), end]).await,
+                SamplingEvent::Failed { error, .. } if !error.is_retryable)
+            );
+        }
+        assert!(
+            matches!(terminal(vec![start, stop, completed]).await, SamplingEvent::Completed { response, .. }
+            if response.stop_reason == Some(StopReason::ToolCalls) && response.tool_calls().len() == 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn interactions_policy_precedes_open_calls_and_wrapped_unary_errors() {
+        let failed = json!({"event_type":"interaction.completed","interaction":{
+            "status":"failed","error":{"code":"safety","message":"declined"}}});
+        let open =
+            json!({"event_type":"step.start","step":{"type":"function_call","name":"search"}});
+        let event = terminal(vec![open, failed.clone()]).await;
+        assert!(matches!(event, SamplingEvent::Completed { response, .. }
+            if response.stop_reason == Some(StopReason::ContentFilter) && response.tool_calls().is_empty()));
+
+        let raw = futures_util::stream::iter(crate::client::decode_interactions_json_body(
+            failed.to_string().as_bytes(),
+        ))
+        .boxed();
+        let events = stream_interactions(
+            raw,
+            None,
+            "test".into(),
+            RequestId::random(),
+            Duration::from_secs(1),
+        );
+        let (response, _) = crate::stream::collect_response(events).await.unwrap();
+        assert_eq!(response.stop_reason, Some(StopReason::ContentFilter));
+    }
 
     #[test]
     fn kernel6_preserves_step_start_content_and_folds_text_deltas() {
@@ -1800,7 +1858,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn b5_requires_action_without_client_function_calls_maps_to_stop_not_tool_calls() {
+    async fn b5_requires_action_without_client_function_calls_is_terminal() {
         let sse = concat!(
             "event: step.start\n",
             "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"code_execution_call\",\"id\":\"ce_only\",\"arguments\":{\"code\":\"1+1\"}}}\n\n",
@@ -1849,15 +1907,10 @@ mod tests {
                 vec![ConversationItem::user("run code only")],
             ))
             .await
-            .expect("collect server-tool-only response");
+            .expect_err("requires_action needs at least one closed function call");
         server.abort();
-
-        assert!(resp.assistant().unwrap().tool_calls.is_empty());
-        assert_eq!(
-            resp.stop_reason,
-            Some(StopReason::Stop),
-            "I9: RequiresAction with zero client FunctionCall steps must map to StopReason::Stop"
-        );
+        assert!(!resp.is_retryable());
+        assert!(resp.to_string().contains("requires_action"));
     }
 
     #[tokio::test]

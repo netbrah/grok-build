@@ -240,6 +240,9 @@ impl SessionActor {
             usage: None,
             tool_overrides: self.effective_tool_overrides(),
         }));
+        // The restore precedes the CAS capture in the same chat-state mailbox.
+        self.switches.turn.take();
+        let _ = self.publish_ready_switch().await;
         // The rewind cleared the barrier when it claimed/popped; wakes flow.
         CancelOutcome {
             barrier: WakeBarrier::Clear,

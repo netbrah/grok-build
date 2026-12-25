@@ -127,7 +127,7 @@ pub enum RequestValidationError {
         max_tokens: u32,
         max_output_tokens: u32,
     },
-    /// A cached body targets a different model or lacks streaming output.
+    /// The outgoing request violates a field or rule of the bound route.
     WirePolicyMismatch { field: &'static str },
     /// The body uses a feature the session has disabled on this route.
     DemotedBetaRequired { beta: crate::AnthropicBeta },
@@ -223,7 +223,7 @@ impl fmt::Display for RequestValidationError {
             ),
             RequestValidationError::WirePolicyMismatch { field } => write!(
                 f,
-                "encoded '{field}' does not match the selected Messages route (non-retryable, local)"
+                "encoded '{field}' does not match the selected route (non-retryable, local)"
             ),
             RequestValidationError::DemotedBetaRequired { beta } => write!(
                 f,
@@ -850,6 +850,7 @@ mod tests {
                 user_id: RequestPresence::value("user-1".to_string()),
             }),
             mcp_servers: None,
+            context_management: None,
         })
     }
 
@@ -861,6 +862,7 @@ mod tests {
             items: vec![
                 ConversationItem::user("user turn one"),
                 ConversationItem::Assistant(AssistantItem {
+                    replay: None,
                     content: "assistant reply one".into(),
                     tool_calls: vec![ToolCall {
                         namespace: None,

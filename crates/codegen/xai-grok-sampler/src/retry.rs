@@ -87,23 +87,10 @@ pub enum RetryDecision {
         backoff: Duration,
     },
 
-    /// Provenance: hyper-grok-build@45e984f3 packages/ai/xai-grok-sampler/src/retry.rs:187 :: classify_error model-bound arm (adapted; HY placement before the max_retries gate — ledger §CROSSWIRE-1)
-    /// The provider rejected model-bound continuation state (stale
-    /// reasoning / thinking signatures / item ids / encrypted content). Strip
-    /// it and retry ONCE with the portable transcript; the request task fails
-    /// closed when there is nothing left to strip. Not gated by the transport
-    /// retry budget (classified before the `max_retries == 0` fatal gate).
+    /// Retained for downstream matches. Only the request task's structured,
+    /// attempt-bound recovery can authorize an omission.
     RetryWithModelBoundStateStrip,
-
-    /// XW-ENC-AFFINITY-1 (apex-mf6): the surgical SIG-ENC-BOUNDARY arm —
-    /// the request's OWN ciphertext is boundary-incompatible (503
-    /// encryption-boundary phrasing / 400 invalid_encrypted_content).
-    /// BULK-STRIP every reasoning item's `encrypted_content` (carriers
-    /// excluded — retain-only) and retry once; the request task fails
-    /// closed (no-loop guard) when there is nothing left to strip.
-    /// PAYLOAD-ONLY: no store write, no ModelBoundStateStripped event.
-    /// HY placement: classified before the `max_retries == 0` fatal gate
-    /// (a boundary mismatch is recoverable at zero transport budget).
+    /// Retained for downstream matches. Never emitted by the classifier.
     StripEncryptedAndRetry,
 
     EmitToSession(SamplingError),
@@ -117,32 +104,18 @@ pub fn classify_error(
     max_retries: u32,
     rate_limit_threshold: u32,
 ) -> RetryDecision {
+    if err.is_policy_refusal() || err.should_retry_header() == Some(false) {
+        return RetryDecision::Fatal(clone_error(err));
+    }
     if err.is_auth_error() {
         return RetryDecision::EmitToSession(clone_error(err));
     }
-    // XW-ENC-AFFINITY-1 (apex-mf6): the SIG-ENC-BOUNDARY class is a strict
-    // subset of family 1 (model-bound) — dispatch it to the SURGICAL arm
-    // above the coarse catch-all (D3: a mismatch means the REQUEST's
-    // routing is wrong, so the payload's reasoning ciphertext is stripped
-    // field-level and the store keeps ciphertext + mint_tag for
-    // re-pinning). HY placement: before the max_retries==0 fatal gate,
-    // mirror of the model-bound arm below.
-    if err.is_enc_boundary_error() {
-        return RetryDecision::StripEncryptedAndRetry;
-    }
-    // Opaque history is optional continuation state. When the provider rejects
-    // it, strip the model-bound state and retry the portable transcript once
-    // instead of forcing a new session after a model switch. The request task
-    // fails closed when there is nothing to strip. Deliberately placed BEFORE
-    // the `max_retries == 0` fatal gate (HY placement): a model-switch
-    // rejection is recoverable even when the transport retry budget is zero.
-    // This supersedes the legacy `is_encrypted_content_error -> EmitToSession`
-    // arm: encrypted content is one family of the model-bound class, and the
-    // sanitized transcript (post-strip) is portable and recoverable.
-    if err.is_model_bound_history_error() {
-        return RetryDecision::RetryWithModelBoundStateStrip;
-    }
-    if max_retries == 0 {
+    // Text alone never authorizes a repair. A structured replay rejection
+    // has already passed the request task's attempt and affinity checks.
+    if err.is_model_bound_history_error()
+        || err.is_enc_boundary_error()
+        || retry_count.saturating_add(1) >= max_retries
+    {
         return RetryDecision::Fatal(clone_error(err));
     }
 
@@ -164,12 +137,6 @@ pub fn classify_error(
     // (C3: a 3-attempt compaction storm on a single upstream failure)
     if err.is_deterministic_in_stream_error() {
         return RetryDecision::Fatal(clone_error(err));
-    }
-
-    if matches!(err, SamplingError::DoomLoopDetected { .. }) {
-        return RetryDecision::Retry {
-            backoff: doom_loop_backoff(retry_count + 1),
-        };
     }
 
     if err.is_rate_limited() {
@@ -356,6 +323,11 @@ pub(crate) fn clone_error(err: &SamplingError) -> SamplingError {
         },
         SamplingError::InvalidConfiguration(msg) => SamplingError::InvalidConfiguration(msg),
         SamplingError::MtlsConfiguration(msg) => SamplingError::MtlsConfiguration(msg.clone()),
+        SamplingError::Http(e) if err.is_retryable() => SamplingError::StreamError {
+            error_type: "transient".to_owned(),
+            message: e.to_string(),
+            code: None,
+        },
         SamplingError::Http(e) => SamplingError::EventStreamError(e.to_string()),
         SamplingError::Serialization(e) => SamplingError::serialization_message(e),
         SamplingError::Api {
@@ -506,82 +478,30 @@ mod tests {
     }
 
     #[test]
-    fn classify_model_bound_history_strips_state() {
-        // Sanctioned upgrade: an encrypted-content 400 was terminal
-        // (EmitToSession); it now routes to the reactive strip + one retry,
-        // because the stripped transcript is portable and recoverable.
-        let err = api_err(
-            StatusCode::BAD_REQUEST,
+    fn model_bound_history_text_never_authorizes_a_repair() {
+        for message in [
             "Could not decrypt the provided encrypted_content",
-        );
-        assert!(
-            matches!(
-                classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD),
-                RetryDecision::RetryWithModelBoundStateStrip
-            ),
-            "encrypted-content 400 must route to the model-bound strip (upgraded from terminal)"
-        );
-    }
-
-    #[test]
-    fn classify_model_bound_azure_content_rejection_strips_state() {
-        // The exact XREPLAY-1 shape: a verbatim reasoning item (content+id)
-        // rejected under the strict input schema. Must route to the strip so
-        // the reactive recovery fires instead of dying as a same-payload retry.
-        let err = api_err(
-            StatusCode::BAD_REQUEST,
             "Invalid 'input[7].content': array too long. Expected an array with maximum length 0. code: array_above_max_length",
-        );
-        assert!(matches!(
-            classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD),
-            RetryDecision::RetryWithModelBoundStateStrip
-        ));
-    }
-
-    #[test]
-    fn classify_model_bound_item_id_not_found_strips_state() {
-        // The exact XREPLAY-2 shape: a stale rs_* id replayed onto a
-        // store=false endpoint.
-        let err = api_err(
-            StatusCode::BAD_REQUEST,
             "Item with id 'rs_54ed3f3e8714491c84c6fca38bcbb44a' not found. Items are not persisted when `store` is set to false",
+        ] {
+            let err = api_err(StatusCode::BAD_REQUEST, message);
+            for budget in [0, 5] {
+                assert!(matches!(
+                    classify_error(&err, 0, budget, RATE_LIMIT_RETRY_THRESHOLD),
+                    RetryDecision::Fatal(_)
+                ));
+            }
+        }
+        let rate = api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Item with id 'rs_x' not found",
         );
         assert!(matches!(
-            classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD),
-            RetryDecision::RetryWithModelBoundStateStrip
-        ));
-    }
-
-    #[test]
-    fn classify_model_bound_is_not_gated_by_max_retries() {
-        // The model-bound arm sits BEFORE the max_retries==0 fatal gate
-        // (HY placement): a model switch rejection is recoverable even when
-        // the caller disabled the transport retry budget.
-        let err = api_err(
-            StatusCode::BAD_REQUEST,
-            "Could not decrypt the provided encrypted_content",
-        );
-        assert!(matches!(
-            classify_error(&err, 0, 0, RATE_LIMIT_RETRY_THRESHOLD),
-            RetryDecision::RetryWithModelBoundStateStrip
-        ));
-    }
-
-    #[test]
-    fn classify_model_bound_text_on_429_is_not_a_strip() {
-        // Status gate: model-bound text on a 429 is a rate-limit (handled by
-        // the retry budget), never the reactive strip.
-        let err = SamplingError::Api {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            message: "Item with id 'rs_x' not found".to_string(),
-            model_metadata: None,
-            retry_after_secs: Some(5),
-            should_retry: None,
-            error_code: None,
-        };
-        assert!(!matches!(
-            classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD),
-            RetryDecision::RetryWithModelBoundStateStrip
+            classify_error(&rate, 0, 5, RATE_LIMIT_RETRY_THRESHOLD),
+            RetryDecision::RetryWithBackoff {
+                is_rate_limited: true,
+                ..
+            }
         ));
     }
 
@@ -592,48 +512,20 @@ mod tests {
     );
 
     #[test]
-    fn order_400_routes_to_model_bound_strip() {
+    fn order_400_requires_attempt_bound_recovery() {
         let message = xai_grok_sampling_types::user_facing_api_error_message(
             StatusCode::BAD_REQUEST,
             ORDER_400_OPEN_LOOP_OPUS_BODY.as_bytes(),
         );
         let err = api_err(StatusCode::BAD_REQUEST, &message);
-        assert!(
-            matches!(
-                classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD),
-                RetryDecision::RetryWithModelBoundStateStrip
-            ),
-            "order 400 routes to the persisted model-bound strip, got {:?}",
-            classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD)
-        );
-        assert!(
-            matches!(
-                classify_error(&err, 0, 0, RATE_LIMIT_RETRY_THRESHOLD),
-                RetryDecision::RetryWithModelBoundStateStrip
-            ),
-            "the model-bound arm stays in front of the max_retries == 0 gate"
-        );
-        // `classify_api_400_non_encrypted_is_fatal` is unchanged: a 400 that
-        // names no model-bound family is still Fatal.
-        let unrelated = api_err(StatusCode::BAD_REQUEST, "Invalid model parameter");
-        assert!(matches!(
-            classify_error(&unrelated, 0, 5, RATE_LIMIT_RETRY_THRESHOLD),
-            RetryDecision::Fatal(_)
-        ));
+        for budget in [0, 5] {
+            assert!(matches!(
+                classify_error(&err, 0, budget, RATE_LIMIT_RETRY_THRESHOLD),
+                RetryDecision::Fatal(_)
+            ));
+        }
     }
 
-    // XW-ORPHAN-1 (apex-ayl.74): the BRICK path itself, flipped. Both
-    // phrasings hit NO classifier family today — class (a) vLLM pydantic
-    // dotted-id (LIVE, verbatim fragment sha256:1f591ef070d9) and class (b)
-    // Azure `.call_id` orphan (PREDICTION, qwen preplan H-1) — so
-    // `classify_error` falls through to the Fatal tail (:186): terminal on a
-    // 400 (`is_retryable_api_status` excludes 400), every later prompt
-    // re-sends the same history and 400s again — BRICK until compaction
-    // rewrites it. The .74 fix lands the two additive arms (tdd-74 §2.1) in
-    // `is_model_bound_history_error`; this pin asserts the decision flip.
-    // Messages run through the exact user-facing pipeline (structured
-    // unwrap + 280 cap) the classifier sees. Fixture provenance:
-    // xai-grok-sampling-types/testdata/xw_orphan/PROVENANCE.md.
     const XW_ORPHAN_VLLM_PYDANTIC_400_BODY: &str = include_str!(
         "../../xai-grok-sampling-types/testdata/xw_orphan/vllm_pydantic_400_body.json"
     );
@@ -642,7 +534,7 @@ mod tests {
     );
 
     #[test]
-    fn xw_orphan_unclassified_400s_now_strip_not_fatal() {
+    fn xw_orphan_unclassified_400s_are_terminal() {
         for (label, body) in [
             ("class-(a) vLLM pydantic dotted-id", XW_ORPHAN_VLLM_PYDANTIC_400_BODY),
             ("class-(b) Azure `.call_id` orphan", XW_ORPHAN_AZURE_CALLID_400_BODY),
@@ -654,8 +546,8 @@ mod tests {
             let err = api_err(StatusCode::BAD_REQUEST, &message);
             let decision = classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD);
             assert!(
-                matches!(decision, RetryDecision::RetryWithModelBoundStateStrip),
-                "{label}: the unclassified-400 BRICK path (Fatal tail, retry.rs:186) must flip to the model-bound strip; decision: {decision:?}"
+                matches!(decision, RetryDecision::Fatal(_)),
+                "{label} must stay terminal, got {decision:?}"
             );
         }
     }
@@ -721,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_image_400_strips_even_with_should_retry_false() {
+    fn classify_image_400_respects_server_veto_and_attempt_budget() {
         let err = SamplingError::Api {
             status: StatusCode::BAD_REQUEST,
             message: "some future wording without the legacy phrase".into(),
@@ -732,7 +624,12 @@ mod tests {
         };
         assert!(matches!(
             classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD),
-            RetryDecision::RetryWithImageStrip
+            RetryDecision::Fatal(_)
+        ));
+        let err = api_err(StatusCode::PAYLOAD_TOO_LARGE, "too big");
+        assert!(matches!(
+            classify_error(&err, 2, 3, RATE_LIMIT_RETRY_THRESHOLD),
+            RetryDecision::Fatal(_)
         ));
     }
 
@@ -1264,18 +1161,40 @@ mod tests {
     }
 
     #[test]
-    fn classify_doom_loop_detected_is_retry_with_immediate_backoff() {
+    fn classify_doom_loop_requires_separate_content_recovery() {
         let err = SamplingError::DoomLoopDetected {
             triggers: vec!["tail_repetition:8@thinking".into()],
             aborted_at_chunk: None,
         };
-        for retry_count in [0, 5, 99] {
-            match classify_error(&err, retry_count, 2, RATE_LIMIT_RETRY_THRESHOLD) {
-                RetryDecision::Retry { backoff } => {
-                    assert!(backoff <= Duration::from_millis(250), "near-immediate");
-                }
-                other => panic!("expected Retry, got {other:?}"),
-            }
+        assert!(matches!(
+            classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD),
+            RetryDecision::Fatal(_)
+        ));
+    }
+
+    #[test]
+    fn refusal_and_unknown_failures_are_terminal_even_with_budget() {
+        for err in [
+            SamplingError::StreamError {
+                error_type: "unknown".into(),
+                message: "retry later".into(),
+                code: None,
+            },
+            SamplingError::EventStreamError("unknown EOF".into()),
+            SamplingError::Api {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "bad image".into(),
+                error_code: Some(ApiErrorCode::parse("content_policy_violation")),
+                model_metadata: None,
+                should_retry: Some(true),
+                retry_after_secs: Some(1),
+            },
+        ] {
+            assert!(!err.is_retryable());
+            assert!(matches!(
+                classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD),
+                RetryDecision::Fatal(_)
+            ));
         }
     }
 
@@ -1391,23 +1310,16 @@ mod tests {
 
 #[cfg(test)]
 mod enc_boundary_mf6_tests {
-    //! apex-mf6 (XW-ENC-AFFINITY-1) RED U2 dispatch + U3 arm — the
-    //! SIG-ENC-BOUNDARY class dispatches to the SURGICAL arm at the
-    //! classifier (above the model-bound check), while every other
-    //! encrypted-family shape keeps the coarse family-1 route. Pre-cut:
-    //! compile-fails (`RetryDecision::StripEncryptedAndRetry` absent and
-    //! the phrasings classify to `RetryWithModelBoundStateStrip`).
-
     use super::*;
-    use xai_grok_sampling_types::{ApiErrorCode, SentCredential, SamplingError};
     use reqwest::StatusCode;
+    use xai_grok_sampling_types::{ApiErrorCode, SamplingError};
 
     const SIG_ENC_503: &str = "litellm.ServiceUnavailableError: The deployment that produced this encrypted_content is currently unavailable (likely cooled down), and no deployment on the same encryption boundary is configured. Retry later or configure a deployment with the same (api_base, api_key).. Received Model Group=qwen3.8-27b";
 
     fn api_err(status: StatusCode, message: &str, code: Option<&str>) -> SamplingError {
         SamplingError::Api {
             status,
-            message: message.to_string().into(),
+            message: message.to_string(),
             model_metadata: None,
             retry_after_secs: None,
             should_retry: None,
@@ -1415,83 +1327,40 @@ mod enc_boundary_mf6_tests {
         }
     }
 
-    /// U2 — DISPATCH (the RED assert per SDD §4.1): both SIG-ENC-BOUNDARY
-    /// phrasings select the surgical arm at `classify_error` — NOT the
-    /// coarse `RetryWithModelBoundStateStrip` (which today is where the
-    /// family-1 predicate sends them). `max_retries = 3 > 0` so the
-    /// decision cannot be the universal zero-budget Fatal gate.
     #[test]
-    fn sig_enc_boundary_dispatches_surgical_arm_u2() {
-        // 503 boundary (full + 280-capped, the live shape)
-        for message in [SIG_ENC_503, &SIG_ENC_503[..280]] {
-            let err = api_err(StatusCode::SERVICE_UNAVAILABLE, message, None);
-            let decision = classify_error(&err, 0, 3, RATE_LIMIT_RETRY_THRESHOLD);
-            assert!(
-                matches!(decision, RetryDecision::StripEncryptedAndRetry),
-                "SIG-ENC 503 must dispatch the surgical bulk-strip arm, got: {decision:?}"
-            );
+    fn encrypted_rejections_never_authorize_a_bulk_strip() {
+        let encrypted = "The encrypted content SYNTH could not be verified. Reason: Encrypted content could not be decrypted or parsed.";
+        for err in [
+            api_err(StatusCode::SERVICE_UNAVAILABLE, SIG_ENC_503, None),
+            api_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                SIG_ENC_503.get(..280).unwrap(),
+                None,
+            ),
+            api_err(
+                StatusCode::BAD_REQUEST,
+                encrypted,
+                Some("invalid_encrypted_content"),
+            ),
+            api_err(StatusCode::BAD_REQUEST, encrypted, None),
+            api_err(
+                StatusCode::BAD_REQUEST,
+                "Invalid 'input[3].content': array too long (maxItems: 0).",
+                None,
+            ),
+            api_err(
+                StatusCode::BAD_REQUEST,
+                "Could not decrypt the provided encrypted_content. Ensure the value is the unmodified encrypted_content from a previous response.",
+                None,
+            ),
+        ] {
+            for budget in [0, 3] {
+                assert!(!err.is_retryable());
+                assert!(matches!(
+                    classify_error(&err, 0, budget, RATE_LIMIT_RETRY_THRESHOLD),
+                    RetryDecision::Fatal(_)
+                ));
+            }
         }
-        // 400 invalid_encrypted_content (code-shaped and phrasing-shaped)
-        let err = api_err(
-            StatusCode::BAD_REQUEST,
-            "The encrypted content SYNTH could not be verified. Reason: Encrypted content could not be decrypted or parsed.",
-            Some("invalid_encrypted_content"),
-        );
-        let decision = classify_error(&err, 0, 3, RATE_LIMIT_RETRY_THRESHOLD);
-        assert!(
-            matches!(decision, RetryDecision::StripEncryptedAndRetry),
-            "SIG-ENC 400 must dispatch the surgical bulk-strip arm, got: {decision:?}"
-        );
-        let err = api_err(
-            StatusCode::BAD_REQUEST,
-            "The encrypted content SYNTH could not be verified. Reason: Encrypted content could not be decrypted or parsed.",
-            None,
-        );
-        let decision = classify_error(&err, 0, 3, RATE_LIMIT_RETRY_THRESHOLD);
-        assert!(
-            matches!(decision, RetryDecision::StripEncryptedAndRetry),
-            "SIG-ENC 400 (phrasing-only) must dispatch the surgical arm, got: {decision:?}"
-        );
-    }
-
-    /// U3 — the catch-all holds: a family-5 (F5 content-array-too-long)
-    /// 400 and a field-name-only encrypted 400 KEEP the coarse
-    /// `RetryWithModelBoundStateStrip` route (the family-1 arm + all other
-    /// needles stay the catch-all for other encrypted-family shapes, D3).
-    #[test]
-    fn non_sig_enc_encrypted_shapes_keep_coarse_route_u3() {
-        let err = api_err(
-            StatusCode::BAD_REQUEST,
-            "Invalid 'input[3].content': array too long (maxItems: 0).",
-            None,
-        );
-        let decision = classify_error(&err, 0, 3, RATE_LIMIT_RETRY_THRESHOLD);
-        assert!(
-            matches!(decision, RetryDecision::RetryWithModelBoundStateStrip),
-            "F5 must keep the coarse model-bound arm, got: {decision:?}"
-        );
-        let err = api_err(
-            StatusCode::BAD_REQUEST,
-            "Could not decrypt the provided encrypted_content. Ensure the value is the unmodified encrypted_content from a previous response.",
-            None,
-        );
-        let decision = classify_error(&err, 0, 3, RATE_LIMIT_RETRY_THRESHOLD);
-        assert!(
-            matches!(decision, RetryDecision::RetryWithModelBoundStateStrip),
-            "field-name-only encrypted 400 must keep the coarse arm (family-1 catch-all), got: {decision:?}"
-        );
-    }
-
-    /// U3 — placement: the surgical arm is NOT gated by the transport
-    /// retry budget (mirror of the HY placement of the model-bound arm):
-    /// `max_retries = 0` still dispatches the surgical arm for SIG-ENC.
-    #[test]
-    fn sig_enc_arm_not_gated_by_zero_budget_u3() {
-        let err = api_err(StatusCode::SERVICE_UNAVAILABLE, SIG_ENC_503, None);
-        let decision = classify_error(&err, 0, 0, RATE_LIMIT_RETRY_THRESHOLD);
-        assert!(
-            matches!(decision, RetryDecision::StripEncryptedAndRetry),
-            "SIG-ENC must be recoverable at zero transport budget (HY placement), got: {decision:?}"
-        );
     }
 }

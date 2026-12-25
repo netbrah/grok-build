@@ -12,6 +12,21 @@ fn kpu4_has_raw_server_tool_use(body: &Value) -> bool {
     body_has_raw_server_tool_use(&serialized)
 }
 
+// Complete the historical call made by kpu3_server_discovery. A pending call
+// requires a live source lease, which the latch fixtures deliberately lack.
+fn kpu4_server_result() -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(
+            serde_json::json!({
+                "type": "tool_search_tool_result",
+                "tool_use_id": "srvtoolu_kpu3",
+                "content": {"type": "tool_search_tool_search_result", "tool_references": []}
+            }),
+        )
+        .expect("completed historical server search"),
+    }
+}
+
 fn kpu4_malformed_server_discovery(query: &str) -> ConversationItem {
     ConversationItem::Discovery {
         item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(
@@ -1107,7 +1122,10 @@ fn kpu4_f4_mid_turn_config_change_refuses_once_no_flip() {
                 let actor = session.actor.clone();
                 actor
                     .chat_state_handle
-                    .push_user_message_and_ack(kpu3_server_discovery("f4-search"))
+                    .push_user_messages_batch_and_ack(vec![
+                        kpu3_server_discovery("f4-search"),
+                        kpu4_server_result(),
+                    ])
                     .await;
                 kpu3_reset_counts();
                 let refused = CLEAR_SST_BEFORE_BOUND_BUILD
@@ -1119,11 +1137,11 @@ fn kpu4_f4_mid_turn_config_change_refuses_once_no_flip() {
                 let error = refused.err().expect("mid-turn sst flip must refuse");
                 assert_eq!(
                     crate::sampling::error::error_code_from_data(&error),
-                    Some("native_history_selected_unadmitted"),
+                    Some("native_history_build_refused"),
                     "{error}"
                 );
-                assert_eq!(kpu3_builds(), 1, "refuses once without retrying");
-                assert_eq!(kpu3_defects(), 1, "logs one defect");
+                assert_eq!(kpu3_builds(), 0, "generation mismatch refuses before building");
+                assert_eq!(kpu3_defects(), 0, "the changed binding never reaches admission");
                 assert!(
                     server.requests().is_empty(),
                     "refused turn must send zero requests"
@@ -1291,16 +1309,8 @@ fn kpu4_f5_verbatim_fork_child_inherits_the_latch() {
                 child_ctx.parent_session_id = actor.session_info.id.0.to_string();
                 child_ctx.parent_chat_state = Some(actor.chat_state_handle.clone());
                 child_ctx.model_id = acp::ModelId::new("test");
-                child_ctx.sampling_config = xai_grok_sampler::SamplerConfig {
-                    base_url: server.url(),
-                    model: "test".into(),
-                    api_key: Some("test-key".into()),
-                    api_backend: xai_grok_sampling_types::ApiBackend::Messages,
-                    context_window: 200_000,
-                    max_completion_tokens: Some(4096),
-                    max_retries: Some(0),
-                    ..Default::default()
-                };
+                // The child inherits the same session-local API-key scope.
+                child_ctx.sampling_config = actor.reconstruct_full_config().await;
                 let mut entry = super::support::entry_with_search_flag("test", true);
                 entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
                 entry.api_base_url = Some(server.url());
@@ -1415,6 +1425,7 @@ fn kpu4_f6_fork_child_compaction_keeps_latch_until_prefix_released() {
                     ConversationItem::system("f6 fork child system"),
                     ConversationItem::user(format!("f6 inherited user {filler}")),
                     kpu3_server_discovery("f6-inherited-search"),
+                    kpu4_server_result(),
                     ConversationItem::assistant(format!("f6 inherited answer {filler}")),
                 ];
                 for i in 0..4 {
@@ -1641,16 +1652,10 @@ fn kpu4_side_call_does_not_set_form_latch() {
                     items: actor.chat_state_handle.get_conversation().await,
                     tools,
                     hosted_tools: Vec::new(),
-                    model: setup.binding.config.model.clone(),
-                    supports_search_tool: setup.binding.config.supports_search_tool,
-                    tool_search_variants: None,
-                    reasoning_effort: setup.binding.config.reasoning_effort,
-                    ultra_wire_effort: setup.binding.config.ultra_wire_effort,
-                    backend: setup.binding.config.api_backend.clone(),
+                    config: setup.binding.config.clone(),
+                    latch: *actor.native_form_latch.lock(),
                     conv_id: "kpu4-sc-aux".into(),
                     req_id: "kpu4-sc-aux-req".into(),
-                    pending_switch: None,
-                    responses_dialect: None,
                 });
 
                 // Turn 2: must STILL be Selected (side call did not latch the session).

@@ -552,6 +552,7 @@ fn test_tool_result_with_images_to_anthropic() {
     let req = ConversationRequest::from_items(vec![
         ConversationItem::user("Read this"),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: String::new().into(),
             tool_calls: vec![ToolCall {
                 namespace: None,
@@ -655,6 +656,7 @@ fn fixture_f() -> ConversationRequest {
         items: vec![
             ConversationItem::user("user turn one"),
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: "assistant reply one".into(),
                 tool_calls: vec![ToolCall {
                     namespace: None,
@@ -2360,6 +2362,7 @@ fn thinking_run_t5_non_claude_owner_not_forwarded() {
 
 fn assistant_with_tool_call(text: &str, call_id: &str, model: &str) -> ConversationItem {
     ConversationItem::Assistant(AssistantItem {
+        replay: None,
         content: text.into(),
         tool_calls: vec![ToolCall {
             namespace: None,
@@ -2472,6 +2475,7 @@ fn thinking_run_f1_leading_reasoning_and_golden_g_order() {
 
 fn assistant_text(text: &str, model: &str) -> ConversationItem {
     ConversationItem::Assistant(AssistantItem {
+        replay: None,
         content: text.into(),
         tool_calls: vec![],
         model_id: Some(model.into()),
@@ -3449,16 +3453,8 @@ fn r1_system_item_flushes_pending_user_run() {
     assert_eq!(messages[1]["content"][0]["text"], "after the system change");
 }
 
-/// Fresh-written: R1 edge (spec gap 9i) — a user message left with EMPTY
-/// content by the post-translation adjacency cleanup is removed (mirrors the
-/// assistant half of MW-1 rule 2c); the pin's MessageParam.content is
-/// non-empty (messages.ts:1207-1210), so `"content": []` must never serialize.
 #[test]
-fn r1_emptied_user_message_removed_after_adjacency_strip() {
-    // A1's only call (pd_1) is non-adjacent — split by the user text, the
-    // second assistant turn, and a system boundary — so the message-level
-    // strip removes the call; the tool-result-only user message TR(pd_1)
-    // sat in is then emptied by the same strip and removed.
+fn r1_cross_turn_results_close_before_intervening_user_content() {
     let req = ConversationRequest::from_items(vec![
         assistant_with_calls(&[("pd_1", "t")]),
         ConversationItem::user("in between"),
@@ -3477,16 +3473,12 @@ fn r1_emptied_user_message_removed_after_adjacency_strip() {
             "messages[{i}] serialized with empty content: {json:#}"
         );
     }
-    // The surviving shape: the non-adjacent pair is gone on both sides (no
-    // pd_1 anywhere), the emptied user message is removed, and the adjacent
-    // pd_2 pair survives.
-    assert_eq!(messages.len(), 3, "{json:#}");
-    assert_eq!(messages[0]["role"], "user");
-    assert_eq!(messages[0]["content"][0]["text"], "in between");
-    assert_eq!(messages[1]["role"], "assistant");
-    assert_eq!(messages[2]["role"], "user");
-    assert_eq!(messages[2]["content"][0]["type"], "tool_result");
-    assert_eq!(messages[2]["content"][0]["tool_use_id"], "pd_2");
+    assert_eq!(messages.len(), 5, "{json:#}");
+    assert_eq!(messages[1]["content"][0]["id"], "pd_1");
+    assert_eq!(messages[2]["content"][0]["tool_use_id"], "pd_1");
+    assert_eq!(messages[2]["content"][1]["text"], "in between");
+    assert_eq!(messages[3]["content"][0]["id"], "pd_2");
+    assert_eq!(messages[4]["content"][0]["tool_use_id"], "pd_2");
 }
 
 /// Fresh-written: MW-2 spec D6 alternation PROPERTY test. For the six focus
@@ -3602,6 +3594,7 @@ fn request_rejects_non_data_images_and_non_object_tool_arguments() {
             ..Default::default()
         }),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: String::new().into(),
             tool_calls: vec![ToolCall {
                 namespace: None,
@@ -3648,6 +3641,7 @@ fn tool_arguments_parseable_non_object_coerced_to_empty_object() {
     fn tool_use_input(arguments: &str) -> serde_json::Value {
         let req = ConversationRequest::from_items(vec![
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: String::new().into(),
                 tool_calls: vec![ToolCall {
                     namespace: None,
@@ -3817,6 +3811,7 @@ fn r8_fixture(model_id: Option<&str>, request_model: Option<&str>) -> Conversati
         // Producer order (apex r15 addendum 5): reasoning before its assistant.
         reasoning_sibling("rs_1", "thinking text", Some("sig_rt_1")),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "portable answer".into(),
             tool_calls: vec![ToolCall {
                 namespace: None,
@@ -3942,6 +3937,7 @@ fn fixture_g() -> ConversationRequest {
             // thinking_run_f1b_merged_assistants_keep_arrival_order.
             reasoning_sibling("rs_g1", "weighing how to read it", Some("sig_g1")),
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: "let me check".into(),
                 tool_calls: vec![ToolCall {
                     namespace: None,
@@ -3955,6 +3951,7 @@ fn fixture_g() -> ConversationRequest {
             }),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                    source_affinity: None,
                     id: "cmp_g1".to_string(),
                     raw: serde_json::json!({
                         "type": "compaction",
@@ -4127,6 +4124,7 @@ fn backend_toolcall_compaction_carrier_never_surfaces_raw_sentinel() {
             ConversationItem::user("what did we compact?"),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                    source_affinity: None,
                     id: "cmp_guard_1".to_string(),
                     raw: serde_json::json!({
                         "type": "compaction",
@@ -4162,6 +4160,7 @@ fn backend_toolcall_message_carrier_renders_labeled_plaintext() {
             ConversationItem::user("remember that note"),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                    source_affinity: None,
                     id: "msg_guard_1".to_string(),
                     raw: serde_json::json!({
                         "type": "message",

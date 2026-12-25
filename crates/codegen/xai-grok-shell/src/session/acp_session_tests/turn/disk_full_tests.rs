@@ -122,6 +122,7 @@ pub(super) async fn actor_with_mock_sampler_configured(
     cfg.model = "test".to_string();
     actor.chat_state_handle.update_sampling_config(cfg);
     let mut creds = actor.chat_state_handle.get_credentials().await;
+    creds.auth_type = xai_chat_state::AuthType::ApiKey;
     creds.api_key = Some("test-key".to_string());
     actor.chat_state_handle.update_credentials(creds);
 

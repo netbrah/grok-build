@@ -5435,6 +5435,8 @@ pub enum NativeHistoryTransform {
     PrunedSoftTrim,
     RequestOnlyReminder,
     RequestOnlyReminderUpsert,
+    SystemPromptOverride,
+    SystemPromptWatermark,
     AgentMessageLabelRepaired,
 }
 
@@ -5561,7 +5563,7 @@ impl NativeHistoryTransformMapping {
             usize::try_from(durable.items).map_err(|_| NativeUnavailable::Incomplete)?;
         let send_len = usize::try_from(send.items).map_err(|_| NativeUnavailable::Incomplete)?;
         let mut seen_durable = vec![false; durable_len];
-        for entry in &entries {
+        for (position, entry) in entries.iter().enumerate() {
             let has_before = entry.before_digest.is_some();
             if has_before != entry.durable_index.is_some() {
                 return Err(NativeUnavailable::InvalidReference);
@@ -5580,8 +5582,16 @@ impl NativeHistoryTransformMapping {
             {
                 return Err(NativeUnavailable::InvalidReference);
             }
+            if entry.transforms.contains(&NativeHistoryTransform::SystemPromptOverride)
+                && (position != 0 || entry.durable_index.is_some_and(|index| index != 0))
+            {
+                return Err(NativeUnavailable::InvalidReference);
+            }
             if entry.durable_index.is_none()
-                && entry.transforms.as_slice() != [NativeHistoryTransform::RequestOnlyReminder]
+                && !matches!(entry.transforms.as_slice(),
+                    [NativeHistoryTransform::RequestOnlyReminder]
+                    | [NativeHistoryTransform::SystemPromptOverride]
+                    | [NativeHistoryTransform::SystemPromptOverride, NativeHistoryTransform::RequestOnlyReminderUpsert])
             {
                 // Only the insertion seam may create a send occurrence with no
                 // durable coordinate.

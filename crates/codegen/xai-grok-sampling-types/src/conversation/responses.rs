@@ -49,6 +49,7 @@ pub fn response_to_conversation_items(
     let mut items: Vec<ConversationItem> = Vec::with_capacity(response.output.len() + 1);
     let mut content = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut replay = super::ReplayMetadata::default();
     let mut backend_tool_count: usize = 0;
 
     for item in response.output {
@@ -64,6 +65,9 @@ pub fn response_to_conversation_items(
                 }
             }
             rs::OutputItem::FunctionCall(fc) => {
+                if let Some(id) = fc.id {
+                    replay.item_ids.insert(tool_calls.len(), id);
+                }
                 // Tied to the assistant turn: a ToolResult must follow each one in conversation order, so they are not siblings
                 tool_calls.push(ToolCall {
                     namespace: fc.namespace,
@@ -110,6 +114,7 @@ pub fn response_to_conversation_items(
                 backend_tool_count += 1;
                 items.push(ConversationItem::BackendToolCall(BackendToolCallItem {
                     kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                        source_affinity: None,
                         id: local_id,
                         raw,
                         cross_provider_fallback: None,
@@ -184,6 +189,7 @@ pub fn response_to_conversation_items(
 
     tracing::info!(model_id = %model_id, ?model_fingerprint, ?reasoning_effort, "response_to_conversation_items setting model metadata on AssistantItem");
     items.push(ConversationItem::Assistant(AssistantItem {
+        replay: (!replay.item_ids.is_empty()).then(|| Box::new(replay)),
         content: Arc::<str>::from(content),
         tool_calls,
         model_id: Some(model_id),
@@ -528,8 +534,9 @@ impl From<&ConversationRequest> for rs::CreateResponse {
 
 /// Reasoning items stay top-level siblings rather than folding into the assistant, so the input replays the model's original order.
 pub(super) fn build_responses_input(req: &ConversationRequest) -> rs::InputParam {
-    let items: Vec<rs::InputItem> = req
-        .items
+    let items: Vec<rs::InputItem> = super::HistoryProjector::wire_history(
+        &req.items, super::ReplayWire::Responses, false,
+    ).items
         .iter()
         .flat_map(conversation_item_to_input_items)
         .collect();
@@ -646,14 +653,14 @@ pub(super) fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<r
                 }));
             }
 
-            for tc in &a.tool_calls {
+            for (ordinal, tc) in a.tool_calls.iter().enumerate() {
                 let arguments = sanitize_tool_arguments(&tc.id, &tc.name, tc.arguments.clone());
                 items.push(rs::InputItem::Item(rs::Item::FunctionCall(
                     rs::FunctionToolCall {
                         call_id: tc.id.as_ref().to_owned(),
                         name: tc.name.clone(),
                         arguments: arguments.as_ref().to_owned(),
-                        id: None,
+                        id: a.replay.as_ref().and_then(|m| m.item_ids.get(&ordinal)).cloned(),
                         status: None,
                         namespace: tc.namespace.clone(),
                         caller: None,

@@ -6,6 +6,8 @@ edition.workspace = true
 description = "Pure data types for the xAI sampling / chat-completion API layer"
 
 [dependencies]
+blake3 = { workspace = true }
+xai-grok-session-kernel = { path = "../xai-grok-session-kernel" }
 async-openai = { workspace = true }
 chrono = { workspace = true }
 indexmap = { workspace = true, features = ["serde"] }

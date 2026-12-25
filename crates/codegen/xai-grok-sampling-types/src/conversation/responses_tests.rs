@@ -1936,6 +1936,7 @@ fn test_encrypted_reasoning_included_in_responses_api_request() {
             .into(),
         ),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "The answer is 4.".into(),
             tool_calls: vec![],
             model_id: Some("grok-3".to_string()),
@@ -1991,6 +1992,7 @@ fn test_only_encrypted_reasoning_included_in_request() {
             .into(),
         ),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "Hi!".into(),
             tool_calls: vec![],
             model_id: None,
@@ -2264,6 +2266,7 @@ fn test_transform_cwd_rewrites_reasoning_sibling() {
             .into(),
         ),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: format!("I edited {worktree}/src/main.rs").into(),
             tool_calls: vec![],
             model_id: Some("grok-3".to_string()),
@@ -2672,6 +2675,7 @@ fn empty_reason_reasoning_only() {
                 .into(),
             ),
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: String::new().into(),
                 tool_calls: Vec::new(),
                 model_id: None,
@@ -3081,6 +3085,7 @@ fn empty_content_assistant_with_tool_calls_and_reasoning() {
         ConversationItem::user("u1"),
         reasoning_sibling("r1", "must call a tool", Some("enc_pre_tool")),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: Arc::<str>::from(""),
             tool_calls: vec![ToolCall {
                 namespace: None,

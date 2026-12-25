@@ -279,6 +279,22 @@ impl ChatStateHandle {
             .send(ChatStateCommand::PushUserMessageWithRepairReason { item, reason });
     }
 
+    pub async fn push_attempt_response(
+        &self,
+        items: Vec<ConversationItem>,
+        usage_reported: bool,
+        head: crate::TurnHead,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Option<()> {
+        self.query("PushAttemptResponse", |reply| ChatStateCommand::PushAttemptResponse {
+            items,
+            usage_reported,
+            head,
+            stop,
+            reply,
+        }).await
+    }
+
     /// Record the assistant's response.
     pub fn push_assistant_response(&self, item: ConversationItem) {
         let _ = self
@@ -397,6 +413,55 @@ impl ChatStateHandle {
         let _ = self.cmd_tx.send(ChatStateCommand::UpdateSamplingConfig {
             config: Box::new(config),
         });
+    }
+
+    pub async fn capture_turn_snapshot(&self) -> Option<crate::TurnSnapshot> {
+        self.query("CaptureTurnSnapshot", |reply| ChatStateCommand::CaptureTurnSnapshot { reply }).await
+    }
+
+    pub async fn capture_turn_history(&self) -> Option<(crate::TurnSnapshot, Vec<ConversationItem>)> {
+        self.query("CaptureTurnHistory", |reply| ChatStateCommand::CaptureTurnHistory { reply }).await
+    }
+
+    pub async fn publish_turn_binding(
+        &self,
+        expected: crate::TurnSnapshot,
+        switch_gen: u64,
+        binding: crate::RequestTransportBinding,
+        system_prompt: Option<std::sync::Arc<str>>,
+    ) -> Option<crate::SwitchInstall> {
+        self.query("PublishTurnBinding", |reply| ChatStateCommand::PublishTurnBinding {
+            expected: Box::new(expected),
+            switch_gen,
+            binding: Box::new(binding),
+            system_prompt,
+            reply,
+        }).await
+    }
+
+    pub async fn build_pinned_conversation(
+        &self,
+        snapshot: &crate::TurnSnapshot,
+        expected: Option<crate::TurnHead>,
+        tool_candidates: crate::NativeToolCandidates,
+        memory_reminder: Option<String>,
+        persist_memory_reminder: bool,
+        trace: Option<Box<dyn TraceContext>>,
+        conv_id: String,
+        req_id: String,
+    ) -> Option<(ConversationRequest, crate::RequestTransportBinding, crate::TurnHead)> {
+        tool_candidates.history_entry().ok()?;
+        self.query("BuildPinnedConversation", |reply| ChatStateCommand::BuildPinnedConversation {
+            snapshot: Box::new(snapshot.clone()),
+            expected,
+            tool_candidates,
+            memory_reminder,
+            persist_memory_reminder,
+            trace,
+            conv_id,
+            req_id,
+            reply,
+        }).await
     }
 
     pub async fn capture_transport_binding(&self) -> Option<crate::RequestTransportBinding> {
@@ -521,12 +586,33 @@ impl ChatStateHandle {
         items: Vec<ConversationItem>,
         snapshot: CompactionSnapshot,
     ) -> crate::CompactionInstall {
+        self.install_compaction_inner(items, snapshot, None).await
+    }
+
+    /// A sampled summary is valid only on the branch and binding that produced it.
+    pub async fn install_compaction_at(
+        &self,
+        items: Vec<ConversationItem>,
+        snapshot: CompactionSnapshot,
+        head: crate::TurnHead,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> crate::CompactionInstall {
+        self.install_compaction_inner(items, snapshot, Some((head, cancel))).await
+    }
+
+    async fn install_compaction_inner(
+        &self,
+        items: Vec<ConversationItem>,
+        snapshot: CompactionSnapshot,
+        expected: Option<(crate::TurnHead, tokio_util::sync::CancellationToken)>,
+    ) -> crate::CompactionInstall {
         let (reply, response) = oneshot::channel();
         if self
             .cmd_tx
             .send(ChatStateCommand::ReplaceConversationForCompactionAcked {
                 items,
                 snapshot,
+                expected,
                 reply,
             })
             .is_err()
@@ -583,34 +669,6 @@ impl ChatStateHandle {
     pub async fn strip_model_bound_history(&self) -> crate::StripOutcome {
         self.query("StripModelBoundHistory", |reply| {
             ChatStateCommand::StripModelBoundHistory { reply }
-        })
-        .await
-        .unwrap_or(crate::StripOutcome::ActorUnavailable)
-    }
-
-    /// See [`ChatStateCommand::ProjectSwitchHistory`] (XW-PROJECT-1, apex-ayl.71).
-    /// Outcome is typed and disk-acknowledged like the strips; `Applied.stripped`
-    /// carries the changed-item count.
-    ///
-    /// `target_pin` (XW-ENC-AFFINITY-1, apex-mf6): the target row's
-    /// `x-litellm-tags` pin (`None` = untagged) — the switch-time gate on
-    /// the AZ->AZ row consults (target pin x item mint tag) to decide
-    /// whether the store keeps the reasoning ciphertext.
-    pub async fn project_switch_history(
-        &self,
-        target_model: &str,
-        target_pin: Option<&str>,
-        route: &TargetRoute,
-    ) -> crate::StripOutcome {
-        let target_model = target_model.to_owned();
-        let route = route.clone();
-        self.query("ProjectSwitchHistory", |reply| {
-            ChatStateCommand::ProjectSwitchHistory {
-                target_model,
-                target_pin: target_pin.map(str::to_owned),
-                route,
-                reply,
-            }
         })
         .await
         .unwrap_or(crate::StripOutcome::ActorUnavailable)
@@ -936,10 +994,19 @@ impl ChatStateHandle {
         &self,
         items: Vec<ConversationItem>,
     ) -> Vec<ConversationItem> {
+        self.apply_turn_request_pruning_at(items, None).await
+    }
+
+    /// A pinned caller must use the captured window even after a binding change.
+    pub async fn apply_turn_request_pruning_at(
+        &self,
+        items: Vec<ConversationItem>,
+        window: Option<std::num::NonZeroU64>,
+    ) -> Vec<ConversationItem> {
         let (tx, rx) = oneshot::channel();
         if let Err(error) = self
             .cmd_tx
-            .send(ChatStateCommand::ApplyTurnRequestPruning { items, reply: tx })
+            .send(ChatStateCommand::ApplyTurnRequestPruning { items, window, reply: tx })
         {
             tracing::error!(
                 cmd_name = "ApplyTurnRequestPruning",

@@ -41,7 +41,6 @@ use crate::types::{RequestId, ResponsesStreamItem};
 
 /// Wire values of `incomplete_details.reason` on an `Incomplete` response.
 /// The xAI server emits the three `max_*` values; `content_filter` is OpenAI vocabulary, kept for spec compatibility.
-const INCOMPLETE_REASON_CONTENT_FILTER: &str = "content_filter";
 const INCOMPLETE_REASON_MAX_OUTPUT_TOKENS: &str = "max_output_tokens";
 /// The model's context window was exhausted mid-generation (xAI extension).
 const INCOMPLETE_REASON_MAX_PROMPT_TOKENS: &str = "max_prompt_tokens";
@@ -196,6 +195,73 @@ fn response_has_pending_tool_calls(items: &[ConversationItem]) -> bool {
     })
 }
 
+fn item_refusal(item: &rs::OutputItem) -> Option<&str> {
+    let rs::OutputItem::Message(message) = item else {
+        return None;
+    };
+    message.content.iter().find_map(|part| match part {
+        rs::OutputMessageContent::Refusal(r) => Some(r.refusal.as_str()),
+        _ => None,
+    })
+}
+
+fn response_refusal(response: &rs::Response) -> Option<&str> {
+    response.output.iter().find_map(item_refusal).or_else(|| {
+        response
+            .incomplete_details
+            .as_ref()
+            .filter(|details| {
+                xai_grok_sampling_types::ApiErrorCode::parse(&details.reason).is_policy_refusal()
+            })
+            .map(|_| "")
+    })
+}
+
+fn response_failure(response: &rs::Response) -> SamplingError {
+    let code = response.error.as_ref().and_then(|e| {
+        serde_json::to_value(&e.code)
+            .ok()
+            .and_then(|v| v.as_str().map(xai_grok_sampling_types::ApiErrorCode::parse))
+    });
+    SamplingError::StreamError {
+        error_type: "response.failed".into(),
+        message: response
+            .error
+            .as_ref()
+            .map(|e| e.message.clone())
+            .unwrap_or_else(|| "Response failed with unknown error".into()),
+        code,
+    }
+}
+
+/// The unary endpoint has no later event to disambiguate a partial snapshot.
+pub(crate) fn validate_unary_terminal(response: &rs::Response) -> Result<(), SamplingError> {
+    if response_refusal(response).is_some() {
+        return Err(SamplingError::StreamError {
+            error_type: "content_filter".into(),
+            message: "Provider policy refusal".into(),
+            code: None,
+        });
+    }
+    let complete = match response.status {
+        rs::Status::Completed => true,
+        rs::Status::Incomplete => response.incomplete_details.as_ref().is_some_and(|details| {
+            matches!(
+                details.reason.as_str(),
+                INCOMPLETE_REASON_MAX_OUTPUT_TOKENS
+                    | INCOMPLETE_REASON_MAX_PROMPT_TOKENS
+                    | INCOMPLETE_REASON_MAX_TIME_LIMIT
+            )
+        }),
+        _ => false,
+    };
+    if complete && response.error.is_none() {
+        Ok(())
+    } else {
+        Err(response_failure(response))
+    }
+}
+
 /// Copy everything the Doom-loop capture needs out of a frame.
 /// Any frame that names tool activity or compaction state vetoes the replay, since reasoning must never be retried without the item it is bound to.
 fn observe_for_recovery(capture: &FailedResponseCapture, event: &rs::ResponseStreamEvent) {
@@ -341,6 +407,11 @@ where
         }
 
         let mut final_response: Option<rs::Response> = None;
+        let mut refusal: Option<String> = None;
+        // Opening a client search card before the terminal would leave it
+        // spinning after a late refusal, since no answer will be dispatched.
+        let mut discovery_updates = Vec::new();
+        let mut expected_status = Status::Completed;
         let mut chunk_index: u64 = 0;
         let mut message_chunk_count: u64 = 0;
         let mut first_token_emitted = false;
@@ -358,6 +429,7 @@ where
             let event_result = match tokio::time::timeout(idle_timeout, stream.next()).await {
                 Ok(Some(event_result)) => event_result,
                 Ok(None) => break,
+                Err(_) if refusal.is_some() => break,
                 Err(_elapsed) => {
                     let err = SamplingError::IdleTimeout {
                         elapsed_secs: idle_timeout.as_secs(),
@@ -372,6 +444,7 @@ where
 
             let item = match event_result {
                 Ok(item) => item.into(),
+                Err(_) if refusal.is_some() => break,
                 Err(err) => {
                     yield SamplingEvent::Failed {
                         request_id: request_id.clone(),
@@ -393,17 +466,38 @@ where
                 output_observed.store(true, Ordering::Relaxed);
             }
 
-            // A confident midstream signal aborts the attempt immediately.
-            // Terminal frames are processed so their complete response items remain available to the retry loop
-            // `drive_l2` rejects the completed response before it can be accepted
+            // Refusals can precede a final message, coexist with calls or be
+            // reported only by the terminal snapshot. Never replay that frame.
+            let detail = match &event {
+                ResponseStreamEvent::ResponseRefusalDelta(e) => {
+                    refusal.get_or_insert_with(String::new).push_str(&e.delta);
+                    None
+                }
+                ResponseStreamEvent::ResponseRefusalDone(e) => Some(e.refusal.as_str()),
+                ResponseStreamEvent::ResponseOutputItemAdded(e) => item_refusal(&e.item),
+                ResponseStreamEvent::ResponseOutputItemDone(e) => item_refusal(&e.item),
+                ResponseStreamEvent::ResponseCompleted(e) => response_refusal(&e.response),
+                ResponseStreamEvent::ResponseIncomplete(e) => response_refusal(&e.response),
+                ResponseStreamEvent::ResponseFailed(e) => response_refusal(&e.response),
+                _ => None,
+            };
+            if let Some(detail) = detail
+                && (!detail.is_empty() || refusal.is_none())
+            {
+                refusal = Some(detail.to_owned());
+            }
             let is_terminal_response = matches!(
                 &event,
                 ResponseStreamEvent::ResponseCompleted(_)
                     | ResponseStreamEvent::ResponseIncomplete(_)
+                    | ResponseStreamEvent::ResponseFailed(_)
+                    | ResponseStreamEvent::ResponseError(_)
             );
-            // Observation happens before the abort gate so the aborting frame lands in the capture like any other
-            // The attempt is discarded either way, so nothing here reaches downstream consumers
-            observe_for_recovery(&failed_response, &event);
+            if refusal.is_none() {
+                observe_for_recovery(&failed_response, &event);
+            } else if !is_terminal_response {
+                continue;
+            }
 
             if !is_terminal_response
                 && let Some(triggers) = doom_loop.as_ref().and_then(|c| c.abort_triggers())
@@ -539,65 +633,38 @@ where
                 }
 
                 ResponseStreamEvent::ResponseIncomplete(incomplete_event) => {
+                    expected_status = Status::Incomplete;
                     final_response = Some(incomplete_event.response);
                     should_break = true;
                 }
 
                 ResponseStreamEvent::ResponseFailed(failed_event) => {
-                    let response = failed_event.response;
-                    // async-openai 0.42.1 types `ResponseError.code` as `ResponseErrorCode`
-                    // (the fork carried a bare string). Its serialized form is the wire spelling
-                    // (`server_error`, or the untagged `Other` string) — what the message and the
-                    // `ApiErrorCode` classification always consumed.
-                    let error_code_str = response
-                        .error
-                        .as_ref()
-                        .and_then(|e| {
-                            serde_json::to_value(&e.code)
-                                .ok()
-                                .and_then(|v| v.as_str().map(str::to_owned))
-                        });
-                    let error_message = match (&response.error, &error_code_str) {
-                        (Some(e), Some(code)) => format!("{code}: {}", e.message),
-                        _ => "Response failed with unknown error".to_string(),
-                    };
-                    let err = SamplingError::Api {
-                        status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-                        message: error_message,
-                        model_metadata: None,
-                        retry_after_secs: None,
-                        should_retry: None,
-                        error_code: error_code_str
-                            .as_deref()
-                            .map(xai_grok_sampling_types::ApiErrorCode::parse),
-                    };
-                    yield SamplingEvent::Failed {
-                        request_id: request_id.clone(),
-                        error: SamplingErrorInfo::from(&err),
-                    };
-                    return;
+                    if refusal.is_none() {
+                        let err = response_failure(&failed_event.response);
+                        if !err.is_policy_refusal() {
+                            yield SamplingEvent::Failed {
+                                request_id,
+                                error: SamplingErrorInfo::from(&err),
+                            };
+                            return;
+                        }
+                        refusal = Some(String::new());
+                    }
+                    final_response = Some(failed_event.response);
+                    break;
                 }
 
                 ResponseStreamEvent::ResponseError(error_event) => {
-                    let error_message = format!(
-                        "{}: {}",
-                        error_event.code.as_deref().unwrap_or("error"),
-                        error_event.message
-                    );
-                    let err = SamplingError::Api {
-                        status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-                        message: error_message,
-                        model_metadata: None,
-                        retry_after_secs: None,
-                        should_retry: None,
-                        // The wire code, absent when the event carried none.
-                        error_code: error_event
-                            .code
-                            .as_deref()
-                            .map(xai_grok_sampling_types::ApiErrorCode::parse),
+                    if refusal.is_some() {
+                        break;
+                    }
+                    let err = SamplingError::StreamError {
+                        error_type: "response.error".into(),
+                        message: error_event.message,
+                        code: error_event.code.as_deref().map(xai_grok_sampling_types::ApiErrorCode::parse),
                     };
                     yield SamplingEvent::Failed {
-                        request_id: request_id.clone(),
+                        request_id,
                         error: SamplingErrorInfo::from(&err),
                     };
                     return;
@@ -674,20 +741,11 @@ where
                         // `query` and `limit` are read out of the `arguments` OBJECT, which is
                         // empty on the `added` skeleton and populated on this completed copy;
                         // a `done` copy that never reached `completed` is not answered.
-                        // The `SamplingEvent::ToolSearchCallReceived` handler opens a pager card
-                        // keyed on this `call_id`
-                        // (`xai-grok-shell/src/session/acp_session_impl/sampling_events.rs:601`).
-                        // The update that retires it is the `SamplingEvent::ToolSearchCompleted`
-                        // handler at `sampling_events.rs:632`, which only an answer frame can
-                        // feed: `discovery_call_id` (`stream/responses.rs:148`) maps
-                        // `rs::ToolSearchExecutionType::Server` to `None`. The stream's terminal
-                        // `Failed` arm (`sampling_events.rs:494-539`) emits no `ToolCallUpdate` of
-                        // its own.
                         rs::OutputItem::ToolSearchCall(tsc) => {
                             let key = discovery_call_id(tsc.execution, tsc.call_id.as_deref())
                                 .filter(|_| tsc.status == rs::FunctionCallStatus::Completed);
                             if let Some(call_id) = key {
-                                yield SamplingEvent::ToolSearchCallReceived {
+                                discovery_updates.push(SamplingEvent::ToolSearchCallReceived {
                                     request_id: request_id.clone(),
                                     call_id: call_id.to_string(),
                                     query: tsc
@@ -701,7 +759,7 @@ where
                                         .get("limit")
                                         .and_then(serde_json::Value::as_u64)
                                         .unwrap_or(TOOL_SEARCH_DEFAULT_LIMIT),
-                                };
+                                });
                             }
                         }
                         // The search ANSWER, decoded. `result_count` is the length of the item's
@@ -714,12 +772,12 @@ where
                             if let Some(call_id) =
                                 discovery_call_id(tso.execution, tso.call_id.as_deref())
                             {
-                                yield SamplingEvent::ToolSearchCompleted {
+                                discovery_updates.push(SamplingEvent::ToolSearchCompleted {
                                     request_id: request_id.clone(),
                                     call_id: call_id.to_string(),
                                     result_count: tso.tools.len(),
                                     status: tool_search_output_status(tso.status),
-                                };
+                                });
                             }
                         }
                         _ => {}
@@ -762,21 +820,11 @@ where
         let mut response = match final_response {
             Some(r) => r,
             None => {
-                let err = SamplingError::Api {
-                    status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-                    message: "No ResponseCompleted or ResponseIncomplete event received from \
-                              Responses API"
-                        .to_string(),
-                    model_metadata: None,
-                    retry_after_secs: None,
-                    should_retry: None,
-                    // Synthesized client-side; no wire envelope to read.
-                    error_code: None,
-                };
-                yield SamplingEvent::Failed {
-                    request_id: request_id.clone(),
-                    error: SamplingErrorInfo::from(&err),
-                };
+                if refusal.is_some() {
+                    yield super::refusal_without_terminal(request_id);
+                } else {
+                    yield super::invalid_terminal(request_id, "No ResponseCompleted or ResponseIncomplete event received from Responses API");
+                }
                 return;
             }
         };
@@ -804,6 +852,23 @@ where
             .and_then(|m| m.remove(crate::client::COST_USD_TICKS_METADATA_KEY))
             .and_then(|s| s.parse::<i64>().ok());
 
+        if refusal.is_some() {
+            yield SamplingEvent::Completed {
+                request_id,
+                response: Box::new(super::refusal_response(
+                    usage, cost_usd_ticks, Some(response.model), refusal.filter(|message| !message.is_empty()),
+                )),
+                metrics: InferenceLatencyStats::from_timestamps(stream_start, &chunk_timestamps, Instant::now()),
+            };
+            return;
+        }
+        if response.status != expected_status || response.error.is_some() {
+            yield SamplingEvent::Failed {
+                request_id,
+                error: SamplingErrorInfo::from(&response_failure(&response)),
+            };
+            return;
+        }
         let status = response.status.clone();
         // Wire reason for an incomplete response (the `INCOMPLETE_REASON_*` values above)
         // It is captured before `response` is consumed below
@@ -838,9 +903,6 @@ where
         let incomplete_classification: Option<(StopReason, Option<messages_types::StopReason>)> =
             if matches!(status, Status::Incomplete) {
                 Some(match incomplete_reason.as_deref() {
-                    // A moderation cut ("content_filter") maps to ContentFilter, not Length
-                    // A filter-cut response must never be salvaged and continued by `LengthPolicy`
-                    Some(INCOMPLETE_REASON_CONTENT_FILTER) => (StopReason::ContentFilter, None),
                     Some(INCOMPLETE_REASON_MAX_OUTPUT_TOKENS) => (
                         StopReason::Length,
                         Some(messages_types::StopReason::MaxTokens),
@@ -863,14 +925,10 @@ where
                         );
                         (StopReason::Length, None)
                     }
-                    // An Incomplete response without a reason is a length cut with nothing to carry
-                    None => (StopReason::Length, None),
-                    Some(other) => {
-                        tracing::warn!(
-                            reason = %other,
-                            "unknown incomplete reason; treating as Length"
-                        );
-                        (StopReason::Length, None)
+                    // Only an explicit length cut authorizes a continuation.
+                    _ => {
+                        yield super::invalid_terminal(request_id, "Responses incomplete terminal without a known reason");
+                        return;
                     }
                 })
             } else {
@@ -954,6 +1012,9 @@ where
             stop_sequence: None,
         };
 
+        for update in discovery_updates {
+            yield update;
+        }
         yield SamplingEvent::Completed {
             request_id: request_id.clone(),
             response: Box::new(conversation_response),
@@ -1129,7 +1190,8 @@ mod tests {
         match events.last().unwrap() {
             SamplingEvent::Failed { error, .. } => {
                 assert_eq!(error.kind, crate::events::SamplingErrorKind::Api);
-                assert_eq!(error.status_code, Some(500));
+                assert_eq!(error.status_code, None);
+                assert!(!error.is_retryable);
             }
             other => panic!("expected Failed, got {other:?}"),
         }
@@ -1216,29 +1278,104 @@ mod tests {
         );
     }
 
-    /// A missing `incomplete_details` still maps to Length: an Incomplete response must never look like a clean Stop.
+    #[test]
+    fn unary_failed_and_unclassified_incomplete_responses_are_terminal() {
+        let failed = build_response(rs_types::Status::Failed);
+        assert!(!validate_unary_terminal(&failed).unwrap_err().is_retryable());
+        let mut incomplete = build_response(rs_types::Status::Incomplete);
+        assert!(
+            !validate_unary_terminal(&incomplete)
+                .unwrap_err()
+                .is_retryable()
+        );
+        incomplete.incomplete_details = Some(rs_types::IncompleteDetails {
+            reason: "content_filter".into(),
+        });
+        assert!(
+            validate_unary_terminal(&incomplete)
+                .unwrap_err()
+                .is_policy_refusal()
+        );
+        assert!(validate_unary_terminal(&empty_completed_response()).is_ok());
+    }
+
     #[tokio::test]
-    async fn incomplete_without_details_maps_to_length() {
-        let event =
+    async fn incomplete_without_known_reason_cannot_authorize_length_salvage() {
+        let missing =
             rs::ResponseStreamEvent::ResponseIncomplete(rs_types::ResponseIncompleteEvent {
                 response: build_response(rs_types::Status::Incomplete),
                 sequence_number: 0,
             });
-        let raw = stream::iter(vec![Ok(text_delta_event("cut")), Ok(event)]).boxed();
+        for event in [missing, incomplete_event("some_future_reason")] {
+            let raw = stream::iter(vec![Ok(text_delta_event("cut")), Ok(event)]).boxed();
+            let events = collect(stream_responses(
+                raw,
+                None,
+                rid(),
+                Duration::from_secs(1),
+                None,
+            ))
+            .await;
+            assert!(matches!(
+                events.last(), Some(SamplingEvent::Failed { error, .. }) if !error.is_retryable
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn refusal_precedes_pending_calls_and_anonymous_failure_never_retries() {
+        let mut response = build_response(rs_types::Status::Incomplete);
+        response.incomplete_details = Some(rs_types::IncompleteDetails {
+            reason: "content_filter".into(),
+        });
+        response.output.push(rs_types::OutputItem::FunctionCall(
+            rs_types::FunctionToolCall {
+                arguments: "{".into(),
+                call_id: "call".into(),
+                name: "search".into(),
+                id: None,
+                status: None,
+                namespace: None,
+                caller: None,
+                r#async: None,
+            },
+        ));
+        let event =
+            rs::ResponseStreamEvent::ResponseIncomplete(rs_types::ResponseIncompleteEvent {
+                response,
+                sequence_number: 1,
+            });
+        let raw = stream::iter(vec![Ok(event)]).boxed();
         let events = collect(stream_responses(
             raw,
             None,
             rid(),
-            Duration::from_secs(60),
+            Duration::from_secs(1),
             None,
         ))
         .await;
-        match events.last().unwrap() {
-            SamplingEvent::Completed { response, .. } => {
-                assert_eq!(response.stop_reason, Some(StopReason::Length));
-            }
-            other => panic!("expected Completed, got {other:?}"),
-        }
+        assert!(
+            matches!(events.last(), Some(SamplingEvent::Completed { response, .. })
+            if response.stop_reason == Some(StopReason::ContentFilter) && response.tool_calls().is_empty())
+        );
+
+        let failed = rs::ResponseStreamEvent::ResponseFailed(rs_types::ResponseFailedEvent {
+            response: build_response(rs_types::Status::Failed),
+            sequence_number: 1,
+        });
+        let raw = stream::iter(vec![Ok(text_delta_event("partial")), Ok(failed)]).boxed();
+        let events = collect(stream_responses(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(1),
+            None,
+        ))
+        .await;
+        assert!(
+            matches!(events.last(), Some(SamplingEvent::Failed { error, .. })
+            if error.status_code.is_none() && !error.is_retryable)
+        );
     }
 
     /// Pins the precedence where tool calls beat an Incomplete status.
@@ -1342,16 +1479,6 @@ mod tests {
         }
     }
 
-    /// The unknown-reason arm is the forward-compatibility story.
-    /// A wire value this client has never seen collapses to Length (salvageable, never a parse failure) and carries no raw reason.
-    #[tokio::test]
-    async fn incomplete_unknown_reason_maps_to_length() {
-        assert_eq!(
-            stop_reasons_for_incomplete("some_future_reason").await,
-            (Some(StopReason::Length), None)
-        );
-    }
-
     #[tokio::test]
     async fn text_delta_then_completed_yields_completed_with_stop() {
         let raw = stream::iter(vec![Ok(text_delta_event("hello")), Ok(completed_event())]).boxed();
@@ -1395,7 +1522,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn response_failed_yields_failed_500() {
+    async fn response_failed_preserves_transient_server_code() {
         let failed = rs::ResponseStreamEvent::ResponseFailed(rs_types::ResponseFailedEvent {
             response: failed_response_with_error("boom"),
             sequence_number: 0,
@@ -1413,7 +1540,8 @@ mod tests {
         match events.last().unwrap() {
             SamplingEvent::Failed { error, .. } => {
                 assert_eq!(error.kind, crate::events::SamplingErrorKind::Api);
-                assert_eq!(error.status_code, Some(500));
+                assert_eq!(error.status_code, None);
+                assert!(error.is_retryable);
                 assert!(error.message.contains("boom"));
                 // The wire code passes through verbatim; dropping it here would disable strip recovery for coded Responses failures
                 assert_eq!(
@@ -1428,7 +1556,6 @@ mod tests {
     }
 
     /// A coded `error` event must carry its code into the Failed info.
-    /// This is the whole mid-stream strip-recovery chain for the Responses backend (the synthesized 500 with its code classifies as an image error).
     #[tokio::test]
     async fn response_error_event_carries_code_into_failed() {
         let error_event = rs::ResponseStreamEvent::ResponseError(rs_types::ResponseErrorEvent {
@@ -1688,7 +1815,7 @@ mod tests {
                 delta: "no".into(),
             });
         let raw = stream::iter(vec![Ok(refusal), Ok(completed_event())]).boxed();
-        let _ = collect(stream_responses_tracked(
+        let events = collect(stream_responses_tracked(
             raw,
             None,
             rid(),
@@ -1700,6 +1827,11 @@ mod tests {
         .await;
 
         assert!(output_observed.load(Ordering::Relaxed));
+        assert!(
+            matches!(events.last(), Some(SamplingEvent::Completed { response, .. })
+            if response.stop_reason == Some(StopReason::ContentFilter)
+                && response.stop_message.as_deref() == Some("no"))
+        );
     }
 
     /// A server-side code-interpreter run is emitted as a generic backend tool call named "code_interpreter", the same shape as x_search.
@@ -1989,7 +2121,7 @@ mod tests {
         }
     }
 
-    /// An armed collector holding a confident signal aborts the attempt with a retryable doom-loop failure; all detector labels are emitted first.
+    /// An armed collector holding a confident signal aborts the attempt with a typed doom-loop failure; all detector labels are emitted first.
     /// After `disarm_abort`, the same stream completes and the signals ride the response.
     #[tokio::test]
     async fn confident_signal_aborts_stream_unless_disarmed() {
@@ -2020,7 +2152,7 @@ mod tests {
                     error.kind,
                     crate::events::SamplingErrorKind::DoomLoopDetected
                 );
-                assert!(error.is_retryable);
+                assert!(!error.is_retryable);
                 assert_eq!(
                     error.doom_loop_triggers.as_deref(),
                     Some(["tail_repetition:8@thinking".to_string()].as_slice())
@@ -2285,6 +2417,19 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn late_refusal_discards_client_discovery_updates() {
+        let events = stream_frames(vec![
+            live_frame(LIVE_CALL_DONE),
+            live_frame(r#"{"type":"response.refusal.delta","item_id":"m","output_index":1,"content_index":0,"sequence_number":4,"delta":"declined"}"#),
+        ]).await;
+        assert!(discovery_events(&events).is_empty());
+        assert!(matches!(
+            events.last(), Some(SamplingEvent::Completed { response, .. })
+                if response.stop_reason == Some(StopReason::ContentFilter)
+        ));
     }
 
     /// A frame bank is only evidence while it is still the banked bytes.

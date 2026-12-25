@@ -270,7 +270,13 @@ impl MvpAgent {
             lsp: parent_lsp,
             process_scope: parent_process_scope,
             client_hooks: Default::default(),
-            sampling_config: self.sampling_config.borrow().clone(),
+            sampling_config: {
+                let mut config = self.sampling_config.borrow().clone();
+                if let Some(parent) = ps {
+                    config.session_betas = parent.replay_scopes.clone();
+                }
+                config
+            },
             #[cfg(test)]
             setup_failure: None,
             #[cfg(test)]

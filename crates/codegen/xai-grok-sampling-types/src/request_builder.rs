@@ -268,6 +268,7 @@ pub struct MessagesRequestBuilder {
     thinking: Option<ThinkingConfig>,
     output_config: Option<OutputConfig>,
     metadata: Option<Metadata>,
+    context_management: Option<crate::messages::ContextManagement>,
 }
 
 impl MessagesRequestBuilder {
@@ -287,6 +288,7 @@ impl MessagesRequestBuilder {
             thinking: None,
             output_config: None,
             metadata: None,
+            context_management: None,
         }
     }
 
@@ -385,6 +387,11 @@ impl MessagesRequestBuilder {
         this
     }
 
+    pub fn context_management(mut self, edits: crate::messages::ContextManagement) -> Self {
+        self.context_management = Some(edits);
+        self
+    }
+
     pub fn metadata(self, metadata: Metadata) -> Self {
         let mut this = self;
         this.metadata = Some(metadata);
@@ -433,6 +440,7 @@ impl MessagesRequestBuilder {
             // MGW F1 (apex-ayl.115): the client funnel has no server-tool
             // surface — the trusted producer is the sole fill path.
             mcp_servers: None,
+            context_management: self.context_management,
         }))
     }
 }
@@ -952,6 +960,7 @@ mod tests {
             items: vec![
                 ConversationItem::user("user turn one"),
                 ConversationItem::Assistant(AssistantItem {
+                    replay: None,
                     content: "assistant reply one".into(),
                     tool_calls: vec![ToolCall {
                         namespace: None,

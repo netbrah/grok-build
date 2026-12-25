@@ -341,7 +341,7 @@ fn vertex_resource_slug_leaves_unsigned_calls_without_the_bypass_sentinel() {
 }
 
 #[test]
-fn native_call_ids_are_preserved_on_gemini_3_plus_and_omitted_before() {
+fn native_call_ids_are_bounded_on_gemini_3_plus_and_omitted_before() {
     let odd_id = "toolu_01AB:cd/ef";
     let long_id = "x".repeat(80);
     let items = |model: &str| {
@@ -355,10 +355,12 @@ fn native_call_ids_are_preserved_on_gemini_3_plus_and_omitted_before() {
     let b = body(&ConversationRequest::from_items(items(MODEL)).with_model(MODEL));
     let calls = parts(&b, 1);
     let results = parts(&b, 2);
-    assert_eq!(calls[0]["functionCall"]["id"], odd_id);
-    assert_eq!(results[0]["functionResponse"]["id"], odd_id);
-    assert_eq!(calls[1]["functionCall"]["id"], long_id);
-    assert_eq!(results[1]["functionResponse"]["id"], long_id);
+    for (call, result) in calls.iter().zip(results) {
+        let id = call["functionCall"]["id"].as_str().unwrap();
+        assert!(id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert_eq!(result["functionResponse"]["id"], id);
+    }
+    assert_ne!(calls[0]["functionCall"]["id"], calls[1]["functionCall"]["id"]);
 
     let older = "gemini-2.5-pro";
     let b = body(&ConversationRequest::from_items(items(older)).with_model(older));
@@ -420,8 +422,9 @@ fn native_ids_cannot_be_taken_by_normalised_foreign_ids() {
         ConversationItem::tool_result("call_a", "native"),
     ]);
     let b = body(&req);
-    assert_eq!(parts(&b, 1)[0]["functionCall"]["id"], "call_a_1");
-    assert_eq!(parts(&b, 2)[0]["functionResponse"]["id"], "call_a_1");
+    let alias = &parts(&b, 1)[0]["functionCall"]["id"];
+    assert_ne!(alias, "call_a");
+    assert_eq!(parts(&b, 2)[0]["functionResponse"]["id"], *alias);
     assert_eq!(parts(&b, 3)[0]["functionCall"]["id"], "call_a");
     assert_eq!(parts(&b, 4)[0]["functionResponse"]["id"], "call_a");
 }

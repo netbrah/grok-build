@@ -1,5 +1,4 @@
-//! Shared cache-aligned request building for recap-style auxiliary model calls (recap, title refresh).
-//! `/btw` reuses the request skeleton.
+//! Capture and compile parent-aligned side calls and independent utility requests.
 
 use super::*;
 
@@ -62,33 +61,20 @@ pub(crate) fn log_prompt_cache_usage(
 }
 
 /// What differs between the two calls that reuse the parent's prompt cache.
-/// The shared parts live in [`SessionActor::parent_cached_request`].
+/// The shared parts live in [`SessionActor::compile_parent_request`].
 pub(crate) struct AuxCall {
     pub(crate) items: Vec<ConversationItem>,
     pub(crate) tools: ToolSpecBundle,
     pub(crate) hosted_tools: Vec<xai_grok_sampling_types::HostedTool>,
-    pub(crate) model: String,
-    pub(crate) supports_search_tool: bool,
-    pub(crate) tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
-    /// Must match the main turn's, or the prompt differs before the conversation history even starts.
-    pub(crate) reasoning_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
-    /// apex-ayl.86 (SDD §3.6 fill directive, review-fix m-1): the shell-resolved wire tier for ultra; `None` lets egress fall back to wire "max" (I9).
-    pub(crate) ultra_wire_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
-    /// Says whether the cache key gets sent, which is what decides the conv id below.
-    pub(crate) backend: crate::sampling::ApiBackend,
+    pub(crate) config: xai_grok_sampling_types::SamplingConfig,
+    pub(crate) latch: crate::session::persistence::NativeFormLatch,
     pub(crate) conv_id: String,
     pub(crate) req_id: String,
-    /// Captured in async `prepare_side_call` from `pending_switch_target`.
-    /// `parent_cached_request` is sync, so this is how the armed target reaches it.
-    /// `None` leaves the copied items untouched.
-    pub(crate) pending_switch: Option<super::switch_projection::SwitchTarget>,
-    /// Copied from the bound row. `None` is ineligible for namespace deferral.
-    pub(crate) responses_dialect: Option<xai_grok_sampling_types::ResponsesReplayDialect>,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Set when an auxiliary projection returns `Err` and the tools are kept.
+    /// Set when an auxiliary projection refuses before dispatch.
     pub(crate) static AUX_BRIDGE_PROJECTION_FAILED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
@@ -101,8 +87,10 @@ pub(crate) struct SideCallSetup {
     pub(crate) context_window: u64,
     pub(crate) model: String,
     /// Must match the main turn so the side-call shares the prompt-cache prefix.
+    #[cfg(test)]
     pub(crate) reasoning_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
     /// apex-ayl.86 (SDD §3.6 fill directive, review-fix m-1): carried to the AuxCall sites below so side-call egress keeps the parent's resolved wire tier.
+    #[cfg(test)]
     pub(crate) ultra_wire_effort: Option<xai_grok_sampling_types::ReasoningEffort>,
     /// The history requirement this setup captured for itself, in one place
     /// (design r4 §4 step 8). `prepare_side_call` is the only writer. It stores
@@ -113,19 +101,16 @@ pub(crate) struct SideCallSetup {
     /// deciding for itself. The field is private so no other module can build
     /// a setup with an entry `prepare_side_call` never approved.
     history_entry: xai_chat_state::NativeHistoryEntry,
-    /// Armed switch target, captured once per setup. `None` when the marker is
-    /// not armed. Send sites copy it onto [`AuxCall`].
-    pending_switch: Option<super::switch_projection::SwitchTarget>,
+    pub(crate) history: Vec<ConversationItem>,
+    tools: ToolSpecBundle,
+    hosted_tools: Vec<xai_grok_sampling_types::HostedTool>,
+    latch: crate::session::persistence::NativeFormLatch,
 }
 
 impl SideCallSetup {
     /// The entry this setup captured; see [`SideCallSetup::history_entry`].
     pub(crate) fn history_entry(&self) -> &xai_chat_state::NativeHistoryEntry {
         &self.history_entry
-    }
-
-    pub(crate) fn pending_switch(&self) -> Option<&super::switch_projection::SwitchTarget> {
-        self.pending_switch.as_ref()
     }
 }
 
@@ -143,8 +128,7 @@ impl SessionActor {
     /// Explicit-context wrapper for an auxiliary call (design r4 §4 step 8).
     ///
     /// Takes the call and the captured history entry as separate values. An
-    /// Inactive entry delegates to [`Self::parent_cached_request`] and so sends
-    /// exactly the bytes the auxiliary route sent before native history existed.
+    /// Inactive entry delegates to [`Self::compile_parent_request`].
     /// A Selected entry rewrites discovery items to the send-only neutral
     /// sentence and does not write durable native history.
     pub(crate) fn parent_cached_request_with_history_entry(
@@ -154,10 +138,10 @@ impl SessionActor {
     ) -> Result<ConversationRequest, acp::Error> {
         match captured_entry.requirement() {
             xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive => {
-                Ok(self.parent_cached_request(call))
+                self.compile_parent_request(call)
             }
             xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected => {
-                let mut request = self.parent_cached_request(call);
+                let mut request = self.compile_parent_request(call)?;
                 for item in &mut request.items {
                     if let ConversationItem::Discovery { item: discovery } = item {
                         let text = xai_grok_sampling_types::conversation::projection::send_only_neutral_text(
@@ -171,29 +155,31 @@ impl SessionActor {
         }
     }
 
-    /// Request skeleton for an auxiliary call that replays the parent conversation under the parent's `prompt_cache_key`.
-    /// Temperature stays unset: cli-chat-proxy may inject a `thinking` config, and the Messages API then requires temperature == 1.
+    #[cfg(test)]
     pub(crate) fn parent_cached_request(&self, call: AuxCall) -> ConversationRequest {
+        self.compile_parent_request(call)
+            .expect("valid auxiliary projection")
+    }
+
+    fn compile_parent_request(&self, call: AuxCall) -> Result<ConversationRequest, acp::Error> {
+        let config = &call.config;
         let session_id = self.session_info.id.to_string();
-        // Only the Responses mapping sends the cache key
-        // On the other backends the conv id is what ties a call to its conversation, so it has to stay the parent session id
-        // The `btw-`/`recap-` label still shows up in `x_grok_req_id`
-        let conv_id = if call.backend.forwards_prompt_cache_key() {
+        // Backends without prompt_cache_key use the parent conversation ID for cache routing.
+        let conv_id = if config.api_backend.forwards_prompt_cache_key() {
             call.conv_id
         } else {
             session_id.clone()
         };
-        let bundle = call.tools.into_for_backend(&call.backend);
+        let bundle = call.tools.into_for_backend(&config.api_backend);
         // Admission uses the captured installed flag and the pre-selection tool surface
         // (unlike the primary turn, which strips before `for_row`). On a bridge-only
         // Messages+sst surface `search_admission.admitted()` stays true here while
         // `stored` resolves Inactive; mode parity (`kpn9_mode_parity`) is parity of
         // the settled `NativeHistoryRequirement`, not of `search_admission`.
         let search_admission = Some(xai_grok_sampling_types::SearchAdmission::for_row(
-            call.supports_search_tool,
+            config.supports_search_tool,
             &bundle.specs,
         ));
-        let tool_search = self.models_manager.model_tool_search(&call.model);
         let membership = bundle.mcp_membership.clone();
         let (tools, native_eligible_inputs, _) =
             xai_chat_state::NativeToolCandidates::with_mcp_membership(
@@ -201,20 +187,14 @@ impl SessionActor {
                 membership.clone(),
             )
             .with_native_inputs(bundle.native_inputs.clone())
-            .select_with_drops(&xai_grok_sampling_types::SamplingConfig {
-                api_backend: call.backend.clone(),
-                supports_search_tool: call.supports_search_tool,
-                tool_search,
-                responses_dialect: call.responses_dialect,
-                ..Default::default()
-            });
+            .select_with_drops(config);
         // Same post-strip vote, form-latch gate (ruling 8), and history demote
         // as the primary turn (n9), over the parent history this call replays.
         // Side calls read the latch for mode parity and never mutate it.
-        let latch_snapshot = *self.native_form_latch.lock();
+        let latch_snapshot = call.latch;
         let vote = super::switch_projection::vote_native_history(
-            &call.backend,
-            call.supports_search_tool,
+            &config.api_backend,
+            config.supports_search_tool,
             &tools,
             |spec| spec.name.as_str(),
         );
@@ -224,38 +204,24 @@ impl SessionActor {
             vote.settle(&call.items)
         };
         let projection = BridgeDeclarationProjection::prepared(bundle, membership);
-        // Request-local only. Armed marker required; the store and the marker stay as they are.
-        let items = match call.pending_switch.as_ref() {
-            Some(target) => super::switch_projection::project_request_items(call.items, target),
-            None => call.items,
-        };
-        let mut request = ConversationRequest {
-            items: xai_chat_state::compaction_utils::ModelRequestHistory::from_raw(items)
-                .into_items(),
-            tools,
-            hosted_tools: call.hosted_tools,
-            search_admission,
-            tool_search_variants: call.tool_search_variants,
-            native_eligible_inputs,
-            tool_search,
-            responses_dialect: call.responses_dialect,
-            model: Some(call.model),
-            temperature: None,
-            // Effort changes the prompt ahead of the conversation history, so dropping it here would share no prefix with the main turn.
-            reasoning_effort: call.reasoning_effort,
-            // apex-ayl.86 (SDD §3.6 fill directive, review-fix m-1): carry the parent's resolved wire tier so side-call egress does not degrade ultra to the "max" fallback.
-            ultra_wire_effort: call.ultra_wire_effort,
-            x_grok_conv_id: Some(conv_id),
-            x_grok_req_id: Some(call.req_id),
-            x_grok_session_id: Some(session_id.clone()),
-            x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
-            prompt_cache_key: Some(session_id),
-            // Side calls persist text and never execute tools (the attached tools only align the prompt-cache prefix)
-            // A Length sample must fail rather than salvage
-            length_policy: xai_grok_sampling_types::LengthPolicy::Fail,
-            thinking_cut_after_item: latch_snapshot.thinking_cut_after_item,
-            ..Default::default()
-        };
+        let mut request = xai_grok_sampling_types::HistoryProjector::compile_prefix(
+            config,
+            ConversationRequest {
+                items: xai_chat_state::compaction_utils::ModelRequestHistory::from_raw(call.items)
+                    .into_items(),
+                tools,
+                hosted_tools: call.hosted_tools,
+                search_admission,
+                native_eligible_inputs,
+                x_grok_conv_id: Some(conv_id),
+                x_grok_req_id: Some(call.req_id),
+                x_grok_session_id: Some(session_id),
+                x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
+                thinking_cut_after_item: latch_snapshot.thinking_cut_after_item,
+                ..Default::default()
+            },
+            xai_grok_sampling_types::PrefixPurpose::SideCall,
+        );
         #[cfg(test)]
         tests::record_auxiliary_build(&request);
         // Auxiliary calls project bridge declarations on rows that withhold the
@@ -264,37 +230,51 @@ impl SessionActor {
         // `SideCallPrefixParity` P7).
         // All other auxiliary calls run only site-3 observation/projection so
         // Messages side calls keep `search_tool`/`use_tool` (#37 / F2).
-        let bridge_projection_result = if bridge_withhold_eligible(&request, &call.backend)
+        let bridge_projection_result = if bridge_withhold_eligible(&request, &config.api_backend)
             || (matches!(
-                call.backend,
+                config.api_backend,
                 xai_grok_sampling_types::ApiBackend::Responses
                     | xai_grok_sampling_types::ApiBackend::Interactions
-            ) && search_admission.is_some_and(xai_grok_sampling_types::SearchAdmission::admitted))
+            ) && search_admission
+                .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted))
         {
             self.project_bridge_declarations(
                 &mut request,
-                &call.backend,
-                call.supports_search_tool,
+                &config.api_backend,
+                config.supports_search_tool,
                 &projection,
                 stored,
             )
         } else {
-            self.project_auxiliary_site3_only(&mut request, &call.backend, stored)
+            self.project_auxiliary_site3_only(&mut request, &config.api_backend, stored)
         };
-        if let Err(error) = bridge_projection_result
-        {
+        if let Err(error) = bridge_projection_result {
             #[cfg(test)]
             AUX_BRIDGE_PROJECTION_FAILED.with(|failed| failed.set(true));
-            tracing::error!(%error, "auxiliary bridge projection failed; retaining selected tools");
+            return Err(acp::Error::internal_error()
+                .data(format!("auxiliary tool projection failed: {error}")));
         }
-        request
+        Ok(request)
     }
 
-    /// Prepare the shared pieces of a recap-style side-call (recap and title refresh): the sampling client and the config both need.
+    /// Capture the parent history, tool declarations and client for a title or side question.
     /// Recap-style side-calls preserve reasoning so their conversation prefix stays byte-identical to the parent turn.
     /// Messages strips reasoning only when the matching effort cannot emit a top-level thinking configuration.
     pub(crate) async fn prepare_side_call(&self) -> Result<SideCallSetup, acp::Error> {
-        let mut binding = self.capture_transport_binding_or_default().await;
+        let (snapshot, history) = self
+            .capture_turn_history()
+            .await
+            .ok_or_else(|| acp::Error::internal_error().data("auxiliary request capture failed"))?;
+        let mut binding = snapshot.binding;
+        let history = super::compaction::apply_turn_image_budget_and_prune(
+            &self.chat_state_handle,
+            &binding.config,
+            history,
+        )
+        .await;
+        let latch = *self.native_form_latch.lock();
+        let hosted_tools = self.captured_hosted_tools();
+        let tools = self.prepare_side_call_tool_specs(&binding).await;
         #[cfg(test)]
         tests::after_auxiliary_capture(self).await;
         let client = self
@@ -302,6 +282,7 @@ impl SessionActor {
             .await?;
         let context_window = binding.config.context_window.get();
         let reasoning_effort = binding.config.reasoning_effort;
+        #[cfg(test)]
         let ultra_wire_effort = binding.config.ultra_wire_effort;
         let strip_reasoning =
             should_strip_side_call_reasoning(client.api_backend(), reasoning_effort);
@@ -318,20 +299,31 @@ impl SessionActor {
             false,
         );
         let history_entry = xai_chat_state::NativeHistoryEntry::send_only(requirement);
-        // After the Selected refusal: a refused call never builds a setup.
-        // `None` when the marker is not armed, so an unarmed side call keeps its bytes.
-        let pending_switch = Box::pin(self.pending_switch_target()).await;
         Ok(SideCallSetup {
             binding,
             client,
             strip_reasoning,
             context_window,
             model,
+            #[cfg(test)]
             reasoning_effort,
+            #[cfg(test)]
             ultra_wire_effort,
             history_entry,
-            pending_switch,
+            history,
+            tools,
+            hosted_tools,
+            latch,
         })
+    }
+
+    pub(super) fn captured_hosted_tools(&self) -> Vec<xai_grok_sampling_types::HostedTool> {
+        self.switches
+            .turn
+            .borrow()
+            .as_ref()
+            .map(|turn| turn.hosted_tools.clone())
+            .unwrap_or_else(|| self.hosted_tools_for_turn())
     }
 
     pub(super) async fn prepare_side_call_tool_specs(
@@ -362,9 +354,10 @@ impl SessionActor {
             .with_mcp_membership(membership)
     }
 
-    /// Build the cache-aligned request for a recap-style side-call via [`Self::parent_cached_request`].
+    /// Build a captured auxiliary request for a test.
     /// Uses the main turn's tool and hosted-tool specs and matching reasoning effort so the prompt-cache prefix stays warm.
     /// The instructions keep outputs short and the clean helpers cap length as a safety net, so an explicit token cap isn't needed.
+    #[cfg(test)]
     pub(crate) async fn side_call_request(
         &self,
         setup: &SideCallSetup,
@@ -372,28 +365,29 @@ impl SessionActor {
         x_grok_conv_id: String,
         x_grok_req_id: String,
     ) -> ConversationRequest {
-        let tools = self.prepare_side_call_tool_specs(&setup.binding).await;
-        // Mirror the main turn's hosted tools (overrides folded in) so a side-call can't search past the active cutoff.
-        let hosted_tools = self.hosted_tools_for_turn();
+        self.build_side_call_request(setup, items, x_grok_conv_id, x_grok_req_id)
+            .expect("valid auxiliary projection")
+    }
+
+    pub(super) fn build_side_call_request(
+        &self,
+        setup: &SideCallSetup,
+        items: Vec<ConversationItem>,
+        conv_id: String,
+        req_id: String,
+    ) -> Result<ConversationRequest, acp::Error> {
         self.parent_cached_request_with_history_entry(
             AuxCall {
                 items,
-                tools,
-                hosted_tools,
-                model: setup.model.clone(),
-                supports_search_tool: setup.binding.config.supports_search_tool,
-                tool_search_variants: setup.binding.config.tool_search_variants.clone(),
-                reasoning_effort: setup.reasoning_effort,
-                ultra_wire_effort: setup.ultra_wire_effort,
-                backend: setup.client.api_backend(),
-                conv_id: x_grok_conv_id,
-                req_id: x_grok_req_id,
-                pending_switch: setup.pending_switch().cloned(),
-                responses_dialect: setup.binding.config.responses_dialect,
+                tools: setup.tools.clone(),
+                hosted_tools: setup.hosted_tools.clone(),
+                config: setup.binding.config.clone(),
+                latch: setup.latch,
+                conv_id,
+                req_id,
             },
             setup.history_entry(),
         )
-        .expect("an auxiliary history entry builds a request")
     }
 
     /// Invalidate in-flight recap-style side-calls when a real user prompt is accepted (at queue time or turn start).
@@ -415,31 +409,71 @@ pub(crate) async fn dispatch_auxiliary_collect(
     client: &xai_grok_sampler::SamplingClient,
     entry: &xai_chat_state::NativeHistoryEntry,
     request: xai_grok_sampling_types::ConversationRequest,
-) -> Result<
-    xai_grok_sampling_types::ConversationResponse,
-    xai_grok_sampling_types::SamplingError,
-> {
-        use xai_grok_sampling_types::conversation::native_search_history::{
-            NativeHistoryRequirement, NativePlanRefusal,
-        };
-        use xai_grok_sampling_types::request_validation::{
-            RequestValidationError, check_native_history_request,
-        };
-        if entry.requirement() == NativeHistoryRequirement::Selected {
-            let native = request.native_history.as_ref().ok_or_else(|| {
-                xai_grok_sampling_types::SamplingError::from(RequestValidationError::NativeHistory {
-                    reason: NativePlanRefusal::MissingPlan,
-                })
-            })?;
-            check_native_history_request(&request, native.context(), native.plan()).map_err(
-                |reason| {
-                    xai_grok_sampling_types::SamplingError::from(RequestValidationError::NativeHistory {
-                        reason,
-                    })
-                },
-            )?;
-        }
-        client.conversation_collect(request).await
+) -> Result<xai_grok_sampling_types::ConversationResponse, xai_grok_sampling_types::SamplingError> {
+    use xai_grok_sampling_types::conversation::native_search_history::{
+        NativeHistoryRequirement, NativePlanRefusal,
+    };
+    use xai_grok_sampling_types::request_validation::{
+        RequestValidationError, check_native_history_request,
+    };
+    if entry.requirement() == NativeHistoryRequirement::Selected {
+        let native = request.native_history.as_ref().ok_or_else(|| {
+            xai_grok_sampling_types::SamplingError::from(RequestValidationError::NativeHistory {
+                reason: NativePlanRefusal::MissingPlan,
+            })
+        })?;
+        check_native_history_request(&request, native.context(), native.plan()).map_err(
+            |reason| {
+                xai_grok_sampling_types::SamplingError::from(
+                    RequestValidationError::NativeHistory { reason },
+                )
+            },
+        )?;
+    }
+    client
+        .conversation_collect(request)
+        .await
+        .and_then(require_text_response)
+}
+
+/// An independent utility receives only its own instructions and resolved model.
+pub(super) fn utility_request(
+    backend: xai_grok_sampling_types::ApiBackend,
+    request: ConversationRequest,
+) -> ConversationRequest {
+    xai_grok_sampling_types::HistoryProjector::compile_prefix(
+        &xai_grok_sampling_types::SamplingConfig {
+            api_backend: backend,
+            model: request.model.clone().unwrap_or_default(),
+            reasoning_effort: request.reasoning_effort,
+            ultra_wire_effort: request.ultra_wire_effort,
+            ..Default::default()
+        },
+        request,
+        xai_grok_sampling_types::PrefixPurpose::Utility,
+    )
+}
+
+/// Partial prose accompanying a policy stop or a tool action is never a result.
+pub(super) fn require_text_response(
+    response: xai_grok_sampling_types::ConversationResponse,
+) -> Result<xai_grok_sampling_types::ConversationResponse, xai_grok_sampling_types::SamplingError> {
+    use xai_grok_sampling_types::{SamplingError, StopReason};
+    if response.stop_reason == Some(StopReason::ContentFilter) {
+        return Err(SamplingError::incomplete_turn(
+            "the provider declined the auxiliary request",
+        ));
+    }
+    if response.stop_reason != Some(StopReason::Stop)
+        || !response.tool_calls().is_empty()
+        || response.discovery_items().next().is_some()
+        || response.backend_tool_items().next().is_some()
+    {
+        return Err(SamplingError::incomplete_turn(
+            "auxiliary call requires a completed text response",
+        ));
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -512,16 +546,16 @@ pub(super) mod tests {
             items: Vec::new(),
             tools: super::super::ToolSpecBundle::without_identity(tools),
             hosted_tools: Vec::new(),
-            model: model.to_owned(),
-            supports_search_tool: true,
-            tool_search_variants: None,
-            reasoning_effort: None,
-            ultra_wire_effort: None,
-            backend: crate::sampling::ApiBackend::Responses,
+            config: xai_grok_sampling_types::SamplingConfig {
+                model: model.to_owned(),
+                api_backend: crate::sampling::ApiBackend::Responses,
+                supports_search_tool: true,
+                responses_dialect: None,
+                ..Default::default()
+            },
+            latch: Default::default(),
             conv_id: "aux-conv".to_owned(),
             req_id: "aux-req".to_owned(),
-            pending_switch: None,
-            responses_dialect: None,
         }
     }
 
@@ -936,16 +970,13 @@ pub(super) mod tests {
                     )],
                     tools: actor.prepare_parent_tool_bundle(),
                     hosted_tools: Vec::new(),
-                    model: fixture.a.config.model.clone(),
-                    supports_search_tool: fixture.a.config.supports_search_tool,
-                    tool_search_variants: fixture.a.config.tool_search_variants.clone(),
-                    reasoning_effort: fixture.a.config.reasoning_effort,
-                    ultra_wire_effort: fixture.a.config.ultra_wire_effort,
-                    backend: crate::sampling::ApiBackend::Messages,
+                    config: xai_grok_sampling_types::SamplingConfig {
+                        api_backend: crate::sampling::ApiBackend::Messages,
+                        ..fixture.a.config.clone()
+                    },
+                    latch: Default::default(),
                     conv_id: "aux-conv".into(),
                     req_id: "aux-req".into(),
-                    pending_switch: None,
-                    responses_dialect: fixture.a.config.responses_dialect,
                 };
                 let legacy = actor.parent_cached_request(call());
                 let inactive = actor
@@ -1070,7 +1101,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn auxiliary_title_remains_tool_free() {
+    async fn auxiliary_title_preserves_parent_tools_without_execution() {
         use xai_grok_sampling_types::{ApiBackend, SearchAdmission};
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -1109,14 +1140,8 @@ pub(super) mod tests {
                 assert_eq!(sends.len(), 1, "one production title send must be observed");
                 assert_eq!(sends[0].0, "title");
                 let request = &sends[0].1;
-                assert_eq!(
-                    (
-                        serde_json::to_value(&request.tools).unwrap(),
-                        &request.hosted_tools
-                    ),
-                    (serde_json::json!([]), &Vec::new()),
-                    "production title send must remain completely tool-free"
-                );
+                assert!(!request.tools.is_empty());
+                assert!(!request.hosted_tools.is_empty());
                 assert_eq!(
                     (
                         request.model.as_deref(),
@@ -1128,10 +1153,7 @@ pub(super) mod tests {
                         Some(a.config.model.as_str()),
                         a.config.reasoning_effort,
                         a.config.ultra_wire_effort,
-                        Some(SearchAdmission {
-                            supports_search_tool: true,
-                            has_searchable_tools: false
-                        })
+                        Some(SearchAdmission::for_row(true, &request.tools))
                     ),
                     "production title request must use its setup binding"
                 );
@@ -1145,10 +1167,8 @@ pub(super) mod tests {
                 );
                 let body = requests[0].body.as_ref().unwrap();
                 assert_eq!(body["model"], a.config.model);
-                assert!(
-                    body.get("tools")
-                        .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
-                );
+                assert!(!body["tools"].as_array().unwrap().is_empty());
+                assert_eq!(body["tool_choice"]["type"], "none");
                 assert!(actor.next_title_refresh_idx.get() > 0);
                 assert!(
                     std::iter::from_fn(|| persistence.try_recv().ok()).any(|message| matches!(
@@ -1451,59 +1471,117 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn native_candidates_do_not_admit_title() {
-        use xai_grok_sampling_types::{ApiBackend, SearchAdmission};
-        tokio::task::LocalSet::new().run_until(async {
-            let fixture = auxiliary_fixture(ApiBackend::Messages, true).await;
-            let mcp = register_auxiliary_mcp(&fixture.actor);
-            let (prepared, _) = fixture.actor.prepare_native_tool_candidates_timed().await;
-            let candidates = fixture.actor.turn_native_tool_candidates(&prepared);
-            let selected = candidates.select_for_row(&fixture.a.config);
-            assert_eq!(serde_json::to_value(&selected[selected.len() - mcp.len()..]).unwrap(), serde_json::to_value(&mcp).unwrap(),
-                "title exclusion must have registered, eligible MCP candidates to exclude");
-            assert!(!fixture.actor.hosted_tools_for_turn().is_empty());
-            let auxiliary_setup = fixture.actor.prepare_side_call().await.unwrap();
-            let auxiliary_request = fixture.actor.side_call_request(
-                &auxiliary_setup, vec![super::ConversationItem::user("title exclusion control")],
-                "title-control-conv".into(), "title-control-req".into(),
-            ).await;
-            let AuxiliaryFixture { actor, a, b, server_a, server_b, mut persistence, home: _home } = fixture;
-            let history = actor.chat_state_handle.get_conversation().await;
-            let actor = std::sync::Arc::new(actor);
-            let guard = AuxiliaryGuard::new(b.clone());
-            actor.maybe_refresh_title();
-            let task = actor.title_refresh_task.borrow_mut().take().expect("eligible title lifecycle owns its task");
-            tokio::time::timeout(std::time::Duration::from_secs(10), task).await.unwrap().unwrap();
-            let sends = guard.sends();
-            assert_eq!(sends.len(), 1);
-            assert_eq!(sends[0].0, "title");
-            let request = &sends[0].1;
-            assert_eq!((serde_json::to_value(&request.tools).unwrap(), &request.hosted_tools), (serde_json::json!([]), &Vec::new()),
-                "U6 actual title must stay empty despite eligible registered MCP candidates");
-            assert_eq!(request.search_admission, Some(SearchAdmission { supports_search_tool: true, has_searchable_tools: false }),
-                "U6 actual title must remain unadmitted on captured Messages-on");
-            assert_eq!((request.model.as_deref(), request.reasoning_effort, request.ultra_wire_effort),
-                (Some(a.config.model.as_str()), a.config.reasoning_effort, a.config.ultra_wire_effort));
-            assert_eq!(request.prompt_cache_key.as_deref(), Some(actor.session_info.id.0.as_ref()));
-            assert_eq!(request.x_grok_conv_id, request.prompt_cache_key);
-            assert!(server_b.requests().is_empty());
-            let wire = server_a.requests();
-            assert_eq!(wire.len(), 1);
-            assert_eq!(wire[0].path, "/v1/messages");
-            assert_eq!(wire[0].authorization.as_deref(), Some("Bearer u6-a-key"));
-            assert_eq!(wire[0].header("x-u6-row"), Some("a"));
-            let body = wire[0].body.as_ref().unwrap();
-            assert_eq!(body["model"], a.config.model);
-            assert!(body.get("tools").is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)),
-                "U6 actual title wire must carry neither MCP nor native search declarations");
-            assert!(actor.next_title_refresh_idx.get() > 0);
-            assert!(std::iter::from_fn(|| persistence.try_recv().ok()).any(|message| matches!(message, super::PersistenceMsg::RegenerateTitle(_))));
-            assert_eq!(serde_json::to_value(actor.chat_state_handle.get_conversation().await).unwrap(), serde_json::to_value(history).unwrap());
-            assert_auxiliary_binding(&actor.chat_state_handle.capture_transport_binding().await.unwrap(), &b);
-            assert!(actor.title_refresh_task.borrow().is_none());
-            assert_eq!(serde_json::to_value(&auxiliary_request.tools).unwrap(), serde_json::to_value(&selected).unwrap(),
-                "U6 title exclusion must contrast with the real candidate-bearing auxiliary request");
-        }).await;
+    async fn native_candidates_match_on_title_and_auxiliary_sends() {
+        use xai_grok_sampling_types::ApiBackend;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture = auxiliary_fixture(ApiBackend::Messages, true).await;
+                let mcp = register_auxiliary_mcp(&fixture.actor);
+                let (prepared, _) = fixture.actor.prepare_native_tool_candidates_timed().await;
+                let candidates = fixture.actor.turn_native_tool_candidates(&prepared);
+                let selected = candidates.select_for_row(&fixture.a.config);
+                assert_eq!(
+                    serde_json::to_value(&selected[selected.len() - mcp.len()..]).unwrap(),
+                    serde_json::to_value(&mcp).unwrap(),
+                    "exercise eligible registered MCP candidates"
+                );
+                assert!(!fixture.actor.hosted_tools_for_turn().is_empty());
+                let auxiliary_setup = fixture.actor.prepare_side_call().await.unwrap();
+                let auxiliary_request = fixture
+                    .actor
+                    .side_call_request(
+                        &auxiliary_setup,
+                        vec![super::ConversationItem::user("title declarations control")],
+                        "title-control-conv".into(),
+                        "title-control-req".into(),
+                    )
+                    .await;
+                let AuxiliaryFixture {
+                    actor,
+                    a,
+                    b,
+                    server_a,
+                    server_b,
+                    mut persistence,
+                    home: _home,
+                } = fixture;
+                let history = actor.chat_state_handle.get_conversation().await;
+                let actor = std::sync::Arc::new(actor);
+                let guard = AuxiliaryGuard::new(b.clone());
+                actor.maybe_refresh_title();
+                let task = actor
+                    .title_refresh_task
+                    .borrow_mut()
+                    .take()
+                    .expect("eligible title lifecycle owns its task");
+                tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let sends = guard.sends();
+                assert_eq!(sends.len(), 1);
+                assert_eq!(sends[0].0, "title");
+                let request = &sends[0].1;
+                assert_eq!(
+                    serde_json::to_value(&request.tools).unwrap(),
+                    serde_json::to_value(&auxiliary_request.tools).unwrap()
+                );
+                assert_eq!(request.hosted_tools, auxiliary_request.hosted_tools);
+                assert_eq!(request.search_admission, auxiliary_request.search_admission);
+                assert_eq!(
+                    (
+                        request.model.as_deref(),
+                        request.reasoning_effort,
+                        request.ultra_wire_effort
+                    ),
+                    (
+                        Some(a.config.model.as_str()),
+                        a.config.reasoning_effort,
+                        a.config.ultra_wire_effort
+                    )
+                );
+                assert_eq!(
+                    request.prompt_cache_key.as_deref(),
+                    Some(actor.session_info.id.0.as_ref())
+                );
+                assert_eq!(request.x_grok_conv_id, request.prompt_cache_key);
+                assert!(server_b.requests().is_empty());
+                let wire = server_a.requests();
+                assert_eq!(wire.len(), 1);
+                assert_eq!(wire[0].path, "/v1/messages");
+                assert_eq!(wire[0].authorization.as_deref(), Some("Bearer u6-a-key"));
+                assert_eq!(wire[0].header("x-u6-row"), Some("a"));
+                let body = wire[0].body.as_ref().unwrap();
+                assert_eq!(body["model"], a.config.model);
+                assert!(!body["tools"].as_array().unwrap().is_empty());
+                assert_eq!(body["tool_choice"]["type"], "none");
+                assert!(actor.next_title_refresh_idx.get() > 0);
+                assert!(
+                    std::iter::from_fn(|| persistence.try_recv().ok()).any(|message| matches!(
+                        message,
+                        super::PersistenceMsg::RegenerateTitle(_)
+                    ))
+                );
+                assert_eq!(
+                    serde_json::to_value(actor.chat_state_handle.get_conversation().await).unwrap(),
+                    serde_json::to_value(history).unwrap()
+                );
+                assert_auxiliary_binding(
+                    &actor
+                        .chat_state_handle
+                        .capture_transport_binding()
+                        .await
+                        .unwrap(),
+                    &b,
+                );
+                assert!(actor.title_refresh_task.borrow().is_none());
+                assert_eq!(
+                    serde_json::to_value(&auxiliary_request.tools).unwrap(),
+                    serde_json::to_value(&selected).unwrap(),
+                    "verify the candidate-bearing auxiliary request"
+                );
+            })
+            .await;
     }
 
     // The config home is process-cached; isolate before any actor reads it.
@@ -1670,9 +1748,8 @@ pub(super) mod tests {
             .collect()
     }
 
-    fn parent_golden_record(case: &str, value: serde_json::Value) {
-        let frozen = &value["frozen"];
-        let expected_raw = match case {
+    fn parent_golden_raw(case: &str) -> Option<&'static str> {
+        match case {
             "btw/chat-admission-off"
             | "btw/chat-admission-on"
             | "btw/messages-admission-off"
@@ -1706,9 +1783,43 @@ pub(super) mod tests {
                 r####"{"model":"r12-parent","messages":[{"role":"user","content":[{"type":"text","text":"Find the parent schema"}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search] \"parent schema\""},{"type":"text","text":"[tool_search results] 1 tool"},{"type":"text","text":"[tool_search] \"server schema\""},{"type":"text","text":"[tool_search results] 1 tool"},{"type":"text","text":"Found both schema families"}]},{"role":"user","content":[{"type":"text","text":"Check the second step"}]},{"role":"assistant","content":[{"type":"text","text":"Second step complete"}]},{"role":"user","content":[{"type":"text","text":"Check the third step","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"Third step complete"}]},{"role":"user","content":[{"type":"text","text":"<system-reminder>Generate a session title for the conversation above. It should be a short and distinctive 5-10 word descriptive title capturing what this session is actually about (the main task or topic), based on the WHOLE conversation — not just the first message. Super info dense, no filler. User-role messages wrapped in reminder tags like this one are injected context, not the user.\n\nOutput ONLY the title: plain text, no quotes, no labels, no markdown. Do NOT call any tools — respond with plain text only.</system-reminder>","cache_control":{"type":"ephemeral"}}]}],"max_tokens":512,"system":[{"type":"text","text":"Parent capture system","cache_control":{"type":"ephemeral"}}],"stream":true}"####,
             ),
             _ => None,
-        };
-        if let Some(expected_raw) = expected_raw {
+        }
+    }
+
+    fn parent_golden_record(case: &str, value: serde_json::Value) {
+        let frozen = &value["frozen"];
+        if let Some(expected_raw) = parent_golden_raw(case) {
             let expected: serde_json::Value = serde_json::from_str(expected_raw).unwrap();
+            if case.starts_with("title-") {
+                // The suffix stays fixed while discovery history and declarations
+                // now match the parent. Compare full bytes across all binding variants.
+                let actual = &frozen["parsed_body"];
+                let history_key = if case.starts_with("title-Messages/") {
+                    // The parent includes the discovery hint and places the
+                    // cache breakpoint on the final system block.
+                    let parent: serde_json::Value =
+                        serde_json::from_str(parent_golden_raw("btw/same-bound-row").unwrap())
+                            .unwrap();
+                    assert_eq!(actual["system"], parent["system"]);
+                    assert_eq!(actual["tools"], parent["tools"]);
+                    let (_, prefix) = actual["messages"].as_array().unwrap().split_last().unwrap();
+                    let (_, parent_prefix) =
+                        parent["messages"].as_array().unwrap().split_last().unwrap();
+                    assert_eq!(prefix, parent_prefix);
+                    assert_eq!(actual["tool_choice"]["type"], "none");
+                    "messages"
+                } else {
+                    assert_eq!(actual["system"], expected["system"]);
+                    assert_eq!(actual["tool_choice"], "none");
+                    "input"
+                };
+                assert_eq!(actual["model"], expected["model"]);
+                assert_eq!(
+                    actual[history_key].as_array().unwrap().last(),
+                    expected[history_key].as_array().unwrap().last()
+                );
+                return;
+            }
             assert_eq!(
                 frozen["raw_body"].as_str(),
                 Some(expected_raw),
@@ -1720,11 +1831,7 @@ pub(super) mod tests {
             );
             return;
         }
-        let expected = match case {
-            _ => panic!("no valid frozen parent outcome for {case}"),
-        };
-        let expected: serde_json::Value = serde_json::from_str(expected).unwrap();
-        assert_eq!(*frozen, expected, "frozen parent lifecycle outcome: {case}");
+        panic!("no valid frozen parent outcome for {case}");
     }
 
     #[derive(Clone, Debug)]
@@ -2035,7 +2142,10 @@ pub(super) mod tests {
             request.model.as_deref(),
             Some(fixture.binding.config.model.as_str())
         );
-        if case.starts_with("title-") || case.starts_with("turn-summary/") {
+        if case.starts_with("title-Responses/") {
+            assert_eq!(exchange.parsed_body["tool_choice"], "none");
+            assert!(!exchange.parsed_body["tools"].as_array().unwrap().is_empty());
+        } else if case.starts_with("turn-summary/") {
             assert!(request.tools.is_empty());
             assert!(request.hosted_tools.is_empty());
             assert!(
@@ -2135,6 +2245,7 @@ pub(super) mod tests {
 
     async fn parent_golden_auxiliary(surface: &str, backend: xai_grok_sampling_types::ApiBackend) {
         use crate::session::acp_session::side_call::tests::AuxiliaryGuard;
+        let mut title_baseline = None;
         for (scenario, installed_backend, flag) in parent_golden_variants() {
             let mut fixture = parent_golden_fixture(backend.clone()).await;
             let live = parent_golden_live_binding(&fixture, scenario, installed_backend, flag);
@@ -2147,7 +2258,7 @@ pub(super) mod tests {
             // the bridge declarations. Admission is taken from the pre-selection surface;
             // the expected wire tools come from `parent_cached_request` itself on the
             // same inputs, built before the observation guard so it records nothing.
-            let (unselected, selected) = if matches!(surface, "title" | "turn-summary") {
+            let (unselected, selected) = if surface == "turn-summary" {
                 (Vec::new(), Vec::new())
             } else {
                 let bundle = actor.prepare_side_call_tool_specs(&fixture.binding).await;
@@ -2155,17 +2266,10 @@ pub(super) mod tests {
                     items: Vec::new(),
                     tools: bundle.clone(),
                     hosted_tools: actor.hosted_tools_for_turn(),
-                    model: fixture.binding.config.model.clone(),
-                    // production reads the captured setup binding (recap.rs:132), not the live row
-                    supports_search_tool: fixture.binding.config.supports_search_tool,
-                    tool_search_variants: fixture.binding.config.tool_search_variants.clone(),
-                    reasoning_effort: live.config.reasoning_effort,
-                    ultra_wire_effort: live.config.ultra_wire_effort,
-                    backend: fixture.binding.config.api_backend.clone(),
+                    config: fixture.binding.config.clone(),
+                    latch: Default::default(),
                     conv_id: "parent-golden-expected".into(),
                     req_id: "parent-golden-expected".into(),
-                    pending_switch: None,
-                    responses_dialect: fixture.binding.config.responses_dialect,
                 });
                 (bundle.specs, expected.tools)
             };
@@ -2251,6 +2355,13 @@ pub(super) mod tests {
             );
             assert_eq!(installed.credentials, live.credentials);
             let label = if surface == "title" {
+                let wire = fixture.wire.exchanges.borrow();
+                let raw = &wire[0].raw_body;
+                let expected = title_baseline.get_or_insert_with(|| raw.clone());
+                assert_eq!(
+                    raw, expected,
+                    "title send must retain the captured row in {scenario}"
+                );
                 format!("title-{backend:?}")
             } else {
                 surface.to_owned()
@@ -2605,12 +2716,12 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn messages_title_refresh_with_discovery_is_tool_free_on_wire() {
+    async fn messages_title_refresh_preserves_declarations_without_execution() {
         use crate::session::helpers::session_summary;
         use crate::session::persistence::{ExplicitSessionOpen, Summary};
         use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
         use xai_grok_sampling_types::{ApiBackend, SearchAdmission};
-        const NAME: &str = "session::acp_session::side_call::tests::messages_title_refresh_with_discovery_is_tool_free_on_wire";
+        const NAME: &str = "session::acp_session::side_call::tests::messages_title_refresh_preserves_declarations_without_execution";
         if uk0d_title_isolated(NAME) {
             return;
         }
@@ -2694,19 +2805,16 @@ pub(super) mod tests {
             assert_eq!(sends.len(), 1);
             assert_eq!(sends[0].0, "title");
             let request = &sends[0].1;
-            assert!(request.tools.is_empty());
-            assert!(request.hosted_tools.is_empty());
-            assert!(request.server_tools.as_ref().is_none_or(Vec::is_empty));
-            assert_eq!(request.search_admission, Some(SearchAdmission {
-                supports_search_tool: true, has_searchable_tools: false,
-            }));
+            assert!(!request.tools.is_empty());
+            assert_eq!(request.search_admission, Some(SearchAdmission::for_row(true, &eligible.specs)));
             assert!(fixture.live_wire.exchanges.borrow().is_empty());
             let exchanges = fixture.wire.exchanges.borrow();
             assert_eq!(exchanges.len(), 1);
             let exchange = &exchanges[0];
             assert_eq!(exchange.path, "/v1/messages");
-            assert_eq!(exchange.request_id, request.x_grok_req_id);
-            assert!(exchange.request_id.is_some());
+            assert!(request.x_grok_req_id.as_deref().is_some_and(|id| id.starts_with("xai-title-refresh-")));
+            assert!(exchange.request_id.is_none(), "the loopback route cannot receive private request IDs");
+            assert!(exchange.headers.iter().all(|(name, _)| !name.starts_with("x-grok-")));
             assert!(exchange.headers.iter().all(|(_, empty)| !empty));
             assert_eq!(serde_json::from_slice::<serde_json::Value>(&exchange.raw_body).unwrap(), exchange.parsed_body);
             assert_eq!(exchange.parsed_body["stream"], true);
@@ -2717,24 +2825,22 @@ pub(super) mod tests {
                 "original_selected_specs": request.tools,
                 "original_hosted_empty": request.hosted_tools.is_empty(),
                 "original_server_empty": request.server_tools.as_ref().is_none_or(Vec::is_empty),
-                "original_admission": {"supports_search_tool":true,"has_searchable_tools":false},
+                "original_admission": {"supports_search_tool":true,"has_searchable_tools":true},
                 "input_history": fixture.history, "history_unchanged":true,
                 "persisted_clean_title": after_refresh.display_title(),
                 "persistence_acknowledged":true, "manual_title_preserved":manual.display_title(),
                 "submission_count":exchanges.len(), "replacement_submissions":0,
                 "cancel_preserved_checkpoint":true, "new_prompt_did_not_abort":true
             }));
-            assert!(exchange.parsed_body.get("tools").is_none(),
-                "UK0D actual title must omit /tools, not emit historical deferred declarations");
+            let tools = exchange.parsed_body["tools"].as_array().unwrap();
+            for name in ["alpha__lookup", "zeta__fetch", "z_builtin"] {
+                assert!(tools.iter().any(|tool| tool["name"] == name));
+            }
+            assert_eq!(exchange.parsed_body["tool_choice"]["type"], "none");
             let blocks: Vec<_> = exchange.parsed_body["messages"].as_array().unwrap().iter()
                 .flat_map(|message| message["content"].as_array().unwrap()).collect();
-            assert!(blocks.iter().all(|block| block["type"] == "text"), "no active Discovery reference or orphan half");
-            let summaries: Vec<_> = blocks.iter().filter_map(|block| block["text"].as_str())
-                .filter(|text| text.starts_with("[tool_search")).collect();
-            assert_eq!(summaries, [
-                "[tool_search] \"parent schema\"", "[tool_search results] 1 tool",
-                "[tool_search] \"server schema\"", "[tool_search results] 1 tool",
-            ]);
+            assert!(blocks.iter().any(|block| block["type"] == "tool_use"));
+            assert!(blocks.iter().any(|block| block["type"] == "tool_result"));
             let violations = xai_grok_sampling_types::conversation::outbound_lint::lint_outbound_request(
                 xai_grok_sampling_types::conversation::projection::Boundary::Vertex,
                 &exchange.parsed_body,
@@ -2933,16 +3039,13 @@ pub(super) mod tests {
                         ],
                         tools: actor.prepare_parent_tool_bundle(),
                         hosted_tools: Vec::new(),
-                        model: fixture.a.config.model.clone(),
-                        supports_search_tool: fixture.a.config.supports_search_tool,
-                        tool_search_variants: None,
-                        reasoning_effort: fixture.a.config.reasoning_effort,
-                        ultra_wire_effort: fixture.a.config.ultra_wire_effort,
-                        backend: crate::sampling::ApiBackend::Messages,
+                        config: xai_grok_sampling_types::SamplingConfig {
+                            api_backend: crate::sampling::ApiBackend::Messages,
+                            ..fixture.a.config.clone()
+                        },
+                        latch: Default::default(),
                         conv_id: "aux-conv".into(),
                         req_id: "aux-req".into(),
-                        pending_switch: None,
-                        responses_dialect: None,
                     };
                     let inactive = actor
                         .parent_cached_request_with_history_entry(
@@ -3065,16 +3168,10 @@ pub(super) mod tests {
                     ],
                     tools: actor.prepare_parent_tool_bundle(),
                     hosted_tools: Vec::new(),
-                    model: fixture.a.config.model.clone(),
-                    supports_search_tool: true,
-                    tool_search_variants: None,
-                    reasoning_effort: fixture.a.config.reasoning_effort,
-                    ultra_wire_effort: fixture.a.config.ultra_wire_effort,
-                    backend: ApiBackend::Interactions,
-                    responses_dialect: None,
+                    config: xai_grok_sampling_types::SamplingConfig { api_backend: ApiBackend::Interactions, supports_search_tool: true, ..fixture.a.config.clone() },
+                    latch: Default::default(),
                     conv_id: "pr-b-conv".into(),
                     req_id: "pr-b-req".into(),
-                    pending_switch: None,
                 };
                 let req = actor
                     .parent_cached_request_with_history_entry(

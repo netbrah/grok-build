@@ -128,6 +128,7 @@ async fn mid_turn_user_injection_must_not_duplicate_tool_results_for_one_tool_us
             cfg.model = "test".to_string();
             actor.chat_state_handle.update_sampling_config(cfg);
             let mut creds = actor.chat_state_handle.get_credentials().await;
+            creds.auth_type = xai_chat_state::AuthType::ApiKey;
             creds.api_key = Some("test-key".to_string());
             actor.chat_state_handle.update_credentials(creds);
 

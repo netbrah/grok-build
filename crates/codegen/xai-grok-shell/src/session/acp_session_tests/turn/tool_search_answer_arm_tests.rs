@@ -575,6 +575,54 @@ fn mixed_response_pairs_search_and_dispatches_the_ordinary_tool() {
 }
 
 #[test]
+fn refusal_blocks_discovery_and_ordinary_calls_before_commit() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            for with_ordinary_call in [false, true] {
+                let server =
+                    MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                        .await
+                        .expect("mock inference server");
+                let mut items = vec![lone_client_call_item("refused_search")];
+                if with_ordinary_call {
+                    items.push(ordinary_call_item("refused_todo"));
+                }
+                items.push(serde_json::json!({
+                    "type": "message", "id": "msg_refused", "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "refusal", "refusal": "Request declined"}],
+                }));
+                server.enqueue_response("/v1/responses", discovery_only_response(&items));
+                let (actor, _retries) =
+                    actor_under_test(&server, SessionKind::Main, sampler_no_retries(), true).await;
+                seed_codex_family(&actor).await;
+                seed_searchable_mcp(&actor);
+                install_ordinary_tool(&actor).await;
+
+                let outcome = run_discovery_turn(&server, &actor, "refused-discovery").await;
+                pump_local_tasks().await;
+                assert!(matches!(
+                    outcome,
+                    Ok(TurnOutcome::Completed {
+                        ref tools_called,
+                        stop: CompletedStop::Refusal(ref reason),
+                        ..
+                    }) if tools_called.is_empty() && reason == "Request declined"
+                ));
+                assert_eq!(server.request_count_for("/v1/responses"), 1);
+                assert!(transcript_discovery_items(&actor).await.is_empty());
+                let history = actor.chat_state_handle.get_conversation().await;
+                assert!(!history.iter().any(|item| matches!(
+                    item, ConversationItem::Assistant(assistant)
+                        if !assistant.tool_calls.is_empty()
+                            || assistant.content.contains("Request declined")
+                )));
+            }
+        });
+    });
+}
+
+#[test]
 fn length_retry_carries_the_accepted_search_pair() {
     on_session_stack(|| {
         run_paused(|| async {

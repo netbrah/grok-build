@@ -573,6 +573,22 @@ impl std::fmt::Debug for ToolInventory {
 }
 
 impl ToolInventory {
+    pub fn tool_definitions(&self) -> impl Iterator<Item = &ToolDefinition> {
+        self.iter().map(|tool| tool.definition(false))
+    }
+
+    /// Both declaration forms from this exact dispatch generation.
+    pub fn tool_definition_variants(&self) -> Vec<ToolDefinitionVariants> {
+        self.iter()
+            .map(|tool| ToolDefinitionVariants {
+                definition: tool.definition(false).clone(),
+                inline_mcp_definition: tool.definition(true).clone(),
+                namespace: tool.metadata.tool_namespace(),
+                kind: tool.metadata.kind(),
+            })
+            .collect()
+    }
+
     fn iter(&self) -> impl Iterator<Item = &FinalizedTool> {
         self.entries.iter().map(AsRef::as_ref)
     }
@@ -1751,10 +1767,7 @@ impl FinalizedToolset {
     }
     /// Get all tool definitions to send to the client.
     pub fn tool_definitions(&self) -> Vec<ToolDefinition> {
-        self.inventory()
-            .iter()
-            .map(|t| t.definition(false).clone())
-            .collect()
+        self.inventory().tool_definitions().cloned().collect()
     }
     /// Clone a consistent inventory paired with each entry's actual namespace.
     pub fn tools_namespaced(&self) -> Vec<(ToolDefinition, ToolNamespace)> {
@@ -1789,15 +1802,7 @@ impl FinalizedToolset {
         let tools = self.inventory();
         #[cfg(test)]
         tests::bridge_inventory_read_barrier();
-        tools
-            .iter()
-            .map(|tool| ToolDefinitionVariants {
-                definition: tool.definition(false).clone(),
-                inline_mcp_definition: tool.definition(true).clone(),
-                namespace: tool.metadata.tool_namespace(),
-                kind: tool.metadata.kind(),
-            })
-            .collect()
+        tools.tool_definition_variants()
     }
 
     /// Client-facing name of the (first) enabled tool of `kind`, honoring `name_override` / preset

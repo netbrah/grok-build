@@ -7,6 +7,102 @@ use xai_grok_login::backend::{ActiveAuthBackend, AuthBackend};
 use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
 
+/// Session-token refresh is permitted only for the authority that opened
+/// this turn. No credential bytes or user identifiers appear in Debug.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct AccountScope {
+    user_id: String,
+    principal: Option<String>,
+    principal_type: Option<String>,
+    client_id: Option<String>,
+    team: Option<String>,
+    organization: Option<String>,
+    issuer: Option<String>,
+}
+
+impl From<&xai_grok_login::GrokAuth> for AccountScope {
+    fn from(auth: &xai_grok_login::GrokAuth) -> Self {
+        Self {
+            user_id: auth.user_id.clone(),
+            principal: auth.principal_id.clone(),
+            principal_type: auth.principal_type.clone(),
+            client_id: auth.oidc_client_id.clone(),
+            team: auth.team_id.clone(),
+            organization: auth.organization_id.clone(),
+            issuer: auth.oidc_issuer.clone(),
+        }
+    }
+}
+
+struct TurnBearer {
+    manager: Arc<AuthManager>,
+    scope: Option<AccountScope>,
+}
+
+impl std::fmt::Debug for TurnBearer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TurnBearer")
+    }
+}
+
+impl xai_grok_sampler::BearerResolver for TurnBearer {
+    fn is_session_token(&self) -> bool {
+        true
+    }
+
+    fn replay_account_scope(&self) -> Option<String> {
+        let account = self.scope.as_ref()?;
+        if account.user_id.is_empty() && account.principal.as_deref().is_none_or(str::is_empty) {
+            return None;
+        }
+        // Use a fixed, unambiguous tuple of identity fields. A credential
+        // refresh must never affect the replay scope or enter the digest.
+        let identity = serde_json::to_vec(&(
+            &account.user_id,
+            &account.principal_type,
+            &account.principal,
+            &account.team,
+            &account.organization,
+            &account.issuer,
+            &account.client_id,
+        )).ok()?;
+        Some(format!("account-v1:{}", blake3::hash(&identity).to_hex()))
+    }
+
+    fn current_bearer(&self) -> Option<String> {
+        if !ActiveAuthBackend::default().is_xai_authority() {
+            return None;
+        }
+        let auth = self.manager.current_wire_valid()?;
+        (self.scope.as_ref() == Some(&AccountScope::from(&auth))).then_some(auth.key)
+    }
+
+    fn prepare_for_send(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            xai_grok_login::credential_provider::WireValidBearerResolver::shared(self.manager.clone())
+                .prepare_for_send().await;
+        })
+    }
+}
+
+impl SessionActor {
+    pub(super) fn session_account_scope(&self) -> Option<AccountScope> {
+        self.auth_manager.as_ref()?.current_or_expired().as_ref().map(AccountScope::from)
+    }
+
+    pub(super) fn check_turn_account(&self) -> Result<(), acp::Error> {
+        if self.switches.turn.borrow().as_ref().is_some_and(|turn|
+            turn.route.provider.allows_session(&turn.snapshot.binding.config.base_url)
+                && (turn.auth_gate.active()
+                    || turn.snapshot.binding.credentials.auth_type == xai_chat_state::AuthType::SessionToken)
+                && self.session_account_scope() != turn.account)
+        {
+            return Err(acp::Error::internal_error().data("session account changed during turn"));
+        }
+        Ok(())
+    }
+}
+
 const CLASSIFIER_REQUEST_TOKEN_RESERVE: u64 = 16_384;
 
 fn classifier_request_fits_context(input_tokens: u64, context_window: u64) -> bool {
@@ -131,6 +227,9 @@ pub(super) fn transient_backoff_delay(attempts_used: u32) -> std::time::Duration
 pub(super) fn transient_retry_eligible(error: &xai_grok_sampler::SamplingErrorInfo) -> bool {
     use xai_grok_sampler::SamplingErrorKind;
     if error.should_retry == Some(false)
+        || error.error_code.as_ref().is_some_and(|code| {
+            code.is_policy_refusal() || code.is_size_overflow()
+        })
         || xai_grok_sampling_types::is_context_length_error(&error.message)
         // Deterministic rejection however the proxy wrapped it (400 or 500); the sampler's own classifier already stripped images and gave up
         || matches!(
@@ -141,10 +240,10 @@ pub(super) fn transient_retry_eligible(error: &xai_grok_sampler::SamplingErrorIn
         return false;
     }
     match error.kind {
-        // `clone_error` erases reqwest retryability, so all Http kinds retry here (bounded)
-        SamplingErrorKind::IdleTimeout | SamplingErrorKind::Http => true,
+        SamplingErrorKind::IdleTimeout => true,
+        SamplingErrorKind::Http => error.is_retryable,
         // The canonical retryable-status rule; 429 is excluded explicitly because it classifies as `RateLimited`
-        SamplingErrorKind::Api => error.status_code.is_some_and(|status| {
+        SamplingErrorKind::Api => error.is_retryable && error.status_code.is_some_and(|status| {
             status != 429
                 && reqwest::StatusCode::from_u16(status)
                     .is_ok_and(xai_grok_sampling_types::is_retryable_api_status)
@@ -226,7 +325,7 @@ pub(super) fn is_auth_tool_error(err: &xai_tool_runtime::ToolError) -> bool {
 
 /// Gate inputs bundled with the composed decision so the 401-recovery log can report the components.
 #[derive(Clone, Copy)]
-struct SessionTokenAuthGate {
+pub(super) struct SessionTokenAuthGate {
     is_session_based: bool,
     model_byok: crate::agent::auth_method::ModelByok,
     /// Whether the request targets a first-party host.
@@ -878,8 +977,7 @@ impl SessionActor {
         ));
         let prep_start = tokio::time::Instant::now();
         let mcp_wait_ms = self.wait_for_tool_preparation().await;
-        let bridge = self.agent.borrow().tool_bridge().clone();
-        let variants = bridge.tool_definition_variants();
+        let variants = self.turn_inventory().tool_definition_variants();
         let snapshot: Vec<_> = variants
             .iter()
             .map(|entry| (entry.definition.clone(), entry.namespace, entry.kind))
@@ -1101,9 +1199,10 @@ impl SessionActor {
         // lowering (responses.rs) is the only consumer of `exposure`, so an
         // un-admitted route stays byte-identical and an unmarked row withholds
         // nothing.
-        let deferred = self
-            .models_manager
-            .model_deferred_tools(self.models_manager.current_model_id().0.as_ref());
+        let model = self.switches.turn.borrow().as_ref()
+            .map(|turn| turn.snapshot.binding.config.model.clone())
+            .unwrap_or_else(|| self.models_manager.current_model_id().0.to_string());
+        let deferred = self.models_manager.model_deferred_tools(&model);
         defs.iter()
             .filter(|td| !backend_search_active || td.function.name != "web_search")
             .map(|td| {
@@ -1205,8 +1304,7 @@ impl SessionActor {
     }
 
     pub(super) fn prepare_parent_tool_bundle(&self) -> ToolSpecBundle {
-        let bridge = self.agent.borrow().tool_bridge().clone();
-        let variants = bridge.tool_definition_variants();
+        let variants = self.turn_inventory().tool_definition_variants();
         let full: Vec<_> = variants
             .iter()
             .map(|entry| (entry.definition.clone(), entry.namespace, entry.kind))
@@ -1243,6 +1341,10 @@ impl SessionActor {
     /// root-level union (`oneOf`) with HTTP 400, which fails every turn. Checked per request because a model switch
     /// mid-session keeps the finalized toolset.
     pub(crate) async fn mcp_file_forms_hidden(&self) -> bool {
+        if let Some(turn) = self.switches.turn.borrow().as_ref() {
+            return turn.snapshot.binding.config.api_backend
+                == xai_grok_sampling_types::ApiBackend::Messages;
+        }
         self.chat_state_handle
             .get_sampling_config()
             .await
@@ -1431,7 +1533,13 @@ impl SessionActor {
     /// Gate inputs for `model_id` routed to `base_url`.
     /// See [`crate::agent::auth_method::session_token_auth_gate`] for the rationale.
     /// `base_url` keeps an `Unknown` BYOK status refreshable only against first-party xAI hosts.
-    fn auth_gate(&self, model_id: &str, base_url: &str) -> SessionTokenAuthGate {
+    pub(super) fn auth_gate(&self, model_id: &str, base_url: &str) -> SessionTokenAuthGate {
+        if let Some(turn) = self.switches.turn.borrow().as_ref()
+            && turn.snapshot.binding.config.model == model_id
+            && turn.snapshot.binding.config.base_url == base_url
+        {
+            return turn.auth_gate;
+        }
         let byok = self.model_auth_facts(model_id).byok;
         let auth_method = self.auth_method_id.load();
         SessionTokenAuthGate::new(auth_method.as_deref(), byok, base_url)
@@ -1484,7 +1592,11 @@ impl SessionActor {
 
     /// Reconstruct from one atomic pair, retaining the legacy unavailable-actor fallback.
     pub(super) async fn reconstruct_full_config(&self) -> SamplingConfig {
-        let binding = self.capture_transport_binding_or_default().await;
+        let pinned = self.switches.turn.borrow().as_ref().map(|turn| turn.snapshot.binding.clone());
+        let binding = match pinned {
+            Some(binding) => binding,
+            None => self.capture_transport_binding_or_default().await,
+        };
         #[cfg(test)]
         tests::install_after_legacy_capture(self).await;
         self.reconstruct_full_config_from_binding(&binding).await
@@ -1589,18 +1701,19 @@ impl SessionActor {
 
         let cfg = binding.config.clone();
         let creds = binding.credentials.clone();
-        let route =
-            crate::agent::config::captured_route(&creds, &cfg, &self.models_manager.models());
+        let pinned = self.switches.turn.borrow().clone().filter(|turn| {
+            let source = &turn.snapshot.binding;
+            source.config.model == cfg.model
+                && source.config.api_backend == cfg.api_backend
+                && source.config.base_url == cfg.base_url
+                && source.credentials.route == creds.route
+        });
+        let route = pinned.as_ref().map(|turn| turn.route.clone()).unwrap_or_else(||
+            crate::agent::config::captured_route(&creds, &cfg, &self.models_manager.models()));
         let model_family = route.model_family;
         let strict_responses_input = route.strict_responses_input;
         let normalize_content_types = route.normalize_content_types;
-        let model_facts = self.model_auth_facts(cfg.model.as_str());
-        // Gate on the stable session classifier, not `creds.auth_type`; see `crate::agent::auth_method::session_token_auth_gate`
-        // `cfg.base_url` keeps an `Unknown` BYOK status refreshable against first-party xAI hosts
-        // That avoids leaking the session token to a third-party endpoint
-        let auth_method = self.auth_method_id.load();
-        let gate =
-            SessionTokenAuthGate::new(auth_method.as_deref(), model_facts.byok, &cfg.base_url);
+        let gate = self.auth_gate(&cfg.model, &cfg.base_url);
         let session_allowed = route.provider.allows_session(&cfg.base_url);
         let use_bearer_resolver = gate.active() && session_allowed;
         // Session path: only seed a wire-valid AT
@@ -1611,7 +1724,10 @@ impl SessionActor {
             self.auth_manager
                 .as_ref()
                 .filter(|_| ActiveAuthBackend::default().is_xai_authority())
-                .and_then(|am| am.current_wire_valid().map(|a| a.key))
+                .and_then(|am| am.current_wire_valid())
+                .filter(|auth| pinned.as_ref().is_none_or(|turn|
+                    turn.account.as_ref() == Some(&AccountScope::from(auth))))
+                .map(|auth| auth.key)
         } else {
             creds.api_key.filter(|_| {
                 creds.auth_type != xai_chat_state::AuthType::SessionToken || session_allowed
@@ -1713,7 +1829,14 @@ impl SessionActor {
             // Explicit API-key/env-key models must keep their configured bearer and must not be overwritten by the interactive session token
             bearer_resolver: if use_bearer_resolver {
                 self.auth_manager.as_ref().map(|am| {
-                    xai_grok_login::credential_provider::WireValidBearerResolver::shared(am.clone())
+                    if let Some(turn) = &pinned {
+                        Arc::new(TurnBearer {
+                            manager: am.clone(),
+                            scope: turn.account.clone(),
+                        }) as xai_grok_sampler::SharedBearerResolver
+                    } else {
+                        xai_grok_login::credential_provider::WireValidBearerResolver::shared(am.clone())
+                    }
                 })
             } else {
                 None
@@ -1851,10 +1974,12 @@ impl SessionActor {
                         x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
                         ..ConversationRequest::default()
                     };
+                    let request = super::side_call::utility_request(sampling_client.api_backend(), request);
                     let fut = sampling_client.conversation_collect(request);
                     let response = tokio::time::timeout(classify_timeout, fut)
                         .await
                         .map_err(|_| xai_grok_workspace::permission::ClassifierFailure::Timeout)?
+                        .and_then(super::side_call::require_text_response)
                         .map_err(|e| {
                             xai_grok_workspace::permission::ClassifierFailure::TransportError(
                                 e.to_string(),
@@ -2134,6 +2259,20 @@ impl SessionActor {
         park: TurnParkState,
     ) -> Result<SamplerFailureRecovery, acp::Error> {
         use xai_grok_sampler::SamplingErrorKind;
+
+        // A structured replay rejection has already had its one opportunity
+        // for request-local repair. A 401 here says nothing about credentials.
+        if matches!(error.error_code, Some(xai_grok_sampling_types::ApiErrorCode::ReplayRejected { .. })) {
+            self.log_terminal_failure("replay_rejected", error.status_code, &error.message);
+            self.send_xai_notification(XaiSessionUpdate::RetryState(
+                crate::extensions::notification::RetryState::Failed {
+                    error_type: "replay_rejected".to_owned(),
+                    message: error.message.clone(),
+                },
+            ))
+            .await;
+            return Err(acp::Error::invalid_params().data(error.message));
+        }
 
         // Diagnostic cause text must not trigger salvage, compaction or credential recovery.
         if error.kind == SamplingErrorKind::IncompleteTurn {
@@ -2744,6 +2883,7 @@ impl SessionActor {
         park: TurnParkState,
         primary: bool,
     ) -> Result<(SamplerTurnOutcome, Option<PrimaryNativeReceipt>), acp::Error> {
+        self.check_turn_account()?;
         // Per-turn auth refresh + sampler config push. Mirrors
         // `prepare_chat_completion(false)` from the legacy path.
         let mut prepared_config = if park.is_parked() {
@@ -2752,6 +2892,7 @@ impl SessionActor {
             Some(self.prepare_bound_sampler_for_turn(&mut binding).await)
         };
 
+        self.check_turn_account()?;
         if !budget.can_wait() {
             // Nothing will send this request a second time, so move it into the sampler instead of deep-cloning the whole message history on every main-session turn
             return match self
@@ -2808,6 +2949,7 @@ impl SessionActor {
                     sleep(backoff).await;
                     // A token can expire across minutes of accumulated waits
                     // (parked turns skip it — see `run_turn_via_sampler`).
+                    self.check_turn_account()?;
                     if !park.is_parked() {
                         prepared_config =
                             Some(self.prepare_bound_sampler_for_turn(&mut binding).await);
@@ -3185,6 +3327,9 @@ impl SessionActor {
             {
                 match am.get_valid_token().await {
                     Ok(key) => {
+                        if self.check_turn_account().is_err() {
+                            return;
+                        }
                         if creds.api_key.as_deref() != Some(&key) {
                             self.chat_state_handle
                                 .patch_api_key(captured.clone(), Some(key.clone()))
@@ -3426,47 +3571,42 @@ impl SessionActor {
     }
 
     /// Persist one response's items without re-estimating model output when provider usage already includes it.
+    #[cfg(test)]
     pub(super) async fn record_response_items(
         &self,
         items: Vec<ConversationItem>,
         usage_reported: bool,
     ) {
-        for item in items {
-            match item {
-                ConversationItem::Assistant(_) => {
-                    self.record_assistant_response(item, usage_reported).await;
-                }
-                _ if usage_reported => self.chat_state_handle.push_model_output(item),
-                _ => self.chat_state_handle.push_tool_result(item),
-            }
-        }
+        let head = self.chat_state_handle.capture_turn_snapshot().await.unwrap().head;
+        self.record_attempt_response(items, usage_reported, self.turn_report.epoch(), head)
+            .await.expect("response owner available");
     }
 
-    pub(super) async fn record_assistant_response(
+    pub(super) async fn record_attempt_response(
         &self,
-        assistant_item: ConversationItem,
+        items: Vec<ConversationItem>,
         usage_reported: bool,
-    ) {
-        self.signals_handle().record_assistant_message();
-
-        // DEBUG: Log the model_id on the assistant item being recorded
-        if let ConversationItem::Assistant(ref a) = assistant_item {
-            tracing::info!(model_id = ?a.model_id, "DEBUG record_assistant_response model_id");
+        epoch: TurnEpoch,
+        head: xai_chat_state::TurnHead,
+    ) -> Result<(), acp::Error> {
+        let stop = {
+            let state = self.state.lock().await;
+            let task = state.running_task.as_ref();
+            if epoch != self.turn_report.epoch() || task.is_some_and(|task| task.epoch != epoch) {
+                let cancelled = tokio_util::sync::CancellationToken::new();
+                cancelled.cancel();
+                cancelled
+            } else {
+                task.map(|task| task.cancellation.clone()).unwrap_or_default()
+            }
+        };
+        let messages = items.iter().filter(|item| matches!(item, ConversationItem::Assistant(_))).count();
+        self.chat_state_handle.push_attempt_response(items, usage_reported, head, stop)
+            .await.ok_or_else(|| acp::Error::internal_error().data("response owner unavailable"))?;
+        for _ in 0..messages {
+            self.signals_handle().record_assistant_message();
         }
-
-        if let ConversationItem::Assistant(ref a) = assistant_item
-            && let Some(first_call) = a.tool_calls.first()
-        {
-            tracing::info!("Assistant requested tool call: {}", first_call.id);
-        }
-
-        if usage_reported {
-            self.chat_state_handle
-                .push_assistant_response(assistant_item);
-        } else {
-            self.chat_state_handle
-                .push_unreported_model_output(assistant_item);
-        }
+        Ok(())
     }
     pub(super) async fn resolve_primary_native(
         &self,

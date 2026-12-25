@@ -83,6 +83,7 @@ pub(super) fn btw_mid_turn_conversation() -> Vec<ConversationItem> {
         ConversationItem::user("Fix the bug"),
         // Completed turn with thinking
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "I'll look at the code.".into(),
             tool_calls: vec![],
             model_id: Some("messages-compatible-model".into()),
@@ -91,6 +92,7 @@ pub(super) fn btw_mid_turn_conversation() -> Vec<ConversationItem> {
         }),
         // Completed tool pair
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: String::new().into(),
             tool_calls: vec![ToolCall {
                 namespace: None,
@@ -104,6 +106,7 @@ pub(super) fn btw_mid_turn_conversation() -> Vec<ConversationItem> {
         }),
         ConversationItem::tool_result("call_1", "fn main() {}"),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "I see the issue.".into(),
             tool_calls: vec![],
             model_id: Some("messages-compatible-model".into()),
@@ -112,6 +115,7 @@ pub(super) fn btw_mid_turn_conversation() -> Vec<ConversationItem> {
         }),
         // Mid-turn: orphaned tool_use (no result yet)
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: String::new().into(),
             tool_calls: vec![ToolCall {
                 namespace: None,
@@ -128,6 +132,7 @@ pub(super) fn btw_mid_turn_conversation() -> Vec<ConversationItem> {
 
 pub(super) fn assistant_with_calls(calls: &[(&str, &str)]) -> ConversationItem {
     ConversationItem::Assistant(AssistantItem {
+        replay: None,
         content: String::new().into(),
         tool_calls: calls
             .iter()
