@@ -26,6 +26,17 @@ pub(super) struct Segment {
 }
 
 impl Segment {
+    pub(super) fn acquire(
+        root: &Path,
+        latest: u64,
+        prev_cut: Option<SegmentCutRef>,
+    ) -> io::Result<Self> {
+        let lease = Lease::reserve(root, latest, prev_cut.map(|cut| cut.prev_gen))?;
+        // No Journal exists to run its drop handler if the header fails.
+        // Keep the reservation on disk for recovery and never reuse its slot.
+        Self::start(root, lease.clone(), prev_cut).inspect_err(|_| lease.retire_local())
+    }
+
     pub(super) fn start(
         root: &Path,
         lease: Lease,

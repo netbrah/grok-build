@@ -5,8 +5,8 @@ use super::super::{
     to_jsonl_bytes,
 };
 use super::{
-    Files, SessionTranscriptReader, cas, compat_v1, install, invalid, lease::Lease, optional,
-    project, recovery, segment::Segment, validate_id,
+    Files, SessionTranscriptReader, cas, compat_v1, install, invalid, optional, project, recovery,
+    segment::Segment, validate_id,
 };
 use crate::session::storage;
 use std::collections::{BTreeMap, BTreeSet};
@@ -183,10 +183,9 @@ impl Journal {
             }
         }
         let last = disk.leases.last().map_or(0, |l| l.generation);
-        let lease = Lease::reserve(root, last, folded.tail.map(|c| c.prev_gen))?;
         let mut writer = Self {
             root: root.to_owned(),
-            segment: Segment::start(root, lease, folded.tail)?,
+            segment: Segment::acquire(root, last, folded.tail)?,
             files,
             head: folded.head,
             parents: folded.parents,
@@ -748,6 +747,7 @@ pub(crate) fn force_roll(dir: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lease::Lease;
     use super::*;
     use crate::session::{info::Info, persistence::default_model_id};
     use agent_client_protocol as acp;
@@ -906,6 +906,32 @@ mod tests {
         assert_eq!(reader.bytes(storage::USAGE_FILE), Some(b"{}".as_slice()));
         assert_eq!(reader.chat_history().unwrap()[0].text_content(), "retained");
         assert!(!root.join(SUMMARY_FILE).exists());
+    }
+
+    #[test]
+    fn only_an_abandoned_local_reservation_can_be_skipped_before_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::ensure_dir(&root.join("lease")).unwrap();
+        let live = Lease::reserve(root, 0, None).unwrap();
+        assert_eq!(
+            live.require_quiescent().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        live.retire_local();
+
+        // Missing journal directory fails between the synced reservation
+        // and the first segment. Retry in this same process.
+        assert!(matches!(
+            Segment::acquire(root, 1, None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ));
+        let writer = Journal::acquire(root).unwrap();
+        let cut = writer.lock().unwrap().segment.tail;
+        assert_eq!((cut.prev_gen, cut.accepted_through_seq), (3, 1));
+        let disk = recovery::scan(root).unwrap();
+        assert_eq!(disk.leases.len(), 3);
+        assert_eq!(chain::fold(&disk.frames).unwrap().tail, Some(cut));
     }
 
     #[test]

@@ -72,8 +72,8 @@ pub(super) fn reservations(root: &Path) -> io::Result<Vec<Lease>> {
     Ok(leases)
 }
 
-// A task may exit while its host process stays alive. Only Drop of the
-// actual writer can attest quiescence for this particular UUID.
+// A task may exit while its host process stays alive. Only the owner that
+// failed to start or dropped its writer can retire this particular UUID.
 static RETIRED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Uuid>>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -159,7 +159,7 @@ impl Lease {
             predecessor,
         };
         let file = path(root, generation);
-        let mut out = match fs::create_exclusive(&file) {
+        let out = match fs::create_exclusive(&file) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 read(root, generation)?.require_quiescent()?;
                 return Err(io::Error::new(
@@ -169,11 +169,17 @@ impl Lease {
             }
             result => result?,
         };
-        out.write_all(&serde_json::to_vec(&lease)?)?;
+        lease
+            .publish(root, out)
+            .inspect_err(|_| lease.retire_local())?;
+        Ok(lease)
+    }
+
+    fn publish(&self, root: &Path, mut out: std::fs::File) -> io::Result<()> {
+        out.write_all(&serde_json::to_vec(self)?)?;
         out.sync_all()?;
         fs::sync_dir(&root.join("lease"))?;
-        lease.fence(root)?;
-        Ok(lease)
+        self.fence(root)
     }
 }
 
