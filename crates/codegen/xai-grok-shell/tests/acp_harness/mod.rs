@@ -464,8 +464,14 @@ impl Drop for RestoreProcessGlobals {
 }
 
 fn set_test_env(grok_home: &std::path::Path, server_url: &str) {
+    let xdg_config = grok_home.join(".config");
+    std::fs::create_dir_all(&xdg_config).expect("private XDG config home");
     // SAFETY: the only live threads are the mock's HTTP workers, which never read env.
     unsafe {
+        // Isolate HOME and XDG_CONFIG_HOME alongside GROK_HOME so offline ACP tests never
+        // load ambient user hooks or ~/.claude.json MCP servers during a turn.
+        std::env::set_var("HOME", grok_home);
+        std::env::set_var("XDG_CONFIG_HOME", &xdg_config);
         std::env::set_var("GROK_HOME", grok_home);
         std::env::set_var("GROK_CLI_CHAT_PROXY_BASE_URL", server_url);
         std::env::set_var("GROK_XAI_API_BASE_URL", server_url);
