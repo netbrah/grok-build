@@ -361,11 +361,13 @@ mod session_kernel {
                 2 => {
                     // Park parent (resets crash restarts); HumanInteraction requires non-zero blob.
                     let is_human: bool = kani::any();
-                    let first_byte: u8 = kani::any();
+                    let idx: usize = kani::any();
+                    kani::assume(idx < 32);
+                    let byte: u8 = kani::any();
                     let mut blob = [0u8; 32];
-                    blob[0] = first_byte;
+                    blob[idx] = byte;
                     let payload_ok = !is_human || has_valid_human_payload(&blob);
-                    assert_eq!(has_valid_human_payload(&blob), first_byte != 0);
+                    assert_eq!(has_valid_human_payload(&blob), byte != 0);
                     if parent_phase == StepPhase::Running && payload_ok {
                         parent_phase = StepPhase::Parked;
                         parent_restarts = 0;

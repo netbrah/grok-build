@@ -372,6 +372,8 @@ def step_execution(events):
                                 )
                             if obs_state == "Completing" and obs_outcome is not None:
                                 raise ValueError("Completing step must not have final outcome")
+                            if obs_restarts != prev["crash_restarts"]:
+                                raise ValueError("Safe overflow crash_restarts mutated on recover")
                         else:
                             if (
                                 obs_state != "Intended"

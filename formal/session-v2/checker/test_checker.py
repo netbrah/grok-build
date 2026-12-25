@@ -529,6 +529,27 @@ class StepExecutionTraceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(bad_cancel)
 
+    def test_safe_overflow_rejects_mutated_crash_restarts_on_recover(self):
+        path = self.write([
+            {"op": "config", "gen": 1, "max_crash_restarts": 2},
+            {"op": "intend", "gen": 1, "step_id": "s1", "parent": None, "detached": False,
+             "tool_safe": True, "caller_safe": True, "lease_id": None, "workflow": None},
+            {"op": "attempt", "gen": 1, "step_id": "s1", "attempt_no": 1},
+            {"op": "recover", "gen": 2, "observed": {
+                "s1": {"state": "Intended", "outcome": None, "lease": "None", "crash_restarts": 1},
+            }},
+            {"op": "attempt", "gen": 2, "step_id": "s1", "attempt_no": 2},
+            {"op": "recover", "gen": 3, "observed": {
+                "s1": {"state": "Intended", "outcome": None, "lease": "None", "crash_restarts": 2},
+            }},
+            {"op": "attempt", "gen": 3, "step_id": "s1", "attempt_no": 3},
+            {"op": "recover", "gen": 4, "observed": {
+                "s1": {"state": "Settled", "outcome": "RestartLimitExceeded", "lease": "None", "crash_restarts": 0},
+            }},
+        ])
+        with self.assertRaises(ValueError):
+            check(path)
+
 
 if __name__ == "__main__":
     unittest.main()

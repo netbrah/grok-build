@@ -53,7 +53,7 @@ Init ==
 
 \* Commit durable StepIntended before execution. Double-keyed ReplayPolicy:
 \* Safe only when both toolAllowsSafe and callerRequestsSafe hold.
-CommitStepIntent(s, parent, isDetached, toolSafe, callerSafe, hasLease, isWorkflow) ==
+CommitStepIntent(s, parent, isDetached, toolSafe, callerSafe, hasLease, isWorkflow, wfFault) ==
     /\ stepState[s] = "Pending"
     /\ (s = 1 => parent = 0 /\ ~isDetached /\ ~(hasLease /\ isWorkflow))
     /\ (s = 2 =>
@@ -62,12 +62,14 @@ CommitStepIntent(s, parent, isDetached, toolSafe, callerSafe, hasLease, isWorkfl
             /\ ~toolSafe /\ ~callerSafe
             /\ \/ (parent = 1 /\ ~isWorkflow)
                \/ (parent = 0 /\ ~isDetached /\ isWorkflow /\ Len(wfLog) = 1))
+    /\ ((~isWorkflow \/ Mutant # "M_SE11_WorkflowSeqGapOrDrift") => wfFault = "None")
+    /\ (wfFault = "SeqGap" => Len(wfLog) = 0)
+    /\ (wfFault = "LaneKeyDrift" => Len(wfLog) > 0)
     /\ LET badParent ==
                parent # 0 /\ (stepState[parent] \in {"Completing", "Settled"} \/ cancelRequested[parent])
-           wfSeq == IF isWorkflow /\ Mutant = "M_SE11_WorkflowSeqGapOrDrift" /\ Len(wfLog) = 0
-                    THEN 1 ELSE Len(wfLog)
+           wfSeq == IF wfFault = "SeqGap" THEN 1 ELSE Len(wfLog)
            wfHash == "h1"
-           wfKey == IF isWorkflow /\ Mutant = "M_SE11_WorkflowSeqGapOrDrift" /\ Len(wfLog) > 0
+           wfKey == IF wfFault = "LaneKeyDrift"
                     THEN <<"drift", wfSeq, wfHash>>
                     ELSE ExpectedLaneKey(wfLog, wfSeq, wfHash)
        IN /\ (~badParent \/ Mutant = "M_SE8_SpawnChildUnderCancellingParent")
@@ -252,23 +254,28 @@ CrashAndRecover ==
                ELSE IF stepState[s] = "Running" /\ nextStateFor(s) = "Settled" THEN
                    IF replayPolicy[s] = "Never" THEN "Interrupted" ELSE "RestartLimitExceeded"
                ELSE outcome[s]
+           nextRestarts(s) ==
+               IF stepState[s] = "Running" /\ replayPolicy[s] = "Safe" /\ nextStateFor(s) = "Intended"
+               THEN crashRestarts[s] + 1
+               ELSE crashRestarts[s]
+           nextLease(s) ==
+               IF stepState[s] = "Running" /\ budgetLeases[s] = "Active" THEN
+                   IF Mutant = "M_SE7_LeaseLeakedOnCrash" THEN None ELSE "Charged"
+               ELSE budgetLeases[s]
        IN /\ stepState' = [s \in Steps |-> finalState(s)]
           /\ outcome' = [s \in Steps |-> nextOutcome(s)]
           /\ firstOutcome' = [s \in Steps |->
                 IF firstOutcome[s] = None /\ finalState(s) = "Settled"
                 THEN nextOutcome(s) ELSE firstOutcome[s]]
-          /\ crashRestarts' = [s \in Steps |->
-                IF stepState[s] = "Running" /\ replayPolicy[s] = "Safe" /\ nextStateFor(s) = "Intended"
-                THEN crashRestarts[s] + 1
-                ELSE crashRestarts[s]]
-          /\ budgetLeases' = [s \in Steps |->
-                IF stepState[s] = "Running" /\ budgetLeases[s] = "Active" THEN
-                    IF Mutant = "M_SE7_LeaseLeakedOnCrash" THEN None ELSE "Charged"
-                ELSE budgetLeases[s]]
+          /\ crashRestarts' = [s \in Steps |-> nextRestarts(s)]
+          /\ budgetLeases' = [s \in Steps |-> nextLease(s)]
           /\ parkedInterrupted' = [s \in Steps |->
-                parkedInterrupted[s] \/ (stepState[s] = "Parked" /\ Mutant = "M_SE4_CrashInterruptsParkedStep")]
+                parkedInterrupted[s] \/
+                (stepState[s] = "Parked" /\
+                 (finalState(s) # "Parked" \/ nextOutcome(s) # outcome[s] \/ nextRestarts(s) # crashRestarts[s]))]
           /\ leaseLeaked' = [s \in Steps |->
-                leaseLeaked[s] \/ (stepState[s] = "Running" /\ budgetLeases[s] = "Active" /\ Mutant = "M_SE7_LeaseLeakedOnCrash")]
+                leaseLeaked[s] \/
+                (stepState[s] = "Running" /\ budgetLeases[s] = "Active" /\ nextLease(s) # "Charged")]
           /\ parkReason' = [s \in Steps |->
                 IF stepState[s] = "Parked" /\ Mutant = "M_SE4_CrashInterruptsParkedStep" THEN None ELSE parkReason[s]]
           /\ parkPayload' = [s \in Steps |->
@@ -285,8 +292,9 @@ ReplayMemoizedStep(s) ==
 Next ==
     \/ \E s \in Steps, parent \in {0, 1}, isDetached \in BOOLEAN,
           toolSafe \in BOOLEAN, callerSafe \in BOOLEAN,
-          hasLease \in BOOLEAN, isWorkflow \in BOOLEAN :
-          CommitStepIntent(s, parent, isDetached, toolSafe, callerSafe, hasLease, isWorkflow)
+          hasLease \in BOOLEAN, isWorkflow \in BOOLEAN,
+          wfFault \in {"None", "SeqGap", "LaneKeyDrift"} :
+          CommitStepIntent(s, parent, isDetached, toolSafe, callerSafe, hasLease, isWorkflow, wfFault)
     \/ \E s \in Steps : StartStepAttempt(s)
     \/ \E s \in Steps : ExecuteSideEffect(s)
     \/ \E s \in Steps : CheckpointStepProgress(s)
