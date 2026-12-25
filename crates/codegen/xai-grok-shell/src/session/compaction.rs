@@ -1870,35 +1870,19 @@ impl SessionActor {
         );
         let user_context = self.goal_compaction_user_context();
         let compact_source = trigger_str;
-        match trigger {
-            xai_grok_telemetry::events::CompactionTrigger::Manual => {
-                let gate = self.dispatch_pre_compact_gate(compact_source).await;
-                if let xai_grok_hooks::result::PromptDecision::Block { hook_name, reason } =
-                    gate.decision
-                {
-                    tracing::info!(
-                        session_id = %self.session_info.id.0,
-                        hook_name = %hook_name,
-                        reason = %reason,
-                        "Manual compaction blocked by PreCompact hook"
-                    );
-                    return Err(acp::Error::invalid_request().data(format!(
-                        "{COMPACTION_FAILED_GUARD_PREFIX}blocked by PreCompact hook `{hook_name}`: {reason}"
-                    )));
-                }
+        let gate = self.dispatch_pre_compact_gate(compact_source).await;
+        if let xai_grok_hooks::result::PromptDecision::Block { hook_name, reason } = gate.decision {
+            use xai_grok_session_kernel::compaction::Trigger;
+            let source = match trigger {
+                xai_grok_telemetry::events::CompactionTrigger::Manual => Trigger::Manual,
+                xai_grok_telemetry::events::CompactionTrigger::Auto => Trigger::Auto,
+            };
+            if !source.pre_compact(true) {
+                return Err(acp::Error::invalid_request().data(format!(
+                    "{COMPACTION_FAILED_GUARD_PREFIX}blocked by PreCompact hook `{hook_name}`: {reason}"
+                )));
             }
-            xai_grok_telemetry::events::CompactionTrigger::Auto => {
-                // Auto-compaction is observe-only: a PreCompact hook block must never deadlock
-                // automatic context compaction.
-                self.dispatch_hook(
-                    xai_grok_hooks::event::HookEventName::PreCompact,
-                    xai_grok_hooks::event::HookPayload::PreCompact {
-                        source: compact_source.into(),
-                    },
-                    None,
-                )
-                .await;
-            }
+            tracing::info!(%hook_name, "Ignoring PreCompact block for automatic compaction");
         }
         let max_retries = 3u32;
         let retry_delay_secs = 3u64;

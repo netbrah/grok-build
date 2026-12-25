@@ -1749,6 +1749,15 @@ mod tests {
     }
 
     #[test]
+    fn pre_compact_returns_the_decision_on_success() {
+        let body = r#"{"decision":"block","reason":"busy","hookSpecificOutput":{"hookEventName":"PreCompact"}}"#;
+        assert!(matches!(
+            parse_prompt_result(body, "", 0, "compact", Duration::ZERO).0,
+            HookRunnerResult::Block { reason, hook_name } if reason == "busy" && hook_name == "compact"
+        ));
+    }
+
+    #[test]
     fn prompt_json_block_honored_on_any_exit_code() {
         for exit_code in [0, 1, 2, 127] {
             let (result, _) = parse_prompt_result(

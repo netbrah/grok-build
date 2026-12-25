@@ -475,9 +475,7 @@ impl SessionActor {
         gate
     }
 
-    /// Run `PreCompact` as a blocking gate for manual `/compact` runs only.
-    /// Automatic compaction must continue calling observe-only `dispatch_hook` so a hook can never
-    /// deadlock automatic context compaction.
+    /// Report both sources. The compaction trigger owns the block policy.
     pub(super) async fn dispatch_pre_compact_gate(
         &self,
         source: &str,
@@ -504,7 +502,7 @@ impl SessionActor {
         let ctx = self.hook_run_ctx();
         let batch = self.announce_hook_run(&registry, &envelope, &ctx);
         let gate =
-            xai_grok_hooks::dispatcher::dispatch_pre_compact_gate(&registry, &envelope, &ctx).await;
+            xai_grok_hooks::dispatcher::dispatch_prompt_gate(&registry, &envelope, &ctx).await;
         self.send_hook_execution(&batch, &gate.results).await;
         self.emit_hook_executed_telemetry(&batch.event_name, None, &gate.results)
             .await;

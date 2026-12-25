@@ -579,6 +579,7 @@ mod tests {
             HookEventName::Stop,
             HookEventName::SubagentStop,
             HookEventName::UserPromptSubmit,
+            HookEventName::PreCompact,
         ]
         .into_iter()
         .collect();

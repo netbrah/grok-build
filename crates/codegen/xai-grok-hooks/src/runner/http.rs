@@ -678,6 +678,15 @@ mod tests {
     }
 
     #[test]
+    fn pre_compact_returns_the_decision_on_success() {
+        let body = r#"{"decision":"block","reason":"busy","hookSpecificOutput":{"hookEventName":"PreCompact"}}"#;
+        assert!(matches!(
+            parse_http_prompt_result(body, StatusCode::OK, "compact"),
+            HookRunnerResult::Block { reason, hook_name } if reason == "busy" && hook_name == "compact"
+        ));
+    }
+
+    #[test]
     fn http_prompt_block_reason_or_generic() {
         match parse_http_prompt_result(
             r#"{"decision":"block","reason":"policy says no"}"#,
