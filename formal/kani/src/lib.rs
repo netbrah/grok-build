@@ -181,8 +181,9 @@ mod session_kernel {
         chain::{advance_in_band, handover_valid, retract_cursor, sealed_prefix_len},
         compaction::{carry_cut, validate_cut, CompactionError},
         frame::{
-            entry_allows_out_of_band, resolve_replay_policy, BranchHeadMoved, FrameClass,
-            JournalEntryKind, ReplayPolicy, SegmentCutRef,
+            entry_allows_out_of_band, resolve_replay_policy, AttemptId, BranchHeadMoved,
+            FrameClass, JournalEntryKind, ParkReason, Payload, ReplayPolicy, SegmentCutRef,
+            SignalKey, StepEffect, StepId, StepOutcome, WakeReason,
         },
         step_fold::{
             advance_signal_slot, can_settle_parent, can_spawn_child, can_start_attempt,
@@ -474,6 +475,71 @@ mod session_kernel {
         assert!(!check_workflow_seq(wf_next_seq, 0));
         assert!(!entry_allows_out_of_band(&JournalEntryKind::TurnCommitted));
         assert!(!entry_allows_out_of_band(&JournalEntryKind::TurnClosed));
+        assert!(!entry_allows_out_of_band(&JournalEntryKind::StepIntended {
+            step_id: StepId(String::new()),
+            turn_id: 1,
+            parent_step_id: None,
+            detached: false,
+            effect: StepEffect::CompactionJob {
+                compaction_id: String::new(),
+            },
+            replay: ReplayPolicy::Never,
+            budget_lease: None,
+            args: Payload::Inline(Vec::new()),
+        }));
+        assert!(!entry_allows_out_of_band(&JournalEntryKind::StepAttemptStarted {
+            step_id: StepId(String::new()),
+            attempt_id: AttemptId(1),
+            attempt_no: 1,
+        }));
+        assert!(!entry_allows_out_of_band(
+            &JournalEntryKind::StepProgressCheckpointed {
+                step_id: StepId(String::new()),
+                attempt_id: AttemptId(1),
+                checkpoint_blob: [0; 32],
+            }
+        ));
+        assert!(!entry_allows_out_of_band(&JournalEntryKind::StepOutputRecorded {
+            step_id: StepId(String::new()),
+            ordinal: 0,
+            output: Payload::Inline(Vec::new()),
+        }));
+        assert!(!entry_allows_out_of_band(&JournalEntryKind::StepParked {
+            step_id: StepId(String::new()),
+            reason: ParkReason::Timer,
+            wake_at_ms: None,
+            signal_keys: Vec::new(),
+            checkpoint_blob: None,
+        }));
+        assert!(!entry_allows_out_of_band(&JournalEntryKind::StepResumed {
+            step_id: StepId(String::new()),
+            wake: WakeReason::TimerElapsed,
+        }));
+        assert!(!entry_allows_out_of_band(&JournalEntryKind::StepDraining {
+            step_id: StepId(String::new()),
+            pending_outcome: StepOutcome::Cancelled,
+        }));
+        assert!(!entry_allows_out_of_band(&JournalEntryKind::StepSettled {
+            step_id: StepId(String::new()),
+            outcome: StepOutcome::Cancelled,
+        }));
+        assert!(!entry_allows_out_of_band(&JournalEntryKind::StateDocUpdated {
+            doc_key: String::new(),
+            revision: 1,
+            payload: Payload::Inline(Vec::new()),
+        }));
+        assert!(entry_allows_out_of_band(&JournalEntryKind::SignalDelivered {
+            target_step_id: StepId(String::new()),
+            key: SignalKey(String::new()),
+            delivery_id: String::new(),
+            payload: None,
+        }));
+        assert!(entry_allows_out_of_band(
+            &JournalEntryKind::StepCancelRequested {
+                step_id: StepId(String::new()),
+                reason: String::new(),
+            }
+        ));
 
         // Exhaustively verify can_start_attempt never allows a 2nd attempt on Never,
         // and consumed signals never re-buffer on re-delivery.

@@ -305,42 +305,69 @@ impl StepFoldState {
 }
 
 fn run_crash_recovery(state: &mut StepFoldState, max_crash_restarts: u8) {
-    // First compute which steps survive unsettled so parent bottom-up drain sees the
-    // post-crash liveness of non-detached children.
-    let mut initial_decisions: BTreeMap<StepId, RecoveryDecision> = BTreeMap::new();
-    for (step_id, step) in &state.steps {
-        let decision = recover_step_phase(
-            step.phase,
-            step.replay,
-            step.crash_restarts,
-            max_crash_restarts,
-            false,
-        );
-        initial_decisions.insert(step_id.clone(), decision);
+    // Compute post-crash decisions bottom-up via fixed point so multi-level parent-child
+    // trees (depth >= 2) never settle an ancestor while any non-detached descendant remains
+    // unsettled (e.g., grandparent Running -> child Running -> grandchild Parked).
+    let mut decisions: BTreeMap<StepId, RecoveryDecision> = state
+        .steps
+        .iter()
+        .map(|(step_id, step)| {
+            (
+                step_id.clone(),
+                recover_step_phase(
+                    step.phase,
+                    step.replay,
+                    step.crash_restarts,
+                    max_crash_restarts,
+                    false,
+                ),
+            )
+        })
+        .collect();
+
+    loop {
+        let mut changed = false;
+        for (step_id, step) in &state.steps {
+            if decisions
+                .get(step_id)
+                .is_none_or(|d| d.next_phase != StepPhase::Settled)
+            {
+                continue;
+            }
+            let has_surviving_child = state.children.get(step_id).is_some_and(|kids| {
+                kids.iter().any(|child_id| {
+                    state.steps.get(child_id).is_some_and(|child| {
+                        !child.detached
+                            && decisions
+                                .get(child_id)
+                                .is_some_and(|d| d.next_phase != StepPhase::Settled)
+                    })
+                })
+            });
+            if has_surviving_child {
+                let updated = recover_step_phase(
+                    step.phase,
+                    step.replay,
+                    step.crash_restarts,
+                    max_crash_restarts,
+                    true,
+                );
+                if decisions.get(step_id) != Some(&updated) {
+                    decisions.insert(step_id.clone(), updated);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
     }
 
     let step_ids: Vec<StepId> = state.steps.keys().cloned().collect();
     for step_id in step_ids {
-        let has_surviving_child = state.children.get(&step_id).is_some_and(|kids| {
-            kids.iter().any(|child_id| {
-                state.steps.get(child_id).is_some_and(|child| {
-                    !child.detached
-                        && initial_decisions
-                            .get(child_id)
-                            .is_some_and(|d| d.next_phase != StepPhase::Settled)
-                })
-            })
-        });
-
+        let decision = decisions[&step_id];
         let step = state.steps.get_mut(&step_id).expect("step exists");
         let was_running = step.phase == StepPhase::Running;
-        let decision = recover_step_phase(
-            step.phase,
-            step.replay,
-            step.crash_restarts,
-            max_crash_restarts,
-            has_surviving_child,
-        );
 
         let next_lease = recover_lease_status(step.lease_status, was_running && decision.charge_lease);
         if step.lease_status == LeaseStatus::Active
@@ -352,6 +379,9 @@ fn run_crash_recovery(state: &mut StepFoldState, max_crash_restarts: u8) {
         step.lease_status = next_lease;
         step.crash_restarts = decision.next_crash_restarts;
         step.phase = decision.next_phase;
+        if was_running && decision.next_phase != StepPhase::Parked {
+            step.active_attempt = None;
+        }
 
         let settled_outcome = match decision.settlement {
             CrashSettlement::None => None,
@@ -456,25 +486,34 @@ pub fn apply_step_frame(
                 lane_key,
             } = effect
             {
+                // Validate without mutating `state.workflows` so rejected frames leave state untouched.
+                let (expected_next, prev_lane_key) = state
+                    .workflows
+                    .get(workflow_run_id)
+                    .map_or_else(
+                        || (0, workflow_root_lane_key(workflow_run_id)),
+                        |wf| (wf.next_seq, wf.lane_key),
+                    );
+                if !check_workflow_seq(expected_next, *workflow_seq) {
+                    return Err(StepFoldError::WorkflowSeqMismatch);
+                }
+                let next_seq = workflow_seq
+                    .checked_add(1)
+                    .ok_or(StepFoldError::WorkflowSeqMismatch)?;
+                let expected =
+                    workflow_lane_key(prev_lane_key, *workflow_seq, call_kind, *request_hash);
+                if *lane_key != expected {
+                    return Err(StepFoldError::WorkflowLaneKeyMismatch);
+                }
                 let wf = state
                     .workflows
                     .entry(workflow_run_id.clone())
                     .or_insert_with(|| WorkflowReplayState {
                         next_seq: 0,
-                        lane_key: workflow_root_lane_key(workflow_run_id),
+                        lane_key: prev_lane_key,
                         settled_calls: BTreeMap::new(),
                     });
-                if !check_workflow_seq(wf.next_seq, *workflow_seq) {
-                    return Err(StepFoldError::WorkflowSeqMismatch);
-                }
-                let expected =
-                    workflow_lane_key(wf.lane_key, *workflow_seq, call_kind, *request_hash);
-                if *lane_key != expected {
-                    return Err(StepFoldError::WorkflowLaneKeyMismatch);
-                }
-                wf.next_seq = workflow_seq
-                    .checked_add(1)
-                    .ok_or(StepFoldError::WorkflowSeqMismatch)?;
+                wf.next_seq = next_seq;
                 wf.lane_key = *lane_key;
                 wf.settled_calls.insert(
                     *workflow_seq,
@@ -601,9 +640,17 @@ pub fn apply_step_frame(
             {
                 return Err(StepFoldError::MissingHumanInteractionPayload);
             }
-            let ready = signal_keys.iter().any(|key| {
-                state.signals.get(&(step_id.clone(), key.clone())) == Some(&SignalSlot::Buffered)
-            });
+            let ready = if signal_keys.is_empty() && matches!(reason, ParkReason::ExternalSignal) {
+                state
+                    .signals
+                    .iter()
+                    .any(|((sid, _), slot)| sid == step_id && *slot == SignalSlot::Buffered)
+            } else {
+                signal_keys.iter().any(|key| {
+                    state.signals.get(&(step_id.clone(), key.clone()))
+                        == Some(&SignalSlot::Buffered)
+                })
+            };
             let step = state
                 .steps
                 .get_mut(step_id)
@@ -641,7 +688,9 @@ pub fn apply_step_frame(
             if next == SignalSlot::Buffered {
                 let step = state.steps.get_mut(target_step_id).expect("step exists");
                 if step.phase == StepPhase::Parked
-                    && (step.signal_keys.is_empty() || step.signal_keys.contains(key))
+                    && (step.signal_keys.contains(key)
+                        || (step.signal_keys.is_empty()
+                            && matches!(step.park_reason, Some(ParkReason::ExternalSignal))))
                 {
                     step.ready_to_resume = true;
                 }
@@ -667,6 +716,7 @@ pub fn apply_step_frame(
             step.phase = StepPhase::Running;
             step.park_reason = None;
             step.wake_at_ms = None;
+            step.signal_keys.clear();
             step.ready_to_resume = false;
             Ok(())
         }
@@ -675,6 +725,9 @@ pub fn apply_step_frame(
                 .steps
                 .get_mut(step_id)
                 .ok_or(StepFoldError::InvalidTransition)?;
+            if step.phase == StepPhase::Settled {
+                return Err(StepFoldError::InvalidTransition);
+            }
             step.cancel_requested = true;
             Ok(())
         }
@@ -692,6 +745,7 @@ pub fn apply_step_frame(
             step.phase = StepPhase::Completing;
             step.park_reason = None;
             step.wake_at_ms = None;
+            step.signal_keys.clear();
             step.ready_to_resume = false;
             step.pending_outcome = Some(pending_outcome.clone());
             Ok(())
@@ -711,8 +765,10 @@ pub fn apply_step_frame(
             let workflow_key = {
                 let step = state.steps.get_mut(step_id).expect("step exists");
                 step.phase = StepPhase::Settled;
+                step.active_attempt = None;
                 step.park_reason = None;
                 step.wake_at_ms = None;
+                step.signal_keys.clear();
                 step.ready_to_resume = false;
                 step.pending_outcome = None;
                 step.outcome = Some(outcome.clone());
@@ -1336,5 +1392,293 @@ mod tests {
             apply_step_frame(&mut state, &bad_doc, 2),
             Err(StepFoldError::StateDocRevisionRegression)
         );
+    }
+
+    #[test]
+    fn crash_recovery_propagates_bottom_up_across_multi_level_grandchild_trees() {
+        let frames = vec![
+            lease_frame(1, 1),
+            intend(1, 2, "gp", None, false, ReplayPolicy::Never, Some("lease-gp")),
+            Frame::new(
+                1,
+                3,
+                JournalEntryKind::StepAttemptStarted {
+                    step_id: StepId::from("gp"),
+                    attempt_id: AttemptId(1),
+                    attempt_no: 1,
+                },
+            )
+            .unwrap(),
+            intend(1, 4, "child", Some("gp"), false, ReplayPolicy::Never, None),
+            Frame::new(
+                1,
+                5,
+                JournalEntryKind::StepAttemptStarted {
+                    step_id: StepId::from("child"),
+                    attempt_id: AttemptId(1),
+                    attempt_no: 1,
+                },
+            )
+            .unwrap(),
+            intend(1, 6, "gc", Some("child"), false, ReplayPolicy::Never, None),
+            Frame::new(
+                1,
+                7,
+                JournalEntryKind::StepAttemptStarted {
+                    step_id: StepId::from("gc"),
+                    attempt_id: AttemptId(1),
+                    attempt_no: 1,
+                },
+            )
+            .unwrap(),
+            Frame::new(
+                1,
+                8,
+                JournalEntryKind::StepParked {
+                    step_id: StepId::from("gc"),
+                    reason: ParkReason::HumanInteraction {
+                        kind: PendingKind::Permission,
+                        interaction_id: "i-gc".into(),
+                        call_id: "c-gc".into(),
+                        hook_name: None,
+                        prompt_payload_blob: *blake3::hash(b"gc-prompt").as_bytes(),
+                    },
+                    wake_at_ms: None,
+                    signal_keys: Vec::new(),
+                    checkpoint_blob: None,
+                },
+            )
+            .unwrap(),
+            // Process crash and successor lease acquisition.
+            lease_frame(2, 9),
+        ];
+
+        let mut state = fold_step_frames(&frames, 2).unwrap();
+        assert_eq!(state.steps[&StepId::from("gc")].phase, StepPhase::Parked);
+        assert_eq!(state.steps[&StepId::from("child")].phase, StepPhase::Completing);
+        assert_eq!(state.steps[&StepId::from("gp")].phase, StepPhase::Completing);
+        assert_eq!(state.steps[&StepId::from("gp")].lease_status, LeaseStatus::Charged);
+        assert_eq!(state.steps[&StepId::from("gp")].active_attempt, None);
+        assert_eq!(state.steps[&StepId::from("child")].active_attempt, None);
+        // Settling grandparent before child settles must be rejected.
+        let bad_gp_settle = Frame::new(
+            2,
+            10,
+            JournalEntryKind::StepSettled {
+                step_id: StepId::from("gp"),
+                outcome: StepOutcome::Interrupted {
+                    partial_blob: None,
+                    attempts: 1,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            apply_step_frame(&mut state, &bad_gp_settle, 2),
+            Err(StepFoldError::UnsettledChildren)
+        );
+        // Settle bottom-up: gc -> child -> gp.
+        for frame in [
+            Frame::new(
+                2,
+                10,
+                JournalEntryKind::StepResumed {
+                    step_id: StepId::from("gc"),
+                    wake: WakeReason::HumanResponse {
+                        interaction_id: "i-gc".into(),
+                    },
+                },
+            )
+            .unwrap(),
+            Frame::new(
+                2,
+                11,
+                JournalEntryKind::StepSettled {
+                    step_id: StepId::from("gc"),
+                    outcome: StepOutcome::Succeeded { result: None },
+                },
+            )
+            .unwrap(),
+            Frame::new(
+                2,
+                12,
+                JournalEntryKind::StepSettled {
+                    step_id: StepId::from("child"),
+                    outcome: StepOutcome::Interrupted {
+                        partial_blob: None,
+                        attempts: 1,
+                    },
+                },
+            )
+            .unwrap(),
+            Frame::new(
+                2,
+                13,
+                JournalEntryKind::StepSettled {
+                    step_id: StepId::from("gp"),
+                    outcome: StepOutcome::Interrupted {
+                        partial_blob: None,
+                        attempts: 1,
+                    },
+                },
+            )
+            .unwrap(),
+        ] {
+            apply_step_frame(&mut state, &frame, 2).unwrap();
+        }
+        assert_eq!(state.steps[&StepId::from("gp")].phase, StepPhase::Settled);
+    }
+
+    #[test]
+    fn rejected_workflow_intent_leaves_state_workflows_unmodified() {
+        let mut state = StepFoldState::default();
+        apply_step_frame(&mut state, &lease_frame(1, 1), 2).unwrap();
+        let req0 = *blake3::hash(b"req0").as_bytes();
+        let bad_seq = Frame::new(
+            1,
+            2,
+            JournalEntryKind::StepIntended {
+                step_id: StepId::from("wf-gap"),
+                turn_id: 1,
+                parent_step_id: None,
+                detached: false,
+                effect: StepEffect::workflow_host_call(
+                    "wf-fresh".into(),
+                    workflow_root_lane_key("wf-fresh"),
+                    1,
+                    "ask".into(),
+                    req0,
+                ),
+                replay: ReplayPolicy::Never,
+                budget_lease: None,
+                args: Payload::new(b"{}"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            apply_step_frame(&mut state, &bad_seq, 2),
+            Err(StepFoldError::WorkflowSeqMismatch)
+        );
+        assert!(!state.workflows.contains_key("wf-fresh"));
+        // Subsequent custom seed must take effect cleanly.
+        let custom_root = *blake3::hash(b"custom-seed").as_bytes();
+        state.seed_workflow_lane("wf-fresh", custom_root);
+        let good = Frame::new(
+            1,
+            3,
+            JournalEntryKind::StepIntended {
+                step_id: StepId::from("wf-0"),
+                turn_id: 1,
+                parent_step_id: None,
+                detached: false,
+                effect: StepEffect::workflow_host_call(
+                    "wf-fresh".into(),
+                    custom_root,
+                    0,
+                    "ask".into(),
+                    req0,
+                ),
+                replay: ReplayPolicy::Never,
+                budget_lease: None,
+                args: Payload::new(b"{}"),
+            },
+        )
+        .unwrap();
+        apply_step_frame(&mut state, &good, 2).unwrap();
+        assert_eq!(state.workflows["wf-fresh"].next_seq, 1);
+    }
+
+    #[test]
+    fn cancel_on_settled_step_is_rejected_and_signal_keys_clear_on_resume() {
+        let mut state = StepFoldState::default();
+        for frame in [
+            lease_frame(1, 1),
+            intend(1, 2, "s1", None, false, ReplayPolicy::Never, None),
+            Frame::new(
+                1,
+                3,
+                JournalEntryKind::StepAttemptStarted {
+                    step_id: StepId::from("s1"),
+                    attempt_id: AttemptId(1),
+                    attempt_no: 1,
+                },
+            )
+            .unwrap(),
+            Frame::new(
+                1,
+                4,
+                JournalEntryKind::StepParked {
+                    step_id: StepId::from("s1"),
+                    reason: ParkReason::HumanInteraction {
+                        kind: PendingKind::Permission,
+                        interaction_id: "i1".into(),
+                        call_id: "c1".into(),
+                        hook_name: None,
+                        prompt_payload_blob: *blake3::hash(b"p").as_bytes(),
+                    },
+                    wake_at_ms: None,
+                    signal_keys: Vec::new(),
+                    checkpoint_blob: None,
+                },
+            )
+            .unwrap(),
+            // Unrelated signal must not flip ready_to_resume on a HumanInteraction park.
+            Frame::with_class(
+                1,
+                5,
+                FrameClass::OutOfBand,
+                JournalEntryKind::SignalDelivered {
+                    target_step_id: StepId::from("s1"),
+                    key: SignalKey::from("k-unrelated"),
+                    delivery_id: "d1".into(),
+                    payload: None,
+                },
+            )
+            .unwrap(),
+        ] {
+            apply_step_frame(&mut state, &frame, 2).unwrap();
+        }
+        assert!(!state.steps[&StepId::from("s1")].ready_to_resume);
+        for frame in [
+            Frame::new(
+                1,
+                6,
+                JournalEntryKind::StepResumed {
+                    step_id: StepId::from("s1"),
+                    wake: WakeReason::HumanResponse {
+                        interaction_id: "i1".into(),
+                    },
+                },
+            )
+            .unwrap(),
+            Frame::new(
+                1,
+                7,
+                JournalEntryKind::StepSettled {
+                    step_id: StepId::from("s1"),
+                    outcome: StepOutcome::Succeeded { result: None },
+                },
+            )
+            .unwrap(),
+        ] {
+            apply_step_frame(&mut state, &frame, 2).unwrap();
+        }
+        assert!(state.steps[&StepId::from("s1")].signal_keys.is_empty());
+        assert_eq!(state.steps[&StepId::from("s1")].active_attempt, None);
+        let late_cancel = Frame::with_class(
+            1,
+            8,
+            FrameClass::OutOfBand,
+            JournalEntryKind::StepCancelRequested {
+                step_id: StepId::from("s1"),
+                reason: "late".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            apply_step_frame(&mut state, &late_cancel, 2),
+            Err(StepFoldError::InvalidTransition)
+        );
+        assert!(!state.steps[&StepId::from("s1")].cancel_requested);
     }
 }

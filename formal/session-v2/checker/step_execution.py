@@ -260,6 +260,8 @@ def step_execution(events):
             _check_bool(out_of_band, "out_of_band")
             if gen != active_gen or step_id not in steps:
                 raise ValueError("invalid cancel")
+            if steps[step_id]["state"] == "Settled":
+                raise ValueError("cannot cancel settled step")
             steps[step_id]["cancel_requested"] = True
 
         elif op == "drain":
@@ -314,6 +316,12 @@ def step_execution(events):
                 if obs_outcome is not None and obs_outcome not in VALID_OUTCOMES:
                     raise ValueError("invalid recovered outcome")
                 prev = prior[sid]
+                has_surviving_child = any(
+                    other["parent"] == sid
+                    and not other["detached"]
+                    and observed[cid]["state"] != "Settled"
+                    for cid, other in prior.items()
+                )
                 if prev["state"] == "Parked":
                     if (
                         obs_state != "Parked"
@@ -321,21 +329,27 @@ def step_execution(events):
                         or obs_restarts != prev["crash_restarts"]
                     ):
                         raise Violation("ParkedStepSurvivesCrashUninterrupted")
+                    if obs_lease != prev["lease"]:
+                        raise ValueError("Parked step lease mutated on recover")
                 elif prev["state"] == "Running":
                     if prev["lease"] == "Active" and obs_lease != "Charged":
                         raise Violation("UnresolvedLeaseChargedOnRecover")
+                    if prev["lease"] != "Active" and obs_lease != prev["lease"]:
+                        raise ValueError("Running step lease mutated unexpectedly on recover")
                     if prev["replay"] == "Never":
                         if obs_state in ("Intended", "Running"):
                             raise Violation("NeverStepAtMostOnce")
-                        if obs_state == "Settled" and any(
-                            other["parent"] == sid
-                            and not other["detached"]
-                            and observed[cid]["state"] != "Settled"
-                            for cid, other in prior.items()
-                        ):
+                        if obs_state == "Settled" and has_surviving_child:
                             raise Violation("ChildCancellationBottomUp")
+                        expected_state = "Completing" if has_surviving_child else "Settled"
+                        if obs_state != expected_state:
+                            raise ValueError("invalid Never recovery state")
                         if obs_state == "Settled" and obs_outcome != "Interrupted":
                             raise ValueError("Never crash settlement must be Interrupted")
+                        if obs_state == "Completing" and obs_outcome is not None:
+                            raise ValueError("Completing step must not have final outcome")
+                        if obs_restarts != prev["crash_restarts"]:
+                            raise ValueError("Never crash_restarts mutated on recover")
                     else:
                         expected_restarts = prev["crash_restarts"] + 1
                         if expected_restarts > max_crash_restarts:
@@ -344,6 +358,11 @@ def step_execution(events):
                                 or obs_restarts > max_crash_restarts
                             ):
                                 raise Violation("SafeStepBoundedCrashRetries")
+                            if obs_state == "Settled" and has_surviving_child:
+                                raise Violation("ChildCancellationBottomUp")
+                            expected_state = "Completing" if has_surviving_child else "Settled"
+                            if obs_state != expected_state:
+                                raise ValueError("invalid Safe overflow recovery state")
                             if (
                                 obs_state == "Settled"
                                 and obs_outcome != "RestartLimitExceeded"
@@ -351,12 +370,30 @@ def step_execution(events):
                                 raise ValueError(
                                     "Safe overflow settlement must be RestartLimitExceeded"
                                 )
+                            if obs_state == "Completing" and obs_outcome is not None:
+                                raise ValueError("Completing step must not have final outcome")
                         else:
-                            if obs_state != "Intended" or obs_restarts != expected_restarts:
+                            if (
+                                obs_state != "Intended"
+                                or obs_restarts != expected_restarts
+                                or obs_outcome is not None
+                            ):
                                 raise ValueError("Safe crash must schedule bounded retry")
                 elif prev["state"] == "Settled":
                     if obs_state != "Settled" or obs_outcome != prev["outcome"]:
                         raise Violation("MemoizedResultStable")
+                    if obs_lease != prev["lease"] or obs_restarts != prev["crash_restarts"]:
+                        raise ValueError("Settled step mutated on recover")
+                else:
+                    if obs_state == "Settled" and has_surviving_child:
+                        raise Violation("ChildCancellationBottomUp")
+                    if (
+                        obs_state != prev["state"]
+                        or obs_outcome != prev["outcome"]
+                        or obs_lease != prev["lease"]
+                        or obs_restarts != prev["crash_restarts"]
+                    ):
+                        raise ValueError("Intended or Completing step mutated on recover")
 
                 steps[sid]["state"] = obs_state
                 steps[sid]["outcome"] = obs_outcome

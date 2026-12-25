@@ -412,6 +412,7 @@ class StepExecutionTraceTests(unittest.TestCase):
         for name in (
             "step-lifecycle-valid",
             "step-crash-recovery-valid",
+            "step-deep-tree-recovery-valid",
             "step-workflow-replay-valid",
         ):
             self.assertEqual(check(TRACES / f"{name}.json"), "-")
@@ -464,6 +465,69 @@ class StepExecutionTraceTests(unittest.TestCase):
                     }},
                 ])
                 self.assertEqual(check(path), "NeverStepAtMostOnce")
+
+    def test_safe_overflow_cannot_settle_parent_with_live_child_on_recover(self):
+        path = self.write([
+            {"op": "config", "gen": 1, "max_crash_restarts": 0},
+            {"op": "intend", "gen": 1, "step_id": "p", "parent": None, "detached": False,
+             "tool_safe": True, "caller_safe": True, "lease_id": None, "workflow": None},
+            {"op": "attempt", "gen": 1, "step_id": "p", "attempt_no": 1},
+            {"op": "intend", "gen": 1, "step_id": "c", "parent": "p", "detached": False,
+             "tool_safe": False, "caller_safe": False, "lease_id": None, "workflow": None},
+            {"op": "attempt", "gen": 1, "step_id": "c", "attempt_no": 1},
+            {"op": "park", "gen": 1, "step_id": "c", "reason": "Timer", "prompt_payload_blob": None},
+            {"op": "recover", "gen": 2, "observed": {
+                "p": {"state": "Settled", "outcome": "RestartLimitExceeded", "lease": "None", "crash_restarts": 0},
+                "c": {"state": "Parked", "outcome": None, "lease": "None", "crash_restarts": 0},
+            }},
+        ])
+        self.assertEqual(check(path), "ChildCancellationBottomUp")
+
+    def test_deep_tree_grandparent_settling_above_completing_child_is_rejected(self):
+        data = json.loads((TRACES / "step-deep-tree-recovery-valid.json").read_text())
+        data["events"] = data["events"][:9]
+        data["events"][8]["observed"]["gp"]["state"] = "Settled"
+        data["events"][8]["observed"]["gp"]["outcome"] = "Interrupted"
+        self.path.write_text(json.dumps(data))
+        self.assertEqual(check(self.path), "ChildCancellationBottomUp")
+
+    def test_recover_rejects_bogus_state_transitions_and_cancel_after_settle(self):
+        # Running Never cannot become Parked on recover.
+        bad_park = self.write([
+            {"op": "config", "gen": 1, "max_crash_restarts": 2},
+            {"op": "intend", "gen": 1, "step_id": "s1", "parent": None, "detached": False,
+             "tool_safe": False, "caller_safe": False, "lease_id": None, "workflow": None},
+            {"op": "attempt", "gen": 1, "step_id": "s1", "attempt_no": 1},
+            {"op": "recover", "gen": 2, "observed": {
+                "s1": {"state": "Parked", "outcome": None, "lease": "None", "crash_restarts": 0},
+            }},
+        ])
+        with self.assertRaises(ValueError):
+            check(bad_park)
+
+        # Intended step cannot silently settle or drop its lease on recover.
+        bad_intended = self.write([
+            {"op": "config", "gen": 1, "max_crash_restarts": 2},
+            {"op": "intend", "gen": 1, "step_id": "s1", "parent": None, "detached": False,
+             "tool_safe": False, "caller_safe": False, "lease_id": "L1", "workflow": None},
+            {"op": "recover", "gen": 2, "observed": {
+                "s1": {"state": "Settled", "outcome": "Succeeded", "lease": "None", "crash_restarts": 0},
+            }},
+        ])
+        with self.assertRaises(ValueError):
+            check(bad_intended)
+
+        # Cancel on an already settled step is rejected.
+        bad_cancel = self.write([
+            {"op": "config", "gen": 1, "max_crash_restarts": 2},
+            {"op": "intend", "gen": 1, "step_id": "s1", "parent": None, "detached": False,
+             "tool_safe": False, "caller_safe": False, "lease_id": None, "workflow": None},
+            {"op": "attempt", "gen": 1, "step_id": "s1", "attempt_no": 1},
+            {"op": "settle", "gen": 1, "step_id": "s1", "outcome": "Succeeded"},
+            {"op": "cancel", "gen": 1, "step_id": "s1", "out_of_band": True},
+        ])
+        with self.assertRaises(ValueError):
+            check(bad_cancel)
 
 
 if __name__ == "__main__":

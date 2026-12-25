@@ -191,6 +191,7 @@ StepExecution	M_SE10_ParkHumanWithoutPayload.cfg	VIOLATION	ParkedHumanInteractio
 StepExecution	M_SE11_WorkflowSeqGapOrDrift.cfg	VIOLATION	WorkflowSeqDeterministicReplay	-
 StepExecution	step-lifecycle-valid.json	PASS	-	-
 StepExecution	step-crash-recovery-valid.json	PASS	-	-
+StepExecution	step-deep-tree-recovery-valid.json	PASS	-	-
 StepExecution	step-workflow-replay-valid.json	PASS	-	-
 StepExecution	step-exec-before-intent.json	VIOLATION	IntentAndAttemptBeforeEffect	-
 StepExecution	step-retry-never-on-recover.json	VIOLATION	NeverStepAtMostOnce	-

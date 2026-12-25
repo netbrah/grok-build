@@ -1,0 +1,22 @@
+{
+  "model": "StepExecution",
+  "events": [
+    {"op": "config", "gen": 1, "max_crash_restarts": 2},
+    {"op": "intend", "gen": 1, "step_id": "gp", "parent": null, "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": "lease-gp", "workflow": null},
+    {"op": "attempt", "gen": 1, "step_id": "gp", "attempt_no": 1},
+    {"op": "intend", "gen": 1, "step_id": "child", "parent": "gp", "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": null, "workflow": null},
+    {"op": "attempt", "gen": 1, "step_id": "child", "attempt_no": 1},
+    {"op": "intend", "gen": 1, "step_id": "gc", "parent": "child", "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": null, "workflow": null},
+    {"op": "attempt", "gen": 1, "step_id": "gc", "attempt_no": 1},
+    {"op": "park", "gen": 1, "step_id": "gc", "reason": "HumanInteraction", "prompt_payload_blob": "feedface"},
+    {"op": "recover", "gen": 2, "observed": {
+      "gp": {"state": "Completing", "outcome": null, "lease": "Charged", "crash_restarts": 0},
+      "child": {"state": "Completing", "outcome": null, "lease": "None", "crash_restarts": 0},
+      "gc": {"state": "Parked", "outcome": null, "lease": "None", "crash_restarts": 0}
+    }},
+    {"op": "resume", "gen": 2, "step_id": "gc", "wake": "HumanResponse", "signal_key": null},
+    {"op": "settle", "gen": 2, "step_id": "gc", "outcome": "Succeeded"},
+    {"op": "settle", "gen": 2, "step_id": "child", "outcome": "Interrupted"},
+    {"op": "settle", "gen": 2, "step_id": "gp", "outcome": "Interrupted"}
+  ]
+}
