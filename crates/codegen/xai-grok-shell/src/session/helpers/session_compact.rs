@@ -898,7 +898,14 @@ pub(crate) async fn generate_session_compact(
                 tool_search,
                 tool_search_variants: sampling_config.tool_search_variants.clone(),
                 model: Some(sampling_config.model.to_owned()),
-                temperature: Some(1.0),
+                temperature: (!xai_grok_sampling_types::request_validation::thinking_active(
+                    xai_grok_sampling_types::messages_thinking_config(
+                        &sampling_config.model,
+                        sampling_config.reasoning_effort,
+                    )
+                    .as_ref(),
+                ))
+                .then_some(1.0),
                 reasoning_effort: sampling_config.reasoning_effort,
                 x_grok_conv_id: Some(session_id.to_string()),
                 x_grok_req_id: Some(format!("xai-compact-{}", uuid::Uuid::new_v4())),

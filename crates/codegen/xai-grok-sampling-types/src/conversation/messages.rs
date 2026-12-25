@@ -1135,6 +1135,14 @@ pub fn has_non_raw_messages_discovery(items: &[ConversationItem]) -> bool {
 }
 
 pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::MessagesRequest {
+    build_messages_request_for_session(req, &[])
+}
+
+/// Reproject optional client features after an explicit rejection in this session.
+pub fn build_messages_request_for_session(
+    req: &ConversationRequest,
+    demoted: &[crate::AnthropicBeta],
+) -> crate::messages::MessagesRequest {
     use crate::messages::{
         ContentBlock, Message, MessageContent, MessageRole, MessagesRequest, MessagesRequestParts,
         OutputConfig, SystemParam, TextBlock, ToolChoiceParam, ToolParam, ToolResultContent,
@@ -1225,18 +1233,16 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     // (an undeclared reference is the proven G-16 400; H-11 fails closed on
     // it locally, so an unbacked half degrades to text with a loud warn).
     //
-    // // R-0.2: the `mid-conversation-tool-changes-2026-07-01` beta is a
-    // // catalog fact (catalog_overlay.json, applied at the sampler HTTP
-    // // layer) — NOT visible on ConversationRequest at this seam, so it
-    // // cannot be fail-closed-checked here. Cut 2 replaces the warn below
-    // // with the real check; until then it fires whenever materialisation
-    // // actually appends.
+    // Preserve selected native history for its proof. If it still requires
+    // a rejected feature, final wire validation will refuse the carrier.
+    let disable_discovery = !native_messages_selected
+        && demoted.contains(&crate::AnthropicBeta::MidConversationToolChanges);
     let generated = generated_messages_declarations(req);
     let emitted_server_tools = generated.configured;
-    // History must not create a tool surface for a deliberately tool-free request.
-    let no_current_tool_surface = req.tools.is_empty()
-        && emitted_server_tools.is_empty()
-        && !req.search_admission.is_some_and(SearchAdmission::admitted);
+    let no_current_tool_surface = disable_discovery
+        || (req.tools.is_empty()
+            && emitted_server_tools.is_empty()
+            && !req.search_admission.is_some_and(SearchAdmission::admitted));
     let (d2_materialised, d2_declared, d2_deferred) = if no_current_tool_surface {
         (Vec::new(), Vec::new(), Vec::new())
     } else {
@@ -1937,10 +1943,15 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     // order (binding emission order, cache-stability). A server-tools-only
     // row (no client tools) still projects a non-empty tools array.
     let tools: Option<Vec<ToolParam>> = {
-        let admitted = req.search_admission.is_some_and(SearchAdmission::admitted);
+        let admitted =
+            !disable_discovery && req.search_admission.is_some_and(SearchAdmission::admitted);
         let mut mapped: Vec<ToolParam> = req
             .tools
             .iter()
+            .filter(|t| {
+                !disable_discovery
+                    || (t.exposure != ToolExposure::Deferred && t.name != TOOL_SEARCH_CARRIER_NAME)
+            })
             .map(|t| {
                 ToolParam::Custom(crate::messages::ToolCustom {
                     name: t.name.clone(),
@@ -1991,7 +2002,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         // CC5 gate, not this cut's). It is donor parity, NOT a provider
         // requirement (R-7.4): never dispatched, and it counts as deferred
         // for H-12 (a `[placeholder]`-only tools[] trips it by design).
-        if let Some(placeholder) = generated.placeholder {
+        if !disable_discovery && let Some(placeholder) = generated.placeholder {
             mapped.push(placeholder);
         }
         // R-3 (apex-waj.36 cut 2; SPEC-W2 R-3; re-ruled by apex-hw0c fix-1): the
@@ -2061,22 +2072,11 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 defer_loading: Some(true),
             }));
         }
-        if !d2_materialised.is_empty() {
-            // // R-0.2: the `mid-conversation-tool-changes-2026-07-01`
-            // // beta cannot be verified at this seam (catalog fact,
-            // // sampler HTTP layer); Cut 2 replaces this warn with the
-            // // real check.
-            tracing::warn!(
-                n = d2_materialised.len(),
-                "D2 materialise: {} tool(s) declared from the loaded \
-                 discovery set; the mid-conversation-tool-changes beta is \
-                 a catalog fact not visible at the encoder seam (R-0.2)",
-                d2_materialised.len()
-            );
-        }
         mapped.extend(emitted_server_tools);
         // The fallback(s) retain their position after configured server tools and client cache markers.
-        mapped.extend(generated.fallbacks);
+        if !disable_discovery {
+            mapped.extend(generated.fallbacks);
+        }
         if mapped.is_empty() {
             None
         } else {
@@ -2114,16 +2114,20 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     // wire "max" when it is None (no menu / legacy row). The raw "ultra"
     // never reaches the messages wire (I9). Sub-ultra efforts ride the
     // pre-cut `to_messages_api` path, zero-diff (M2).
-    let effort = match req.reasoning_effort {
-        Some(crate::ReasoningEffort::Ultra) => Some(
-            req.ultra_wire_effort
-                .unwrap_or(crate::ReasoningEffort::Max)
-                .as_str()
-                .to_string(),
-        ),
-        other => other
-            .and_then(|e| e.to_messages_api())
-            .map(|s| s.to_string()),
+    let effort = if demoted.contains(&crate::AnthropicBeta::Effort) {
+        None
+    } else {
+        match req.reasoning_effort {
+            Some(crate::ReasoningEffort::Ultra) => Some(
+                req.ultra_wire_effort
+                    .unwrap_or(crate::ReasoningEffort::Max)
+                    .as_str()
+                    .to_string(),
+            ),
+            other => other
+                .and_then(|e| e.to_messages_api())
+                .map(|s| s.to_string()),
+        }
     };
 
     // A wire schema here suppresses tool calls, so the agent routes structured output through the StructuredOutput tool instead

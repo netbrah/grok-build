@@ -1656,6 +1656,7 @@ impl SessionActor {
         );
         let request_compression = crate::util::config::resolve_compression(&route, &cfg.base_url);
         let sampler_config = SamplingConfig {
+            session_betas: self.sampler_handle.session_betas(),
             route: Some(route),
             api_key,
             base_url: cfg.base_url,
@@ -1901,7 +1902,7 @@ impl SessionActor {
             .as_ref()
             .map(|am| am.grok_com_config().api_key_auth_disabled())
             .unwrap_or(false);
-        crate::agent::config::resolve_aux_model_sampling_config(
+        let mut config = crate::agent::config::resolve_aux_model_sampling_config(
             slug,
             &models,
             &endpoints,
@@ -1909,7 +1910,9 @@ impl SessionActor {
             disable_api_key_auth,
             creds.alpha_test_key.clone(),
             creds.client_version.clone(),
-        )
+        )?;
+        config.session_betas = self.sampler_handle.session_betas();
+        Some(config)
     }
 
     /// Resolve a dedicated sampler for the Auto-mode classifier model `slug`, stamping session-local auth/attribution like image-describe.

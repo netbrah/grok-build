@@ -5,7 +5,7 @@ use url::Url;
 pub use xai_grok_config::{RequestCompression, RouteProfile};
 use xai_grok_sampling_types::{AuthScheme, ModelFamily, WireCapabilities};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthMethod {
     SessionToken,
     ApiKey,
@@ -53,7 +53,7 @@ pub struct ProviderConfig {
 }
 
 /// Distinguish model table keys that share a wire slug and destination.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HelperScope {
     pub model_key: String,
     pub name: String,

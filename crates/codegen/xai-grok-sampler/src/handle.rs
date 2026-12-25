@@ -31,13 +31,21 @@ pub struct CollectedSamplingResult {
 /// All methods are non-blocking (fire-and-forget) except for the `*_async` queries which return a future awaiting an `oneshot::Receiver`.
 #[derive(Clone)]
 pub struct SamplerHandle {
+    session_betas: crate::config::SessionBetas,
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
 }
 
 impl SamplerHandle {
     /// `pub(crate)` because only [`SamplerActor::spawn`](crate::actor::SamplerActor::spawn) produces one of these.
     pub(crate) fn new(cmd_tx: mpsc::UnboundedSender<SamplerCommand>) -> Self {
-        Self { cmd_tx }
+        Self {
+            cmd_tx,
+            session_betas: Default::default(),
+        }
+    }
+
+    pub fn session_betas(&self) -> crate::config::SessionBetas {
+        self.session_betas.clone()
     }
 
     /// Create a no-op handle that discards all commands.
@@ -46,7 +54,7 @@ impl SamplerHandle {
     pub fn noop() -> Self {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         // Receiver is dropped immediately; sends will fail but every send-site uses `let _ = ...` so that is fine
-        Self { cmd_tx }
+        Self::new(cmd_tx)
     }
 
     /// Test seam: `notify` fires when the first command is submitted.
@@ -59,7 +67,7 @@ impl SamplerHandle {
             }
             while cmd_rx.recv().await.is_some() {}
         });
-        Self { cmd_tx }
+        Self::new(cmd_tx)
     }
 
     /// Fire-and-forget: results arrive via the shared event channel.
@@ -295,6 +303,7 @@ mod tests {
             model_family: Some("u2-family".into()),
             strict_responses_input: true,
             normalize_content_types: true,
+            session_betas: Default::default(),
             ultra_wire_effort: Some(ReasoningEffort::High),
             origin_client: Some(OriginClientInfo {
                 product: "u2-client".into(),

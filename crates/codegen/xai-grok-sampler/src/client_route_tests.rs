@@ -63,8 +63,11 @@ fn typed_betas_replace_all_raw_values_once() {
         .header("anthropic-beta", "another")
         .build()
         .unwrap();
-    client.finalize_headers(&mut req).unwrap();
-    client.finalize_headers(&mut req).unwrap();
+    let attempt = client
+        .betas
+        .snapshot(&client.defaults.model, &client.wire.anthropic_betas);
+    client.finalize_messages_headers(&mut req, &attempt).unwrap();
+    client.finalize_messages_headers(&mut req, &attempt).unwrap();
     let values = req.headers().get_all("anthropic-beta");
     assert_eq!(values.iter().count(), 1);
     assert_eq!(

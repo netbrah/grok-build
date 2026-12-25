@@ -46,7 +46,7 @@ use xai_grok_sampling_types::{
     DOOM_LOOP_CHECK_HEADER, EXACT_REPETITION_CHECK_HEADER, GenerateContentRequestWrapper,
     InteractionsRequestWrapper, MessagesRequestWrapper, ReasoningEffort, ResponseModelMetadata,
     Result, SamplingError, SentCredential, build_generate_content_request,
-    build_interactions_stream_request, build_messages_request, is_check_event, messages, rs,
+    build_interactions_stream_request, is_check_event, messages, rs,
 };
 
 use crate::config::{AuthScheme, OriginClientInfo, RequestCompression, SamplerConfig};
@@ -2017,6 +2017,7 @@ fn apply_env_http_headers(
 /// Carries an `Arc`-backed `reqwest::Client` and the default headers/request-defaults computed from a [`SamplerConfig`] at construction time.
 #[derive(Clone)]
 pub struct SamplingClient {
+    betas: crate::beta::RouteBetas,
     provider: xai_grok_shell_base::provider::ProviderConfig,
     wire: xai_grok_sampling_types::WireCapabilities,
     http: reqwest::Client,
@@ -2470,6 +2471,7 @@ impl SamplingClient {
                 "session token requires a trusted HTTPS bearer endpoint",
             ));
         }
+        let betas = crate::beta::RouteBetas::new(&config, &provider);
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(ref api_key) = config.api_key {
@@ -2637,6 +2639,7 @@ impl SamplingClient {
 
         Ok(Self {
             provider,
+            betas,
             wire,
             http,
             default_headers: headers,
@@ -3094,12 +3097,18 @@ impl SamplingClient {
             ));
         }
         Self::filter_headers(&self.provider, url.as_str(), request.headers_mut());
-        if self.defaults.api_backend == ApiBackend::Messages
-            && !self.wire.anthropic_betas.is_empty()
-        {
-            let value = self
-                .wire
-                .anthropic_betas
+        Ok(())
+    }
+
+    fn finalize_messages_headers(
+        &self,
+        request: &mut reqwest::Request,
+        attempt: &crate::beta::BetaAttempt,
+    ) -> Result<()> {
+        self.finalize_headers(request)?;
+        if !attempt.sent.is_empty() {
+            let value = attempt
+                .sent
                 .iter()
                 .map(|beta| beta.as_str())
                 .collect::<Vec<_>>()
@@ -3116,6 +3125,10 @@ impl SamplingClient {
 
     async fn send(&self, mut request: reqwest::Request) -> Result<reqwest::Response> {
         self.finalize_headers(&mut request)?;
+        self.send_finalized(request).await
+    }
+
+    async fn send_finalized(&self, request: reqwest::Request) -> Result<reqwest::Response> {
         self.http
             .execute(request)
             .await
@@ -3129,6 +3142,15 @@ impl SamplingClient {
         span_timing: &mut StreamSpanTiming,
     ) -> Result<reqwest::Response> {
         self.finalize_headers(&mut built_request)?;
+        self.execute_finalized_stream(built_request, span_timing)
+            .await
+    }
+
+    async fn execute_finalized_stream(
+        &self,
+        built_request: reqwest::Request,
+        span_timing: &mut StreamSpanTiming,
+    ) -> Result<reqwest::Response> {
         span_timing.record_request_build();
         let response = self.http.execute(built_request).await.map_err(|e| {
             tracing::debug!("HTTP request failed: {}", e);
@@ -4408,17 +4430,56 @@ impl SamplingClient {
         result
     }
 
-    fn apply_message_defaults(&self, request: &mut MessagesRequestWrapper) -> Result<()> {
-        request.inner.fill_model(self.defaults.model.clone());
-        request.inner.fill_max_tokens(
-            self.defaults
-                .max_completion_tokens
-                .unwrap_or(ANTHROPIC_DEFAULT_MAX_TOKENS),
-        );
-        request.inner.fill_temperature(self.defaults.temperature);
-        request.inner.fill_top_p(self.defaults.top_p);
+    fn messages_output_ceiling(&self, model: &str) -> u32 {
+        let route = self.wire.max_output_tokens.map(std::num::NonZeroU32::get);
+        let catalog = xai_grok_sampling_types::messages_max_output_tokens_opt(model);
+        route
+            .into_iter()
+            .chain(catalog)
+            .min()
+            .unwrap_or(ANTHROPIC_DEFAULT_MAX_TOKENS)
+    }
 
-        Ok(())
+    fn apply_message_defaults(&self, request: &mut messages::MessagesRequest) {
+        request.fill_model(self.defaults.model.clone());
+        request.fill_max_tokens(self.defaults.max_completion_tokens.unwrap_or_else(|| {
+            ANTHROPIC_DEFAULT_MAX_TOKENS.min(self.messages_output_ceiling(request.model()))
+        }));
+        if !xai_grok_sampling_types::request_validation::thinking_active(request.thinking()) {
+            request.fill_temperature(self.defaults.temperature);
+            request.fill_top_p(self.defaults.top_p);
+        }
+    }
+
+    fn project_messages(&self, request: &ConversationRequest) -> messages::MessagesRequest {
+        let model = request.model.as_deref().unwrap_or(&self.defaults.model);
+        let attempt = self.betas.snapshot(model, &self.wire.anthropic_betas);
+        xai_grok_sampling_types::build_messages_request_for_session(request, &attempt.demoted)
+    }
+
+    fn validate_messages(
+        &self,
+        model: &str,
+        streaming: bool,
+        encoded: &EncodedMessagesRequest,
+        candidate: Option<&EncodedMessagesRequest>,
+    ) -> Result<crate::beta::BetaAttempt> {
+        use xai_grok_sampling_types::request_validation::{
+            MessagesWirePolicy, validate_wire_request,
+        };
+
+        let attempt = self.betas.snapshot(model, &self.wire.anthropic_betas);
+        let policy = MessagesWirePolicy {
+            model,
+            max_output_tokens: self.messages_output_ceiling(model),
+            streaming,
+            demoted_betas: &attempt.demoted,
+        };
+        validate_wire_request(encoded, policy)?;
+        if let Some(candidate) = candidate {
+            validate_wire_request(candidate, policy)?;
+        }
+        Ok(attempt)
     }
 
     /// REQVALID-1 47b (D-5): encode the conversation request for the
@@ -4443,22 +4504,16 @@ impl SamplingClient {
         request: &ConversationRequest,
     ) -> Result<(ConversationRequest, EncodedMessagesRequest)> {
         let mut request = request.clone();
-        self.apply_conversation_defaults(&mut request)?;
-        let mut messages_request = build_messages_request(&request);
-        messages_request.fill_model(self.defaults.model.clone());
-        messages_request.fill_max_tokens(
-            self.defaults
-                .max_completion_tokens
-                .unwrap_or(ANTHROPIC_DEFAULT_MAX_TOKENS),
-        );
-        messages_request.fill_temperature(self.defaults.temperature);
-        messages_request.fill_top_p(self.defaults.top_p);
+        self.apply_defaults_for(&mut request, &ApiBackend::Messages);
+        let mut messages_request = self.project_messages(&request);
+        self.apply_message_defaults(&mut messages_request);
         messages_request.set_stream(Some(true));
         let encoded =
             xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
                 &messages_request,
             )
             .map_err(SamplingError::from)?;
+        self.validate_messages(messages_request.model(), true, &encoded, None)?;
         Ok((request, encoded))
     }
 
@@ -4476,7 +4531,7 @@ impl SamplingClient {
         mut request: MessagesRequestWrapper,
         mut native: NativeHistoryRequest,
     ) -> Result<messages::MessagesResponse> {
-        self.apply_message_defaults(&mut request)?;
+        self.apply_message_defaults(&mut request.inner);
 
         let x_grok_conv_id = request.x_grok_conv_id.as_deref().unwrap_or_default();
         let x_grok_req_id = request.x_grok_req_id.as_deref().unwrap_or_default();
@@ -4506,6 +4561,7 @@ impl SamplingClient {
             )
             .map_err(SamplingError::from)?;
 
+        let attempt = self.validate_messages(&model_id, false, &encoded, None)?;
         tracing::debug!("create_message: {:?}", &request.inner);
         tracing::debug!("endpoint: {:?}", self.endpoint("messages"));
 
@@ -4555,8 +4611,9 @@ impl SamplingClient {
             json
         };
         *built_request.body_mut() = Some(reqwest::Body::from(body));
+        self.finalize_messages_headers(&mut built_request, &attempt)?;
         self.validate_native_messages_http(&mut native, &built_request, &encoded)?;
-        let response = self.send(built_request).await?;
+        let response = self.send_finalized(built_request).await?;
 
         let status = response.status();
         request_region
@@ -4567,6 +4624,7 @@ impl SamplingClient {
         let retry_after_secs = extract_retry_after(response.headers());
         let should_retry = extract_should_retry(response.headers());
         let bytes = response.bytes().await?;
+        self.betas.observe(&attempt, status, &bytes);
 
         if !status.is_success() {
             if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -4697,7 +4755,7 @@ impl SamplingClient {
         let encoded = match carrier {
             Some(carrier) => carrier,
             None => {
-                self.apply_message_defaults(&mut request)?;
+                self.apply_message_defaults(&mut request.inner);
                 request.inner.set_stream(Some(true));
                 xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
                     &request.inner,
@@ -4705,20 +4763,21 @@ impl SamplingClient {
                 .map_err(SamplingError::from)?
             }
         };
-        let candidate = if banked
-            && native.context().requirement() == NativeHistoryRequirement::Selected
-        {
-            self.apply_message_defaults(&mut request)?;
-            request.inner.set_stream(Some(true));
-            Some(
+        let candidate =
+            if banked && native.context().requirement() == NativeHistoryRequirement::Selected {
+                self.apply_message_defaults(&mut request.inner);
+                request.inner.set_stream(Some(true));
+                Some(
                 xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
                     &request.inner,
                 )
                 .map_err(SamplingError::from)?,
             )
-        } else {
-            None
-        };
+            } else {
+                None
+            };
+        let attempt =
+            self.validate_messages(request.inner.model(), true, &encoded, candidate.as_ref())?;
         let expected = candidate.as_ref().unwrap_or(&encoded);
 
         let x_grok_conv_id = request.x_grok_conv_id.as_deref().unwrap_or_default();
@@ -4787,13 +4846,14 @@ impl SamplingClient {
             method = %built_request.method(),
             "Sending messages API stream request"
         );
+        self.finalize_messages_headers(&mut built_request, &attempt)?;
         Self::log_request_headers(&built_request, "messages");
         self.validate_native_messages_http(&mut native, &built_request, expected)?;
         if let Some(dispatch) = dispatch {
             dispatch.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         let response = self
-            .execute_stream_request(built_request, &mut span_timing)
+            .execute_finalized_stream(built_request, &mut span_timing)
             .await?;
 
         let status = response.status();
@@ -4820,6 +4880,7 @@ impl SamplingClient {
             let retry_after_secs = extract_retry_after(response.headers());
             let should_retry = extract_should_retry(response.headers());
             let bytes = response.bytes().await?;
+            self.betas.observe(&attempt, status, &bytes);
             let message = user_facing_api_error_message(status, bytes.as_ref());
             span_timing.span().record(ERROR, message.as_str());
             tracing::error!(
@@ -4911,16 +4972,25 @@ impl SamplingClient {
     // =========================================================================
 
     fn apply_conversation_defaults(&self, request: &mut ConversationRequest) -> Result<()> {
+        self.apply_defaults_for(request, &self.defaults.api_backend);
+        Ok(())
+    }
+
+    fn apply_defaults_for(&self, request: &mut ConversationRequest, backend: &ApiBackend) {
         if request.model.is_none() {
             request.model = Some(self.defaults.model.clone());
         }
 
-        if request.temperature.is_none() {
-            request.temperature = self.defaults.temperature;
-        }
-
-        if request.top_p.is_none() {
-            request.top_p = self.defaults.top_p;
+        let model = request.model.as_deref().unwrap_or_default();
+        let messages = *backend == ApiBackend::Messages;
+        let thinking = messages
+            && xai_grok_sampling_types::request_validation::thinking_active(
+                xai_grok_sampling_types::messages_thinking_config(model, request.reasoning_effort)
+                    .as_ref(),
+            );
+        if !thinking {
+            request.temperature = request.temperature.or(self.defaults.temperature);
+            request.top_p = request.top_p.or(self.defaults.top_p);
         }
 
         if request.max_output_tokens.is_none() {
@@ -4937,14 +5007,14 @@ impl SamplingClient {
         // Gemini is exempt: an omitted `maxOutputTokens` means the model's
         // own ceiling, and the service rejects a value above it, so the
         // Responses-shaped floor would turn into a 400 on smaller models.
-        if request.max_output_tokens.is_none() && !self.api_backend().is_gemini_native()
-        {
-            let model = request.model.as_deref().unwrap_or_default();
-            request.max_output_tokens =
-                Some(xai_grok_sampling_types::responses_budget_fallback(model));
+        if request.max_output_tokens.is_none() && !backend.is_gemini_native() {
+            let fallback = xai_grok_sampling_types::responses_budget_fallback(model);
+            request.max_output_tokens = Some(if messages {
+                fallback.min(self.messages_output_ceiling(model))
+            } else {
+                fallback
+            });
         }
-
-        Ok(())
     }
 
     /// Send a conversation request using the Chat Completions API (streaming).
@@ -5227,7 +5297,7 @@ impl SamplingClient {
         BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
         Option<ResponseModelMetadata>,
     )> {
-        self.apply_conversation_defaults(&mut request)?;
+        self.apply_defaults_for(&mut request, &ApiBackend::Messages);
         self.check_native_conversation(&mut request, &mut native)?;
 
         // REQVALID-1 47b (D-5): a carrier cached by the retry loop (the
@@ -5243,7 +5313,7 @@ impl SamplingClient {
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
 
-        let messages_request = build_messages_request(&request);
+        let messages_request = self.project_messages(&request);
 
         let mut wrapper = MessagesRequestWrapper::new(messages_request);
         wrapper.x_grok_conv_id = x_grok_conv_id;
@@ -5273,7 +5343,7 @@ impl SamplingClient {
         mut request: ConversationRequest,
     ) -> Result<messages::MessagesResponse> {
         let mut native = self.native_history_for_conversation(&request);
-        self.apply_conversation_defaults(&mut request)?;
+        self.apply_defaults_for(&mut request, &ApiBackend::Messages);
         self.check_native_conversation(&mut request, &mut native)?;
 
         let trace = request.trace.take();
@@ -5284,7 +5354,7 @@ impl SamplingClient {
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
 
-        let messages_request = build_messages_request(&request);
+        let messages_request = self.project_messages(&request);
 
         let mut wrapper = MessagesRequestWrapper::new(messages_request);
         wrapper.x_grok_conv_id = x_grok_conv_id;
@@ -6084,6 +6154,10 @@ fn stream_collect_error(info: SamplingErrorInfo) -> SamplingError {
 #[cfg(test)]
 #[path = "client_route_tests.rs"]
 mod route_tests;
+
+#[cfg(test)]
+#[path = "client_wire_tests.rs"]
+mod wire_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7950,16 +8024,28 @@ mod tests {
                 route,
                 K1Route::Banked | K1Route::Actor | K1Route::CaptureActor
             ) {
+                // Keep both budgets legal so only the proof can reject the swap.
+                let mut bounded = http.config.clone();
+                super::wire_tests::bind_route(
+                    &mut bounded,
+                    xai_grok_sampling_types::WireCapabilities {
+                        max_output_tokens: std::num::NonZeroU32::new(8192),
+                        ..client.wire.clone()
+                    },
+                );
                 let mut wrong = prepared.clone();
                 wrong.max_output_tokens = Some(4098);
-                let wrong_body = client.encode_conversation_messages(&wrong).unwrap();
+                let wrong_body = SamplingClient::new(bounded.clone())
+                    .unwrap()
+                    .encode_conversation_messages(&wrong)
+                    .unwrap();
                 let mut request = prepared.clone();
                 request.encoded = Some(wrong_body);
                 k1_case(
                     &http,
                     route,
                     "wrong-banked-body-intact-wrapper",
-                    http.config.clone(),
+                    bounded,
                     request,
                     None,
                 )
@@ -9421,7 +9507,7 @@ mod tests {
 
     fn v3n5_messages_wrapper(request: &ConversationRequest) -> MessagesRequestWrapper {
         MessagesRequestWrapper {
-            inner: build_messages_request(request),
+            inner: xai_grok_sampling_types::build_messages_request(request),
             x_grok_conv_id: request.x_grok_conv_id.clone(),
             x_grok_req_id: request.x_grok_req_id.clone(),
             x_grok_session_id: request.x_grok_session_id.clone(),
@@ -11531,7 +11617,7 @@ mod tests {
             client
                 .apply_conversation_defaults(&mut request)
                 .expect("defaults apply");
-            let built = build_messages_request(&request);
+            let built = xai_grok_sampling_types::build_messages_request(&request);
             assert_eq!(
                 built.max_tokens(),
                 *expected as u32,

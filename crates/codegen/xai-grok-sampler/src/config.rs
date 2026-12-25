@@ -16,6 +16,7 @@ use xai_grok_sampling_types::{
 use crate::attribution::SharedAttributionCallback;
 use crate::retry::{DEFAULT_MAX_RETRIES, RATE_LIMIT_RETRY_THRESHOLD};
 
+pub use crate::beta::SessionBetas;
 pub use xai_grok_sampling_types::AuthScheme;
 
 pub use xai_grok_shell_base::provider::RequestCompression;
@@ -24,6 +25,8 @@ pub use xai_grok_shell_base::provider::RequestCompression;
 /// Auth is selected separately via `auth_scheme`, while `api_backend` controls only the request/response protocol shape.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SamplerConfig {
+    #[serde(skip)]
+    pub session_betas: SessionBetas,
     #[serde(skip)]
     pub route: Option<std::sync::Arc<xai_grok_shell_base::provider::ModelBinding>>,
     pub api_key: Option<String>,
@@ -253,6 +256,7 @@ impl Default for SamplerConfig {
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
+            session_betas: SessionBetas::default(),
             route: None,
             uses_session_token: false,
         }
