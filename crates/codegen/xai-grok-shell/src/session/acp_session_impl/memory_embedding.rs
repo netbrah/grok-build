@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use xai_chat_state::{AuthType, ChatStateHandle, RequestTransportBinding};
 use xai_grok_config_types::MemoryEmbeddingConfig;
-use xai_grok_login::{AuthManager, ProviderRefreshOutcome};
+use xai_grok_login::AuthManager;
 use xai_grok_memory::embedding::{ApiEmbeddingProvider, EmbeddingRouteResolver};
 use xai_grok_sampler::{BearerResolver as _, SamplerConfig};
 use xai_grok_sampling_types::Embeddings;
@@ -64,44 +64,70 @@ impl SessionEmbeddingResolver {
         client_version: Option<String>,
     ) -> Option<SamplerConfig> {
         let rows = self.models.models();
-        let (entry, wire_model) = if let Some(selected) =
-            super::memory_route::memory_model(&rows, model, Some(id)).ok()?
-        {
-            selected
-        } else {
-            // Embedding slugs need not be chat menu entries. Only use a
-            // provider's declared capability if its binding is unambiguous.
-            let mut candidates = rows.values().filter(|entry| {
-                entry.info().provider.provider_id.as_deref() == Some(id)
-                    && entry
-                        .info()
-                        .wire_capabilities
-                        .as_ref()
-                        .is_some_and(|wire| wire.embeddings != Embeddings::None)
-            });
-            let entry = candidates.next()?;
-            if candidates.next().is_some() {
-                return None;
-            }
-            (entry, model)
+        let selected = super::memory_route::memory_model(&rows, model, Some(id)).ok()?;
+        let mut candidates = rows.values().filter(|entry| {
+            entry
+                .info()
+                .wire_capabilities
+                .as_ref()
+                .is_some_and(|wire| wire.embeddings != Embeddings::None)
+                && super::memory_route::matches_provider(entry, id)
+        });
+        let (entry, wire_model) = match selected {
+            Some(selected) => selected,
+            None => (candidates.next()?, model),
         };
         let disabled = self
             .auth_manager
             .as_ref()
             .is_some_and(|manager| manager.grok_com_config().api_key_auth_disabled());
-        // Never offer a chat token to an explicit destination.
-        let credentials = config::resolve_credentials_enforced(entry, None, disabled);
-        if credentials.auth_type == AuthType::SessionToken {
-            return None;
-        }
-        let mut sampler =
-            config::sampling_config_for_model(entry, credentials, None, client_version, None, None);
-        let route = sampler.route.as_ref()?;
-        if route.provider.provider_id != id
-            || !route.provider.matches_endpoint(&sampler.base_url)
-            || route.wire_capabilities.embeddings == Embeddings::None
-        {
-            return None;
+        let bind = |entry: &config::ModelEntry| {
+            // Never offer a chat token to an explicit destination.
+            let credentials = config::resolve_credentials_enforced(entry, None, disabled);
+            if credentials.auth_type == AuthType::SessionToken {
+                return None;
+            }
+            let sampler = config::sampling_config_for_model(
+                entry,
+                credentials,
+                None,
+                client_version.clone(),
+                None,
+                None,
+            );
+            let route = sampler.route.as_ref()?;
+            if route.provider.provider_id != id
+                || !route.provider.matches_endpoint(&sampler.base_url)
+                || route.wire_capabilities.embeddings == Embeddings::None
+            {
+                return None;
+            }
+            Some(sampler)
+        };
+        let mut sampler = bind(entry)?;
+        // An embedding-only slug may share one transport across many chat rows.
+        if selected.is_none() {
+            let route = sampler.route.as_ref()?;
+            let wire = &route.wire_capabilities;
+            for other in candidates {
+                let next = bind(other)?;
+                let other = next.route.as_ref()?;
+                let caps = &other.wire_capabilities;
+                if route.provider != other.provider
+                    || route.helper_scope != other.helper_scope
+                    || sampler.api_key != next.api_key
+                    || sampler.base_url != next.base_url
+                    || sampler.extra_headers != next.extra_headers
+                    || sampler.env_http_headers != next.env_http_headers
+                    || sampler.query_params != next.query_params
+                    || sampler.mtls_cert_dir != next.mtls_cert_dir
+                    || wire.embeddings != caps.embeddings
+                    || wire.embedding_path != caps.embedding_path
+                    || wire.embedding_supports_dimensions != caps.embedding_supports_dimensions
+                {
+                    return None;
+                }
+            }
         }
         sampler.model = wire_model.to_owned();
         Some(sampler)
@@ -127,21 +153,7 @@ impl SessionEmbeddingResolver {
                 config.bearer_resolver = Some(bearer);
                 return Some(());
             }
-            AuthMethod::ExecCommand => {
-                let scope = route.helper_scope.as_ref()?;
-                let (_, helper) = config::resolve_model_auth_facts_and_provider(&scope.model_key);
-                let helper = helper.filter(|helper| {
-                    helper.scope().as_ref() == Some(scope)
-                        && helper.permits(&config.model, &config.base_url)
-                })?;
-                match helper.ensure_fresh_token(config.api_key.as_deref()).await {
-                    ProviderRefreshOutcome::Unchanged => {}
-                    ProviderRefreshOutcome::Rotated(key) => config.api_key = Some(key),
-                    ProviderRefreshOutcome::MintFailed | ProviderRefreshOutcome::Unusable => {
-                        return None;
-                    }
-                }
-            }
+            AuthMethod::ExecCommand => super::memory_route::refresh_exec(config, None).await?,
         }
         config
             .api_key
@@ -205,6 +217,37 @@ mod tests {
             entry.info.auth_scheme = AuthScheme::XGoogApiKey;
         }
         entry
+    }
+
+    #[tokio::test]
+    async fn memory_embedding_slug_uses_one_effective_transport() {
+        let (models, _temp) = manager_with_entries();
+        let resolver = SessionEmbeddingResolver {
+            chat: ChatStateHandle::noop(),
+            models,
+            auth_manager: None,
+            persistence: tokio::sync::mpsc::unbounded_channel().0,
+            session_id: "session".into(),
+        };
+        for id in ["custom", "named"] {
+            let mut first = row(id, Embeddings::OpenAiCompatible);
+            if id == "custom" {
+                first.info.provider.provider_id = None;
+            }
+            let resolve = || resolver.explicit_config(id, "encoder", None);
+            resolver.models.insert_test_entry("one", first.clone());
+            assert_eq!(resolve().unwrap().model, "encoder");
+            first.info.model = "another-chat-model".into();
+            resolver.models.insert_test_entry("two", first.clone());
+            assert_eq!(resolve().unwrap().model, "encoder");
+            let mut conflict = first.clone();
+            conflict.api_key = None;
+            resolver.models.insert_test_entry("two", conflict);
+            assert!(resolve().is_none());
+            first.info.base_url = "https://elsewhere.example/v1".into();
+            resolver.models.insert_test_entry("two", first);
+            assert!(resolve().is_none());
+        }
     }
 
     async fn publish(chat: &ChatStateHandle, entry: &config::ModelEntry) {

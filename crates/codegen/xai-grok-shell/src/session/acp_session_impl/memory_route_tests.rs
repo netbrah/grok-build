@@ -326,6 +326,84 @@ fn memory_provider_qualified_wire_id_is_independent_of_catalog_order() {
     assert!(memory_model(&models, "shared-wire", None).is_err());
 }
 
+#[test]
+fn memory_builtin_row_cannot_shadow_a_qualified_wire_model() {
+    let mut builtin = row(
+        "shared",
+        ApiBackend::Messages,
+        StructuredOutput::NativeJsonSchema,
+    );
+    let custom = builtin.clone();
+    builtin.info.provider.provider_id = None;
+    for key in ["shared-wire", "another-key"] {
+        let models = indexmap::IndexMap::from([
+            (key.to_owned(), builtin.clone()),
+            ("other".to_owned(), custom.clone()),
+        ]);
+        let (entry, _) = memory_model(&models, "shared-wire", Some("fixture"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.info.provider.provider_id.as_deref(), Some("fixture"));
+        assert!(
+            memory_model(&models, "shared-wire", Some("custom"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            memory_model(&models, "shared-wire", Some("absent"))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn memory_route_mints_cold_and_expired_exec_credentials() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (models, temp) = manager_with_entries();
+            let mut actor = actor_on_row("first", models.clone()).await;
+            let mut entry = row(
+                "utility",
+                ApiBackend::Messages,
+                StructuredOutput::NativeJsonSchema,
+            );
+            let mut binding = actor.memory_binding().await.unwrap();
+            binding.config.base_url.clone_from(&entry.info.base_url);
+            binding.credentials.route =
+                Some(entry.info.bind(&entry.info.base_url, AuthMethod::ApiKey));
+            let helper = AuthProviderRef::new(
+                "memory-exec".into(),
+                xai_grok_login::AuthProviderConfig {
+                    command: "echo ${GROK_AUTH_EXPIRED:-0} >> calls; printf fixture".into(),
+                    cwd: Some(temp.path().display().to_string()),
+                    // Inside the provider's expiry skew, so both resolves must mint.
+                    token_ttl_secs: Some(1),
+                    ..Default::default()
+                },
+            );
+            entry.api_key = None;
+            entry.auth_provider = Some(helper.clone());
+            models.insert_test_entry("utility", entry);
+            std::sync::Arc::get_mut(&mut actor)
+                .unwrap()
+                .memory
+                .routes
+                .extract_model = Some(MemoryRouteRef::Model("utility".into()));
+            let resolver = MemoryRouteResolver::new(&actor, AuxiliaryRole::Extract);
+            assert!(helper.cached_token().is_none());
+            resolver.resolve(binding.clone()).await.unwrap();
+            assert!(helper.cached_token().is_none());
+            resolver.resolve(binding).await.unwrap();
+            assert_eq!(
+                std::fs::read_to_string(temp.path().join("calls")).unwrap(),
+                "0\n1\n"
+            );
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn memory_cross_provider_dispatch_waits_for_durable_closure_and_reuses_it() {
     let mut route = route(ApiBackend::Responses, StructuredOutput::JsonObjectMode);

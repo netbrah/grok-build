@@ -3,12 +3,13 @@ use super::{SessionActor, acp};
 use crate::agent::config::{ModelEntry, resolve_credentials_enforced, sampling_config_for_model};
 use xai_chat_state::RequestTransportBinding;
 use xai_grok_config::MemoryRouteRef;
-use xai_grok_sampler::{SamplerConfig, SamplingClient};
+use xai_grok_login::{AuthProviderRef, ProviderRefreshOutcome};
+use xai_grok_sampler::{BearerResolver as _, SamplerConfig, SamplingClient};
 use xai_grok_sampling_types::{
     ApiBackend, ConversationItem, ConversationRequest, ReasoningEffort, SamplingError,
     StructuredOutput, WireCapabilities, request_validation::RequestValidationError,
 };
-use xai_grok_shell_base::provider::ProviderConfig;
+use xai_grok_shell_base::provider::{AuthMethod, ProviderConfig};
 
 #[derive(Clone, Copy)]
 pub(super) enum AuxiliaryRole {
@@ -52,6 +53,42 @@ impl SessionActor {
     }
 }
 
+pub(super) fn matches_provider(entry: &ModelEntry, id: &str) -> bool {
+    let info = entry.info();
+    ProviderConfig::resolve(
+        &info.provider,
+        &info.base_url,
+        info.model_family,
+        AuthMethod::Anonymous,
+        info.auth_scheme,
+    )
+    .provider_id
+        == id
+}
+
+pub(super) async fn refresh_exec(
+    config: &mut SamplerConfig,
+    selected: Option<AuthProviderRef>,
+) -> Option<()> {
+    let route = config.route.as_ref()?;
+    let helper = if let Some(scope) = &route.helper_scope {
+        crate::agent::config::resolve_model_auth_facts_and_provider(&scope.model_key)
+            .1
+            .filter(|helper| helper.scope().as_ref() == Some(scope))?
+    } else {
+        selected.filter(|helper| !helper.requires_reload())?
+    };
+    if !helper.permits(&config.model, &config.base_url) {
+        return None;
+    }
+    match helper.ensure_fresh_token(config.api_key.as_deref()).await {
+        ProviderRefreshOutcome::Unchanged => {}
+        ProviderRefreshOutcome::Rotated(key) => config.api_key = Some(key),
+        ProviderRefreshOutcome::MintFailed | ProviderRefreshOutcome::Unusable => return None,
+    }
+    Some(())
+}
+
 pub(super) fn memory_model<'a>(
     models: &'a indexmap::IndexMap<String, ModelEntry>,
     model: &'a str,
@@ -61,22 +98,13 @@ pub(super) fn memory_model<'a>(
     if model.is_empty() {
         return Err("empty memory model");
     }
-    let matches = |entry: &ModelEntry| {
-        provider_id.is_none_or(|id| {
-            entry
-                .info
-                .provider
-                .provider_id
-                .as_deref()
-                .is_none_or(|declared| declared == id)
-        })
-    };
+    let matches = |entry: &ModelEntry| provider_id.is_none_or(|id| matches_provider(entry, id));
     if let Some(entry) = models.get(model).filter(|entry| matches(entry)) {
         return Ok(Some((entry, &entry.info.model)));
     }
     let mut candidates = models
         .values()
-        .filter(|entry| matches(entry) && entry.info.has_model_id(model));
+        .filter(|entry| entry.info.has_model_id(model) && matches(entry));
     let first = candidates.next();
     if candidates.next().is_some() {
         return Err("ambiguous memory model, use its catalog key");
@@ -135,6 +163,7 @@ impl<'a> MemoryRouteResolver<'a> {
         }
         let mut effort = None;
         let mut crosses_provider = false;
+        let mut helper = None;
         let mut config = if let Some(selector) = self.selected() {
             let (model, provider, requested) = match selector {
                 MemoryRouteRef::Model(model) => (model, None, None),
@@ -173,7 +202,7 @@ impl<'a> MemoryRouteResolver<'a> {
             let session = actor
                 .auth_manager
                 .as_ref()
-                .and_then(|manager| manager.current_wire_valid());
+                .and_then(|manager| manager.current_or_expired());
             let disabled = actor
                 .auth_manager
                 .as_ref()
@@ -204,10 +233,20 @@ impl<'a> MemoryRouteResolver<'a> {
             if crosses_provider && provider.is_none() {
                 return Err("cross-provider memory requires an explicit provider_id");
             }
+            helper = entry.effective_auth_provider().cloned();
             config
         } else {
             actor.reconstruct_full_config_from_binding(&active).await
         };
+        if config
+            .route
+            .as_ref()
+            .is_some_and(|r| r.provider.auth_method == AuthMethod::ExecCommand)
+        {
+            refresh_exec(&mut config, helper)
+                .await
+                .ok_or("memory credential refresh failed")?;
+        }
         if config.uses_session_token {
             let manager = actor
                 .auth_manager
@@ -217,11 +256,21 @@ impl<'a> MemoryRouteResolver<'a> {
             if actor.session_account_scope().as_ref() != Some(&scope) {
                 return Err("memory account changed");
             }
-            config.bearer_resolver = Some(std::sync::Arc::new(super::sampler_turn::TurnBearer {
+            let bearer = std::sync::Arc::new(super::sampler_turn::TurnBearer {
                 manager,
                 scope: Some(scope),
-            }));
+            });
+            bearer.prepare_for_send().await;
+            config.api_key = Some(
+                bearer
+                    .current_bearer()
+                    .ok_or("memory session unavailable")?,
+            );
+            config.bearer_resolver = Some(bearer);
         }
+        actor
+            .check_turn_account()
+            .map_err(|_| "memory account changed")?;
         let mut route = MemoryRoute::checked(config, effort)?;
         if crosses_provider {
             route.export = Some(std::sync::Arc::new(MemoryExport {
