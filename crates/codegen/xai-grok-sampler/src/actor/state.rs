@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{RetryPolicy, SamplerConfig};
 use crate::provider::MultiAgentModeAnchor;
 use crate::types::RequestId;
+use crate::ws_responses::WsResponsesSession;
 
 /// `cancel_token` is owned by the actor (cloned into the spawned per-request task).
 /// The completion oneshot is moved into the per-request task at spawn time and is therefore not stored here.
@@ -23,6 +24,10 @@ pub(crate) struct ActorState {
     /// request task borrows it for the life of the egress and returns it,
     /// so the anchor survives across requests for the life of the session.
     pub(crate) multi_agent_mode_anchor: Option<MultiAgentModeAnchor>,
+    /// Ephemeral session-scoped OpenAI Responses WebSocket v2 transport state
+    /// (in-memory only, never persisted in `SessionJournal` v2 or `SessionStoreActor`).
+    /// Borrowed by each request task for the turn and returned on join.
+    pub(crate) ws_session: Option<WsResponsesSession>,
 }
 
 impl ActorState {
@@ -32,6 +37,7 @@ impl ActorState {
             config,
             retry_policy,
             multi_agent_mode_anchor: None,
+            ws_session: None,
         }
     }
 
