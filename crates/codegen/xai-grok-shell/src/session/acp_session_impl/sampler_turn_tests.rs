@@ -7064,7 +7064,7 @@ pub(in crate::session::acp_session) async fn a5_observe_mcp_recovery(
 fn a5_native_call(id: &str) -> serde_json::Value {
     serde_json::json!({"type":"tool_search_call", "id":format!("tsc_{id}"), "call_id":id,
         "execution":"client", "status":"completed",
-        "arguments":{"query":"shipping ETA lookup by order ID","limit":8}})
+        "arguments":{"query":"shipping ETA lookup by order ID","limit":1}})
 }
 
 fn a5_bridge_call(id: &str) -> serde_json::Value {
@@ -7201,81 +7201,102 @@ async fn a5_run_turn(fixture: &A5Fixture, sampling: &mut super::super::turn::Tur
     );
 }
 
-async fn a5_answers(actor: &super::SessionActor, id: &str) -> Vec<serde_json::Value> {
-    actor
-        .chat_state_handle
-        .get_conversation()
-        .await
+async fn a5_committed_answer(actor: &super::SessionActor, id: &str) -> serde_json::Value {
+    let history = actor.chat_state_handle.get_conversation().await;
+    let mut pair = history
         .iter()
-        .filter_map(|item| match item {
-            ConversationItem::Discovery { item }
-                if item.kind()
-                    == xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Output
-                    && item.call_id() == Some(id) =>
-            {
-                Some(item.raw().clone())
-            }
-            _ => None,
-        })
-        .collect()
+        .filter_map(ConversationItem::discovery)
+        .filter(|item| item.call_id() == Some(id));
+    let call = pair.next().expect("committed search call");
+    let answer = pair.next().expect("committed search answer");
+    assert!(
+        call.is_client_call() && answer.is_client_output(),
+        "search call must precede its answer"
+    );
+    assert!(pair.next().is_none(), "duplicate search item for {id}");
+    answer.raw().clone()
 }
 
 async fn a5_assert_answer(fixture: &A5Fixture, id: &str, tools: Vec<serde_json::Value>) {
-    let answers = a5_answers(&fixture.parent.actor, id).await;
-    assert_eq!(answers.len(), 1, "A5 one committed paired answer");
+    let answer = a5_committed_answer(&fixture.parent.actor, id).await;
     assert_eq!(
-        answers[0]["tools"],
+        answer["tools"],
         serde_json::json!(tools),
         "the committed answer must use the request's pinned registry"
     );
     let requests = fixture.server.requests();
-    // The local model lacks the Tier 1 Responses wire. Its client route
-    // projects each accepted search as one ordinary function pair.
-    let portable = fixture.parent.binding.config.tool_search
-        != xai_grok_sampling_types::ToolSearchMode::Server;
-    let (call_type, output_type) = if portable {
-        ("function_call", "function_call_output")
-    } else {
-        ("tool_search_call", "tool_search_output")
-    };
-    let following = requests
+    let inputs = requests
         .iter()
-        .filter_map(|r| r.body.as_ref())
-        .find(|body| {
-            body["input"].as_array().is_some_and(|input| {
-                input
-                    .iter()
-                    .any(|i| i["type"] == output_type && i["call_id"] == id)
-            })
-        })
-        .expect("A5 committed answer is present before continuation");
-    let input = following["input"].as_array().unwrap();
-    let call = input
-        .iter()
-        .position(|i| i["type"] == call_type && i["call_id"] == id)
-        .unwrap();
-    let outputs: Vec<_> = input
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| i["type"] == output_type && i["call_id"] == id)
-        .collect();
-    assert_eq!(
-        outputs.len(),
-        1,
-        "A5 continuation never duplicates an answer"
-    );
-    assert!(call < outputs[0].0);
-    if portable {
-        assert_eq!(input[call]["name"], "search_tool");
+        .filter_map(|request| request.body.as_ref()?["input"].as_array());
+    if fixture.parent.binding.config.tool_search == xai_grok_sampling_types::ToolSearchMode::Server
+    {
+        // The hosted row has no deferred member after bridge projection.
+        // Without a declaration Responses sends assistant text for each half.
+        let history = fixture
+            .parent
+            .actor
+            .chat_state_handle
+            .get_conversation()
+            .await;
+        let expected: Vec<_> = history
+            .iter()
+            .filter_map(ConversationItem::discovery)
+            .map(|item| item.text_summary())
+            .collect();
+        let mut observed = Vec::new();
+        for input in inputs {
+            assert!(!input.iter().any(|item| matches!(
+                item["type"].as_str(),
+                Some("tool_search_call" | "tool_search_output")
+            )));
+            let summaries: Vec<_> = input
+                .iter()
+                .filter(|item| item["role"] == "assistant")
+                .filter_map(|item| item["content"].as_str())
+                .filter(|text| text.starts_with("[tool_search"))
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(
+                summaries.len() % 2,
+                0,
+                "continuation contains a partial pair"
+            );
+            assert!(
+                summaries.starts_with(&observed),
+                "continuation lost an accepted pair"
+            );
+            observed = summaries;
+        }
+        assert_eq!(
+            observed, expected,
+            "each committed search is projected exactly once in order"
+        );
+        return;
+    }
+    // The local model lacks the Tier 1 Responses wire. Client search uses
+    // an ordinary function pair with the original call id on this route.
+    let mut continued = false;
+    for input in inputs {
+        let pair: Vec<_> = input.iter().filter(|item| item["call_id"] == id).collect();
+        if pair.is_empty() && !continued {
+            continue;
+        }
+        assert_eq!(pair.len(), 2, "continuation must carry one pair for {id}");
+        assert_eq!(pair[0]["type"], "function_call");
+        assert_eq!(pair[0]["name"], "search_tool");
+        assert_eq!(pair[1]["type"], "function_call_output");
         let summary = if tools.is_empty() {
             "No matching tools."
         } else {
             "shipping__lookup_eta shipping ETA lookup by order ID"
         };
-        assert_eq!(outputs[0].1["output"], summary);
-    } else {
-        assert_eq!(outputs[0].1["tools"], serde_json::json!(tools));
+        assert_eq!(pair[1]["output"], summary);
+        continued = true;
     }
+    assert!(
+        continued,
+        "no continuation projected the accepted pair for {id}"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -7312,8 +7333,8 @@ async fn responses_native_auth_uses_the_pinned_search_registry() {
             assert_eq!(fixture.server.requests().len(), 1, "A5 no continuation while recovery is pending");
             // The hosted row has no deferred shipping definition. Its pair
             // is already committed when the bridge starts auth recovery.
-            assert_eq!(a5_answers(&fixture.parent.actor, "a5-held").await[0]["tools"], serde_json::json!([]));
-            assert!(fixture.parent.actor.chat_state_handle.get_conversation().await.iter().any(|i| matches!(i, ConversationItem::Discovery { item } if item.call_id() == Some("a5-held"))));
+            let held = a5_committed_answer(&fixture.parent.actor, "a5-held").await;
+            assert_eq!(held["tools"], serde_json::json!([]));
             release_tx.send(()).unwrap();
             turn.await;
             a5_assert_answer(&fixture, "a5-held", vec![]).await;
@@ -7502,23 +7523,40 @@ async fn a5_bound_recovery_row_flip(
     fixture
         .server
         .enqueue_response(a3_backend_path(&first), first_response);
-    let outcome = fixture.parent.actor.process_conversation_turn_with_recovery(
-        "a5-logical-turn", None, None, None,
-        &mut super::super::length_salvage::LengthSalvage::new(Some(2)),
-        &mut Default::default(),
-    ).await;
-    assert!(outcome.is_err(), "the out-of-band install invalidates the retry");
+    let outcome = fixture
+        .parent
+        .actor
+        .process_conversation_turn_with_recovery(
+            "a5-logical-turn",
+            None,
+            None,
+            None,
+            &mut super::super::length_salvage::LengthSalvage::new(Some(2)),
+            &mut Default::default(),
+        )
+        .await;
+    assert!(
+        outcome.is_err(),
+        "a replaced binding cannot commit the old response"
+    );
     assert_eq!(fixture.server.request_count_for(a3_backend_path(&first)), 1);
-    assert_eq!(trace.0.borrow().entries, 1);
-    if native_first {
-        let answers = a5_answers(&fixture.parent.actor, "a5-flip-native").await;
-        assert_eq!(answers.len(), 1);
-        assert_eq!(
-            answers[0]["tools"],
-            serde_json::json!([]),
-            "the pinned hosted row cannot import a tool from a later binding"
-        );
-    }
+    assert_eq!(
+        trace.0.borrow().entries,
+        0,
+        "stale calls cannot trigger bridge auth"
+    );
+    assert!(trace.0.borrow().consumed.is_empty());
+    let history = fixture
+        .parent
+        .actor
+        .chat_state_handle
+        .get_conversation()
+        .await;
+    assert!(
+        history.iter().all(|item| item.discovery().is_none()
+            && !matches!(item, ConversationItem::Assistant(assistant) if !assistant.tool_calls.is_empty())),
+        "an out-of-band binding change must reject both discovery and ordinary tool calls"
+    );
     let builds = super::SessionActor::a3_take_outer_builds();
     assert_eq!(builds[0].1.config.api_backend, first);
     assert_eq!(

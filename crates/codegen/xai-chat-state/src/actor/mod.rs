@@ -407,8 +407,10 @@ impl ChatStateActor {
                 if stop.is_cancelled() || self.turn_head() != head {
                     // Discovery grants are valid only at the head that was
                     // sampled. Do not leave a half on a different branch.
-                    if items.iter().any(|item| item.discovery().is_some() ||
- matches!(item, ConversationItem::Assistant(assistant) if !assistant.tool_calls.is_empty())) {
+                    if items.iter().any(|item| {
+                        item.discovery().is_some()
+                            || matches!(item, ConversationItem::Assistant(assistant) if !assistant.tool_calls.is_empty())
+                    }) {
                         let _ = reply.send(false);
                         return;
                     }
