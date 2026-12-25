@@ -1,4 +1,4 @@
-//! ChatStateActor — runs in a dedicated tokio task and owns all chat state.
+//! ChatStateActor owns chat state in a standalone task or in an enclosing actor.
 //!
 //! This module is organized into submodules by responsibility:
 //! - `state`: Internal state types (ChatState)
@@ -24,10 +24,9 @@ use crate::types::{PruningConfig, TurnCapture};
 
 use request_builder::NativeBuildCapture;
 use state::ChatState;
+use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey;
 use xai_grok_sampling_types::{ConversationItem, SamplingConfig, TraceContext};
 
-/// The actor that owns all chat state.
-/// Runs in a dedicated tokio task and processes commands sequentially.
 /// Mints one distinct nonce per actor instance, so a seal from a dead actor
 /// instance can never be replayed against a live one.
 static ACTOR_NONCE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -126,6 +125,7 @@ async fn await_native_reply<T>(
     }
 }
 
+/// Processes chat commands sequentially, either standalone or embedded.
 pub struct ChatStateActor {
     /// Internal state — conversation, tokens, config, etc.
     state: ChatState,
@@ -133,7 +133,7 @@ pub struct ChatStateActor {
     pruning_config: PruningConfig,
     /// Persistence implementation — owned exclusively, called with `&mut self`.
     persistence: Box<dyn ChatPersistence>,
-    /// Channel to receive commands from handles.
+    /// Only the standalone driver polls this receiver.
     cmd_rx: mpsc::UnboundedReceiver<ChatStateCommand>,
     /// Channel to send events to the session main loop.
     event_tx: mpsc::UnboundedSender<ChatStateEvent>,
@@ -502,6 +502,42 @@ impl ChatStateActor {
         Self::launch(actor, cmd_tx)
     }
 
+    /// Build a reducer for an enclosing actor without spawning a task.
+    /// Give the key to the original [`ChatStateHandle::from_dispatch`] handle.
+    pub fn embedded(
+        initial_conversation: Vec<ConversationItem>,
+        sampling_config: SamplingConfig,
+        pruning_config: PruningConfig,
+        persistence: Box<dyn ChatPersistence>,
+        event_tx: mpsc::UnboundedSender<ChatStateEvent>,
+    ) -> (Self, NativeHistoryRegistrationKey) {
+        let (actor, _) = Self::assemble(
+            initial_conversation,
+            sampling_config,
+            pruning_config,
+            persistence,
+            event_tx,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let key = actor.state.native.issuer.registration_key();
+        (actor, key)
+    }
+
+    /// Call once before dispatch. Persistence must answer independently of the
+    /// enclosing actor, which waits here for native history.
+    pub async fn bootstrap_embedded(&mut self) {
+        self.bootstrap_native_history().await;
+    }
+
+    /// Finish one command, including any rewrite that settles after its reply,
+    /// before the enclosing actor takes the next command.
+    pub async fn dispatch_embedded(&mut self, cmd: ChatStateCommand) {
+        self.handle_command(cmd).await;
+        if self.state.native.pending_rewrite.is_some() {
+            self.settle_native_rewrite().await;
+        }
+    }
+
     /// Spawn the actor with shortened native-history limits, so a test reaches an expiry
     /// without waiting for the production limit. Test builds only.
     #[cfg(test)]
@@ -584,7 +620,7 @@ impl ChatStateActor {
 
     /// Main actor loop — processes commands until shutdown or cancellation.
     async fn run(mut self) {
-        self.bootstrap_native_history().await;
+        self.bootstrap_embedded().await;
         loop {
             tokio::select! {
                 biased;
@@ -597,10 +633,7 @@ impl ChatStateActor {
                         debug!("ChatStateActor shutting down: all handles dropped");
                         break;
                     };
-                    self.handle_command(cmd).await;
-                    if self.state.native.pending_rewrite.is_some() {
-                        self.settle_native_rewrite().await;
-                    }
+                    self.dispatch_embedded(cmd).await;
                 }
             }
         }

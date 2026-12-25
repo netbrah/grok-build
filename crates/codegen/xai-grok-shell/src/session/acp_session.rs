@@ -166,7 +166,6 @@ mod model_switch;
 #[path = "acp_session_impl/slash_exec.rs"]
 mod slash_exec;
 use super::PromptOrigin;
-use super::chat_persistence;
 use super::compaction_config;
 use super::memory_state;
 use super::telemetry;
@@ -383,7 +382,7 @@ fn backdate_edit_hold(
     }
 }
 /// Task scheduling state: the only fields that remain behind `TokioMutex`.
-/// All chat state has been fully migrated to `ChatStateActor` via `chat_state_handle`.
+/// The session store owns committed chat state behind `chat_state_handle`.
 /// Credentials (api_key, optional extra access key, client_version) live in the `credentials` sync mutex on `SessionActor`.
 pub(crate) struct State {
     pub(crate) running_task: Option<AgentTask>,
@@ -2410,3 +2409,80 @@ mod recap_display_only_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/reminder_policy_tests.rs"]
 mod reminder_policy_tests;
+
+#[cfg(test)]
+pub(crate) async fn check_held_delivery_cancel(
+    chat: xai_chat_state::ChatStateHandle,
+    persistence: tokio::sync::mpsc::UnboundedSender<super::persistence::PersistenceMsg>,
+    reached: tokio::sync::oneshot::Receiver<()>,
+    release: tokio::sync::oneshot::Sender<()>,
+) {
+    use tokio::sync::{mpsc, oneshot};
+    use xai_grok_tools::implementations::grok_build::task::{
+        coordinator::ActiveMessageAdmission,
+        types::{ActiveAgentMessage, ActiveAgentMessageOperation, ActiveAgentMessageSource},
+    };
+    let (gateway, _messages) = mpsc::unbounded_channel();
+    let mut actor = support::create_test_actor(0, 256_000, 85, gateway, persistence).await;
+    actor.chat_state_handle = chat;
+    let actor = std::sync::Arc::new(actor);
+    let epoch = actor.turn_report.start_next_turn();
+    let task = tokio::task::spawn_local(std::future::pending::<()>());
+    {
+        let mut state = actor.state.lock().await;
+        state
+            .pending_inputs
+            .push_back(support::user_item("running", "owner"));
+        state.running_task = Some(AgentTask::new_at_epoch(
+            "running",
+            epoch,
+            task.abort_handle(),
+        ));
+    }
+    let (sink, mut receipts) = mpsc::channel(1);
+    let (respond_to, response) = oneshot::channel();
+    let (completion, _completed) = mpsc::unbounded_channel();
+    actor
+        .admit_parent_agent_message_for_test(
+            ActiveAgentMessage {
+                message_id: "held".into(),
+                sender_session_id: "root-session".into(),
+                text: "parent update".into(),
+            },
+            ActiveAgentMessageSource::Agent,
+            ActiveAgentMessageOperation::Steer,
+            sink,
+            respond_to,
+            completion,
+        )
+        .await;
+    assert_eq!(response.await.unwrap(), ActiveMessageAdmission::Admitted);
+    let receipt = receipts.recv().await.unwrap();
+    let drain = actor.drain_parent_messages_at_safe_point();
+    tokio::pin!(drain);
+    tokio::select! {
+        _ = &mut drain => panic!("delivery completed before the barrier"),
+        reached = reached => reached.unwrap(),
+    }
+    actor
+        .settle_all_parent_messages(xai_message_delivery_core::TerminalCause::HardTeardown)
+        .await;
+    assert!(
+        actor
+            .state
+            .lock()
+            .await
+            .pending_inputs
+            .iter()
+            .all(|input| input.prompt_id == "running")
+    );
+    assert!(receipt.result.await.unwrap().is_err());
+    actor
+        .chat_state_handle
+        .push_user_messages_batch_and_ack(Vec::new())
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(!drain.await);
+    task.abort();
+}

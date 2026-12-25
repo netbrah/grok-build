@@ -1,31 +1,55 @@
 use std::io;
 
-use tokio::sync::{mpsc, oneshot};
+#[cfg(test)]
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use xai_chat_state::{ChatPersistence, StrictAppendAck, StrictAppendError};
 use xai_grok_sampling_types::ConversationItem;
 
-use super::persistence::PersistenceMsg;
+use super::persistence::{PersistenceMsg, store_actor::LocalIoPort};
 
-/// Production `ChatPersistence` that sends to the existing session persistence channel.
+enum Sink {
+    Local(LocalIoPort),
+    #[cfg(test)]
+    Standalone(mpsc::UnboundedSender<PersistenceMsg>),
+}
+
+impl Sink {
+    fn send(&self, message: PersistenceMsg) -> Result<(), ()> {
+        match self {
+            Self::Local(port) => port.send(message).map_err(|_| ()),
+            #[cfg(test)]
+            Self::Standalone(tx) => tx.send(message).map_err(|_| ()),
+        }
+    }
+}
+
 pub(crate) struct ChannelChatPersistence {
-    tx: mpsc::UnboundedSender<PersistenceMsg>,
+    tx: Sink,
     loaded_pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,
 }
 
 impl ChannelChatPersistence {
-    pub(crate) fn new(tx: mpsc::UnboundedSender<PersistenceMsg>) -> Self {
-        Self { tx, loaded_pin: None }
+    pub(crate) fn local(
+        port: LocalIoPort,
+        loaded_pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,
+    ) -> Self {
+        Self {
+            tx: Sink::Local(port),
+            loaded_pin,
+        }
     }
 
-    /// The session's persistence, carrying the pin of the load that made it (kp-wedge item 1).
-    pub(crate) fn from_handle(handle: &super::persistence::PersistenceHandle) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(tx: mpsc::UnboundedSender<PersistenceMsg>) -> Self {
         Self {
-            tx: handle.tx.clone(),
-            loaded_pin: handle.take_loaded_history_pin(),
+            tx: Sink::Standalone(tx),
+            loaded_pin: None,
         }
     }
 
     /// Carry the pin of a load (the caller loaded the history this actor starts from).
+    #[cfg(test)]
     pub(crate) fn with_loaded_history_pin(
         mut self,
         pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,

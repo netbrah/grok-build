@@ -760,17 +760,17 @@ pub(crate) async fn spawn_session_actor(
         hard_clear_age_turns: session_pruning_config.hard_clear_age_turns,
     };
     let (chat_state_event_tx, chat_state_event_rx) = mpsc::unbounded_channel();
-    let chat_state_handle = xai_chat_state::ChatStateActor::spawn_with_pruning(
-        conversation.clone(),
-        chat_state_sampling_config,
-        actor_pruning_config,
-        Box::new(super::chat_persistence::ChannelChatPersistence::from_handle(
-            &persistence,
-        )),
-        chat_state_event_tx,
-        tokio_util::sync::CancellationToken::new(),
-    );
     drop(chat_state_guard);
+    let chat_state_handle = persistence
+        .attach_chat(
+            conversation.clone(),
+            chat_state_sampling_config,
+            actor_pruning_config,
+            chat_state_event_tx,
+        )
+        .instrument(chat_state_span.clone())
+        .await
+        .map_err(|error| xai_grok_agent::AgentBuildError::InvalidConfig(error.to_string()))?;
     async {
         if (!initial_prompt_texts.is_empty()
             || initial_total_tokens > 0
