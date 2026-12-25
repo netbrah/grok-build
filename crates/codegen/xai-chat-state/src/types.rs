@@ -109,6 +109,8 @@ pub enum AuthType {
 /// Not part of secret-free `SamplingConfig`. The actor stores and returns them — it never interprets them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Credentials {
+    #[serde(skip)]
+    pub route: Option<std::sync::Arc<xai_grok_shell_base::provider::ModelBinding>>,
     /// API key for authentication.
     pub api_key: Option<String>,
     /// Whether this is a session token (refreshable) or user-provided api key.

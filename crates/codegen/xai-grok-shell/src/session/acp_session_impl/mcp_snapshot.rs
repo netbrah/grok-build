@@ -243,9 +243,15 @@ impl SnapshotRefresher {
                     if generation.is_cancelled() {
                         return;
                     }
-                    resources.insert(xai_grok_tools::types::resources::ManagedGatewayToolCatalog(
+                    let gateway = xai_grok_tools::types::resources::ManagedGatewayToolCatalog(
                         catalog.gateway_resource_entries.into_iter().collect(),
-                    ));
+                    );
+                    tool_bridge.toolset().publish_gateway(
+                        &gateway,
+                        resources
+                            .get::<xai_grok_tools::types::resources::ManagedGatewayToolClient>(),
+                    );
+                    resources.insert(gateway);
                     let mut snapshot = tool_metadata_snapshot.lock().unwrap();
                     snapshot.tools = catalog.tools;
                     snapshot.servers = catalog.servers;
@@ -315,6 +321,7 @@ async fn build_mcp_catalog(
             gateway_resource_entries.push((
                 qualified_name.clone(),
                 xai_grok_tools::types::resources::ManagedGatewayToolSource {
+                    input_schema: tool.json_schema.clone(),
                     connector_id: tool.connector_id.clone(),
                     connector_name: tool.connector_name.clone(),
                     tool_id: tool.tool_id.clone(),

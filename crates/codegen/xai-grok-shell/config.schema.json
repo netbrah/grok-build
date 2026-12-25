@@ -52,6 +52,21 @@
       },
       "type": "object"
     },
+    "AnthropicBeta": {
+      "enum": [
+        "claude-code-20250219",
+        "interleaved-thinking-2025-05-14",
+        "thinking-token-count-2026-05-13",
+        "context-management-2025-06-27",
+        "prompt-caching-scope-2026-01-05",
+        "mid-conversation-system-2026-04-07",
+        "mid-conversation-tool-changes-2026-07-01",
+        "advisor-tool-2026-03-01",
+        "effort-2025-11-24",
+        "fallback-credit-2026-06-01"
+      ],
+      "type": "string"
+    },
     "ApiBackend": {
       "oneOf": [
         {
@@ -93,6 +108,51 @@
         },
         "timeout_secs": {
           "description": "Wait budget in seconds when the timer is enabled (positive integer; default: 1800 / 30 minutes).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AuthProviderConfig": {
+      "description": "One named `[auth_provider.<name>]` table, executable only through a verified global binding.\nA new field here needs a `parse_auth_providers` warning decision.",
+      "properties": {
+        "args": {
+          "description": "Command arguments; when set (even empty) the command execs directly.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "command": {
+          "description": "Command to run; without `args` it uses the platform shell, with `args` it execs directly.",
+          "type": "string"
+        },
+        "cwd": {
+          "description": "Working directory for the command; a leading `~` expands to home.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "description": "Max seconds to wait for the command (default 30, clamped to 1..=600).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "token_ttl_secs": {
+          "description": "Fallback token lifetime used when the output carries no `expires_in`.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -659,9 +719,13 @@
           ]
         },
         "model_family": {
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModelFamily"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "model_provider": {
@@ -883,8 +947,27 @@
             "null"
           ]
         },
-        "use_responses_lite": {
-          "description": "Responses-lite declaration placement (S3a). As of this commit no\ncode in the tree reads the flag: placement is top-level `tools`\nper A-25 / D3-A (probe R4 dropped a declaration sent through a\nleading `additional_tools` input item, so it never reaches the\nmodel), and the merge below is a one-way latch — `true` sets the\nresolved row, absent or `false` cannot clear a bundled row that\nships it enabled. Absent = false.",
+        "wire_capabilities": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WireCapabilities"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Protocol capabilities. Routes can restrict these at binding time."
+        }
+      },
+      "type": "object"
+    },
+    "ContextManagementCapabilities": {
+      "additionalProperties": false,
+      "properties": {
+        "clear_thinking_20251015": {
+          "type": "boolean"
+        },
+        "clear_tool_uses_20250919": {
           "type": "boolean"
         }
       },
@@ -1005,6 +1088,13 @@
         }
       },
       "type": "object"
+    },
+    "CustomTools": {
+      "enum": [
+        "none",
+        "responses_custom_grammar"
+      ],
+      "type": "string"
     },
     "DiagnosticsConfig": {
       "properties": {
@@ -1138,6 +1228,15 @@
       },
       "type": "object"
     },
+    "Embeddings": {
+      "enum": [
+        "none",
+        "open_ai_compatible",
+        "google_embed_content",
+        "vertex_predict"
+      ],
+      "type": "string"
+    },
     "EndpointsConfig": {
       "properties": {
         "alpha_test_key": {
@@ -1200,11 +1299,15 @@
           "type": "object"
         },
         "default_model_family": {
-          "description": "Provider family for hydrated models with no explicit family.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModelFamily"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Provider family for hydrated models with no explicit family."
         },
         "deployment_key": {
           "description": "Env: `GROK_DEPLOYMENT_KEY`. Management API key for enterprise deployments.\nSent on telemetry and service requests for deployment-level attribution.",
@@ -1721,7 +1824,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "writeOnly": true
         },
         "auth_provider_label": {
           "description": "Login button label (env: `GROK_AUTH_PROVIDER_LABEL`).",
@@ -1851,6 +1955,18 @@
       },
       "type": "object"
     },
+    "HostedTools": {
+      "additionalProperties": false,
+      "properties": {
+        "backend_search": {
+          "type": "boolean"
+        },
+        "code_execution": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "HubConfig": {
       "description": "`[hub]` section from config.toml.\nOptional default Computer Hub URL for **workspace provider** exposure (`grok workspace` / leader `with_default_hub_url`).\nDoes **not** enable agent-side harness/client connections or alter local session behavior.",
       "properties": {
@@ -1863,6 +1979,15 @@
         }
       },
       "type": "object"
+    },
+    "InputModality": {
+      "enum": [
+        "text",
+        "image",
+        "pdf",
+        "audio"
+      ],
+      "type": "string"
     },
     "LongReasoningReminderSettings": {
       "description": "Shared shape of the `[long_reasoning_reminder]` TOML table and the remote `long_reasoning_reminder` object; unset fields fall through per field.",
@@ -2789,6 +2914,18 @@
       },
       "type": "object"
     },
+    "ModelFamily": {
+      "description": "Explicit model dialect. Missing family and an unrecognized family have\ndifferent replay semantics, so callers keep an absent value as `None`.",
+      "enum": [
+        "xai",
+        "codex",
+        "openai",
+        "anthropic",
+        "google",
+        "other"
+      ],
+      "type": "string"
+    },
     "ModelNotice": {
       "properties": {
         "label": {
@@ -2829,6 +2966,181 @@
           "type": "string"
         }
       ]
+    },
+    "ModelProviderConfig": {
+      "properties": {
+        "api_backend": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApiBackend"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "api_base_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "api_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AuthProviderConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "auth_provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "auth_scheme": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AuthScheme"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "base_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compression": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RequestCompression"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "context_window": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_windows": {
+          "items": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "env_http_headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Header name to environment variable; inherited by models, resolved at client build.",
+          "type": "object"
+        },
+        "env_key": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnvKeys"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "extra_headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "inference_idle_timeout_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_request_bytes": {
+          "description": "Request-body cap of this endpoint; inherited by models that set none of their own.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_retries": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mtls_cert_dir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "query_params": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Query parameters folded into every request URL; inherited by models.",
+          "type": "object"
+        },
+        "rate_limit_retry_threshold": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "route_profile": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RouteProfile"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subagent_rate_limit_max_attempts": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "ModelsConfig": {
       "properties": {
@@ -3052,6 +3364,32 @@
       },
       "type": "object"
     },
+    "MultiAgentCapabilities": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/MultiAgentMode"
+            }
+          ]
+        },
+        "supports_multi_agent_mode_tag": {
+          "type": "boolean"
+        },
+        "supports_subagent_headers": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "MultiAgentMode": {
+      "enum": [
+        "client_orchestrated",
+        "xai_model_hosted"
+      ],
+      "type": "string"
+    },
     "OAuth2ProviderConfig": {
       "description": "OAuth2 provider configuration (`GROK_OAUTH2_ISSUER` / `GROK_OAUTH2_CLIENT_ID`).\n\nUses the standard OAuth 2.1 authorization code flow with PKCE via [`OidcAuthConfig`].",
       "properties": {
@@ -3241,6 +3579,13 @@
           "type": "string"
         }
       ]
+    },
+    "PromptProfile": {
+      "enum": [
+        "default",
+        "developer"
+      ],
+      "type": "string"
     },
     "PromptSuggestConfig": {
       "properties": {
@@ -3492,10 +3837,29 @@
       "type": "object"
     },
     "RequestCompression": {
-      "description": "Set by the shell: `Zstd` only toward the cli-chat-proxy that advertised it.",
       "enum": [
         "none",
         "zstd"
+      ],
+      "type": "string"
+    },
+    "ResponsesFraming": {
+      "enum": [
+        "standard",
+        "lite"
+      ],
+      "type": "string"
+    },
+    "RouteProfile": {
+      "description": "The requested deployment profile can restrict an endpoint's native features.",
+      "enum": [
+        "open_ai_proxy",
+        "open_ai_public_api",
+        "xai_first_party",
+        "anthropic_first_party",
+        "google_gemini",
+        "vertex",
+        "custom"
       ],
       "type": "string"
     },
@@ -3696,11 +4060,15 @@
           "type": "string"
         },
         "model_family": {
-          "description": "Provider family for this model (e.g. \"xai\", \"codex\"). Gates provider-specific\nrequest patches (Codex instruction roles, max/ultra wire mapping, multi-agent v2).\n`None` means xAI-default behavior.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModelFamily"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Provider family for this model (e.g. \"xai\", \"codex\"). Gates provider-specific\nrequest patches (Codex instruction roles, max/ultra wire mapping, multi-agent v2).\n`None` means xAI-default behavior."
         },
         "mtls_cert_dir": {
           "description": "Resolved local directory for this model's mTLS client identity.",
@@ -4100,6 +4468,14 @@
         }
       },
       "type": "object"
+    },
+    "StructuredOutput": {
+      "enum": [
+        "native_json_schema",
+        "json_object_mode",
+        "prompt_guided_json"
+      ],
+      "type": "string"
     },
     "SubagentPersona": {
       "description": "A named persona/SOUL definition controlling tone, style, and behavior. Personas are referenced by name via the\n`persona` field in the task tool. Their instructions are prepended to the child's prompt as a `<persona>` XML block.",
@@ -4984,6 +5360,107 @@
       },
       "type": "object"
     },
+    "WireCapabilities": {
+      "additionalProperties": false,
+      "description": "Thin config rows can declare a subset. The model build gate requires every\nserialized field for curated rows. Limits come from the effective row and\nendpoint, so a capability declaration cannot raise them.",
+      "properties": {
+        "anthropic_betas": {
+          "items": {
+            "$ref": "#/definitions/AnthropicBeta"
+          },
+          "type": "array"
+        },
+        "context_management": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ContextManagementCapabilities"
+            }
+          ]
+        },
+        "custom_tools": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/CustomTools"
+            }
+          ]
+        },
+        "embeddings": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Embeddings"
+            }
+          ]
+        },
+        "hosted_tools": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/HostedTools"
+            }
+          ]
+        },
+        "input_modalities": {
+          "items": {
+            "$ref": "#/definitions/InputModality"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "multi_agent": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/MultiAgentCapabilities"
+            }
+          ]
+        },
+        "prompt_profile": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PromptProfile"
+            }
+          ]
+        },
+        "responses_framing": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ResponsesFraming"
+            }
+          ]
+        },
+        "structured_output": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/StructuredOutput"
+            }
+          ]
+        },
+        "supports_phase": {
+          "type": "boolean"
+        },
+        "supports_prompt_cache_options": {
+          "type": "boolean"
+        },
+        "supports_remote_compaction": {
+          "type": "boolean"
+        },
+        "supports_service_tier": {
+          "type": "boolean"
+        },
+        "supports_verbosity": {
+          "type": "boolean"
+        },
+        "thinking": {
+          "type": "boolean"
+        },
+        "tool_search": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ToolSearchMode"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
     "WorkflowsConfig": {
       "properties": {
         "enabled": {
@@ -5196,6 +5673,12 @@
       "description": "`[auth]` alias: consumed by `xai_grok_login::expand_auth_alias` before serde.\nTyped as `GrokComConfig` (same schema) so sub-field typos are caught.",
       "writeOnly": true
     },
+    "auth_provider": {
+      "additionalProperties": {
+        "$ref": "#/definitions/AuthProviderConfig"
+      },
+      "type": "object"
+    },
     "auto_mode": {
       "allOf": [
         {
@@ -5391,6 +5874,12 @@
         "$ref": "#/definitions/ConfigModelOverride"
       },
       "description": "Per-model override rows: `[model.<id>]` tables merged over the live model catalog (see ConfigModelOverride).",
+      "type": "object"
+    },
+    "model_providers": {
+      "additionalProperties": {
+        "$ref": "#/definitions/ModelProviderConfig"
+      },
       "type": "object"
     },
     "models": {

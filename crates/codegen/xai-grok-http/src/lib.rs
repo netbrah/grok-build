@@ -280,6 +280,22 @@ pub fn user_agent_string_for(origin: &OriginClientInfo) -> String {
     session_user_agent_string(origin)
 }
 
+/// For providers whose authorization and private headers are bound to one origin.
+pub fn credentialed_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            xai_grok_extra_ca::build_reqwest_client(|builder| {
+                builder
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(std::time::Duration::from_secs(30))
+                    .user_agent(process_user_agent_string())
+            })
+            .expect("failed to build credentialed HTTP client")
+        })
+        .clone()
+}
+
 pub fn shared_client() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
@@ -498,6 +514,7 @@ pub fn shared_startup_blocking_client() -> reqwest::blocking::Client {
             let _timer = startup_timer!("startup.http_blocking_client_build");
             xai_grok_extra_ca::build_blocking_reqwest_client(|builder| {
                 builder
+                    .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(STARTUP_FETCH_TIMEOUT)
                     .timeout(STARTUP_FETCH_TIMEOUT)
                     .user_agent(process_user_agent_string())

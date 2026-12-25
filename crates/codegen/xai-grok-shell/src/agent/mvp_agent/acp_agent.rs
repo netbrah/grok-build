@@ -423,7 +423,7 @@ impl acp::Agent for MvpAgent {
             let issuer = cfg.grok_com_config.oidc.as_ref().map(|o| o.issuer.clone());
             (
                 cfg.grok_com_config.auth_provider_label.clone(),
-                cfg.grok_com_config.auth_provider_command.is_some(),
+                cfg.grok_com_config.has_external_provider(),
                 cfg.grok_com_config.oidc.is_some(),
                 issuer,
             )

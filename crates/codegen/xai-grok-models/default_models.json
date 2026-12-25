@@ -20,9 +20,7 @@
     500000,
     1000000
    ],
-   "extra_headers": {
-    "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,mid-conversation-tool-changes-2026-07-01,advisor-tool-2026-03-01,effort-2025-11-24,fallback-credit-2026-06-01"
-   },
+   "extra_headers": {},
    "model_family": "anthropic",
    "multi_agent_v2": false,
    "name": "Claude Opus 5.5",
@@ -63,7 +61,50 @@
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
    "supports_search_tool": true,
-   "system_prompt_label": "Claude Opus 5.5"
+   "system_prompt_label": "Claude Opus 5.5",
+   "wire_capabilities": {
+    "responses_framing": "standard",
+    "custom_tools": "none",
+    "thinking": true,
+    "structured_output": "prompt_guided_json",
+    "embeddings": "none",
+    "tool_search": "server",
+    "hosted_tools": {
+     "backend_search": false,
+     "code_execution": false
+    },
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "context_management": {
+     "clear_thinking_20251015": true,
+     "clear_tool_uses_20250919": true
+    },
+    "prompt_profile": "default",
+    "anthropic_betas": [
+     "claude-code-20250219",
+     "interleaved-thinking-2025-05-14",
+     "thinking-token-count-2026-05-13",
+     "context-management-2025-06-27",
+     "prompt-caching-scope-2026-01-05",
+     "mid-conversation-system-2026-04-07",
+     "mid-conversation-tool-changes-2026-07-01",
+     "advisor-tool-2026-03-01",
+     "effort-2025-11-24",
+     "fallback-credit-2026-06-01"
+    ],
+    "supports_phase": false,
+    "supports_service_tier": false,
+    "supports_verbosity": false,
+    "supports_prompt_cache_options": false,
+    "supports_remote_compaction": false,
+    "multi_agent": {
+     "mode": "client_orchestrated",
+     "supports_subagent_headers": false,
+     "supports_multi_agent_mode_tag": false
+    }
+   }
   },
   {
    "id": "claude-sonnet-5.5",
@@ -80,9 +121,7 @@
     500000,
     1000000
    ],
-   "extra_headers": {
-    "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,mid-conversation-tool-changes-2026-07-01,advisor-tool-2026-03-01,effort-2025-11-24,fallback-credit-2026-06-01"
-   },
+   "extra_headers": {},
    "model_family": "anthropic",
    "multi_agent_v2": false,
    "name": "Claude Sonnet 5.5",
@@ -123,7 +162,50 @@
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
    "supports_search_tool": true,
-   "system_prompt_label": "Claude Sonnet 5.5"
+   "system_prompt_label": "Claude Sonnet 5.5",
+   "wire_capabilities": {
+    "responses_framing": "standard",
+    "custom_tools": "none",
+    "thinking": true,
+    "structured_output": "prompt_guided_json",
+    "embeddings": "none",
+    "tool_search": "server",
+    "hosted_tools": {
+     "backend_search": false,
+     "code_execution": false
+    },
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "context_management": {
+     "clear_thinking_20251015": true,
+     "clear_tool_uses_20250919": true
+    },
+    "prompt_profile": "default",
+    "anthropic_betas": [
+     "claude-code-20250219",
+     "interleaved-thinking-2025-05-14",
+     "thinking-token-count-2026-05-13",
+     "context-management-2025-06-27",
+     "prompt-caching-scope-2026-01-05",
+     "mid-conversation-system-2026-04-07",
+     "mid-conversation-tool-changes-2026-07-01",
+     "advisor-tool-2026-03-01",
+     "effort-2025-11-24",
+     "fallback-credit-2026-06-01"
+    ],
+    "supports_phase": false,
+    "supports_service_tier": false,
+    "supports_verbosity": false,
+    "supports_prompt_cache_options": false,
+    "supports_remote_compaction": false,
+    "multi_agent": {
+     "mode": "client_orchestrated",
+     "supports_subagent_headers": false,
+     "supports_multi_agent_mode_tag": false
+    }
+   }
   },
   {
    "id": "gemini-3.1-pro-preview",
@@ -178,7 +260,39 @@
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
    "supports_search_tool": false,
-   "system_prompt_label": "Gemini 3.1 Pro Preview"
+   "system_prompt_label": "Gemini 3.1 Pro Preview",
+   "wire_capabilities": {
+    "responses_framing": "standard",
+    "custom_tools": "none",
+    "thinking": true,
+    "structured_output": "prompt_guided_json",
+    "embeddings": "google_embed_content",
+    "tool_search": "off",
+    "hosted_tools": {
+     "backend_search": false,
+     "code_execution": true
+    },
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "context_management": {
+     "clear_thinking_20251015": false,
+     "clear_tool_uses_20250919": false
+    },
+    "prompt_profile": "default",
+    "anthropic_betas": [],
+    "supports_phase": false,
+    "supports_service_tier": false,
+    "supports_verbosity": false,
+    "supports_prompt_cache_options": false,
+    "supports_remote_compaction": false,
+    "multi_agent": {
+     "mode": "client_orchestrated",
+     "supports_subagent_headers": false,
+     "supports_multi_agent_mode_tag": false
+    }
+   }
   },
   {
    "id": "gemini-3.8-flash",
@@ -234,7 +348,39 @@
    "supports_reasoning_effort": true,
    "supports_search_tool": false,
    "system_prompt_label": "Gemini 3.8 Flash",
-   "tool_search": "client"
+   "tool_search": "client",
+   "wire_capabilities": {
+    "responses_framing": "standard",
+    "custom_tools": "none",
+    "thinking": true,
+    "structured_output": "prompt_guided_json",
+    "embeddings": "google_embed_content",
+    "tool_search": "client",
+    "hosted_tools": {
+     "backend_search": false,
+     "code_execution": true
+    },
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "context_management": {
+     "clear_thinking_20251015": false,
+     "clear_tool_uses_20250919": false
+    },
+    "prompt_profile": "default",
+    "anthropic_betas": [],
+    "supports_phase": false,
+    "supports_service_tier": false,
+    "supports_verbosity": false,
+    "supports_prompt_cache_options": false,
+    "supports_remote_compaction": false,
+    "multi_agent": {
+     "mode": "client_orchestrated",
+     "supports_subagent_headers": false,
+     "supports_multi_agent_mode_tag": false
+    }
+   }
   },
   {
    "id": "gemini-4-argon",
@@ -290,7 +436,39 @@
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
    "supports_search_tool": false,
-   "system_prompt_label": "Gemini 3.8 Flash"
+   "system_prompt_label": "Gemini 3.8 Flash",
+   "wire_capabilities": {
+    "responses_framing": "standard",
+    "custom_tools": "none",
+    "thinking": true,
+    "structured_output": "prompt_guided_json",
+    "embeddings": "google_embed_content",
+    "tool_search": "off",
+    "hosted_tools": {
+     "backend_search": false,
+     "code_execution": true
+    },
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "context_management": {
+     "clear_thinking_20251015": false,
+     "clear_tool_uses_20250919": false
+    },
+    "prompt_profile": "default",
+    "anthropic_betas": [],
+    "supports_phase": false,
+    "supports_service_tier": false,
+    "supports_verbosity": false,
+    "supports_prompt_cache_options": false,
+    "supports_remote_compaction": false,
+    "multi_agent": {
+     "mode": "client_orchestrated",
+     "supports_subagent_headers": false,
+     "supports_multi_agent_mode_tag": false
+    }
+   }
   },
   {
    "id": "gemini-4-carbon",
@@ -347,7 +525,39 @@
    "supports_reasoning_effort": true,
    "supports_search_tool": false,
    "system_prompt_label": "Gemini 3.8 Flash",
-   "tool_search": "client"
+   "tool_search": "client",
+   "wire_capabilities": {
+    "responses_framing": "standard",
+    "custom_tools": "none",
+    "thinking": true,
+    "structured_output": "prompt_guided_json",
+    "embeddings": "google_embed_content",
+    "tool_search": "client",
+    "hosted_tools": {
+     "backend_search": false,
+     "code_execution": true
+    },
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "context_management": {
+     "clear_thinking_20251015": false,
+     "clear_tool_uses_20250919": false
+    },
+    "prompt_profile": "default",
+    "anthropic_betas": [],
+    "supports_phase": false,
+    "supports_service_tier": false,
+    "supports_verbosity": false,
+    "supports_prompt_cache_options": false,
+    "supports_remote_compaction": false,
+    "multi_agent": {
+     "mode": "client_orchestrated",
+     "supports_subagent_headers": false,
+     "supports_multi_agent_mode_tag": false
+    }
+   }
   },
   {
    "id": "gemini-helium",
@@ -410,7 +620,39 @@
    "supports_reasoning_effort": true,
    "supports_search_tool": false,
    "system_prompt_label": "Gemini Helium",
-   "tool_search": "client"
+   "tool_search": "client",
+   "wire_capabilities": {
+    "responses_framing": "standard",
+    "custom_tools": "none",
+    "thinking": true,
+    "structured_output": "prompt_guided_json",
+    "embeddings": "google_embed_content",
+    "tool_search": "client",
+    "hosted_tools": {
+     "backend_search": false,
+     "code_execution": true
+    },
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "context_management": {
+     "clear_thinking_20251015": false,
+     "clear_tool_uses_20250919": false
+    },
+    "prompt_profile": "default",
+    "anthropic_betas": [],
+    "supports_phase": false,
+    "supports_service_tier": false,
+    "supports_verbosity": false,
+    "supports_prompt_cache_options": false,
+    "supports_remote_compaction": false,
+    "multi_agent": {
+     "mode": "client_orchestrated",
+     "supports_subagent_headers": false,
+     "supports_multi_agent_mode_tag": false
+    }
+   }
   },
   {
    "id": "gpt-6-luna",
@@ -469,7 +711,38 @@
    "supports_reasoning_effort": true,
    "supports_search_tool": true,
    "system_prompt_label": "GPT-6 Luna",
-   "use_responses_lite": true
+   "wire_capabilities": {
+    "responses_framing": "standard",
+    "custom_tools": "none",
+    "thinking": true,
+    "structured_output": "native_json_schema",
+    "embeddings": "open_ai_compatible",
+    "tool_search": "client",
+    "hosted_tools": {
+     "backend_search": false,
+     "code_execution": false
+    },
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "context_management": {
+     "clear_thinking_20251015": false,
+     "clear_tool_uses_20250919": false
+    },
+    "prompt_profile": "default",
+    "anthropic_betas": [],
+    "supports_phase": true,
+    "supports_service_tier": true,
+    "supports_verbosity": true,
+    "supports_prompt_cache_options": true,
+    "supports_remote_compaction": true,
+    "multi_agent": {
+     "mode": "client_orchestrated",
+     "supports_subagent_headers": false,
+     "supports_multi_agent_mode_tag": true
+    }
+   }
   },
   {
    "id": "gpt-6.1-sol",
@@ -529,7 +802,38 @@
    "supports_reasoning_effort": true,
    "supports_search_tool": true,
    "system_prompt_label": "GPT-6.1 Sol",
-   "use_responses_lite": true
+   "wire_capabilities": {
+    "responses_framing": "standard",
+    "custom_tools": "none",
+    "thinking": true,
+    "structured_output": "native_json_schema",
+    "embeddings": "open_ai_compatible",
+    "tool_search": "client",
+    "hosted_tools": {
+     "backend_search": false,
+     "code_execution": false
+    },
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "context_management": {
+     "clear_thinking_20251015": false,
+     "clear_tool_uses_20250919": false
+    },
+    "prompt_profile": "default",
+    "anthropic_betas": [],
+    "supports_phase": true,
+    "supports_service_tier": true,
+    "supports_verbosity": true,
+    "supports_prompt_cache_options": true,
+    "supports_remote_compaction": true,
+    "multi_agent": {
+     "mode": "client_orchestrated",
+     "supports_subagent_headers": false,
+     "supports_multi_agent_mode_tag": true
+    }
+   }
   },
   {
    "id": "gpt-6.1-terra",
@@ -589,7 +893,38 @@
    "supports_reasoning_effort": true,
    "supports_search_tool": true,
    "system_prompt_label": "GPT-5.6 Terra",
-   "use_responses_lite": true
+   "wire_capabilities": {
+    "responses_framing": "standard",
+    "custom_tools": "none",
+    "thinking": true,
+    "structured_output": "native_json_schema",
+    "embeddings": "open_ai_compatible",
+    "tool_search": "client",
+    "hosted_tools": {
+     "backend_search": false,
+     "code_execution": false
+    },
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "context_management": {
+     "clear_thinking_20251015": false,
+     "clear_tool_uses_20250919": false
+    },
+    "prompt_profile": "default",
+    "anthropic_betas": [],
+    "supports_phase": true,
+    "supports_service_tier": true,
+    "supports_verbosity": true,
+    "supports_prompt_cache_options": true,
+    "supports_remote_compaction": true,
+    "multi_agent": {
+     "mode": "client_orchestrated",
+     "supports_subagent_headers": false,
+     "supports_multi_agent_mode_tag": true
+    }
+   }
   },
   {
    "id": "grok-4.7",
@@ -647,7 +982,39 @@
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
    "supports_search_tool": false,
-   "system_prompt_label": "Grok 4.7"
+   "system_prompt_label": "Grok 4.7",
+   "wire_capabilities": {
+    "responses_framing": "standard",
+    "custom_tools": "none",
+    "thinking": true,
+    "structured_output": "native_json_schema",
+    "embeddings": "open_ai_compatible",
+    "tool_search": "off",
+    "hosted_tools": {
+     "backend_search": false,
+     "code_execution": false
+    },
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "context_management": {
+     "clear_thinking_20251015": false,
+     "clear_tool_uses_20250919": false
+    },
+    "prompt_profile": "default",
+    "anthropic_betas": [],
+    "supports_phase": false,
+    "supports_service_tier": false,
+    "supports_verbosity": false,
+    "supports_prompt_cache_options": false,
+    "supports_remote_compaction": false,
+    "multi_agent": {
+     "mode": "client_orchestrated",
+     "supports_subagent_headers": false,
+     "supports_multi_agent_mode_tag": true
+    }
+   }
   }
  ]
 }

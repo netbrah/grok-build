@@ -78,7 +78,7 @@ async fn seed_codex_family(actor: &Arc<SessionActor>) {
         "test",
         &crate::agent::config::EndpointsConfig::default(),
     );
-    entry.info.model_family = Some("codex".to_string());
+    entry.info.model_family = Some("codex".into());
     entry.info.api_backend = crate::sampling::ApiBackend::Responses;
     actor
         .models_manager
@@ -662,7 +662,8 @@ fn a_committed_provider_pair_seeds_cross_response_idempotence_without_spending_b
             pump_local_tasks().await;
             assert!(
                 matches!(outcome, Ok(TurnOutcome::Completed { ref tools_called, .. }) if tools_called == &["todo_write", "todo_write"]),
-                "both ordinary tools must dispatch"
+                "both ordinary tools must dispatch: {:?}",
+                outcome.as_ref().err()
             );
             assert_eq!(
                 server.request_count_for("/v1/responses"),
@@ -1197,7 +1198,11 @@ async fn exercise_native_answer_cards(
     seed_native_pty_tools(&fixture.actor, definitions);
     let outcome = run_discovery_turn(&server, &fixture.actor, request_id).await;
     pump_local_tasks().await;
-    assert!(outcome.is_ok(), "native discovery turn completes");
+    assert!(
+        outcome.is_ok(),
+        "native discovery turn completes: {:?}",
+        outcome.as_ref().err()
+    );
     let cards = captured_native_answer_cards(&mut fixture);
     (second_request_input(&server), cards)
 }
@@ -2510,7 +2515,7 @@ fn pr_b_interactions_turn_loop_answers_client_search_emits_unwrapped_array_and_l
                 "gemini-helium",
                 &crate::agent::config::EndpointsConfig::default(),
             );
-            entry.info.model_family = Some("google".to_string());
+            entry.info.model_family = Some("google".into());
             entry.info.api_backend = crate::sampling::ApiBackend::Interactions;
             entry.info.auth_scheme = xai_grok_sampling_types::AuthScheme::XGoogApiKey;
             entry.info.supports_search_tool = true;

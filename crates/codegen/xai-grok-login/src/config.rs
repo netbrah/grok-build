@@ -4,6 +4,85 @@ use serde::{Deserialize, Serialize};
 pub use xai_grok_config::CLI_CHAT_PROXY_BASE_URL_DEFAULT;
 use xai_grok_config::{Capability, Distribution};
 use xai_grok_shell_base::env::{PROD_RELAY_WS_URL, PROD_WS_ORIGIN};
+
+pub(crate) const EXTERNAL_SCOPE_PREFIX: &str = "external::";
+
+/// A login command cannot be created by Serde or an environment default.
+#[derive(Clone)]
+pub struct LoginCommand(LoginSource);
+
+#[derive(Clone)]
+enum LoginSource {
+    Global(xai_grok_config::VerifiedLoginCommand),
+    #[cfg(any(test, feature = "test-support"))]
+    Fixture(String),
+}
+
+impl std::fmt::Debug for LoginCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoginCommand(<redacted>)")
+    }
+}
+
+impl LoginCommand {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(command: &str) -> Self {
+        Self(LoginSource::Fixture(command.to_owned()))
+    }
+
+    pub fn is_current(&self) -> bool {
+        match &self.0 {
+            LoginSource::Global(command) => command.is_current(),
+            #[cfg(any(test, feature = "test-support"))]
+            LoginSource::Fixture(_) => true,
+        }
+    }
+
+    pub fn permits_models(&self, base: Option<&str>, list: Option<&str>) -> bool {
+        match &self.0 {
+            LoginSource::Global(command) => command.permits_models(base, list),
+            #[cfg(any(test, feature = "test-support"))]
+            LoginSource::Fixture(_) => true,
+        }
+    }
+
+    pub(crate) fn spawn_command(&self) -> anyhow::Result<tokio::process::Command> {
+        let mut cmd = match &self.0 {
+            LoginSource::Global(binding) => {
+                // Background refresh can outlive the UI's last config reload.
+                let _ = xai_grok_config::LoadedConfig::load()?;
+                anyhow::ensure!(binding.is_current(), "external login authorization expired");
+                let mut cmd = xai_grok_shell_base::util::subprocess::shell_c(binding.command());
+                cmd.current_dir(binding.home());
+                cmd
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            LoginSource::Fixture(script) => xai_grok_shell_base::util::subprocess::shell_c(script),
+        };
+        for key in xai_grok_env::FIRST_PARTY_CREDENTIAL_ENV_VARS {
+            cmd.env_remove(key);
+        }
+        for key in [
+            "GROK_AUTH_EXPIRED",
+            "GROK_AUTH_PROVIDER_ACCESS_TOKEN",
+            "GROK_AUTH_PROVIDER_REFRESH_TOKEN",
+            "GROK_AUTH_PROVIDER_EXPIRES_AT",
+        ] {
+            cmd.env_remove(key);
+        }
+        Ok(cmd)
+    }
+}
+
+fn ignore_login_command<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<LoginCommand>, D::Error> {
+    Option::<String>::deserialize(d).map_err(|_| {
+        <D::Error as serde::de::Error>::custom("auth_provider_command must be a string")
+    })?;
+    Ok(None)
+}
+
 fn default_oidc_scopes() -> Vec<String> {
     vec![
         "openid".into(),
@@ -65,8 +144,9 @@ pub struct GrokComConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth2: Option<OAuth2ProviderConfig>,
     /// External auth provider command; stdout carries the token, stderr the user-facing output, and exit 0 means success.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_provider_command: Option<String>,
+    #[serde(default, skip_serializing, deserialize_with = "ignore_login_command")]
+    #[schemars(with = "Option<String>")]
+    pub auth_provider_command: Option<LoginCommand>,
     /// Login button label (env: `GROK_AUTH_PROVIDER_LABEL`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_provider_label: Option<String>,
@@ -183,7 +263,6 @@ struct GrokComConfigSection {
     token_header: Option<String>,
     oidc: Option<toml::Value>,
     oauth2: Option<toml::Value>,
-    auth_provider_command: Option<String>,
     auth_provider_label: Option<String>,
     auth_token_ttl: Option<u64>,
     disable_api_key_auth: Option<bool>,
@@ -212,7 +291,7 @@ impl GrokComConfigSection {
             token_header: self.token_header.unwrap_or(base.token_header),
             oidc,
             oauth2,
-            auth_provider_command: self.auth_provider_command.or(base.auth_provider_command),
+            auth_provider_command: None,
             auth_provider_label: self.auth_provider_label.or(base.auth_provider_label),
             auth_token_ttl: self.auth_token_ttl.or(base.auth_token_ttl),
             disable_api_key_auth: self.disable_api_key_auth.or(base.disable_api_key_auth),
@@ -262,6 +341,25 @@ impl OAuth2ProviderSection {
     }
 }
 impl GrokComConfig {
+    pub fn from_loaded_config(
+        config: &xai_grok_config::LoadedConfig,
+    ) -> Result<Self, toml::de::Error> {
+        let mut login = Self::from_effective_config(config)?;
+        if Distribution::current().allows(Capability::AccountLogin) {
+            login.auth_provider_command = config
+                .login_command()
+                .cloned()
+                .map(|cmd| LoginCommand(LoginSource::Global(cmd)));
+        }
+        Ok(login)
+    }
+
+    pub fn has_external_provider(&self) -> bool {
+        self.auth_provider_command
+            .as_ref()
+            .is_some_and(LoginCommand::is_current)
+    }
+
     /// The login config of an effective `config`, as every process resolves it: `[auth]` folded
     /// into `[grok_com_config]`, the fields it names merged over [`GrokComConfig::default`],
     /// identity providers the config names none of taken from the environment, and the login-team
@@ -317,6 +415,9 @@ impl GrokComConfig {
     }
     /// The auth.json scope key for this config.
     pub fn auth_scope(&self) -> String {
+        if let Some(LoginCommand(LoginSource::Global(binding))) = &self.auth_provider_command {
+            return format!("{EXTERNAL_SCOPE_PREFIX}{}", binding.scope());
+        }
         if let Some(ref oidc) = self.oidc {
             format!("{}::{}", oidc.issuer.trim_end_matches('/'), oidc.client_id)
         } else if let Some(ref oauth2) = self.oauth2 {
@@ -394,7 +495,7 @@ impl Default for GrokComConfig {
             token_header: "xai-grok-cli".to_owned(),
             oidc,
             oauth2,
-            auth_provider_command: std::env::var("GROK_AUTH_PROVIDER_COMMAND").ok(),
+            auth_provider_command: None,
             auth_provider_label: std::env::var("GROK_AUTH_PROVIDER_LABEL").ok(),
             auth_token_ttl: std::env::var("GROK_AUTH_TOKEN_TTL")
                 .ok()
@@ -537,15 +638,15 @@ mod tests {
     #[test]
     fn a_build_without_account_logins_has_no_auth_provider_command() {
         let named = GrokComConfig {
-            auth_provider_command: Some("mint-token".to_owned()),
+            auth_provider_command: Some(crate::LoginCommand::for_test("mint-token")),
             ..GrokComConfig::default()
         };
         let mut withheld = named.clone();
         withheld.withhold_account_login(Distribution::withholding(&[Capability::AccountLogin]));
-        assert_eq!(None, withheld.auth_provider_command);
+        assert!(!withheld.has_external_provider());
         let mut stock = named;
         stock.withhold_account_login(Distribution::STOCK);
-        assert_eq!(Some("mint-token"), stock.auth_provider_command.as_deref());
+        assert!(stock.has_external_provider());
     }
     #[test]
     fn login_config_field_the_config_omits_keeps_its_default() {

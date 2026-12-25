@@ -263,7 +263,10 @@ impl SessionActor {
     /// The catalog model family of `model`, or `None` when the model is unlisted.
     /// The worktree has no per-config `provider` field, so the codex gate resolves the
     /// family from the catalog (precedent: `reconstruct_full_config`).
-    pub(crate) fn codex_model_family(&self, model: &str) -> Option<String> {
+    pub(crate) fn codex_model_family(
+        &self,
+        model: &str,
+    ) -> Option<xai_grok_sampling_types::ModelFamily> {
         let models = self.models_manager.models();
         crate::agent::remote_config::resolve_catalog_key(
             &models,
@@ -272,7 +275,7 @@ impl SessionActor {
         .and_then(|catalog_id| {
             models
                 .get(catalog_id.0.as_ref())
-                .and_then(|entry| entry.info.model_family.clone())
+                .and_then(|entry| entry.info.model_family)
         })
     }
     pub(super) async fn prepare_compaction_tool_surface(
@@ -414,7 +417,8 @@ impl SessionActor {
         // prefire remains valid.
         if let Some(cfg) = sampling_cfg.as_ref()
             && codex_remote_compaction_v2_excludes_two_pass_prefire(
-                self.codex_model_family(cfg.model.as_str()).as_deref(),
+                self.codex_model_family(cfg.model.as_str())
+                    .map(xai_grok_sampling_types::ModelFamily::as_str),
                 cfg.api_backend.clone(),
                 self.agent.borrow().compaction_policy().remote_compaction_v2,
             )
@@ -2136,7 +2140,8 @@ impl SessionActor {
         // A lower output cap cannot carry the remote-v2 trigger; retain the local engine's budget.
         let remote_v2_selected = self.agent.borrow().compaction_policy().remote_compaction_v2
             && sampling_config.api_backend == ApiBackend::Responses
-            && self.codex_model_family(&sampling_config.model).as_deref() == Some("codex");
+            && self.codex_model_family(&sampling_config.model)
+                == Some(xai_grok_sampling_types::ModelFamily::Codex);
         let remote_v2_cap_supported = sampling_config
             .max_completion_tokens
             .is_none_or(|cap| cap >= 20_000);
@@ -4000,7 +4005,7 @@ mod binding_tests {
             .models_manager
             .set_current_model_id(acp::ModelId::new("u7-operator"));
         let mut entry = support::entry_with_search_flag("u7-source-a", case.admitted);
-        entry.info.model_family = case.family.map(str::to_owned);
+        entry.info.model_family = case.family.map(Into::into);
         actor.models_manager.insert_test_entry("u7-source-a", entry);
         actor.models_manager.insert_test_entry(
             "u7-installed-b",
@@ -4033,6 +4038,7 @@ mod binding_tests {
         a.config.max_retries = Some(0);
         a.config.extra_headers = indexmap::indexmap! { "x-u7-row".into() => "a".into() };
         a.credentials = xai_chat_state::Credentials {
+            route: None,
             api_key: Some("u7-a-key".into()),
             auth_type: xai_chat_state::AuthType::ApiKey,
             alpha_test_key: Some("u7-a-alpha".into()),

@@ -26,7 +26,15 @@ pub(crate) fn cache_remote_accept_request_encodings(
 
 /// Compression the sampler may apply toward `base_url`. `GROK_REQUEST_COMPRESSION=0`
 /// is the operator kill switch, re-read whenever a sampler config is built.
-pub(crate) fn request_compression_for_url(base_url: &str) -> RequestCompression {
+pub(crate) fn resolve_compression(
+    route: &xai_grok_shell_base::provider::ModelBinding,
+    base_url: &str,
+) -> RequestCompression {
+    if route.compression == Some(RequestCompression::None)
+        || !route.provider.matches_endpoint(base_url)
+    {
+        return RequestCompression::None;
+    }
     if xai_grok_config::env_bool("GROK_REQUEST_COMPRESSION") == Some(false) {
         return RequestCompression::None;
     }

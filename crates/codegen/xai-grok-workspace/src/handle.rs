@@ -5044,7 +5044,7 @@ impl xai_tool_runtime::ToolDyn for SessionToolHandle {
             Some(v) => v.rewrite_json_inbound(args),
             None => args,
         };
-        let inner = toolset.call_streaming(self.name(), args, &call_id, None);
+        let inner = toolset.call_streaming_with_context(self.name(), args, ctx);
         Box::pin(async_stream::stream! {
             use futures::StreamExt;
             let mut inner = inner;

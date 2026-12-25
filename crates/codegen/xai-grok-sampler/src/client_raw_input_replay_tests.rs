@@ -170,7 +170,7 @@ async fn capture_conversation(
     anchor: &mut Option<MultiAgentModeAnchor>,
 ) -> Value {
     let (mut client, body_rx, server) = spawn_capture_client(streaming).await;
-    client.defaults.model_family = Some("codex".to_owned());
+    client.defaults.model_family = Some("codex".into());
     if streaming {
         let (mut stream, ..) = client
             .conversation_stream_responses(request, anchor)
@@ -359,7 +359,9 @@ async fn both_builders_restore_xai_native_carrier_without_changing_ordinary_item
         items.push(native);
         items.extend([mixed_items()[1].clone(), mixed_items()[3].clone()]);
         let (mut client, body_rx, server) = spawn_capture_client(streaming).await;
-        client.defaults.model_family = Some("xai".to_owned());
+        client.defaults.model_family = Some("xai".into());
+        // Emulate the native xAI replay policy on this loopback capture only.
+        client.provider.quirks.rejects_x_search_custom_call = false;
         let request = with_delegation_tool(
             ConversationRequest::from_items(items).with_conv_id(CONVERSATION_ID),
         );
@@ -442,7 +444,7 @@ async fn both_builders_keep_native_content_raw_and_project_strict_reasoning_last
             raw_item(raw_reasoning.clone()),
         ]);
         let (mut client, body_rx, server) = spawn_capture_client(streaming).await;
-        client.defaults.model_family = Some("codex".to_owned());
+        client.defaults.model_family = Some("codex".into());
         client.defaults.normalize_content_types = true;
         client.defaults.strict_responses_input = true;
         let request = with_delegation_tool(
@@ -492,7 +494,7 @@ async fn both_builders_without_native_replacements_keep_exact_request_bytes() {
             ConversationRequest::from_items(items).with_conv_id(CONVERSATION_ID),
         );
         let (mut expected_client, body_rx, server) = spawn_capture_client(streaming).await;
-        expected_client.defaults.model_family = Some("codex".to_owned());
+        expected_client.defaults.model_family = Some("codex".into());
         let mut defaulted = request.clone();
         expected_client
             .apply_conversation_defaults(&mut defaulted)
@@ -509,7 +511,7 @@ async fn both_builders_without_native_replacements_keep_exact_request_bytes() {
         xai_grok_sampling_types::patch_reasoning_empty_ids(&mut expected, "test-model");
         crate::provider::patch_responses_request(
             &mut expected,
-            Some("codex"),
+            Some("codex".into()),
             None,
             false,
             None,
@@ -575,7 +577,7 @@ fn rebasing_uses_actual_removals_and_insertion_on_both_sides() {
     let mut anchored = DAnchorState::Anchor(None);
     crate::provider::patch_responses_request(
         &mut seeded,
-        Some("codex"),
+        Some("codex".into()),
         None,
         false,
         None,
@@ -614,7 +616,7 @@ fn rebasing_uses_actual_removals_and_insertion_on_both_sides() {
         let rebase = RawInputReplacementRebase::capture(&body, &replacements).unwrap();
         crate::provider::patch_responses_request(
             &mut body,
-            Some("codex"),
+            Some("codex".into()),
             None,
             false,
             None,
@@ -645,7 +647,7 @@ fn duplicate_replacements_preserve_original_order_and_last_write_semantics() {
     let rebase = RawInputReplacementRebase::capture(&body, &replacements).unwrap();
     crate::provider::patch_responses_request(
         &mut body,
-        Some("codex"),
+        Some("codex".into()),
         None,
         false,
         None,
@@ -703,7 +705,7 @@ fn unexpected_provider_length_or_policy_shape_cannot_partially_overwrite() {
     let mut valid = original.clone();
     crate::provider::patch_responses_request(
         &mut valid,
-        Some("codex"),
+        Some("codex".into()),
         None,
         false,
         None,
@@ -757,7 +759,7 @@ fn no_replacements_keep_body_bytes_and_legacy_error_behavior() {
     let rebase = RawInputReplacementRebase::capture(&actual, &[]).unwrap();
     crate::provider::patch_responses_request(
         &mut expected,
-        Some("glm"),
+        Some("glm".into()),
         None,
         false,
         None,
@@ -765,7 +767,7 @@ fn no_replacements_keep_body_bytes_and_legacy_error_behavior() {
     );
     crate::provider::patch_responses_request(
         &mut actual,
-        Some("glm"),
+        Some("glm".into()),
         None,
         false,
         None,
@@ -790,7 +792,7 @@ fn rebase_restore_handles_suppressed_multi_agent_mode_when_delegation_is_dark() 
     let rebase = RawInputReplacementRebase::capture(&body, &replacements).unwrap();
     let injected = crate::provider::patch_responses_request_with_policy(
         &mut body,
-        Some("codex"),
+        Some("codex".into()),
         None,
         false,
         None,

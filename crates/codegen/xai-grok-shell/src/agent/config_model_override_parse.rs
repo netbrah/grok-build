@@ -275,6 +275,28 @@ fn parse_model_override_table(
 ) -> (ConfigModelOverride, Vec<ConfigWarning>) {
     let mut warnings = Vec::new();
     dedupe_aliases(model_key, &mut table, &mut warnings);
+    if table.remove("use_responses_lite").is_some() {
+        warnings.push(ConfigWarning::model(
+            model_key,
+            Some("use_responses_lite"),
+            ConfigWarningKind::UnknownField,
+            "retired field ignored, Responses uses Standard framing".into(),
+        ));
+    }
+    if let Some(toml::Value::String(value)) = table.get_mut("model_family") {
+        let family = xai_grok_sampling_types::ModelFamily::from(value.as_str());
+        if family == xai_grok_sampling_types::ModelFamily::Other
+            && !value.eq_ignore_ascii_case("other")
+        {
+            warnings.push(ConfigWarning::model(
+                model_key,
+                Some("model_family"),
+                ConfigWarningKind::InvalidValue,
+                "unknown family treated as other".into(),
+            ));
+        }
+        *value = family.as_str().to_owned();
+    }
 
     // Unknown-field warnings come from whichever parse produces the returned entry, so both paths report them identically
     let (entry, mut warnings) = match deserialize_with_unknown_fields(table.clone()) {
@@ -719,7 +741,8 @@ mod tests {
             tool_search: None,
             tool_search_variants: Some(serde_json::from_value(serde_json::json!(["regex"])).unwrap()),
             deferred_tools: None,
-            use_responses_lite: false,
+            provider: Default::default(),
+            wire_capabilities: Some(Default::default()),
             multi_agent_v2: None,
             model: Some("m".into()),
             model_family: None,

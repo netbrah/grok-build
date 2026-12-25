@@ -260,6 +260,7 @@ fn gateway_resources_with_expected_call_id(
             (
                 "grafana__search_dashboards".to_string(),
                 ManagedGatewayToolSource {
+                    input_schema: serde_json::json!({"type":"object"}),
                     connector_id: "grafana".to_string(),
                     connector_name: "Grafana".to_string(),
                     tool_id: "search_dashboards".to_string(),
@@ -270,6 +271,7 @@ fn gateway_resources_with_expected_call_id(
             (
                 "server__tool".to_string(),
                 ManagedGatewayToolSource {
+                    input_schema: serde_json::json!({"type":"object"}),
                     connector_id: "server".to_string(),
                     connector_name: "Gateway Collision".to_string(),
                     tool_id: "tool".to_string(),
@@ -280,6 +282,7 @@ fn gateway_resources_with_expected_call_id(
             (
                 "connector__bad/id".to_string(),
                 ManagedGatewayToolSource {
+                    input_schema: serde_json::json!({"type":"object"}),
                     connector_id: "connector".to_string(),
                     connector_name: "Gateway Invalid Local".to_string(),
                     tool_id: "bad/id".to_string(),

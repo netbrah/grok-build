@@ -551,7 +551,9 @@ async fn credential_less_401_with_provider_authority_stays_terminal() {
             let am = Arc::new(AuthManager::new(
                 dir.path(),
                 GrokComConfig {
-                    auth_provider_command: Some("acme-auth".to_owned()),
+                    auth_provider_command: Some(xai_grok_login::LoginCommand::for_test(
+                        "acme-auth",
+                    )),
                     auth_provider_label: Some("Acme SSO".to_owned()),
                     ..GrokComConfig::default()
                 },
@@ -1236,9 +1238,8 @@ fn session_token_auth_gate_truth_table() {
         assert!(!gate(false, ModelByok::NotByok, fp));
         assert!(!gate(false, ModelByok::Byok, fp));
         assert!(!gate(false, ModelByok::Unknown, fp));
-        // Session method: a definite classification ignores the endpoint
-        // NotByok always refreshes (it only ever routes to the session endpoint); a genuine per-model Byok never does
-        assert!(gate(true, ModelByok::NotByok, fp));
+        // Even a known account model must pass the HTTPS destination gate.
+        assert_eq!(gate(true, ModelByok::NotByok, fp), fp);
         assert!(!gate(true, ModelByok::Byok, fp));
     }
     // Unknown BYOK: refresh only against a first-party xAI host.
@@ -1418,7 +1419,7 @@ async fn reconstruct_full_config_uses_selected_catalog_model_family() {
                 "gpt-5.6-sol",
                 &crate::agent::config::EndpointsConfig::default(),
             );
-            entry.info.model_family = Some("codex".to_string());
+            entry.info.model_family = Some("codex".into());
             entry.info.api_backend = crate::sampling::ApiBackend::Responses;
             actor
                 .models_manager
@@ -1443,7 +1444,12 @@ async fn reconstruct_full_config_uses_selected_catalog_model_family() {
                 reconstructed.api_backend,
                 crate::sampling::ApiBackend::Responses
             );
-            assert_eq!(reconstructed.model_family.as_deref(), Some("codex"));
+            assert_eq!(
+                reconstructed
+                    .model_family
+                    .map(xai_grok_sampling_types::ModelFamily::as_str),
+                Some("codex")
+            );
         })
         .await;
 }

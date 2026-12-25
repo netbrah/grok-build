@@ -71,6 +71,8 @@ pub enum ToolApprovalGate {
 /// the call ahead of either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PromptGate {
+    /// Contract requires an affirmative response for this exact call, even under a prior grant.
+    Explicit,
     /// The pre-run card: the owner is asked before the tool runs.
     PreRun,
     /// A shell call on a folder whose sandbox enforces and whose output the sandbox decodes: the
@@ -254,7 +256,7 @@ fn permission_denied(message: impl Into<String>) -> ToolError {
     ToolError::new(ToolErrorKind::PermissionDenied, message)
 }
 
-/// Settle one hub tool call under `gate`: `Ok` lets it run, `Err` is the denial the model sees.
+/// Issue an approval for the validated call only after the required gate succeeds.
 ///
 /// # Errors
 /// The toolset's own decode error when the call cannot be parsed (it could not have run);
@@ -266,8 +268,14 @@ pub(crate) async fn approve_hub_call(
     tool_name: &str,
     call_id: &str,
     args: &Value,
+    request: xai_grok_tools::registry::types::ValidatedToolCall,
     gate: PromptGate,
-) -> Result<(), ToolError> {
+) -> Result<xai_grok_tools::registry::types::ToolApproval, ToolError> {
+    let gate = if request.requires_prompt() {
+        PromptGate::Explicit
+    } else {
+        gate
+    };
     let transport = workspace.hub_server_blocking().await.and_then(|server| {
         ToolServerPermissionTransport::from_session_id(server, session.session_id())
     });
@@ -283,7 +291,8 @@ pub(crate) async fn approve_hub_call(
         gate,
         grant_store_access(workspace),
     )
-    .await
+    .await?;
+    request.approve(gate == PromptGate::Explicit)
 }
 
 /// How the session's grant store is read and written now: as the daemon's own file while the
@@ -310,7 +319,10 @@ async fn settle(
 ) -> Result<(), ToolError> {
     let policy = session.approval.policy();
     // A client's auto-approve is unattended mode; only a tenant that allows unattended hosts may grant it.
-    if policy == ToolApprovalPolicy::UnattendedAllowed && session.yolo_mode() {
+    if gate != PromptGate::Explicit
+        && policy == ToolApprovalPolicy::UnattendedAllowed
+        && session.yolo_mode()
+    {
         return Ok(());
     }
     let input = session
@@ -319,7 +331,7 @@ async fn settle(
         .await
         .inspect_err(|_| count("undecodable"))?;
     let access = AccessKind::from(&input);
-    if !requires_approval(&access) {
+    if gate != PromptGate::Explicit && !requires_approval(&access) {
         return Ok(());
     }
 
@@ -347,6 +359,7 @@ async fn settle(
     };
     if let Some(folder) = &mut folder {
         match folder.pre_decision(&access, policy).await {
+            Some(Ok(())) if gate == PromptGate::Explicit => {}
             Some(Ok(())) => {
                 count("grant_allow");
                 return Ok(());

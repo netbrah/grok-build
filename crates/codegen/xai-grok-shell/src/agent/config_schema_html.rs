@@ -395,10 +395,8 @@ fn type_summary(spec: &Value) -> String {
         }
         Some("object") => {
             let mut s = "object".to_string();
-            if let Some(ap) = spec.get("additionalProperties") {
-                if ap != &Value::Bool(true) {
-                    s.push_str(&format!(" map&mdash;{}", type_summary(ap)));
-                }
+            if let Some(ap @ Value::Object(_)) = spec.get("additionalProperties") {
+                s.push_str(&format!(" map&mdash;{}", type_summary(ap)));
             }
             s
         }
@@ -478,22 +476,25 @@ fn render_core(spec: &Value, defs: &Map<String, Value>) -> String {
         }
         Some("object") => {
             let mut s = String::from("<span class=\"t\">object</span>");
-            if let Some(ap) = spec.get("additionalProperties") {
+            if let Some(ap) = spec
+                .get("additionalProperties")
+                .filter(|ap| ap.as_bool() != Some(false))
+            {
                 if ap == &Value::Bool(true) {
                     s.push_str(" <span class=\"t\">(free-form)</span>");
                 } else {
                     s.push_str(" <span class=\"t\">map&mdash;</span>");
                     s.push_str(&render_core(ap, defs));
                 }
-            } else if let Some(p) = spec.get("properties").and_then(Value::as_object) {
-                if !p.is_empty() {
-                    let names = p
-                        .keys()
-                        .map(|k| format!("<code>{}</code>", esc(k)))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    s.push_str(&format!(" <span class=\"t\">{{</span> {names} <span class=\"t\">}}</span>"));
-                }
+            } else if let Some(p) = spec.get("properties").and_then(Value::as_object)
+                && !p.is_empty()
+            {
+                let names = p
+                    .keys()
+                    .map(|k| format!("<code>{}</code>", esc(k)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                s.push_str(&format!(" <span class=\"t\">{{</span> {names} <span class=\"t\">}}</span>"));
             }
             s
         }
@@ -534,26 +535,26 @@ fn render_core(spec: &Value, defs: &Map<String, Value>) -> String {
 /// Split off JSON-Schema nullability: `type: [T, null]` and
 /// `anyOf: [T, {type: null}]` both render as the core type plus a `?`.
 fn decompose_nullable(spec: &Value) -> (Value, bool) {
-    if let Some(ts) = spec.get("type").and_then(Value::as_array) {
-        if ts.len() == 2 {
-            let non_null: Vec<&Value> = ts.iter().filter(|t| t.as_str() != Some("null")).collect();
-            if let [kind] = non_null.as_slice() {
-                let mut core = spec.clone();
-                if let Value::Object(m) = &mut core {
-                    m.insert("type".into(), (*kind).clone());
-                }
-                return (core, true);
+    if let Some(ts) = spec.get("type").and_then(Value::as_array)
+        && ts.len() == 2
+    {
+        let non_null: Vec<&Value> = ts.iter().filter(|t| t.as_str() != Some("null")).collect();
+        if let [kind] = non_null.as_slice() {
+            let mut core = spec.clone();
+            if let Value::Object(m) = &mut core {
+                m.insert("type".into(), (*kind).clone());
             }
+            return (core, true);
         }
     }
-    if let Some(branches) = spec.get("anyOf").and_then(Value::as_array) {
-        if let [first, second] = branches.as_slice() {
-            if is_null_branch(first) {
-                return (second.clone(), true);
-            }
-            if is_null_branch(second) {
-                return (first.clone(), true);
-            }
+    if let Some(branches) = spec.get("anyOf").and_then(Value::as_array)
+        && let [first, second] = branches.as_slice()
+    {
+        if is_null_branch(first) {
+            return (second.clone(), true);
+        }
+        if is_null_branch(second) {
+            return (first.clone(), true);
         }
     }
     (spec.clone(), false)
@@ -565,10 +566,10 @@ fn ref_of(spec: &Value) -> Option<String> {
     if let Some(r) = spec.get("$ref").and_then(Value::as_str) {
         return r.strip_prefix("#/definitions/").map(str::to_string);
     }
-    if let Some(all) = spec.get("allOf").and_then(Value::as_array) {
-        if let [one] = all.as_slice() {
-            return ref_of(one);
-        }
+    if let Some(all) = spec.get("allOf").and_then(Value::as_array)
+        && let [one] = all.as_slice()
+    {
+        return ref_of(one);
     }
     None
 }

@@ -187,10 +187,12 @@ pub fn parse_fork_turns(
 }
 
 macro_rules! native_tool {
-    ($tool:ident, $name:literal, $input:ty, $kind:expr, $read_only:literal, $description:literal, $handler:ident) => {
+    ($tool:ident, $name:literal, $input:ty, $kind:expr, $read_only:literal, $description:literal, $handler:ident, { $($contract:tt)* }) => {
         #[derive(Debug, Default)]
         pub struct $tool;
         impl ToolMetadata for $tool {
+            crate::tool_contract! { $($contract)* }
+
             fn kind(&self) -> ToolKind {
                 $kind
             }
@@ -267,7 +269,16 @@ native_tool!(
     ToolKind::TeamCoordination,
     false,
     "Start a named background agent. task_name uses lowercase letters, digits, and underscores. fork_turns defaults to all; use none for fresh context or a positive integer string for recent turns. Same-model forks retain compatible history; cross-model forks use a plaintext digest. The host's depth and permission limits still apply. Reuse an existing task with followup_task.",
-    spawn
+    spawn,
+    {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: TaskControl,
+        replay_policy: Never,
+        turn_scope: OtherAgent,
+        concurrency: WriteExclusive,
+        surface_policy: TeamCoordination,
+    }
 );
 native_tool!(
     SendMessageTool,
@@ -276,7 +287,16 @@ native_tool!(
     ToolKind::TeamCoordination,
     false,
     "Deliver a message promptly to an agent by canonical task path, relative task name, or ID. Does not start a turn when the recipient is idle. Use followup_task to assign work.",
-    send
+    send,
+    {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: AgentMessage,
+        replay_policy: Never,
+        turn_scope: OtherAgent,
+        concurrency: WriteExclusive,
+        surface_policy: TeamCoordination,
+    }
 );
 native_tool!(
     FollowupTaskTool,
@@ -285,7 +305,16 @@ native_tool!(
     ToolKind::TeamCoordination,
     false,
     "Send work to a non-root agent. Starts a turn when idle and delivers promptly when running. Reuses a completed named agent with its own model, role, working directory, and history.",
-    followup
+    followup,
+    {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: TaskControl,
+        replay_policy: Never,
+        turn_scope: OtherAgent,
+        concurrency: WriteExclusive,
+        surface_policy: TeamCoordination,
+    }
 );
 native_tool!(
     ListAgentsTool,
@@ -294,7 +323,16 @@ native_tool!(
     ToolKind::TeamCoordination,
     false,
     "List this team's named agents and lifecycle status without exposing transcripts. Optionally filter by a canonical task-path prefix without a trailing slash.",
-    list
+    list,
+    {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Read,
+        replay_policy: Never,
+        turn_scope: OtherAgent,
+        concurrency: ReadShared,
+        surface_policy: TeamCoordination,
+    }
 );
 native_tool!(
     WaitAgentTool,
@@ -303,7 +341,16 @@ native_tool!(
     ToolKind::TeamCoordination,
     false,
     "Wait for agent messages or final-status activity. Returns an activity summary, not message contents. Ends early for steered user input. timeout_ms defaults to 30000, maximum 600000; 0 polls.",
-    wait
+    wait,
+    {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: AgentMessage,
+        replay_policy: Never,
+        turn_scope: OtherAgent,
+        concurrency: WriteExclusive,
+        surface_policy: TeamCoordination,
+    }
 );
 native_tool!(
     InterruptAgentTool,
@@ -312,7 +359,16 @@ native_tool!(
     ToolKind::TeamCoordination,
     false,
     "Interrupt an agent's current turn without deleting its history or task identity. The agent remains reusable with followup_task. Cannot target the root or yourself.",
-    interrupt
+    interrupt,
+    {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: TaskControl,
+        replay_policy: Never,
+        turn_scope: OtherAgent,
+        concurrency: WriteExclusive,
+        surface_policy: TeamCoordination,
+    }
 );
 
 async fn spawn(mut ctx: ToolCallContext, input: SpawnAgentInput) -> Result<ToolOutput, ToolError> {

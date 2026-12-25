@@ -133,6 +133,16 @@ fn parse_results(stdout: &[u8], limit: usize) -> Vec<String> {
 // ─── Tests ──────────────────────────────────────────────────────────
 
 impl crate::types::tool_metadata::ToolMetadata for CodexGrepFilesTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Read,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: ReadShared,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::Search
     }

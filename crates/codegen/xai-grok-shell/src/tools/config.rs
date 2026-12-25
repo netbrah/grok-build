@@ -211,6 +211,7 @@ impl ShellToolsetConfig {
             top_p: None,
             api_backend: Default::default(),
             auth_scheme: Default::default(),
+            route: None,
             uses_session_token: false,
             request_compression: Default::default(),
             extra_headers: indexmap::IndexMap::new(),

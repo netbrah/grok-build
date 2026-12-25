@@ -87,9 +87,7 @@ pub(crate) fn fallback_model_id(cfg: &config::Config, preferred: Option<&str>) -
 
 impl CatalogSource {
     pub(crate) fn for_config(cfg: &config::Config) -> Self {
-        if cfg.grok_com_config.auth_provider_command.is_some()
-            && cfg.endpoints.has_custom_endpoint()
-        {
+        if cfg.grok_com_config.has_external_provider() && cfg.endpoints.has_custom_endpoint() {
             CatalogSource::ModelsEndpoint
         } else {
             CatalogSource::Standard

@@ -22,6 +22,7 @@ pub mod attribution;
 
 pub mod bridge;
 pub mod computer;
+pub mod contract;
 pub mod gitignore;
 pub mod implementations;
 pub mod mcp_elicitation;

@@ -179,6 +179,8 @@ pub struct PermissionRequest {
     pub subagent_type: Option<String>,
     pub subagent_description: Option<String>,
     pub hook_ask: Option<HookAsk>,
+    /// The registered contract requires a positive user decision even in bypass modes.
+    pub require_prompt: bool,
     /// Optional per-request capability ceiling (used by subagent handles sharing a parent
     /// `PermissionManager` so parent yolo/auto/edit-allow never widen child authority).
     pub capability_ceiling: Option<PermissionCapabilities>,
@@ -194,6 +196,7 @@ impl PermissionRequest {
             subagent_type: None,
             subagent_description: None,
             hook_ask: None,
+            require_prompt: false,
             capability_ceiling: None,
         }
     }

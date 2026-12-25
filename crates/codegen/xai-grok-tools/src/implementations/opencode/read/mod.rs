@@ -97,6 +97,16 @@ impl From<ReadInput> for ToolInput {
 pub struct ReadTool;
 
 impl crate::types::tool_metadata::ToolMetadata for ReadTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Read,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: ReadShared,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::Read
     }

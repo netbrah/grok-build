@@ -261,6 +261,16 @@ fn log_background_spawn_after_start(
 }
 
 impl crate::types::tool_metadata::ToolMetadata for TaskTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: TaskControl,
+        replay_policy: Never,
+        turn_scope: OtherAgent,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::Task
     }

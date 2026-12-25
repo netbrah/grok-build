@@ -408,7 +408,7 @@ async fn dispatch_body() {
         }
     }
 
-    let a = actor_with_mcp(
+    let mut a = actor_with_mcp(
         vec![stdio("wedged", "true"), stdio("flaky", "true")],
         false,
         vec!["wedged".to_string(), "flaky".to_string()],
@@ -432,6 +432,7 @@ async fn dispatch_body() {
         .insert("ready".to_string(), ready_client);
     let bridge = a.agent.borrow().tool_bridge().clone();
     register_stub(&bridge, "ready__echo").await;
+    approve_permission_prompts(&mut a);
 
     let (prepared, took) = timed(prepare(&a, "call-ready", "ready__echo")).await;
     assert!(
@@ -733,6 +734,16 @@ struct NativeWaitTool {
 }
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for NativeWaitTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         xai_grok_tools::types::tool::ToolKind::Other
     }

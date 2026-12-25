@@ -781,6 +781,16 @@ fn format_epoch_ms_as_rfc3339(epoch_ms: u64) -> String {
 }
 
 impl crate::types::tool_metadata::ToolMetadata for TaskOutputTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Read,
+        replay_policy: Never,
+        turn_scope: OtherAgent,
+        concurrency: ReadShared,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::BackgroundTaskAction
     }

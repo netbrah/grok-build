@@ -56,7 +56,7 @@ pub fn parse_token_output(output: &std::process::Output) -> anyhow::Result<Parse
     // This way an error object like `{"error":"expired"}` can never be mistaken for a bearer
     if stdout.starts_with('{') {
         let parsed: ExternalAuthOutput = serde_json::from_str(stdout)
-            .map_err(|e| anyhow::anyhow!("produced JSON that is not a token payload: {e}"))?;
+            .map_err(|_| anyhow::anyhow!("produced JSON that is not a token payload"))?;
         let access_token = parsed.access_token.trim().to_owned();
         if access_token.is_empty() {
             anyhow::bail!("produced JSON with an empty access_token");
@@ -65,7 +65,6 @@ pub fn parse_token_output(output: &std::process::Output) -> anyhow::Result<Parse
         tracing::debug!(
             has_refresh_token = parsed.refresh_token.is_some(),
             expires_in = ?parsed.expires_in,
-            issuer = ?parsed.issuer,
             "auth: parsed external provider output as JSON"
         );
         return Ok(ParsedTokenOutput {

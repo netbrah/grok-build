@@ -18,19 +18,14 @@ use crate::retry::{DEFAULT_MAX_RETRIES, RATE_LIMIT_RETRY_THRESHOLD};
 
 pub use xai_grok_sampling_types::AuthScheme;
 
-/// Set by the shell: `Zstd` only toward the cli-chat-proxy that advertised it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum RequestCompression {
-    #[default]
-    None,
-    Zstd,
-}
+pub use xai_grok_shell_base::provider::RequestCompression;
 
 /// All knobs that control a single sampling request.
 /// Auth is selected separately via `auth_scheme`, while `api_backend` controls only the request/response protocol shape.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SamplerConfig {
+    #[serde(skip)]
+    pub route: Option<std::sync::Arc<xai_grok_shell_base::provider::ModelBinding>>,
     pub api_key: Option<String>,
     pub base_url: String,
     /// Resolved local directory for this model's mTLS client identity.
@@ -82,7 +77,7 @@ pub struct SamplerConfig {
     /// request patches (Codex instruction roles, max/ultra wire mapping, multi-agent v2).
     /// `None` means xAI-default behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_family: Option<String>,
+    pub model_family: Option<xai_grok_sampling_types::ModelFamily>,
 
     /// True when the target backend enforces the strict OpenAI/Azure
     /// Responses input schema: replayed `reasoning` items whose `content`
@@ -258,6 +253,7 @@ impl Default for SamplerConfig {
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
+            route: None,
             uses_session_token: false,
         }
     }
@@ -265,6 +261,11 @@ impl Default for SamplerConfig {
 
 /// Cheap sync read of the current bearer for [`SamplerConfig::bearer_resolver`].
 pub trait BearerResolver: Send + Sync + std::fmt::Debug {
+    /// Live account credentials require an independently verified HTTPS origin.
+    fn is_session_token(&self) -> bool {
+        false
+    }
+
     fn current_bearer(&self) -> Option<String>;
 
     /// Awaited by the client right before it stamps a request; [`Self::current_bearer`] is read afterwards.

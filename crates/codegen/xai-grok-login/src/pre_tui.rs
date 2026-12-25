@@ -39,7 +39,7 @@ pub async fn maybe_run_pre_tui_external_login(
     force_login: bool,
     stdin_is_tty: bool,
 ) -> anyhow::Result<PreTuiLoginOutcome> {
-    let Some(cmd) = grok_com_config.auth_provider_command.as_deref() else {
+    let Some(cmd) = grok_com_config.auth_provider_command.as_ref() else {
         return Ok(PreTuiLoginOutcome::Skipped);
     };
     if !should_attempt_pre_tui_external_login(true, stdin_is_tty) {
@@ -66,7 +66,7 @@ pub async fn maybe_run_pre_tui_external_login(
 /// The `AuthManager` is injected so tests can use a temp grok-home instead of the process-cached [`grok_home::grok_home`].
 pub async fn run_pre_tui_external_login_with(
     auth_manager: &Arc<AuthManager>,
-    command: &str,
+    command: &crate::LoginCommand,
     force_login: bool,
 ) -> anyhow::Result<PreTuiLoginOutcome> {
     let over_stale_credential = force_login || auth_manager.is_expired();
@@ -92,7 +92,7 @@ mod tests {
     fn isolated_manager(cmd: Option<&str>) -> (tempfile::TempDir, Arc<AuthManager>) {
         let dir = tempfile::tempdir().unwrap();
         let cfg = GrokComConfig {
-            auth_provider_command: cmd.map(str::to_owned),
+            auth_provider_command: cmd.map(crate::LoginCommand::for_test),
             ..GrokComConfig::default()
         };
         let mgr =
@@ -114,7 +114,7 @@ mod tests {
         assert!(matches!(skipped, Ok(PreTuiLoginOutcome::Skipped)));
 
         let cfg = GrokComConfig {
-            auth_provider_command: Some("printf '%s' token".into()),
+            auth_provider_command: Some(crate::LoginCommand::for_test("printf '%s' token")),
             ..GrokComConfig::default()
         };
         let skipped = maybe_run_pre_tui_external_login(&cfg, dead_proxy_url(), false, false).await;
@@ -131,9 +131,13 @@ mod tests {
         });
         assert!(mgr.current().is_some());
 
-        let signed_in = run_pre_tui_external_login_with(&mgr, "printf '%s' new-token", true)
-            .await
-            .expect("force-login must re-run the provider");
+        let signed_in = run_pre_tui_external_login_with(
+            &mgr,
+            &crate::LoginCommand::for_test("printf '%s' new-token"),
+            true,
+        )
+        .await
+        .expect("force-login must re-run the provider");
         match signed_in {
             PreTuiLoginOutcome::SignedIn(auth) => assert_eq!(auth.key, "new-token"),
             PreTuiLoginOutcome::Skipped => panic!("force-login must not skip"),
@@ -143,9 +147,13 @@ mod tests {
     #[tokio::test]
     async fn provider_echo_token_signs_in() {
         let (_dir, mgr) = isolated_manager(Some("printf '%s' xai-ext-token"));
-        let outcome = run_pre_tui_external_login_with(&mgr, "printf '%s' xai-ext-token", false)
-            .await
-            .expect("provider must mint");
+        let outcome = run_pre_tui_external_login_with(
+            &mgr,
+            &crate::LoginCommand::for_test("printf '%s' xai-ext-token"),
+            false,
+        )
+        .await
+        .expect("provider must mint");
         match outcome {
             PreTuiLoginOutcome::SignedIn(auth) => {
                 assert_eq!(auth.key, "xai-ext-token");
@@ -158,9 +166,10 @@ mod tests {
     #[tokio::test]
     async fn provider_failure_is_err_without_browser_fallthrough() {
         let (_dir, mgr) = isolated_manager(Some("false"));
-        let err = run_pre_tui_external_login_with(&mgr, "false", false)
-            .await
-            .expect_err("non-zero provider must fail closed");
+        let err =
+            run_pre_tui_external_login_with(&mgr, &crate::LoginCommand::for_test("false"), false)
+                .await
+                .expect_err("non-zero provider must fail closed");
         let msg = format!("{err:#}");
         assert!(
             !msg.contains("Signing in with browser"),
@@ -173,9 +182,10 @@ mod tests {
     async fn large_inherited_stderr_does_not_deadlock() {
         let cmd = r#"sh -c 'i=0; while [ $i -lt 2000 ]; do printf "%s" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" >&2; i=$((i+1)); done; printf token'"#;
         let (_dir, mgr) = isolated_manager(Some(cmd));
-        let outcome = run_pre_tui_external_login_with(&mgr, cmd, false)
-            .await
-            .expect("inherited stderr must not deadlock the provider");
+        let outcome =
+            run_pre_tui_external_login_with(&mgr, &crate::LoginCommand::for_test(cmd), false)
+                .await
+                .expect("inherited stderr must not deadlock the provider");
         match outcome {
             PreTuiLoginOutcome::SignedIn(auth) => assert_eq!(auth.key, "token"),
             PreTuiLoginOutcome::Skipped => panic!("provider must run"),

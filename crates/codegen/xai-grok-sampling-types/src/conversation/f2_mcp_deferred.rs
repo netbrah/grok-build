@@ -128,11 +128,11 @@ fn gpt_oss_slug_hydrates_to_the_codex_family() {
         crate::CatalogFamily::OpenAi
     ));
     assert_eq!(
-        ResponsesReplayDialect::for_model_family(Some("codex")),
+        ResponsesReplayDialect::for_model_family(Some(crate::ModelFamily::Codex)),
         ResponsesReplayDialect::Codex
     );
     assert_eq!(
-        ResponsesReplayDialect::for_model_family(Some("STRICT")),
+        ResponsesReplayDialect::for_model_family(Some("STRICT".into())),
         ResponsesReplayDialect::Other
     );
     assert_eq!(

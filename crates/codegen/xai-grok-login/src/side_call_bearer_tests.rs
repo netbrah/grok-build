@@ -235,9 +235,9 @@ fn an_expired_xai_login_is_missing_in_the_sync_path() {
     assert_eq!(Err(SideCallBearerError::Missing), mgr.side_call_bearer());
 }
 
-fn image_client(base_url: &str, mgr: &Arc<AuthManager>) -> ImageGenClient {
+fn image_client(base_url: &str, mgr: &Arc<AuthManager>, key: Option<&str>) -> ImageGenClient {
     let config = ImageGenConfig::Enabled {
-        api_key: None,
+        api_key: key.map(str::to_owned),
         base_url: base_url.to_owned(),
         extra_headers: indexmap::IndexMap::new(),
         image_gen_enabled: true,
@@ -256,7 +256,7 @@ fn image_response() -> ResponseTemplate {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn imagine_request_carries_only_an_xai_bearer() {
+async fn imagine_never_sends_an_account_bearer_to_loopback() {
     let _guards = static_key_guards();
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start().await;
@@ -268,7 +268,7 @@ async fn imagine_request_carries_only_an_xai_bearer() {
             Some(FOREIGN_ISSUER),
         )),
     );
-    let client = image_client(&server.uri(), &mgr);
+    let client = image_client(&server.uri(), &mgr, None);
 
     let error = client
         .generate("a cat", "auto")
@@ -287,34 +287,26 @@ async fn imagine_request_carries_only_an_xai_bearer() {
         "no HTTP request may leave on a foreign session"
     );
 
-    Mock::given(method("POST"))
-        .and(path("/images/generations"))
-        .and(header("authorization", "Bearer xai-plain-key"))
-        .respond_with(image_response())
-        .expect(1)
-        .mount(&server)
-        .await;
     mgr.hot_swap(api_key("xai-plain-key"));
-    assert_eq!(
-        b"jpeg-bytes".to_vec(),
-        client.generate("a cat", "auto").await.unwrap()
-    );
-    server.reset().await;
-
-    Mock::given(method("POST"))
-        .and(path("/images/generations"))
-        .and(header("authorization", "Bearer xai-session"))
-        .respond_with(image_response())
-        .expect(1)
-        .mount(&server)
-        .await;
+    assert!(client.generate("a cat", "auto").await.is_err());
     mgr.hot_swap(session(
         "xai-session",
         AuthMode::Oidc,
         Some(XAI_OAUTH2_ISSUER),
     ));
+    assert!(client.generate("a cat", "auto").await.is_err());
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    Mock::given(method("POST"))
+        .and(path("/images/generations"))
+        .and(header("authorization", "Bearer endpoint-owned"))
+        .respond_with(image_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    let byok = image_client(&server.uri(), &mgr, Some("endpoint-owned"));
     assert_eq!(
         b"jpeg-bytes".to_vec(),
-        client.generate("a cat", "auto").await.unwrap()
+        byok.generate("a cat", "auto").await.unwrap()
     );
 }

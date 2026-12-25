@@ -3618,7 +3618,10 @@ impl SessionActor {
             if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
             && let Err(block) = xai_grok_sampling_types::conversation::local_tool_search_guard::local_tool_search_guard_with_live_pending(
                 &request,
-                crate::util::is_xai_api_url(&binding.config.base_url),
+                binding.credentials.route.as_ref().is_none_or(|route| {
+                    !route.provider.quirks.accepts_client_tool_search
+                        || route.wire_capabilities.tool_search != xai_grok_sampling_types::ToolSearchMode::Client
+                }),
                 &self.live_pending_server_search_ids().await,
             ) {
                 return Err(crate::sampling::error::local_error(

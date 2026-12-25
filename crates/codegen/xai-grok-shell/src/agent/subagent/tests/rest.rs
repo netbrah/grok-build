@@ -2349,12 +2349,12 @@ async fn subagent_inherits_live_grok_route_metadata_over_codex_spawn_baseline() 
     use xai_grok_agent::config::ModelOverride;
 
     let mut sol = test_model_entry("gpt-5.6-sol");
-    sol.info.model_family = Some("codex".to_string());
+    sol.info.model_family = Some("codex".into());
     sol.info.api_backend = crate::sampling::ApiBackend::Responses;
     sol.info.base_url = "https://sol-parent.test/v1".to_string();
 
     let mut grok = test_model_entry("grok-4.6");
-    grok.info.model_family = Some("xai".to_string());
+    grok.info.model_family = Some("xai".into());
     grok.info.api_backend = crate::sampling::ApiBackend::Responses;
     grok.info.base_url = "https://grok-child.test/v1".to_string();
 
@@ -2370,7 +2370,7 @@ async fn subagent_inherits_live_grok_route_metadata_over_codex_spawn_baseline() 
     ctx.sampling_config.model = "gpt-5.6-sol".to_string();
     ctx.sampling_config.base_url = "https://sol-parent.test/v1".to_string();
     ctx.sampling_config.api_backend = crate::sampling::ApiBackend::Responses;
-    ctx.sampling_config.model_family = Some("codex".to_string());
+    ctx.sampling_config.model_family = Some("codex".into());
     ctx.sampling_config.api_key = Some("fake-sol-parent-key".to_string());
 
     let chat = ctx.parent_chat_state.as_ref().expect("live parent chat state");
@@ -2383,6 +2383,7 @@ async fn subagent_inherits_live_grok_route_metadata_over_codex_spawn_baseline() 
         ..test_sampling_config("grok-4.6")
     });
     chat.update_credentials(xai_chat_state::Credentials {
+        route: None,
         api_key: Some("fake-grok-child-env-key".to_string()),
         auth_type: xai_chat_state::AuthType::ApiKey,
         alpha_test_key: None,
@@ -2401,7 +2402,7 @@ async fn subagent_inherits_live_grok_route_metadata_over_codex_spawn_baseline() 
     assert_eq!(child.api_backend, crate::sampling::ApiBackend::Responses);
     assert_eq!(child.base_url, "https://grok-child.test/v1");
     assert_eq!(child.api_key.as_deref(), Some("fake-grok-child-env-key"));
-    assert_eq!(child.model_family.as_deref(), Some("xai"));
+    assert_eq!(child.model_family.map(xai_grok_sampling_types::ModelFamily::as_str), Some("xai"));
 }
 #[tokio::test]
 async fn read_parent_sampling_config_fallback_uses_session_model_id() {
@@ -2506,6 +2507,7 @@ async fn read_parent_sampling_config_live_never_strips_a_fallback_key() {
     ctx.auth = None;
     let chat = spawn_test_parent_chat_state("grok-4.5");
     chat.update_credentials(xai_chat_state::Credentials {
+        route: None,
         api_key: Some("xai-env-fallback".to_string()),
         auth_type: xai_chat_state::AuthType::SessionToken,
         alpha_test_key: None,
@@ -2856,12 +2858,12 @@ async fn cross_family_grok_child_uses_one_coherent_route_under_codex_parent() {
     ctx.sampling_config.model = "gpt-5.6-sol".to_string();
     ctx.sampling_config.base_url = "https://sol-parent.test/v1".to_string();
     ctx.sampling_config.api_backend = crate::sampling::ApiBackend::Responses;
-    ctx.sampling_config.model_family = Some("codex".to_string());
+    ctx.sampling_config.model_family = Some("codex".into());
     ctx.sampling_config.api_key = Some("fake-sol-parent-key".to_string());
     ctx.model_id = acp::ModelId::new("gpt-5.6-sol");
 
     let mut grok = test_model_entry("grok-4.6");
-    grok.info.model_family = Some("xai".to_string());
+    grok.info.model_family = Some("xai".into());
     grok.info.api_backend = crate::sampling::ApiBackend::Responses;
     grok.info.base_url = "https://grok-child.test/v1".to_string();
     grok.api_key = Some("fake-grok-child-key".to_string());
@@ -2881,7 +2883,7 @@ async fn cross_family_grok_child_uses_one_coherent_route_under_codex_parent() {
     assert_eq!(child.api_backend, crate::sampling::ApiBackend::Responses);
     assert_eq!(child.base_url, "https://grok-child.test/v1");
     assert_eq!(child.api_key.as_deref(), Some("fake-grok-child-key"));
-    assert_eq!(child.model_family.as_deref(), Some("xai"));
+    assert_eq!(child.model_family.map(xai_grok_sampling_types::ModelFamily::as_str), Some("xai"));
 }
 /// An explicit `AgentDefinition.model = Override(id)` pin routes the subagent to that model even when the parent runs a light model.
 #[tokio::test]

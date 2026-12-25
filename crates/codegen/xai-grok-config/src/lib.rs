@@ -14,6 +14,7 @@
 
 #![deny(clippy::indexing_slicing)]
 
+mod auth_commands;
 pub mod cache_file;
 pub mod campaigns;
 mod claude_import;
@@ -43,6 +44,7 @@ mod remote_announcement;
 mod remote_fetch;
 mod remote_settings;
 mod resolved;
+mod route;
 pub mod sandbox_mode;
 pub mod shell;
 pub mod signed_policy;
@@ -51,6 +53,7 @@ pub mod version_overrides;
 
 // Only the campaign items other crates need are re-exported at the root
 // The rest stays reachable via the `pub mod` paths, keeping the root API narrow
+pub use auth_commands::{LoadedConfig, VerifiedLoginCommand, VerifiedModelCommand};
 pub use campaigns::{
     CampaignEntry, CampaignOverrides, filter_active_campaigns, ids_touching_paths,
 };
@@ -61,6 +64,7 @@ pub use global_hook_sources::{
     path_has_symlink_component, resolve_global_hook_sources, resolve_trust_boundary_sources,
     unique_ancestors_rootward,
 };
+pub use route::*;
 
 pub use claude_import::{ClaudeImport, is_claude_import_marked, user_config_file};
 pub use config_layers::{

@@ -2100,31 +2100,27 @@ impl MvpAgent {
             model,
             session.as_ref().map(|a| a.key.as_str()),
         );
-        if prefers_oidc && !model.has_own_credentials()
+        if (prefers_oidc || (!has_session_key && is_session_based_auth))
+            && !model.has_own_credentials()
+            && model.env_key.as_ref().is_none_or(|keys| keys.is_empty())
             && credentials.auth_type == xai_chat_state::AuthType::ApiKey
         {
+            // A cold login can install a resolver later. Drop any ambient key
+            // and select the session URL before considering that resolver.
             credentials.api_key = None;
-            credentials.auth_type = xai_chat_state::AuthType::SessionToken;
+            let base = &model.info.base_url;
+            let route = model.info.bind(base, xai_grok_shell_base::provider::AuthMethod::SessionToken);
+            if route.provider.allows_session(base) {
+                credentials.base_url.clone_from(base);
+                credentials.route = Some(route);
+                credentials.auth_type = xai_chat_state::AuthType::SessionToken;
+            }
         }
         crate::agent::config::enforce_disable_api_key_auth(
             &mut credentials,
             self.cfg.borrow().grok_com_config.api_key_auth_disabled(),
             session.as_ref().map(|a| a.key.as_str()),
         );
-        if !has_session_key && credentials.auth_type == xai_chat_state::AuthType::ApiKey
-            && !model.has_own_credentials() && is_session_based_auth
-        {
-            tracing::info!(
-                model = model.info().model.as_str(),
-                "auth: overriding auth_type to SessionToken (session-based auth method)",
-            );
-            xai_grok_telemetry::unified_log::info(
-                "auth auth_type override to SessionToken",
-                None,
-                Some(serde_json::json!({ "model": model.info().model.as_str() })),
-            );
-            credentials.auth_type = xai_chat_state::AuthType::SessionToken;
-        }
         if should_warn_missing_session(MissingSessionCtx {
             has_session_key,
             has_own_credentials: model.has_own_credentials(),
@@ -2291,7 +2287,7 @@ impl MvpAgent {
         crate::agent::proxy_headers::inject_proxy_headers(
             &mut cfg.extra_headers,
             cfg.client_version.as_deref(),
-            alpha_test_key.as_deref(),
+            &cfg.route.as_ref()?.provider,
             &cfg.base_url,
         );
         Some(cfg)
@@ -2330,7 +2326,7 @@ impl MvpAgent {
         crate::agent::proxy_headers::inject_proxy_headers(
             &mut cfg.extra_headers,
             cfg.client_version.as_deref(),
-            alpha_test_key.as_deref(),
+            &cfg.route.as_ref()?.provider,
             &cfg.base_url,
         );
         Some(cfg)
@@ -4830,6 +4826,7 @@ impl MvpAgent {
             let _timer = crate::instrumentation_timer!("session.spawn_actor_call");
             let session_key = self.auth_manager.current_or_expired().map(|a| a.key);
             let credentials = xai_chat_state::Credentials {
+                route: sampling_config.route.clone(),
                 api_key: sampling_config.api_key.clone(),
                 auth_type: crate::agent::config::resolve_chat_state_auth_type(
                     sampling_config.model.as_str(),

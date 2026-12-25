@@ -182,7 +182,8 @@ async fn build_embedding_provider(
             config,
             base_url.to_owned(),
             client,
-        );
+        )
+        .map(|provider| provider.with_session_auth(creds.needs_token_auth_header()));
     }
 
     let per_call_key = if credentials_approved && let Some(p) = credentials.api_key_provider() {
@@ -190,8 +191,10 @@ async fn build_embedding_provider(
     } else {
         None
     };
+    let session = per_call_key.is_some();
     let api_key = per_call_key.or_else(|| static_api_key.map(|s| s.to_owned()))?;
     super::embedding::ApiEmbeddingProvider::from_session(config, base_url.to_owned(), api_key)
+        .map(|provider| provider.with_session_auth(session))
 }
 
 /// `MemoryBackend` implementation backed by hybrid search (FTS5 + vector KNN).

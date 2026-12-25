@@ -14,6 +14,16 @@ fn kill_terminal_command_requires_expr() -> Expr<ToolRequirement> {
 pub struct KillTerminalCommandTool;
 
 impl crate::types::tool_metadata::ToolMetadata for KillTerminalCommandTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Process,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::KillTaskAction
     }

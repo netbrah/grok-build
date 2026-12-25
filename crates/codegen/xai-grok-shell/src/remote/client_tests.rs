@@ -328,7 +328,12 @@ fn parse_reads_model_family() {
     let result =
         parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
             .unwrap();
-    assert_eq!(result.model_family.as_deref(), Some("xai"));
+    assert_eq!(
+        result
+            .model_family
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
+        Some("xai")
+    );
     let value = serde_json::json!({
         "model": "acme-1",
         "contextWindow": 400_000,
@@ -337,7 +342,12 @@ fn parse_reads_model_family() {
     let result =
         parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
             .unwrap();
-    assert_eq!(result.model_family.as_deref(), Some("acme"));
+    assert_eq!(
+        result
+            .model_family
+            .map(xai_grok_sampling_types::ModelFamily::as_str),
+        Some("acme")
+    );
     let value = serde_json::json!({"model": "x", "context_window": 256_000});
     let result =
         parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
@@ -1309,6 +1319,7 @@ fn q36i_baked_search_observations_preserve_none_false_true() {
         assert_eq!(
             baked,
             BakedCapRow {
+                tool_search: None,
                 supports_search_tool: observed,
                 context_window: None,
                 max_completion_tokens: None,

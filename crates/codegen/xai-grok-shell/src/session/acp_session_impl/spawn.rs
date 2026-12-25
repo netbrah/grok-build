@@ -154,7 +154,7 @@ pub(crate) fn chat_state_sampling_config(
         mcp_toolset_server: sampling_config.mcp_toolset_server.clone(),
         responses_dialect: Some(
             xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
-                sampling_config.model_family.as_deref(),
+                sampling_config.model_family,
             ),
         ),
     }
@@ -725,7 +725,20 @@ pub(crate) async fn spawn_session_actor(
     };
     drop(web_search_config_step);
     let embed_base_url = sampling_config.base_url.clone();
-    let embed_api_key = sampling_config.api_key.clone();
+    let embed_enabled = sampling_config.route.as_ref().is_some_and(|r| {
+        r.wire_capabilities.embeddings == xai_grok_sampling_types::Embeddings::OpenAiCompatible
+            && r.provider.matches_endpoint(&embed_base_url)
+    });
+    let embed_session = embed_enabled
+        && sampling_config.uses_session_token
+        && sampling_config
+            .route
+            .as_ref()
+            .is_some_and(|r| r.provider.allows_session(&embed_base_url));
+    let embed_api_key = sampling_config
+        .api_key
+        .clone()
+        .filter(|_| embed_enabled && !sampling_config.uses_session_token);
     let session_pruning_config: crate::config::PruningConfig = memory_config.as_ref().map_or_else(
         || crate::config::PruningConfig {
             enabled: false,
@@ -1159,12 +1172,15 @@ pub(crate) async fn spawn_session_actor(
         };
         let embed_credentials = xai_grok_login::credential_provider::embedding_session_credentials(
             &embed_base_url,
-            auth_manager.as_ref(),
-            api_key_provider.clone(),
+            auth_manager.as_ref().filter(|_| embed_session),
+            api_key_provider.clone().filter(|_| embed_session),
         );
         let params = crate::session::memory::MemoryBackendParams {
             session_id: session_info.id.to_string(),
-            embed_config: memory_config.as_ref().map(|mc| mc.embedding.clone()),
+            embed_config: memory_config
+                .as_ref()
+                .filter(|_| embed_enabled)
+                .map(|mc| mc.embedding.clone()),
             embed_base_url: embed_base_url.clone(),
             embed_api_key: embed_api_key.clone(),
             search_config: memory_config
@@ -1922,9 +1938,9 @@ pub(crate) async fn spawn_session_actor(
         xai_computer_hub_sdk::ObservabilityBridge::new(None, sid)
     };
     let config_load = spawn_step!("config_load");
-    let mut effective_config = crate::config::load_effective_config()
+    let mut effective_config = crate::config::LoadedConfig::load()
         .ok()
-        .and_then(|raw| crate::agent::config::Config::new_from_toml_cfg(&raw).ok())
+        .and_then(|raw| crate::agent::config::Config::from_loaded_config(&raw).ok())
         .unwrap_or_default();
     effective_config.remote_settings = remote_settings.clone();
     let goal_classifier_max_runs = effective_config.resolve_goal_classifier_max_runs().value;
@@ -2411,8 +2427,7 @@ pub(crate) async fn spawn_session_actor(
             .map(|mc| mc.embedding.clone())
             .unwrap_or_default();
         let embed_dims = embed_config.dimensions;
-        let sampling_base_url = embed_base_url.clone();
-        let sampling_api_key = embed_api_key.clone();
+        let embedding_params = session.memory.backend_params.clone();
         let session_id_for_reindex = session_info.id.to_string();
         let chunks_added_counter = session.memory.chunks_added.clone();
         let reindex_handle = tokio::task::spawn_local(async move {
@@ -2439,18 +2454,10 @@ pub(crate) async fn spawn_session_actor(
                     files = files.len(),
                     "MEMORY_REINDEX: background reindex complete"
                 );
-                let embedded_count = if let Some(api_key) = sampling_api_key {
-                    if let Some(provider) =
-                        crate::session::memory::embedding::ApiEmbeddingProvider::from_session(
-                            &embed_config,
-                            sampling_base_url,
-                            api_key,
-                        )
-                    {
-                        crate::session::memory::embed_missing_chunks(&index, &provider).await
-                    } else {
-                        0
-                    }
+                let embedded_count = if let Some(params) = embedding_params
+                    && let Some(provider) = params.make_embedding_provider().await
+                {
+                    crate::session::memory::embed_missing_chunks(&index, &provider).await
                 } else {
                     0
                 };

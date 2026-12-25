@@ -821,9 +821,9 @@ pub async fn run_single_turn(
         );
     }
     let t_spawn = Instant::now();
-    let raw_config = xai_grok_shell::config::load_effective_config()
+    let raw_config = xai_grok_shell::config::LoadedConfig::load()
         .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
-    let mut agent_config = AgentConfig::new_from_toml_cfg(&raw_config)
+    let mut agent_config = AgentConfig::from_loaded_config(&raw_config)
         .map_err(|e| anyhow::anyhow!("Failed to create agent config: {e}"))?;
     if let Some(ref token) = options.reasoning_effort
         && let Some(effort) = parse_canonical_effort_token(token)

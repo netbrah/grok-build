@@ -501,3 +501,44 @@ mod tests {
         assert!(!status.success(), "sleep was killed, not exited cleanly");
     }
 }
+
+#[cfg(test)]
+mod origin_policy_tests {
+    use super::*;
+
+    #[test]
+    fn all_public_origin_checks_preserve_their_distinct_boundaries() {
+        let prod = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
+        assert!(is_prod_cli_chat_proxy_url(prod));
+        assert!(is_trusted_cli_chat_proxy_url(prod));
+        assert!(is_cli_chat_proxy_url(prod));
+        assert!(is_cli_chat_proxy_url("http://localhost:9000/v1"));
+        assert!(!is_trusted_cli_chat_proxy_url("http://localhost:9000/v1"));
+        assert!(is_xai_api_url("http://api.x.ai/v1"));
+        for bad in [
+            "bad",
+            "https://x.ai.example.org",
+            "http://api.x.ai/v1",
+            "https://127.0.0.1",
+            "https://localhost",
+        ] {
+            assert!(!is_xai_api_bearer_url(bad));
+            assert!(!is_trusted_xai_https_url(bad));
+        }
+        let base = "https://api.x.ai/v1";
+        assert!(is_xai_api_bearer_url(base));
+        assert!(is_trusted_xai_https_url(base));
+        assert!(matches_trusted_base_url(
+            "https://API.X.AI:443/v1/chat",
+            base
+        ));
+        for other in [
+            "https://api.x.ai:444/v1",
+            "https://api.x.ai/v11",
+            "http://api.x.ai/v1",
+            "https://api.x.ai.example.org/v1",
+        ] {
+            assert!(!matches_trusted_base_url(other, base));
+        }
+    }
+}

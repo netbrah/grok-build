@@ -68,9 +68,9 @@ fn daemon_tool_table() -> Vec<(&'static str, Value, Class)> {
         (
             "kill_command_or_subagent",
             json!({"task_id": "t1"}),
-            Class::Read,
+            Class::Tool,
         ),
-        ("todo_write", json!({"todos": []}), Class::Read),
+        ("todo_write", json!({"todos": []}), Class::Tool),
         (
             "get_command_or_subagent_output",
             json!({"task_ids": ["t1"]}),
@@ -99,7 +99,7 @@ fn daemon_tool_table() -> Vec<(&'static str, Value, Class)> {
             json!({"tool_name": "linear__save_issue", "tool_input": {}}),
             Class::Mcp,
         ),
-        ("update_goal", json!({"completed": true}), Class::Read),
+        ("update_goal", json!({"completed": true}), Class::Tool),
         (
             "workflow",
             json!({"source": {"type": "name", "name": "review"}}),
@@ -110,8 +110,8 @@ fn daemon_tool_table() -> Vec<(&'static str, Value, Class)> {
             json!({"title": "t", "details": "d", "type": "bug"}),
             Class::Tool,
         ),
-        ("enter_plan_mode", json!({}), Class::Read),
-        ("exit_plan_mode", json!({}), Class::Read),
+        ("enter_plan_mode", json!({}), Class::Tool),
+        ("exit_plan_mode", json!({}), Class::Tool),
         ("ask_user_question", json!({"questions": []}), Class::Read),
         ("web_search", json!({"query": "rust"}), Class::WebSearch),
         (
@@ -323,6 +323,27 @@ async fn mutations_fail_closed_without_a_transport_and_yolo_needs_the_unattended
     settle_at_cwd(&session, "run_terminal_command", "c3", &args, None)
         .await
         .expect("unattended_allowed honours yolo");
+}
+#[tokio::test]
+async fn explicit_contract_prompt_survives_unattended_mode() {
+    let handle = make_handle();
+    let session = daemon_session(&handle).await;
+    session.set_yolo_mode(true);
+    session
+        .approval
+        .set_policy(ToolApprovalPolicy::UnattendedAllowed);
+    let transport = StubTransport::new(json!({"outcome": "approve"}));
+    settle_at_cwd_with(
+        &session,
+        "use_tool",
+        "prompted",
+        &json!({"tool_name": "service__action", "tool_input": {}}),
+        Some(&transport),
+        PromptGate::Explicit,
+    )
+    .await
+    .expect("the owner approved this call");
+    assert_eq!(transport.prompts(), 1);
 }
 #[tokio::test]
 async fn a_persisted_grant_or_deny_settles_the_call_before_any_prompt() {

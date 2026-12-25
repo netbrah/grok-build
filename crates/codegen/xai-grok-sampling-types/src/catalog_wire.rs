@@ -29,7 +29,7 @@
 //! implementing the open-grok invariant: wire by model_family, never
 //! slug/URL.
 
-use crate::{ApiBackend, ReasoningEffort, ReasoningEffortOption};
+use crate::{ApiBackend, ModelFamily, ReasoningEffort, ReasoningEffortOption};
 
 /// Coarse provider family for a catalog slug. Used to pick a wire and to
 /// keep xAI-only hosted tools (`x_search`) off OpenAI Responses routes.
@@ -133,27 +133,16 @@ pub fn infer_reasoning_efforts(model_id: &str) -> Vec<ReasoningEffortOption> {
         .collect()
 }
 
-/// Map an explicit row `model_family` string to a family, case-insensitively.
-/// `None` and unmappable strings mean "no explicit evidence" — the caller
-/// falls back to slug inference.
-fn parse_explicit_family(explicit: Option<&str>) -> Option<CatalogFamily> {
-    let family = explicit?.to_ascii_lowercase();
-    match family.as_str() {
-        "xai" => Some(CatalogFamily::Xai),
-        // "codex" is the provider-family string the sampler's Responses
-        // dialect gate (`xai-grok-sampler::provider`) keys on; both spellings
-        // denote the OpenAI GPT provider family in this stack.
-        "codex" | "openai" => Some(CatalogFamily::OpenAi),
-        "anthropic" => Some(CatalogFamily::Anthropic),
-        _ => None,
+/// Only absent metadata invites inference. An explicit unknown family
+/// keeps its conservative dialect even on a familiar slug.
+pub fn resolve_family(explicit_family: Option<ModelFamily>, model_id: &str) -> CatalogFamily {
+    match explicit_family {
+        Some(ModelFamily::Xai) => CatalogFamily::Xai,
+        Some(ModelFamily::OpenAi | ModelFamily::Codex) => CatalogFamily::OpenAi,
+        Some(ModelFamily::Anthropic) => CatalogFamily::Anthropic,
+        Some(ModelFamily::Google | ModelFamily::Other) => CatalogFamily::Other,
+        None => catalog_family(model_id),
     }
-}
-
-/// Resolve the provider family for a catalog row: the row's explicit
-/// `model_family` wins when mappable; otherwise the slug-keyed fallback
-/// [`catalog_family`] decides.
-pub fn resolve_family(explicit_family: Option<&str>, model_id: &str) -> CatalogFamily {
-    parse_explicit_family(explicit_family).unwrap_or_else(|| catalog_family(model_id))
 }
 
 /// Resolve the API backend for a catalog row: an explicit `api_backend` wins
@@ -325,38 +314,38 @@ mod tests {
     fn resolve_family_explicit_wins_over_slug() {
         // Brief examples, case-insensitive mapping.
         assert_eq!(
-            resolve_family(Some("xai"), "gpt-5.6-sol"),
+            resolve_family(Some("xai".into()), "gpt-5.6-sol"),
             CatalogFamily::Xai,
             "explicit xai wins over the gpt slug"
         );
         assert_eq!(
-            resolve_family(Some("codex"), "grok-4.6"),
+            resolve_family(Some("codex".into()), "grok-4.6"),
             CatalogFamily::OpenAi,
             "codex is the OpenAI-family row string"
         );
         assert_eq!(
-            resolve_family(Some("openai"), "grok-4.6"),
+            resolve_family(Some("openai".into()), "grok-4.6"),
             CatalogFamily::OpenAi,
             "openai maps to the OpenAi family"
         );
         assert_eq!(
-            resolve_family(Some("anthropic"), "gpt-5.6-sol"),
+            resolve_family(Some("anthropic".into()), "gpt-5.6-sol"),
             CatalogFamily::Anthropic,
             "explicit anthropic wins over the gpt slug"
         );
         assert_eq!(
-            resolve_family(Some("XAI"), "gpt-5.6-sol"),
+            resolve_family(Some("XAI".into()), "gpt-5.6-sol"),
             CatalogFamily::Xai
         );
         assert_eq!(
-            resolve_family(Some("Codex"), "grok-4.6"),
+            resolve_family(Some("Codex".into()), "grok-4.6"),
             CatalogFamily::OpenAi
         );
     }
 
-    /// No explicit family — or an unmappable one — falls back to the slug.
+    /// Only an absent family falls back to the slug.
     #[test]
-    fn resolve_family_absent_or_unmappable_uses_slug() {
+    fn resolve_family_only_infers_an_absent_family() {
         assert_eq!(resolve_family(None, "grok-4.6"), CatalogFamily::Xai);
         assert_eq!(resolve_family(None, "gpt-5.6-sol"), CatalogFamily::OpenAi);
         assert_eq!(
@@ -364,12 +353,12 @@ mod tests {
             CatalogFamily::Anthropic
         );
         assert_eq!(
-            resolve_family(Some("glm"), "claude-sonnet-5"),
-            CatalogFamily::Anthropic,
-            "an unmappable explicit family defers to the slug"
+            resolve_family(Some("glm".into()), "claude-sonnet-5"),
+            CatalogFamily::Other,
+            "an unmappable explicit family rejects inference"
         );
         assert_eq!(
-            resolve_family(Some("xai"), "gemini-3.5-flash"),
+            resolve_family(Some("xai".into()), "gemini-3.5-flash"),
             CatalogFamily::Xai,
             "a mappable explicit family wins over an Other slug"
         );

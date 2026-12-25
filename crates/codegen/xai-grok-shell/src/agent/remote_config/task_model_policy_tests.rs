@@ -7,7 +7,7 @@ fn snapshot(families: &[Option<&str>]) -> TaskModelCatalogSnapshot {
             .enumerate()
             .map(|(index, family)| EligibleTaskModel {
                 id: format!("model-{index}"),
-                model_family: family.map(str::to_owned),
+                model_family: family.map(Into::into),
             })
             .collect(),
         authority: CatalogAuthority::Complete,

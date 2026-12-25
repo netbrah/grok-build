@@ -140,6 +140,16 @@ pub(crate) const BASH_CCO_STUB_STDOUT: &str = "cco-stdout";
 #[derive(Debug)]
 pub(crate) struct BashCcoStub;
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for BashCcoStub {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::Execute
     }
@@ -236,6 +246,26 @@ pub(crate) async fn drain_terminal_ok(
     }
     panic!("stream ended without terminal")
 }
+pub(crate) fn approve_fixture(
+    handle: &WorkspaceHandle,
+    session_id: &str,
+    name: &str,
+    args: &serde_json::Value,
+    ctx: &mut xai_tool_runtime::ToolCallContext,
+) {
+    let session = handle.session(session_id).unwrap();
+    let args = match session.path_virtualization() {
+        Some(v) => v.rewrite_json_inbound(args.clone()),
+        None => args.clone(),
+    };
+    let request = session
+        .toolset()
+        .inventory()
+        .validate_call(name, &args)
+        .unwrap();
+    ctx.insert(request.approve(true).unwrap());
+}
+
 #[tokio::test]
 async fn local_harness_preserves_bash_chat_completion_output() {
     use xai_tool_runtime::ToolCallContext;
@@ -243,9 +273,15 @@ async fn local_harness_preserves_bash_chat_completion_output() {
     register_bash_cco_stub(&handle);
     let harness = handle.create_local_harness("main").expect("local harness");
     let tool_id = xai_tool_protocol::ToolId::new(BASH_CCO_STUB_NAME).expect("valid tool id");
-    let stream = harness
-        .call(tool_id, serde_json::json!({}), ToolCallContext::default())
-        .await;
+    let mut ctx = ToolCallContext::default();
+    approve_fixture(
+        &handle,
+        "main",
+        BASH_CCO_STUB_NAME,
+        &serde_json::json!({}),
+        &mut ctx,
+    );
+    let stream = harness.call(tool_id, serde_json::json!({}), ctx).await;
     let typed = drain_terminal_ok(stream).await;
     assert_bash_cco_terminal(&typed);
 }
@@ -9433,6 +9469,16 @@ async fn local_harness_virtualizes_inbound_and_outbound() {
     #[derive(Debug)]
     struct LocalPathEcho(Arc<std::sync::Mutex<Option<serde_json::Value>>>);
     impl xai_grok_tools::types::tool_metadata::ToolMetadata for LocalPathEcho {
+        xai_grok_tools::tool_contract! {
+            input_schema: Self,
+            llm_input_schema: Remote,
+            side_effects: Unknown,
+            replay_policy: Never,
+            turn_scope: Owned,
+            concurrency: WriteExclusive,
+            surface_policy: Dynamic,
+        }
+
         fn kind(&self) -> ToolKind {
             ToolKind::Other
         }
@@ -9477,11 +9523,14 @@ async fn local_harness_virtualizes_inbound_and_outbound() {
     let harness = handle
         .create_local_harness("virt-local")
         .expect("local harness");
+    let mut ctx = ToolCallContext::default();
+    let args = serde_json::json!({ "path": "/workspace/foo.txt" });
+    approve_fixture(&handle, "virt-local", "local_path_echo", &args, &mut ctx);
     let stream = harness
         .call(
             xai_tool_protocol::ToolId::new("local_path_echo").expect("valid"),
-            serde_json::json!({ "path": "/workspace/foo.txt" }),
-            ToolCallContext::default(),
+            args,
+            ctx,
         )
         .await;
     let typed = drain_terminal_ok(stream).await;

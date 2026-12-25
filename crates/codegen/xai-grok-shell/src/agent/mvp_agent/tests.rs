@@ -8814,6 +8814,12 @@ async fn polled_settings_apply_touches_announcements_only() {
         "default_model must be untouched by a poll apply"
     );
 }
+fn compression_for_test_route(url: &str) -> xai_grok_sampler::RequestCompression {
+    let route = crate::agent::config::ModelInfo::fallback("test")
+        .bind(url, xai_grok_shell_base::provider::AuthMethod::SessionToken);
+    crate::util::config::resolve_compression(&route, url)
+}
+
 /// The request-encoding advertisement is read per turn, so a poll must carry it:
 /// turning the proxy flag off has to stop compression before the next `/new` or restart.
 #[tokio::test]
@@ -8832,16 +8838,13 @@ async fn polled_settings_apply_refreshes_accept_request_encodings() {
         &stored.accept_request_encodings,
     );
     agent.cfg.borrow_mut().remote_settings = Some(stored);
-    assert_eq!(
-        crate::util::config::request_compression_for_url(&proxy),
-        RequestCompression::Zstd
-    );
+    assert_eq!(compression_for_test_route(&proxy), RequestCompression::Zstd);
     agent.apply_polled_settings(
         settings_with(Some(vec![ann("old")])),
         Some((Some(vec![ann("old")]), vec![RemoteRequestEncoding::Zstd])),
     );
     assert_eq!(
-        crate::util::config::request_compression_for_url(&proxy),
+        compression_for_test_route(&proxy),
         RequestCompression::None,
         "a poll that no longer advertises zstd must disarm compression"
     );
@@ -8877,13 +8880,13 @@ async fn settings_apply_keys_the_advertisement_under_the_configured_proxy() {
     }
     agent.on_remote_settings_changed();
     assert_eq!(
-        crate::util::config::request_compression_for_url(flag_proxy),
+        compression_for_test_route(flag_proxy),
         RequestCompression::Zstd,
         "the proxy that served the settings must be the one compressed toward"
     );
     let prod = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
     assert_eq!(
-        crate::util::config::request_compression_for_url(prod),
+        compression_for_test_route(prod),
         RequestCompression::None,
         "{prod} did not serve these settings"
     );
@@ -8907,7 +8910,7 @@ async fn polled_settings_apply_skips_when_the_advertisement_changed_mid_fetch() 
     crate::util::config::cache_remote_accept_request_encodings(&proxy, &[]);
     agent.apply_polled_settings(advertised, pre_fetch);
     assert_eq!(
-        crate::util::config::request_compression_for_url(&proxy),
+        compression_for_test_route(&proxy),
         RequestCompression::None,
         "a stale poll must not re-arm an advertisement a full reapply withdrew"
     );

@@ -1215,6 +1215,7 @@ impl K0Shell {
         actor.chat_state_handle.update_sampling_config(config);
         let mut credentials = actor.chat_state_handle.get_credentials().await;
         credentials.api_key = Some("test-key".into());
+        credentials.auth_type = xai_chat_state::AuthType::ApiKey;
         actor.chat_state_handle.update_credentials(credentials);
         let (sampler_tx, mut sampler_rx) = tokio::sync::mpsc::unbounded_channel();
         actor.sampler_handle = xai_grok_sampler::SamplerActor::spawn(
@@ -1243,6 +1244,7 @@ impl K0Shell {
                 None,
             )
             .unwrap();
+        approve_permission_prompts(&mut actor);
         let actor = Arc::new(actor);
         let drainer = actor.clone();
         let sampler_task = tokio::task::spawn_local(async move {
@@ -1572,6 +1574,16 @@ struct K0ReadTool {
 }
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for K0ReadTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         xai_grok_tools::types::tool::ToolKind::Read
     }
@@ -2733,6 +2745,7 @@ impl K1Shell {
         actor.chat_state_handle.update_sampling_config(config);
         let mut credentials = actor.chat_state_handle.get_credentials().await;
         credentials.api_key = Some("test-key".into());
+        credentials.auth_type = xai_chat_state::AuthType::ApiKey;
         actor.chat_state_handle.update_credentials(credentials);
         let (events, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
         actor.sampler_handle = xai_grok_sampler::SamplerActor::spawn(
@@ -3410,6 +3423,16 @@ struct K2ClientTool {
 }
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for K2ClientTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         xai_grok_tools::types::tool::ToolKind::Other
     }
@@ -3526,6 +3549,8 @@ impl K2ReplaySession {
         )
         .await;
         actor.session_info = info;
+        // These dynamic tools must receive an explicit approval before dispatch.
+        approve_permission_prompts(&mut actor);
         actor.attach_non_interactive.set(true);
         actor.max_retries = 0;
         actor.transient_retry_enabled = false;
@@ -4244,6 +4269,16 @@ struct CapturedOrderTool {
 }
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for CapturedOrderTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         xai_grok_tools::types::tool::ToolKind::Other
     }
@@ -6561,6 +6596,7 @@ async fn k2lg_n_session(
     actor.tool_context.is_turn_active = Some(agent_wide.clone());
     actor.max_turns = options.max_turns;
     actor.session_info = info;
+    approve_permission_prompts(&mut actor);
     actor.attach_non_interactive.set(true);
     actor.max_retries = 0;
     actor.transient_retry_enabled = false;
@@ -8385,6 +8421,16 @@ struct U6ClientTool {
 }
 
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for U6ClientTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         xai_grok_tools::types::tool::ToolKind::Other
     }
@@ -8753,6 +8799,7 @@ async fn u6_session(
     actor.tool_context.monitor_event_buffer = Some(MonitorEventBuffer::new());
     actor.max_turns = options.max_turns;
     actor.session_info = info;
+    approve_permission_prompts(&mut actor);
     actor.attach_non_interactive.set(true);
     if control.media_resample {
         *actor.agent.borrow_mut() = super::support::test_agent_with_tools(vec![
@@ -16867,6 +16914,7 @@ async fn u6b_l15_session(
     actor.tool_context.monitor_event_buffer = Some(MonitorEventBuffer::new());
     actor.max_turns = options.max_turns;
     actor.session_info = info;
+    approve_permission_prompts(&mut actor);
     actor.attach_non_interactive.set(true);
     if control.media_resample {
         *actor.agent.borrow_mut() = super::support::test_agent_with_tools(vec![

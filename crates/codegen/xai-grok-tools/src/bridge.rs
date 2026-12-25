@@ -103,6 +103,10 @@ impl ToolBridge {
         })
     }
 
+    pub fn inventory(&self) -> Arc<crate::contract::ToolInventory> {
+        self.registry.inventory()
+    }
+
     pub async fn tool_definitions(&self) -> Vec<ToolDefinition> {
         self.registry.tool_definitions()
     }
@@ -760,6 +764,16 @@ mod tests {
     }
 
     impl crate::types::tool_metadata::ToolMetadata for KindFixture {
+        crate::tool_contract! {
+            input_schema: Self,
+            llm_input_schema: Remote,
+            side_effects: Unknown,
+            replay_policy: Never,
+            turn_scope: Owned,
+            concurrency: WriteExclusive,
+            surface_policy: Dynamic,
+        }
+
         fn kind(&self) -> ToolKind {
             self.kind
         }

@@ -73,7 +73,7 @@ fn drive(input: Vec<Value>, d_anchor: &mut DAnchorState) -> Value {
     let mut body = json!({ "input": input });
     patch_responses_request(
         &mut body,
-        Some("codex"),
+        Some("codex".into()),
         Some(ReasoningEffort::Medium),
         false,
         None,
@@ -260,7 +260,7 @@ fn in_place_d_content_update_keeps_anchor_position() {
     let mut body = json!({ "input": input });
     patch_responses_request(
         &mut body,
-        Some("codex"),
+        Some("codex".into()),
         Some(ReasoningEffort::Ultra),
         false,
         None,
@@ -308,7 +308,7 @@ fn legacy_placement_matches_pre_cut_rule() {
     ]});
     patch_responses_request(
         &mut body,
-        Some("codex"),
+        Some("codex".into()),
         Some(ReasoningEffort::Medium),
         false,
         None,
@@ -328,7 +328,7 @@ fn legacy_placement_matches_pre_cut_rule() {
     ]});
     patch_responses_request(
         &mut body,
-        Some("codex"),
+        Some("codex".into()),
         Some(ReasoningEffort::Medium),
         false,
         None,

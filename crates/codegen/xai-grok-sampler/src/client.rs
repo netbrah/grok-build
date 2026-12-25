@@ -1761,11 +1761,16 @@ impl<'a> RawInputReplacementRebase<'a> {
 /// contract — fail closed.
 fn replay_dialect_for(
     dialect: ResponsesWireDialect,
+    rejects_x_search_custom_call: bool,
 ) -> xai_grok_sampling_types::ResponsesReplayDialect {
     match dialect {
         ResponsesWireDialect::Codex => xai_grok_sampling_types::ResponsesReplayDialect::Codex,
-        ResponsesWireDialect::Xai => xai_grok_sampling_types::ResponsesReplayDialect::Xai,
-        ResponsesWireDialect::Strict => xai_grok_sampling_types::ResponsesReplayDialect::Other,
+        ResponsesWireDialect::Xai if !rejects_x_search_custom_call => {
+            xai_grok_sampling_types::ResponsesReplayDialect::Xai
+        }
+        ResponsesWireDialect::Strict | ResponsesWireDialect::Xai => {
+            xai_grok_sampling_types::ResponsesReplayDialect::Other
+        }
     }
 }
 
@@ -2012,6 +2017,8 @@ fn apply_env_http_headers(
 /// Carries an `Arc`-backed `reqwest::Client` and the default headers/request-defaults computed from a [`SamplerConfig`] at construction time.
 #[derive(Clone)]
 pub struct SamplingClient {
+    provider: xai_grok_shell_base::provider::ProviderConfig,
+    wire: xai_grok_sampling_types::WireCapabilities,
     http: reqwest::Client,
     default_headers: HeaderMap,
     base_url: String,
@@ -2057,7 +2064,7 @@ struct ClientDefaults {
     extra_response_includes: Vec<String>,
     doom_loop_recovery: Option<xai_grok_sampling_types::DoomLoopRecoveryPolicy>,
     /// Provider family ("xai", "codex", "glm", etc.). Gates provider-specific request patches.
-    model_family: Option<String>,
+    model_family: Option<xai_grok_sampling_types::ModelFamily>,
     /// Gates the REPLAY-1 strict-input projection (see
     /// `provider::project_strict_responses_input`).
     strict_responses_input: bool,
@@ -2418,6 +2425,51 @@ impl SamplingClient {
     /// Uses an identity-specific client for configured mTLS; otherwise grabs the process-wide shared client.
     /// This does not perform any network I/O.
     pub fn new(config: SamplerConfig) -> Result<Self> {
+        use xai_grok_shell_base::provider::{AuthMethod, ProviderConfig, ProviderSelection};
+        let session = config.uses_session_token
+            || config
+                .bearer_resolver
+                .as_ref()
+                .is_some_and(|resolver| resolver.is_session_token());
+        let (provider, wire) = match &config.route {
+            Some(route) => {
+                if !route.provider.matches_endpoint(&config.base_url)
+                    || route.provider.auth_scheme != config.auth_scheme
+                {
+                    return Err(SamplingError::InvalidConfiguration(
+                        "credential destination changed without rebinding",
+                    ));
+                }
+                (route.provider.clone(), route.wire_capabilities.clone())
+            }
+            None => {
+                let method = if session {
+                    AuthMethod::SessionToken
+                } else {
+                    AuthMethod::ApiKey
+                };
+                let provider = ProviderConfig::resolve(
+                    &ProviderSelection::default(),
+                    &config.base_url,
+                    config.model_family,
+                    method,
+                    config.auth_scheme,
+                );
+                let mut wire = xai_grok_sampling_types::WireCapabilities::default();
+                wire.hosted_tools.backend_search = config.supports_backend_search;
+                // Standalone callers predate catalog bindings and retain the
+                // delegation-tool gate used by the Responses builder.
+                wire.multi_agent.supports_multi_agent_mode_tag = true;
+                (provider, wire)
+            }
+        };
+        if (session || provider.auth_method == AuthMethod::SessionToken)
+            && !provider.allows_session(&config.base_url)
+        {
+            return Err(SamplingError::InvalidConfiguration(
+                "session token requires a trusted HTTPS bearer endpoint",
+            ));
+        }
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(ref api_key) = config.api_key {
@@ -2425,7 +2477,6 @@ impl SamplingClient {
                 AuthScheme::XApiKey | AuthScheme::XGoogApiKey => {
                     let header_value = HeaderValue::from_str(api_key).map_err(|_| {
                         tracing::debug!(
-                            api_key = %api_key,
                             "Invalid api_key: cannot be converted to a valid HTTP header"
                         );
                         SamplingError::auth_unknown(
@@ -2442,7 +2493,6 @@ impl SamplingClient {
                     let bearer = format!("Bearer {}", api_key);
                     let header_value = HeaderValue::from_str(&bearer).map_err(|_| {
                         tracing::debug!(
-                            api_key = %api_key,
                             "Invalid api_key: cannot be converted to a valid HTTP Authorization header"
                         );
                         SamplingError::auth_unknown(
@@ -2454,8 +2504,7 @@ impl SamplingClient {
             }
         }
 
-        // Apply all extra headers verbatim
-        // This is the single injection point for proxy-auth headers and any other URL- or environment-specific headers the session decides to set
+        // Merge configured and environment headers before applying origin policy.
         for (key, value) in &config.extra_headers {
             let header_name = HeaderName::try_from(key.as_str())
                 .map_err(|_| SamplingError::InvalidConfiguration("Invalid extra header name"))?;
@@ -2559,6 +2608,7 @@ impl SamplingClient {
             has_x_api_key_header = headers.get(HeaderName::from_static("x-api-key")).is_some(),
         );
 
+        Self::filter_headers(&provider, &config.base_url, &mut headers);
         let defaults = ClientDefaults {
             model: config.model,
             max_completion_tokens: config.max_completion_tokens,
@@ -2571,7 +2621,7 @@ impl SamplingClient {
             reasoning_summary: config.reasoning_summary,
             extra_response_includes: config.extra_response_includes,
             doom_loop_recovery: config.doom_loop_recovery,
-            model_family: config.model_family.clone(),
+            model_family: config.model_family,
             strict_responses_input: config.strict_responses_input,
             normalize_content_types: config.normalize_content_types,
             reasoning_effort: config.reasoning_effort,
@@ -2586,6 +2636,8 @@ impl SamplingClient {
         let endpoint = EndpointTemplate::new(&config.base_url, &config.query_params);
 
         Ok(Self {
+            provider,
+            wire,
             http,
             default_headers: headers,
             base_url: config.base_url,
@@ -2692,6 +2744,7 @@ impl SamplingClient {
                 headers.append(name.clone(), value);
             }
         }
+        Self::filter_headers(&self.provider, &self.base_url, &mut headers);
         SentRequest {
             builder: self.http.post(url).headers(headers),
             sent_bearer,
@@ -3009,7 +3062,60 @@ impl SamplingClient {
         Ok(request)
     }
 
-    async fn send(&self, request: reqwest::Request) -> Result<reqwest::Response> {
+    fn filter_headers(
+        provider: &xai_grok_shell_base::provider::ProviderConfig,
+        url: &str,
+        headers: &mut HeaderMap,
+    ) {
+        let forbidden: Vec<_> = headers
+            .keys()
+            .filter(|key| !provider.permits_header(key.as_str(), url))
+            .cloned()
+            .collect();
+        for key in forbidden {
+            headers.remove(key);
+        }
+    }
+
+    /// Last writer on every send, including the compact endpoint and HTTP/1 retries.
+    fn finalize_headers(&self, request: &mut reqwest::Request) -> Result<()> {
+        let url = request.url().clone();
+        if !reqwest::Url::parse(&self.base_url).is_ok_and(|base| base.origin() == url.origin()) {
+            return Err(SamplingError::InvalidConfiguration(
+                "request left the bound origin",
+            ));
+        }
+        if self.provider.auth_method == xai_grok_shell_base::provider::AuthMethod::SessionToken
+            && (!self.provider.allows_session(&self.base_url)
+                || !xai_grok_shell_base::util::is_xai_api_bearer_url(url.as_str()))
+        {
+            return Err(SamplingError::InvalidConfiguration(
+                "session token destination is not trusted",
+            ));
+        }
+        Self::filter_headers(&self.provider, url.as_str(), request.headers_mut());
+        if self.defaults.api_backend == ApiBackend::Messages
+            && !self.wire.anthropic_betas.is_empty()
+        {
+            let value = self
+                .wire
+                .anthropic_betas
+                .iter()
+                .map(|beta| beta.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            request.headers_mut().insert(
+                "anthropic-beta",
+                HeaderValue::from_str(&value).map_err(|_| {
+                    SamplingError::InvalidConfiguration("invalid typed beta header")
+                })?,
+            );
+        }
+        Ok(())
+    }
+
+    async fn send(&self, mut request: reqwest::Request) -> Result<reqwest::Response> {
+        self.finalize_headers(&mut request)?;
         self.http
             .execute(request)
             .await
@@ -3019,9 +3125,10 @@ impl SamplingClient {
 
     async fn execute_stream_request(
         &self,
-        built_request: reqwest::Request,
+        mut built_request: reqwest::Request,
         span_timing: &mut StreamSpanTiming,
     ) -> Result<reqwest::Response> {
+        self.finalize_headers(&mut built_request)?;
         span_timing.record_request_build();
         let response = self.http.execute(built_request).await.map_err(|e| {
             tracing::debug!("HTTP request failed: {}", e);
@@ -3229,6 +3336,57 @@ impl SamplingClient {
     // Responses API
     // =========================================================================
 
+    fn apply_route_options(&self, body: &mut serde_json::Value) -> Result<()> {
+        let quirks = self.provider.quirks;
+        if !quirks.supports_store_false
+            && body.get("store") == Some(&serde_json::Value::Bool(false))
+        {
+            return Err(SamplingError::InvalidConfiguration(
+                "route cannot honor store=false",
+            ));
+        }
+        if quirks.requires_prompt_cache_key
+            && body
+                .get("prompt_cache_key")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|key| key.trim().is_empty())
+        {
+            return Err(SamplingError::InvalidConfiguration(
+                "route requires a prompt cache key",
+            ));
+        }
+        if let Some(object) = body.as_object_mut()
+            && !quirks.allow_24h_cache_retention
+        {
+            if object
+                .get("prompt_cache_retention")
+                .and_then(serde_json::Value::as_str)
+                == Some("24h")
+            {
+                object.remove("prompt_cache_retention");
+            }
+            if let Some(options) = object
+                .get_mut("prompt_cache_options")
+                .and_then(serde_json::Value::as_object_mut)
+                && options.get("retention").and_then(serde_json::Value::as_str) == Some("24h")
+            {
+                options.remove("retention");
+            }
+        }
+        append_response_includes(body, &self.defaults.extra_response_includes);
+        if !(self.defaults.api_backend == ApiBackend::Responses
+            && quirks.supports_no_inline_citations
+            && self.wire.hosted_tools.backend_search
+            && xai_grok_shell_base::util::is_trusted_xai_https_url(&self.base_url))
+            && let Some(items) = body
+                .get_mut("include")
+                .and_then(serde_json::Value::as_array_mut)
+        {
+            items.retain(|value| value != "no_inline_citations");
+        }
+        Ok(())
+    }
+
     fn apply_response_defaults(&self, request: &mut CreateResponseWrapper) -> Result<()> {
         if request.inner.model.is_none() {
             request.inner.model = Some(self.defaults.model.clone());
@@ -3259,6 +3417,18 @@ impl SamplingClient {
                 Some(xai_grok_sampling_types::responses_budget_fallback(model));
         }
 
+        if self.provider.quirks.requires_prompt_cache_key
+            && request
+                .inner
+                .prompt_cache_key
+                .as_deref()
+                .is_none_or(|key| key.trim().is_empty())
+        {
+            request.inner.prompt_cache_key = request
+                .x_grok_conv_id
+                .clone()
+                .or_else(|| request.x_grok_session_id.clone());
+        }
         // The API defaults `store` to true, which breaks ZDR compliance
         if request.inner.store.is_none() {
             request.inner.store = Some(false);
@@ -3332,7 +3502,7 @@ impl SamplingClient {
             SamplingError::Serialization(e)
         })?;
         splice_extra_tool_entries(&mut request_body, extra_tool_entries);
-        append_response_includes(&mut request_body, &self.defaults.extra_response_includes);
+        self.apply_route_options(&mut request_body)?;
         // async-openai's ReasoningTextContent struct omits the `type` discriminator that the Responses API requires on input
         // Patch it in after serializing
         xai_grok_sampling_types::patch_reasoning_text_types(&mut request_body);
@@ -3345,11 +3515,11 @@ impl SamplingClient {
         // Provider-specific patches (Codex Max/Ultra wire mapping, v2 policy,
         // content-type normalization for non-OpenAI shims). Suppress `<multi_agent_mode>`
         // when no delegation tool is present on the wire.
-        let inject_multi_agent_mode =
-            crate::provider::responses_body_has_delegation_tool(&request_body);
+        let inject_multi_agent_mode = self.wire.multi_agent.supports_multi_agent_mode_tag
+            && crate::provider::responses_body_has_delegation_tool(&request_body);
         let policy_item_injected = crate::provider::patch_responses_request_with_policy(
             &mut request_body,
-            self.defaults.model_family.as_deref(),
+            self.defaults.model_family,
             self.defaults.reasoning_effort,
             self.defaults.normalize_content_types,
             self.defaults.ultra_wire_effort,
@@ -3519,7 +3689,7 @@ impl SamplingClient {
             obj.insert("stream_tool_calls".to_owned(), serde_json::json!(true));
         }
         splice_extra_tool_entries(&mut request_body, extra_tool_entries);
-        append_response_includes(&mut request_body, &self.defaults.extra_response_includes);
+        self.apply_route_options(&mut request_body)?;
         xai_grok_sampling_types::patch_reasoning_text_types(&mut request_body);
         // apex-ayl.69 (XW-EMPTYID-1): the streaming send path — same
         // first-send empty-id repair as `create_response` above.
@@ -3529,11 +3699,11 @@ impl SamplingClient {
         // Provider-specific patches (Codex Max/Ultra wire mapping, v2 policy,
         // content-type normalization for non-OpenAI shims). Suppress `<multi_agent_mode>`
         // when no delegation tool is present on the wire.
-        let inject_multi_agent_mode =
-            crate::provider::responses_body_has_delegation_tool(&request_body);
+        let inject_multi_agent_mode = self.wire.multi_agent.supports_multi_agent_mode_tag
+            && crate::provider::responses_body_has_delegation_tool(&request_body);
         let policy_item_injected = crate::provider::patch_responses_request_with_policy(
             &mut request_body,
-            self.defaults.model_family.as_deref(),
+            self.defaults.model_family,
             self.defaults.reasoning_effort,
             self.defaults.normalize_content_types,
             self.defaults.ultra_wire_effort,
@@ -3654,7 +3824,7 @@ impl SamplingClient {
 
         let doom_loop_for_stream = doom_loop.clone();
         let responses_wire_dialect =
-            responses_wire_dialect_for_model_family(self.defaults.model_family.as_deref());
+            responses_wire_dialect_for_model_family(self.defaults.model_family);
         let requested_model = model_id.clone();
 
         // Every non-terminal wire frame reaches layer 2. Frames without model
@@ -3798,6 +3968,7 @@ impl SamplingClient {
             tracing::error!(%error, "failed to serialize Codex compaction v2 request");
             SamplingError::Serialization(error)
         })?;
+        self.apply_route_options(&mut request_body)?;
         // Splice before any input mutation: replacement indexes are computed
         // against the full typed input.
         patch_raw_input_replacements(&mut request_body, &raw_input_replacements)?;
@@ -3824,7 +3995,7 @@ impl SamplingClient {
         // `<multi_agent_mode>` on compaction request bodies).
         let _ = crate::provider::patch_responses_request_with_policy(
             &mut request_body,
-            self.defaults.model_family.as_deref(),
+            self.defaults.model_family,
             request.reasoning_effort,
             self.defaults.normalize_content_types,
             self.defaults.ultra_wire_effort,
@@ -3885,7 +4056,7 @@ impl SamplingClient {
         instructions: &str,
         include_compaction_trigger: bool,
     ) -> Result<CodexRemoteCompactionV2Result> {
-        if responses_wire_dialect_for_model_family(self.defaults.model_family.as_deref())
+        if responses_wire_dialect_for_model_family(self.defaults.model_family)
             != ResponsesWireDialect::Codex
             || self.defaults.api_backend != ApiBackend::Responses
         {
@@ -3966,11 +4137,7 @@ impl SamplingClient {
         // A2 (FMTL-HARDEN-1, T6, D-1): observe-only pre-send hard-invariant
         // gate — after the final projection, never blocks or mutates.
         Self::outbound_lint_gate(model_id, &request_body, built_request.headers());
-        let response = self
-            .http
-            .execute(built_request)
-            .await
-            .map_err(SamplingError::Http)?;
+        let response = self.send(built_request).await?;
 
         let status = response.status();
         let model_metadata = extract_model_metadata(response.headers());
@@ -4873,7 +5040,8 @@ impl SamplingClient {
         // other route keeps the typed placeholder (fail-closed
         // cross-provider behavior).
         let raw_input_replacements = request.raw_responses_input_replacements(replay_dialect_for(
-            responses_wire_dialect_for_model_family(self.defaults.model_family.as_deref()),
+            responses_wire_dialect_for_model_family(self.defaults.model_family),
+            self.provider.quirks.rejects_x_search_custom_call,
         ));
 
         let responses_request: rs::CreateResponse = (&request).into();
@@ -4976,7 +5144,8 @@ impl SamplingClient {
         // other route keeps the typed placeholder (fail-closed
         // cross-provider behavior).
         let raw_input_replacements = request.raw_responses_input_replacements(replay_dialect_for(
-            responses_wire_dialect_for_model_family(self.defaults.model_family.as_deref()),
+            responses_wire_dialect_for_model_family(self.defaults.model_family),
+            self.provider.quirks.rejects_x_search_custom_call,
         ));
 
         let responses_request: rs::CreateResponse = (&request).into();
@@ -5908,6 +6077,10 @@ fn stream_collect_error(info: SamplingErrorInfo) -> SamplingError {
         error_code: info.error_code,
     }
 }
+
+#[cfg(test)]
+#[path = "client_route_tests.rs"]
+mod route_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8234,7 +8407,7 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn injected_x_grok_headers_filter_empty_values_without_dropping_siblings() {
+    async fn injected_x_grok_headers_are_withheld_on_loopback() {
         let _ua = xai_grok_test_support::EnvGuard::set("APEX_UA", "false");
         let observations = v3n5_capture_cases(Some(V3n5Group::Injected)).await;
         assert_eq!(observations.len(), 3);
@@ -8245,10 +8418,9 @@ mod tests {
                 .iter()
                 .map(|value| value.to_str().expect("synthetic ASCII header"))
                 .collect();
-            assert_eq!(
-                values,
-                vec!["first", "second"],
-                "V3N5_F1_TWO_SURVIVORS: {}",
+            assert!(
+                values.is_empty(),
+                "loopback received a private header: {}",
                 observed.name
             );
         }
@@ -8283,13 +8455,12 @@ mod tests {
             let mut mismatches = Vec::new();
             if observed.expected_completion == V3n5Completion::Success {
                 let received = &observed.received[0];
-                let (_, index) = v3n5_parent_indexes(&observed.name);
-                let expected = v3n5_nonempty_grok_values(v3n5_parent_headers(index));
+                let (body, index) = v3n5_parent_indexes(&observed.name);
+                let expected = v3n5_loopback_headers(body, index);
                 let actual = v3n5_fixed_headers(&received.headers);
-                // HeaderMap canonicalizes names; only zero-byte x-grok values are forbidden.
-                for (name, value) in &received.headers {
-                    if name.as_str().starts_with("x-grok-") && value.is_empty() {
-                        mismatches.push(serde_json::json!({"header":name.as_str(),"reason":"zero-length x-grok value"}));
+                for name in received.headers.keys() {
+                    if name.as_str().starts_with("x-grok-") {
+                        mismatches.push(serde_json::json!({"header":name.as_str(),"reason":"private metadata on loopback"}));
                     }
                 }
                 let names: std::collections::BTreeSet<_> =
@@ -8708,15 +8879,22 @@ mod tests {
         serde_json::from_str(&headers).expect("frozen parent multimap")
     }
 
-    fn v3n5_nonempty_grok_values(
-        mut headers: std::collections::BTreeMap<String, Vec<String>>,
+    // Keep the frozen parent controls. Only first-party extensions and the
+    // corresponding content length change on the loopback receiver.
+    fn v3n5_loopback_body(index: usize) -> String {
+        V3N5_PARENT_BODIES[index].replace(r#","no_inline_citations""#, "")
+    }
+
+    fn v3n5_loopback_headers(
+        body: usize,
+        index: usize,
     ) -> std::collections::BTreeMap<String, Vec<String>> {
-        headers.retain(|name, values| {
-            if name.starts_with("x-grok-") {
-                values.retain(|value| !value.is_empty());
-            }
-            !values.is_empty()
-        });
+        let mut headers = v3n5_parent_headers(index);
+        headers.retain(|name, _| !name.starts_with("x-grok-"));
+        headers.insert(
+            "content-length".into(),
+            vec![v3n5_loopback_body(body).len().to_string()],
+        );
         headers
     }
 
@@ -8745,14 +8923,13 @@ mod tests {
             let (body_index, header_index) = v3n5_parent_indexes(&observed.name);
             assert_eq!(
                 received.body.as_ref(),
-                V3N5_PARENT_BODIES[body_index].as_bytes(),
+                v3n5_loopback_body(body_index).as_bytes(),
                 "V3N5_BODY_PRESERVATION: {}",
                 observed.name
             );
-            // Parent empty x-grok values are observations, not a candidate preservation contract.
             assert_eq!(
-                v3n5_nonempty_grok_values(v3n5_fixed_headers(&received.headers)),
-                v3n5_nonempty_grok_values(v3n5_parent_headers(header_index)),
+                v3n5_fixed_headers(&received.headers),
+                v3n5_loopback_headers(body_index, header_index),
                 "V3N5_NONEMPTY_PRESERVATION: {}",
                 observed.name
             );
@@ -8907,7 +9084,7 @@ mod tests {
                     product: "v3n5-test".to_owned(),
                     version: Some("1".to_owned()),
                 }),
-                model_family: (path == V3n5Path::RemoteV2).then(|| "codex".to_owned()),
+                model_family: (path == V3n5Path::RemoteV2).then(|| "codex".into()),
                 extra_response_includes: vec!["no_inline_citations".to_owned()],
                 ..minimal_config()
             },
@@ -10892,19 +11069,13 @@ mod tests {
     async fn response_call_sites_emit_final_includes_and_stream_fields() {
         let unary = capture_response_body(false).await;
         assert_eq!(
-            Some(&serde_json::json!([
-                "reasoning.encrypted_content",
-                "no_inline_citations"
-            ])),
+            Some(&serde_json::json!(["reasoning.encrypted_content"])),
             unary.get("include"),
         );
 
         let stream = capture_response_body(true).await;
         assert_eq!(
-            Some(&serde_json::json!([
-                "reasoning.encrypted_content",
-                "no_inline_citations"
-            ])),
+            Some(&serde_json::json!(["reasoning.encrypted_content"])),
             stream.get("include"),
         );
         assert_eq!(Some(true), stream.get("stream").and_then(|v| v.as_bool()));
@@ -11058,11 +11229,9 @@ mod tests {
                     header(&headers, CONTENT_TYPE),
                     "{route}: the encoding wraps a JSON body"
                 );
-                // cli-chat-proxy rejects a zstd body it cannot attribute from headers.
                 assert!(
-                    header(&headers, HeaderName::from_static("x-grok-model-override"))
-                        .is_some_and(|model| !model.is_empty()),
-                    "{route}: a compressed body must carry the model override"
+                    !headers.contains_key("x-grok-model-override"),
+                    "{route}: private model header on loopback"
                 );
                 assert!(
                     body.len() < input.len() / 10,
@@ -16023,7 +16192,7 @@ mod tests {
     fn codex_compaction_body_always_suppresses_multi_agent_mode_even_with_delegation_tools() {
         let mut config = minimal_config();
         config.api_backend = ApiBackend::Responses;
-        config.model_family = Some("codex".to_owned());
+        config.model_family = Some("codex".into());
         let client = SamplingClient::new(config).expect("valid minimal config");
 
         let mut request = ConversationRequest::from_items(vec![

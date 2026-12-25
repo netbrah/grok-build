@@ -211,6 +211,16 @@ pub struct AskUserQuestionInput {
 pub struct AskUserQuestionTool;
 
 impl crate::types::tool_metadata::ToolMetadata for AskUserQuestionTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Dialog,
+        replay_policy: Never,
+        turn_scope: UserDialog,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::AskUser
     }

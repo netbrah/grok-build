@@ -36,6 +36,12 @@ pub trait AuthCredentialProvider: HttpAuth + Send + Sync + 'static {
     /// The `token` field MUST mirror the bearer that `HttpAuth::apply` would send on the wire so 401-attribution prefixes match the actual request.
     fn snapshot(&self) -> CredentialSnapshot;
 
+    /// Session providers restrict both the initial stamp and any retry.
+    /// Static keys are scoped by the owner of the HTTP client.
+    fn permits_destination(&self, _url: &str) -> bool {
+        true
+    }
+
     /// Attempt to obtain a fresh token.
     /// Returns `true` if a different token was obtained; the caller should retry the failed request once.
     /// Returns `false` if no refresher is configured or refresh failed.

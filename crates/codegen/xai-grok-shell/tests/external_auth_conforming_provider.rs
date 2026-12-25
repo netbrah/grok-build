@@ -103,10 +103,13 @@ async fn a_provider_that_declines_the_headless_run_can_still_sign_the_user_in() 
         std::env::set_var("GROK_TRACE_UPLOAD", "false");
     }
 
-    let config = GrokComConfig {
-        auth_provider_command: Some(provider),
-        ..GrokComConfig::default()
-    };
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!("[auth]\nauth_provider_command = {:?}\n", provider),
+    )
+    .unwrap();
+    let loaded = xai_grok_config::LoadedConfig::load().unwrap();
+    let config = GrokComConfig::from_loaded_config(&loaded).unwrap();
     seed_expired_credential(home.path(), &config.auth_scope());
 
     assert!(

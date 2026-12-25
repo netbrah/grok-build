@@ -1362,6 +1362,16 @@ impl BashTool {
 
     /// Model-facing input schema. `timeout_param_name` is the client-facing
     /// timeout field (canonical or alias) — must match the remapped key.
+    fn hidden_params(params: &BashParams, version: BashVersion) -> &'static [&'static str] {
+        if !Self::background_enabled(params) {
+            &["is_background", "block_until_ms"]
+        } else if version.single_knob() {
+            &["is_background", "timeout"]
+        } else {
+            &["block_until_ms"]
+        }
+    }
+
     fn exported_input_schema(
         input_schema: &serde_json::Value,
         params: &BashParams,
@@ -1374,16 +1384,11 @@ impl BashTool {
         let mut schema = input_schema.clone();
         if let Some(obj) = schema.as_object_mut() {
             if let Some(props) = obj.get_mut("properties").and_then(|p| p.as_object_mut()) {
-                if single_knob {
-                    // Input still accepts both. Only the two-knob versions advertise them
-                    props.remove("is_background");
-                    props.remove("timeout");
-                    Self::apply_single_knob_property_copy(props, params);
-                } else {
-                    props.remove("block_until_ms");
+                for name in Self::hidden_params(params, version) {
+                    props.remove(*name);
                 }
-                if !background_enabled {
-                    props.remove("is_background");
+                if single_knob {
+                    Self::apply_single_knob_property_copy(props, params);
                 }
                 if let Some(timeout_prop) = props.get_mut("timeout").and_then(|t| t.as_object_mut())
                 {
@@ -1609,6 +1614,16 @@ ${%- endif %}"#
 }
 
 impl crate::types::tool_metadata::ToolMetadata for BashTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Process,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::Execute
     }
@@ -1632,19 +1647,14 @@ impl crate::types::tool_metadata::ToolMetadata for BashTool {
         ]
     }
 
-    fn advertised_input_schema(
+    fn hidden_input_params(
         &self,
         contract_version: Option<&str>,
-        input_schema: &serde_json::Value,
         effective_params: &serde_json::Value,
-    ) -> Option<serde_json::Value> {
-        let params: BashParams = serde_json::from_value(effective_params.clone()).ok()?;
-        Some(Self::exported_input_schema(
-            input_schema,
-            &params,
-            "timeout",
-            BashVersion::from_contract(contract_version),
-        ))
+    ) -> &'static [&'static str] {
+        let params: BashParams =
+            serde_json::from_value(effective_params.clone()).unwrap_or_default();
+        Self::hidden_params(&params, BashVersion::from_contract(contract_version))
     }
 
     fn versioned_definition(

@@ -376,6 +376,16 @@ fn expand_schema_references(schema: &serde_json::Value) -> serde_json::Value {
 pub struct SearchTool;
 
 impl crate::types::tool_metadata::ToolMetadata for SearchTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Read,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: ReadShared,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::SearchTool
     }

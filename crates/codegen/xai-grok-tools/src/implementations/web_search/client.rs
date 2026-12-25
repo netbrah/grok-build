@@ -170,6 +170,15 @@ impl WebSearchClient {
                 "Cannot create WebSearchClient from disabled config".to_string(),
             ));
         };
+        let provider =
+            xai_grok_shell_base::provider::ProviderConfig::utility(base_url, *use_session_provider);
+        if *use_session_provider
+            && (!provider.allows_session(base_url) || *auth_scheme != UtilityAuthScheme::Bearer)
+        {
+            return Err(xai_tool_runtime::ToolError::invalid_arguments(
+                "untrusted web search session destination",
+            ));
+        }
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         insert_utility_auth_header(&mut headers, *auth_scheme, api_key).map_err(|e| {
@@ -178,7 +187,10 @@ impl WebSearchClient {
                 format!("Invalid API key for header: {e}"),
             )
         })?;
-        for (key, value) in extra_headers {
+        for (key, value) in extra_headers
+            .iter()
+            .filter(|(key, _)| provider.permits_header(key, base_url))
+        {
             let header_name = HeaderName::from_bytes(key.as_bytes()).map_err(|e| {
                 xai_tool_runtime::ToolError::execution(
                     xai_tool_protocol::ToolId::new("web_search").expect("valid"),
@@ -197,7 +209,9 @@ impl WebSearchClient {
         let key = crate::util::shared_http::cache_key("web_search", &headers);
         let http = crate::util::shared_http::cached_client(key, || {
             xai_grok_extra_ca::build_reqwest_client(|builder| {
-                builder.default_headers(headers.clone())
+                builder
+                    .redirect(reqwest::redirect::Policy::none())
+                    .default_headers(headers.clone())
             })
         })
         .map_err(|e| {
@@ -208,6 +222,7 @@ impl WebSearchClient {
         })?;
         let gemini_http = xai_grok_extra_ca::build_reqwest_client(|builder| {
             builder
+                .redirect(reqwest::redirect::Policy::none())
                 .default_headers(headers.clone())
                 .connect_timeout(Duration::from_secs(gemini::CONNECT_TIMEOUT_SECS))
         })

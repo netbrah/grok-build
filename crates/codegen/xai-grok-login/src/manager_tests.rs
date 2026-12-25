@@ -4816,7 +4816,7 @@ async fn requires_manual_reauth_true_after_external_provider_refresh_failed() {
 /// Config for a deployment that mints sessions with an external binary.
 fn external_provider_config() -> GrokComConfig {
     GrokComConfig {
-        auth_provider_command: Some("acme-auth".to_owned()),
+        auth_provider_command: Some(crate::LoginCommand::for_test("acme-auth")),
         ..GrokComConfig::default()
     }
 }

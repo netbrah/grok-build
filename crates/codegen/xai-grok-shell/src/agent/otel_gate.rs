@@ -71,7 +71,7 @@ pub(crate) fn is_session_pending(
     if has_session {
         return false;
     }
-    grok_com_config.auth_provider_command.is_some()
+    grok_com_config.has_external_provider()
 }
 /// Opens the gate at startup once [`should_open_at_startup`] holds; a later session re-resolves via [`OtelGate::resolve`].
 pub(crate) fn open_at_startup() {

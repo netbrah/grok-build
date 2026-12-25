@@ -36,7 +36,7 @@ pub enum ConfigUpdate {
     /// Updated `[compat]` vendor-compatibility config.
     /// It is applied on the next agent (re)build, which re-resolves `compat_resolved`.
     Compat(Box<xai_grok_tools::types::compat::CompatConfigToml>),
-    /// The `[model.*]` entries in config.toml changed.
+    /// Model rows, provider declarations or login commands in config.toml changed.
     /// The agent should re-resolve its model list (BYOK models added/removed, default or surprise changed).
     ModelsChanged,
     /// `~/.grok/models_cache.json` was rewritten on disk (possibly by another grok process sharing the home dir). The agent should consult the cache via `ModelsManager::reload_from_disk_cache`.
@@ -267,7 +267,7 @@ impl ConfigReloader {
     fn reload_config(&mut self) -> anyhow::Result<()> {
         // Project-scoped reloads are dispatched via `ProjectMcpServersChanged { cwd }` in the caller's `collect_project_cwds` fan-out
         // This function only needs to diff the global toml
-        let new_global = match crate::config::load_from_disk() {
+        let (loaded, new_global) = match crate::config::LoadedConfig::load_with_global() {
             Ok(v) => v,
             Err(e) => {
                 error!(error = %e, "failed to parse config.toml, keeping last-known-good");
@@ -286,33 +286,26 @@ impl ConfigReloader {
         }
 
         let mut accepted_effective = None;
-        match crate::config::load_effective_config() {
-            Ok(new_effective) => match changed_memory_config(
-                &self.last_effective_config,
-                &new_effective,
-                self.memory_enabled_override,
-                self.remote_settings.as_ref(),
-            ) {
-                Ok(new_mem) => {
-                    if let Some(new_mem) = new_mem {
-                        info!("memory config change detected");
-                        let _ = self
-                            .config_update_tx
-                            .send(ConfigUpdate::Memory(Box::new(new_mem)));
-                    }
-                    accepted_effective = Some(new_effective);
+        match changed_memory_config(
+            &self.last_effective_config,
+            &loaded,
+            self.memory_enabled_override,
+            self.remote_settings.as_ref(),
+        ) {
+            Ok(new_mem) => {
+                if let Some(new_mem) = new_mem {
+                    info!("memory config change detected");
+                    let _ = self
+                        .config_update_tx
+                        .send(ConfigUpdate::Memory(Box::new(new_mem)));
                 }
-                Err(e) => {
-                    error!(
-                        error = %e,
-                        "failed to parse the config, keeping the previous memory config"
-                    );
-                }
-            },
+                accepted_effective = Some((*loaded).clone());
+            }
             Err(e) => {
+                loaded.revoke();
                 error!(
                     error = %e,
-                    "failed to load effective config, keeping previous memory config"
+                    "failed to parse the config, keeping the previous memory config"
                 );
             }
         }
@@ -335,13 +328,7 @@ impl ConfigReloader {
                 .send(ConfigUpdate::Compat(Box::new(new_compat)));
         }
 
-        // Models: compare [model] (BYOK entries) and [models] (default, surprise) tables
-        // Use toml::Value comparison (covers all fields including nested model entries).
-        let old_model_table = self.last_global_config.get("model");
-        let new_model_table = new_global.get("model");
-        let old_models_table = self.last_global_config.get("models");
-        let new_models_table = new_global.get("models");
-        if old_model_table != new_model_table || old_models_table != new_models_table {
+        if model_settings_changed(&self.last_global_config, &new_global) {
             info!("model config change detected");
             let _ = self.config_update_tx.send(ConfigUpdate::ModelsChanged);
         }
@@ -364,6 +351,19 @@ impl ConfigReloader {
         }
         Ok(())
     }
+}
+
+fn model_settings_changed(old: &toml::Value, new: &toml::Value) -> bool {
+    ["model", "models", "auth_provider", "model_providers"]
+        .iter()
+        .any(|section| old.get(*section) != new.get(*section))
+        || ["auth", "grok_com_config"].iter().any(|section| {
+            old.get(*section)
+                .and_then(|v| v.get("auth_provider_command"))
+                != new
+                    .get(*section)
+                    .and_then(|v| v.get("auth_provider_command"))
+        })
 }
 
 fn changed_memory_config(
@@ -874,14 +874,30 @@ base_url = "https://api.example.com/v1"
 "#,
         )
         .unwrap();
-        assert_ne!(a.get("model"), b.get("model"));
+        assert!(model_settings_changed(&a, &b));
     }
 
     #[test]
     fn models_changed_detects_default_change() {
         let a: toml::Value = toml::from_str("[models]\ndefault = \"grok-code-fast-1\"").unwrap();
         let b: toml::Value = toml::from_str("[models]\ndefault = \"grok-code-slow-1\"").unwrap();
-        assert_ne!(a.get("models"), b.get("models"));
+        assert!(model_settings_changed(&a, &b));
+    }
+
+    #[test]
+    fn auth_provider_changes_reload_the_model_bindings() {
+        let empty = toml::Value::Table(toml::Table::new());
+        for section in [
+            "[auth_provider.local]\ncommand = 'local'",
+            "[model_providers.gateway.auth]\ncommand = 'local'",
+            "[auth]\nauth_provider_command = 'local'",
+            "[grok_com_config]\nauth_provider_command = 'local'",
+        ] {
+            let config = toml::from_str(section).unwrap();
+            assert!(model_settings_changed(&empty, &config));
+            assert!(model_settings_changed(&config, &empty));
+            assert!(!model_settings_changed(&config, &config));
+        }
     }
 
     #[test]

@@ -26,6 +26,16 @@ pub(crate) fn format_with_line_numbers(content: &str, first_line_num: usize) -> 
 pub struct MemoryGetImpl;
 
 impl crate::types::tool_metadata::ToolMetadata for MemoryGetImpl {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Read,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: ReadShared,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::MemoryGet
     }

@@ -58,7 +58,10 @@ pub fn load_media_tool_config(
 pub fn image_gen_config(cfg: &Config, credentials: &MediaToolCredentials) -> ImageGenConfig {
     let base_url = cfg.endpoints.xai_api_base_url.clone();
     ImageGenConfig::Enabled {
-        api_key: credentials.static_bearer.clone(),
+        api_key: credentials
+            .static_bearer
+            .clone()
+            .filter(|_| crate::util::is_xai_api_bearer_url(&base_url)),
         extra_headers: media_headers(cfg, &base_url),
         base_url,
         image_gen_enabled: cfg.resolve_image_gen().value,
@@ -85,7 +88,10 @@ pub fn video_gen_config(cfg: &Config, credentials: &MediaToolCredentials) -> Vid
     }
     let base_url = cfg.endpoints.xai_api_base_url.clone();
     VideoGenConfig::Enabled {
-        api_key: credentials.static_bearer.clone(),
+        api_key: credentials
+            .static_bearer
+            .clone()
+            .filter(|_| crate::util::is_xai_api_bearer_url(&base_url)),
         extra_headers: media_headers(cfg, &base_url),
         base_url,
         zdr_video_output_s3: zdr_video_output_s3.map(Box::new),
@@ -104,7 +110,7 @@ fn media_headers(cfg: &Config, base_url: &str) -> indexmap::IndexMap<String, Str
     inject_proxy_headers(
         &mut headers,
         cfg.client_version.as_deref(),
-        cfg.endpoints.alpha_test_key.as_deref(),
+        &xai_grok_shell_base::provider::ProviderConfig::utility(base_url, false),
         base_url,
     );
     headers

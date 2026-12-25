@@ -44,6 +44,8 @@ pub fn config_schema() -> Schema {
     // snapshots the generator's definitions at that point, so a type first
     // referenced afterwards would dangle.
     generator.subschema_for::<ConfigModelOverride>();
+    let provider = generator.subschema_for::<super::model_providers::ModelProviderConfig>();
+    let auth = generator.subschema_for::<xai_grok_config_types::AuthProviderConfig>();
     let mut schema = generator.root_schema_for::<Config>();
 
     // Inject the `model` root property: `[model.<id>]` override rows are parsed
@@ -63,6 +65,14 @@ pub fn config_schema() -> Schema {
     row.insert("additionalProperties".into(), row_ref.to_value());
     if let Some(Value::Object(properties)) = schema.ensure_object().get_mut("properties") {
         properties.insert("model".into(), Value::Object(row));
+        for (name, definition) in [("model_providers", provider), ("auth_provider", auth)] {
+            properties.insert(
+                name.into(),
+                serde_json::json!({
+                    "type": "object", "additionalProperties": definition.to_value()
+                }),
+            );
+        }
     }
 
     schema

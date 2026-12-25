@@ -829,6 +829,7 @@ pub(super) mod tests {
         a.config.max_completion_tokens = Some(8192);
         a.config.extra_headers = indexmap::indexmap! { "x-u6-row".into() => "a".into() };
         a.credentials = xai_chat_state::Credentials {
+            route: None,
             api_key: Some("u6-a-key".into()),
             auth_type: xai_chat_state::AuthType::ApiKey,
             alpha_test_key: Some("u6-a-alpha".into()),
@@ -1174,6 +1175,16 @@ pub(super) mod tests {
     }
 
     impl xai_grok_tools::types::tool_metadata::ToolMetadata for AuxiliaryMcpTool {
+        xai_grok_tools::tool_contract! {
+            input_schema: Self,
+            llm_input_schema: Remote,
+            side_effects: Unknown,
+            replay_policy: Never,
+            turn_scope: Owned,
+            concurrency: WriteExclusive,
+            surface_policy: Dynamic,
+        }
+
         fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
             xai_grok_tools::types::tool::ToolKind::Other
         }
@@ -1724,6 +1735,16 @@ pub(super) mod tests {
     }
 
     impl xai_grok_tools::types::tool_metadata::ToolMetadata for ParentGoldenTool {
+        xai_grok_tools::tool_contract! {
+            input_schema: Self,
+            llm_input_schema: Remote,
+            side_effects: Unknown,
+            replay_policy: Never,
+            turn_scope: Owned,
+            concurrency: WriteExclusive,
+            surface_policy: Dynamic,
+        }
+
         fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
             self.kind
         }
@@ -1888,6 +1909,7 @@ pub(super) mod tests {
         binding.config.max_completion_tokens = Some(512);
         binding.config.extra_headers.clear();
         binding.credentials = xai_chat_state::Credentials {
+            route: None,
             api_key: Some("parent-capture-fixture".into()),
             auth_type: xai_chat_state::AuthType::ApiKey,
             alpha_test_key: None,

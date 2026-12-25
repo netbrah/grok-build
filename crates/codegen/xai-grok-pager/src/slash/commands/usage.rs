@@ -13,9 +13,7 @@ pub struct UsageCommand;
 
 /// Detect external-auth installs once at pager startup.
 pub(crate) fn detect_external_auth_provider(auth_methods: &[acp::AuthMethod]) -> bool {
-    auth_methods.iter().any(auth_method_is_external_provider)
-        || auth_provider_env_set()
-        || auth_provider_config_set()
+    auth_methods.iter().any(auth_method_is_external_provider) || auth_provider_config_set()
 }
 
 fn auth_method_is_external_provider(method: &acp::AuthMethod) -> bool {
@@ -27,23 +25,11 @@ fn auth_method_is_external_provider(method: &acp::AuthMethod) -> bool {
         .unwrap_or(false)
 }
 
-fn auth_provider_env_set() -> bool {
-    std::env::var("GROK_AUTH_PROVIDER_COMMAND")
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty())
-}
-
 fn auth_provider_config_set() -> bool {
-    let Ok(raw) = xai_grok_shell::config::load_effective_config() else {
-        return false;
-    };
-    let Ok(cfg) = xai_grok_shell::agent::config::Config::new_from_toml_cfg(&raw) else {
-        return false;
-    };
-    cfg.grok_com_config
-        .auth_provider_command
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
+    xai_grok_shell::config::LoadedConfig::load()
+        .ok()
+        .and_then(|raw| xai_grok_shell::agent::config::Config::from_loaded_config(&raw).ok())
+        .is_some_and(|cfg| cfg.grok_com_config.has_external_provider())
 }
 
 impl SlashCommand for UsageCommand {

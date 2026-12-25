@@ -542,11 +542,10 @@ impl SessionActor {
         let mut config = self.reconstruct_full_config().await;
         #[cfg(test)]
         super::side_call::tests::after_auxiliary_capture(self).await;
-        if self.models_manager.model_shares_route(
-            &settings.model,
-            &config.base_url,
-            &config.api_backend,
-        ) {
+        if self
+            .models_manager
+            .model_shares_route(&settings.model, &config)
+        {
             config.model = settings.model.clone();
         }
         if self

@@ -190,6 +190,16 @@ impl xai_tool_runtime::ToolOutput for UpdateGoalOutput {}
 pub struct UpdateGoalTool;
 
 impl crate::types::tool_metadata::ToolMetadata for UpdateGoalTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: SessionMutation,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Configured,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::GoalUpdate
     }

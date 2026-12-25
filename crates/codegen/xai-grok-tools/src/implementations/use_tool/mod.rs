@@ -128,7 +128,7 @@ fn gateway_result_to_text(result: serde_json::Value) -> String {
     }
 }
 
-fn normalize_mcp_arguments(input: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_mcp_arguments(input: serde_json::Value) -> serde_json::Value {
     match input {
         serde_json::Value::String(s) => match serde_json::from_str(&s) {
             Ok(v @ serde_json::Value::Object(_)) => v,
@@ -151,6 +151,12 @@ async fn gateway_lookup(
     Option<crate::types::resources::ManagedGatewayToolSource>,
     Option<crate::types::resources::ManagedGatewayToolClient>,
 ) {
+    if let Some(inventory) = ctx.get::<crate::contract::ToolInventory>() {
+        return match inventory.gateway(tool_name) {
+            Some((source, client)) => (Some(source), Some(client)),
+            None => (None, None),
+        };
+    }
     let Some(resources) = crate::types::tool_metadata::shared_resources(ctx).ok() else {
         return (None, None);
     };
@@ -316,6 +322,16 @@ pub async fn validate_mcp_target(
 }
 
 impl crate::types::tool_metadata::ToolMetadata for UseTool {
+    crate::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Versioned,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> ToolKind {
         ToolKind::UseTool
     }

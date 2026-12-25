@@ -715,10 +715,10 @@ pub async fn run(
     let screen_mode_override = screen_mode_relaunch::take_screen_mode_env_override();
     let cancel = CancellationToken::new();
     let startup_start = std::time::Instant::now();
-    let raw_config = xai_grok_shell::config::load_effective_config()
+    let raw_config = xai_grok_shell::config::LoadedConfig::load()
         .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
     let (grok_com_config, proxy_base_url) =
-        match xai_grok_shell::agent::config::Config::new_from_toml_cfg(&raw_config) {
+        match xai_grok_shell::agent::config::Config::from_loaded_config(&raw_config) {
             Ok(c) => (c.grok_com_config, c.endpoints.proxy_url()),
             Err(e) => {
                 tracing::warn!(error = %e, "failed to parse config for auth refresh, using defaults");
@@ -790,7 +790,7 @@ pub async fn run(
         None
     };
     seed_remote_ui_caches(remote_settings.as_ref());
-    let raw_config = xai_grok_shell::config::load_effective_config()
+    let raw_config = xai_grok_shell::config::LoadedConfig::load()
         .map_err(|e| anyhow::anyhow!("Failed to load config: {e}"))?;
     xai_grok_shell::config::cache_standalone_memory_mode(
         xai_grok_shell::config::MemoryConfig::resolve(

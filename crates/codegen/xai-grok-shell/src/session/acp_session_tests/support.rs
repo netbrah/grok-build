@@ -787,6 +787,12 @@ pub(crate) fn install_permission_manager(
     actor.permissions = handle;
 }
 #[cfg(test)]
+pub(crate) fn approve_permission_prompts(actor: &mut SessionActor) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    install_permission_manager(actor, false, xai_acp_lib::AcpAgentGatewaySender::new(tx));
+    spawn_gateway_loop(rx);
+}
+#[cfg(test)]
 pub(crate) fn read_file_call(id: &str) -> ToolCallResponse {
     ToolCallResponse {
         id: id.to_string(),
@@ -1255,6 +1261,16 @@ pub(crate) async fn register_stub(bridge: &crate::tools::bridge::ToolBridge, nam
 #[derive(Debug, Clone)]
 pub(crate) struct StubMcpTool(pub(crate) &'static str);
 impl xai_grok_tools::types::tool_metadata::ToolMetadata for StubMcpTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+
     fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
         xai_grok_tools::types::tool::ToolKind::Other
     }
