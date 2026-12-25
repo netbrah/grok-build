@@ -1042,10 +1042,17 @@ impl MvpAgent {
             None
         };
         let registry_title_sync = self.registry_title_sync();
-        let (persistence_info, persistence) = crate::session::persistence::load_light(
+        let (persistence_info, persistence) = crate::session::persistence::load_for_attach(
             &session_info,
             backend.as_ref(),
-            false,
+            || {
+                if !self.session_registry.attach_waiter(&session_id)
+                    .is_some_and(|waiter| waiter.same_channel(&load_guard.rx))
+                {
+                    return Err(std::io::Error::other("session load was superseded"));
+                }
+                Ok(self.resident_handle(&session_id).map(|handle| handle.persistence_tx))
+            },
             crate::session::persistence::SessionDeps {
                 sampling_client: summary_client,
                 storage_mode: self.storage_mode.get(),
@@ -1199,6 +1206,20 @@ impl MvpAgent {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or_else(|| summary.prompt_display_cwd.clone());
+        if !self.session_registry.attach_waiter(&session_id)
+            .is_some_and(|waiter| waiter.same_channel(&load_guard.rx))
+        {
+            return Err(acp::Error::invalid_params().data("session load was superseded"));
+        }
+        if let Some(previous) = self.resident_handle(&session_id)
+            && !previous.persistence_tx.same_channel(&persistence.tx)
+        {
+            // The warm writer exited while Resume was in flight.
+            self.take_session(&session_id);
+            let _ = previous.cmd_tx.send(crate::session::SessionCommand::Shutdown(
+                crate::session::ShutdownKind::Graceful,
+            ));
+        }
         let restored_from_disk = if !self.is_resident(&session_id) {
             tracing::info!(
                 session_id = %session_id.0,

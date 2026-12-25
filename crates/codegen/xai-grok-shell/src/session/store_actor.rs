@@ -37,6 +37,10 @@ pub struct DispatchChat(ChatStateCommand);
 #[derive(Debug)]
 pub struct Retire(());
 
+pub(super) fn retire_writer(tx: &mpsc::UnboundedSender<PersistenceMsg>) {
+    let _ = tx.send(PersistenceMsg::Retire(Retire(())));
+}
+
 impl std::fmt::Debug for DispatchChat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DispatchChat")
@@ -222,7 +226,7 @@ enum ExternalEffect {
         auth_manager: Arc<xai_grok_login::AuthManager>,
         cut: Box<Backfill>,
     },
-    Retired(mpsc::UnboundedReceiver<PersistenceMsg>),
+    Retired(Vec<acp::SessionNotification>),
 }
 
 #[async_trait::async_trait]
@@ -677,7 +681,7 @@ impl SessionStoreActor {
                 port.clone(),
                 pin.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take(),
+                    .clone(),
             )),
             None => Box::new(xai_chat_state::NullChatPersistence),
         };
@@ -687,6 +691,7 @@ impl SessionStoreActor {
         if self.io.as_ref().is_some_and(|io| io.jobs.is_closed()) {
             let _ = ready.send(Err(closed()));
         } else if ready.send(Ok(key)).is_ok() {
+            pin.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
             self.chat = Some(chat);
         }
     }
@@ -857,6 +862,19 @@ impl SessionStoreActor {
                 owner.dispatch(msg).await;
             }
         };
+        rx.close();
+        let mut tail = Vec::new();
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                PersistenceMsg::AppendUpdateDurablyAndAck { respond_to, .. } => {
+                    let _ = respond_to.send(Err(AppendUpdateError::NotCommitted(closed())));
+                }
+                PersistenceMsg::Update(SessionUpdate::Acp(note)) if retired && had_remote => {
+                    tail.push(*note);
+                }
+                _ => {}
+            }
+        }
         drop(owner);
         port.close().await;
         if let Err(error) = worker.await {
@@ -864,7 +882,7 @@ impl SessionStoreActor {
         }
         // A displaced writeback generation may still have a remote-only ACP tail.
         if retired && had_remote {
-            let _ = effects.send(ExternalEffect::Retired(rx));
+            let _ = effects.send(ExternalEffect::Retired(tail));
         }
     }
 }
@@ -1099,16 +1117,11 @@ impl EffectManager {
                         relay.flush();
                     }
                 }
-                ExternalEffect::Retired(mut tail) => {
-                    if self.remote_sync.is_none() {
-                        continue;
-                    }
-                    while let Some(msg) = tail.recv().await {
-                        if let PersistenceMsg::Update(SessionUpdate::Acp(note)) = msg {
-                            self.queue_acp_sync(*note);
-                        }
-                    }
+                ExternalEffect::Retired(tail) => {
                     if let Some(sync) = &self.remote_sync {
+                        for note in tail {
+                            sync.queue(note);
+                        }
                         sync.flush();
                     }
                 }
@@ -3913,6 +3926,91 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         handle.tx.send(PersistenceMsg::WorkerForTest(tx)).unwrap();
         rx.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn explicit_wake_replaces_attached_owner_with_lingering_sender() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestGrokHomeGuard::set(home.path());
+        let info = session_info(home.path(), "wake-owner");
+        let dir = session_dir(&info);
+        let (old, _) = new(&info, default_model_id(), deps()).await.unwrap();
+        let _chat = attach_for_test(&old).await;
+        let lingering = old.tx.clone();
+        drop(old);
+        let next = new_with_explicit_dir(
+            &info, dir, default_model_id(), deps().sampling_client, String::new(),
+            ExplicitSessionOpen::Wake,
+        ).await.unwrap();
+        assert!(lingering.is_closed());
+        let _new_chat = attach_for_test(&next).await;
+    }
+
+    #[tokio::test]
+    async fn post_close_resume_ignores_a_background_sender() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestGrokHomeGuard::set(home.path());
+        let info = session_info(home.path(), "closed-owner");
+        let (old, _) = new(&info, default_model_id(), deps()).await.unwrap();
+        let chat = attach_for_test(&old).await;
+        chat.push_user_message(user("kept"));
+        sync(&old).await.unwrap();
+        drop(chat);
+        let lingering = old.tx.clone();
+        drop(old);
+        let (view, next) = load_for_attach(&info, None, || Ok(None), deps()).await.unwrap();
+        assert!(lingering.is_closed());
+        let chat = attach(&next, view.chat_history).await.unwrap();
+        assert_eq!(chat.get_conversation().await.last().unwrap().text_content(), "kept");
+    }
+
+    #[tokio::test]
+    async fn superseded_cold_attach_cannot_retire_its_successor() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestGrokHomeGuard::set(home.path());
+        let info = session_info(home.path(), "race-owner");
+        let (old, _) = new(&info, default_model_id(), deps()).await.unwrap();
+        let _stale = attach_for_test(&old).await;
+        let slot = Opening::reserve(&session_dir(&info)).await.unwrap();
+        let mut winner = Box::pin(load_for_attach(&info, None, || Ok(None), deps()));
+        assert!(futures::poll!(&mut winner).is_pending());
+        let mut stale = Box::pin(load_for_attach(&info, None, || Err(io::Error::other("superseded")), deps()));
+        assert!(futures::poll!(&mut stale).is_pending());
+        drop(slot);
+        let (view, next) = winner.await.unwrap();
+        assert!(stale.await.is_err());
+        retire_writer(&old.tx);
+        let _chat = attach(&next, view.chat_history).await.unwrap();
+        let (_, warm) = load_for_attach(&info, None, || Ok(Some(next.tx.clone())), deps()).await.unwrap();
+        assert!(warm.tx.same_channel(&next.tx));
+    }
+
+    #[tokio::test]
+    async fn retired_writeback_refuses_late_durable_updates() {
+        let store = IoStore::open("retired-writeback", true).await;
+        retire(&store.handle).await;
+        assert!(matches!(
+            store.handle.append_update_durably(store.message("too late")).await,
+            Err(DurableAppendError::NotCommitted(e)) if e.kind() == io::ErrorKind::BrokenPipe
+        ));
+    }
+
+    #[tokio::test]
+    async fn reconnect_recovers_when_writer_exits_during_resume() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestGrokHomeGuard::set(home.path());
+        let info = session_info(home.path(), "resume-race");
+        let (old, _) = new(&info, default_model_id(), deps()).await.unwrap();
+        let stop = worker(&old).await;
+        let gate = hold_writer(&old).await;
+        let mut resume = Box::pin(load_for_attach(&info, None, || Ok(Some(old.tx.clone())), deps()));
+        assert!(futures::poll!(&mut resume).is_pending());
+        tokio::task::yield_now().await;
+        stop.abort();
+        drop(gate);
+        let (view, fresh) = io_timeout(resume).await.unwrap();
+        assert!(!fresh.tx.same_channel(&old.tx));
+        let _chat = attach(&fresh, view.chat_history).await.unwrap();
     }
 
     #[tokio::test]

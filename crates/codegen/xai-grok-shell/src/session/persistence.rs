@@ -2528,9 +2528,6 @@ pub(crate) async fn new_with_explicit_dir(
     open: ExplicitSessionOpen,
 ) -> io::Result<PersistenceHandle> {
     let mut opening = store_actor::Opening::reserve(&target_dir).await?;
-    if let Some(handle) = opening.live() {
-        return Ok(handle);
-    }
     opening.retire().await;
     let storage = JsonlStorageAdapter::with_explicit_session_dir(target_dir);
     #[cfg(test)]
@@ -2673,10 +2670,35 @@ fn deleted_session_error(session_id: &str) -> io::Error {
     io::Error::other(format!("session id {session_id} was deleted and cannot be resumed"))
 }
 
+pub(crate) fn retire_writer(tx: &mpsc::UnboundedSender<PersistenceMsg>) {
+    store_actor::retire_writer(tx);
+}
+
+#[cfg(test)]
 pub(crate) async fn load_light(
     info: &Info,
     backend: Option<&crate::remote::BackendClient>,
     starts_attempt: bool,
+    deps: SessionDeps,
+) -> io::Result<(PersistedInfo, PersistenceHandle)> {
+    load_session_owner(info, backend, starts_attempt, || Ok(None), !starts_attempt, deps).await
+}
+
+pub(crate) async fn load_for_attach(
+    info: &Info,
+    backend: Option<&crate::remote::BackendClient>,
+    resident: impl Fn() -> io::Result<Option<mpsc::UnboundedSender<PersistenceMsg>>>,
+    deps: SessionDeps,
+) -> io::Result<(PersistedInfo, PersistenceHandle)> {
+    load_session_owner(info, backend, false, resident, false, deps).await
+}
+
+async fn load_session_owner(
+    info: &Info,
+    backend: Option<&crate::remote::BackendClient>,
+    starts_attempt: bool,
+    resident: impl Fn() -> io::Result<Option<mpsc::UnboundedSender<PersistenceMsg>>>,
+    join_open: bool,
     deps: SessionDeps,
 ) -> io::Result<(PersistedInfo, PersistenceHandle)> {
     if crate::session::tombstone::is_deleted(info.id.0.as_ref()) {
@@ -2703,18 +2725,26 @@ pub(crate) async fn load_light(
     let mut opening = store_actor::Opening::reserve(&session_dir(info)).await?;
     let mut source = backend;
     let mut persisted = loop {
-        if !starts_attempt && let Some(handle) = opening.live() {
+        // Check the winning attach under the physical-directory reservation.
+        // A sender kept by background work does not imply a resident chat.
+        let warm = resident()?;
+        if let Some(handle) = opening.live()
+            && (join_open || warm.is_some_and(|tx| tx.same_channel(&handle.tx)))
+        {
             let (respond_to, response) = tokio::sync::oneshot::channel();
-            handle
-                .tx
-                .send(PersistenceMsg::Resume { respond_to })
-                .map_err(|_| io::Error::other("session store stopped before reconnect"))?;
-            let data = response
-                .await
-                .map_err(|_| io::Error::other("session store lost reconnect reply"))??;
-            drop(opening);
-            touch_worktree_for_session(&loaded_info).await;
-            return Ok((PersistedInfo::loaded(data, &storage, &loaded_info), handle));
+            if handle.tx.send(PersistenceMsg::Resume { respond_to }).is_ok()
+                && let Ok(result) = response.await
+            {
+                match result {
+                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                    result => {
+                        let data = result?;
+                        drop(opening);
+                        touch_worktree_for_session(&loaded_info).await;
+                        return Ok((PersistedInfo::loaded(data, &storage, &loaded_info), handle));
+                    }
+                }
+            }
         }
         opening.retire().await;
         match storage.load_session_without_updates(&loaded_info).await {
