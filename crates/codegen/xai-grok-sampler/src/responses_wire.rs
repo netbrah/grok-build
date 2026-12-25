@@ -1617,6 +1617,7 @@ mod tests {
         .collect();
         let ccfg = SamplerConfig {
             base_url: "https://api.githubcopilot.com".into(),
+            model: "grok-4".into(),
             api_key: Some("leased-copilot".into()),
             api_backend: ApiBackend::Responses,
             extra_headers,

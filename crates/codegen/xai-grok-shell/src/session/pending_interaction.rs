@@ -13,11 +13,14 @@ use agent_client_protocol as acp;
 use xai_acp_lib::AcpAgentGatewaySender as GatewaySender;
 
 use crate::extensions::notification::{SessionNotification, SessionUpdate as XaiSessionUpdate};
+use crate::session::persistence::{PersistenceMsg, store_actor::StepStoreOp};
 use crate::session::script_replay_host::{
     ParkedHumanInteraction, ScriptReplayHost, SessionScriptReplayHost, StepIntentRequest,
 };
+use crate::session::storage::journal_v2::DEFAULT_MAX_CRASH_RESTARTS;
 use xai_grok_session_kernel::frame::{
-    PendingKind as KernelPendingKind, SignalKey, StepEffect, StepId, StepOutcome, WakeReason,
+    FrameClass, JournalEntryKind, PendingKind as KernelPendingKind, SignalKey, StepEffect, StepId,
+    StepOutcome, WakeReason,
 };
 
 /// Shared per-session map of open reverse-requests, keyed by `tool_call_id`.
@@ -243,7 +246,7 @@ impl PendingInteractionReservation {
     ) -> PendingInteractionGuard {
         let kernel_kind = self.kind.to_kernel();
         let unique_suffix = uuid::Uuid::now_v7().simple();
-        let own = if let Some(host) = self.replay_host {
+        let mut own = CancelParkedOnDrop(if let Some(host) = self.replay_host {
             let step_id = StepId::new(format!(
                 "interaction:{}:{}:{}",
                 self.kind.as_key_segment(),
@@ -285,7 +288,7 @@ impl PendingInteractionReservation {
             }
         } else {
             None
-        };
+        });
 
         let parent = if let (Some(parent_host), Some(child_id)) =
             (self.parent_mirror, self.child_session_id)
@@ -331,6 +334,7 @@ impl PendingInteractionReservation {
             None
         };
 
+        let own = own.0.take();
         let park_handle = (own.is_some() || parent.is_some()).then(|| DurableParkHandle {
             interaction_id: self.key.clone(),
             own,
@@ -357,12 +361,31 @@ pub(crate) async fn reemit_parked_interactions(
     session_id: &acp::SessionId,
     gateway: &GatewaySender,
 ) -> std::io::Result<Vec<ParkedHumanInteraction>> {
+    reemit_parked_interactions_filtered(host, pending, session_id, gateway, true)
+        .await
+        .map(|items| items.into_iter().map(|(item, _)| item).collect())
+}
+
+/// Same as [`reemit_parked_interactions`], returning `(item, inserted)` and allowing callers to
+/// skip `PendingKind::PlanApproval` entries when a plan-approval dialog is already live or
+/// in-flight (avoiding phantom `PendingInteraction`/`InteractionResolved` blips).
+pub(crate) async fn reemit_parked_interactions_filtered(
+    host: &SessionScriptReplayHost,
+    pending: &PendingInteractions,
+    session_id: &acp::SessionId,
+    gateway: &GatewaySender,
+    include_plan_approval: bool,
+) -> std::io::Result<Vec<(ParkedHumanInteraction, bool)>> {
     let parked = host
         .parked_human_interactions()
         .await
         .map_err(std::io::Error::other)?;
-    for item in &parked {
+    let mut out = Vec::with_capacity(parked.len());
+    for item in parked {
         let kind = PendingKind::from_kernel(item.kind);
+        if !include_plan_approval && kind == PendingKind::PlanApproval {
+            continue;
+        }
         let inserted = {
             let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(item.interaction_id.clone(), kind).is_none()
@@ -377,8 +400,94 @@ pub(crate) async fn reemit_parked_interactions(
                 },
             );
         }
+        out.push((item, inserted));
     }
-    Ok(parked)
+    Ok(out)
+}
+
+/// Single-flight RAII guard serializing `SessionActor::resume_plan_approval` per live
+/// `PendingInteractions` registry across async CAS/filesystem I/O.
+/// Holds an `Arc` clone of `pending` so its pointer identity remains uniquely reserved until drop.
+pub(crate) struct PlanApprovalResumeGuard {
+    _pending: PendingInteractions,
+    key: usize,
+}
+
+fn active_plan_approval_resumes() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static ACTIVE: std::sync::OnceLock<Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+impl PlanApprovalResumeGuard {
+    pub(crate) fn try_acquire(pending: &PendingInteractions) -> Option<Self> {
+        let key = Arc::as_ptr(pending) as usize;
+        let mut active = active_plan_approval_resumes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active.insert(key) {
+            Some(Self {
+                _pending: pending.clone(),
+                key,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for PlanApprovalResumeGuard {
+    fn drop(&mut self) {
+        let mut active = active_plan_approval_resumes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.key);
+    }
+}
+
+/// RAII cleanup guard for interaction IDs inserted into `pending` during reconnect re-drive.
+/// Removes any still-present keys and broadcasts `InteractionResolved` on drop.
+pub(crate) struct PendingInteractionKeysGuard {
+    pending: PendingInteractions,
+    gateway: GatewaySender,
+    session_id: acp::SessionId,
+    tool_call_ids: Vec<String>,
+}
+
+impl PendingInteractionKeysGuard {
+    pub(crate) fn new(
+        pending: PendingInteractions,
+        gateway: GatewaySender,
+        session_id: acp::SessionId,
+        tool_call_ids: Vec<String>,
+    ) -> Self {
+        Self {
+            pending,
+            gateway,
+            session_id,
+            tool_call_ids,
+        }
+    }
+}
+
+impl Drop for PendingInteractionKeysGuard {
+    fn drop(&mut self) {
+        let removed_ids: Vec<String> = {
+            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            self.tool_call_ids
+                .iter()
+                .filter(|id| map.remove(id.as_str()).is_some())
+                .cloned()
+                .collect()
+        };
+        for tool_call_id in removed_ids {
+            broadcast(
+                &self.gateway,
+                &self.session_id,
+                XaiSessionUpdate::InteractionResolved { tool_call_id },
+            );
+        }
+    }
 }
 
 /// Settle a previously parked Layer 4A human interaction rehydrated on reconnect and remove its
@@ -555,10 +664,68 @@ impl PendingInteractionGuard {
         }
         drop(self);
     }
+
+    /// Disarm durable cancel-on-drop while still cleaning up the in-memory pending entry.
+    /// Used ONLY on client-disconnect transport errors where the parked approval must stay open
+    /// in CAS for future reconnect re-emission.
+    pub(crate) fn disarm_durable_park(mut self) {
+        self.durable_park = None;
+        drop(self);
+    }
+}
+
+fn enqueue_cancel_and_settle_on_drop(host: &SessionScriptReplayHost, step_id: StepId) {
+    let (cancel_reply, _cancel_rx) = tokio::sync::oneshot::channel();
+    let _ = host
+        .persistence_tx()
+        .send(PersistenceMsg::StepStore(Box::new(
+            StepStoreOp::AppendFrame {
+                class: FrameClass::OutOfBand,
+                entry: Box::new(JournalEntryKind::StepCancelRequested {
+                    step_id: step_id.clone(),
+                    reason: "pending interaction dropped before resolution".to_owned(),
+                }),
+                max_crash_restarts: DEFAULT_MAX_CRASH_RESTARTS,
+                reply: cancel_reply,
+            },
+        )));
+    let (settle_reply, _settle_rx) = tokio::sync::oneshot::channel();
+    let _ = host
+        .persistence_tx()
+        .send(PersistenceMsg::StepStore(Box::new(
+            StepStoreOp::AppendFrame {
+                class: FrameClass::InBand,
+                entry: Box::new(JournalEntryKind::StepSettled {
+                    step_id,
+                    outcome: StepOutcome::Cancelled,
+                }),
+                max_crash_restarts: DEFAULT_MAX_CRASH_RESTARTS,
+                reply: settle_reply,
+            },
+        )));
+}
+
+struct CancelParkedOnDrop(Option<(SessionScriptReplayHost, StepId)>);
+
+impl Drop for CancelParkedOnDrop {
+    fn drop(&mut self) {
+        if let Some((host, step_id)) = self.0.take() {
+            enqueue_cancel_and_settle_on_drop(&host, step_id);
+        }
+    }
 }
 
 impl Drop for PendingInteractionGuard {
     fn drop(&mut self) {
+        // When a turn future is aborted mid-await without explicit `resolve`, `cancel`, or
+        // `disarm_durable_park`, synchronously enqueue `StepCancelRequested` + `StepSettled(Cancelled)`
+        // onto the FIFO single-writer `SessionStoreActor` channel so cancelled interactions never
+        // survive as ghost parked dialogs across reconnects.
+        if let Some(handle) = self.durable_park.take() {
+            for (host, step_id) in [handle.own, handle.parent].into_iter().flatten() {
+                enqueue_cancel_and_settle_on_drop(&host, step_id);
+            }
+        }
         let removed = {
             let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&self.tool_call_id).is_some()
@@ -894,8 +1061,9 @@ mod tests {
             .resolve("delivery-q-1", Some(br#"{"answers":{"0":"yes"}}"#))
             .await;
 
-        // Drop remaining in-memory guards (simulating process disconnect without resolution).
-        drop(guards);
+        // Leak remaining in-memory guards without running Drop (simulating sudden process crash
+        // without unwinding or explicit cancel).
+        std::mem::forget(guards);
 
         // Simulate writer handover / restart on disk and verify all 4 surviving parked gates
         // plus their exact CAS prompt_payload_blob bytes survive crash recovery!
@@ -1145,5 +1313,175 @@ mod tests {
         assert!(child_host.parked_human_interactions().await.unwrap().is_empty());
         assert!(parent_host.parked_human_interactions().await.unwrap().is_empty());
         assert!(parent_reg.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn guard_drop_on_turn_abort_cancels_and_settles_without_ghost_reconnect_while_disarm_preserves_park()
+    {
+        use crate::session::persistence::{
+            TestGrokHomeGuard,
+            store_actor::{self, tests::test_store},
+        };
+        use crate::session::storage::journal_v2;
+
+        let (parent_home, parent_handle, _parent_chat, parent_dir) = test_store().await;
+        let _parent_guard = TestGrokHomeGuard::set(parent_home.path());
+        let (_child_home, child_handle, _child_chat, _child_dir) = test_store().await;
+        let parent_host = SessionScriptReplayHost::new(parent_handle.tx.clone());
+        let child_host = SessionScriptReplayHost::new(child_handle.tx.clone());
+
+        let reg = new_registry();
+        let sid = acp::SessionId::new("abort-drop-root");
+        let (gw_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let gw = GatewaySender::new(gw_tx);
+
+        let root_target = PendingInteractionTarget::root(reg.clone(), sid.clone())
+            .with_optional_replay_host(Some(parent_host.clone()));
+        let child_target = PendingInteractionTarget::for_child(
+            reg.clone(),
+            sid.clone(),
+            "child-abort-1".into(),
+        )
+        .with_optional_replay_host(Some(child_host.clone()))
+        .with_optional_parent_mirror(Some(parent_host.clone()));
+
+        // Park tool Permission, MCP file-input Permission, PlanApproval, and child mirrored Permission.
+        let perm_guard = root_target
+            .prepare("perm-abort", PendingKind::Permission)
+            .park_and_arm(gw.clone(), "perm-abort", None, br#"{"tool":"bash"}"#)
+            .await;
+        let mcp_perm_guard = root_target
+            .prepare("mcp-perm-abort", PendingKind::Permission)
+            .park_and_arm(gw.clone(), "mcp-perm-abort", None, br#"{"source_file":"a.txt"}"#)
+            .await;
+        let plan_abort_guard = root_target
+            .prepare("plan-abort", PendingKind::PlanApproval)
+            .park_and_arm(
+                gw.clone(),
+                "plan-abort",
+                None,
+                br#"{"sessionId":"abort-drop-root","toolCallId":"plan-abort","planContent":"1. Aborted"}"#,
+            )
+            .await;
+        let child_perm_guard = child_target
+            .prepare("child-perm-abort", PendingKind::Permission)
+            .park_and_arm(gw.clone(), "child-perm-abort", None, br#"{"tool":"child_bash"}"#)
+            .await;
+        // Also park a PlanApproval that simulates a client disconnect (explicitly disarmed).
+        let plan_disconnect_guard = root_target
+            .prepare("plan-disconnect", PendingKind::PlanApproval)
+            .park_and_arm(
+                gw.clone(),
+                "plan-disconnect",
+                None,
+                br#"{"sessionId":"abort-drop-root","toolCallId":"plan-disconnect","planContent":"1. Keep"}"#,
+            )
+            .await;
+
+        assert_eq!(parent_host.parked_human_interactions().await.unwrap().len(), 5);
+        assert_eq!(child_host.parked_human_interactions().await.unwrap().len(), 1);
+
+        // Simulate turn abort by dropping the 4 guards without resolve/cancel.
+        drop(perm_guard);
+        drop(mcp_perm_guard);
+        drop(plan_abort_guard);
+        drop(child_perm_guard);
+        // Simulate client disconnect by disarming durable park on the 5th guard.
+        plan_disconnect_guard.disarm_durable_park();
+
+        // In-memory registry must be completely cleared.
+        assert!(reg.lock().unwrap().is_empty());
+
+        // Child host must have zero parked dialogs remaining.
+        assert!(child_host.parked_human_interactions().await.unwrap().is_empty());
+
+        // Parent host reconnect must see ONLY `plan-disconnect`, with zero ghost aborted dialogs.
+        let fresh_reg = new_registry();
+        let (reemit_tx, _reemit_rx) = tokio::sync::mpsc::unbounded_channel();
+        let reemit_gw = GatewaySender::new(reemit_tx);
+        let parked = reemit_parked_interactions(&parent_host, &fresh_reg, &sid, &reemit_gw)
+            .await
+            .unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].interaction_id, "plan-disconnect");
+
+        // Verify persistence across writer handover / restart on disk as well.
+        store_actor::retire_writer(&parent_handle.tx);
+        drop(parent_handle);
+        tokio::task::yield_now().await;
+
+        let recovered_journal = journal_v2::Journal::acquire(&parent_dir).unwrap();
+        let fold = recovered_journal.lock().unwrap().step_state();
+        let parked_ids: Vec<String> = fold
+            .steps
+            .values()
+            .filter_map(|record| {
+                if record.phase == xai_grok_session_kernel::step_fold::StepPhase::Parked
+                    && let Some(xai_grok_session_kernel::frame::ParkReason::HumanInteraction {
+                        interaction_id,
+                        ..
+                    }) = &record.park_reason
+                {
+                    Some(interaction_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(parked_ids, vec!["plan-disconnect".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn park_and_arm_drop_mid_parent_mirror_cancels_already_parked_own_step() {
+        use crate::session::persistence::store_actor::tests::test_store;
+
+        let (_child_home, child_handle, _child_chat, _child_dir) = test_store().await;
+        let child_host = SessionScriptReplayHost::new(child_handle.tx.clone());
+        // Stalled parent persistence channel (no actor draining it yet) so `parent_host` awaits
+        // after `own` has already committed `StepParked`.
+        let (stalled_parent_tx, mut stalled_parent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let stalled_parent_host = SessionScriptReplayHost::new(stalled_parent_tx);
+
+        let reg = new_registry();
+        let sid = acp::SessionId::new("abort-mid-park-root");
+        let (gw_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let gw = GatewaySender::new(gw_tx);
+
+        let child_target = PendingInteractionTarget::for_child(
+            reg.clone(),
+            sid.clone(),
+            "child-mid-park".into(),
+        )
+        .with_optional_replay_host(Some(child_host.clone()))
+        .with_optional_parent_mirror(Some(stalled_parent_host));
+
+        let mut park_fut = Box::pin(
+            child_target
+                .prepare("child-perm-mid-park", PendingKind::Permission)
+                .park_and_arm(gw, "child-perm-mid-park", None, br#"{"tool":"bash"}"#),
+        );
+
+        // Drive until `own` has parked and `park_and_arm` has moved on to sending its first
+        // persistence op to `parent_host`.
+        tokio::select! {
+            _ = &mut park_fut => panic!("park_and_arm should stall on parent_host"),
+            msg = stalled_parent_rx.recv() => {
+                assert!(msg.is_some(), "expected parent_host op after own park");
+            }
+        }
+        assert_eq!(
+            child_host.parked_human_interactions().await.unwrap().len(),
+            1,
+            "own step should already be parked before abort"
+        );
+
+        // Abort the turn by dropping `park_and_arm` mid-await.
+        drop(park_fut);
+
+        assert!(
+            child_host.parked_human_interactions().await.unwrap().is_empty(),
+            "dropping park_and_arm mid-parent-park must cancel and settle own StepParked"
+        );
+        assert!(reg.lock().unwrap().is_empty());
     }
 }

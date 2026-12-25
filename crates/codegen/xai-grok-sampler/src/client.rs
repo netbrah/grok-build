@@ -2361,7 +2361,17 @@ pub(crate) fn extract_copilot_gemini_thought_signatures(
             ConversationItem::Assistant(_) => {
                 signatures.push(pending_sig.take());
             }
-            ConversationItem::BackendToolCall(_) | ConversationItem::Discovery { .. } => {}
+            item @ (ConversationItem::BackendToolCall(_) | ConversationItem::Discovery { .. }) => {
+                // `conversation_to_chat_messages` preserves pending reasoning across these items
+                // while emitting a synthetic message (whose role is `Assistant` for `Discovery`
+                // and all non-user/system `BackendToolCall`s). Push `None` for every emitted
+                // assistant message so subsequent real assistant turns stay index-aligned.
+                if xai_grok_sampling_types::conversation_item_to_chat_message(item).role
+                    == xai_grok_sampling_types::Role::Assistant
+                {
+                    signatures.push(None);
+                }
+            }
             ConversationItem::System(_)
             | ConversationItem::User(_)
             | ConversationItem::ToolResult(_) => {
@@ -2756,6 +2766,13 @@ impl SamplingClient {
                     "leased route requires a leased credential and exact pinned HTTPS origin",
                 ));
             }
+            if provider.profile == xai_grok_shell_base::provider::RouteProfile::CopilotPlan
+                && config.model.trim().is_empty()
+            {
+                return Err(SamplingError::InvalidConfiguration(
+                    "CopilotPlan route requires a non-empty model",
+                ));
+            }
         } else if config
             .bearer_resolver
             .as_ref()
@@ -2922,7 +2939,7 @@ impl SamplingClient {
 
         let effective_api_backend = match provider.profile {
             xai_grok_shell_base::provider::RouteProfile::ChatGptPlan => ApiBackend::Responses,
-            xai_grok_shell_base::provider::RouteProfile::CopilotPlan if !config.model.is_empty() => {
+            xai_grok_shell_base::provider::RouteProfile::CopilotPlan => {
                 match xai_grok_auth::copilot_backend_for_model(&config.model) {
                     xai_grok_auth::CopilotWireBackend::Responses { .. } => ApiBackend::Responses,
                     xai_grok_auth::CopilotWireBackend::ChatCompletions { .. } => {
@@ -5010,7 +5027,9 @@ impl SamplingClient {
         let should_retry = extract_should_retry(response.headers());
         let bytes = response.bytes().await?;
         if !status.is_success() {
-            if let Some(error) = classify_rejection(ApiBackend::Messages, status, should_retry, &bytes) {
+            if let Some(error) =
+                self.classify_rejection_with_lease(ApiBackend::Messages, status, should_retry, &bytes)
+            {
                 return Err(crate::replay::with_messages_coordinate(error, encoded.as_bytes()));
             }
             if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -5258,7 +5277,9 @@ impl SamplingClient {
             let retry_after_secs = extract_retry_after(response.headers());
             let should_retry = extract_should_retry(response.headers());
             let bytes = response.bytes().await?;
-            if let Some(error) = classify_rejection(ApiBackend::Messages, status, should_retry, &bytes) {
+            if let Some(error) =
+                self.classify_rejection_with_lease(ApiBackend::Messages, status, should_retry, &bytes)
+            {
                 return Err(crate::replay::with_messages_coordinate(error, encoded.as_bytes()));
             }
             if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -6106,7 +6127,12 @@ impl SamplingClient {
             let should_retry = extract_should_retry(response.headers());
             let header_retry_after = extract_retry_after(response.headers());
             let bytes = response.bytes().await?;
-            if let Some(error) = classify_rejection(ApiBackend::GenerateContent, status, should_retry, &bytes) {
+            if let Some(error) = self.classify_rejection_with_lease(
+                ApiBackend::GenerateContent,
+                status,
+                should_retry,
+                &bytes,
+            ) {
                 return Err(error);
             }
             if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -6379,7 +6405,12 @@ impl SamplingClient {
             let should_retry = extract_should_retry(response.headers());
             let header_retry_after = extract_retry_after(response.headers());
             let bytes = response.bytes().await?;
-            if let Some(error) = classify_rejection(ApiBackend::Interactions, status, should_retry, &bytes) {
+            if let Some(error) = self.classify_rejection_with_lease(
+                ApiBackend::Interactions,
+                status,
+                should_retry,
+                &bytes,
+            ) {
                 return Err(error);
             }
             if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -14427,5 +14458,267 @@ mod tests {
             "compaction request must never inject <multi_agent_mode> even when delegation tools are present: {serialized}"
         );
         assert!(matches!(anchor, DAnchorState::Anchor(None)));
+    }
+
+    #[test]
+    fn copilot_gemini_thought_signature_aligns_across_discovery_and_backend_tool_calls() {
+        use std::sync::Arc;
+        use xai_grok_sampling_types::{
+            AssistantItem, BackendToolCallItem, BackendToolKind, CodexRawInputItem,
+            ConversationItem, ReasoningItemStore, ToolCall, conversation_to_chat_messages, rs,
+            tool_search::ToolSearchItem,
+        };
+
+        let discovery_before = ConversationItem::Discovery {
+            item: ToolSearchItem::from_wire(serde_json::json!({
+                "type": "tool_search_call",
+                "id": "ts_1",
+                "call_id": "ts_call_1",
+                "execution": "server",
+                "arguments": {"query": "read"}
+            }))
+            .expect("discovery item"),
+        };
+        let backend_assistant = ConversationItem::BackendToolCall(BackendToolCallItem {
+            kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
+                id: "ws_1".to_owned(),
+                status: rs::WebSearchCallStatus::Completed,
+                action: None,
+            }),
+        });
+        // A CodexRawInput item with `role: "user"` emits a `user` message and must NOT shift the
+        // assistant-message index.
+        let backend_user = ConversationItem::BackendToolCall(BackendToolCallItem {
+            kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                source_affinity: None,
+                id: "codex_user_1".to_owned(),
+                raw: serde_json::json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": "compacted user stub"
+                }),
+                cross_provider_fallback: None,
+                mint_tag: None,
+            }),
+        });
+        let discovery_between_reasoning_and_assistant = ConversationItem::Discovery {
+            item: ToolSearchItem::from_wire(serde_json::json!({
+                "type": "tool_search_call",
+                "id": "ts_2",
+                "call_id": "ts_call_2",
+                "execution": "server",
+                "arguments": {"query": "edit"}
+            }))
+            .expect("mid-turn discovery item"),
+        };
+
+        let items = vec![
+            ConversationItem::user("check repo"),
+            discovery_before,
+            backend_assistant,
+            backend_user,
+            ConversationItem::Reasoning(ReasoningItemStore::from(rs::ReasoningItem {
+                id: Some("rs_gemini_1".to_owned()),
+                summary: vec![],
+                content: None,
+                encrypted_content: Some("GEMINI_SIG_ALIGNED".to_owned()),
+                status: None,
+            })),
+            discovery_between_reasoning_and_assistant,
+            ConversationItem::Assistant(AssistantItem {
+                replay: None,
+                content: Arc::from(""),
+                tool_calls: vec![ToolCall {
+                    namespace: None,
+                    id: Arc::from("call_real_1"),
+                    name: "read_file".to_owned(),
+                    arguments: Arc::from("{\"path\":\"src/lib.rs\"}"),
+                }],
+                model_id: None,
+                model_fingerprint: None,
+                reasoning_effort: None,
+            }),
+        ];
+
+        let sigs = extract_copilot_gemini_thought_signatures(&items);
+        assert_eq!(
+            sigs,
+            vec![None, None, None, Some("GEMINI_SIG_ALIGNED".to_owned())],
+            "Discovery and assistant-role BackendToolCall stubs must push None while preserving pending_sig"
+        );
+
+        let chat_messages = conversation_to_chat_messages(items);
+        let mut payload = serde_json::json!({
+            "model": "gemini-2.5-pro",
+            "messages": chat_messages,
+        });
+        inject_copilot_gemini_thought_signatures(&mut payload, &sigs);
+
+        let messages = payload["messages"].as_array().expect("messages array");
+        let assistant_messages: Vec<&serde_json::Value> = messages
+            .iter()
+            .filter(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("assistant"))
+            .collect();
+        assert_eq!(assistant_messages.len(), 4);
+        for (idx, stub) in assistant_messages[..3].iter().enumerate() {
+            assert!(
+                stub.get("thought_signature").is_none(),
+                "synthetic assistant stub {idx} must not steal thought_signature: {stub}"
+            );
+        }
+        assert_eq!(
+            assistant_messages[3]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "GEMINI_SIG_ALIGNED",
+            "real Gemini tool-calling assistant turn must receive the aligned thought_signature"
+        );
+    }
+
+    #[tokio::test]
+    async fn copilot_plan_rejects_empty_model_and_messages_errors_use_lease_classification() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use xai_grok_shell_base::provider::{
+            AuthMethod, ModelBinding, ProviderConfig, ProviderSelection, RouteProfile,
+        };
+
+        // 1. CopilotPlan with empty or whitespace-only model must fail closed (never fall through
+        //    to `config.api_backend`, e.g., ApiBackend::Messages).
+        for empty_model in ["", "   "] {
+            let provider = ProviderConfig::resolve(
+                &ProviderSelection {
+                    profile: Some(RouteProfile::CopilotPlan),
+                    ..Default::default()
+                },
+                "https://api.githubcopilot.com",
+                Some(xai_grok_sampling_types::ModelFamily::Anthropic),
+                AuthMethod::LeasedCredential,
+                xai_grok_sampling_types::AuthScheme::Bearer,
+            );
+            let err = SamplingClient::new(SamplerConfig {
+                base_url: "https://api.githubcopilot.com".into(),
+                model: empty_model.into(),
+                api_key: Some("leased-copilot".into()),
+                api_backend: ApiBackend::Messages,
+                route: Some(Arc::new(ModelBinding {
+                    provider,
+                    helper_scope: None,
+                    wire_capabilities: xai_grok_sampling_types::WireCapabilities::default(),
+                    model_family: Some(xai_grok_sampling_types::ModelFamily::Anthropic),
+                    compression: None,
+                    strict_responses_input: false,
+                    normalize_content_types: false,
+                })),
+                ..Default::default()
+            })
+            .expect_err("CopilotPlan with empty model must fail closed");
+            assert!(
+                matches!(err, SamplingError::InvalidConfiguration(_)),
+                "expected InvalidConfiguration, got {err:?}"
+            );
+        }
+
+        // 2. Both `create_message_attempt` and `create_message_stream_inner` must route HTTP
+        //    errors through `classify_rejection_with_lease` (invalidating cached leases and
+        //    returning non-retryable Api errors instead of SamplingError::Auth on 401).
+        #[derive(Debug)]
+        struct CountingLeaseResolver(Arc<AtomicUsize>);
+        impl crate::config::BearerResolver for CountingLeaseResolver {
+            fn current_bearer(&self) -> Option<String> {
+                Some("leased-tok".into())
+            }
+            fn invalidate_cached_lease(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":{"code":"subscription_sharing_invalid_user","message":"lease invalidated"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let client = SamplingClient::new(SamplerConfig {
+            base_url: format!("http://{addr}"),
+            model: "claude-opus-4-6".into(),
+            api_backend: ApiBackend::Messages,
+            bearer_resolver: Some(Arc::new(CountingLeaseResolver(invalidations.clone()))),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let make_msg_req = || {
+            let mut req = ConversationRequest::from_items(vec![
+                xai_grok_sampling_types::ConversationItem::user("hi"),
+            ]);
+            req.model = Some("claude-opus-4-6".into());
+            let built = xai_grok_sampling_types::conversation::build_messages_request_for_session(
+                &req,
+                &[],
+            );
+            MessagesRequestWrapper::new(built)
+        };
+
+        let attempt_err = client
+            .create_message_attempt(make_msg_req(), None)
+            .await
+            .expect_err("non-streaming messages must classify lease refusal");
+        assert!(
+            matches!(
+                attempt_err,
+                SamplingError::Api {
+                    should_retry: Some(false),
+                    error_code: Some(xai_grok_sampling_types::ApiErrorCode::Other(ref code)),
+                    ..
+                } if code == "subscription_sharing_invalid_user"
+            ),
+            "expected non-retryable leased refusal on create_message_attempt, got {attempt_err:?}"
+        );
+
+        let stream_err = match client
+            .create_message_stream_inner(
+                make_msg_req(),
+                None,
+                None,
+                crate::span_timing::Region::from_span(tracing::Span::none()),
+                None,
+            )
+            .await
+        {
+            Ok(_) => panic!("streaming messages must classify lease refusal"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                stream_err,
+                SamplingError::Api {
+                    should_retry: Some(false),
+                    error_code: Some(xai_grok_sampling_types::ApiErrorCode::Other(ref code)),
+                    ..
+                } if code == "subscription_sharing_invalid_user"
+            ),
+            "expected non-retryable leased refusal on create_message_stream_inner, got {stream_err:?}"
+        );
+        assert_eq!(
+            invalidations.load(Ordering::SeqCst),
+            2,
+            "both Messages error paths must invalidate cached lease via classify_rejection_with_lease"
+        );
+        server.await.unwrap();
     }
 }

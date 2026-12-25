@@ -407,3 +407,482 @@ async fn resume_no_plan_md_clears_flag_without_request() {
         })
         .await;
 }
+
+/// Dropping `request_plan_approval` mid-await (turn cancel) must cancel and settle the durable
+/// Layer 4A `StepParked` frame so subsequent reconnects see ZERO ghost plan dialogs.
+#[tokio::test(flavor = "current_thread")]
+async fn request_plan_approval_future_drop_cancels_durable_park_without_ghost_reconnect() {
+    use crate::session::persistence::store_actor::tests::test_store;
+    use crate::session::script_replay_host::SessionScriptReplayHost;
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_home, handle, _chat, _dir) = test_store().await;
+            let host = SessionScriptReplayHost::new(handle.tx.clone());
+            let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut actor, _ev) =
+                create_test_actor_ex(0, 256_000, 85, gateway_tx, handle.tx.clone()).await;
+            actor.startup_hints.step_replay_host = Some(host.clone());
+            let actor = std::sync::Arc::new(actor);
+
+            let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+            let responder = tokio::task::spawn_local(async move {
+                let mut parked_tx = Some(parked_tx);
+                while let Some(msg) = gateway_rx.recv().await {
+                    match msg {
+                        xai_acp_lib::AcpClientMessage::ExtMethod(args) => {
+                            if let Some(tx) = parked_tx.take() {
+                                let _ = tx.send(args);
+                            }
+                        }
+                        xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                            let _ = args.response_tx.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let tool_call_id = acp::ToolCallId::new(Arc::from("tc-drop-durable"));
+            let mut fut =
+                Box::pin(actor.request_plan_approval(&tool_call_id, Some("# Plan".into())));
+            let held_ext = tokio::select! {
+                _ = &mut fut => panic!("request should still be parked"),
+                ext = parked_rx => ext.unwrap(),
+            };
+            assert_eq!(host.parked_human_interactions().await.unwrap().len(), 1);
+
+            // Abort/drop the future mid-await (simulating SessionCommand::Cancel).
+            drop(fut);
+            drop(held_ext);
+            responder.abort();
+
+            assert!(!actor.plan_mode.lock().is_awaiting_plan_approval());
+            assert!(actor.pending_interactions.lock().unwrap().is_empty());
+            assert!(
+                host.parked_human_interactions().await.unwrap().is_empty(),
+                "dropped plan approval must cancel and settle durable StepParked"
+            );
+
+            // Reconnect must emit ZERO ghost dialogs.
+            let (completion_tx, _completion_rx) = tokio::sync::mpsc::unbounded_channel();
+            actor.clone().resume_plan_approval(completion_tx).await;
+            assert!(actor.pending_interactions.lock().unwrap().is_empty());
+        })
+        .await;
+}
+
+/// Concurrent attach while a CAS-parked plan approval is already being re-driven must NOT bypass
+/// duplicate protection or mint extra `StepParked` frames, and a disconnect error during resume
+/// must clean up `S1.interaction_id` from `pending_interactions` while keeping `S1` parked for
+/// the next reconnect.
+#[tokio::test(flavor = "current_thread")]
+async fn resume_plan_approval_blocks_concurrent_attach_with_cas_park_and_cleans_up_on_disconnect() {
+    use crate::session::persistence::store_actor::tests::test_store;
+    use crate::session::script_replay_host::SessionScriptReplayHost;
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_home, handle, _chat, _dir) = test_store().await;
+            let host = SessionScriptReplayHost::new(handle.tx.clone());
+            let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut actor, _ev) =
+                create_test_actor_ex(0, 256_000, 85, gateway_tx, handle.tx.clone()).await;
+            actor.startup_hints.step_replay_host = Some(host.clone());
+            let actor = std::sync::Arc::new(actor);
+
+            // 1. Original turn parks `S1` and client disconnects (`Err`).
+            let disconnect_responder = tokio::task::spawn_local(async move {
+                while let Some(msg) = gateway_rx.recv().await {
+                    match msg {
+                        xai_acp_lib::AcpClientMessage::ExtMethod(args) => {
+                            drop(args);
+                            return gateway_rx;
+                        }
+                        xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                            let _ = args.response_tx.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+                gateway_rx
+            });
+            let orig_id = acp::ToolCallId::new(Arc::from("tc-plan-s1"));
+            assert!(
+                actor
+                    .request_plan_approval(&orig_id, Some("# Plan S1".into()))
+                    .await
+                    .is_err()
+            );
+            let mut gateway_rx = disconnect_responder.await.unwrap();
+            assert!(actor.pending_interactions.lock().unwrap().is_empty());
+            assert_eq!(host.parked_human_interactions().await.unwrap().len(), 1);
+
+            // 2. Client 1 attaches -> `resume_plan_approval` re-drives `S1`.
+            let (completion_tx, _completion_rx) = tokio::sync::mpsc::unbounded_channel();
+            let resume1 = tokio::task::spawn_local({
+                let actor = actor.clone();
+                let completion_tx = completion_tx.clone();
+                async move {
+                    actor.resume_plan_approval(completion_tx).await;
+                }
+            });
+
+            // Wait for Client 1's `x.ai/exit_plan_mode` reverse-request and hold it open.
+            let held_client1 = loop {
+                match gateway_rx.recv().await.unwrap() {
+                    xai_acp_lib::AcpClientMessage::ExtMethod(args) => break args,
+                    xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                        let _ = args.response_tx.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            };
+            let req1: serde_json::Value =
+                serde_json::from_str(held_client1.request.params.get()).unwrap();
+            assert_eq!(req1["toolCallId"], "tc-plan-s1");
+            assert_eq!(
+                host.parked_human_interactions().await.unwrap().len(),
+                1,
+                "re-driving S1 must not mint a duplicate StepParked frame S2"
+            );
+
+            // 3. While Client 1 is still deciding, Client 2 attaches concurrently.
+            actor
+                .clone()
+                .resume_plan_approval(completion_tx.clone())
+                .await;
+            // Drain any notifications: there must be ZERO duplicate ExtMethod reverse-requests.
+            while let Ok(msg) = gateway_rx.try_recv() {
+                if let xai_acp_lib::AcpClientMessage::ExtMethod(dup) = msg {
+                    panic!("concurrent attach must not emit duplicate ExtMethod: {dup:?}");
+                }
+            }
+            assert_eq!(
+                host.parked_human_interactions().await.unwrap().len(),
+                1,
+                "concurrent attach must not mint a third StepParked frame S3"
+            );
+
+            // 4. Client 1 disconnects without answering -> S1.interaction_id must be cleaned up
+            //    from `pending_interactions`, while S1 remains parked in CAS.
+            drop(held_client1);
+            resume1.await.unwrap();
+            assert!(
+                actor.pending_interactions.lock().unwrap().is_empty(),
+                "disconnect during resume must remove S1.interaction_id from pending_interactions"
+            );
+            assert!(actor.plan_mode.lock().is_awaiting_plan_approval());
+            assert_eq!(host.parked_human_interactions().await.unwrap().len(), 1);
+
+            // 5. Client 2 reconnects and approves -> settles S1 cleanly.
+            let approve_responder = tokio::task::spawn_local(async move {
+                while let Some(msg) = gateway_rx.recv().await {
+                    match msg {
+                        xai_acp_lib::AcpClientMessage::ExtMethod(args) => {
+                            let _ = args
+                                .response_tx
+                                .send(Ok(acp::ExtResponse::new(ext_response("abandoned"))));
+                            break;
+                        }
+                        xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                            let _ = args.response_tx.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            actor.clone().resume_plan_approval(completion_tx).await;
+            approve_responder.await.unwrap();
+
+            assert!(actor.pending_interactions.lock().unwrap().is_empty());
+            assert!(!actor.plan_mode.lock().is_awaiting_plan_approval());
+            assert!(
+                host.parked_human_interactions().await.unwrap().is_empty(),
+                "answering resumed plan approval must settle S1 in CAS"
+            );
+        })
+        .await;
+}
+
+/// True concurrent attaches racing across async I/O on a legacy `plan.md` resume (empty CAS)
+/// must be single-flighted so only ONE `x.ai/exit_plan_mode` reverse-request and ONE `StepParked`
+/// frame are emitted.
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_resume_plan_approval_on_legacy_plan_md_is_single_flight() {
+    use crate::session::persistence::store_actor::tests::test_store;
+    use crate::session::script_replay_host::SessionScriptReplayHost;
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_home, handle, _chat, _dir) = test_store().await;
+            let host = SessionScriptReplayHost::new(handle.tx.clone());
+            let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut actor, _ev) =
+                create_test_actor_ex(0, 256_000, 85, gateway_tx, handle.tx.clone()).await;
+            actor.startup_hints.step_replay_host = Some(host.clone());
+            let plan_path = actor.plan_mode.lock().plan_file_path().to_path_buf();
+            std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+            std::fs::write(&plan_path, "# Legacy Plan").unwrap();
+            actor.plan_mode.lock().set_awaiting_plan_approval(true);
+            let actor = std::sync::Arc::new(actor);
+
+            let (completion_tx, _completion_rx) = tokio::sync::mpsc::unbounded_channel();
+            // Dispatch two concurrent attaches before either finishes async I/O.
+            let resume1 = tokio::task::spawn_local({
+                let actor = actor.clone();
+                let completion_tx = completion_tx.clone();
+                async move {
+                    actor.resume_plan_approval(completion_tx).await;
+                }
+            });
+            let resume2 = tokio::task::spawn_local({
+                let actor = actor.clone();
+                let completion_tx = completion_tx.clone();
+                async move {
+                    actor.resume_plan_approval(completion_tx).await;
+                }
+            });
+
+            // Collect ExtMethod requests until one arrives, then give the racing task multiple
+            // turns to run so any TOCTOU duplicate surfaces deterministically.
+            let mut ext_requests = Vec::new();
+            let first = loop {
+                match gateway_rx.recv().await.unwrap() {
+                    xai_acp_lib::AcpClientMessage::ExtMethod(args) => break args,
+                    xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                        let _ = args.response_tx.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            };
+            ext_requests.push(first);
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+                while let Ok(msg) = gateway_rx.try_recv() {
+                    match msg {
+                        xai_acp_lib::AcpClientMessage::ExtMethod(args) => ext_requests.push(args),
+                        xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                            let _ = args.response_tx.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            assert_eq!(
+                ext_requests.len(),
+                1,
+                "concurrent legacy resume_plan_approval must emit exactly ONE ExtMethod"
+            );
+            assert_eq!(
+                host.parked_human_interactions().await.unwrap().len(),
+                1,
+                "concurrent legacy resume_plan_approval must mint at most ONE StepParked"
+            );
+
+            // Answer the single live request and let both tasks finish cleanly.
+            let _ = ext_requests
+                .pop()
+                .unwrap()
+                .response_tx
+                .send(Ok(acp::ExtResponse::new(ext_response("abandoned"))));
+            resume1.await.unwrap();
+            resume2.await.unwrap();
+            assert!(actor.pending_interactions.lock().unwrap().is_empty());
+            assert!(host.parked_human_interactions().await.unwrap().is_empty());
+        })
+        .await;
+}
+
+/// When a live `PlanApproval` dialog (`S1`) is already open and CAS also holds a stale extra
+/// `PlanApproval` (`S2`) plus a non-plan `Permission` (`P1`), a concurrent attach must re-emit
+/// `P1` while emitting ZERO duplicate `ExtMethod`s and ZERO phantom `PendingInteraction` or
+/// `InteractionResolved` blips for `S2`.
+/// Also covers multi-parked legacy sessions (`[S1, S2]`) cleaning up all keys on disconnect and
+/// settling all parked plans on answer.
+#[tokio::test(flavor = "current_thread")]
+async fn resume_plan_approval_skips_phantom_blips_when_live_and_settles_multiple_legacy_parks() {
+    use crate::session::pending_interaction::{PendingInteractionTarget, PendingKind};
+    use crate::session::persistence::store_actor::tests::test_store;
+    use crate::session::script_replay_host::SessionScriptReplayHost;
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (_home, handle, _chat, _dir) = test_store().await;
+            let host = SessionScriptReplayHost::new(handle.tx.clone());
+            let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut actor, _ev) =
+                create_test_actor_ex(0, 256_000, 85, gateway_tx, handle.tx.clone()).await;
+            actor.startup_hints.step_replay_host = Some(host.clone());
+            let actor = std::sync::Arc::new(actor);
+
+            // Seed a stale legacy PlanApproval `S2` and a parked Permission `P1` directly in CAS
+            // (using a detached registry so neither is live in `actor.pending_interactions`).
+            let detached_reg = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+            let (detached_gw_tx, _detached_gw_rx) = tokio::sync::mpsc::unbounded_channel();
+            let detached_target = PendingInteractionTarget::root(
+                detached_reg,
+                actor.session_info.id.clone(),
+            )
+            .with_optional_replay_host(Some(host.clone()));
+            let s2_guard = detached_target
+                .prepare("tc-plan-s2", PendingKind::PlanApproval)
+                .park_and_arm(
+                    crate::session::acp_session::GatewaySender::new(detached_gw_tx.clone()),
+                    "tc-plan-s2",
+                    None,
+                    br#"{"sessionId":"s","toolCallId":"tc-plan-s2","planContent":"Legacy S2"}"#,
+                )
+                .await;
+            let p1_guard = detached_target
+                .prepare("perm-p1", PendingKind::Permission)
+                .park_and_arm(
+                    crate::session::acp_session::GatewaySender::new(detached_gw_tx),
+                    "perm-p1",
+                    None,
+                    br#"{"tool":"bash"}"#,
+                )
+                .await;
+            std::mem::forget(s2_guard);
+            std::mem::forget(p1_guard);
+
+            // Start a live mid-turn `request_plan_approval` (`S1`) and hold it open.
+            let orig_id = acp::ToolCallId::new(Arc::from("tc-plan-s1"));
+            let live_req = tokio::task::spawn_local({
+                let actor = actor.clone();
+                let orig_id = orig_id.clone();
+                async move { actor.request_plan_approval(&orig_id, Some("# Live S1".into())).await }
+            });
+            let held_s1 = loop {
+                match gateway_rx.recv().await.unwrap() {
+                    xai_acp_lib::AcpClientMessage::ExtMethod(args) => break args,
+                    xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                        let _ = args.response_tx.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            };
+            // Drain any notifications produced by starting S1.
+            while let Ok(msg) = gateway_rx.try_recv() {
+                if let xai_acp_lib::AcpClientMessage::SessionNotification(args) = msg {
+                    let _ = args.response_tx.send(Ok(()));
+                }
+            }
+
+            // Concurrent attach while S1 is live: must re-emit P1, emit ZERO ExtMethods, and emit
+            // ZERO phantom PendingInteraction/InteractionResolved notifications for S2.
+            let (completion_tx, _completion_rx) = tokio::sync::mpsc::unbounded_channel();
+            actor
+                .clone()
+                .resume_plan_approval(completion_tx.clone())
+                .await;
+
+            let mut saw_p1_reemit = false;
+            while let Ok(msg) = gateway_rx.try_recv() {
+                match msg {
+                    xai_acp_lib::AcpClientMessage::ExtMethod(dup) => {
+                        panic!("live plan approval must block duplicate ExtMethod: {dup:?}");
+                    }
+                    xai_acp_lib::AcpClientMessage::ExtNotification(note) => {
+                        let raw = note.params.get();
+                        assert!(
+                            !raw.contains("tc-plan-s2"),
+                            "concurrent attach while live must not emit phantom S2 blip: {raw}"
+                        );
+                        if raw.contains("perm-p1") {
+                            saw_p1_reemit = true;
+                        }
+                    }
+                    xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                        let _ = args.response_tx.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_p1_reemit, "non-PlanApproval parked interaction P1 must still re-emit");
+
+            // Now disconnect S1 so BOTH S1 and S2 remain parked in CAS (legacy double-park state).
+            drop(held_s1);
+            assert!(live_req.await.unwrap().is_err());
+            assert!(
+                !actor
+                    .pending_interactions
+                    .lock()
+                    .unwrap()
+                    .contains_key("tc-plan-s1")
+            );
+            assert!(
+                !actor
+                    .pending_interactions
+                    .lock()
+                    .unwrap()
+                    .contains_key("tc-plan-s2")
+            );
+
+            // Reconnect on `[S1, S2]`: single-flight emits ONE ExtMethod; disconnect cleans up BOTH
+            // S1 and S2 from `pending_interactions`.
+            let resume_disconnect = tokio::task::spawn_local({
+                let actor = actor.clone();
+                let completion_tx = completion_tx.clone();
+                async move {
+                    actor.resume_plan_approval(completion_tx).await;
+                }
+            });
+            let held_multi = loop {
+                match gateway_rx.recv().await.unwrap() {
+                    xai_acp_lib::AcpClientMessage::ExtMethod(args) => break args,
+                    xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                        let _ = args.response_tx.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            };
+            drop(held_multi);
+            resume_disconnect.await.unwrap();
+            {
+                let map = actor.pending_interactions.lock().unwrap();
+                assert!(!map.contains_key("tc-plan-s1"));
+                assert!(!map.contains_key("tc-plan-s2"));
+            }
+
+            // Reconnect again and answer: BOTH S1 and S2 must settle cleanly in CAS.
+            let answer_task = tokio::task::spawn_local(async move {
+                while let Some(msg) = gateway_rx.recv().await {
+                    match msg {
+                        xai_acp_lib::AcpClientMessage::ExtMethod(args) => {
+                            let _ = args
+                                .response_tx
+                                .send(Ok(acp::ExtResponse::new(ext_response("abandoned"))));
+                            break;
+                        }
+                        xai_acp_lib::AcpClientMessage::SessionNotification(args) => {
+                            let _ = args.response_tx.send(Ok(()));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            actor.clone().resume_plan_approval(completion_tx).await;
+            answer_task.await.unwrap();
+
+            let remaining_plans: Vec<_> = host
+                .parked_human_interactions()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|p| {
+                    p.kind == xai_grok_session_kernel::frame::PendingKind::PlanApproval
+                })
+                .collect();
+            assert!(
+                remaining_plans.is_empty(),
+                "answering resumed plan approval must settle ALL legacy parked PlanApproval steps"
+            );
+        })
+        .await;
+}

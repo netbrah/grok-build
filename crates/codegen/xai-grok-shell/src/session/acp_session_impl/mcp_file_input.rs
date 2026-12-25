@@ -594,16 +594,22 @@ impl SessionActor {
                     )
                 })
                 .await;
-            let decision_payload = serde_json::to_vec(&serde_json::json!({
-                "decision": format!("{:?}", resolution.decision),
-            }))
-            .ok();
-            pending_guard
-                .resolve(
-                    format!("mcp-perm-{}", uuid::Uuid::now_v7().simple()),
-                    decision_payload.as_deref(),
-                )
-                .await;
+            if matches!(resolution.decision, Decision::Cancelled) {
+                pending_guard
+                    .cancel("mcp source permission prompt cancelled")
+                    .await;
+            } else {
+                let decision_payload = serde_json::to_vec(&serde_json::json!({
+                    "decision": format!("{:?}", resolution.decision),
+                }))
+                .ok();
+                pending_guard
+                    .resolve(
+                        format!("mcp-perm-{}", uuid::Uuid::now_v7().simple()),
+                        decision_payload.as_deref(),
+                    )
+                    .await;
+            }
             resolution
         })
         .await;
