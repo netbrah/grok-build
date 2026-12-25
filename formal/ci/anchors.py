@@ -67,11 +67,19 @@ def find(lines, n, want):
     return None
 
 
+def source_digest(revision, path, first, last):
+    source = git('show', f'{revision}:{path}')
+    lines = source.stdout.splitlines()
+    if source.returncode != 0 or not 1 <= first <= last <= len(lines):
+        return None
+    return h(lines[first - 1:last])
+
+
 def tree_lines(path):
     p = os.path.join(root, path)
     if not os.path.exists(p):
         return None
-    return open(p, errors='replace').read().split('\n')
+    return open(p, errors='replace').read().splitlines()
 
 
 def main(mode):
@@ -84,10 +92,10 @@ def main(mode):
         tag = f'{path}:{lines}'
         if mode == 'seed':
             if digest == '-':
-                src = git('show', f'{cited}:{path}')
-                if src.returncode != 0:
+                value = source_digest(cited, path, a, b)
+                if value is None:
                     print(f'anchor\t{model}\t{tag}\tERROR\tcannot read at {cited}'); bad += 1; continue
-                r[3] = h(src.stdout.split('\n')[a - 1:b])
+                r[3] = value
             continue
         sc = scope(cited)
         if sc == 'out':
@@ -97,8 +105,11 @@ def main(mode):
         tl = tree_lines(path)
         if tl is None:
             verdict, detail, new = 'FAIL', f'file gone; re-review model {model}', None
-        elif h(tl[a - 1:b]) == digest:
-            verdict, detail, new = 'OK', f'cited at {cited}', None
+        elif 1 <= a <= b <= len(tl) and h(tl[a - 1:b]) == digest:
+            if source_digest(cited, path, a, b) == digest:
+                verdict, detail, new = 'OK', f'cited at {cited}', None
+            else:
+                verdict, detail, new = 'FAIL', f'citation mismatch at {cited}, re-review model {model}', lines
         else:
             at = find(tl, b - a + 1, digest)
             if at:
@@ -109,10 +120,12 @@ def main(mode):
                 verdict, detail = 'FAIL', f'text changed; re-review model {model}'
         if mode == 'update' and verdict == 'FAIL' and tl is not None:
             na, nb = rng(new)
-            r[2], r[3], r[4] = new, h(tl[na - 1:nb]), headsha
-            verdict, detail = 'UPDATED', f'{detail.split(";")[0]}; cited_at {headsha}'
-        elif mode == 'update' and verdict == 'OK':
-            pass
+            value = source_digest(headsha, path, na, nb)
+            if value is None or value != h(tl[na - 1:nb]):
+                detail = f'commit reviewed source before citing {headsha}'
+            else:
+                r[2], r[3], r[4] = new, value, headsha
+                verdict, detail = 'UPDATED', f'{detail.split(";")[0]}; cited_at {headsha}'
         if verdict == 'FAIL':
             bad += 1
         print(f'anchor\t{model}\t{tag}\t{verdict}\t{detail}')

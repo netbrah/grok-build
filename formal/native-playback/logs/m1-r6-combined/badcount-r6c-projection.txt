@@ -1,5 +1,0 @@
-projection onto the pre-M1 variables (sup, supR, nwr, tt, held dropped); base = LRS_res_forkRegTimeout (M1 off), fenced = LRS_m1RegTimeoutFenced (NewerExits with D1 retry)
-reachable: base 4182 fenced 4182 equal True base-minus-fenced 0 fenced-minus-base 0
-LHUC-bad: base 232 fenced 232 equal True base-minus-fenced 0 fenced-minus-base 0
-FPNL-bad: base 534 fenced 534 equal True base-minus-fenced 0 fenced-minus-base 0
-either: base 706 fenced 706 equal True base-minus-fenced 0 fenced-minus-base 0
