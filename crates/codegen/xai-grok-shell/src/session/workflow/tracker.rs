@@ -119,6 +119,52 @@ pub struct WorkflowTokenLease {
     pub grant: u64,
 }
 
+impl WorkflowTokenLease {
+    pub(crate) fn to_budget_lease(&self) -> xai_grok_session_kernel::frame::BudgetLease {
+        xai_grok_session_kernel::frame::BudgetLease {
+            lease_id: self.lease_id.clone(),
+            agent_spawn_grant: self.grant,
+        }
+    }
+}
+
+/// Authoritatively count consumed agent budget for `run_id` from folded Layer 4A
+/// `BudgetLease` records (`Active` + `Charged` + `Released`) with zero double-charging
+/// across crash recovery.
+pub(crate) fn folded_agents_used(
+    run_id: &str,
+    fold: &xai_grok_session_kernel::step_fold::StepFoldState,
+) -> u64 {
+    use xai_grok_session_kernel::step_fold::LeaseStatus;
+
+    let lease_prefix = format!("wf:{run_id}:lease:");
+    let mut seen_lease_ids = std::collections::HashSet::new();
+    let mut total = 0u64;
+    for record in fold.steps.values() {
+        let Some(lease) = &record.budget_lease else {
+            continue;
+        };
+        if !lease.lease_id.starts_with(&lease_prefix) {
+            continue;
+        }
+        if matches!(
+            record.lease_status,
+            LeaseStatus::Active | LeaseStatus::Charged | LeaseStatus::Released
+        ) && seen_lease_ids.insert(lease.lease_id.as_str())
+        {
+            total = total.saturating_add(lease.agent_spawn_grant);
+        }
+    }
+    for lease in &fold.charged_leases {
+        if lease.lease_id.starts_with(&lease_prefix)
+            && seen_lease_ids.insert(lease.lease_id.as_str())
+        {
+            total = total.saturating_add(lease.agent_spawn_grant);
+        }
+    }
+    total
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowAgentRow {
     pub agent_id: String,

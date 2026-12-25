@@ -206,7 +206,7 @@ pub trait ScriptReplayHost: Send + Sync {
 }
 
 /// Session-scoped `ScriptReplayHost` backed by `SessionStoreActor` and `LocalJsonlCasStore`.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SessionScriptReplayHost {
     persistence_tx: mpsc::UnboundedSender<PersistenceMsg>,
     max_crash_restarts: u8,

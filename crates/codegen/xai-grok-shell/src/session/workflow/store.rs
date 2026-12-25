@@ -7,15 +7,35 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use xai_grok_sampling_types::ReasoningEffort;
 
-use crate::session::persistence::PersistenceMsg;
+use crate::session::persistence::{PersistenceMsg, store_actor};
+use crate::session::script_replay_host::SessionScriptReplayHost;
 
 use super::tracker::WorkflowRunState;
 
 pub(crate) const WORKFLOW_RUN_MANIFEST_VERSION: u8 = 4;
+pub(crate) const WORKFLOW_STATE_DOC_VERSION: u8 = 1;
 pub(crate) const MAX_RESTORED_WORKFLOW_RUNS: usize = 128;
 pub(crate) const MAX_WORKFLOW_MANIFEST_BYTES: u64 = 512 * 1024;
 pub(crate) const MAX_WORKFLOW_ARGS_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_WORKFLOW_EFFORT_BYTES: u64 = 1024;
+
+pub(crate) fn workflow_state_doc_key(run_id: &str) -> String {
+    format!("workflow:{run_id}")
+}
+
+/// Immutable Layer 4A `StateDocUpdated` payload for `workflow:<run_id>` referencing
+/// CAS-persisted script and args blobs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WorkflowStateDoc {
+    pub version: u8,
+    pub manifest: WorkflowRunManifest,
+    pub script_blob: xai_grok_session_kernel::frame::Blake3Hash,
+    pub args_blob: xai_grok_session_kernel::frame::Blake3Hash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub cleared: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowRunManifest {
@@ -38,12 +58,15 @@ struct RunSource {
     args: serde_json::Value,
     effort: Option<ReasoningEffort>,
     revision: u32,
+    script_blob: xai_grok_session_kernel::frame::Blake3Hash,
+    args_blob: xai_grok_session_kernel::frame::Blake3Hash,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct WorkflowRunStore {
     session_dir: Option<PathBuf>,
     persistence_tx: mpsc::UnboundedSender<PersistenceMsg>,
+    step_replay_host: Option<SessionScriptReplayHost>,
     sources: Arc<parking_lot::Mutex<HashMap<String, RunSource>>>,
 }
 
@@ -55,6 +78,20 @@ impl WorkflowRunStore {
         Self {
             session_dir,
             persistence_tx,
+            step_replay_host: None,
+            sources: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub(crate) fn with_replay_host(
+        session_dir: Option<PathBuf>,
+        persistence_tx: mpsc::UnboundedSender<PersistenceMsg>,
+    ) -> Self {
+        let host = SessionScriptReplayHost::new(persistence_tx.clone());
+        Self {
+            session_dir,
+            persistence_tx,
+            step_replay_host: Some(host),
             sources: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
     }
@@ -64,7 +101,7 @@ impl WorkflowRunStore {
         persistence_tx: mpsc::UnboundedSender<PersistenceMsg>,
         restored: Vec<RestoredWorkflowRun>,
     ) -> (Self, Vec<WorkflowRunState>) {
-        let store = Self::new(session_dir, persistence_tx);
+        let store = Self::with_replay_host(session_dir, persistence_tx);
         let mut states = Vec::with_capacity(restored.len());
         let mut restored: Vec<(RestoredWorkflowRun, usize)> = restored
             .into_iter()
@@ -92,6 +129,9 @@ impl WorkflowRunStore {
             let mut sources = store.sources.lock();
             for (run, _) in restored {
                 let run_id = run.manifest.state.run_id.clone();
+                let script_blob = *blake3::hash(run.script.as_bytes()).as_bytes();
+                let args_bytes = serde_json::to_vec(&run.args).unwrap_or_default();
+                let args_blob = *blake3::hash(&args_bytes).as_bytes();
                 sources.insert(
                     run_id,
                     RunSource {
@@ -99,6 +139,8 @@ impl WorkflowRunStore {
                         args: run.args,
                         effort: run.effort,
                         revision: run.manifest.script_revision,
+                        script_blob,
+                        args_blob,
                     },
                 );
                 let mut state = run.manifest.state;
@@ -136,10 +178,26 @@ impl WorkflowRunStore {
             ));
         }
 
+        let args_json = serde_json::to_vec_pretty(args).map_err(io::Error::other)?;
+        let script_blob = *blake3::hash(script.as_bytes()).as_bytes();
+        let args_blob = *blake3::hash(&args_json).as_bytes();
+
+        // Persist immutable script and args blobs into SessionStoreActor CAS when wired.
+        if let Some(host) = &self.step_replay_host
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let tx = host.persistence_tx().clone();
+            let script_bytes = script.as_bytes().to_vec();
+            let args_bytes = args_json.clone();
+            handle.spawn(async move {
+                let _ = store_actor::put_cas_blob(&tx, script_bytes).await;
+                let _ = store_actor::put_cas_blob(&tx, args_bytes).await;
+            });
+        }
+
         if let Some(run_dir) = self.run_dir(run_id) {
             let scripts_dir = run_dir.join("scripts");
             std::fs::create_dir_all(&scripts_dir)?;
-            let args_json = serde_json::to_vec_pretty(args).map_err(io::Error::other)?;
             atomic_write_new(&run_dir.join("args.json"), &args_json)?;
             if let Some(effort) = effort {
                 atomic_write_new(&run_dir.join("effort"), effort.as_ref().as_bytes())?;
@@ -155,8 +213,94 @@ impl WorkflowRunStore {
                 args: args.clone(),
                 effort,
                 revision: 0,
+                script_blob,
+                args_blob,
             },
         );
+        Ok(())
+    }
+
+    pub(crate) fn replay_host(&self) -> Option<SessionScriptReplayHost> {
+        self.step_replay_host.clone()
+    }
+
+    fn state_doc_for(&self, state: &WorkflowRunState, cleared: bool) -> Option<WorkflowStateDoc> {
+        let sources = self.sources.lock();
+        let source = sources.get(&state.run_id)?;
+        Some(WorkflowStateDoc {
+            version: WORKFLOW_STATE_DOC_VERSION,
+            manifest: WorkflowRunManifest {
+                version: WORKFLOW_RUN_MANIFEST_VERSION,
+                state: state.clone(),
+                script_revision: source.revision,
+            },
+            script_blob: source.script_blob,
+            args_blob: source.args_blob,
+            effort: source.effort,
+            cleared,
+        })
+    }
+
+    fn enqueue_state_doc_update(&self, state: &WorkflowRunState, cleared: bool) {
+        let Some(host) = self.replay_host() else {
+            return;
+        };
+        let Some(doc) = self.state_doc_for(state, cleared) else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(&doc) else {
+            return;
+        };
+        let doc_key = workflow_state_doc_key(&state.run_id);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = host.update_state_doc(doc_key, &bytes).await;
+            });
+        }
+    }
+
+    /// Durably persist script bytes, args bytes, and `StateDocUpdated { doc_key: "workflow:<run_id>" }`
+    /// into `SessionStoreActor` CAS + Layer 4A journal.
+    pub(crate) async fn persist_state_doc_durable(&self, state: &WorkflowRunState) -> io::Result<()> {
+        let Some(host) = self.replay_host() else {
+            return Ok(());
+        };
+        let (script_bytes, args_bytes, doc) = {
+            let sources = self.sources.lock();
+            let source = sources.get(&state.run_id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "workflow state has no registered resume source",
+                )
+            })?;
+            let script_bytes = source.script.as_bytes().to_vec();
+            let args_bytes = serde_json::to_vec_pretty(&source.args).map_err(io::Error::other)?;
+            let doc = WorkflowStateDoc {
+                version: WORKFLOW_STATE_DOC_VERSION,
+                manifest: WorkflowRunManifest {
+                    version: WORKFLOW_RUN_MANIFEST_VERSION,
+                    state: state.clone(),
+                    script_revision: source.revision,
+                },
+                script_blob: source.script_blob,
+                args_blob: source.args_blob,
+                effort: source.effort,
+                cleared: false,
+            };
+            (script_bytes, args_bytes, doc)
+        };
+        let _ = host
+            .put_blob(&script_bytes)
+            .await
+            .map_err(io::Error::other)?;
+        let _ = host
+            .put_blob(&args_bytes)
+            .await
+            .map_err(io::Error::other)?;
+        let bytes = serde_json::to_vec(&doc).map_err(io::Error::other)?;
+        host.update_state_doc(workflow_state_doc_key(&state.run_id), &bytes)
+            .await
+            .map_err(io::Error::other)?;
         Ok(())
     }
 
@@ -180,6 +324,7 @@ impl WorkflowRunStore {
                 "workflow state has no registered resume source",
             ));
         };
+        self.enqueue_state_doc_update(state, false);
         let Some(run_dir) = self.run_dir(&state.run_id) else {
             return Ok(());
         };
@@ -194,6 +339,7 @@ impl WorkflowRunStore {
                 "workflow state has no registered resume source",
             )
         })?;
+        self.enqueue_state_doc_update(state, false);
         self.persistence_tx
             .send(PersistenceMsg::WorkflowRunState(manifest))
             .map_err(|_| {
@@ -211,6 +357,9 @@ impl WorkflowRunStore {
                 "workflow state has no registered resume source",
             )
         })?;
+        if let Err(error) = self.persist_state_doc_durable(state).await {
+            tracing::debug!(run_id = %state.run_id, %error, "workflow state doc update deferred");
+        }
         let (respond_to, response) = oneshot::channel();
         self.persistence_tx
             .send(PersistenceMsg::WorkflowRunStateAndAck {
@@ -232,7 +381,47 @@ impl WorkflowRunStore {
     }
 
     pub(crate) fn remove(&self, run_id: &str) {
-        self.sources.lock().remove(run_id);
+        if let Some(source) = self.sources.lock().remove(run_id) {
+            let cleared_doc = WorkflowStateDoc {
+                version: WORKFLOW_STATE_DOC_VERSION,
+                manifest: WorkflowRunManifest {
+                    version: WORKFLOW_RUN_MANIFEST_VERSION,
+                    state: WorkflowRunState {
+                        run_id: run_id.to_owned(),
+                        revision: 0,
+                        name: String::new(),
+                        objective: String::new(),
+                        status: super::tracker::WorkflowRunStatus::Interrupted,
+                        phases: Vec::new(),
+                        current_phase: None,
+                        agent_budget: None,
+                        agents_used: 0,
+                        token_leases: Vec::new(),
+                        agent_usage_incomplete: false,
+                        elapsed_ms_floor: 0,
+                        pause_message: None,
+                        history: Vec::new(),
+                        journal_path: None,
+                        result_summary: None,
+                        agents: Vec::new(),
+                    },
+                    script_revision: source.revision,
+                },
+                script_blob: source.script_blob,
+                args_blob: source.args_blob,
+                effort: source.effort,
+                cleared: true,
+            };
+            if let Some(host) = self.replay_host()
+                && let Ok(bytes) = serde_json::to_vec(&cleared_doc)
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let doc_key = workflow_state_doc_key(run_id);
+                handle.spawn(async move {
+                    let _ = host.update_state_doc(doc_key, &bytes).await;
+                });
+            }
+        }
         if let Some(run_dir) = self.run_dir(run_id) {
             if let Err(error) = atomic_write_replace(&run_dir.join("cleared"), b"") {
                 tracing::warn!(run_id, %error, "failed to tombstone cleared workflow run");
