@@ -53,6 +53,12 @@ impl SamplerHandle {
         self.session_betas.clone()
     }
 
+    /// Stop fences all main requests submitted before this call, including
+    /// those still waiting in the actor mailbox.
+    pub fn invalidate_prefix(&self) {
+        self.session_betas.prefix.invalidate();
+    }
+
     /// Create a no-op handle that discards all commands.
     ///
     /// Useful for tests and callers that need a `SamplerHandle` field before the actor is wired up.
@@ -79,6 +85,7 @@ impl SamplerHandle {
     pub fn submit(&self, request_id: RequestId, request: ConversationRequest) {
         let _ = self.cmd_tx.send(SamplerCommand::Submit {
             request_id,
+            cancel_token: self.session_betas.prefix.request_token(&request),
             request: Box::new(request),
             config: None,
             completion_tx: None,
@@ -94,6 +101,7 @@ impl SamplerHandle {
     ) {
         let _ = self.cmd_tx.send(SamplerCommand::Submit {
             request_id,
+            cancel_token: self.session_betas.prefix.request_token(&request),
             request: Box::new(request),
             config: Some(Box::new(config)),
             completion_tx: None,
@@ -196,6 +204,7 @@ impl SamplerHandle {
             .cmd_tx
             .send(SamplerCommand::Submit {
                 request_id,
+                cancel_token: self.session_betas.prefix.request_token(&request),
                 request: Box::new(request),
                 config: config.map(Box::new),
                 completion_tx: Some(completion_tx),
@@ -493,6 +502,7 @@ mod tests {
             request: submitted,
             config: supplied,
             completion_tx,
+            ..
         } = commands.try_recv().unwrap()
         else {
             panic!("expected the collecting Submit");
@@ -660,6 +670,7 @@ mod tests {
             request: submitted,
             config: supplied,
             completion_tx,
+            ..
         } = first
         else {
             unreachable!();

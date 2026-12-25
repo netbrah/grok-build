@@ -184,6 +184,7 @@ pub(crate) async fn run_request_task(
         let doom_check = doom_policy.filter(|_| doom_retry_count < doom_max_retries);
         let status = client.track_attempt_status();
         let route = client.replay_affinity(&request);
+        client.track_prefix(&request, &route, watermark, &cancel_token);
         let sample = crate::cache_monitor::PromptCacheBreakMonitor::capture(&request, &route);
         let permit = tokio::select! {
             biased;
@@ -276,7 +277,7 @@ pub(crate) async fn run_request_task(
                 if !cancel_token.is_cancelled()
                     && matches!(response.stop_reason, Some(StopReason::Stop | StopReason::ToolCalls))
                 {
-                    crate::cache_monitor::PromptCacheBreakMonitor::completed(sample);
+                    client.accept_prefix(&cancel_token, sample, d_anchor.as_ref());
                 }
                 completion.merge_doom_loop_signals(
                     response

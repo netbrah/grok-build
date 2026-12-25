@@ -37,6 +37,7 @@ impl HistoryProjector {
         purpose: PrefixPurpose,
     ) -> ConversationRequest {
         request.invalidate_encoded();
+        Self::project_shake(&mut request.items);
         request.prefix_generation = Some(Default::default());
         request.prefix_purpose = Some(purpose);
         request.model = Some(config.model.clone());
@@ -65,8 +66,9 @@ impl HistoryProjector {
         }
         request.length_policy = match purpose {
             PrefixPurpose::Main => LengthPolicy::CompleteToolCalls,
-            PrefixPurpose::Compact => LengthPolicy::CompletePartial,
-            PrefixPurpose::SideCall | PrefixPurpose::Utility => LengthPolicy::Fail,
+            PrefixPurpose::Compact | PrefixPurpose::SideCall | PrefixPurpose::Utility => {
+                LengthPolicy::Fail
+            }
         };
 
         if purpose == PrefixPurpose::Utility {

@@ -947,6 +947,23 @@ impl MockInferenceServer {
                 }),
             )
             .route(
+                "/v1/responses/compact",
+                post({
+                    let state = state.clone();
+                    move |headers: HeaderMap, Json(body): Json<Value>| {
+                        let state = state.clone();
+                        async move {
+                            let path = "/v1/responses/compact";
+                            state.log.record("POST", path, &body, &headers);
+                            match state.overrides.pop_scripted(path) {
+                                Some(reply) => reply.into_response_paced(None, None).await,
+                                None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
                 "/v1/privacy/coding-data-retention",
                 put({
                     let state = state.clone();
