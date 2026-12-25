@@ -4926,6 +4926,7 @@ fn identity_snapshot_handle(
         agent_name: "identity-parent".into(),
         managed_mcp_proxy_base_url: String::new(),
         session_default_agent_profile: None,
+        last_applied_switch_gen: 0,
         allowed_subagent_types: None,
         hook_registry: None,
         workspace_ops: actor.workspace_ops.clone(),

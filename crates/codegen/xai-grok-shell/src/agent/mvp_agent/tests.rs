@@ -1286,6 +1286,7 @@ pub(super) fn make_test_handle(
         agent_name: "grok-build".to_string(),
         managed_mcp_proxy_base_url: String::new(),
         session_default_agent_profile: None,
+        last_applied_switch_gen: 0,
         allowed_subagent_types: None,
         hook_registry: None,
         workspace_ops: xai_grok_workspace::WorkspaceOps::for_test(),
@@ -1724,6 +1725,83 @@ async fn new_session_without_meta_keeps_current_effort_over_catalog_default() {
         "/clear must keep last-used / config effort, not the catalog default",
     );
 }
+
+fn published_model(
+    model: impl Into<String>,
+    generation: u64,
+) -> crate::session::PublishedModelSwitch {
+    let model: String = model.into();
+    crate::session::PublishedModelSwitch {
+        model_id: acp::ModelId::new(model),
+        generation,
+        agent_name: "grok-build".to_string(),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn review_2a_late_model_ack_cannot_overwrite_return_switch() {
+    use crate::agent::config::{EndpointsConfig, ModelEntry};
+    use crate::agent::handlers::model_switch::{
+        ConfigNotice, SwitchContextWindow, SwitchEffort, apply,
+    };
+    let agent = build_minimal_agent_for_tests();
+    for row in ["row-a", "row-b"] {
+        let mut entry = ModelEntry::fallback(row, &EndpointsConfig::default());
+        entry.api_key = Some("switch-test-key".into());
+        agent.models_manager.insert_test_entry(row, entry);
+    }
+    let sid = acp::SessionId::new("reverse-switch-ack");
+    let (mut handle, _tx, mut rx) = make_live_session_handle(&sid, None);
+    handle.model_id = acp::ModelId::new("row-a");
+    agent.insert_resident(&sid, handle);
+    let request = |row: &'static str| {
+        apply(
+            &agent,
+            acp::SetSessionModelRequest::new(sid.clone(), acp::ModelId::new(row)),
+            SwitchEffort::Preserve,
+            SwitchContextWindow::Preserve,
+            ConfigNotice::Skip,
+        )
+    };
+    let actor = async {
+        let mut replies = Vec::new();
+        for row in ["row-b", "row-a"] {
+            let Some(crate::session::SessionCommand::SetSessionModel {
+                active_agent,
+                switch,
+                responds_to,
+            }) = rx.recv().await
+            else {
+                panic!("expected switch")
+            };
+            let _ = active_agent.send(None);
+            let (switch, _) = switch.await.unwrap();
+            assert_eq!(switch.sampling_config.model, row);
+            assert!(!switch.skip_prompt_rewrite);
+            replies.push(responds_to);
+        }
+        let mut winner = published_model("row-a", 9);
+        winner.agent_name = "remote-sidebar".to_owned();
+        let _ = replies.pop().unwrap().send(Ok(winner));
+        while agent.resident_handle(&sid).unwrap().last_applied_switch_gen != 9 {
+            tokio::task::yield_now().await;
+        }
+        let _ = replies.pop().unwrap().send(Ok(published_model("row-b", 8)));
+    };
+    let (older, newer, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(biased; request("row-b"), request("row-a"), actor)
+    })
+    .await
+    .expect("both handlers must settle");
+    assert!(older.is_err());
+    newer.unwrap();
+    let resident = agent.resident_handle(&sid).unwrap();
+    assert_eq!(resident.model_id.0.as_ref(), "row-a");
+    assert_eq!(resident.agent_name, "remote-sidebar");
+    assert_eq!(resident.last_applied_switch_gen, 9);
+    assert_eq!(agent.models_manager.current_model_id().0.as_ref(), "row-a");
+}
+
 /// Drive the real `restore_persisted_model` for a session pinned to an effort-capable model and report the effort it lands on the session handle.
 async fn restore_effort_via_load(
     initial: Option<xai_grok_sampling_types::ReasoningEffort>,
@@ -1749,7 +1827,7 @@ async fn restore_effort_via_load(
             {
                 let _ = active_agent.send(None);
                 let (switch, _) = switch.await.expect("model switch settings");
-                let _ = responds_to.send(Ok(acp::ModelId::new(switch.sampling_config.model)));
+                let _ = responds_to.send(Ok(published_model(switch.sampling_config.model, 1)));
             }
         }
     });
@@ -1809,7 +1887,7 @@ async fn restore_applies_the_saved_context_window_selection() {
                         .supported_context_windows
                         .contains(&NonZeroU64::new(500_000).unwrap()),
                 ));
-                let _ = responds_to.send(Ok(acp::ModelId::new(switch.sampling_config.model)));
+                let _ = responds_to.send(Ok(published_model(switch.sampling_config.model, 1)));
                 break;
             }
         }
@@ -1856,7 +1934,7 @@ async fn restore_keeps_the_saved_context_window_selection_without_a_catalog() {
                     switch.context_window_selection,
                     switch.sampling_config.context_window,
                 ));
-                let _ = responds_to.send(Ok(acp::ModelId::new(switch.sampling_config.model)));
+                let _ = responds_to.send(Ok(published_model(switch.sampling_config.model, 1)));
                 break;
             }
         }

@@ -46,11 +46,20 @@ pub fn fork_crosses_model(items: &[ConversationItem], child: &ReplayAffinity) ->
                     .replay
                     .as_ref()
                     .and_then(|meta| meta.affinity.as_ref());
-                if source.is_some_and(|origin| !origin.opaque_compatible(child)) {
+                if let Some(origin) = source {
+                    if !origin.opaque_compatible(child) {
+                        return true;
+                    }
+                } else if assistant
+                    .model_id
+                    .as_deref()
+                    .is_some_and(|model| model != child.wire_model_id)
+                {
                     return true;
                 }
                 owned = source.is_some();
             }
+            ConversationItem::Discovery { .. } if !owned => return true,
             ConversationItem::BackendToolCall(call) => match &call.kind {
                 BackendToolKind::CodexRawInput(raw) => {
                     if raw
@@ -149,6 +158,50 @@ mod tests {
             &[ConversationItem::user("hi")],
             &source
         ));
+    }
+
+    #[test]
+    fn review_2a_discovery_needs_a_compatible_owner_even_on_legacy_forks() {
+        use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
+        let source = binding("model");
+        let discovery = ConversationItem::Discovery {
+            item: ToolSearchItem::from_wire(serde_json::json!({
+                "type": "tool_search_call", "id": "tsc_1", "call_id": "call_1",
+                "status": "completed", "execution": "client",
+                "arguments": { "query": "lookup", "limit": 1 }
+            }))
+            .unwrap(),
+        };
+        let mut items = [
+            discovery,
+            ConversationItem::assistant_with_model("text", "model"),
+        ];
+        assert_eq!(
+            fork_directive_for_items(&items, &source),
+            ForkDirective::Digest
+        );
+        assert_eq!(
+            fork_directive_for_items(&items[1..], &source),
+            ForkDirective::Verbatim
+        );
+        assert_eq!(
+            fork_directive_for_items(&items[1..], &binding("other")),
+            ForkDirective::Digest
+        );
+
+        HistoryProjector::stamp(&mut items, &source, 0, &Default::default());
+        assert_eq!(
+            fork_directive_for_items(&items, &source),
+            ForkDirective::Verbatim
+        );
+        let foreign = ReplayAffinity {
+            wire: ReplayWire::Messages,
+            ..source
+        };
+        assert_eq!(
+            fork_directive_for_items(&items, &foreign),
+            ForkDirective::Digest
+        );
     }
 
     #[test]

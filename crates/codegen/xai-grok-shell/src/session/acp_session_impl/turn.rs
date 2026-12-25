@@ -593,7 +593,6 @@ impl SessionActor {
         let handle_prompt_start = std::time::Instant::now();
         self.chat_state_handle
             .record_turn_start(chrono::Utc::now().timestamp_millis());
-        self.apply_supported_context_window_selection().await;
         *self.active_skill.lock() = None;
         xai_grok_telemetry::unified_log::info(
             "shell.handle_prompt.start",
@@ -3041,7 +3040,10 @@ impl SessionActor {
                 .await;
                 return Ok(TurnOutcome::StationarityEnded);
             }
-            if identical_tool_calls.take_nudge() {
+            // A retry must rebuild against the exact head of the failed attempt.
+            // Keep new input queued until the next fresh sample.
+            let fresh_attempt = retry_head.is_none();
+            if fresh_attempt && identical_tool_calls.take_nudge() {
                 let run_len = identical_tool_calls.run_len;
                 let tool_name = identical_tool_calls.tool_name.clone();
                 let problematically_repeating = identical_tool_calls.is_problematically_repeating();
@@ -3085,12 +3087,12 @@ impl SessionActor {
                 )
                 .await?;
             }
-            if !salvage.awaiting_continuation() {
+            if fresh_attempt && !salvage.awaiting_continuation() {
                 self.drain_interjections_at_safe_point().await;
                 self.flush_skills_at_native_safe_point().await;
                 self.inject_pending_monitor_events().await;
             }
-            let native_inputs_held = self.native_inputs_held().await;
+            let native_inputs_held = !fresh_attempt || self.native_inputs_held().await;
             let memory_reminder = if native_inputs_held {
                 None
             } else {
@@ -3115,7 +3117,8 @@ impl SessionActor {
             } else {
                 TurnParkState::Fresh
             };
-            if self.tool_context.task_output_token_budget.is_none()
+            if fresh_attempt
+                && self.tool_context.task_output_token_budget.is_none()
                 && !turn_parked.is_parked()
                 && self.two_pass_active()
                 && !self.compaction.prefire.has_cache()
@@ -3135,9 +3138,12 @@ impl SessionActor {
             // projection that is still pending before the pre-sampling compaction and the top
             // budget gate, so they see the history registration would adopt and the turn is not
             // refused later by the refuse-only gate when one compaction would fit.
-            self.reconcile_pending_projection_before_compaction().await;
+            if fresh_attempt {
+                self.reconcile_pending_projection_before_compaction().await;
+            }
             let mut compaction_ran = false;
-            if self.tool_context.task_output_token_budget.is_none()
+            if fresh_attempt
+                && self.tool_context.task_output_token_budget.is_none()
                 && !turn_parked.is_parked()
                 && !salvage.awaiting_continuation()
                 && let Some(trigger_info) = self.check_auto_compact_needed().await
@@ -3153,13 +3159,16 @@ impl SessionActor {
             // kp-bud (c): the budget gate before every sample. The tool-loop preflight and every
             // re-sample `continue` back here, so no sample skips it.
             self.budget_gate_before_sample(
-                !compaction_ran
+                fresh_attempt
+                    && !compaction_ran
                     && self.tool_context.task_output_token_budget.is_none()
                     && !turn_parked.is_parked()
                     && !salvage.awaiting_continuation(),
             )
             .await?;
-            let due_reminder = {
+            let due_reminder = if !fresh_attempt {
+                None
+            } else {
                 let mut state = self.long_reasoning_turn_state.lock();
                 if salvage.awaiting_continuation() {
                     state.defer_due_reminder(self.long_reasoning_reminder);

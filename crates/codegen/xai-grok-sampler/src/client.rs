@@ -3777,7 +3777,7 @@ impl SamplingClient {
 
         if !status.is_success() {
             if let Some(error) = classify_rejection(ApiBackend::Responses, status, should_retry, &bytes) {
-                return Err(error);
+                return Err(crate::replay::with_responses_coordinate(error, &request_body));
             }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 self.record_401_attribution(
@@ -3992,7 +3992,7 @@ impl SamplingClient {
             let should_retry = extract_should_retry(response.headers());
             let bytes = response.bytes().await?;
             if let Some(error) = classify_rejection(ApiBackend::Responses, status, should_retry, &bytes) {
-                return Err(error);
+                return Err(crate::replay::with_responses_coordinate(error, &request_body));
             }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 span_timing.span().record(ERROR, "unauthorized (401)");
@@ -4370,7 +4370,7 @@ impl SamplingClient {
         if !status.is_success() {
             let bytes = response.bytes().await.map_err(SamplingError::Http)?;
             if let Some(error) = classify_rejection(ApiBackend::Responses, status, should_retry, &bytes) {
-                return Err(error);
+                return Err(crate::replay::with_responses_coordinate(error, &request_body));
             }
             let server_message = user_facing_api_error_message(status, bytes.as_ref());
             if status == reqwest::StatusCode::UNAUTHORIZED {

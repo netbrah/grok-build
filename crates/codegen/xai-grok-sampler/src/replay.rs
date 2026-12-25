@@ -162,6 +162,31 @@ fn order_diagnostic(error: &Value) -> Option<String> {
     ))
 }
 
+/// Capture only the rejected opaque block, after every input insertion,
+/// replacement and removal. An invalid coordinate cannot select a neighbor.
+pub(crate) fn with_responses_coordinate(mut error: SamplingError, body: &Value) -> SamplingError {
+    if let SamplingError::Api {
+        error_code:
+            Some(ApiErrorCode::ReplayRejected {
+                param: Some(param),
+                block_hash,
+                ..
+            }),
+        ..
+    } = &mut error
+        && let Some((position, ".encrypted_content")) = indexed(param, "input")
+    {
+        *block_hash = body
+            .get("input")
+            .and_then(|input| input.get(position))
+            .and_then(|item| item.get("encrypted_content"))
+            .and_then(Value::as_str)
+            .filter(|payload| !payload.is_empty())
+            .map(|payload| blake3::hash(payload.as_bytes()).to_hex().to_string());
+    }
+    error
+}
+
 pub(crate) fn with_messages_coordinate(mut error: SamplingError, bytes: &[u8]) -> SamplingError {
     if let SamplingError::Api {
         error_code:
@@ -220,32 +245,27 @@ pub(crate) fn begin<'a>(
     };
     let plan = ReplayPlan::capture(&request.items);
     let visible = replay_affinity::project(&plan.blocks, binding, &plan.rewrites, &plan.overlay);
-    let mut index = None;
-    let mut signature = None;
-    match param.as_deref() {
-        Some("encrypted_content" | "signature" | "thoughtSignature") | None => {}
+    let rejected_hash = match param.as_deref() {
+        Some("encrypted_content" | "signature" | "thoughtSignature") | None => None,
         Some(p) if binding.wire == ReplayWire::Responses => {
-            let (position, ".encrypted_content") = indexed(p, "input")? else {
+            let (_, ".encrypted_content") = indexed(p, "input")? else {
                 return None;
             };
-            index = Some(request.responses_source_index(position)?);
+            Some(block_hash.clone()?)
         }
-        Some(p) if binding.wire == ReplayWire::Messages => {
-            signature = Some(
-                block_hash
-                    .clone()
-                    .or_else(|| emitted_signature_hash(request.encoded.as_ref()?.as_bytes(), p))?,
-            )
-        }
+        Some(p) if binding.wire == ReplayWire::Messages => Some(
+            block_hash
+                .clone()
+                .or_else(|| emitted_signature_hash(request.encoded.as_ref()?.as_bytes(), p))?,
+        ),
         _ => return None,
-    }
+    };
     let mut matches = request
         .items
         .iter()
         .zip(&visible)
         .zip(&plan.blocks)
-        .enumerate()
-        .filter_map(|(i, ((item, view), block))| {
+        .filter_map(|((item, view), block)| {
             let CanonicalBlock::Native { kind, .. } = block else {
                 return None;
             };
@@ -257,9 +277,8 @@ pub(crate) fn begin<'a>(
                 }
             };
             if (*kind == NativeKind::EncryptedContent) != (code == "invalid_encrypted_content")
-                || index.is_some_and(|pos| i != pos)
                 || item_id.as_deref().is_some_and(|id| source_id != Some(id))
-                || signature
+                || rejected_hash
                     .as_deref()
                     .is_some_and(|hash| view.native.as_deref() != Some(hash))
             {
@@ -297,6 +316,7 @@ pub(crate) fn begin<'a>(
         if old.native != projected.native {
             if let ConversationItem::Reasoning(r) = item {
                 r.item.encrypted_content = None;
+                r.item.id = None;
             } else if !HistoryProjector::suppress_compaction(item) {
                 return None;
             }

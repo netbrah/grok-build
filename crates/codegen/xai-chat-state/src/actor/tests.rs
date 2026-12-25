@@ -1360,6 +1360,61 @@ async fn get_conversation_returns_current_state() {
 }
 
 #[tokio::test]
+async fn review_2a_prompt_rewrites_outpace_history_and_skip_noops() {
+    use xai_grok_sampling_types::{HistoryProjector, ReplayPlan};
+
+    let mut items = vec![
+        ConversationItem::system("old"),
+        ConversationItem::user("hi"),
+        ConversationItem::assistant("answer"),
+    ];
+    HistoryProjector::prefix_rewritten(&mut items, 7);
+    let h = TestHarness::with_conversation(items);
+    assert_eq!(h.handle.replace_system_head("new").await, Some(true));
+    let (_, history) = h.handle.capture_turn_history().await.unwrap();
+    assert_eq!(ReplayPlan::capture(&history).watermark(), 8);
+
+    assert_eq!(h.handle.replace_system_head_guarded("new\n").await, Some(false));
+    let (_, history) = h.handle.capture_turn_history().await.unwrap();
+    assert_eq!(ReplayPlan::capture(&history).watermark(), 8);
+    assert_eq!(h.handle.replace_system_head_guarded("other").await, Some(true));
+    let (_, history) = h.handle.capture_turn_history().await.unwrap();
+    assert_eq!(ReplayPlan::capture(&history).watermark(), 9);
+
+    for _ in 0..2 {
+        let request = h.handle.build_request(
+            vec![],
+            Some("<memory-context>remember</memory-context>".into()),
+            true,
+            None,
+            "c".into(),
+            "r".into(),
+        ).await.unwrap();
+        assert_eq!(ReplayPlan::capture(&request.items).watermark(), 10);
+        let (_, history) = h.handle.capture_turn_history().await.unwrap();
+        assert_eq!(ReplayPlan::capture(&history).watermark(), 10);
+    }
+}
+
+#[tokio::test]
+async fn review_2a_clearing_a_switch_override_changes_the_effective_prompt() {
+    let h = TestHarness::with_conversation(vec![
+        ConversationItem::system("canonical"),
+        ConversationItem::assistant("answer"),
+    ]);
+    let snapshot = h.handle.capture_turn_snapshot().await.unwrap();
+    let binding = snapshot.binding.clone();
+    assert!(matches!(
+        h.handle.publish_turn_binding(snapshot, 1, binding, Some("override".into())).await,
+        Some(crate::SwitchInstall::Installed)
+    ));
+    assert_eq!(h.handle.replace_system_head_guarded("canonical").await, Some(false));
+    let (snapshot, history) = h.handle.capture_turn_history().await.unwrap();
+    assert_eq!(snapshot.system_prompt.as_deref(), Some("canonical"));
+    assert_eq!(xai_grok_sampling_types::ReplayPlan::capture(&history).watermark(), 2);
+}
+
+#[tokio::test]
 async fn replace_system_head_swaps_head_and_preserves_turns() {
     let h = TestHarness::with_conversation(vec![
         ConversationItem::system("old"),

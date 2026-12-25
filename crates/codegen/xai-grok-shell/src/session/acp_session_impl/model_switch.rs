@@ -20,7 +20,7 @@ thread_local! {
     static EFFORT_PAIR_PROBE: std::cell::RefCell<Option<xai_chat_state::RequestTransportBinding>> = const { std::cell::RefCell::new(None) };
 }
 type SwitchResult = Result<acp::ModelId, acp::Error>;
-type SwitchReply = oneshot::Sender<SwitchResult>;
+type SwitchReply = oneshot::Sender<Result<crate::session::PublishedModelSwitch, acp::Error>>;
 
 pub(super) enum SwitchIntent {
     Model(
@@ -29,7 +29,10 @@ pub(super) enum SwitchIntent {
             Option<xai_grok_agent::AgentDefinition>,
         )>,
     ),
-    Effort(xai_grok_sampling_types::ReasoningEffort),
+    Effort(
+        xai_grok_sampling_types::ReasoningEffort,
+        Option<acp::ModelId>,
+    ),
     Override(
         String,
         indexmap::IndexMap<String, String>,
@@ -80,17 +83,6 @@ impl SwitchCoordinator {
 
     fn current(&self, generation: u64) -> bool {
         self.pending() && self.highest.get() == generation
-    }
-
-    fn finish(&self, generation: u64, result: SwitchResult) -> SwitchResult {
-        if !self.current(generation) {
-            return Err(superseded());
-        }
-        self.pending.set(false);
-        if let Some(reply) = self.reply.take() {
-            let _ = reply.send(result.clone());
-        }
-        result
     }
 }
 
@@ -186,7 +178,7 @@ impl SessionActor {
         reply: Option<SwitchReply>,
         completed: &mpsc::UnboundedSender<SwitchCompletion>,
     ) {
-        if matches!(intent, SwitchIntent::Effort(_)) && self.switches.pending() {
+        if matches!(intent, SwitchIntent::Effort(..)) && self.switches.pending() {
             if let Some(reply) = reply {
                 let _ = reply.send(Err(acp::Error::invalid_params()
                     .data("reasoning effort requires a settled target model")));
@@ -286,7 +278,10 @@ impl SessionActor {
                 };
                 if let Some(definition) = definition {
                     rebuild = Some((definition, switch.system_prompt_label.clone()));
-                } else if switch.apply_prompt_override && !switch.skip_prompt_rewrite {
+                } else if switch.apply_prompt_override
+                    && !switch.skip_prompt_rewrite
+                    && candidate.source.binding.config.model != sampler.model
+                {
                     let (mut context, bridge, mut prompt) = {
                         let agent = self.agent.borrow();
                         (
@@ -313,9 +308,12 @@ impl SessionActor {
                 }
                 candidate.model = Some((switch, selection));
             }
-            SwitchIntent::Effort(effort) => {
+            SwitchIntent::Effort(effort, expected_model) => {
                 let captured = &candidate.source.binding;
                 let model = &captured.config.model;
+                if expected_model.is_some_and(|expected| expected.0.as_ref() != model.as_str()) {
+                    return Err(superseded());
+                }
                 if !self.models_manager.model_supports_reasoning_effort(model) {
                     return Err(acp::Error::invalid_params()
                         .data("the session's current model does not support reasoning effort"));
@@ -398,6 +396,26 @@ impl SessionActor {
         );
     }
 
+    fn finish_switch(&self, generation: u64, result: SwitchResult) -> SwitchResult {
+        if !self.switches.current(generation) {
+            return Err(superseded());
+        }
+        self.switches.pending.set(false);
+        if let Some(reply) = self.switches.reply.take() {
+            let _ =
+                reply.send(
+                    result
+                        .clone()
+                        .map(|model_id| crate::session::PublishedModelSwitch {
+                            model_id,
+                            generation,
+                            agent_name: self.agent.borrow().definition().name.clone(),
+                        }),
+                );
+        }
+        result
+    }
+
     pub(super) async fn complete_switch(&self, completion: SwitchCompletion) -> SwitchResult {
         let SwitchCompletion { generation, result } = completion;
         if !self.switches.current(generation) {
@@ -405,7 +423,7 @@ impl SessionActor {
         }
         let candidate = match result {
             Ok(candidate) => candidate,
-            Err(error) => return self.switches.finish(generation, Err(error)),
+            Err(error) => return self.finish_switch(generation, Err(error)),
         };
         let id = acp::ModelId::new(candidate.binding.config.model.clone());
         self.switches.ready.replace(Some(candidate));
@@ -414,7 +432,7 @@ impl SessionActor {
             state.running_task.is_some() || state.finalization_gate.is_active()
         };
         if busy || self.switches.turn.borrow().is_some() {
-            // A staging acknowledgement is local. Only finish() replies to ACP.
+            // A staging acknowledgement is local. Only finish_switch() replies to ACP.
             return Ok(id);
         }
         self.publish_ready_switch()
@@ -429,7 +447,7 @@ impl SessionActor {
         let candidate = self.switches.ready.take()?;
         let generation = self.switches.highest.get();
         let result = self.publish_switch(generation, candidate).await;
-        Some(self.switches.finish(generation, result))
+        Some(self.finish_switch(generation, result))
     }
 
     async fn publish_switch(&self, generation: u64, mut candidate: PreparedSwitch) -> SwitchResult {
@@ -651,7 +669,7 @@ impl SessionActor {
         &self,
         effort: xai_grok_sampling_types::ReasoningEffort,
     ) -> SwitchResult {
-        self.switch_direct(SwitchIntent::Effort(effort)).await
+        self.switch_direct(SwitchIntent::Effort(effort, None)).await
     }
 
     #[cfg(test)]
@@ -915,6 +933,92 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn review_2a_resume_applies_window_before_pinning_the_transport() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (manager, _tmp) = manager_with_entries();
+                let mut entry = entry_with_search_flag("resume-row", false);
+                let window = std::num::NonZeroU64::new(500_000).unwrap();
+                entry.info.context_windows.push(window);
+                manager.insert_test_entry("resume-row", entry);
+                let actor = actor_on_row("resume-row", manager).await;
+                actor
+                    .compaction
+                    .context_window_selection
+                    .store(window.get(), std::sync::atomic::Ordering::Relaxed);
+                let pin = actor.pin_turn().await.unwrap();
+                assert_eq!(pin.context.snapshot.binding.config.context_window, window);
+                assert!(actor.capture_turn_history().await.is_some());
+                pin.finish().await;
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_2a_rewound_cancel_publishes_the_staged_switch() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _updates) = super::super::support::build_actor().await;
+                let pin = actor.pin_turn().await.unwrap();
+                let opening = &pin.context.snapshot.head;
+                actor
+                    .switch_direct(row_intent("row-b", "Beta", 70))
+                    .await
+                    .unwrap();
+                assert_ne!(actor.current_model_id().await, "row-b");
+                let outcome = actor
+                    .finish_rewound_cancel(
+                        super::super::support::user_item("rewind", "owner"),
+                        Some(0),
+                        0,
+                        true,
+                    )
+                    .await;
+                assert!(outcome.settled && outcome.turn_stopped);
+                let live = actor
+                    .chat_state_handle
+                    .capture_turn_snapshot()
+                    .await
+                    .unwrap();
+                assert_eq!(live.binding.config.model, "row-b");
+                assert_eq!(live.head.install_generation, opening.install_generation + 1);
+                assert!(live.head.history_revision > opening.history_revision);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_2a_prompt_uses_actor_row_on_return_switch() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _updates) = super::super::support::build_actor().await;
+                for (row, label) in [("row-a", "Alpha"), ("row-b", "Beta"), ("row-a", "Alpha")] {
+                    actor
+                        .switch_direct(row_intent(row, label, 70))
+                        .await
+                        .unwrap();
+                    let live = actor
+                        .chat_state_handle
+                        .capture_turn_snapshot()
+                        .await
+                        .unwrap();
+                    assert_eq!(live.binding.config.model, row);
+                    assert!(live.system_prompt.unwrap().contains(label));
+                }
+                assert!(
+                    actor
+                        .switch_direct(SwitchIntent::Effort(
+                            ReasoningEffort::High,
+                            Some(acp::ModelId::new("row-b")),
+                        ))
+                        .await
+                        .is_err()
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn switch_gen_reverse_completion_pins_retry_prompt_inventory_and_model() {
         tokio::task::LocalSet::new().run_until(async {
             let (gateway, _gateway_rx) = mpsc::unbounded_channel();
@@ -989,7 +1093,10 @@ mod tests {
             }
             actor.switches.turn.take();
             actor.publish_ready_switch().await.unwrap().unwrap();
-            assert_eq!(c_rx.await.unwrap().unwrap().0.as_ref(), "row-c");
+            let published = c_rx.await.unwrap().unwrap();
+            assert_eq!(published.model_id.0.as_ref(), "row-c");
+            assert_eq!(published.generation, 9);
+            assert_eq!(published.agent_name, actor.agent.borrow().definition().name);
             let installed = actor.chat_state_handle.capture_turn_snapshot().await.unwrap();
             assert_eq!(installed.head.switch_gen, 9);
             assert_eq!(installed.head.install_generation, original.head.install_generation + 1);

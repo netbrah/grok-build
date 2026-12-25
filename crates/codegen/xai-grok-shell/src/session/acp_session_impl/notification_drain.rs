@@ -214,6 +214,7 @@ impl SessionActor {
         }
 
         self.maybe_refresh_model_metadata_on_resume().await;
+        self.apply_supported_context_window_selection().await;
         let mut state = self.state.lock().await;
         // Re-check after the await gap.
         if self.switches.pending()

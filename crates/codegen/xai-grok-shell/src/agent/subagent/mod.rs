@@ -1658,11 +1658,15 @@ async fn bootstrap_initial_context(
     // model gets the plaintext digest (raw items never cross). The v1
     // `fork_context` path below is untouched.
     if let Some(native) = request.runtime_overrides.native_agent.as_ref() {
+        let (mut parent, _) = read_parent_sampling_config(ctx).await;
+        // This comparison represents the active parent, including its negotiated
+        // betas and local account scopes. The child negotiates independently.
+        parent.inherit_session_betas(&ctx.sampling_config);
         let directive = xai_grok_subagent_resolution::fork::ForkDirective::resolve(
             request.context,
             None,
             &child,
-            &ctx.sampling_config.replay_affinity(&Default::default()),
+            &parent.replay_affinity(&Default::default()),
         );
         if matches!(
             directive,

@@ -1032,6 +1032,9 @@ pub(crate) fn stream_messages_tracked<'a>(
             if event_has_content {
                 last_content_chunk_at = Instant::now();
             } else if last_content_chunk_at.elapsed() > idle_timeout {
+                if final_stop_reason == Some(StopReason::ContentFilter) {
+                    break;
+                }
                 let err = SamplingError::IdleTimeout {
                     elapsed_secs: idle_timeout.as_secs(),
                 };

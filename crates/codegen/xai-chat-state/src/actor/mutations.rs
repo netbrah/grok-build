@@ -2087,19 +2087,20 @@ impl ChatStateActor {
 
     /// Restore all state fields from a snapshot.
     pub(super) fn restore_snapshot(&mut self, snap: ChatStateSnapshot) {
+        self.state.native.install_generation =
+            self.state.native.install_generation.saturating_add(1);
+        self.state.sampling_config = snap.sampling_config.clone();
+        self.state.credentials = snap.credentials.clone();
+        self.restore_history(snap);
+    }
+
+    pub(super) fn restore_history(&mut self, snap: ChatStateSnapshot) {
         self.snapshot_turn_slice();
         // Harness trace buffers are transient (not part of the snapshot) and
         // intentionally survive a restore — see `replace_conversation`.
         self.state.conversation = snap.conversation;
         self.note_native_history_change();
-        self.state.native.install_generation =
-            self.state.native.install_generation.saturating_add(1);
         self.rebase_turn_capture_offset();
-        self.state.sampling_config = snap.sampling_config;
-        // The snapshot's config carries its row's `supports_search_tool` flag and
-        // `build_conversation_request` reads the flag off the installed config, so replacing the
-        // config IS the refresh — a rewind to a pre-switch snapshot cannot leave the old row's
-        // flag behind (apex-waj.35, ruling `map/RULINGS-o1o5.md` §"O3, run 5").
         self.state.prompt_index = snap.prompt_index;
         self.state.total_tokens = snap.total_tokens;
         self.state.estimated_tokens_since_model = 0;
@@ -2113,7 +2114,6 @@ impl ChatStateActor {
         self.state.stream_start_ms = snap.stream_start_ms;
         self.state.turn_start_ms = snap.turn_start_ms;
         self.state.last_compaction_prompt_index = snap.last_compaction_prompt_index;
-        self.state.credentials = snap.credentials;
         // Drop abandoned prompt billing; session ledger is lifetime.
         self.state.prompt_usage = None;
     }

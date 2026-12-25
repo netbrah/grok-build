@@ -96,6 +96,51 @@ impl CallBinding {
     }
 }
 
+/// Only explicitly imported Responses IDs have a separable item suffix.
+/// An opaque ID containing a pipe must remain a distinct lookup candidate.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum PairId<'a> {
+    Opaque(&'a str),
+    Composite(&'a str),
+}
+
+impl<'a> PairId<'a> {
+    pub(super) fn call(
+        assistant: &super::AssistantItem,
+        ordinal: usize,
+        raw: &'a str,
+    ) -> Option<Self> {
+        let composite = assistant.replay.as_ref().is_some_and(|meta| {
+            meta.composite_calls.contains(&ordinal)
+                && meta
+                    .affinity
+                    .as_ref()
+                    .is_some_and(|a| a.wire == ReplayWire::Responses)
+                && meta
+                    .calls
+                    .get(&ordinal)
+                    .is_none_or(|binding| binding.responses != raw)
+        });
+        if composite {
+            ToolCallIdFormat::ResponsesComposite
+                .provider_id(raw)
+                .ok()
+                .map(Self::Composite)
+        } else {
+            Some(Self::Opaque(raw))
+        }
+    }
+
+    pub(super) fn result(raw: &'a str) -> impl Iterator<Item = Self> {
+        let format = if raw.contains('|') {
+            ToolCallIdFormat::ResponsesComposite
+        } else {
+            ToolCallIdFormat::Opaque
+        };
+        std::iter::once(Self::Opaque(raw)).chain(format.provider_id(raw).ok().map(Self::Composite))
+    }
+}
+
 struct Allocation {
     target: ReplayWire,
     ids: ToolCallIdNormalizer,
@@ -111,35 +156,28 @@ impl Allocation {
         }
     }
 
-    fn add(
+    fn add<'a>(
         &mut self,
         assistant: &super::AssistantItem,
         ordinal: usize,
-        raw: &str,
-    ) -> Option<(u64, &str)> {
+        raw: &'a str,
+    ) -> Option<(u64, &str, PairId<'a>)> {
         let meta = assistant.replay.as_deref();
         let saved = meta
             .and_then(|m| m.calls.get(&ordinal))
             .filter(|binding| binding.responses == raw);
         let instance = saved.map_or(self.next, |record| record.instance.max(self.next));
         self.next = instance.checked_add(1)?;
-        let composite = saved.is_none()
-            && meta.is_some_and(|m| {
-                m.affinity
-                    .as_ref()
-                    .is_some_and(|s| s.wire == ReplayWire::Responses)
-                    && m.composite_calls.contains(&ordinal)
-            });
-        let format = if composite {
-            ToolCallIdFormat::ResponsesComposite
-        } else {
-            ToolCallIdFormat::Opaque
+        let pairing_id = PairId::call(assistant, ordinal, raw)?;
+        let format = match pairing_id {
+            PairId::Composite(_) => ToolCallIdFormat::ResponsesComposite,
+            PairId::Opaque(_) => ToolCallIdFormat::Opaque,
         };
         let stem = saved.map_or(raw, |binding| binding.alias(self.target));
         self.ids
             .normalize(instance, format, stem, None)
             .ok()
-            .map(|id| (instance, id))
+            .map(|id| (instance, id, pairing_id))
     }
 }
 
@@ -188,25 +226,42 @@ impl HistoryProjector {
         let mut aliases = BTreeMap::new();
         let mut answered = BTreeMap::new();
         let mut duplicate_results = BTreeMap::new();
+        let mut ambiguous_results = BTreeSet::new();
+        let mut ambiguous_ids = BTreeSet::new();
         for (entry, item) in items.iter().enumerate() {
             match item {
                 Item::Assistant(a) => {
                     for (ordinal, call) in a.tool_calls.iter().enumerate() {
-                        if let Some((instance, alias)) = allocation.add(a, ordinal, &call.id) {
+                        if let Some((instance, alias, id)) = allocation.add(a, ordinal, &call.id) {
+                            ambiguous_ids.remove(&id);
                             calls.insert(instance, (entry, ordinal));
                             aliases.insert((entry, ordinal), alias.to_owned());
                             // Two simultaneously open calls with one legacy ID are ambiguous.
                             pending
-                                .entry(call.id.as_ref())
+                                .entry(id)
                                 .and_modify(|slot| *slot = None)
                                 .or_insert(Some((entry, ordinal)));
                         }
                     }
                 }
                 Item::ToolResult(t) => {
-                    if let Some(Some(key)) = pending.remove(t.tool_call_id.as_str()) {
+                    let mut matches =
+                        PairId::result(&t.tool_call_id).filter_map(|id| pending.remove(&id));
+                    let first = matches.next();
+                    if let Some(second) = matches.next() {
+                        // Both a literal ID and a composite stem are open. Choosing
+                        // either would associate the output with the wrong call.
+                        for key in [first.flatten(), second].into_iter().flatten() {
+                            aliases.remove(&key);
+                        }
+                        ambiguous_ids.extend(PairId::result(&t.tool_call_id));
+                        ambiguous_results.insert(entry);
+                    } else if let Some(Some(key)) = first {
                         results.insert(key, entry);
                         answered.insert(t.tool_call_id.as_str(), key);
+                    } else if PairId::result(&t.tool_call_id).any(|id| ambiguous_ids.contains(&id))
+                    {
+                        ambiguous_results.insert(entry);
                     } else if target == ReplayWire::Messages
                         && let Some(key) = answered.get(t.tool_call_id.as_str())
                         && let Some(alias) = aliases.get(key)
@@ -247,6 +302,8 @@ impl HistoryProjector {
                         a.content = "error".into();
                     }
                     let mut ordinal = 0;
+                    let mut item_ids = BTreeMap::new();
+                    let mut retained = 0;
                     a.tool_calls.retain_mut(|call| {
                         let key = (entry, ordinal);
                         ordinal += 1;
@@ -260,11 +317,23 @@ impl HistoryProjector {
                             } else {
                                 resolved.insert(index, alias);
                             }
-                            true
-                        } else {
-                            !strict
+                        } else if strict {
+                            return false;
                         }
+                        if let Some(id) = a
+                            .replay
+                            .as_mut()
+                            .and_then(|meta| meta.item_ids.remove(&key.1))
+                            .filter(|id| !id.is_empty())
+                        {
+                            item_ids.insert(retained, id);
+                        }
+                        retained += 1;
+                        true
                     });
+                    if let Some(meta) = &mut a.replay {
+                        meta.item_ids = item_ids;
+                    }
                     if strict && a.tool_calls.is_empty() && a.content.is_empty() {
                         continue;
                     }
@@ -275,7 +344,7 @@ impl HistoryProjector {
                         .or_else(|| duplicate_results.remove(&entry))
                     {
                         t.tool_call_id = alias;
-                    } else if strict {
+                    } else if strict || ambiguous_results.contains(&entry) {
                         continue;
                     }
                 }
@@ -492,6 +561,17 @@ impl HistoryProjector {
         let view = replay_affinity::project(&plan.blocks, target, &plan.rewrites, &plan.overlay);
         let mut changed = false;
         let mut owner_matches = false;
+        let allow_skip = match target.wire {
+            ReplayWire::GenerateContent => {
+                !super::gemini::is_vertex_resource(&target.wire_model_id)
+                    && !request
+                        .model
+                        .as_deref()
+                        .is_some_and(super::gemini::is_vertex_resource)
+            }
+            ReplayWire::Interactions => true,
+            _ => false,
+        };
         for ((item, block), visible) in request.items.iter_mut().zip(&plan.blocks).zip(view).rev() {
             if matches!(
                 block,
@@ -512,10 +592,18 @@ impl HistoryProjector {
                         .replay
                         .as_ref()
                         .and_then(|m| m.affinity.as_ref())
-                        .is_some_and(|source| source.opaque_compatible(target))
+                        .is_some_and(|source| source.opaque_compatible(target));
+                    if (!owner_matches || target.wire != ReplayWire::Responses)
+                        && let Some(meta) = &mut a.replay
+                        && !meta.item_ids.is_empty()
+                    {
+                        meta.item_ids.clear();
+                        changed = true;
+                    }
                 }
                 Item::Reasoning(r)
-                    if visible.native.is_none() && !matches!(block, CanonicalBlock::GeminiSkip) =>
+                    if visible.native.is_none()
+                        && !(allow_skip && matches!(block, CanonicalBlock::GeminiSkip)) =>
                 {
                     if r.item.encrypted_content.take().is_some() {
                         // A foreign provider's reasoning handle is just as route-bound

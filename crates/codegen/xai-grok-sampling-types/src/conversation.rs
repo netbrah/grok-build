@@ -1421,17 +1421,6 @@ impl ConversationRequest {
             && self.responses_dialect == Some(ResponsesReplayDialect::Codex)
     }
 
-    /// Map an emitted Responses diagnostic through the same expansion as the encoder.
-    pub fn responses_source_index(&self, position: usize) -> Option<usize> {
-        let view = HistoryProjector::wire_history(&self.items, ReplayWire::Responses, false);
-        let mut end = 0;
-        for (item, source) in view.items.iter().zip(view.source) {
-            end += responses::conversation_item_to_input_items(item).len();
-            if position < end { return Some(source); }
-        }
-        None
-    }
-
     /// Strip every image; returns the stripped URLs.
     pub fn strip_images(&mut self) -> Vec<Arc<str>> {
         strip_images_where(&mut self.items, |_| true)
@@ -1762,17 +1751,20 @@ pub fn drop_model_bound_items(items: &mut Vec<ConversationItem>) -> usize {
 /// forward hazard). Returns the count dropped; `0` on a clean request is
 /// the fail-closed no-op (byte-identical serialized input). Idempotent.
 pub fn drop_orphaned_tool_results(items: &mut Vec<ConversationItem>) -> usize {
-    // Owned ids: the set must not borrow `items` (the `retain` below
-    // mutably borrows the same vec).
-    let live_call_ids: std::collections::HashSet<String> = items
-        .iter()
-        .flat_map(|item| match item {
-            ConversationItem::Assistant(assistant) => assistant
-                .tool_calls
-                .iter()
-                .map(|call| call.id.to_string())
-                .collect::<Vec<_>>(),
-            ConversationItem::BackendToolCall(call) => vec![call.id().to_string()],
+    use replay::PairId;
+    let mut live_call_ids = std::collections::HashSet::new();
+    for item in items.iter() {
+        match item {
+            ConversationItem::Assistant(a) => {
+                for (ordinal, call) in a.tool_calls.iter().enumerate() {
+                    if let Some(id) = PairId::call(a, ordinal, &call.id) {
+                        live_call_ids.insert(id);
+                    }
+                }
+            }
+            ConversationItem::BackendToolCall(call) => {
+                live_call_ids.insert(PairId::Opaque(call.id()));
+            }
             // A discovery `call_id` is deliberately NOT a live-call owner: a client
             // `tool_search` is answered by a `tool_search_output`, never by a
             // `function_call_output`, so counting it here would keep a genuinely
@@ -1783,16 +1775,27 @@ pub fn drop_orphaned_tool_results(items: &mut Vec<ConversationItem>) -> usize {
             | ConversationItem::System(_)
             | ConversationItem::User(_)
             | ConversationItem::ToolResult(_)
-            | ConversationItem::Reasoning(_) => Vec::new(),
+            | ConversationItem::Reasoning(_) => {}
+        }
+    }
+    let orphans: std::collections::HashSet<_> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            ConversationItem::ToolResult(result)
+                if !PairId::result(&result.tool_call_id).any(|id| live_call_ids.contains(&id)) =>
+            {
+                Some(index)
+            }
+            _ => None,
         })
         .collect();
     let before = items.len();
-    items.retain(|item| {
-        !matches!(
-            item,
-            ConversationItem::ToolResult(result)
-                if !live_call_ids.contains(result.tool_call_id.as_str())
-        )
+    let mut index = 0;
+    items.retain(|_| {
+        let keep = !orphans.contains(&index);
+        index += 1;
+        keep
     });
     before.saturating_sub(items.len())
 }

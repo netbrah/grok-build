@@ -512,3 +512,106 @@ fn context_management_is_typed_opt_in_and_demotes_with_the_sent_beta() {
     assert!(body.get("context_management").is_none());
     assert_eq!(body.pointer("/thinking/type"), Some(&json!("adaptive")));
 }
+
+#[tokio::test]
+async fn review_2a_responses_rejection_uses_final_input_after_policy_orphan_and_compact_edits() {
+    use xai_grok_sampling_types::{
+        HistoryProjector, ModelFamily, ToolSpec, synthesized_reasoning_item,
+    };
+
+    let app = Router::new().route(
+        "/responses",
+        post(|body: Bytes| async move {
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            let input = value.get("input").unwrap().as_array().unwrap();
+            let index = input
+                .iter()
+                .position(|item| item.get("encrypted_content").is_some_and(|v| v == "reject"))
+                .unwrap();
+            let status = if value.get("stream").is_some() {
+                401
+            } else {
+                400
+            };
+            (
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                axum::Json(json!({
+                    "error":{"code":"invalid_encrypted_content",
+                        "param":format!("input[{index}].encrypted_content")}
+                })),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = SamplingClient::new(SamplerConfig {
+        base_url: format!("http://{}", listener.local_addr().unwrap()),
+        api_backend: ApiBackend::Responses,
+        model: "fixture-responses".into(),
+        model_family: Some(ModelFamily::Codex),
+        api_key: Some("fixture".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let reasoning = |opaque: &str| {
+        let mut r = synthesized_reasoning_item("summary");
+        r.id = Some(format!("rs_{opaque}"));
+        r.encrypted_content = Some(opaque.to_owned());
+        ConversationItem::Reasoning(r.into())
+    };
+    let mut source = ConversationRequest::from_items(vec![
+        ConversationItem::system("base"),
+        ConversationItem::user("first"),
+        ConversationItem::tool_result("orphan", "removed"),
+        reasoning("keep"),
+        reasoning("reject"),
+        ConversationItem::assistant("answer"),
+        ConversationItem::user("second"),
+    ]);
+    source.tools.push(ToolSpec {
+        name: "task".into(),
+        description: None,
+        parameters: json!({"type":"object"}),
+        exposure: Default::default(),
+        namespace: None,
+    });
+    let binding = client.replay_affinity(&source);
+    HistoryProjector::stamp(&mut source.items, &binding, 0, &Default::default());
+    let canonical = serde_json::to_vec(&source.items).unwrap();
+    let unary = client
+        .conversation_responses(source.clone(), &mut None)
+        .await
+        .unwrap_err();
+    let stream = client
+        .conversation_stream_responses(source.clone(), &mut None)
+        .await
+        .err()
+        .unwrap();
+    let compact = client
+        .compact_codex_conversation_v2(source.clone(), "replacement", false)
+        .await
+        .unwrap_err();
+    let invalid = crate::replay::rejection(
+        400,
+        br#"{"error":{"code":"invalid_encrypted_content","param":"input[4].encrypted_content"}}"#,
+    )
+    .unwrap();
+    let invalid = crate::replay::with_responses_coordinate(invalid, &json!({"input":[]}));
+    let mut unchanged = source.clone();
+    assert!(!client.retry_replay(&mut unchanged, &invalid));
+    assert_eq!(serde_json::to_vec(&unchanged.items).unwrap(), canonical);
+    for error in [unary, stream, compact] {
+        let mut retry = source.clone();
+        assert!(client.retry_replay(&mut retry, &error), "{error:?}");
+        let mut blocks = retry.items.iter().filter_map(|item| match item {
+            ConversationItem::Reasoning(r) => {
+                Some((r.id.as_deref(), r.encrypted_content.as_deref()))
+            }
+            _ => None,
+        });
+        assert_eq!(blocks.next(), Some((Some("rs_keep"), Some("keep"))));
+        assert_eq!(blocks.next(), Some((None, None)));
+        assert_eq!(serde_json::to_vec(&source.items).unwrap(), canonical);
+    }
+    server.abort();
+}

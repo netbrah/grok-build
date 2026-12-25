@@ -351,6 +351,15 @@ impl From<SkillUpdateKind> for AdvertiseTrigger {
         }
     }
 }
+/// Identity installed by the actor. An effort acknowledgement may be the first
+/// response delivered after a harness rebuild.
+#[derive(Debug, Clone)]
+pub struct PublishedModelSwitch {
+    pub model_id: acp::ModelId,
+    pub generation: u64,
+    pub agent_name: String,
+}
+
 pub struct SessionModelSwitch {
     pub sampling_config: xai_grok_sampler::SamplerConfig,
     pub use_concise: bool,
@@ -478,13 +487,13 @@ pub enum SessionCommand {
     SetSessionModel {
         switch: oneshot::Receiver<(SessionModelSwitch, Option<xai_grok_agent::AgentDefinition>)>,
         active_agent: oneshot::Sender<Option<String>>,
-        responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
+        responds_to: oneshot::Sender<Result<PublishedModelSwitch, acp::Error>>,
     },
-    /// Set only the reasoning effort on the session's live model. Carrying no
-    /// model keeps a concurrent `SetSessionModel` from being reverted.
+    /// Set effort only if the live row still matches the one used for validation.
     SetReasoningEffort {
         effort: xai_grok_sampling_types::ReasoningEffort,
-        responds_to: oneshot::Sender<Result<acp::ModelId, acp::Error>>,
+        expected_model: acp::ModelId,
+        responds_to: oneshot::Sender<Result<PublishedModelSwitch, acp::Error>>,
     },
     /// Standalone zero-turn harness rebuild, staged with the live binding.
     RebuildAgentForDefinition {

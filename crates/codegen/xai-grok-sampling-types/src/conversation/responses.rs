@@ -65,7 +65,7 @@ pub fn response_to_conversation_items(
                 }
             }
             rs::OutputItem::FunctionCall(fc) => {
-                if let Some(id) = fc.id {
+                if let Some(id) = fc.id.filter(|id| !id.is_empty()) {
                     replay.item_ids.insert(tool_calls.len(), id);
                 }
                 // Tied to the assistant turn: a ToolResult must follow each one in conversation order, so they are not siblings

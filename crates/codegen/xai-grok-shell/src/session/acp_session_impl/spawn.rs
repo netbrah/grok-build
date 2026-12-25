@@ -2619,6 +2619,7 @@ pub(crate) async fn spawn_session_actor(
         agent_name: agent_name_for_handle,
         managed_mcp_proxy_base_url,
         session_default_agent_profile,
+        last_applied_switch_gen: 0,
         allowed_subagent_types: allowed_subagent_types_for_handle,
         hook_registry: hook_registry_for_handle,
         workspace_ops: workspace_ops_for_handle,

@@ -204,6 +204,39 @@ impl ChatStateActor {
         history
     }
 
+    fn next_prompt_rewrite(&self) -> Option<u64> {
+        if !self.state.conversation.iter().any(|item| matches!(
+            item, xai_grok_sampling_types::ConversationItem::Assistant(_)
+        )) {
+            return Some(self.prompt_rewrite);
+        }
+        let plan = xai_grok_sampling_types::ReplayPlan::capture(&self.state.conversation);
+        self.prompt_rewrite.max(plan.watermark()).checked_add(1)
+    }
+
+    async fn replace_active_system_head(&mut self, prompt: &str, guarded: bool) -> bool {
+        let Some(sequence) = self.next_prompt_rewrite() else {
+            return false;
+        };
+        let previous = self.active_system_prompt();
+        self.switch_prompt = None;
+        let changed = if guarded {
+            let changed = self.replace_system_head_guarded(prompt);
+            if self.state.native.pending_rewrite.is_some() {
+                self.settle_native_rewrite().await;
+            }
+            changed
+        } else {
+            self.replace_system_head(prompt)
+        };
+        // Clearing a switch override can change the wire prompt even when the
+        // canonical head was already equal. A guarded replacement can also fail.
+        if self.active_system_prompt() != previous {
+            self.prompt_rewrite = sequence;
+        }
+        changed
+    }
+
     fn mark_prompt_rewrite(&self, items: &mut [xai_grok_sampling_types::ConversationItem]) {
         if self.prompt_rewrite != 0 {
             xai_grok_sampling_types::HistoryProjector::prefix_rewritten(items, self.prompt_rewrite);
@@ -980,13 +1013,8 @@ impl ChatStateActor {
                 {
                     crate::SwitchInstall::Stale
                 } else if let Some(next) = self.state.native.install_generation.checked_add(1) {
-                    if system_prompt.is_some() && system_prompt != self.active_system_prompt()
-                        && self.state.conversation.iter().any(|item| matches!(
-                            item, xai_grok_sampling_types::ConversationItem::Assistant(_)
-                        ))
-                    {
-                        let plan = xai_grok_sampling_types::ReplayPlan::capture(&self.state.conversation);
-                        let Some(sequence) = self.prompt_rewrite.max(plan.watermark()).checked_add(1) else {
+                    if system_prompt.is_some() && system_prompt != self.active_system_prompt() {
+                        let Some(sequence) = self.next_prompt_rewrite() else {
                             let _ = reply.send(crate::SwitchInstall::Exhausted);
                             return;
                         };
@@ -1254,17 +1282,10 @@ impl ChatStateActor {
                 }
             }
             ChatStateCommand::ReplaceSystemHead { prompt, reply } => {
-                self.switch_prompt = None;
-                let changed = self.replace_system_head(&prompt);
-                let _ = reply.send(changed);
+                let _ = reply.send(self.replace_active_system_head(&prompt, false).await);
             }
             ChatStateCommand::ReplaceSystemHeadGuarded { prompt, reply } => {
-                self.switch_prompt = None;
-                let changed = self.replace_system_head_guarded(&prompt);
-                if self.state.native.pending_rewrite.is_some() {
-                    self.settle_native_rewrite().await;
-                }
-                let _ = reply.send(changed);
+                let _ = reply.send(self.replace_active_system_head(&prompt, true).await);
             }
             ChatStateCommand::CachePromptText { text } => {
                 self.state.prompt_texts.push(text);
@@ -1280,6 +1301,9 @@ impl ChatStateActor {
             }
             ChatStateCommand::RestoreSnapshot(snapshot) => {
                 self.restore_snapshot(*snapshot);
+            }
+            ChatStateCommand::RestoreRewoundHistory(snapshot) => {
+                self.restore_history(*snapshot);
             }
             ChatStateCommand::BeginTurnCapture => {
                 self.state.turn_capture = Some(state::TurnCaptureState {

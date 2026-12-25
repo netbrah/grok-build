@@ -316,6 +316,7 @@ fn wedged_child_handle() -> (
         agent_name: "grok-build".to_string(),
         managed_mcp_proxy_base_url: String::new(),
         session_default_agent_profile: None,
+        last_applied_switch_gen: 0,
         allowed_subagent_types: None,
         hook_registry: None,
         workspace_ops: xai_grok_workspace::WorkspaceOps::for_test(),
@@ -3232,6 +3233,59 @@ async fn bootstrap_native_v2_cross_model_fork_gets_digest_not_raw_items() {
         BootstrapInitialContext::ResumeAbort(m) => panic!("unexpected abort: {m}"),
     }
 }
+async fn live_native_fork_config(
+    ctx: &mut SubagentSpawnContext,
+    chat: xai_chat_state::ChatStateHandle,
+    model: &str,
+) -> xai_grok_sampler::SamplerConfig {
+    let mut live = chat.capture_transport_binding().await.unwrap();
+    live.config.model = model.into();
+    live.credentials.auth_type = xai_chat_state::AuthType::ApiKey;
+    live.credentials.api_key = Some("fixture".into());
+    chat.install_transport_binding(live).await.unwrap();
+    ctx.parent_chat_state = Some(chat);
+    ctx.parent_session_info = None;
+    let (mut child_config, _) = read_parent_sampling_config(ctx).await;
+    child_config.inherit_replay_scopes(&ctx.sampling_config);
+    child_config
+}
+
+#[tokio::test]
+async fn review_2a_native_v2_fork_matches_live_parent_after_switch() {
+    use xai_grok_sampling_types::{ConversationItem, HistoryProjector};
+
+    let mut ctx = ctx_with_toggle(HashMap::new());
+    ctx.sampling_config.model = "boot".into();
+    let chat = spawn_test_parent_chat_state("boot");
+    let child_config = live_native_fork_config(&mut ctx, chat.clone(), "switched").await;
+    let binding = child_config.replay_affinity(&Default::default());
+    let mut history = vec![
+        ConversationItem::system("parent system"),
+        ConversationItem::user("task"),
+        ConversationItem::assistant_with_model("progress", "switched"),
+    ];
+    HistoryProjector::stamp(&mut history, &binding, 0, &Default::default());
+    chat.replace_conversation(history);
+    let child = SessionInfo {
+        id: acp::SessionId::new("child-v2-switched"),
+        cwd: "/tmp".into(),
+    };
+    let out = bootstrap_initial_context(
+        &native_v2_request(None),
+        None,
+        &ctx,
+        &child,
+        Path::new("/tmp"),
+        "switched",
+        &child_config,
+        super::resume_window::ResumeWindowPolicy {
+            context_window: 128_000,
+            auto_compact_threshold_percent: 85,
+        },
+    ).await;
+    assert!(matches!(out, BootstrapInitialContext::Ready(ic) if ic.verbatim_fork));
+}
+
 /// G6 (item 9, MA-2.4): v2 spawn, SAME-model child ⇒ Verbatim mirror — the
 /// byte-for-byte fork the v1 same-model path already does, now driven by
 /// `ForkDirective::resolve` on the v2 spawn input.
@@ -3253,8 +3307,7 @@ async fn bootstrap_native_v2_same_model_fork_gets_verbatim_mirror() {
         ConversationItem::user("implement multi-repo fix"),
         ConversationItem::assistant_with_model("noted the multi-repo work", "model-a"),
     ]);
-    ctx.parent_chat_state = Some(chat);
-    ctx.parent_session_info = None;
+    let child_config = live_native_fork_config(&mut ctx, chat, "model-a").await;
     let child = SessionInfo {
         id: acp::SessionId::new("child-v2-samemodel"),
         cwd: "/tmp".into(),
@@ -3266,7 +3319,7 @@ async fn bootstrap_native_v2_same_model_fork_gets_verbatim_mirror() {
             &child,
             Path::new("/tmp"),
             "model-a",
-            &ctx.sampling_config,
+            &child_config,
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -3313,8 +3366,7 @@ async fn bootstrap_native_v2_fork_turns_truncates_to_recent_user_turns() {
         ConversationItem::user("SECOND_TASK_MARKER now module B"),
         ConversationItem::assistant_with_model("module B checked", "model-a"),
     ]);
-    ctx.parent_chat_state = Some(chat);
-    ctx.parent_session_info = None;
+    let child_config = live_native_fork_config(&mut ctx, chat, "model-a").await;
     let child = SessionInfo {
         id: acp::SessionId::new("child-v2-truncated"),
         cwd: "/tmp".into(),
@@ -3326,7 +3378,7 @@ async fn bootstrap_native_v2_fork_turns_truncates_to_recent_user_turns() {
             &child,
             Path::new("/tmp"),
             "model-a",
-            &ctx.sampling_config,
+            &child_config,
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,

@@ -155,6 +155,7 @@ impl SessionActor {
             });
         }
         self.maybe_refresh_model_metadata_on_resume().await;
+        self.apply_supported_context_window_selection().await;
         let context = self.capture_turn_context(self.turn_report.epoch()).await?;
         Ok(TurnPin {
             session: self,

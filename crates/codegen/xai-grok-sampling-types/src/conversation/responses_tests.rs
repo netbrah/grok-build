@@ -4951,3 +4951,28 @@ fn server_route_deferred_tool_colliding_with_hosted_name_sends_no_declaration() 
         "collision leaves the Server body identical to Off"
     );
 }
+
+#[test]
+fn empty_function_item_id_is_absent_at_capture_and_replay() {
+    let response: rs::Response = serde_json::from_value(serde_json::json!({
+        "id": "resp_empty", "created_at": 0, "model": "test",
+        "object": "response", "status": "completed", "output": [{
+            "type": "function_call", "id": "", "call_id": "call_1",
+            "name": "read", "arguments": "{}"
+        }]
+    }))
+    .unwrap();
+    let items = response_to_conversation_items(response).unwrap();
+    let Some(ConversationItem::Assistant(a)) = items.last() else {
+        unreachable!()
+    };
+    assert!(
+        a.replay
+            .as_ref()
+            .is_none_or(|meta| meta.item_ids.is_empty())
+    );
+    let req = ConversationRequest::from_items(items);
+    let input = serde_json::to_value(super::responses::build_responses_input(&req)).unwrap();
+    assert_eq!(input[0]["call_id"], "call_1");
+    assert!(input[0].get("id").is_none());
+}

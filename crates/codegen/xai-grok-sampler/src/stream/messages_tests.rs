@@ -1237,6 +1237,20 @@ async fn mid_stream_transport_error_yields_failed() {
     );
 }
 
+#[tokio::test]
+async fn review_2a_ping_after_refusal_keeps_terminal_content_filter() {
+    let raw = stream::iter([
+        Ok(message_start()),
+        Ok(message_delta_refusal_with_explanation("declined")),
+        Ok(MessageStreamEvent::Ping),
+        Ok(MessageStreamEvent::MessageStop),
+    ])
+    .boxed();
+    let events = collect(stream_messages(raw, None, rid(), Duration::ZERO)).await;
+    assert!(matches!(events.last(), Some(SamplingEvent::Failed { error, .. })
+        if !error.is_retryable && error.error_code.as_ref().is_some_and(|code| code.is_policy_refusal())));
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_timeout_when_stream_stalls() {
     let raw = stream::iter(vec![Ok(message_start())])

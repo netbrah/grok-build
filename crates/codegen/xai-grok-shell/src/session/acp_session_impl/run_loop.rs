@@ -981,8 +981,8 @@ pub(super) async fn run_session(
                             session.begin_switch(super::model_switch::SwitchIntent::Model(switch), Some(responds_to), &switch_tx);
                             let _ = active_agent.send(session.active_agent_type.lock().clone());
                         }
-                        SessionCommand::SetReasoningEffort { effort, responds_to } => {
-                            session.begin_switch(super::model_switch::SwitchIntent::Effort(effort), Some(responds_to), &switch_tx);
+                        SessionCommand::SetReasoningEffort { effort, expected_model, responds_to } => {
+                            session.begin_switch(super::model_switch::SwitchIntent::Effort(effort, Some(expected_model)), Some(responds_to), &switch_tx);
                         }
                         SessionCommand::RebuildAgentForDefinition { definition, system_prompt_label, responds_to } => {
                             let (tx, rx) = oneshot::channel();

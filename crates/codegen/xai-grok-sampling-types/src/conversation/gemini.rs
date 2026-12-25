@@ -198,29 +198,49 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
                 flush_user(&mut pending_user, &mut contents);
                 model_buffer.owner_model = Some(a.model_id.as_deref());
                 if let Some(parts) = model_buffer.native_parts.as_mut() {
+                    // Match against the unfiltered assistant. Older Gemini calls
+                    // omit IDs, so an orphan removal must not shift a later
+                    // same-name call onto the wrong signed part.
+                    let owner = history
+                        .source
+                        .get(idx)
+                        .and_then(|&index| req.items.get(index));
+                    let retained: std::collections::BTreeMap<_, _> = a
+                        .tool_calls
+                        .iter()
+                        .filter_map(|call| {
+                            let instance = history.ids.call_instance(&call.id)?;
+                            let &(_, ordinal) = history.calls.get(&instance)?;
+                            Some((ordinal, call))
+                        })
+                        .collect();
+                    let mut used = std::collections::BTreeSet::new();
                     parts.retain_mut(|part| {
                         let Some(call) = part.function_call.as_mut() else {
                             return true;
                         };
-                        let Some(stored) = a
-                            .tool_calls
-                            .iter()
-                            .find(|stored| {
-                                let original = history.ids.call_instance(&stored.id)
-                                    .and_then(|i| history.calls.get(&i).copied())
-                                    .and_then(|(entry, ordinal)| {
-                                    let ConversationItem::Assistant(owner) = req.items.get(entry)? else {
-                                        return None;
-                                    };
-                                    let canonical = owner.tool_calls.get(ordinal)?;
-                                    Some(owner.replay.as_ref()
+                        let Some(ConversationItem::Assistant(owner)) = owner else {
+                            return false;
+                        };
+                        let ordinal =
+                            owner
+                                .tool_calls
+                                .iter()
+                                .enumerate()
+                                .find_map(|(ordinal, original)| {
+                                    let original_id = owner
+                                        .replay
+                                        .as_ref()
                                         .and_then(|meta| meta.calls.get(&ordinal))
-                                        .map_or(canonical.id.as_ref(), |binding| binding.provider_id.as_str()))
+                                        .map_or(original.id.as_ref(), |binding| {
+                                            binding.provider_id.as_str()
+                                        });
+                                    (original.name == call.name
+                                        && call.id.as_deref().is_none_or(|id| id == original_id)
+                                        && used.insert(ordinal))
+                                    .then_some(ordinal)
                                 });
-                                original.is_some_and(|id| Some(id) == call.id.as_deref())
-                                    || (call.id.is_none() && a.tool_calls.len() == 1 && stored.name == call.name)
-                            })
-                        else {
+                        let Some(stored) = ordinal.and_then(|index| retained.get(&index)) else {
                             return false;
                         };
                         call.id = policy.echo_call_ids.then(|| stored.id.to_string());
@@ -259,7 +279,10 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
                 }
                 // Thought summaries are deliberately not replayed (module
                 // docs, step 3): the signature is the whole reasoning state.
-                if let Some(sig) = r.encrypted_content.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(sig) = r.encrypted_content.as_deref().filter(|s| {
+                    !s.is_empty()
+                        && (policy.unsigned_call_sentinel || *s != SKIP_THOUGHT_SIGNATURE_VALIDATOR)
+                }) {
                     // This storage carrier is per step, not per SSE chunk.
                     model_buffer.signature = Some(sig.to_owned());
                 }
@@ -424,11 +447,15 @@ impl ModelBuffer<'_> {
 
     fn flush(&mut self, contents: &mut Vec<Content>, policy: WirePolicy) {
         if let Some(mut parts) = self.native_parts.take() {
-            if policy.unsigned_call_sentinel {
-                for part in &mut parts {
+            for part in &mut parts {
+                if policy.unsigned_call_sentinel {
                     if part.function_call.is_some() && part.thought_signature.is_none() {
                         part.thought_signature = Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR.to_owned());
                     }
+                } else if part.thought_signature.as_deref()
+                    == Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR)
+                {
+                    part.thought_signature = None;
                 }
             }
             if !parts.is_empty() {
@@ -596,7 +623,7 @@ fn function_response_payload(content: &str, is_error: bool) -> serde_json::Value
     }
 }
 
-fn is_vertex_resource(model: &str) -> bool {
+pub(super) fn is_vertex_resource(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     ["projects/", "publishers/", "endpoints/"]
         .iter()

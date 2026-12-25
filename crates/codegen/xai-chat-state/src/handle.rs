@@ -752,6 +752,13 @@ impl ChatStateHandle {
             .send(ChatStateCommand::RestoreSnapshot(Box::new(snapshot)));
     }
 
+    /// Rewind a cancelled turn while retaining the active sampling config and credentials.
+    pub fn restore_rewound_history(&self, snapshot: ChatStateSnapshot) {
+        let _ = self
+            .cmd_tx
+            .send(ChatStateCommand::RestoreRewoundHistory(Box::new(snapshot)));
+    }
+
     /// Begin capturing turn messages. Call at the start of a real user turn
     /// (in `handle_prompt`), before `push_user_message`.
     pub fn begin_turn_capture(&self) {

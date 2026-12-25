@@ -42,17 +42,20 @@ impl ChatStateActor {
             config.context_window,
         );
         let mut memory_reminder = memory_reminder;
-        if let Some(reminder) = memory_reminder.as_deref()
-            && persist_memory_reminder
+        if persist_memory_reminder
+            && let Some(reminder) = memory_reminder.take()
+            && let Some(sequence) = self.next_prompt_rewrite()
         {
             // A live in-place inject can prepend a `System` item, shifting indices
             // under an active capture; snapshot + rebase like the other mutators.
             self.snapshot_turn_slice();
-            let injected = inject_memory_reminder(&mut self.state.conversation, reminder);
+            let injected = inject_memory_reminder(&mut self.state.conversation, &reminder);
             if injected {
+                self.prompt_rewrite = sequence;
                 self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
                 self.persistence.replace_history(&self.state.conversation);
-                memory_reminder = None;
+            } else {
+                memory_reminder = Some(reminder);
             }
             self.rebase_turn_capture_offset();
         }

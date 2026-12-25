@@ -431,6 +431,8 @@ pub enum ChatStateCommand {
 
     /// Restore from a snapshot.
     RestoreSnapshot(Box<ChatStateSnapshot>),
+    /// Rewind a cancelled turn without replacing the installed transport.
+    RestoreRewoundHistory(Box<ChatStateSnapshot>),
 
     /// Start capturing turn messages. Clears any previous buffer.
     BeginTurnCapture,

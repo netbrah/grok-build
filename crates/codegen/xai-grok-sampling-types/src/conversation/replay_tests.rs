@@ -231,3 +231,141 @@ fn refusal_projection_uses_provenance_and_interactions_merges_adjacent_users() {
     assert!(!text.contains("private diagnostic"));
     assert_eq!(request.items.len(), 4);
 }
+
+#[test]
+fn responses_item_ids_require_affinity_and_follow_surviving_ordinals() {
+    let mut stored = ConversationRequest::from_items(vec![
+        super::test_support::assistant_with_calls(&[("first", "read"), ("second", "write")]),
+        Item::tool_result("second", "ok"),
+    ]);
+    let source = affinity(ReplayWire::Responses);
+    HistoryProjector::stamp(&mut stored.items, &source, 0, &Default::default());
+    let Some(Item::Assistant(assistant)) = stored.items.first_mut() else {
+        unreachable!()
+    };
+    let ids = &mut assistant.replay.as_mut().unwrap().item_ids;
+    ids.insert(0, "encitem_first".into());
+    ids.insert(1, "encitem_second".into());
+    let mut other = source.clone();
+    other.endpoint_origin.push_str("/other");
+    for target in [other, affinity(ReplayWire::Messages)] {
+        let mut send = stored.clone();
+        HistoryProjector::project(&mut send, &target, &Default::default());
+        let Some(Item::Assistant(assistant)) = send.items.first() else {
+            unreachable!()
+        };
+        assert!(assistant.replay.as_ref().unwrap().item_ids.is_empty());
+        let body = serde_json::to_string(&super::responses::build_responses_input(&send)).unwrap();
+        assert!(!body.contains("encitem_"));
+    }
+    HistoryProjector::project(&mut stored, &source, &Default::default());
+    let view = HistoryProjector::wire_history(&stored.items, ReplayWire::Responses, true);
+    let Some(Item::Assistant(assistant)) = view.items.first() else {
+        unreachable!()
+    };
+    let ids = &assistant.replay.as_ref().unwrap().item_ids;
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids.get(&0).unwrap(), "encitem_second");
+    assert_eq!(view.original("second"), Some((0, 1)));
+
+    // Responses itself keeps pending calls, but a malformed ID still
+    // removes a call. Check the final encoded item after that removal.
+    let Some(Item::Assistant(a)) = stored.items.first_mut() else { unreachable!() };
+    a.tool_calls.first_mut().unwrap().id = "".into();
+    let input = serde_json::to_value(super::responses::build_responses_input(&stored)).unwrap();
+    assert_eq!(input[0]["call_id"], "second");
+    assert_eq!(input[0]["id"], "encitem_second");
+}
+
+fn imported_composite() -> Item {
+    let mut item = call("call_1|fc_call");
+    let Item::Assistant(a) = &mut item else {
+        unreachable!()
+    };
+    let meta = a.replay.get_or_insert_with(Default::default);
+    meta.affinity = Some(affinity(ReplayWire::Responses));
+    meta.composite_calls.insert(0);
+    item
+}
+
+#[test]
+fn imported_composite_pairs_by_stem_before_send_cleanup_on_every_wire() {
+    for raw in ["call_1|fc_result", "call_1", "call_1|fc_call"] {
+        let mut history = vec![imported_composite(), Item::tool_result(raw, "ok")];
+        assert_eq!(drop_orphaned_tool_results(&mut history), 0);
+        for wire in [
+            ReplayWire::Chat,
+            ReplayWire::Responses,
+            ReplayWire::Messages,
+            ReplayWire::GenerateContent,
+            ReplayWire::Interactions,
+        ] {
+            let strict = !matches!(wire, ReplayWire::Chat | ReplayWire::Responses);
+            let projected = HistoryProjector::wire_history(&history, wire, strict);
+            assert_eq!(projected.items.len(), 2);
+            assert_eq!(call_id(projected.items.first().unwrap()), "call_1");
+            assert!(
+                matches!(projected.items.last(), Some(Item::ToolResult(result)) if result.tool_call_id == "call_1")
+            );
+        }
+    }
+    for raw in ["call_1|", "call_1|x|y", "call_2|fc_result"] {
+        let mut history = vec![imported_composite(), Item::tool_result(raw, "orphan")];
+        assert_eq!(drop_orphaned_tool_results(&mut history), 1);
+    }
+}
+
+#[test]
+fn imported_composite_does_not_steal_overlapping_opaque_result() {
+    for raw in ["call_1", "call_1|fc_result"] {
+        let history = vec![
+            imported_composite(),
+            call(raw),
+            Item::tool_result(raw, "ambiguous"),
+            Item::tool_result("call_1|other", "also ambiguous"),
+        ];
+        for strict in [false, true] {
+            let view = HistoryProjector::wire_history(&history, ReplayWire::Responses, strict);
+            assert!(
+                !view
+                    .items
+                    .iter()
+                    .any(|row| matches!(row, Item::ToolResult(_)))
+            );
+            assert!(
+                !view
+                    .items
+                    .iter()
+                    .any(|row| matches!(row, Item::Assistant(a) if !a.tool_calls.is_empty()))
+            );
+        }
+    }
+}
+
+#[test]
+fn gemini_skip_is_removed_on_non_gemini_and_vertex_routes() {
+    let stored = signed(
+        ReplayWire::GenerateContent,
+        SKIP_THOUGHT_SIGNATURE_VALIDATOR,
+    );
+    for wire in [
+        ReplayWire::Chat,
+        ReplayWire::Messages,
+        ReplayWire::Responses,
+        ReplayWire::GenerateContent,
+        ReplayWire::Interactions,
+    ] {
+        let mut request = stored.clone();
+        HistoryProjector::project(&mut request, &affinity(wire), &Default::default());
+        assert_eq!(
+            signature(&request).is_some(),
+            matches!(wire, ReplayWire::GenerateContent | ReplayWire::Interactions)
+        );
+    }
+    let mut vertex = affinity(ReplayWire::GenerateContent);
+    vertex.wire_model_id = "projects/p/locations/l/publishers/google/models/gemini-3".into();
+    let mut request = stored.clone();
+    HistoryProjector::project(&mut request, &vertex, &Default::default());
+    assert!(signature(&request).is_none());
+    assert_eq!(signature(&stored), Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR));
+}
