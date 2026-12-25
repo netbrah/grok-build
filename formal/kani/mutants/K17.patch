@@ -1,0 +1,9 @@
+--- a/crates/codegen/xai-grok-session-kernel/src/step_fold.rs
++++ b/crates/codegen/xai-grok-session-kernel/src/step_fold.rs
+@@ -119,5 +119,5 @@
+             },
+             ReplayPolicy::Safe => {
+-                if crash_restarts >= max_crash_restarts {
++                if crash_restarts > max_crash_restarts {
+                     RecoveryDecision {
+                         next_phase: if has_live_non_detached_child {

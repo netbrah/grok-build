@@ -1,0 +1,9 @@
+--- a/crates/codegen/xai-grok-session-kernel/src/step_fold.rs
++++ b/crates/codegen/xai-grok-session-kernel/src/step_fold.rs
+@@ -164,5 +164,5 @@
+         (SignalSlot::None, SignalOp::Deliver) => Ok(SignalSlot::Buffered),
+         (SignalSlot::Buffered, SignalOp::Deliver) => Ok(SignalSlot::Buffered),
+-        (SignalSlot::Consumed, SignalOp::Deliver) => Ok(SignalSlot::Consumed),
++        (SignalSlot::Consumed, SignalOp::Deliver) => Ok(SignalSlot::Buffered),
+         (SignalSlot::Buffered, SignalOp::Consume) => Ok(SignalSlot::Consumed),
+         (SignalSlot::None | SignalSlot::Consumed, SignalOp::Consume) => {
