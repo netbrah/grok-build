@@ -162,7 +162,9 @@ impl ProviderConfig {
             supports_no_inline_citations: private && xai_hosted,
             accepts_client_tool_search: !xai_hosted && !is_leased,
             supports_websockets: !is_leased
-                && ((managed_openai && auth_method == AuthMethod::SessionToken)
+                && ((managed_openai
+                    && auth_method == AuthMethod::SessionToken
+                    && endpoint.as_ref().is_some_and(has_clean_https_origin))
                     || (profile == OpenAiPublicApi
                         && deployment == Deployment::Direct
                         && auth_method == AuthMethod::ApiKey
@@ -259,7 +261,9 @@ impl ProviderConfig {
         }
         match (self.profile, self.deployment, auth_method) {
             (RouteProfile::OpenAiProxy, Deployment::ManagedProxy, AuthMethod::SessionToken) => {
-                self.session_token_allowed && is_trusted_cli_chat_proxy_url(base_url)
+                self.session_token_allowed
+                    && self.endpoint.as_ref().is_some_and(has_clean_https_origin)
+                    && is_trusted_cli_chat_proxy_url(base_url)
             }
             (RouteProfile::OpenAiPublicApi, Deployment::Direct, AuthMethod::ApiKey) => {
                 self.auth_scheme == AuthScheme::Bearer
@@ -647,6 +651,39 @@ mod tests {
             AuthMethod::ApiKey,
             ApiBackend::Responses
         ));
+
+        // Reject OpenAiProxy URLs carrying userinfo, non-default ports, query strings, or fragments.
+        let parsed_proxy = Url::parse(proxy_url).expect("valid prod proxy url");
+        let proxy_host = parsed_proxy.host_str().expect("proxy host");
+        let proxy_path = parsed_proxy.path();
+        for tainted_proxy_url in [
+            format!("https://user:pass@{proxy_host}{proxy_path}"),
+            format!("https://user@{proxy_host}{proxy_path}"),
+            format!("https://{proxy_host}:8443{proxy_path}"),
+            format!("{proxy_url}?override=1"),
+            format!("{proxy_url}#frag"),
+            format!("https://user:pass@{proxy_host}{proxy_path}?override=1#frag"),
+        ] {
+            let route = ProviderConfig::resolve(
+                &ProviderSelection::default(),
+                &tainted_proxy_url,
+                Some(ModelFamily::Codex),
+                AuthMethod::SessionToken,
+                AuthScheme::Bearer,
+            );
+            assert!(
+                !route.quirks.supports_websockets,
+                "tainted OpenAiProxy URL {tainted_proxy_url} must not set supports_websockets"
+            );
+            assert!(
+                !route.admits_responses_ws(
+                    &tainted_proxy_url,
+                    AuthMethod::SessionToken,
+                    ApiBackend::Responses
+                ),
+                "tainted OpenAiProxy URL {tainted_proxy_url} must not admit Responses WS"
+            );
+        }
 
         // Reject dynamic ExecCommand, LeasedCredential (ChatGptPlan / CopilotPlan), Custom,
         // Azure/Vertex/Anthropic, and any URL with userinfo, query, fragment, port, or extra path.

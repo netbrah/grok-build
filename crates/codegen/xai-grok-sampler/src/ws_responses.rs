@@ -885,6 +885,17 @@ pub(crate) fn derive_responses_ws_url(
 
     let mut url = Url::parse(responses_endpoint)
         .map_err(|_| SamplingError::InvalidConfiguration("invalid Responses WS endpoint URL"))?;
+    if !allow_insecure_loopback
+        && (!url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some())
+    {
+        return Err(SamplingError::InvalidConfiguration(
+            "Responses WebSocket endpoint must not contain userinfo, explicit port, query, or fragment",
+        ));
+    }
     match url.scheme() {
         "https" => {
             url.set_scheme("wss").map_err(|()| {
@@ -923,6 +934,7 @@ pub(crate) fn sanitize_ws_handshake_headers(
                 lower.starts_with("x-grok-")
                     || lower.starts_with("x-xai-")
                     || lower.starts_with("x-compaction-")
+                    || lower == "x-compactions-remaining"
                     || lower.starts_with("x-litellm-")
                     || lower.starts_with("x-codex-")
                     || matches!(
@@ -1084,25 +1096,58 @@ async fn connect_ws_socket(
 #[derive(Debug)]
 struct ParsedWsError {
     code: Option<String>,
+    error_type: Option<String>,
     message: String,
     status: u16,
+    nested_error: Option<Value>,
+}
+
+fn infer_ws_error_status(code: Option<&str>, error_type: Option<&str>) -> u16 {
+    for candidate in [code, error_type].into_iter().flatten() {
+        match candidate.to_ascii_lowercase().as_str() {
+            "rate_limit_exceeded" | "rate_limit_error" | "resource_exhausted" | "429" => {
+                return 429;
+            }
+            "overloaded_error" | "529" => return 529,
+            "service_unavailable_error" | "unavailable" | "transient" | "503" => return 503,
+            "502" => return 502,
+            "deadline_exceeded" | "timeout" | "request_timeout" | "504" => return 504,
+            "server_error" | "internal_server_error" | "internal_error" | "internal" | "500" => {
+                return 500;
+            }
+            "payload_too_large" | "413" => return 413,
+            _ => {}
+        }
+    }
+    400
+}
+
+fn parse_valid_http_status(value: &Value) -> Option<u16> {
+    value
+        .as_u64()
+        .and_then(|s| u16::try_from(s).ok())
+        .filter(|s| StatusCode::from_u16(*s).is_ok())
 }
 
 fn parse_ws_error_payload(raw: &Value) -> Option<ParsedWsError> {
     let event_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
-    let err_obj = if event_type == "error" {
-        raw.get("error").filter(|v| !v.is_null()).unwrap_or(raw)
+    let nested_err = if event_type == "error" {
+        raw.get("error").filter(|v| !v.is_null())
     } else if event_type == "response.failed" {
         raw.get("response")
             .and_then(|r| r.get("error"))
             .filter(|v| !v.is_null())
             .or_else(|| raw.get("error").filter(|v| !v.is_null()))
-            .unwrap_or(raw)
     } else {
         return None;
     };
+    let err_obj = nested_err.unwrap_or(raw);
     let code = err_obj
         .get("code")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let error_type = nested_err
+        .and_then(|obj| obj.get("type").or_else(|| obj.get("status")))
         .and_then(Value::as_str)
         .map(str::to_owned);
     let message = err_obj
@@ -1112,14 +1157,15 @@ fn parse_ws_error_payload(raw: &Value) -> Option<ParsedWsError> {
         .unwrap_or_else(|| raw.to_string());
     let status = raw
         .get("status")
-        .or_else(|| err_obj.get("status"))
-        .and_then(Value::as_u64)
-        .and_then(|s| u16::try_from(s).ok())
-        .unwrap_or(400);
+        .and_then(parse_valid_http_status)
+        .or_else(|| err_obj.get("status").and_then(parse_valid_http_status))
+        .unwrap_or_else(|| infer_ws_error_status(code.as_deref(), error_type.as_deref()));
     Some(ParsedWsError {
         code,
+        error_type,
         message,
         status,
+        nested_error: nested_err.cloned(),
     })
 }
 
@@ -1159,18 +1205,50 @@ fn extract_completed_response(raw: &Value) -> Option<(String, Vec<Value>)> {
     Some((id, output))
 }
 
-fn ws_error_to_sampling_error(err: &ParsedWsError) -> SamplingError {
+fn ws_replay_rejection(
+    err: &ParsedWsError,
+    raw_text: &str,
+    request_body: Option<&Value>,
+) -> Option<SamplingError> {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let error_code = err
-        .code
+    let replay_err = crate::replay::rejection(status.as_u16(), raw_text.as_bytes()).or_else(|| {
+        let nested = err.nested_error.as_ref()?;
+        let wrapped = serde_json::to_vec(&serde_json::json!({ "error": nested })).ok()?;
+        crate::replay::rejection(status.as_u16(), &wrapped)
+    })?;
+    Some(match request_body {
+        Some(body) => crate::replay::with_responses_coordinate(replay_err, body),
+        None => replay_err,
+    })
+}
+
+fn ws_error_to_sampling_error(
+    err: &ParsedWsError,
+    raw_text: &str,
+    request_body: Option<&Value>,
+) -> SamplingError {
+    if let Some(replay_err) = ws_replay_rejection(err, raw_text, request_body) {
+        return replay_err;
+    }
+    let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let parsed_code = err.code.as_deref().map(ApiErrorCode::parse);
+    let parsed_policy_type = err
+        .error_type
         .as_deref()
-        .map(|code| ApiErrorCode::Other(code.to_owned()));
+        .map(ApiErrorCode::parse)
+        .filter(ApiErrorCode::is_policy_refusal);
+    let error_code = match (parsed_code, parsed_policy_type) {
+        (Some(code), _) if code.is_policy_refusal() => Some(code),
+        (_, Some(policy)) => Some(policy),
+        (Some(code), None) => Some(code),
+        (None, None) => None,
+    };
     SamplingError::Api {
         status,
         message: err.message.clone(),
         model_metadata: None,
         retry_after_secs: None,
-        should_retry: Some(false),
+        should_retry: None,
         error_code,
     }
 }
@@ -1475,6 +1553,9 @@ impl SamplingClient {
             budget.ws_creates_used = budget.ws_creates_used.saturating_add(prior_warmup);
         }
         if budget.remaining() == 0 {
+            if !output_observed.load(Ordering::Acquire) {
+                return Ok(WsTurnDispatch::FallbackToHttp);
+            }
             return Err(SamplingError::EventStreamError(format!(
                 "websocket create budget exhausted ({}/{})",
                 budget.ws_creates_used, budget.max_ws_creates
@@ -1578,14 +1659,14 @@ impl SamplingClient {
             )));
         }
 
-        let send_frame = |plan: &WsSendPlan| -> Result<String> {
+        let send_frame = |plan: &WsSendPlan| -> Result<(Value, String)> {
             let frame = build_ws_create_frame(&framed_body, plan, None);
             let serialized = serde_json::to_string(&frame).map_err(SamplingError::Serialization)?;
             self.check_ws_input_bytes(serialized.len())?;
-            Ok(serialized)
+            Ok((frame, serialized))
         };
 
-        let first_payload = send_frame(&plan)?;
+        let (mut last_sent_frame, first_payload) = send_frame(&plan)?;
         if let Err(err) = ws
             .send(Message::Text(Utf8Bytes::from(first_payload)))
             .await
@@ -1681,7 +1762,8 @@ impl SamplingClient {
                                 plan = WsSendPlan::Full {
                                     reason: NonIncrementalReason::NoPriorTurn,
                                 };
-                                let payload = send_frame(&plan)?;
+                                let (frame, payload) = send_frame(&plan)?;
+                                last_sent_frame = frame;
                                 if let Err(err) =
                                     ws.send(Message::Text(Utf8Bytes::from(payload))).await
                                 {
@@ -1765,7 +1847,8 @@ impl SamplingClient {
                                 plan = WsSendPlan::Full {
                                     reason: NonIncrementalReason::NoPriorTurn,
                                 };
-                                let payload = send_frame(&plan)?;
+                                let (frame, payload) = send_frame(&plan)?;
+                                last_sent_frame = frame;
                                 if let Err(err) =
                                     ws.send(Message::Text(Utf8Bytes::from(payload))).await
                                 {
@@ -1781,8 +1864,25 @@ impl SamplingClient {
                                 continue;
                             }
                         }
-                        let _ = ws.close(None).await;
-                        return Err(ws_error_to_sampling_error(&parsed_err));
+                        if event_type == "error" {
+                            let _ = ws.close(None).await;
+                            return Err(ws_error_to_sampling_error(
+                                &parsed_err,
+                                text.as_str(),
+                                Some(&last_sent_frame),
+                            ));
+                        }
+                        if event_type == "response.failed"
+                            && !output_observed.load(Ordering::Acquire)
+                            && let Some(replay_err) = ws_replay_rejection(
+                                &parsed_err,
+                                text.as_str(),
+                                Some(&last_sent_frame),
+                            )
+                        {
+                            let _ = ws.close(None).await;
+                            return Err(replay_err);
+                        }
                     }
 
                     let decoded = decode_ws_text_frame(
@@ -1793,6 +1893,32 @@ impl SamplingClient {
                         doom_loop.as_ref(),
                         &mut attempt,
                     );
+                    if event_type == "response.failed" {
+                        let _ = ws.close(None).await;
+                        match decoded {
+                            Ok(item) => {
+                                buffered_items.push(Ok(item));
+                                let finished_stream =
+                                    futures_util::stream::iter(buffered_items).boxed();
+                                return Ok(WsTurnDispatch::Streamed {
+                                    stream: finished_stream,
+                                    doom_loop,
+                                });
+                            }
+                            Err(decode_err) => {
+                                if matches!(decode_err, SamplingError::Serialization(_))
+                                    && let Some(parsed_err) = parse_ws_error_payload(&raw)
+                                {
+                                    return Err(ws_error_to_sampling_error(
+                                        &parsed_err,
+                                        text.as_str(),
+                                        Some(&last_sent_frame),
+                                    ));
+                                }
+                                return Err(decode_err);
+                            }
+                        }
+                    }
                     if let Some((resp_id, emitted_items)) = extract_completed_response(&raw) {
                         if decoded.is_ok() {
                             session
@@ -1939,11 +2065,17 @@ impl SamplingClient {
                             }
                         };
                         let event_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
-                        if let Some(parsed_err) = parse_ws_error_payload(&raw) {
+                        if event_type == "error"
+                            && let Some(parsed_err) = parse_ws_error_payload(&raw)
+                        {
                             // Post-output error: NEVER resend or fall back to HTTP!
                             // Drop the socket without updating continuation state.
                             let _ = ws.close(None).await;
-                            yield Err(ws_error_to_sampling_error(&parsed_err));
+                            yield Err(ws_error_to_sampling_error(
+                                &parsed_err,
+                                text.as_str(),
+                                Some(&last_sent_frame),
+                            ));
                             return;
                         }
                         let decoded = decode_ws_text_frame(
@@ -1954,6 +2086,26 @@ impl SamplingClient {
                             doom_loop_for_stream.as_ref(),
                             &mut attempt,
                         );
+                        if event_type == "response.failed" {
+                            let _ = ws.close(None).await;
+                            match decoded {
+                                Ok(item) => yield Ok(item),
+                                Err(decode_err) => {
+                                    if matches!(decode_err, SamplingError::Serialization(_))
+                                        && let Some(parsed_err) = parse_ws_error_payload(&raw)
+                                    {
+                                        yield Err(ws_error_to_sampling_error(
+                                            &parsed_err,
+                                            text.as_str(),
+                                            Some(&last_sent_frame),
+                                        ));
+                                    } else {
+                                        yield Err(decode_err);
+                                    }
+                                }
+                            }
+                            return;
+                        }
                         if let Some((resp_id, emitted_items)) = extract_completed_response(&raw) {
                             if decoded.is_ok() {
                                 session_handle
@@ -2025,6 +2177,29 @@ impl SamplingClient {
     ) -> Result<(HeaderMap, WsConnectionKey)> {
         let mut headers = self.build_ws_base_headers(grok_headers).await?;
         sanitize_ws_handshake_headers(self.provider_config().profile, &mut headers);
+        let lint_pairs: Vec<_> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.to_str().unwrap_or_default()))
+            .collect();
+        let violations =
+            xai_grok_sampling_types::conversation::outbound_lint::lint_outbound_headers(
+                &lint_pairs,
+            );
+        if let Some(first) = violations.first() {
+            let rules: Vec<_> = violations.iter().map(|v| v.rule).collect();
+            tracing::warn!(
+                target: crate::sampling_log::TARGET,
+                rules = %rules.join(","),
+                n = rules.len(),
+                "shell.request.outbound_lint_violations"
+            );
+            return Err(
+                xai_grok_sampling_types::request_validation::RequestValidationError::WirePolicyMismatch {
+                    field: first.rule,
+                }
+                .into(),
+            );
+        }
         let (credential_digest, header_digest, codex_child_digest) = compute_ws_header_digests(
             &headers,
             self.provider_config().auth_method,
@@ -2617,6 +2792,14 @@ mod tests {
             HeaderValue::from_static("win-1"),
         );
         headers.insert(
+            HeaderName::from_static("x-compaction-at"),
+            HeaderValue::from_static("1000"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-compactions-remaining"),
+            HeaderValue::from_static("3"),
+        );
+        headers.insert(
             HeaderName::from_static("copilot-integration-id"),
             HeaderValue::from_static("copilot-developer-cli"),
         );
@@ -2635,6 +2818,8 @@ mod tests {
             "x-authenticateresponse",
             "x-openai-internal-codex-responses-lite",
             "x-codex-window-id",
+            "x-compaction-at",
+            "x-compactions-remaining",
             "copilot-integration-id",
         ] {
             assert!(
@@ -4521,5 +4706,1128 @@ mod tests {
                 reason: "http_426_upgrade_required".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn ws_error_classification_matches_http_sse_for_context_overflow_invalid_image_replay_and_transient_retries()
+    {
+        use crate::retry::{RetryDecision, classify_error};
+
+        let parse_and_convert = |payload: Value, body: Option<&Value>| -> SamplingError {
+            let text = payload.to_string();
+            let parsed = parse_ws_error_payload(&payload).expect("ws error payload");
+            ws_error_to_sampling_error(&parsed, &text, body)
+        };
+
+        // Token-tier context overflows: classified as ContextOverflow + fast-fail for caller compaction.
+        for code in ["context_length_exceeded", "exceed_context_size_error"] {
+            let token_overflow = parse_and_convert(
+                serde_json::json!({
+                    "type": "error",
+                    "status": 400,
+                    "error": {
+                        "code": code,
+                        "message": "Your input exceeds the context window of this model."
+                    }
+                }),
+                None,
+            );
+            assert!(
+                token_overflow.is_context_length_error(),
+                "{code} must classify as context length error"
+            );
+            assert_eq!(token_overflow.should_retry_header(), None);
+            assert!(matches!(
+                classify_error(&token_overflow, 0, 3, 2),
+                RetryDecision::Fatal(_)
+            ));
+        }
+
+        // Byte-size overflows: classified as ContextOverflow + RetryWithImageStrip.
+        for code in ["request_too_large", "payload_too_large"] {
+            let byte_overflow = parse_and_convert(
+                serde_json::json!({
+                    "type": "error",
+                    "status": 400,
+                    "error": {
+                        "code": code,
+                        "message": "Request body exceeds byte limit."
+                    }
+                }),
+                None,
+            );
+            assert!(
+                byte_overflow.is_context_length_error(),
+                "{code} must classify as context length error"
+            );
+            assert!(
+                byte_overflow.is_byte_size_overflow_coded(),
+                "{code} must classify as byte-size overflow"
+            );
+            assert!(
+                matches!(
+                    classify_error(&byte_overflow, 0, 3, 2),
+                    RetryDecision::RetryWithImageStrip
+                ),
+                "{code} must trigger image-strip retry"
+            );
+        }
+
+        // Invalid image: ApiErrorCode::InvalidImage + RetryWithImageStrip.
+        let invalid_image = parse_and_convert(
+            serde_json::json!({
+                "type": "error",
+                "status": 400,
+                "error": {
+                    "code": xai_grok_sampling_types::INVALID_IMAGE_ERROR_CODE,
+                    "message": "Could not download image."
+                }
+            }),
+            None,
+        );
+        assert!(invalid_image.is_image_processing_error());
+        assert!(matches!(
+            classify_error(&invalid_image, 0, 3, 2),
+            RetryDecision::RetryWithImageStrip
+        ));
+
+        // Policy refusal: classified as policy refusal + Fatal.
+        let refusal_err = parse_and_convert(
+            serde_json::json!({
+                "type": "error",
+                "status": 400,
+                "error": {
+                    "code": "content_policy_violation",
+                    "message": "Request violated safety policy."
+                }
+            }),
+            None,
+        );
+        assert!(refusal_err.is_policy_refusal());
+        assert!(matches!(
+            classify_error(&refusal_err, 0, 3, 2),
+            RetryDecision::Fatal(_)
+        ));
+
+        // Surgical replay rejection: preserves ReplayRejected with block hash and no should_retry=false veto.
+        let sent_body = serde_json::json!({
+            "type": "response.create",
+            "input": [{
+                "type": "reasoning",
+                "encrypted_content": "opaque-cipher-block-1"
+            }]
+        });
+        let replay_err = parse_and_convert(
+            serde_json::json!({
+                "type": "error",
+                "status": 400,
+                "error": {
+                    "code": "invalid_encrypted_content",
+                    "param": "input[0].encrypted_content",
+                    "message": "Invalid encrypted content."
+                }
+            }),
+            Some(&sent_body),
+        );
+        assert_eq!(replay_err.should_retry_header(), None);
+        assert!(matches!(
+            replay_err,
+            SamplingError::Api {
+                error_code: Some(ApiErrorCode::ReplayRejected {
+                    block_hash: Some(_),
+                    ..
+                }),
+                ..
+            }
+        ));
+
+        // Transient 429 (explicit status and status-omitted wire code): RetryWithBackoff(is_rate_limited: true).
+        for rate_limit_payload in [
+            serde_json::json!({
+                "type": "error",
+                "status": 429,
+                "error": {
+                    "code": "rate_limit_exceeded",
+                    "message": "Rate limit exceeded."
+                }
+            }),
+            serde_json::json!({
+                "type": "error",
+                "error": {
+                    "code": "rate_limit_exceeded",
+                    "message": "Rate limit exceeded."
+                }
+            }),
+        ] {
+            let err = parse_and_convert(rate_limit_payload, None);
+            assert!(err.is_rate_limited());
+            assert!(matches!(
+                classify_error(&err, 0, 3, 2),
+                RetryDecision::RetryWithBackoff {
+                    is_rate_limited: true,
+                    ..
+                }
+            ));
+        }
+
+        // Transient 5xx (explicit status and status-omitted wire code): RetryWithClientRebuild.
+        for server_payload in [
+            serde_json::json!({
+                "type": "error",
+                "status": 500,
+                "error": {
+                    "code": "server_error",
+                    "message": "Internal upstream failure."
+                }
+            }),
+            serde_json::json!({
+                "type": "error",
+                "status": 503,
+                "error": {
+                    "code": "service_unavailable_error",
+                    "message": "Temporarily unavailable."
+                }
+            }),
+            serde_json::json!({
+                "type": "error",
+                "error": {
+                    "code": "server_error",
+                    "message": "Internal upstream failure."
+                }
+            }),
+            serde_json::json!({
+                "type": "error",
+                "status": "failed",
+                "error": {
+                    "status": 503,
+                    "message": "Nested numeric status survives non-numeric outer status."
+                }
+            }),
+            serde_json::json!({
+                "type": "error",
+                "error": {
+                    "code": "transient",
+                    "message": "Transient upstream error."
+                }
+            }),
+        ] {
+            let err = parse_and_convert(server_payload, None);
+            assert!(err.is_retryable());
+            assert!(matches!(
+                classify_error(&err, 0, 3, 2),
+                RetryDecision::RetryWithClientRebuild { .. }
+            ));
+        }
+
+        // gRPC string status ("RESOURCE_EXHAUSTED") without numeric status infers 429 rate limit.
+        let grpc_rate_limit = parse_and_convert(
+            serde_json::json!({
+                "type": "error",
+                "error": {
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Quota exceeded."
+                }
+            }),
+            None,
+        );
+        assert!(grpc_rate_limit.is_rate_limited());
+        assert!(matches!(
+            classify_error(&grpc_rate_limit, 0, 3, 2),
+            RetryDecision::RetryWithBackoff {
+                is_rate_limited: true,
+                ..
+            }
+        ));
+
+        // Invalid wire numeric status (0) must not degrade into retryable 502 Bad Gateway.
+        let invalid_status_err = parse_and_convert(
+            serde_json::json!({
+                "type": "error",
+                "status": 0,
+                "error": {
+                    "code": "invalid_request",
+                    "message": "Malformed request."
+                }
+            }),
+            None,
+        );
+        assert!(!invalid_status_err.is_retryable());
+        assert!(matches!(
+            classify_error(&invalid_status_err, 0, 3, 2),
+            RetryDecision::Fatal(_)
+        ));
+
+        // Policy refusal in error.type takes precedence over a generic non-policy error.code
+        // (matching xai_grok_sampling_types::parse_error_code).
+        let policy_type_over_code = parse_and_convert(
+            serde_json::json!({
+                "type": "error",
+                "status": 400,
+                "error": {
+                    "type": "content_filter",
+                    "code": "bad_request",
+                    "message": "Blocked by safety filter."
+                }
+            }),
+            None,
+        );
+        assert!(policy_type_over_code.is_policy_refusal());
+        assert!(matches!(
+            classify_error(&policy_type_over_code, 0, 3, 2),
+            RetryDecision::Fatal(_)
+        ));
+
+        // Surgical replay rejection nested under response.failed -> response.error must still
+        // classify as ApiErrorCode::ReplayRejected with block_hash from last_sent_frame.
+        let sent_body_failed = serde_json::json!({
+            "type": "response.create",
+            "input": [{
+                "type": "reasoning",
+                "id": "rs_nested_1",
+                "encrypted_content": "opaque-nested-ciphertext"
+            }]
+        });
+        let failed_replay = parse_and_convert(
+            serde_json::json!({
+                "type": "response.failed",
+                "response": {
+                    "id": "resp_nested_replay",
+                    "status": "failed",
+                    "error": {
+                        "code": "invalid_encrypted_content",
+                        "param": "input[0].encrypted_content",
+                        "item_id": "rs_nested_1",
+                        "message": "Invalid encrypted content."
+                    }
+                }
+            }),
+            Some(&sent_body_failed),
+        );
+        assert!(
+            matches!(
+                failed_replay,
+                SamplingError::Api {
+                    error_code: Some(ApiErrorCode::ReplayRejected {
+                        block_hash: Some(_),
+                        ref code,
+                        ref item_id,
+                        ref param,
+                    }),
+                    should_retry: None,
+                    ..
+                } if code == "invalid_encrypted_content"
+                    && item_id.as_deref() == Some("rs_nested_1")
+                    && param.as_deref() == Some("input[0].encrypted_content")
+            ),
+            "response.failed nested response.error must preserve ReplayRejected + block_hash, got: {failed_replay:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_wire_error_frames_preserve_context_overflow_invalid_image_and_transient_retry_classification()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let payloads = vec![
+            serde_json::json!({
+                "type": "error",
+                "status": 400,
+                "error": { "code": "request_too_large", "message": "Body exceeds limit" }
+            }),
+            serde_json::json!({
+                "type": "error",
+                "status": 400,
+                "error": { "code": xai_grok_sampling_types::INVALID_IMAGE_ERROR_CODE, "message": "Bad image" }
+            }),
+            serde_json::json!({
+                "type": "error",
+                "status": 429,
+                "error": { "code": "rate_limit_exceeded", "message": "Too many requests" }
+            }),
+            serde_json::json!({
+                "type": "error",
+                "status": 500,
+                "error": { "code": "server_error", "message": "Upstream error" }
+            }),
+        ];
+
+        let server = tokio::spawn(async move {
+            for payload in payloads {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
+                if let Some(Ok(Message::Text(_))) = ws.next().await {
+                    ws.send(Message::Text(Utf8Bytes::from(payload.to_string())))
+                        .await
+                        .expect("send error frame");
+                }
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+
+        let mut errs = Vec::new();
+        for idx in 0..4 {
+            let mut d_anchor = None;
+            let mut budget = WsTurnBudget::new(2);
+            let res = client
+                .conversation_stream_responses_with_ws(
+                    conv_request("gpt-5.4", vec![ConversationItem::user(format!("case-{idx}"))]),
+                    &mut d_anchor,
+                    Some(&session),
+                    Some(&mut budget),
+                    Arc::new(AtomicBool::new(false)),
+                    CancellationToken::new(),
+                    Duration::from_secs(5),
+                )
+                .await;
+            let err = match res {
+                Err(e) => e,
+                Ok(_) => panic!("case {idx} must return SamplingError"),
+            };
+            assert_eq!(err.should_retry_header(), None);
+            errs.push(err);
+        }
+
+        assert!(errs[0].is_context_length_error() && errs[0].is_byte_size_overflow_coded());
+        assert!(errs[1].is_image_processing_error());
+        assert!(errs[2].is_rate_limited());
+        assert!(errs[3].is_retryable());
+
+        server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn ws_response_failed_policy_refusal_produces_content_filter_stop_reason_in_preamble_and_post_output()
+    {
+        use crate::doom_loop_recovery::FailedResponseCapture;
+        use crate::events::SamplingEvent;
+        use xai_grok_sampling_types::StopReason;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let refusal_failed_json = |id: &str| {
+            serde_json::json!({
+                "type": "response.failed",
+                "sequence_number": 2,
+                "response": {
+                    "id": id,
+                    "object": "response",
+                    "created_at": 1_700_000_000,
+                    "status": "failed",
+                    "model": "gpt-5.4",
+                    "error": {
+                        "code": "server_error",
+                        "message": "Refused by safety policy"
+                    },
+                    "output": [{
+                        "type": "message",
+                        "id": "msg_refusal_1",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "refusal",
+                            "refusal": "I cannot assist with that request."
+                        }]
+                    }]
+                }
+            })
+            .to_string()
+        };
+
+        let server = tokio::spawn(async move {
+            // Conn 1: Preamble refusal response.failed (before any text delta).
+            let (s1, _) = listener.accept().await.expect("accept 1");
+            let mut ws1 = tokio_tungstenite::accept_async(s1).await.expect("ws1");
+            if let Some(Ok(Message::Text(_))) = ws1.next().await {
+                ws1.send(Message::Text(Utf8Bytes::from(refusal_failed_json(
+                    "resp_refusal_pre",
+                ))))
+                .await
+                .expect("send preamble refusal");
+            }
+
+            // Conn 2: Post-output refusal response.failed (after partial text delta).
+            let (s2, _) = listener.accept().await.expect("accept 2");
+            let mut ws2 = tokio_tungstenite::accept_async(s2).await.expect("ws2");
+            if let Some(Ok(Message::Text(_))) = ws2.next().await {
+                ws2.send(Message::Text(Utf8Bytes::from(text_delta_event_json(
+                    "msg_partial",
+                    "partial ",
+                ))))
+                    .await
+                    .expect("send delta");
+                ws2.send(Message::Text(Utf8Bytes::from(refusal_failed_json(
+                    "resp_refusal_post",
+                ))))
+                .await
+                .expect("send post-output refusal");
+            }
+
+            // Conn 3: Non-refusal transient server_error response.failed.
+            let (s3, _) = listener.accept().await.expect("accept 3");
+            let mut ws3 = tokio_tungstenite::accept_async(s3).await.expect("ws3");
+            if let Some(Ok(Message::Text(_))) = ws3.next().await {
+                let server_failed = serde_json::json!({
+                    "type": "response.failed",
+                    "sequence_number": 1,
+                    "response": {
+                        "id": "resp_err_1",
+                        "object": "response",
+                        "created_at": 1_700_000_000,
+                        "status": "failed",
+                        "model": "gpt-5.4",
+                        "error": {
+                            "code": "server_error",
+                            "message": "transient upstream crash"
+                        },
+                        "output": []
+                    }
+                })
+                .to_string();
+                ws3.send(Message::Text(Utf8Bytes::from(server_failed)))
+                    .await
+                    .expect("send server failed");
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+
+        for prompt in ["refuse-pre", "refuse-post"] {
+            let mut d_anchor = None;
+            let mut budget = WsTurnBudget::new(2);
+            let obs = Arc::new(AtomicBool::new(false));
+            let (raw, meta, dl) = client
+                .conversation_stream_responses_with_ws(
+                    conv_request("gpt-5.4", vec![ConversationItem::user(prompt)]),
+                    &mut d_anchor,
+                    Some(&session),
+                    Some(&mut budget),
+                    Arc::clone(&obs),
+                    CancellationToken::new(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("refusal response.failed must stream through decoder");
+            let events: Vec<SamplingEvent> = stream_responses_tracked(
+                raw,
+                meta,
+                RequestId::random(),
+                Duration::from_secs(5),
+                dl,
+                obs,
+                FailedResponseCapture::armed(),
+            )
+            .collect()
+            .await;
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(SamplingEvent::Completed { response, .. })
+                        if response.stop_reason == Some(StopReason::ContentFilter)
+                ),
+                "WS response.failed refusal ({prompt}) must yield StopReason::ContentFilter, got: {events:?}"
+            );
+        }
+
+        // Conn 3: non-refusal response.failed yields retryable Failed event matching HTTP SSE.
+        let mut d_anchor = None;
+        let mut budget = WsTurnBudget::new(2);
+        let obs = Arc::new(AtomicBool::new(false));
+        let (raw3, meta3, dl3) = client
+            .conversation_stream_responses_with_ws(
+                conv_request("gpt-5.4", vec![ConversationItem::user("server-fail")]),
+                &mut d_anchor,
+                Some(&session),
+                Some(&mut budget),
+                Arc::clone(&obs),
+                CancellationToken::new(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("server_error response.failed streams through decoder");
+        let events3: Vec<SamplingEvent> = stream_responses_tracked(
+            raw3,
+            meta3,
+            RequestId::random(),
+            Duration::from_secs(5),
+            dl3,
+            obs,
+            FailedResponseCapture::armed(),
+        )
+        .collect()
+        .await;
+        match events3.last() {
+            Some(SamplingEvent::Failed { error, .. }) => {
+                assert!(error.is_retryable);
+                assert_eq!(
+                    error.error_code,
+                    Some(ApiErrorCode::Other("server_error".to_owned()))
+                );
+            }
+            other => panic!("expected retryable Failed event, got: {other:?}"),
+        }
+
+        server.await.expect("server join");
+    }
+
+    #[test]
+    fn derive_responses_ws_url_rejects_userinfo_query_and_fragment_on_proxy_route() {
+        let clean = derive_responses_ws_url(
+            "https://proxy.example.test/v1",
+            "https://proxy.example.test/v1/responses",
+            RouteProfile::OpenAiProxy,
+            false,
+        )
+        .expect("clean proxy https URL derives wss");
+        assert_eq!(clean, "wss://proxy.example.test/v1/responses");
+
+        for tainted in [
+            "https://user:pass@proxy.example.test/v1/responses",
+            "https://user@proxy.example.test/v1/responses",
+            "https://proxy.example.test:8443/v1/responses",
+            "https://proxy.example.test/v1/responses?override=1",
+            "https://proxy.example.test/v1/responses#frag",
+        ] {
+            let err = derive_responses_ws_url(
+                "https://proxy.example.test/v1",
+                tainted,
+                RouteProfile::OpenAiProxy,
+                false,
+            )
+            .expect_err("tainted proxy URL must be rejected");
+            assert!(
+                matches!(err, SamplingError::InvalidConfiguration(_)),
+                "expected InvalidConfiguration for {tainted}, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_ws_budget_after_pre_output_fallback_routes_retry_to_http_sse() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let http_attempts = Arc::new(AtomicUsize::new(0));
+        let http_attempts_srv = Arc::clone(&http_attempts);
+
+        let server = tokio::spawn(async move {
+            // Conn 1: WS connection accepts warmup (1/2) and Turn 1 live create (2/2), then drops before output.
+            let (s1, _) = listener.accept().await.expect("accept ws");
+            let mut ws = tokio_tungstenite::accept_async(s1).await.expect("ws");
+            if let Some(Ok(Message::Text(_))) = ws.next().await {
+                ws.send(Message::Text(Utf8Bytes::from(completed_empty_warmup_json(
+                    "resp_warm_retry",
+                ))))
+                .await
+                .expect("send warmup");
+            }
+            if let Some(Ok(Message::Text(_))) = ws.next().await {
+                // Drop cleanly before emitting any model output.
+                let _ = ws.close(None).await;
+            }
+            drop(ws);
+
+            // Conn 2: First HTTP SSE fallback returns 503.
+            // Conn 3: Retried HTTP SSE attempt (with exhausted WS budget 2/2) returns 200 SSE.
+            for attempt in 1..=2usize {
+                let (mut stream, _) = listener.accept().await.expect("accept http");
+                let mut buf = vec![0u8; 8192];
+                let _ = stream.read(&mut buf).await;
+                http_attempts_srv.fetch_add(1, Ordering::SeqCst);
+                if attempt == 1 {
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"upstream 503\",\"type\":\"err\"}}";
+                    stream.write_all(resp.as_bytes()).await.expect("write 503");
+                } else {
+                    let resp = sse_response_bytes("resp_http_retry_ok", "recovered over http");
+                    stream.write_all(resp.as_bytes()).await.expect("write 200");
+                }
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                prewarm_enabled: true,
+                max_ws_creates_per_turn: 2,
+                max_transport_failures: 3,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+        let mut budget = WsTurnBudget::new(2);
+        let mut d_anchor = None;
+        let cancel = CancellationToken::new();
+
+        let warm = client
+            .prewarm_conversation_responses_ws(
+                conv_request("gpt-5.4", vec![ConversationItem::system("sys")]),
+                &mut d_anchor,
+                &session,
+                &mut budget,
+                &cancel,
+            )
+            .await
+            .expect("prewarm");
+        assert!(matches!(warm, PrewarmWsOutcome::Warmed { .. }));
+        assert_eq!(budget.ws_creates_used, 1);
+
+        // Attempt 1: WS consumes create 2/2, drops before output (session still Active: 1 < 3),
+        // falls back to HTTP SSE which returns retryable 503.
+        let req = conv_request(
+            "gpt-5.4",
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("hello"),
+            ],
+        );
+        let attempt1 = collect_stream_text_and_error(&client, req.clone(), &session, &mut budget)
+            .await
+            .expect_err("attempt 1 HTTP 503 should return retryable Api error");
+        assert!(
+            attempt1.1.is_retryable(),
+            "expected retryable 503, got: {}",
+            attempt1.1
+        );
+        assert!(session.is_active().await, "WS session should remain active");
+        assert_eq!(budget.remaining(), 0, "WS budget is now exhausted (2/2)");
+
+        // Attempt 2: Retrying the same turn with exhausted ws_budget (2/2) and !output_observed
+        // must fall back cleanly to HTTP SSE instead of failing with EventStreamError.
+        let (text, _obs) = collect_stream_text_and_error(&client, req, &session, &mut budget)
+            .await
+            .expect("retry with exhausted WS budget must succeed over HTTP SSE");
+        assert_eq!(text, "recovered over http");
+        assert_eq!(http_attempts.load(Ordering::SeqCst), 2);
+
+        server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn prepare_ws_handshake_headers_enforces_outbound_header_lint_on_empty_litellm_tags() {
+        let proxy_url = xai_grok_shell_base::env::PROD_CLI_CHAT_PROXY_BASE_URL;
+        let proxy_route = ProviderConfig::resolve(
+            &ProviderSelection::default(),
+            proxy_url,
+            Some(ModelFamily::Codex),
+            AuthMethod::SessionToken,
+            AuthScheme::Bearer,
+        );
+        let mut extra_headers = indexmap::IndexMap::new();
+        extra_headers.insert("x-litellm-tags".to_owned(), String::new());
+        let proxy_client = SamplingClient::new(SamplerConfig {
+            base_url: proxy_url.to_owned(),
+            api_key: Some("session-token".to_owned()),
+            model: "gpt-5.4".to_owned(),
+            api_backend: ApiBackend::Responses,
+            auth_scheme: AuthScheme::Bearer,
+            extra_headers: extra_headers.clone(),
+            route: Some(Arc::new(ModelBinding {
+                provider: proxy_route,
+                helper_scope: None,
+                wire_capabilities: Default::default(),
+                model_family: Some(ModelFamily::Codex),
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ws_config: ResponsesWsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            context_window: 128_000,
+            ..Default::default()
+        })
+        .expect("proxy client");
+
+        let grok_headers = GrokRequestHeaders {
+            conv_id: "conv-1",
+            req_id: "req-1",
+            model_id: "gpt-5.4",
+            session_id: "sess-1",
+            turn_idx: None,
+            transient_retry: None,
+            agent_id: "agent-1",
+            deployment_id: None,
+            user_id: None,
+        };
+        let err = proxy_client
+            .prepare_ws_handshake_headers(
+                &grok_headers,
+                "wss://proxy.example.test/v1/responses",
+                "gpt-5.4",
+            )
+            .await
+            .expect_err("empty x-litellm-tags on OpenAiProxy WS handshake must fail H-6 lint");
+        assert!(
+            matches!(
+                err,
+                SamplingError::RequestValidation(
+                    xai_grok_sampling_types::request_validation::RequestValidationError::WirePolicyMismatch {
+                        field: "H-6"
+                    }
+                )
+            ),
+            "expected H-6 WirePolicyMismatch, got: {err:?}"
+        );
+
+        // On direct OpenAiPublicApi, sanitize_ws_handshake_headers strips x-litellm-* before lint.
+        let direct_route = ProviderConfig::resolve(
+            &ProviderSelection::default(),
+            "https://api.openai.com/v1",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::ApiKey,
+            AuthScheme::Bearer,
+        );
+        let direct_client = SamplingClient::new(SamplerConfig {
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: Some("sk-direct".to_owned()),
+            model: "gpt-5.4".to_owned(),
+            api_backend: ApiBackend::Responses,
+            auth_scheme: AuthScheme::Bearer,
+            extra_headers,
+            route: Some(Arc::new(ModelBinding {
+                provider: direct_route,
+                helper_scope: None,
+                wire_capabilities: Default::default(),
+                model_family: Some(ModelFamily::OpenAi),
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ws_config: ResponsesWsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            context_window: 128_000,
+            ..Default::default()
+        })
+        .expect("direct client");
+        let (direct_headers, _) = direct_client
+            .prepare_ws_handshake_headers(
+                &grok_headers,
+                "wss://api.openai.com/v1/responses",
+                "gpt-5.4",
+            )
+            .await
+            .expect("direct OpenAI strips x-litellm-tags before lint");
+        assert!(direct_headers.get("x-litellm-tags").is_none());
+    }
+
+    #[tokio::test]
+    async fn run_request_task_ws_refusal_replay_and_exhausted_budget_http_retry() {
+        use crate::actor::request_task::run_request_task;
+        use crate::config::RetryPolicy;
+        use xai_grok_sampling_types::{
+            HistoryProjector, ReasoningItemStore, ReplayPlan, StopReason, rs,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_replay_frames = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_replay_frames_srv = Arc::clone(&seen_replay_frames);
+
+        let server = tokio::spawn(async move {
+            // Case 1: Preamble response.failed with incomplete_details.reason = "content_filter".
+            {
+                let (s, _) = listener.accept().await.expect("accept case 1");
+                let mut ws = tokio_tungstenite::accept_async(s).await.expect("ws 1");
+                let _ = ws.next().await;
+                let frame = serde_json::json!({
+                    "type": "response.failed",
+                    "sequence_number": 1,
+                    "response": {
+                        "id": "resp_refusal_incomplete",
+                        "object": "response",
+                        "created_at": 1_700_000_000,
+                        "status": "failed",
+                        "model": "gpt-5.4",
+                        "incomplete_details": { "reason": "content_filter" },
+                        "output": []
+                    }
+                });
+                ws.send(Message::Text(Utf8Bytes::from(frame.to_string())))
+                    .await
+                    .expect("send case 1");
+            }
+
+            // Case 2: Preamble response.failed with unrecognized error.code = "content_policy_violation".
+            {
+                let (s, _) = listener.accept().await.expect("accept case 2");
+                let mut ws = tokio_tungstenite::accept_async(s).await.expect("ws 2");
+                let _ = ws.next().await;
+                let frame = serde_json::json!({
+                    "type": "response.failed",
+                    "sequence_number": 1,
+                    "response": {
+                        "id": "resp_refusal_preamble_code",
+                        "object": "response",
+                        "created_at": 1_700_000_000,
+                        "status": "failed",
+                        "model": "gpt-5.4",
+                        "output": [],
+                        "error": {
+                            "code": "content_policy_violation",
+                            "message": "Blocked in preamble."
+                        }
+                    }
+                });
+                ws.send(Message::Text(Utf8Bytes::from(frame.to_string())))
+                    .await
+                    .expect("send case 2");
+            }
+
+            // Case 3: Post-output response.failed with unrecognized error.code = "content_policy_violation".
+            {
+                let (s, _) = listener.accept().await.expect("accept case 3");
+                let mut ws = tokio_tungstenite::accept_async(s).await.expect("ws 3");
+                let _ = ws.next().await;
+                ws.send(Message::Text(Utf8Bytes::from(created_event_json("resp_refusal_post"))))
+                    .await
+                    .expect("send created 3");
+                ws.send(Message::Text(Utf8Bytes::from(text_delta_event_json("msg_3", "partial"))))
+                    .await
+                    .expect("send delta 3");
+                let frame = serde_json::json!({
+                    "type": "response.failed",
+                    "sequence_number": 2,
+                    "response": {
+                        "id": "resp_refusal_post",
+                        "object": "response",
+                        "created_at": 1_700_000_000,
+                        "status": "failed",
+                        "model": "gpt-5.4",
+                        "output": [],
+                        "error": {
+                            "code": "content_policy_violation",
+                            "message": "Blocked mid-stream."
+                        }
+                    }
+                });
+                ws.send(Message::Text(Utf8Bytes::from(frame.to_string())))
+                    .await
+                    .expect("send failed 3");
+            }
+
+            // Case 4: Preamble response.failed carrying surgical replay rejection -> retry strips ciphertext.
+            for attempt in 0..2 {
+                let (s, _) = listener.accept().await.expect("accept case 4");
+                let mut ws = tokio_tungstenite::accept_async(s).await.expect("ws 4");
+                if let Some(Ok(Message::Text(text))) = ws.next().await {
+                    seen_replay_frames_srv.lock().await.push(text.to_string());
+                }
+                if attempt == 0 {
+                    let frame = serde_json::json!({
+                        "type": "response.failed",
+                        "sequence_number": 1,
+                        "response": {
+                            "id": "resp_replay_fail",
+                            "object": "response",
+                            "created_at": 1_700_000_000,
+                            "status": "failed",
+                            "model": "gpt-5.4",
+                            "output": [],
+                            "error": {
+                                "code": "invalid_encrypted_content",
+                                "param": "input[1].encrypted_content",
+                                "message": "Encrypted reasoning rejected."
+                            }
+                        }
+                    });
+                    ws.send(Message::Text(Utf8Bytes::from(frame.to_string())))
+                        .await
+                        .expect("send replay fail");
+                } else {
+                    ws.send(Message::Text(Utf8Bytes::from(created_event_json("resp_replay_ok"))))
+                        .await
+                        .expect("send created 4");
+                    ws.send(Message::Text(Utf8Bytes::from(text_delta_event_json("msg_4", "replayed ok"))))
+                        .await
+                        .expect("send delta 4");
+                    ws.send(Message::Text(Utf8Bytes::from(completed_event_json(
+                        "resp_replay_ok",
+                        "replayed ok",
+                    ))))
+                    .await
+                    .expect("send completed 4");
+                }
+            }
+
+            // Case 5: max_ws_creates_per_turn = 1 -> WS drops before output -> HTTP 503 ->
+            // run_request_task retries with exhausted ws_budget (1/1) and succeeds over HTTP SSE.
+            {
+                let (s_ws, _) = listener.accept().await.expect("accept case 5 ws");
+                let mut ws = tokio_tungstenite::accept_async(s_ws).await.expect("ws 5");
+                let _ = ws.next().await;
+                let _ = ws.close(None).await;
+                drop(ws);
+
+                for http_idx in 1..=2 {
+                    let (mut stream, _) = listener.accept().await.expect("accept case 5 http");
+                    let mut buf = vec![0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    if http_idx == 1 {
+                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"upstream 503\",\"type\":\"err\"}}";
+                        stream.write_all(resp.as_bytes()).await.expect("write 503");
+                    } else {
+                        let resp = sse_response_bytes("resp_actor_http_ok", "actor recovered via http");
+                        stream.write_all(resp.as_bytes()).await.expect("write 200");
+                    }
+                }
+            }
+        });
+
+        let make_cfg = |max_creates: u32| SamplerConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("sk-test".to_owned()),
+            model: "gpt-5.4".to_owned(),
+            api_backend: ApiBackend::Responses,
+            auth_scheme: AuthScheme::Bearer,
+            max_retries: Some(2),
+            strict_responses_input: true,
+            ws_config: ResponsesWsConfig {
+                enabled: true,
+                max_ws_creates_per_turn: max_creates,
+                max_transport_failures: 3,
+                ..Default::default()
+            },
+            context_window: 128_000,
+            ..Default::default()
+        };
+
+        // Cases 1-3: all three refusal shapes must complete with StopReason::ContentFilter.
+        for label in ["incomplete-filter", "preamble-policy-code", "post-policy-code"] {
+            let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            run_request_task(
+                RequestId::random(),
+                conv_request("gpt-5.4", vec![ConversationItem::user(label)]),
+                make_cfg(2),
+                RetryPolicy::default(),
+                event_tx,
+                CancellationToken::new(),
+                Some(done_tx),
+                None,
+                Some(WsResponsesSession::for_loopback_test()),
+            )
+            .await;
+            let collected = done_rx.await.expect("completion channel");
+            let (response, _) = collected
+                .result
+                .unwrap_or_else(|e| panic!("case {label} must complete as ContentFilter, got err: {e}"));
+            assert_eq!(
+                response.stop_reason,
+                Some(StopReason::ContentFilter),
+                "case {label} must produce StopReason::ContentFilter"
+            );
+        }
+
+        // Case 4: surgical replay recovery on response.failed -> response.error.
+        {
+            let cfg = make_cfg(2);
+            let mut req = conv_request(
+                "gpt-5.4",
+                vec![
+                    ConversationItem::user("first"),
+                    ConversationItem::Reasoning(ReasoningItemStore {
+                        item: rs::ReasoningItem {
+                            id: None,
+                            summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                                text: "thought".to_owned(),
+                            })],
+                            content: None,
+                            encrypted_content: Some("ws-opaque-ciphertext-bad".to_owned()),
+                            status: None,
+                        },
+                        mint_tag: None,
+                        source_backend: None,
+                    }),
+                    ConversationItem::assistant("prior"),
+                    ConversationItem::user("follow-up"),
+                ],
+            );
+            let route = cfg.replay_affinity(&req);
+            HistoryProjector::stamp(&mut req.items, &route, 0, &Default::default());
+            let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            run_request_task(
+                RequestId::random(),
+                req,
+                cfg,
+                RetryPolicy::default(),
+                event_tx,
+                CancellationToken::new(),
+                Some(done_tx),
+                None,
+                Some(WsResponsesSession::for_loopback_test()),
+            )
+            .await;
+            let collected = done_rx.await.expect("replay completion");
+            let (response, _) = collected.result.expect("surgical replay must recover");
+            assert_eq!(response.stop_reason, Some(StopReason::Stop));
+            let frames = seen_replay_frames.lock().await;
+            assert_eq!(frames.len(), 2);
+            assert!(frames[0].contains("ws-opaque-ciphertext-bad"));
+            assert!(!frames[1].contains("ws-opaque-ciphertext-bad"));
+            assert_eq!(ReplayPlan::capture(&response.items).overlay.committed().len(), 1);
+        }
+
+        // Case 5: exhausted ws_budget (1/1) after pre-output WS drop + HTTP 503 retries cleanly over HTTP SSE.
+        {
+            let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            run_request_task(
+                RequestId::random(),
+                conv_request("gpt-5.4", vec![ConversationItem::user("retry-http-after-ws-budget")]),
+                make_cfg(1),
+                RetryPolicy::default(),
+                event_tx,
+                CancellationToken::new(),
+                Some(done_tx),
+                None,
+                Some(WsResponsesSession::for_loopback_test()),
+            )
+            .await;
+            let collected = done_rx.await.expect("budget fallback completion");
+            let (response, _) = collected
+                .result
+                .expect("exhausted ws_budget retry must recover over HTTP SSE");
+            assert_eq!(response.stop_reason, Some(StopReason::Stop));
+            let assistant_text: String = response
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    ConversationItem::Assistant(a) => Some(a.content.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(assistant_text, "actor recovered via http");
+        }
+
+        server.await.expect("server join");
     }
 }
