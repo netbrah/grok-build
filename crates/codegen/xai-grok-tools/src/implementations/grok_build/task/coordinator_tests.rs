@@ -5158,3 +5158,164 @@ async fn kill_timeout_quarantines_session_against_open_spawn_admission() {
     let _ = harness.finish.send(());
     harness.actor.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn killing_waking_pending_child_cancels_its_running_descendants() {
+    use super::active_message::tests::{fixture, insert_child, insert_child_with};
+    use crate::implementations::grok_build::task::coordinator_state::{
+        DisplacedCompletedChild, PendingChild, PendingDisposition,
+    };
+    let (mut coordinator, _sender, admissions, _rx) = fixture();
+
+    // Spawn child1 under parent, then grandchild1 under child1.
+    insert_child(&mut coordinator, admissions.clone(), "child1", "parent");
+    insert_child_with(
+        &mut coordinator,
+        admissions,
+        "grandchild1",
+        "parent",
+        Some("child1"),
+        SubagentOwner::Task,
+    );
+    assert!(coordinator.graph.is_ancestor("grandchild1", "child1"));
+
+    // Move child1 from active -> pending (simulating wake_completed_child before promotion).
+    let active_child = coordinator.active.remove("child1").unwrap();
+    let displaced = CompletedChild {
+        attempt_id: active_child.attempt_id.clone(),
+        completion_age: 1,
+        terminal_published: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        request: active_child.request.clone(),
+        started_at: active_child.started_at,
+        child_session_id: active_child.child_session_id.clone(),
+        persona: None,
+        resumed_from: None,
+        child_cwd: String::new(),
+        worktree_path: None,
+        snapshot_ref: None,
+        persisted_output_ref: None,
+        effective_model_id: String::new(),
+        agent_address: active_child.agent_address.clone(),
+        spawner_session_id: None,
+        wake_eligible: true,
+        resumable: true,
+        result: SubagentResult {
+            subagent_id: "child1".into(),
+            child_session_id: "child1".into(),
+            success: true,
+            ..Default::default()
+        },
+    };
+    let pending_cancel = CancellationToken::new();
+    coordinator.pending.insert(
+        "child1".to_owned(),
+        PendingChild {
+            request: active_child.request,
+            started_at: std::time::Instant::now(),
+            cancellation: pending_cancel.clone(),
+            spawn_reply: None,
+            foreground_deadline: None,
+            handle_only: true,
+            explicitly_killed: false,
+            disposition: PendingDisposition::Live,
+            launched: true,
+            attempt_id: active_child.attempt_id,
+            generation: ActiveChildGeneration::new(),
+            agent_address: active_child.agent_address,
+            spawner_session_id: None,
+            wake_of: Some(DisplacedCompletedChild {
+                completed: Box::new(displaced),
+            }),
+        },
+    );
+
+    // Retire child1 with include_descendants = true (kill_task / wait_for kill).
+    coordinator.retire(|r| r.id == "child1", true, false, true);
+    assert!(
+        coordinator.retiring.contains_key("grandchild1"),
+        "running descendant of waking pending parent must be retired"
+    );
+    assert!(
+        coordinator.active["grandchild1"]
+            .cancellation
+            .is_cancelled(),
+        "leaf descendant must be signalled first"
+    );
+    assert!(
+        !pending_cancel.is_cancelled(),
+        "waking pending parent must wait for leaf descendant in leaf-first order"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn observe_worker_query_returns_indeterminate_snapshot_for_abandoned_active_and_pending() {
+    use super::active_message::tests::{fixture, insert_child};
+    use crate::implementations::grok_build::task::coordinator_state::{
+        PendingChild, PendingDisposition, WaitReply,
+    };
+    let (mut coordinator, _sender, admissions, _rx) = fixture();
+
+    // Case 1: Active abandoned worker queried by legacy get_task_output (WaitReply::Query).
+    insert_child(&mut coordinator, admissions.clone(), "active-w", "parent");
+    coordinator.retire(|r| r.id == "active-w", true, false, false);
+    tokio::time::advance(TEARDOWN_DRAIN_MAX + std::time::Duration::from_secs(1)).await;
+    coordinator.expire_retirements(tokio::time::Instant::now());
+
+    let (tx, rx) = oneshot::channel();
+    coordinator.observe_worker("active-w", Some("parent"), None, WaitReply::Query(tx));
+    let snapshot = rx
+        .await
+        .unwrap()
+        .expect("abandoned active worker must not return None/TaskNotFound");
+    assert_eq!(snapshot.subagent_id, "active-w");
+    assert!(
+        matches!(
+            &snapshot.status,
+            SubagentSnapshotStatus::Failed { error } if error.contains("Worker ownership lost")
+        ),
+        "expected abandoned terminal snapshot, got {:?}",
+        snapshot.status
+    );
+
+    // Case 2: Pending abandoned worker queried by legacy get_task_output (WaitReply::Query).
+    insert_child(&mut coordinator, admissions, "pending-w", "parent");
+    let moved = coordinator.active.remove("pending-w").unwrap();
+    coordinator.pending.insert(
+        "pending-w".to_owned(),
+        PendingChild {
+            request: moved.request,
+            started_at: std::time::Instant::now(),
+            cancellation: CancellationToken::new(),
+            spawn_reply: None,
+            foreground_deadline: None,
+            handle_only: true,
+            explicitly_killed: false,
+            disposition: PendingDisposition::Live,
+            launched: true,
+            attempt_id: moved.attempt_id,
+            generation: ActiveChildGeneration::new(),
+            agent_address: moved.agent_address,
+            spawner_session_id: None,
+            wake_of: None,
+        },
+    );
+    coordinator.retire(|r| r.id == "pending-w", true, false, false);
+    tokio::time::advance(TEARDOWN_DRAIN_MAX + std::time::Duration::from_secs(1)).await;
+    coordinator.expire_retirements(tokio::time::Instant::now());
+
+    let (tx2, rx2) = oneshot::channel();
+    coordinator.observe_worker("pending-w", Some("parent"), None, WaitReply::Query(tx2));
+    let snapshot2 = rx2
+        .await
+        .unwrap()
+        .expect("abandoned pending worker must return explicit snapshot");
+    assert_eq!(snapshot2.subagent_id, "pending-w");
+    assert!(
+        matches!(
+            &snapshot2.status,
+            SubagentSnapshotStatus::Failed { error } if error.contains("Worker ownership lost")
+        ),
+        "abandoned pending worker must not report initializing, got {:?}",
+        snapshot2.status
+    );
+}

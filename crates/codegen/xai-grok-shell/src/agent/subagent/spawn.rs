@@ -73,9 +73,15 @@ impl Drop for TerminalPublication {
     }
 }
 
+struct AttemptOwner {
+    store: Option<super::admission::ParentStore>,
+    abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    settle_cancel: tokio_util::sync::CancellationToken,
+}
+
 struct ShellChildRunner {
     agent_ref: LocalRef<MvpAgent>,
-    owners: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, super::admission::ParentStore>>>,
+    owners: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, AttemptOwner>>>,
     /// Owned: panics are logged, coordinator teardown aborts stragglers.
     presentations: std::cell::RefCell<Vec<tokio_util::task::AbortOnDropHandle<()>>>,
 }
@@ -175,9 +181,16 @@ impl coordinator::ChildRunner for ShellChildRunner {
                 tx: handle.persistence_tx.clone(),
                 dir: crate::session::persistence::session_dir(&handle.info),
             });
-            if let Some(store) = &parent_store {
-                owners.borrow_mut().insert(run.attempt_id.to_string(), store.clone());
-            }
+            let attempt_abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let settle_cancel = tokio_util::sync::CancellationToken::new();
+            owners.borrow_mut().insert(
+                run.attempt_id.to_string(),
+                AttemptOwner {
+                    store: parent_store.clone(),
+                    abandoned: std::sync::Arc::clone(&attempt_abandoned),
+                    settle_cancel: settle_cancel.clone(),
+                },
+            );
             if let Some(handle) = parent_handle {
                 let _region = Region::from_span(tracing::info_span!(
                     parent: &root_parent,
@@ -238,6 +251,7 @@ impl coordinator::ChildRunner for ShellChildRunner {
             let mut completion_data =
                 ShellCompletionData::from_context(&ctx, run.attempt_id.clone(), turn_number);
             completion_data.parent_store = parent_store;
+            completion_data.attach_abandonment_handle(attempt_abandoned, settle_cancel);
             let panic_completion_data = completion_data.clone();
             let task = {
                 let _region = Region::from_span(tracing::info_span!(
@@ -339,9 +353,15 @@ impl coordinator::ChildRunner for ShellChildRunner {
     fn on_abandoned(&self, request: &SubagentRequest, attempt_id: &xai_message_delivery_core::AttemptId) {
         let attempt = attempt_id.to_string();
         if let Some(owner) = self.owners.borrow_mut().remove(&attempt) {
-            let key = super::admission::key(&request.id, &attempt, "abandoned");
-            if crate::session::persistence::store_actor::enqueue_receipt(&owner.tx, &key, b"3".to_vec()).is_err() {
-                tracing::warn!(%attempt, "owner closed before abandonment, reconcile from intent");
+            owner
+                .abandoned
+                .store(true, std::sync::atomic::Ordering::Release);
+            owner.settle_cancel.cancel();
+            if let Some(store) = owner.store {
+                let key = super::admission::key(&request.id, &attempt, "abandoned");
+                if crate::session::persistence::store_actor::enqueue_receipt(&store.tx, &key, b"3".to_vec()).is_err() {
+                    tracing::warn!(%attempt, "owner closed before abandonment, reconcile from intent");
+                }
             }
         }
     }

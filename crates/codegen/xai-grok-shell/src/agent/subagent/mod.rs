@@ -620,6 +620,8 @@ pub(crate) struct ShellCompletionData {
     goal_loop_active: Arc<std::sync::atomic::AtomicBool>,
     attempt_id: Option<xai_message_delivery_core::AttemptId>,
     turn_number: Option<u64>,
+    abandoned_flag: Arc<std::sync::atomic::AtomicBool>,
+    settle_cancel: tokio_util::sync::CancellationToken,
     state: Arc<parking_lot::Mutex<ShellCompletionState>>,
 }
 impl ShellCompletionData {
@@ -640,8 +642,24 @@ impl ShellCompletionData {
             goal_loop_active: Arc::clone(&ctx.goal_loop_active),
             attempt_id: Some(attempt_id),
             turn_number,
+            abandoned_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            settle_cancel: tokio_util::sync::CancellationToken::new(),
             state: Default::default(),
         }
+    }
+    pub(super) fn attach_abandonment_handle(
+        &mut self,
+        abandoned_flag: Arc<std::sync::atomic::AtomicBool>,
+        settle_cancel: tokio_util::sync::CancellationToken,
+    ) {
+        self.abandoned_flag = abandoned_flag;
+        self.settle_cancel = settle_cancel;
+    }
+    pub(super) fn is_abandoned(&self) -> bool {
+        self.abandoned_flag
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self.settle_cancel.is_cancelled()
+            || self.state.lock().abandoned
     }
     fn defer_metadata(&self, dir: PathBuf, context: GcsUploadContext, _result: &SubagentResult) {
         #[cfg(test)]

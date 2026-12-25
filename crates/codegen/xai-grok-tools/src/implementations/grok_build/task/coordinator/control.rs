@@ -3,8 +3,10 @@ use futures::FutureExt;
 use tokio::sync::oneshot;
 use xai_tool_types::{WaitForAction, WaitForScope, WaitForToolInput, worker_wait_ms};
 
-use super::super::coordinator_state::{WaitReply, running_inspection, running_seed};
-use super::super::types::{SubagentSnapshot, WorkerControlOutcome};
+use super::super::coordinator_state::{
+    WaitReply, running_inspection, running_seed, terminal_snapshot,
+};
+use super::super::types::{SubagentResult, SubagentSnapshot, WorkerControlOutcome};
 use super::{ChildControl, ChildRunner, SubagentCancelOutcome, SubagentCoordinator};
 
 impl<R: ChildRunner> SubagentCoordinator<R> {
@@ -49,14 +51,33 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             reply.send(None);
             return;
         }
-        if self.retiring.get(id).is_some_and(|state| state.abandoned)
+        let is_abandoned = self.retiring.get(id).is_some_and(|state| state.abandoned);
+        if is_abandoned
             || self
                 .completed
                 .get(id)
                 .is_some_and(|child| child.result.is_indeterminate())
                 && matches!(&reply, WaitReply::Control(_))
         {
-            reply.abandon(self.ready_snapshot(id));
+            let snapshot = if is_abandoned {
+                self.active
+                    .get(id)
+                    .map(|c| &c.request)
+                    .or_else(|| self.pending.get(id).map(|c| &c.request))
+                    .filter(|request| !request.owner.is_workflow())
+                    .map(|request| {
+                        let outcome = SubagentResult::indeterminate(
+                            id,
+                            id,
+                            "Worker ownership lost before a confirmed exit.",
+                        );
+                        terminal_snapshot(request, &outcome, None, None, 0)
+                    })
+                    .or_else(|| self.ready_snapshot(id))
+            } else {
+                self.ready_snapshot(id)
+            };
+            reply.abandon(snapshot);
             return;
         }
         if let Some(timeout) = timeout_ms {

@@ -45,12 +45,13 @@ pub(super) enum InterruptedWaitFilter {
     Unchanged,
 }
 
-/// `task_ids` wins over singular `task_id`.
+/// `task_ids` wins over singular `task_id`, falling back to `wait_for`'s `target`.
 /// Same lenient list parsing, trim, and dedup as the wait tool, so a payload it would run cannot yield an empty set here.
 pub(super) fn wait_task_ids_from_args(args: &serde_json::Value) -> Vec<String> {
     let raw = args
         .get("task_ids")
         .or_else(|| args.get("task_id"))
+        .or_else(|| args.get("target"))
         .and_then(xai_tool_types::serde_lenient::lenient_string_list_from_json)
         .unwrap_or_default();
     xai_tool_types::resolve_task_ids(&raw)
@@ -84,6 +85,10 @@ pub(super) fn apply_interrupted_wait_filter(
     state: &BlockingWaitState,
     parsed_args: &mut serde_json::Value,
 ) -> InterruptedWaitFilter {
+    // Rewriting into `task_ids` only applies to multi-ID wait tools, never single-target `wait_for`.
+    if parsed_args.get("task_ids").is_none() && parsed_args.get("task_id").is_none() {
+        return InterruptedWaitFilter::Unchanged;
+    }
     let requested = wait_task_ids_from_args(parsed_args);
     if requested.is_empty() {
         return InterruptedWaitFilter::Unchanged;

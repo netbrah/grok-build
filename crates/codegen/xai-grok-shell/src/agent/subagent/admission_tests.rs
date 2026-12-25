@@ -266,3 +266,104 @@ async fn crash_before_parent_grant_never_authorizes_replay_or_wake() {
     );
     assert!(store.revive(&source(&worker), "parent").await.is_err());
 }
+
+#[tokio::test]
+async fn abandoned_outranks_sealed_terminal_in_reconcile_and_gates_settle() {
+    let (home, handle, _chat, dir) = test_store().await;
+    let _guard = TestGrokHomeGuard::set(home.path());
+    let store = ParentStore { tx: handle.tx, dir };
+
+    // Part A: ParentStore::reconcile must honor rank-3 abandoned even when a rank-0 terminal exists.
+    let worker = contract("native", 1);
+    let accepted = store.admit(worker.clone(), false).await.unwrap();
+    let mut out = result(&worker, "ok");
+    store
+        .seal(&accepted, &mut out, Ending::Completed, None)
+        .await
+        .unwrap();
+    store
+        .write(&worker.key("abandoned"), b"3".to_vec())
+        .await
+        .unwrap();
+    let records = child::receipts(&store.dir).await.unwrap();
+    let index = records.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let intent = serde_json::to_vec(&worker).unwrap();
+    assert!(
+        store
+            .reconcile(&worker, &intent, &index)
+            .await
+            .unwrap()
+            .is_none(),
+        "abandoned rank-3 receipt must dominate rank-0 terminal on reconcile"
+    );
+
+    // Part B: Shared abandonment handle aborts ShellCompletionData::settle before writing terminal,
+    // folding usage, or dispatching TaskCompleted(rank=0).
+    let attempt_id = xai_message_delivery_core::AttemptId::mint(2);
+    let mut worker2 = contract("native", 1);
+    worker2.child = "child-abandoned-settle".into();
+    worker2.attempt = attempt_id.to_string();
+    worker2.time_limit_ms = None;
+    let accepted2 = store.admit(worker2.clone(), false).await.unwrap();
+    let (parent_cmd_tx, mut parent_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let abandoned_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let settle_cancel = tokio_util::sync::CancellationToken::new();
+    let mut completion = ShellCompletionData {
+        parent_store: Some(store.clone()),
+        parent_cmd_tx: Some(parent_cmd_tx),
+        attempt_id: Some(attempt_id),
+        ..Default::default()
+    };
+    completion.attach_abandonment_handle(
+        std::sync::Arc::clone(&abandoned_flag),
+        settle_cancel.clone(),
+    );
+    {
+        let mut state = completion.state.lock();
+        state.admission = Some(accepted2);
+        state.usage = Some(super::attempt_runner::ChildUsage {
+            by_model: Default::default(),
+            incomplete: false,
+        });
+    }
+    let ack_task = tokio::spawn(async move {
+        if let Some(crate::session::SessionCommand::WorkerLifecycle { observed, .. }) =
+            parent_cmd_rx.recv().await
+            && let Some(tx) = observed
+        {
+            let _ = tx.send(());
+        }
+        parent_cmd_rx
+    });
+    completion
+        .admitted(tokio_util::sync::CancellationToken::new(), None)
+        .await;
+    let mut parent_cmd_rx = ack_task.await.unwrap();
+
+    // Simulate ShellChildRunner::on_abandoned firing before/during settle.
+    abandoned_flag.store(true, std::sync::atomic::Ordering::Release);
+    settle_cancel.cancel();
+
+    let mut request = super::super::tests::auto_wake_test_request(&worker2.child);
+    request.parent_session_id = worker2.parent.clone();
+    let mut res = result(&worker2, "late completed output");
+    let err = completion
+        .settle(&request, Ending::Completed, &mut res)
+        .await;
+    assert!(err.is_err(), "abandoned attempt must fail settle");
+    assert!(
+        child::receipt(&store.dir, &worker2.key("terminal"))
+            .await
+            .unwrap()
+            .is_none(),
+        "abandoned settle must not write rank-0 terminal receipt"
+    );
+    assert!(
+        !completion.state.lock().sealed,
+        "abandoned settle must not mark sealed"
+    );
+    assert!(
+        parent_cmd_rx.try_recv().is_err(),
+        "abandoned settle must not fold usage or fire TaskCompleted(rank=0)"
+    );
+}

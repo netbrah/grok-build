@@ -84,6 +84,8 @@ struct Terminal {
     tool_calls: u32,
     duration_ms: u64,
     remaining_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    time_limit_reminded: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -200,6 +202,7 @@ pub(super) fn check_inventory(toolset: &FinalizedToolset) -> bool {
 pub(super) struct Revival {
     pub contract: SubagentContract,
     pub remaining_ms: Option<u64>,
+    pub time_limit_reminded: bool,
 }
 
 impl ParentStore {
@@ -287,6 +290,7 @@ impl ParentStore {
             selected = Some(Revival {
                 contract: current,
                 remaining_ms: sealed.terminal.remaining_ms,
+                time_limit_reminded: sealed.terminal.time_limit_reminded,
             });
         }
         selected.ok_or_else(|| invalid("no accepted child admission"))
@@ -429,6 +433,13 @@ impl xai_grok_tools::util::spill::SpillStore for ParentStore {
     }
 }
 
+struct SealOptions<'a> {
+    remaining_ms: Option<u64>,
+    time_limit_reminded: bool,
+    abandoned: Option<&'a std::sync::atomic::AtomicBool>,
+    cancel: Option<&'a tokio_util::sync::CancellationToken>,
+}
+
 impl ParentStore {
     pub(super) async fn render_group(&self, input: &str) -> io::Result<String> {
         Ok(self.render(&scrub(input)).await?.0)
@@ -447,6 +458,7 @@ impl ParentStore {
         Ok((text, Some(reference)))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn seal(
         &self,
         accepted: &Admitted,
@@ -454,6 +466,40 @@ impl ParentStore {
         ending: Ending,
         remaining_ms: Option<u64>,
     ) -> io::Result<ParentTerminal> {
+        self.seal_checked(
+            accepted,
+            result,
+            ending,
+            SealOptions {
+                remaining_ms,
+                time_limit_reminded: false,
+                abandoned: None,
+                cancel: None,
+            },
+        )
+        .await
+    }
+
+    async fn seal_checked(
+        &self,
+        accepted: &Admitted,
+        result: &mut SubagentResult,
+        ending: Ending,
+        opts: SealOptions<'_>,
+    ) -> io::Result<ParentTerminal> {
+        let SealOptions {
+            remaining_ms,
+            time_limit_reminded,
+            abandoned,
+            cancel,
+        } = opts;
+        let is_abandoned = || {
+            abandoned.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                || cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        };
+        if is_abandoned() {
+            return Err(invalid("worker settlement abandoned"));
+        }
         let contract = &accepted.contract;
         let id = contract.key("terminal");
         let output = scrub(&result.output);
@@ -463,17 +509,35 @@ impl ParentStore {
         } else {
             error.as_ref().unwrap_or(&output)
         };
-        let (preview, output_ref) = self.render(text).await?;
+        let (preview, output_ref) = if let Some(token) = cancel {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(invalid("worker settlement abandoned")),
+                res = self.render(text) => res?,
+            }
+        } else {
+            self.render(text).await?
+        };
+        if is_abandoned() {
+            return Err(invalid("worker settlement abandoned"));
+        }
+        let terminal_preview = if result.success || error.is_none() {
+            preview.clone()
+        } else if let Some(token) = cancel {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(invalid("worker settlement abandoned")),
+                res = self.render(&output) => res?.0,
+            }
+        } else {
+            self.render(&output).await?.0
+        };
         let terminal = Terminal {
             admission_digest: digest(&serde_json::to_vec(&accepted.admission)?),
             rank: ending as u8,
             output_digest: digest(text.as_bytes()),
             output_ref,
-            preview: if result.success || error.is_none() {
-                preview.clone()
-            } else {
-                self.render(&output).await?.0
-            },
+            preview: terminal_preview,
             error: if result.success {
                 None
             } else {
@@ -487,9 +551,24 @@ impl ParentStore {
             tool_calls: result.tool_calls,
             duration_ms: result.duration_ms,
             remaining_ms,
+            time_limit_reminded,
         };
+        if is_abandoned() {
+            return Err(invalid("worker settlement abandoned"));
+        }
         let child_cut = if contract.tier == 2 {
-            Some(child::record(&contract.dir(), &id, serde_json::to_vec(&terminal)?).await?)
+            let bytes = serde_json::to_vec(&terminal)?;
+            let child_dir = contract.dir();
+            let cut = if let Some(token) = cancel {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(invalid("worker settlement abandoned")),
+                    res = child::record(&child_dir, &id, bytes) => res?,
+                }
+            } else {
+                child::record(&child_dir, &id, bytes).await?
+            };
+            Some(cut)
         } else {
             None
         };
@@ -497,7 +576,22 @@ impl ParentStore {
             child_cut,
             terminal,
         };
-        self.write(&id, serde_json::to_vec(&receipt)?).await?;
+        let encoded = serde_json::to_vec(&receipt)?;
+        if is_abandoned() {
+            return Err(invalid("worker settlement abandoned"));
+        }
+        if let Some(token) = cancel {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(invalid("worker settlement abandoned")),
+                res = self.write(&id, encoded) => res?,
+            }
+        } else {
+            self.write(&id, encoded).await?;
+        }
+        if is_abandoned() {
+            return Err(invalid("worker settlement abandoned"));
+        }
         result.output = Arc::from(receipt.terminal.preview.as_str());
         result.error.clone_from(&receipt.terminal.error);
         result.warnings = result.warnings.iter().map(|s| scrub(s)).collect();
@@ -525,10 +619,8 @@ impl ShellCompletionData {
             .as_ref()
             .ok_or_else(|| invalid("parent owner unavailable"))?;
         let contract = &accepted.contract;
-        if self.state.lock().abandoned || ending == Ending::Abandoned {
-            store
-                .write(&contract.key("abandoned"), b"3".to_vec())
-                .await?;
+        if self.is_abandoned() || ending == Ending::Abandoned {
+            let _ = store.write(&contract.key("abandoned"), b"3".to_vec()).await;
             return Err(invalid("worker settlement could not be confirmed"));
         }
         if contract.child != request.id
@@ -543,8 +635,21 @@ impl ShellCompletionData {
             return Err(invalid("worker receipt identity or rank mismatch"));
         }
         let receipt = store
-            .seal(&accepted, result, ending, self.remaining_ms())
+            .seal_checked(
+                &accepted,
+                result,
+                ending,
+                SealOptions {
+                    remaining_ms: self.remaining_ms(),
+                    time_limit_reminded: self.time_limit_reminded(),
+                    abandoned: Some(&self.abandoned_flag),
+                    cancel: Some(&self.settle_cancel),
+                },
+            )
             .await?;
+        if self.is_abandoned() {
+            return Err(invalid("worker settlement abandoned after seal"));
+        }
         let id = contract.key("terminal");
         let (usage, metadata) = {
             let mut state = self.state.lock();
@@ -561,6 +666,9 @@ impl ShellCompletionData {
                 persist_subagent_completion(&dir, &result, &gcs)
             })
             .await;
+        }
+        if self.is_abandoned() {
+            return Err(invalid("worker settlement abandoned before usage fold"));
         }
         if let Some(usage) = usage {
             let applied = attempt_runner::record_subagent_usage(
@@ -580,9 +688,13 @@ impl ShellCompletionData {
                 .await;
             }
         }
+        if self.is_abandoned() {
+            return Err(invalid("worker settlement abandoned before hook dispatch"));
+        }
         if self
             .task_completed(result, ending as u8, &id, receipt.terminal.output_ref)
             .await
+            && !self.is_abandoned()
             && let Err(error) = store.write(&contract.key("observed"), b"1".to_vec()).await
         {
             tracing::warn!(%error, "worker observer delivery needs reconciliation");
@@ -656,7 +768,7 @@ impl ParentStore {
     ) -> io::Result<Option<Terminal>> {
         let id = contract.key("terminal");
         let sealed = index.get(id.as_str());
-        if sealed.is_none() && index.contains_key(contract.key("abandoned").as_str()) {
+        if index.contains_key(contract.key("abandoned").as_str()) {
             return Ok(None);
         }
         let Some(grant) = index.get(contract.key("admitted").as_str()) else {

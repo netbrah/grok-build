@@ -1412,7 +1412,13 @@ pub(crate) async fn run_shell_child(
         let msg = format!("Subagent admission was not confirmed: {error}");
         return child_run_output(SubagentResult::indeterminate(request.id.clone(), request.id, msg), completion_data, None);
     }
-    completion_data.admitted(cancel_token.clone(), revival.and_then(|r| r.remaining_ms)).await;
+    completion_data
+        .admitted_with_reminder(
+            cancel_token.clone(),
+            revival.as_ref().and_then(|r| r.remaining_ms),
+            revival.as_ref().is_some_and(|r| r.time_limit_reminded),
+        )
+        .await;
     if cancel_token.is_cancelled() {
         return child_run_output(cancelled_result(&request, "Subagent cancelled at admission"), completion_data, None);
     }

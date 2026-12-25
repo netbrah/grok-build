@@ -31,6 +31,19 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     .filter(|c| matches(&c.request))
                     .map(|c| c.child_session_id.clone()),
             )
+            .chain(
+                self.pending
+                    .values()
+                    .filter(|c| matches(&c.request))
+                    .flat_map(|c| {
+                        let displaced = c
+                            .wake_of
+                            .as_ref()
+                            .map(|d| d.completed.child_session_id.clone())
+                            .filter(|sid| sid != &c.request.id);
+                        std::iter::once(c.request.id.clone()).chain(displaced)
+                    }),
+            )
             .collect();
         let selected = |r: &SubagentRequest| {
             matches(r)
@@ -129,11 +142,18 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             let session = self
                 .active
                 .get(&id)
-                .map_or(id.as_str(), |c| c.child_session_id.as_str());
+                .map(|c| c.child_session_id.as_str())
+                .or_else(|| {
+                    self.pending
+                        .get(&id)
+                        .and_then(|c| c.wake_of.as_ref())
+                        .map(|d| d.completed.child_session_id.as_str())
+                })
+                .unwrap_or(id.as_str());
             if self
                 .retiring
                 .keys()
-                .any(|other| self.graph.is_ancestor(other, session))
+                .any(|other| self.graph.is_ancestor(other, session) || self.graph.is_ancestor(other, &id))
             {
                 continue;
             }

@@ -57,6 +57,7 @@ struct State {
     revision: u64,
     control: Option<WorkerControl>,
     remaining_at_finish: Option<u64>,
+    time_limit_reminded: bool,
 }
 
 fn send(parent: &Parent, payload: HookPayload, observed: Option<oneshot::Sender<()>>) -> bool {
@@ -81,7 +82,10 @@ impl WorkerLifecycle {
             stopped: cancellation.child_token(),
             cancellation,
             clock,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                time_limit_reminded: clock.is_some_and(WorkerClock::initially_reminded),
+                ..State::default()
+            }),
         }));
         let observed = worker.0.parent.as_ref().and_then(|parent| {
             let (tx, rx) = oneshot::channel();
@@ -227,7 +231,7 @@ impl WorkerLifecycle {
 
 impl Attempt {
     fn on_time_event(&self, event: TimeEvent) {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
         if self.stopped.is_cancelled() {
             return;
         }
@@ -237,6 +241,7 @@ impl Attempt {
                 if state.phase != Phase::Busy || deadline <= tokio::time::Instant::now() {
                     return;
                 }
+                state.time_limit_reminded = true;
                 let reminder = || SessionCommand::WorkerTimeReminder {
                     subagent_id: self.task.subagent_id.clone(),
                     deadline,
@@ -275,6 +280,16 @@ impl ShellCompletionData {
         cancellation: CancellationToken,
         remaining_ms: Option<u64>,
     ) {
+        self.admitted_with_reminder(cancellation, remaining_ms, false)
+            .await;
+    }
+
+    pub(super) async fn admitted_with_reminder(
+        &self,
+        cancellation: CancellationToken,
+        remaining_ms: Option<u64>,
+        already_reminded: bool,
+    ) {
         let (task, clock) = {
             let state = self.state.lock();
             let Some(accepted) = &state.admission else {
@@ -283,7 +298,11 @@ impl ShellCompletionData {
             let contract = &accepted.contract;
             (
                 identity(contract),
-                WorkerClock::new(contract.time_limit_ms, remaining_ms),
+                WorkerClock::new_with_reminded(
+                    contract.time_limit_ms,
+                    remaining_ms,
+                    already_reminded,
+                ),
             )
         };
         self.start_observers(task, cancellation, clock).await;
@@ -328,6 +347,11 @@ impl ShellCompletionData {
             .lock()
             .remaining_at_finish
             .or_else(|| worker.0.clock.map(WorkerClock::remaining_ms))
+    }
+
+    pub(super) fn time_limit_reminded(&self) -> bool {
+        self.worker_lifecycle()
+            .is_some_and(|worker| worker.0.state.lock().time_limit_reminded)
     }
 
     pub(super) fn monitor_native(
