@@ -399,8 +399,11 @@ impl JsonlStorageAdapter {
                 let Ok(doc) = serde_json::from_slice::<WorkflowStateDoc>(&doc_bytes) else {
                     continue;
                 };
-                seen_run_ids.insert(run_id.to_owned());
-                if doc.cleared || doc.manifest.state.run_id != run_id {
+                if doc.manifest.state.run_id != run_id {
+                    continue;
+                }
+                if doc.cleared {
+                    seen_run_ids.insert(run_id.to_owned());
                     continue;
                 }
                 let Ok(script_bytes) = crate::session::storage::journal_v2::read_cas_blob(
@@ -421,6 +424,7 @@ impl JsonlStorageAdapter {
                 let Ok(args) = serde_json::from_slice::<serde_json::Value>(&args_bytes) else {
                     continue;
                 };
+                seen_run_ids.insert(run_id.to_owned());
                 restored.push(crate::session::workflow::store::RestoredWorkflowRun {
                     manifest: doc.manifest,
                     script,

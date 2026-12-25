@@ -116,32 +116,32 @@ impl ProviderConfig {
             _ => default_id,
         });
         let profile = match selection.profile {
-            Some(ChatGptPlan) => {
-                if auth_method == AuthMethod::LeasedCredential
-                    && is_pinned_chatgpt_plan_url(endpoint.as_ref())
-                {
-                    ChatGptPlan
-                } else {
-                    Custom
-                }
-            }
-            Some(CopilotPlan) => {
-                if auth_method == AuthMethod::LeasedCredential
-                    && is_pinned_copilot_plan_url(endpoint.as_ref())
-                {
-                    CopilotPlan
-                } else {
-                    Custom
-                }
-            }
+            // Explicit leased routes never silently downgrade to `Custom` or BYOK.
+            Some(ChatGptPlan) => ChatGptPlan,
+            Some(CopilotPlan) => CopilotPlan,
             Some(requested) if requested != native => Custom,
             _ => native,
         };
         let is_leased = matches!(profile, ChatGptPlan | CopilotPlan);
+        let leased_origin_valid = match profile {
+            ChatGptPlan => {
+                auth_method == AuthMethod::LeasedCredential
+                    && is_pinned_chatgpt_plan_url(endpoint.as_ref())
+            }
+            CopilotPlan => {
+                auth_method == AuthMethod::LeasedCredential
+                    && is_pinned_copilot_plan_url(endpoint.as_ref())
+            }
+            _ => false,
+        };
         let deployment = if profile == Custom {
             Deployment::Custom
         } else if is_leased {
-            Deployment::Direct
+            if leased_origin_valid {
+                Deployment::Direct
+            } else {
+                Deployment::Custom
+            }
         } else if proxy {
             Deployment::ManagedProxy
         } else {
@@ -483,7 +483,8 @@ mod tests {
         assert!(!chatgpt.quirks.supports_websockets);
         assert!(chatgpt.admits_openai("https://api.openai.com/v1"));
 
-        // Wrong origin or wrong auth method fails closed to Custom.
+        // Wrong origin or wrong auth method must NEVER silently downgrade to Custom/BYOK;
+        // profile stays ChatGptPlan while deployment/admits_openai fail closed.
         let wrong_origin = ProviderConfig::resolve(
             &ProviderSelection {
                 profile: Some(RouteProfile::ChatGptPlan),
@@ -494,7 +495,10 @@ mod tests {
             AuthMethod::LeasedCredential,
             AuthScheme::Bearer,
         );
-        assert_eq!(wrong_origin.profile, RouteProfile::Custom);
+        assert_eq!(wrong_origin.profile, RouteProfile::ChatGptPlan);
+        assert_eq!(wrong_origin.deployment, Deployment::Custom);
+        assert!(!wrong_origin.admits_openai("https://evil.example.com/v1"));
+        assert!(!wrong_origin.session_token_allowed);
 
         let wrong_auth = ProviderConfig::resolve(
             &ProviderSelection {
@@ -506,7 +510,9 @@ mod tests {
             AuthMethod::ApiKey,
             AuthScheme::Bearer,
         );
-        assert_eq!(wrong_auth.profile, RouteProfile::Custom);
+        assert_eq!(wrong_auth.profile, RouteProfile::ChatGptPlan);
+        assert_eq!(wrong_auth.deployment, Deployment::Custom);
+        assert!(!wrong_auth.admits_openai("https://api.openai.com/v1"));
 
         // CopilotPlan pins https://api.githubcopilot.com and strips user Copilot-Integration-Id.
         let copilot = ProviderConfig::resolve(

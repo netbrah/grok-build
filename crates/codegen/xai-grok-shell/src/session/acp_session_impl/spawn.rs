@@ -3766,6 +3766,10 @@ async fn dispatch_user_question_request(
                     Some(&raw_bytes),
                 )
                 .await;
+        } else {
+            pending_guard
+                .cancel("ask_user_question cancelled or transport failed")
+                .await;
         }
         outcome.0
     };

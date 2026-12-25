@@ -2473,9 +2473,11 @@ impl SessionActor {
         completion_tx: mpsc::UnboundedSender<super::turn_task::TurnCompletionMsg>,
     ) {
         let mut cas_plan_content: Option<String> = None;
-        if let Some(host) = self.step_replay_host()
+        let mut parked_plan_items = Vec::new();
+        let replay_host = self.step_replay_host();
+        if let Some(host) = &replay_host
             && let Ok(parked) = crate::session::pending_interaction::reemit_parked_interactions(
-                &host,
+                host,
                 &self.pending_interactions,
                 &self.session_info.id,
                 &self.notifications.gateway,
@@ -2483,15 +2485,17 @@ impl SessionActor {
             .await
         {
             for item in parked {
-                if item.kind == xai_grok_session_kernel::frame::PendingKind::PlanApproval
-                    && let Ok(req) = serde_json::from_slice::<
-                        xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtRequest,
-                    >(&item.prompt_payload_bytes)
-                    && let Some(content) = req.plan_content
-                    && !content.trim().is_empty()
-                {
-                    cas_plan_content = Some(content);
-                    break;
+                if item.kind == xai_grok_session_kernel::frame::PendingKind::PlanApproval {
+                    if cas_plan_content.is_none()
+                        && let Ok(req) = serde_json::from_slice::<
+                            xai_grok_tools::implementations::grok_build::exit_plan_mode::ExitPlanModeExtRequest,
+                        >(&item.prompt_payload_bytes)
+                        && let Some(content) = req.plan_content
+                        && !content.trim().is_empty()
+                    {
+                        cas_plan_content = Some(content);
+                    }
+                    parked_plan_items.push(item);
                 }
             }
         }
@@ -2541,6 +2545,27 @@ impl SessionActor {
                 return;
             }
         };
+        if let Some(host) = &replay_host
+            && !parked_plan_items.is_empty()
+        {
+            let response_bytes = serde_json::to_vec(&serde_json::json!({
+                "outcome": parsed.outcome,
+                "feedback": parsed.feedback,
+            }))
+            .ok();
+            for item in &parked_plan_items {
+                crate::session::pending_interaction::settle_parked_interaction(
+                    host,
+                    &self.pending_interactions,
+                    &self.notifications.gateway,
+                    &self.session_info.id,
+                    item,
+                    format!("plan-resume-{}", uuid::Uuid::now_v7().simple()),
+                    response_bytes.as_deref(),
+                )
+                .await;
+            }
+        }
         match resume_action_for(PlanApprovalOutcome::from_response(&parsed), parsed.feedback) {
             ResumeAction::LeaveOnly => {
                 tracing::info!("[exit_plan_mode] resume: user abandoned plan");

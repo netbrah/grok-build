@@ -62,12 +62,33 @@ struct RunSource {
     args_blob: xai_grok_session_kernel::frame::Blake3Hash,
 }
 
+enum StateDocJob {
+    PutBlobs {
+        script_bytes: Vec<u8>,
+        args_bytes: Vec<u8>,
+    },
+    UpdateDoc {
+        doc_key: String,
+        bytes: Vec<u8>,
+    },
+    PersistDurable {
+        script_bytes: Vec<u8>,
+        args_bytes: Vec<u8>,
+        doc_key: String,
+        bytes: Vec<u8>,
+        reply: tokio::sync::oneshot::Sender<io::Result<()>>,
+    },
+    #[cfg(test)]
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct WorkflowRunStore {
     session_dir: Option<PathBuf>,
     persistence_tx: mpsc::UnboundedSender<PersistenceMsg>,
     step_replay_host: Option<SessionScriptReplayHost>,
     sources: Arc<parking_lot::Mutex<HashMap<String, RunSource>>>,
+    state_doc_queue: Arc<parking_lot::Mutex<Option<mpsc::UnboundedSender<StateDocJob>>>>,
 }
 
 impl WorkflowRunStore {
@@ -80,6 +101,7 @@ impl WorkflowRunStore {
             persistence_tx,
             step_replay_host: None,
             sources: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            state_doc_queue: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 
@@ -93,7 +115,77 @@ impl WorkflowRunStore {
             persistence_tx,
             step_replay_host: Some(host),
             sources: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            state_doc_queue: Arc::new(parking_lot::Mutex::new(None)),
         }
+    }
+
+    /// Enqueue a Layer 4A CAS/StateDoc write onto a single per-store FIFO worker so
+    /// `PutBlobs` always precedes `UpdateDoc` and monotonic `StateDocUpdated` revisions
+    /// never race or drop updates.
+    fn enqueue_state_doc_job(&self, mut job: StateDocJob) {
+        let Some(host) = self.replay_host() else {
+            return;
+        };
+        let mut slot = self.state_doc_queue.lock();
+        if let Some(tx) = slot.as_ref() {
+            match tx.send(job) {
+                Ok(()) => return,
+                Err(mpsc::error::SendError(returned)) => {
+                    job = returned;
+                }
+            }
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel::<StateDocJob>();
+        let _ = tx.send(job);
+        *slot = Some(tx);
+        drop(slot);
+        handle.spawn(async move {
+            while let Some(next) = rx.recv().await {
+                match next {
+                    StateDocJob::PutBlobs {
+                        script_bytes,
+                        args_bytes,
+                    } => {
+                        let _ = host.put_blob(&script_bytes).await;
+                        let _ = host.put_blob(&args_bytes).await;
+                    }
+                    StateDocJob::UpdateDoc { doc_key, bytes } => {
+                        let _ = host.update_state_doc(doc_key, &bytes).await;
+                    }
+                    StateDocJob::PersistDurable {
+                        script_bytes,
+                        args_bytes,
+                        doc_key,
+                        bytes,
+                        reply,
+                    } => {
+                        let res = async {
+                            let _ = host
+                                .put_blob(&script_bytes)
+                                .await
+                                .map_err(io::Error::other)?;
+                            let _ = host
+                                .put_blob(&args_bytes)
+                                .await
+                                .map_err(io::Error::other)?;
+                            host.update_state_doc(doc_key, &bytes)
+                                .await
+                                .map_err(io::Error::other)?;
+                            Ok(())
+                        }
+                        .await;
+                        let _ = reply.send(res);
+                    }
+                    #[cfg(test)]
+                    StateDocJob::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
     }
 
     pub(crate) fn from_restored(
@@ -182,16 +274,12 @@ impl WorkflowRunStore {
         let script_blob = *blake3::hash(script.as_bytes()).as_bytes();
         let args_blob = *blake3::hash(&args_json).as_bytes();
 
-        // Persist immutable script and args blobs into SessionStoreActor CAS when wired.
-        if let Some(host) = &self.step_replay_host
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let tx = host.persistence_tx().clone();
-            let script_bytes = script.as_bytes().to_vec();
-            let args_bytes = args_json.clone();
-            handle.spawn(async move {
-                let _ = store_actor::put_cas_blob(&tx, script_bytes).await;
-                let _ = store_actor::put_cas_blob(&tx, args_bytes).await;
+        // Persist immutable script and args blobs into SessionStoreActor CAS in strict FIFO order
+        // before any `StateDocUpdated` referencing these hashes.
+        if self.step_replay_host.is_some() {
+            self.enqueue_state_doc_job(StateDocJob::PutBlobs {
+                script_bytes: script.as_bytes().to_vec(),
+                args_bytes: args_json.clone(),
             });
         }
 
@@ -242,9 +330,9 @@ impl WorkflowRunStore {
     }
 
     fn enqueue_state_doc_update(&self, state: &WorkflowRunState, cleared: bool) {
-        let Some(host) = self.replay_host() else {
+        if self.step_replay_host.is_none() {
             return;
-        };
+        }
         let Some(doc) = self.state_doc_for(state, cleared) else {
             return;
         };
@@ -252,19 +340,15 @@ impl WorkflowRunStore {
             return;
         };
         let doc_key = workflow_state_doc_key(&state.run_id);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = host.update_state_doc(doc_key, &bytes).await;
-            });
-        }
+        self.enqueue_state_doc_job(StateDocJob::UpdateDoc { doc_key, bytes });
     }
 
     /// Durably persist script bytes, args bytes, and `StateDocUpdated { doc_key: "workflow:<run_id>" }`
     /// into `SessionStoreActor` CAS + Layer 4A journal.
     pub(crate) async fn persist_state_doc_durable(&self, state: &WorkflowRunState) -> io::Result<()> {
-        let Some(host) = self.replay_host() else {
+        if self.step_replay_host.is_none() {
             return Ok(());
-        };
+        }
         let (script_bytes, args_bytes, doc) = {
             let sources = self.sources.lock();
             let source = sources.get(&state.run_id).ok_or_else(|| {
@@ -289,19 +373,18 @@ impl WorkflowRunStore {
             };
             (script_bytes, args_bytes, doc)
         };
-        let _ = host
-            .put_blob(&script_bytes)
-            .await
-            .map_err(io::Error::other)?;
-        let _ = host
-            .put_blob(&args_bytes)
-            .await
-            .map_err(io::Error::other)?;
         let bytes = serde_json::to_vec(&doc).map_err(io::Error::other)?;
-        host.update_state_doc(workflow_state_doc_key(&state.run_id), &bytes)
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.enqueue_state_doc_job(StateDocJob::PersistDurable {
+            script_bytes,
+            args_bytes,
+            doc_key: workflow_state_doc_key(&state.run_id),
+            bytes,
+            reply: reply_tx,
+        });
+        reply_rx
             .await
-            .map_err(io::Error::other)?;
-        Ok(())
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "workflow state doc worker closed"))?
     }
 
     fn manifest_for(&self, state: &WorkflowRunState) -> Option<WorkflowRunManifest> {
@@ -733,5 +816,52 @@ mod tests {
                 .as_deref()
                 .is_some_and(|message| message.contains("predates agent-count accounting"))
         );
+    }
+
+    #[tokio::test]
+    async fn rapid_register_and_persist_updates_serialize_monotonic_state_doc_revisions_without_races()
+    {
+        use crate::session::persistence::store_actor::tests::test_store;
+
+        let (_home, handle, _chat, dir) = test_store().await;
+        let store = WorkflowRunStore::with_replay_host(Some(dir.clone()), handle.tx.clone());
+        let script = "complete(42);";
+        let args = serde_json::json!({"mode": "fast"});
+        store.register("wf_fifo", script, &args, None).unwrap();
+
+        let mut tracker = WorkflowTracker::default();
+        let mut state = tracker.start_run(
+            "wf_fifo".into(),
+            "fifo".into(),
+            "obj".into(),
+            Vec::new(),
+            Some(10),
+            None,
+        );
+        for step in 1..=10u64 {
+            state.agents_used = step;
+            store.persist(&state).unwrap();
+        }
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        store.enqueue_state_doc_job(StateDocJob::Flush(done_tx));
+        done_rx.await.unwrap();
+
+        let host = store.replay_host().unwrap();
+        let (revision, doc_bytes) = host
+            .read_state_doc("workflow:wf_fifo")
+            .await
+            .unwrap()
+            .expect("workflow state doc must be persisted");
+        assert_eq!(
+            revision, 10,
+            "all 10 rapid persist calls must commit strictly monotonically without revision collisions"
+        );
+        let doc: WorkflowStateDoc = serde_json::from_slice(&doc_bytes).unwrap();
+        assert_eq!(doc.manifest.state.agents_used, 10);
+        // Script and args blobs must already exist in CAS before StateDocUpdated landed.
+        assert_eq!(host.get_blob(doc.script_blob).await.unwrap(), script.as_bytes());
+        let restored_args: serde_json::Value =
+            serde_json::from_slice(&host.get_blob(doc.args_blob).await.unwrap()).unwrap();
+        assert_eq!(restored_args, args);
     }
 }

@@ -138,6 +138,7 @@ async fn handle_one_job(
                 server = %server_name,
                 "mcp elicit abandoned by server; dismissing HITL card"
             );
+            pending_guard.cancel("mcp elicit abandoned by server").await;
             return;
         }
     };
@@ -148,6 +149,8 @@ async fn handle_one_job(
                 Some(&bytes),
             )
             .await;
+    } else {
+        pending_guard.cancel("mcp elicit transport error").await;
     }
 
     let _ = response_tx.send(result);

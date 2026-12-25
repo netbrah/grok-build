@@ -381,6 +381,53 @@ pub(crate) async fn reemit_parked_interactions(
     Ok(parked)
 }
 
+/// Settle a previously parked Layer 4A human interaction rehydrated on reconnect and remove its
+/// entry from the live `pending` registry (broadcasting `InteractionResolved` if present).
+pub(crate) async fn settle_parked_interaction(
+    host: &SessionScriptReplayHost,
+    pending: &PendingInteractions,
+    gateway: &GatewaySender,
+    session_id: &acp::SessionId,
+    item: &ParkedHumanInteraction,
+    delivery_id: impl Into<String>,
+    payload_bytes: Option<&[u8]>,
+) {
+    let signal_key = SignalKey::new(item.interaction_id.clone());
+    let wake = WakeReason::HumanResponse {
+        interaction_id: item.interaction_id.clone(),
+    };
+    let _ = host
+        .deliver_signal(
+            item.step_id.clone(),
+            signal_key,
+            delivery_id.into(),
+            payload_bytes,
+        )
+        .await;
+    let _ = host.resume_step(item.step_id.clone(), wake).await;
+    let outcome = match payload_bytes {
+        Some(bytes) => host
+            .succeeded_outcome(bytes)
+            .await
+            .unwrap_or(StepOutcome::Succeeded { result: None }),
+        None => StepOutcome::Succeeded { result: None },
+    };
+    let _ = host.settle_or_drain(item.step_id.clone(), outcome).await;
+    let removed = {
+        let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&item.interaction_id).is_some()
+    };
+    if removed {
+        broadcast(
+            gateway,
+            session_id,
+            XaiSessionUpdate::InteractionResolved {
+                tool_call_id: item.interaction_id.clone(),
+            },
+        );
+    }
+}
+
 pub(crate) fn has_parked_plan_approval(pending: &PendingInteractions) -> bool {
     pending
         .lock()
@@ -489,6 +536,21 @@ impl PendingInteractionGuard {
                     None => StepOutcome::Succeeded { result: None },
                 };
                 let _ = host.settle_or_drain(step_id, outcome).await;
+            }
+        }
+        drop(self);
+    }
+
+    /// Commit `StepCancelRequested` (OutOfBand) + `StepSettled(Cancelled)` on intentional
+    /// cancellation (for example server-cancelled MCP elicitation or timed-out
+    /// `ask_user_question`) so future reconnects do not re-emit orphaned parked dialogs.
+    pub(crate) async fn cancel(mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        if let Some(handle) = self.durable_park.take() {
+            for target in [handle.own, handle.parent].into_iter().flatten() {
+                let (host, step_id) = target;
+                let _ = host.request_cancel(step_id.clone(), reason.clone()).await;
+                let _ = host.settle_or_drain(step_id, StepOutcome::Cancelled).await;
             }
         }
         drop(self);
@@ -970,5 +1032,118 @@ mod tests {
             }
             other => panic!("expected ExtNotification, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn settle_parked_interaction_prevents_infinite_reconnect_reemit_and_clears_registry() {
+        use crate::session::persistence::store_actor::tests::test_store;
+
+        let (_home, handle, _chat, _dir) = test_store().await;
+        let host = SessionScriptReplayHost::new(handle.tx.clone());
+        let reg = new_registry();
+        let sid = acp::SessionId::new("plan-reconnect-once");
+        let (gw_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let gw = GatewaySender::new(gw_tx);
+
+        let target = PendingInteractionTarget::root(reg.clone(), sid.clone())
+            .with_optional_replay_host(Some(host.clone()));
+        let guard = target
+            .prepare("plan-call-1", PendingKind::PlanApproval)
+            .park_and_arm(
+                gw.clone(),
+                "plan-call-1",
+                None,
+                br#"{"sessionId":"plan-reconnect-once","toolCallId":"plan-call-1","planContent":"1. Ship"}"#,
+            )
+            .await;
+        // Simulate process disconnect without calling resolve.
+        std::mem::forget(guard);
+
+        // First reconnect re-emits the parked plan approval.
+        let fresh_reg = new_registry();
+        let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
+        let gw1 = GatewaySender::new(tx1);
+        let parked = reemit_parked_interactions(&host, &fresh_reg, &sid, &gw1)
+            .await
+            .unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(
+            fresh_reg.lock().unwrap().get("plan-call-1"),
+            Some(&PendingKind::PlanApproval)
+        );
+        let _ = rx1.try_recv().unwrap(); // PendingInteraction
+
+        // Answering after reconnect settles the original step and dismisses the registry entry.
+        settle_parked_interaction(
+            &host,
+            &fresh_reg,
+            &gw1,
+            &sid,
+            &parked[0],
+            "plan-resume-1",
+            Some(br#"{"outcome":"approved"}"#),
+        )
+        .await;
+        assert!(fresh_reg.lock().unwrap().is_empty());
+        let resolved_msg = rx1.try_recv().unwrap();
+        match resolved_msg {
+            xai_acp_lib::AcpClientMessage::ExtNotification(notif) => {
+                let parsed: SessionNotification =
+                    serde_json::from_str(notif.params.get()).unwrap();
+                assert!(matches!(
+                    parsed.update,
+                    XaiSessionUpdate::InteractionResolved { tool_call_id }
+                        if tool_call_id == "plan-call-1"
+                ));
+            }
+            other => panic!("expected InteractionResolved notification, got {other:?}"),
+        }
+
+        // Second reconnect must see ZERO parked interactions.
+        let reg2 = new_registry();
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        let gw2 = GatewaySender::new(tx2);
+        let parked_after = reemit_parked_interactions(&host, &reg2, &sid, &gw2)
+            .await
+            .unwrap();
+        assert!(parked_after.is_empty());
+        assert!(reg2.lock().unwrap().is_empty());
+        assert!(rx2.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn guard_cancel_settles_both_child_and_parent_mirrors_without_ghost_reconnect() {
+        use crate::session::persistence::store_actor::tests::test_store;
+
+        let (_parent_home, parent_handle, _parent_chat, _parent_dir) = test_store().await;
+        let (_child_home, child_handle, _child_chat, _child_dir) = test_store().await;
+        let parent_host = SessionScriptReplayHost::new(parent_handle.tx.clone());
+        let child_host = SessionScriptReplayHost::new(child_handle.tx.clone());
+
+        let parent_reg = new_registry();
+        let parent_sid = acp::SessionId::new("parent-cancel");
+        let (gw_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let gw = GatewaySender::new(gw_tx);
+
+        let target = PendingInteractionTarget::for_child(
+            parent_reg.clone(),
+            parent_sid,
+            "child-elicit-1".into(),
+        )
+        .with_optional_replay_host(Some(child_host.clone()))
+        .with_optional_parent_mirror(Some(parent_host.clone()));
+
+        let guard = target
+            .prepare("elicit-call-1", PendingKind::McpElicitation)
+            .park_and_arm(gw, "elicit-call-1", None, br#"{"message":"token"}"#)
+            .await;
+        assert_eq!(child_host.parked_human_interactions().await.unwrap().len(), 1);
+        assert_eq!(parent_host.parked_human_interactions().await.unwrap().len(), 1);
+
+        guard.cancel("server cancelled elicitation").await;
+
+        assert!(child_host.parked_human_interactions().await.unwrap().is_empty());
+        assert!(parent_host.parked_human_interactions().await.unwrap().is_empty());
+        assert!(parent_reg.lock().unwrap().is_empty());
     }
 }
