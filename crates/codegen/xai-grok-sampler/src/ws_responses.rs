@@ -132,6 +132,7 @@ pub struct WsRequestEnvelope {
     pub service_tier: Option<Value>,
     pub prompt_cache_key: Option<Value>,
     pub prompt_cache_options: Option<Value>,
+    pub prompt_cache_retention: Option<Value>,
     pub text: Option<Value>,
     pub truncation: Option<Value>,
     pub max_output_tokens: Option<Value>,
@@ -168,6 +169,7 @@ impl WsRequestEnvelope {
             service_tier: None,
             prompt_cache_key: None,
             prompt_cache_options: None,
+            prompt_cache_retention: None,
             text: None,
             truncation: None,
             max_output_tokens: None,
@@ -192,6 +194,7 @@ impl WsRequestEnvelope {
                 "service_tier" => envelope.service_tier = Some(value.clone()),
                 "prompt_cache_key" => envelope.prompt_cache_key = Some(value.clone()),
                 "prompt_cache_options" => envelope.prompt_cache_options = Some(value.clone()),
+                "prompt_cache_retention" => envelope.prompt_cache_retention = Some(value.clone()),
                 "text" => envelope.text = Some(value.clone()),
                 "truncation" => envelope.truncation = Some(value.clone()),
                 "max_output_tokens" => envelope.max_output_tokens = Some(value.clone()),
@@ -232,6 +235,7 @@ impl WsRequestEnvelope {
             service_tier,
             prompt_cache_key,
             prompt_cache_options,
+            prompt_cache_retention,
             text,
             truncation,
             max_output_tokens,
@@ -262,6 +266,7 @@ impl WsRequestEnvelope {
         check_field!(service_tier);
         check_field!(prompt_cache_key);
         check_field!(prompt_cache_options);
+        check_field!(prompt_cache_retention);
         check_field!(text);
         check_field!(truncation);
         check_field!(max_output_tokens);
@@ -300,6 +305,15 @@ pub fn plan_ws_send(
     last_request: Option<&WsRequestEnvelope>,
     last_response: Option<&WsLastResponse>,
 ) -> WsSendPlan {
+    plan_ws_send_with_mode(current, last_request, last_response, false)
+}
+
+pub(crate) fn plan_ws_send_with_mode(
+    current: &WsRequestEnvelope,
+    last_request: Option<&WsRequestEnvelope>,
+    last_response: Option<&WsLastResponse>,
+    strip_reasoning_content: bool,
+) -> WsSendPlan {
     let (Some(prev_req), Some(prev_resp)) = (last_request, last_response) else {
         return WsSendPlan::Full {
             reason: NonIncrementalReason::NoPriorTurn,
@@ -329,7 +343,7 @@ pub fn plan_ws_send(
         .zip(current.input.iter())
         .enumerate()
     {
-        if !items_semantically_equal(expected, actual) {
+        if !items_semantically_equal_with_mode(expected, actual, strip_reasoning_content) {
             return WsSendPlan::Full {
                 reason: NonIncrementalReason::InputPrefixMismatch { index },
             };
@@ -348,13 +362,23 @@ pub fn plan_ws_send(
 
 /// Element-by-element semantic equality for prior input + emitted items vs
 /// current input items. Ignores ONLY volatile transport-owned metadata (`id`,
-/// `status`, empty `annotations`, `logprobs`, `parsed`, and empty `reasoning.content`)
-/// while strictly verifying item type, role, text, tool name, arguments, and call IDs.
+/// `status`, empty `annotations`, `logprobs`, `parsed`, explicit `null` optional
+/// metadata fields, and empty or strict-projected `reasoning.content`) while
+/// strictly verifying item type, role, text, tool name, arguments, and call IDs.
 pub fn items_semantically_equal(expected: &Value, actual: &Value) -> bool {
-    normalize_item_for_comparison(expected) == normalize_item_for_comparison(actual)
+    items_semantically_equal_with_mode(expected, actual, false)
 }
 
-fn normalize_item_for_comparison(item: &Value) -> Value {
+pub(crate) fn items_semantically_equal_with_mode(
+    expected: &Value,
+    actual: &Value,
+    strip_reasoning_content: bool,
+) -> bool {
+    normalize_item_for_comparison(expected, strip_reasoning_content)
+        == normalize_item_for_comparison(actual, strip_reasoning_content)
+}
+
+fn normalize_item_for_comparison(item: &Value, strip_reasoning_content: bool) -> Value {
     let Some(obj) = item.as_object() else {
         return item.clone();
     };
@@ -374,15 +398,26 @@ fn normalize_item_for_comparison(item: &Value) -> Value {
         match key.as_str() {
             // Volatile transport-owned metadata ignored across emitted -> replayed items.
             "id" | "status" => continue,
+            "phase" if item_type == "message" && value.is_null() => continue,
             "content" if item_type == "message" => {
                 out.insert(key.clone(), normalize_message_content(value));
             }
             "content" if item_type == "reasoning" => {
-                // `strict_responses_input` strips empty reasoning `content: []`.
+                // `project_strict_responses_input` strips `reasoning.content` on strict
+                // targets; on lenient targets only empty/null `content` is normalized away.
+                if strip_reasoning_content {
+                    continue;
+                }
                 let is_empty_array = value.as_array().is_some_and(Vec::is_empty);
                 if !is_empty_array && !value.is_null() {
                     out.insert(key.clone(), value.clone());
                 }
+            }
+            "encrypted_content" if item_type == "reasoning" && value.is_null() => continue,
+            "namespace" | "caller" | "async"
+                if matches!(item_type, "function_call" | "custom_tool_call") && value.is_null() =>
+            {
+                continue;
             }
             _ => {
                 out.insert(key.clone(), value.clone());
@@ -500,9 +535,9 @@ impl IdleSocketHolder {
             let sleep = tokio::time::sleep_until(idle_deadline);
             tokio::pin!(sleep);
             let mut ping_interval = if awaiting_tool_output {
-                let mut iv = tokio::time::interval(Duration::from_millis(ping_ms));
+                let period = Duration::from_millis(ping_ms);
+                let mut iv = tokio::time::interval_at(Instant::now() + period, period);
                 iv.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                iv.tick().await; // consume immediate tick
                 Some(iv)
             } else {
                 None
@@ -570,7 +605,6 @@ impl IdleSocketHolder {
 
 struct WsSessionState {
     key: Option<WsConnectionKey>,
-    fallback_state: WsFallbackState,
     last_request: Option<WsRequestEnvelope>,
     last_response: Option<WsLastResponse>,
     cached_socket: Option<IdleSocketHolder>,
@@ -582,7 +616,6 @@ impl Default for WsSessionState {
     fn default() -> Self {
         Self {
             key: None,
-            fallback_state: WsFallbackState::Active,
             last_request: None,
             last_response: None,
             cached_socket: None,
@@ -592,13 +625,29 @@ impl Default for WsSessionState {
     }
 }
 
+/// Shared session-scoped fallback latch so concurrent requests on one
+/// `SamplerActor` never lose a `DisabledForSession` transition.
+pub(crate) type SharedWsFallback = Arc<std::sync::Mutex<WsFallbackState>>;
+
 /// Ephemeral session-scoped WebSocket v2 state hosted exclusively in memory on
 /// `ActorState`. Never serialized or persisted in `SessionJournal` v2.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WsResponsesSession {
     inner: Arc<Mutex<WsSessionState>>,
+    fallback: SharedWsFallback,
     #[cfg(test)]
     allow_test_loopback: bool,
+}
+
+impl Default for WsResponsesSession {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(WsSessionState::default())),
+            fallback: Self::new_shared_fallback(),
+            #[cfg(test)]
+            allow_test_loopback: false,
+        }
+    }
 }
 
 impl std::fmt::Debug for WsResponsesSession {
@@ -613,27 +662,65 @@ impl WsResponsesSession {
         Self::default()
     }
 
+    pub(crate) fn new_shared_fallback() -> SharedWsFallback {
+        Arc::new(std::sync::Mutex::new(WsFallbackState::Active))
+    }
+
+    pub(crate) fn with_shared_fallback(fallback: SharedWsFallback) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(WsSessionState::default())),
+            fallback,
+            #[cfg(test)]
+            allow_test_loopback: false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_loopback_test() -> Self {
         Self {
             inner: Arc::new(Mutex::new(WsSessionState::default())),
+            fallback: Self::new_shared_fallback(),
+            allow_test_loopback: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_loopback_test_with_fallback(fallback: SharedWsFallback) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(WsSessionState::default())),
+            fallback,
             allow_test_loopback: true,
         }
     }
 
     pub async fn fallback_state(&self) -> WsFallbackState {
-        self.inner.lock().await.fallback_state.clone()
+        self.fallback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub async fn is_active(&self) -> bool {
-        matches!(self.inner.lock().await.fallback_state, WsFallbackState::Active)
+        matches!(
+            *self
+                .fallback
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            WsFallbackState::Active
+        )
     }
 
     pub async fn disable_for_session(&self, reason: impl Into<String>) {
+        {
+            let mut fb = self
+                .fallback
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *fb = WsFallbackState::DisabledForSession {
+                reason: reason.into(),
+            };
+        }
         let mut state = self.inner.lock().await;
-        state.fallback_state = WsFallbackState::DisabledForSession {
-            reason: reason.into(),
-        };
         state.cached_socket = None;
         state.last_request = None;
         state.last_response = None;
@@ -666,17 +753,26 @@ impl WsResponsesSession {
     }
 
     async fn record_transport_failure(&self, max_failures: u32, reason: &str) {
-        let mut state = self.inner.lock().await;
-        state.cached_socket = None;
-        state.last_request = None;
-        state.last_response = None;
-        state.transport_failures = state.transport_failures.saturating_add(1);
-        if state.transport_failures >= max_failures {
-            state.fallback_state = WsFallbackState::DisabledForSession {
-                reason: format!(
+        let disable_reason = {
+            let mut state = self.inner.lock().await;
+            state.cached_socket = None;
+            state.last_request = None;
+            state.last_response = None;
+            state.transport_failures = state.transport_failures.saturating_add(1);
+            (state.transport_failures >= max_failures).then(|| {
+                format!(
                     "transport_failures_exceeded({}/{}): {reason}",
                     state.transport_failures, max_failures
-                ),
+                )
+            })
+        };
+        if let Some(disable_reason) = disable_reason {
+            let mut fb = self
+                .fallback
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *fb = WsFallbackState::DisabledForSession {
+                reason: disable_reason,
             };
         }
     }
@@ -706,10 +802,21 @@ impl WsResponsesSession {
                 state.cached_socket.take()
             }
         };
-        match holder {
+        let checked_out = match holder {
             Some(holder) => holder.checkout().await,
             None => None,
+        };
+        if checked_out.is_none() {
+            // Continuation state is strictly connection-scoped: if the parked
+            // socket closed while idle or never existed, drop stale prior-turn
+            // response IDs so the fresh connection starts with `ws_full`.
+            let mut state = self.inner.lock().await;
+            if state.key.as_ref() == Some(key) && state.cached_socket.is_none() {
+                state.last_request = None;
+                state.last_response = None;
+            }
         }
+        checked_out
     }
 
     async fn commit_completed_turn(
@@ -720,6 +827,9 @@ impl WsResponsesSession {
         ws: WsStream,
         cfg: &ResponsesWsConfig,
     ) {
+        if !self.is_active().await {
+            return;
+        }
         let awaiting_tool_output = response.emitted_items.iter().any(|item| {
             matches!(
                 item.get("type").and_then(Value::as_str),
@@ -728,7 +838,7 @@ impl WsResponsesSession {
         });
         let holder = IdleSocketHolder::park(ws, awaiting_tool_output, cfg);
         let mut state = self.inner.lock().await;
-        if matches!(state.fallback_state, WsFallbackState::Active) {
+        if self.is_active().await {
             state.key = Some(key);
             state.last_request = Some(envelope);
             state.last_response = Some(response);
@@ -821,6 +931,7 @@ pub(crate) fn sanitize_ws_handshake_headers(
                             | "x-openai-internal-codex-responses-lite"
                             | "x-openai-subagent"
                             | "copilot-integration-id"
+                            | "anthropic-beta"
                     )
             })
             .cloned()
@@ -883,11 +994,28 @@ pub(crate) fn compute_ws_header_digests(
 
 enum ConnectOutcome {
     Connected(Box<WsStream>),
+    Cancelled,
     Http426,
     Http401(String),
     Http400InputFile(String),
     TransportError(String),
     TimedOut,
+}
+
+fn is_reserved_ws_handshake_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "connection"
+            | "upgrade"
+            | "sec-websocket-key"
+            | "sec-websocket-version"
+            | "sec-websocket-extensions"
+            | "content-length"
+            | "content-type"
+            | "content-encoding"
+            | "accept"
+    )
 }
 
 async fn connect_ws_socket(
@@ -901,6 +1029,9 @@ async fn connect_ws_socket(
         Err(e) => return ConnectOutcome::TransportError(format!("invalid ws request: {e}")),
     };
     for (name, value) in headers {
+        if is_reserved_ws_handshake_header(name.as_str()) {
+            continue;
+        }
         if let (Ok(hname), Ok(hval)) = (
             tokio_tungstenite::tungstenite::http::header::HeaderName::from_bytes(
                 name.as_str().as_bytes(),
@@ -921,7 +1052,7 @@ async fn connect_ws_socket(
     let timed = tokio::select! {
         biased;
         _ = cancel_token.cancelled() => {
-            return ConnectOutcome::TransportError("cancelled during websocket connect".to_owned());
+            return ConnectOutcome::Cancelled;
         }
         res = tokio::time::timeout(timeout, connect_fut) => res,
     };
@@ -960,11 +1091,13 @@ struct ParsedWsError {
 fn parse_ws_error_payload(raw: &Value) -> Option<ParsedWsError> {
     let event_type = raw.get("type").and_then(Value::as_str).unwrap_or("");
     let err_obj = if event_type == "error" {
-        raw.get("error").unwrap_or(raw)
+        raw.get("error").filter(|v| !v.is_null()).unwrap_or(raw)
     } else if event_type == "response.failed" {
         raw.get("response")
             .and_then(|r| r.get("error"))
-            .or_else(|| raw.get("error"))?
+            .filter(|v| !v.is_null())
+            .or_else(|| raw.get("error").filter(|v| !v.is_null()))
+            .unwrap_or(raw)
     } else {
         return None;
     };
@@ -1137,6 +1270,9 @@ impl SamplingClient {
             Some(existing) => existing,
             None => match connect_ws_socket(&ws_url, &ws_headers, timeout, cancel_token).await {
                 ConnectOutcome::Connected(ws) => *ws,
+                ConnectOutcome::Cancelled => {
+                    return Ok(PrewarmWsOutcome::Skipped { reason: "cancelled" });
+                }
                 ConnectOutcome::Http426 => {
                     session
                         .disable_for_session("http_426_upgrade_required")
@@ -1188,6 +1324,7 @@ impl SamplingClient {
             Some(false),
         );
         let payload = serde_json::to_string(&frame).map_err(SamplingError::Serialization)?;
+        self.check_ws_input_bytes(payload.len())?;
         if let Err(err) = ws.send(Message::Text(Utf8Bytes::from(payload))).await {
             session
                 .record_transport_failure(cfg.max_transport_failures, &err.to_string())
@@ -1271,6 +1408,12 @@ impl SamplingClient {
                             reason: err.message,
                         });
                     }
+                    if raw.get("type").and_then(Value::as_str) == Some("response.incomplete") {
+                        let _ = ws.close(None).await;
+                        return Ok(PrewarmWsOutcome::FallbackToHttp {
+                            reason: "prewarm_incomplete".to_owned(),
+                        });
+                    }
                 }
                 Some(Ok(Message::Close(frame))) => {
                     if is_ws_close_1009(&frame) {
@@ -1331,6 +1474,12 @@ impl SamplingClient {
         if prior_warmup > 0 && budget.ws_creates_used == 0 {
             budget.ws_creates_used = budget.ws_creates_used.saturating_add(prior_warmup);
         }
+        if budget.remaining() == 0 {
+            return Err(SamplingError::EventStreamError(format!(
+                "websocket create budget exhausted ({}/{})",
+                budget.ws_creates_used, budget.max_ws_creates
+            )));
+        }
 
         let headers_view = prepared.grok_headers();
         let (framed_body, mut attempt) = self.prepare_responses_attempt(
@@ -1377,6 +1526,9 @@ impl SamplingClient {
                 .await
                 {
                     ConnectOutcome::Connected(ws) => *ws,
+                    ConnectOutcome::Cancelled => {
+                        return Err(SamplingError::EventStreamError("cancelled".to_owned()));
+                    }
                     ConnectOutcome::Http426 => {
                         session
                             .disable_for_session("http_426_upgrade_required")
@@ -1410,10 +1562,11 @@ impl SamplingClient {
 
         let mut plan = {
             let state = session.inner.lock().await;
-            plan_ws_send(
+            plan_ws_send_with_mode(
                 &envelope,
                 state.last_request.as_ref(),
                 state.last_response.as_ref(),
+                self.strict_responses_input(),
             )
         };
 
@@ -1427,7 +1580,9 @@ impl SamplingClient {
 
         let send_frame = |plan: &WsSendPlan| -> Result<String> {
             let frame = build_ws_create_frame(&framed_body, plan, None);
-            serde_json::to_string(&frame).map_err(SamplingError::Serialization)
+            let serialized = serde_json::to_string(&frame).map_err(SamplingError::Serialization)?;
+            self.check_ws_input_bytes(serialized.len())?;
+            Ok(serialized)
         };
 
         let first_payload = send_frame(&plan)?;
@@ -1458,6 +1613,7 @@ impl SamplingClient {
             tokio::time::interval(Duration::from_millis(cfg.ping_interval_ms.max(1)));
         ping_iv.set_missed_tick_behavior(MissedTickBehavior::Delay);
         ping_iv.tick().await;
+        let mut idle_deadline = Instant::now() + idle_timeout;
 
         loop {
             let next_msg = tokio::select! {
@@ -1466,7 +1622,7 @@ impl SamplingClient {
                     let _ = ws.close(None).await;
                     return Err(SamplingError::EventStreamError("cancelled".to_owned()));
                 }
-                _ = tokio::time::sleep(idle_timeout) => {
+                _ = tokio::time::sleep_until(idle_deadline) => {
                     let _ = ws.close(None).await;
                     return Err(SamplingError::EventStreamError("websocket idle timeout".to_owned()));
                 }
@@ -1499,6 +1655,7 @@ impl SamplingClient {
                 }
                 Some(Ok(Message::Pong(_))) => {}
                 Some(Ok(Message::Text(text))) => {
+                    idle_deadline = Instant::now() + idle_timeout;
                     let raw: Value = match serde_json::from_str(text.as_str()) {
                         Ok(v) => v,
                         Err(err) => {
@@ -1562,6 +1719,11 @@ impl SamplingClient {
                                 .await
                                 {
                                     ConnectOutcome::Connected(fresh) => *fresh,
+                                    ConnectOutcome::Cancelled => {
+                                        return Err(SamplingError::EventStreamError(
+                                            "cancelled".to_owned(),
+                                        ));
+                                    }
                                     ConnectOutcome::Http426 => {
                                         session
                                             .disable_for_session("http_426_upgrade_required")
@@ -1656,9 +1818,19 @@ impl SamplingClient {
                         let _ = ws.close(None).await;
                         return Err(decoded.expect_err("checked is_ok"));
                     }
+                    if event_type == "response.incomplete" {
+                        let _ = ws.close(None).await;
+                        buffered_items.push(decoded);
+                        let finished_stream = futures_util::stream::iter(buffered_items).boxed();
+                        return Ok(WsTurnDispatch::Streamed {
+                            stream: finished_stream,
+                            doom_loop,
+                        });
+                    }
                     let is_err = decoded.is_err();
+                    let is_heartbeat = matches!(decoded, Ok(ResponsesStreamItem::Heartbeat));
                     buffered_items.push(decoded);
-                    if is_err || !is_pre_output_preamble_event(event_type) {
+                    if is_err || (!is_heartbeat && !is_pre_output_preamble_event(event_type)) {
                         break;
                     }
                 }
@@ -1803,7 +1975,8 @@ impl SamplingClient {
                             yield decoded;
                             return;
                         }
-                        let is_terminal = matches!(event_type, "response.incomplete");
+                        let is_terminal =
+                            matches!(event_type, "response.incomplete" | "response.failed");
                         let is_err = decoded.is_err();
                         yield decoded;
                         if is_err || is_terminal {
@@ -1930,6 +2103,7 @@ mod tests {
             "service_tier": "default",
             "prompt_cache_key": "cache-k1",
             "prompt_cache_options": {"retention": "in_memory"},
+            "prompt_cache_retention": "in_memory",
             "text": {"verbosity": "low"},
             "truncation": "disabled",
             "max_output_tokens": 2048,
@@ -2203,6 +2377,7 @@ mod tests {
                 "prompt_cache_options",
                 serde_json::json!({"retention": "24h"}),
             ),
+            ("prompt_cache_retention", serde_json::json!("24h")),
             ("text", serde_json::json!({"verbosity": "high"})),
             ("truncation", serde_json::json!("auto")),
             ("max_output_tokens", serde_json::json!(4096)),
@@ -3556,5 +3731,795 @@ mod tests {
 
         server.await.expect("server join");
         assert_eq!(conns.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn preamble_idle_timeout_fires_even_when_keepalive_pings_tick_faster() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let pings_received = Arc::new(AtomicUsize::new(0));
+        let pings_srv = Arc::clone(&pings_received);
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(socket).await.expect("ws");
+            // Read the create frame, then stay silent (only replying Pong to Pings)
+            // until the client closes on idle timeout.
+            if let Some(Ok(Message::Text(_))) = ws.next().await {
+                while let Some(msg) = ws.next().await {
+                    match msg {
+                        Ok(Message::Ping(p)) => {
+                            pings_srv.fetch_add(1, Ordering::SeqCst);
+                            let _ = ws.send(Message::Pong(p)).await;
+                        }
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                ping_interval_ms: 25,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+        let mut budget = WsTurnBudget::new(2);
+        let mut d_anchor = None;
+        let output_observed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.conversation_stream_responses_with_ws(
+                conv_request("gpt-5.4", vec![ConversationItem::user("hang")]),
+                &mut d_anchor,
+                Some(&session),
+                Some(&mut budget),
+                output_observed,
+                cancel,
+                Duration::from_millis(90),
+            ),
+        )
+        .await
+        .expect("idle timeout must not hang despite faster ping_interval_ms");
+
+        let err = match res {
+            Ok(_) => panic!("expected websocket idle timeout error"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("websocket idle timeout"),
+            "unexpected error: {err}"
+        );
+        server.await.expect("server join");
+        assert!(
+            pings_received.load(Ordering::SeqCst) >= 1,
+            "expected at least one keepalive ping before idle timeout fired"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_ws_connect_never_triggers_http_fallback_or_transport_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let conns_srv = Arc::clone(&connections);
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let accepted_srv = Arc::clone(&accepted);
+
+        let server = tokio::spawn(async move {
+            // Accept TCP connection and stall handshake so cancel_token fires mid-connect.
+            let (_stream, _) = listener.accept().await.expect("accept");
+            conns_srv.fetch_add(1, Ordering::SeqCst);
+            accepted_srv.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                turn_connect_wait_ms: 5_000,
+                connect_timeout_ms: 5_000,
+                max_transport_failures: 1,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+        let mut budget = WsTurnBudget::new(2);
+        let mut d_anchor = None;
+        let output_observed = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+
+        tokio::spawn(async move {
+            accepted.notified().await;
+            cancel_trigger.cancel();
+        });
+
+        let res = client
+            .conversation_stream_responses_with_ws(
+                conv_request("gpt-5.4", vec![ConversationItem::user("cancel me")]),
+                &mut d_anchor,
+                Some(&session),
+                Some(&mut budget),
+                output_observed,
+                cancel,
+                Duration::from_secs(5),
+            )
+            .await;
+
+        let err = match res {
+            Ok(_) => panic!("cancelled connect must return error, not fall back to HTTP"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("cancelled"),
+            "expected cancelled error, got: {err}"
+        );
+        assert!(
+            session.is_active().await,
+            "cancellation must NOT increment transport_failures or disable WS for session"
+        );
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "must NOT open a second connection for HTTP POST fallback after cancellation"
+        );
+        server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn idle_closed_socket_clears_continuation_so_next_turn_sends_full_on_fresh_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let frames_received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let frames_srv = Arc::clone(&frames_received);
+        let pings_while_idle = Arc::new(AtomicUsize::new(0));
+        let pings_srv = Arc::clone(&pings_while_idle);
+        let closed_first = Arc::new(tokio::sync::Notify::new());
+        let closed_first_srv = Arc::clone(&closed_first);
+
+        let server = tokio::spawn(async move {
+            // Connection 1: Turn 1 (ordinary assistant message, no tool calls).
+            let (s1, _) = listener.accept().await.expect("accept 1");
+            let mut ws1 = tokio_tungstenite::accept_async(s1).await.expect("ws1");
+            if let Some(Ok(Message::Text(txt))) = ws1.next().await {
+                let frame: Value = serde_json::from_str(txt.as_str()).expect("json 1");
+                frames_srv.lock().await.push(frame);
+                ws1.send(Message::Text(Utf8Bytes::from(completed_event_json(
+                    "resp_idle_1",
+                    "reply-1",
+                ))))
+                .await
+                .expect("send 1");
+            }
+            // Wait for IdleSocketHolder to close after idle_close_ms without sending Pings.
+            while let Some(msg) = ws1.next().await {
+                match msg {
+                    Ok(Message::Ping(_)) => {
+                        pings_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+            closed_first_srv.notify_one();
+
+            // Connection 2: Turn 2 after idle close must open a fresh socket and send ws_full.
+            let (s2, _) = listener.accept().await.expect("accept 2");
+            let mut ws2 = tokio_tungstenite::accept_async(s2).await.expect("ws2");
+            if let Some(Ok(Message::Text(txt))) = ws2.next().await {
+                let frame: Value = serde_json::from_str(txt.as_str()).expect("json 2");
+                frames_srv.lock().await.push(frame);
+                ws2.send(Message::Text(Utf8Bytes::from(completed_event_json(
+                    "resp_idle_2",
+                    "reply-2",
+                ))))
+                .await
+                .expect("send 2");
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                idle_close_ms: 50,
+                ping_interval_ms: 15,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+
+        let mut b1 = WsTurnBudget::new(2);
+        let (t1, _) = collect_stream_text_and_error(
+            &client,
+            conv_request("gpt-5.4", vec![ConversationItem::user("turn 1")]),
+            &session,
+            &mut b1,
+        )
+        .await
+        .expect("turn 1");
+        assert_eq!(t1, "reply-1");
+
+        // Wait until IdleSocketHolder closes connection 1 after idle_close_ms.
+        tokio::time::timeout(Duration::from_secs(2), closed_first.notified())
+            .await
+            .expect("idle socket must close after idle_close_ms");
+        assert_eq!(
+            pings_while_idle.load(Ordering::SeqCst),
+            0,
+            "ordinary idle (not awaiting tool output) must send zero pings"
+        );
+
+        let mut b2 = WsTurnBudget::new(2);
+        let (t2, _) = collect_stream_text_and_error(
+            &client,
+            conv_request(
+                "gpt-5.4",
+                vec![
+                    ConversationItem::user("turn 1"),
+                    ConversationItem::assistant("reply-1"),
+                    ConversationItem::user("turn 2"),
+                ],
+            ),
+            &session,
+            &mut b2,
+        )
+        .await
+        .expect("turn 2");
+        assert_eq!(t2, "reply-2");
+
+        server.await.expect("server join");
+        let frames = frames_received.lock().await;
+        assert_eq!(frames.len(), 2);
+        assert!(
+            frames[1].get("previous_response_id").is_none(),
+            "Turn 2 over a fresh connection after idle close must send ws_full, got: {}",
+            frames[1]
+        );
+        assert_eq!(
+            frames[1]
+                .get("input")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_wait_idle_socket_sends_pings_and_closes_at_tool_wait_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let pings_seen = Arc::new(AtomicUsize::new(0));
+        let pings_srv = Arc::clone(&pings_seen);
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(socket).await.expect("ws");
+            if let Some(Ok(Message::Text(_))) = ws.next().await {
+                // Emit a response.completed carrying a `function_call` item so
+                // `commit_completed_turn` parks with `awaiting_tool_output = true`.
+                let completed = serde_json::json!({
+                    "type": "response.completed",
+                    "sequence_number": 1,
+                    "response": {
+                        "id": "resp_tool_1",
+                        "object": "response",
+                        "created_at": 1_700_000_000,
+                        "status": "completed",
+                        "model": "gpt-5.4",
+                        "output": [{
+                            "type": "function_call",
+                            "id": "fc_1",
+                            "call_id": "call_1",
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"a.rs\"}",
+                            "status": "completed"
+                        }]
+                    }
+                })
+                .to_string();
+                ws.send(Message::Text(Utf8Bytes::from(completed)))
+                    .await
+                    .expect("send completed");
+            }
+            while let Some(msg) = ws.next().await {
+                match msg {
+                    Ok(Message::Ping(p)) => {
+                        pings_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = ws.send(Message::Pong(p)).await;
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                idle_close_ms: 20,
+                tool_wait_idle_close_ms: 110,
+                ping_interval_ms: 25,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+        let mut budget = WsTurnBudget::new(2);
+        let mut d_anchor = None;
+        let output_observed = Arc::new(AtomicBool::new(false));
+        let (mut raw, _meta, _doom) = client
+            .conversation_stream_responses_with_ws(
+                conv_request("gpt-5.4", vec![ConversationItem::user("run tool")]),
+                &mut d_anchor,
+                Some(&session),
+                Some(&mut budget),
+                output_observed,
+                CancellationToken::new(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("turn 1 stream");
+        while raw.next().await.is_some() {}
+
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("tool-wait socket must close at tool_wait_idle_close_ms")
+            .expect("server join");
+        assert!(
+            pings_seen.load(Ordering::SeqCst) >= 2,
+            "expected keepalive pings while awaiting tool output, got {}",
+            pings_seen.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn multiturn_strict_reasoning_and_function_call_replay_sends_incremental_delta() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let frames_received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let frames_srv = Arc::clone(&frames_received);
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(socket).await.expect("ws");
+
+            // Turn 1: emit reasoning (with non-empty content + summary + encrypted_content),
+            // function_call (with explicit null namespace/caller), and assistant message
+            // (with explicit null phase).
+            if let Some(Ok(Message::Text(txt))) = ws.next().await {
+                frames_srv
+                    .lock()
+                    .await
+                    .push(serde_json::from_str(txt.as_str()).expect("json 1"));
+                let completed = serde_json::json!({
+                    "type": "response.completed",
+                    "sequence_number": 1,
+                    "response": {
+                        "id": "resp_reason_1",
+                        "object": "response",
+                        "created_at": 1_700_000_000,
+                        "status": "completed",
+                        "model": "gpt-5.4",
+                        "output": [
+                            {
+                                "type": "reasoning",
+                                "id": "rs_srv_1",
+                                "status": "completed",
+                                "summary": [{"type": "summary_text", "text": "plan"}],
+                                "content": [{"type": "reasoning_text", "text": "internal thought"}],
+                                "encrypted_content": "gAAA_opaque_cipher"
+                            },
+                            {
+                                "type": "message",
+                                "id": "msg_srv_1",
+                                "status": "completed",
+                                "role": "assistant",
+                                "phase": null,
+                                "content": [{"type": "output_text", "text": "checking", "annotations": []}]
+                            },
+                            {
+                                "type": "function_call",
+                                "id": "fc_srv_1",
+                                "status": "completed",
+                                "call_id": "call_abc",
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"src/lib.rs\"}",
+                                "namespace": null,
+                                "caller": null
+                            }
+                        ]
+                    }
+                })
+                .to_string();
+                ws.send(Message::Text(Utf8Bytes::from(completed)))
+                    .await
+                    .expect("send 1");
+            }
+
+            // Turn 2: must chain incrementally off resp_reason_1 with ONLY function_call_output.
+            if let Some(Ok(Message::Text(txt))) = ws.next().await {
+                frames_srv
+                    .lock()
+                    .await
+                    .push(serde_json::from_str(txt.as_str()).expect("json 2"));
+                ws.send(Message::Text(Utf8Bytes::from(completed_event_json(
+                    "resp_reason_2",
+                    "done",
+                ))))
+                .await
+                .expect("send 2");
+            }
+        });
+
+        let cfg = SamplerConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("sk-test".to_owned()),
+            model: "gpt-5.4".to_owned(),
+            api_backend: ApiBackend::Responses,
+            auth_scheme: AuthScheme::Bearer,
+            strict_responses_input: true,
+            ws_config: ResponsesWsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            context_window: 128_000,
+            ..Default::default()
+        };
+        let client = SamplingClient::new(cfg).expect("client");
+        let session = WsResponsesSession::for_loopback_test();
+
+        let mut b1 = WsTurnBudget::new(2);
+        let mut d_anchor = None;
+        let turn1_req = conv_request("gpt-5.4", vec![ConversationItem::user("inspect lib")]);
+        let affinity = client.replay_affinity(&turn1_req);
+        let (raw1, meta1, doom1) = client
+            .conversation_stream_responses_with_ws(
+                turn1_req,
+                &mut d_anchor,
+                Some(&session),
+                Some(&mut b1),
+                Arc::new(AtomicBool::new(false)),
+                CancellationToken::new(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("turn 1");
+        let l2 = stream_responses_tracked(
+            raw1,
+            meta1,
+            RequestId::from("ws-strict-turn1"),
+            Duration::from_secs(5),
+            doom1,
+            Arc::new(AtomicBool::new(false)),
+            crate::doom_loop_recovery::FailedResponseCapture::default(),
+        );
+        tokio::pin!(l2);
+        let mut turn1_items = Vec::new();
+        while let Some(ev) = l2.next().await {
+            if let crate::events::SamplingEvent::Completed { mut response, .. } = ev {
+                xai_grok_sampling_types::HistoryProjector::stamp(
+                    &mut response.items,
+                    &affinity,
+                    0,
+                    &xai_grok_sampling_types::ReplayOverlay::default(),
+                );
+                turn1_items = response.items;
+            }
+        }
+        assert!(
+            !turn1_items.is_empty(),
+            "Turn 1 must yield decoded reasoning + assistant + tool_call items"
+        );
+
+        let mut turn2_items = vec![ConversationItem::user("inspect lib")];
+        turn2_items.extend(turn1_items);
+        turn2_items.push(ConversationItem::tool_result("call_abc", "pub fn ok() {}"));
+        let turn2_req = conv_request("gpt-5.4", turn2_items);
+
+        let mut b2 = WsTurnBudget::new(2);
+        let (t2, _) = collect_stream_text_and_error(&client, turn2_req, &session, &mut b2)
+            .await
+            .expect("turn 2");
+        assert_eq!(t2, "done");
+
+        server.await.expect("server join");
+        let frames = frames_received.lock().await;
+        assert_eq!(frames.len(), 2);
+        assert_eq!(
+            frames[1].get("previous_response_id").and_then(Value::as_str),
+            Some("resp_reason_1"),
+            "Turn 2 must send incremental delta after strict reasoning + function_call replay, got: {}",
+            frames[1]
+        );
+        let suffix = frames[1]
+            .get("input")
+            .and_then(Value::as_array)
+            .expect("suffix array");
+        assert_eq!(suffix.len(), 1);
+        assert_eq!(
+            suffix[0].get("type").and_then(Value::as_str),
+            Some("function_call_output")
+        );
+        assert_eq!(
+            suffix[0].get("call_id").and_then(Value::as_str),
+            Some("call_abc")
+        );
+    }
+
+    #[tokio::test]
+    async fn preamble_response_incomplete_and_errorless_response_failed_terminate_promptly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            // Conn 1: response.incomplete as first event (no prior delta), keeping socket open.
+            let (s1, _) = listener.accept().await.expect("accept 1");
+            let mut ws1 = tokio_tungstenite::accept_async(s1).await.expect("ws1");
+            if let Some(Ok(Message::Text(_))) = ws1.next().await {
+                let incomplete = serde_json::json!({
+                    "type": "response.incomplete",
+                    "sequence_number": 1,
+                    "response": {
+                        "id": "resp_inc_1",
+                        "object": "response",
+                        "created_at": 1_700_000_000,
+                        "status": "incomplete",
+                        "model": "gpt-5.4",
+                        "incomplete_details": {"reason": "max_output_tokens"},
+                        "output": []
+                    }
+                })
+                .to_string();
+                ws1.send(Message::Text(Utf8Bytes::from(incomplete)))
+                    .await
+                    .expect("send incomplete");
+                // Keep socket open briefly to verify client closes rather than hanging.
+                let _ = tokio::time::timeout(Duration::from_millis(500), ws1.next()).await;
+            }
+
+            // Conn 2: response.failed with null error object.
+            let (s2, _) = listener.accept().await.expect("accept 2");
+            let mut ws2 = tokio_tungstenite::accept_async(s2).await.expect("ws2");
+            if let Some(Ok(Message::Text(_))) = ws2.next().await {
+                let failed = serde_json::json!({
+                    "type": "response.failed",
+                    "sequence_number": 1,
+                    "response": {
+                        "id": "resp_fail_1",
+                        "status": "failed",
+                        "error": null
+                    }
+                })
+                .to_string();
+                ws2.send(Message::Text(Utf8Bytes::from(failed)))
+                    .await
+                    .expect("send failed");
+            }
+        });
+
+        let client = make_loopback_client(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            ResponsesWsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            Default::default(),
+            "gpt-5.4",
+        );
+        let session = WsResponsesSession::for_loopback_test();
+
+        let mut b1 = WsTurnBudget::new(2);
+        let mut d_anchor = None;
+        let (raw1, _, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.conversation_stream_responses_with_ws(
+                conv_request("gpt-5.4", vec![ConversationItem::user("incomplete")]),
+                &mut d_anchor,
+                Some(&session),
+                Some(&mut b1),
+                Arc::new(AtomicBool::new(false)),
+                CancellationToken::new(),
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("incomplete must not hang")
+        .expect("incomplete stream");
+        let items: Vec<_> = tokio::time::timeout(Duration::from_secs(2), raw1.collect())
+            .await
+            .expect("incomplete stream must terminate without hanging");
+        assert_eq!(items.len(), 1);
+        assert!(session.last_response_id().await.is_none());
+
+        let mut b2 = WsTurnBudget::new(2);
+        let res2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.conversation_stream_responses_with_ws(
+                conv_request("gpt-5.4", vec![ConversationItem::user("failed")]),
+                &mut d_anchor,
+                Some(&session),
+                Some(&mut b2),
+                Arc::new(AtomicBool::new(false)),
+                CancellationToken::new(),
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("errorless response.failed must not hang");
+        assert!(res2.is_err(), "response.failed with null error must fail cleanly");
+
+        server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn openai_proxy_ws_headers_preserve_codex_child_and_direct_openai_strips_them() {
+        let proxy_url = xai_grok_shell_base::env::PROD_CLI_CHAT_PROXY_BASE_URL;
+        let child = crate::config::CodexChild {
+            parent_thread_id: "parent-thread-1".to_owned(),
+            window_id: "window-1".to_owned(),
+        };
+        let mut wire = WireCapabilities::default();
+        wire.multi_agent.supports_subagent_headers = true;
+
+        let proxy_route = ProviderConfig::resolve(
+            &ProviderSelection::default(),
+            proxy_url,
+            Some(ModelFamily::Codex),
+            AuthMethod::SessionToken,
+            AuthScheme::Bearer,
+        );
+        let proxy_client = SamplingClient::new(SamplerConfig {
+            base_url: proxy_url.to_owned(),
+            api_key: Some("sess-tok".to_owned()),
+            model: "gpt-5.4".to_owned(),
+            api_backend: ApiBackend::Responses,
+            auth_scheme: AuthScheme::Bearer,
+            codex_child: Some(child.clone()),
+            route: Some(Arc::new(ModelBinding {
+                provider: proxy_route,
+                helper_scope: None,
+                wire_capabilities: wire.clone(),
+                model_family: Some(ModelFamily::Codex),
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ws_config: ResponsesWsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            context_window: 128_000,
+            ..Default::default()
+        })
+        .expect("proxy client");
+
+        let grok_headers = GrokRequestHeaders {
+            conv_id: "conv-1",
+            req_id: "req-1",
+            model_id: "gpt-5.4",
+            session_id: "sess-1",
+            turn_idx: None,
+            transient_retry: None,
+            agent_id: "agent-1",
+            deployment_id: None,
+            user_id: None,
+        };
+        let (proxy_ws_headers, _) = proxy_client
+            .prepare_ws_handshake_headers(
+                &grok_headers,
+                "wss://example.proxy/v1/responses",
+                "gpt-5.4",
+            )
+            .await
+            .expect("proxy ws headers");
+        assert_eq!(
+            proxy_ws_headers
+                .get("x-openai-subagent")
+                .and_then(|v| v.to_str().ok()),
+            Some("thread_spawn"),
+            "OpenAiProxy WS handshake must preserve x-openai-subagent after filter_headers"
+        );
+        assert_eq!(
+            proxy_ws_headers
+                .get("x-codex-parent-thread-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("parent-thread-1")
+        );
+        assert_eq!(
+            proxy_ws_headers
+                .get("x-codex-window-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("window-1")
+        );
+        assert!(proxy_ws_headers.get("x-codex-turn-metadata").is_some());
+
+        let direct_route = ProviderConfig::resolve(
+            &ProviderSelection::default(),
+            "https://api.openai.com/v1",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::ApiKey,
+            AuthScheme::Bearer,
+        );
+        let direct_client = SamplingClient::new(SamplerConfig {
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: Some("sk-direct".to_owned()),
+            model: "gpt-5.4".to_owned(),
+            api_backend: ApiBackend::Responses,
+            auth_scheme: AuthScheme::Bearer,
+            codex_child: Some(child),
+            route: Some(Arc::new(ModelBinding {
+                provider: direct_route,
+                helper_scope: None,
+                wire_capabilities: wire,
+                model_family: Some(ModelFamily::OpenAi),
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ws_config: ResponsesWsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            context_window: 128_000,
+            ..Default::default()
+        })
+        .expect("direct client");
+        let (direct_ws_headers, _) = direct_client
+            .prepare_ws_handshake_headers(
+                &grok_headers,
+                "wss://api.openai.com/v1/responses",
+                "gpt-5.4",
+            )
+            .await
+            .expect("direct ws headers");
+        assert!(direct_ws_headers.get("x-openai-subagent").is_none());
+        assert!(direct_ws_headers.get("x-codex-parent-thread-id").is_none());
+        assert!(direct_ws_headers.get("x-grok-session-id").is_none());
+    }
+
+    #[tokio::test]
+    async fn shared_actor_fallback_latch_propagates_disabled_for_session_across_concurrent_sessions() {
+        let shared = WsResponsesSession::new_shared_fallback();
+        let primary = WsResponsesSession::for_loopback_test_with_fallback(Arc::clone(&shared));
+        let concurrent = WsResponsesSession::for_loopback_test_with_fallback(shared);
+
+        assert!(primary.is_active().await);
+        assert!(concurrent.is_active().await);
+
+        // Concurrent request hits HTTP 426 and latches DisabledForSession.
+        concurrent
+            .disable_for_session("http_426_upgrade_required")
+            .await;
+
+        // Primary session (even if joined first) immediately sees DisabledForSession.
+        assert!(!primary.is_active().await);
+        assert_eq!(
+            primary.fallback_state().await,
+            WsFallbackState::DisabledForSession {
+                reason: "http_426_upgrade_required".to_owned()
+            }
+        );
     }
 }

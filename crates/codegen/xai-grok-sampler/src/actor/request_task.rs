@@ -422,7 +422,7 @@ pub(crate) async fn run_request_task(
                     // Callers that opted into `retry_only_before_output` cannot retract text already handed to them
                     // A resample would leave the poisoned prefix in the accepted output, so fail the request instead
                     if retry_policy.retry_only_before_output
-                        && output_observed.load(Ordering::Relaxed)
+                        && output_observed.load(Ordering::Acquire)
                     {
                         let terminal_event_queued = emit_failed(&event_tx, &request_id, &error);
                         send_completion(
@@ -929,7 +929,7 @@ async fn drive_l2(
             }
             next = l2.next() => match next {
                 Some(SamplingEvent::Completed { response, metrics, .. }) => {
-                    output_observed.store(true, Ordering::Relaxed);
+                    output_observed.store(true, Ordering::Release);
                     await_first_output_span.take();
                     if response.stop_reason == Some(xai_grok_sampling_types::StopReason::ContentFilter) {
                         let mut response = response;
@@ -1071,7 +1071,7 @@ async fn drive_l2(
                             | SamplingEvent::MessagesToolSearchDisplay { .. }
                     ) {
                         crate::cache_monitor::PromptCacheFanout::release();
-                        output_observed.store(true, Ordering::Relaxed);
+                        output_observed.store(true, Ordering::Release);
                         await_first_output_span.take();
                     }
                     let _ = event_tx.send(retag(other, &request_id));

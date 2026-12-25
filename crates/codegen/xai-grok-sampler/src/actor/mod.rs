@@ -136,7 +136,12 @@ impl SamplerActor {
         // per-session `<multi_agent_mode>` anchor; its write-back on join is
         // authoritative (in-memory only, never persisted).
         let multi_agent_mode_anchor = self.state.multi_agent_mode_anchor.clone();
-        let ws_session = self.state.ws_session.take();
+        let ws_session = self.state.ws_session.take().or_else(|| {
+            effective_config
+                .ws_config
+                .enabled
+                .then(|| WsResponsesSession::with_shared_fallback(std::sync::Arc::clone(&self.state.ws_fallback)))
+        });
         let event_tx = self.event_tx.clone();
         let retry_policy = self.state.retry_policy.clone();
         let request_inner = *request;

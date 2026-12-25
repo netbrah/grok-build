@@ -3077,6 +3077,14 @@ impl SamplingClient {
         self.defaults.model_family
     }
 
+    pub(crate) fn strict_responses_input(&self) -> bool {
+        self.defaults.strict_responses_input
+    }
+
+    pub(crate) fn check_ws_input_bytes(&self, bytes: usize) -> Result<()> {
+        self.check_input_bytes(bytes)
+    }
+
     pub(crate) fn record_ws_401(&self, sent_suffix: Option<&str>) {
         self.record_401_attribution(
             crate::attribution::SamplingConsumer::ResponsesStream,
@@ -3147,6 +3155,21 @@ impl SamplingClient {
                 crate::ws_responses::insert_nonempty_header(&mut headers, "x-grok-user-id", id);
             }
         }
+        Self::filter_headers(
+            &self.provider,
+            &self.defaults.api_backend,
+            &self.base_url,
+            &mut headers,
+        );
+        // Stamp transport-owned Responses headers AFTER `filter_headers` (mirroring
+        // `post_responses` + `stamp_responses_headers`) so user headers cannot spoof
+        // them while admitted `OpenAiProxy` routes still send Lite/subagent headers.
+        if self.responses_lite() {
+            headers.insert(
+                HeaderName::from_static("x-openai-internal-codex-responses-lite"),
+                HeaderValue::from_static("true"),
+            );
+        }
         if let Some(child) = &self.codex_child
             && self.wire.multi_agent.supports_subagent_headers
             && self.provider.auth_method == xai_grok_shell_base::provider::AuthMethod::SessionToken
@@ -3182,12 +3205,6 @@ impl SamplingClient {
                 })?,
             );
         }
-        Self::filter_headers(
-            &self.provider,
-            &self.defaults.api_backend,
-            &self.base_url,
-            &mut headers,
-        );
         Ok(headers)
     }
 
@@ -6063,17 +6080,38 @@ impl SamplingClient {
             self.provider.quirks.rejects_x_search_custom_call,
         ));
         let responses_request: rs::CreateResponse = (&request).into();
+        let anchor_binding = request
+            .x_grok_conv_id
+            .as_ref()
+            .filter(|id| !id.is_empty())
+            .map(|id| (id.clone(), self.replay_affinity(&request)));
         let mut wrapper = CreateResponseWrapper::new(responses_request);
         wrapper.x_grok_conv_id = request.x_grok_conv_id.clone();
         wrapper.x_grok_req_id = request.x_grok_req_id.clone();
         wrapper.x_grok_session_id = request.x_grok_session_id.clone();
+        wrapper.x_grok_turn_idx = request.x_grok_turn_idx.clone();
+        wrapper.x_grok_transient_retry = request.x_grok_transient_retry.clone();
         wrapper.x_grok_agent_id = request.x_grok_agent_id.clone();
         wrapper.extra_tool_entries = extra_tools;
         wrapper.deferred_seeds = request.deferred_seed_entries();
         wrapper.raw_input_replacements = raw_input_replacements;
+        wrapper.traceparent = request.traceparent.take();
+        if let Some(trace) = request.trace.take() {
+            wrapper.trace = Some(trace);
+        }
 
-        let mut d_anchor_state = DAnchorState::Anchor(d_anchor.clone());
+        let mut d_anchor_state = if anchor_binding.is_some() {
+            DAnchorState::Anchor(d_anchor.take().filter(|a| a.binding == anchor_binding))
+        } else {
+            DAnchorState::Legacy
+        };
         let prepared = self.prepare_responses_stream_request(wrapper, &mut d_anchor_state)?;
+        if let DAnchorState::Anchor(mut anchor) = d_anchor_state {
+            if let Some(a) = &mut anchor {
+                a.binding = anchor_binding;
+            }
+            *d_anchor = anchor;
+        }
         self.prewarm_responses_ws(&prepared, ws_session, ws_budget, cancel_token)
             .await
     }
