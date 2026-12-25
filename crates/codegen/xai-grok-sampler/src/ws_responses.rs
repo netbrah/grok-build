@@ -1394,13 +1394,14 @@ impl SamplingClient {
             },
         };
 
-        let frame = build_ws_create_frame(
+        let mut frame = build_ws_create_frame(
             &framed_body,
             &WsSendPlan::Full {
                 reason: NonIncrementalReason::NoPriorTurn,
             },
             Some(false),
         );
+        self.attach_ws_subagent_client_metadata(&mut frame);
         let payload = serde_json::to_string(&frame).map_err(SamplingError::Serialization)?;
         self.check_ws_input_bytes(payload.len())?;
         if let Err(err) = ws.send(Message::Text(Utf8Bytes::from(payload))).await {
@@ -1660,7 +1661,8 @@ impl SamplingClient {
         }
 
         let send_frame = |plan: &WsSendPlan| -> Result<(Value, String)> {
-            let frame = build_ws_create_frame(&framed_body, plan, None);
+            let mut frame = build_ws_create_frame(&framed_body, plan, None);
+            self.attach_ws_subagent_client_metadata(&mut frame);
             let serialized = serde_json::to_string(&frame).map_err(SamplingError::Serialization)?;
             self.check_ws_input_bytes(serialized.len())?;
             Ok((frame, serialized))
@@ -2169,6 +2171,46 @@ impl SamplingClient {
         })
     }
 
+    fn attach_ws_subagent_client_metadata(&self, frame: &mut Value) {
+        let Some(child) = self.codex_child() else {
+            return;
+        };
+        if !self.supports_subagent_headers() {
+            return;
+        }
+        let profile = self.provider_config().profile;
+        let is_proxy_session =
+            profile == RouteProfile::OpenAiProxy && self.provider_config().auth_method == AuthMethod::SessionToken;
+        let is_public_api = profile == RouteProfile::OpenAiPublicApi;
+        if !is_proxy_session && !is_public_api {
+            return;
+        }
+        let Some(obj) = frame.as_object_mut() else {
+            return;
+        };
+        let meta = obj
+            .entry("client_metadata".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(map) = meta.as_object_mut() {
+            map.insert(
+                "x-openai-subagent".to_owned(),
+                Value::String(
+                    crate::client::responses_wire::OPENAI_SUBAGENT_HEADER_VALUE.to_owned(),
+                ),
+            );
+            if is_proxy_session {
+                map.insert(
+                    "thread_id".to_owned(),
+                    Value::String(child.window_id.clone()),
+                );
+                map.insert(
+                    "parent_thread_id".to_owned(),
+                    Value::String(child.parent_thread_id.clone()),
+                );
+            }
+        }
+    }
+
     async fn prepare_ws_handshake_headers(
         &self,
         grok_headers: &GrokRequestHeaders<'_>,
@@ -2177,6 +2219,17 @@ impl SamplingClient {
     ) -> Result<(HeaderMap, WsConnectionKey)> {
         let mut headers = self.build_ws_base_headers(grok_headers).await?;
         sanitize_ws_handshake_headers(self.provider_config().profile, &mut headers);
+        if self.codex_child().is_some()
+            && self.supports_subagent_headers()
+            && self.provider_config().profile == RouteProfile::OpenAiPublicApi
+        {
+            headers.insert(
+                HeaderName::from_static("x-openai-subagent"),
+                HeaderValue::from_static(
+                    crate::client::responses_wire::OPENAI_SUBAGENT_HEADER_VALUE,
+                ),
+            );
+        }
         let lint_pairs: Vec<_> = headers
             .iter()
             .map(|(name, value)| (name.as_str(), value.to_str().unwrap_or_default()))
@@ -4623,8 +4676,19 @@ mod tests {
             proxy_ws_headers
                 .get("x-openai-subagent")
                 .and_then(|v| v.to_str().ok()),
-            Some("thread_spawn"),
-            "OpenAiProxy WS handshake must preserve x-openai-subagent after filter_headers"
+            Some("collab_spawn"),
+            "OpenAiProxy WS handshake must preserve x-openai-subagent: collab_spawn after filter_headers"
+        );
+        assert!(proxy_ws_headers.get("openai-beta").is_none());
+        let mut proxy_frame = serde_json::json!({"type": "response.create", "input": []});
+        proxy_client.attach_ws_subagent_client_metadata(&mut proxy_frame);
+        assert_eq!(
+            proxy_frame.pointer("/client_metadata/x-openai-subagent").and_then(Value::as_str),
+            Some("collab_spawn")
+        );
+        assert_eq!(
+            proxy_frame.pointer("/client_metadata/parent_thread_id").and_then(Value::as_str),
+            Some("parent-thread-1")
         );
         assert_eq!(
             proxy_ws_headers
@@ -4679,9 +4743,23 @@ mod tests {
             )
             .await
             .expect("direct ws headers");
-        assert!(direct_ws_headers.get("x-openai-subagent").is_none());
+        assert_eq!(
+            direct_ws_headers
+                .get("x-openai-subagent")
+                .and_then(|v| v.to_str().ok()),
+            Some("collab_spawn"),
+            "OpenAiPublicApi WS handshake stamps x-openai-subagent: collab_spawn when supported"
+        );
         assert!(direct_ws_headers.get("x-codex-parent-thread-id").is_none());
         assert!(direct_ws_headers.get("x-grok-session-id").is_none());
+        assert!(direct_ws_headers.get("openai-beta").is_none());
+        let mut direct_frame = serde_json::json!({"type": "response.create", "input": []});
+        direct_client.attach_ws_subagent_client_metadata(&mut direct_frame);
+        assert_eq!(
+            direct_frame.pointer("/client_metadata/x-openai-subagent").and_then(Value::as_str),
+            Some("collab_spawn")
+        );
+        assert!(direct_frame.pointer("/client_metadata/parent_thread_id").is_none());
     }
 
     #[tokio::test]

@@ -597,3 +597,73 @@ max_ws_creates_per_turn = 4
         assert!(!pinned_off.enabled);
     }
 }
+
+/// Opt-in Layer 4A agent teams gate (`agent_teams`, default off):
+/// requirements pin > `GROK_AGENT_TEAMS` > `[features] agent_teams` > default (false).
+/// No remote tier (`remote: None`). Never re-enables `multi_agent_v2` by default.
+pub(crate) fn resolve_agent_teams_feature() -> bool {
+    use crate::agent::config::{Feature, FeatureSources};
+    let user_cfg = crate::config::load_effective_config().ok();
+    let requirements = crate::config::load_merged_requirements();
+    let env = FeatureSources::from_process_env(Feature::AgentTeams).env;
+    compose_agent_teams_feature(requirements.as_ref(), user_cfg.as_ref(), env)
+}
+
+fn compose_agent_teams_feature(
+    requirements: Option<&TomlValue>,
+    user: Option<&TomlValue>,
+    env: Option<bool>,
+) -> bool {
+    use crate::agent::config::{Feature, FeatureSources};
+    let feature = Feature::AgentTeams;
+    let from_toml = |v: Option<&TomlValue>| -> Option<bool> {
+        v?.get("features")?.get(feature.key())?.as_bool()
+    };
+    feature
+        .resolve(FeatureSources {
+            pin: from_toml(requirements),
+            env,
+            config: from_toml(user),
+            remote: None,
+        })
+        .value
+}
+
+#[cfg(test)]
+mod agent_teams_feature_tests {
+    use super::compose_agent_teams_feature;
+
+    fn features_toml(v: bool) -> toml::Value {
+        toml::from_str(&format!("[features]\nagent_teams = {v}\n")).unwrap()
+    }
+
+    #[test]
+    fn agent_teams_defaults_dark_and_respects_pin_over_env_over_config() {
+        assert!(!compose_agent_teams_feature(None, None, None));
+        assert!(compose_agent_teams_feature(
+            None,
+            Some(&features_toml(true)),
+            None
+        ));
+        assert!(compose_agent_teams_feature(
+            None,
+            Some(&features_toml(false)),
+            Some(true)
+        ));
+        assert!(!compose_agent_teams_feature(
+            None,
+            Some(&features_toml(true)),
+            Some(false)
+        ));
+        assert!(compose_agent_teams_feature(
+            Some(&features_toml(true)),
+            Some(&features_toml(false)),
+            Some(false)
+        ));
+        assert!(!compose_agent_teams_feature(
+            Some(&features_toml(false)),
+            Some(&features_toml(true)),
+            Some(true)
+        ));
+    }
+}

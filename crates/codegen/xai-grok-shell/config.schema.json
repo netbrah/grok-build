@@ -28,6 +28,46 @@
       },
       "type": "object"
     },
+    "AgentTeamsConfig": {
+      "description": "Optional settings for opt-in Layer 4A agent teams (`[agent_teams]`).\nTeam activation is gated separately by `[features] agent_teams` (default off).",
+      "properties": {
+        "max_resident_workers": {
+          "description": "Maximum resident team workers per root session before LRU disk-park (default `4`).",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_wait_timeout_ms": {
+          "description": "Maximum `wait_agent` timeout in milliseconds (default `3_600_000`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_wait_timeout_ms": {
+          "description": "Minimum non-zero `wait_agent` timeout in milliseconds (default `10_000`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "topology_mode": {
+          "description": "Communication topology mode: `\"hub_and_spoke\"` (default) or `\"peer_mesh\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "AnnouncementCta": {
       "description": "Optional call-to-action on an announcement (clients render it as a clickable link/button).\nThe server only emits it with both fields non-empty and the url https; parsing here stays tolerant like the parent struct.\n`caption` is optional dim helper text after the button; absent means none.",
       "properties": {
@@ -5885,6 +5925,15 @@
         }
       ],
       "description": "Set in `config.toml` under `[agent]` to choose which agent definition is used for all sessions (unless overridden by CLI flag or ACP meta)."
+    },
+    "agent_teams": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/AgentTeamsConfig"
+        }
+      ],
+      "description": "Optional settings for opt-in Layer 4A agent teams (`[agent_teams]`).\nTeam activation is gated separately by `[features] agent_teams` (default off).",
+      "writeOnly": true
     },
     "announcements": {
       "description": "Top-level `announcements` array: consumed by `resolve_announcements`.",

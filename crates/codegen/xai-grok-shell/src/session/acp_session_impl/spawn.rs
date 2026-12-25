@@ -1446,6 +1446,8 @@ pub(crate) async fn spawn_session_actor(
         // MA-3 (spec Q1.1): the v2 multi-agent feature tier, resolved per
         // session like the sibling feature booleans (ships dark).
         multi_agent_v2_feature: crate::util::config::resolve_multi_agent_v2_feature(),
+        // Wave 4B opt-in Layer 4A agent teams feature (default off).
+        agent_teams_feature: crate::util::config::resolve_agent_teams_feature(),
         // MA-3.1 (M-1): the session-row gate input. Starts at the spawn
         // model; `handle_set_session_model` keeps it current.
         session_model_id: std::sync::Arc::new(std::sync::RwLock::new(session_model_id.clone())),

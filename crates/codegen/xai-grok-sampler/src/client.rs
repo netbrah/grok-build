@@ -3073,6 +3073,10 @@ impl SamplingClient {
         self.codex_child.as_ref()
     }
 
+    pub(crate) fn supports_subagent_headers(&self) -> bool {
+        self.wire.multi_agent.supports_subagent_headers
+    }
+
     pub(crate) fn model_family(&self) -> Option<xai_grok_sampling_types::ModelFamily> {
         self.defaults.model_family
     }
@@ -3184,7 +3188,7 @@ impl SamplingClient {
             };
             headers.insert(
                 HeaderName::from_static("x-openai-subagent"),
-                HeaderValue::from_static("thread_spawn"),
+                HeaderValue::from_static(responses_wire::OPENAI_SUBAGENT_HEADER_VALUE),
             );
             headers.insert(
                 HeaderName::from_static("x-codex-parent-thread-id"),
