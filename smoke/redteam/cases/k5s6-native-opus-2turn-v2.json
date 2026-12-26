@@ -8,9 +8,9 @@
   "driver": "acp",
   "model": "claude-opus-5.5",
   "wire": "messages",
-  "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+  "cwd": "${GROK_REDTEAM_ROOT}",
   "config_patch": {
-    "mcp_servers/refprobe/command": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/fixtures/refprobe_mcp.py",
+    "mcp_servers/refprobe/command": "${GROK_REDTEAM_ROOT}/smoke/redteam/fixtures/refprobe_mcp.py",
     "model/claude-opus-5.5/supports_search_tool": true
   },
   "watchdog_s": 900,

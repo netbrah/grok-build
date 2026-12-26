@@ -7,7 +7,7 @@ Date: 2026-09-18 (UTC; written 23:1x-23:3xZ)
 Author/seat: kiloecho_harness_qwen (qwen work seat, KE-1, apex-v2-grok-build campaign)
 Bead: `apex-bqm` (HARNESS-UNIFY-1)
 Sources (all first-hand this session unless marked): worktree
-`/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses` @ HEAD **0fc1060**
+`$GROK_REDTEAM_ROOT` @ HEAD **0fc1060**
 (branch `feat/first-class-responses-catalog`; dirty with the .71 cut — read-only for this
 seat); `~/Projects/upstream/grok/plans/` (ledger + per-lane specs); live proxies: 3 bounded
 probes KE-P1..P3 (recorded in §6). Key sha12 `9f3f56a263da` (never echoed).

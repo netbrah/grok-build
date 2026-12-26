@@ -81,7 +81,7 @@
     },
     "cwd": {
       "type": "string",
-      "description": "ABSOLUTE session working directory override (runner gap G4: currently the cwd is a hardcoded temp dir under the run dir). REQUIRED for mcp-call/mcp-tool suites whose MCP server resolves its project by the session cwd (codegraph uses the client rootUri / an explicit projectPath arg): point it at the indexed repo (e.g. the worktree root containing .codegraph/). The runner launches the binary there read-only; it never writes the tree. The MCP server process itself must be hermetic (runner injects --no-watch for codegraph — gap G12) so the file watcher cannot write .codegraph/ during a case."
+      "description": "Absolute session working directory override. ${GROK_REDTEAM_ROOT} resolves to the checkout root unless overridden by the GROK_REDTEAM_ROOT environment variable (runner gap G4: currently the cwd is a hardcoded temp dir under the run dir). REQUIRED for mcp-call/mcp-tool suites whose MCP server resolves its project by the session cwd (codegraph uses the client rootUri / an explicit projectPath arg): point it at the indexed repo (e.g. the worktree root containing .codegraph/). The runner launches the binary there read-only; it never writes the tree. The MCP server process itself must be hermetic (runner injects --no-watch for codegraph — gap G12) so the file watcher cannot write .codegraph/ during a case."
     },
     "config_patch": {
       "type": "object",
@@ -334,11 +334,11 @@
     "scoring": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Scoring semantics block (the B-ii anti-vacuous rule). The runner evaluates premise (control) pins FIRST: a control pin that finds no expected artifact means the probe's premise did not hold. premise class model -> the row is VACUOUS (the probe is meaningless for this model; recorded with the 0-hit evidence, NOT PASS and NOT FAIL — this is the rt-xreplay2/B-ii behavior promoted from label to status). premise class harness -> the row is BLOCKED (the test rig failed: server never announced, binary missing; no model conclusion). A control pin that passes lets the scored pins decide PASS/FAIL. Both a control miss AND a scored fail -> FAIL (a real defect dominates a missing premise; the report lists both).",
+      "description": "Scoring semantics block (the B-ii anti-vacuous rule). The runner evaluates premise (control) pins FIRST: a control pin that finds no expected artifact means the probe's premise did not hold. premise class model -> the row is VACUOUS (the probe is meaningless for this model; recorded with the 0-hit evidence, NOT PASS and NOT FAIL — this is the rt-xreplay2/B-ii behavior promoted from label to status). premise class harness -> the row is BLOCKED (the test rig failed: server never announced, binary missing; no model conclusion). A control pin that passes lets the scored pins decide PASS/FAIL. A harness-class control miss dominates scored failures -> BLOCKED; otherwise a model-class control miss dominates scored failures -> VACUOUS. Scored pins decide PASS/FAIL only when all premises pass.",
       "properties": {
         "vacuous_if": {
           "type": "array",
-          "description": "Premise (control) pins: asserts whose 0-hit flips the row out of PASS/FAIL. Each names an assert id (an 'id' on a wire.grep/field/count or ndjson assert, or an mcp_calls/tool_calls entry id).",
+          "description": "Premise (control) pins: asserts whose 0-hit flips the row out of PASS/FAIL. Each names an assert id (an 'id' on a wire.grep/field/count or ndjson assert, or an mcp_calls/tool_calls entry id). MCP cases require exactly one harness-class premise. Without MCP, harness premises must each name a scored, non-recon assert.wire pin with a nonempty where and explicitly set scoring.require_wire_evidence=true; ndjson/artifact pins and call declarations do not qualify. Plain-tool call premises remain model-class.",
           "items": {
             "type": "object",
             "additionalProperties": false,
@@ -425,6 +425,46 @@
     }
   },
   "definitions": {
+    "reasoning_replay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "segments"],
+      "description": "Versioned Responses-only client replay contract. Numeric request/completed-response pairs are grouped into the exact ordered model segments. Each segment's first response must mint new nonempty reasoning ciphertext; subsequent requests retain all segment-native state by SHA equality. Foreign or unobserved ciphertext fails; prior proven destination-native ciphertext is permitted on return. Unknown protocols, aliases, ambiguous identities and incomplete captures fail closed. Include intent is distinct from item state; no backend or semantic-reuse inference is made.",
+      "properties": {
+        "version": {"type": "integer", "enum": [1]},
+        "require_tool_continuation": {
+          "type": "boolean",
+          "description": "Require a completed function/custom call followed by its call_id-matched output in the next same-model request, with reasoning lineage intact. This is not an extra user turn."
+        },
+        "segments": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["model", "min_requests"],
+            "properties": {
+              "model": {"type": "string", "pattern": "\\S"},
+              "min_requests": {"type": "integer", "minimum": 2},
+              "fields": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string", "enum": ["encrypted_content", "summary", "content"]},
+                "description": "Unique fields to preserve on native reasoning items. Must include encrypted_content (default and mandatory); optional summary/content use canonical field equality including missing vs present. No cross-boundary plaintext transformation is inferred."
+              },
+              "require_content": {
+                "type": "boolean",
+                "description": "Every minted ciphertext-bearing item must also carry nonempty reasoning_text content."
+              },
+              "require_empty_summary": {
+                "type": "boolean",
+                "description": "Every minted ciphertext-bearing item must carry summary:[] (not missing/null)."
+              }
+            }
+          }
+        }
+      }
+    },
     "mcp_call": {
       "type": "object",
       "additionalProperties": false,
@@ -609,6 +649,94 @@
         "note": {
           "type": "string",
           "description": "recon_note: free-text note appended to the report turns[]."
+        },
+        "interject": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/interject_arm"
+          },
+          "description": "turn (ACP driver only): one or more mid-turn injections armed for THIS in-flight turn, as a list. Each arm sends exactly one ACP request while the parent turn is still running and never after its completion. Headless driver: rejected — one process per turn."
+        }
+      }
+    },
+    "interject_arm": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at"
+      ],
+      "properties": {
+        "at": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "At least one trigger key here (anyOf); EXACTLY ONE is enforced by _validate_step, because the hand-rolled subset has no oneOf (F-1). Two keys are a validation error from the mirror, not from the schema.",
+          "required": [],
+          "properties": {
+            "after_tool_calls": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "fire on the Nth distinct toolCallId (sessionUpdate == tool_call)."
+            },
+            "after_tool": {
+              "type": "string",
+              "pattern": ".{1,}",
+              "description": "fire on the first tool_call whose x.ai/tool name (fallback: title) equals this."
+            },
+            "after_s": {
+              "type": "number",
+              "minimum": 0.1,
+              "description": "fire N seconds after the parent prompt was sent."
+            }
+          },
+          "anyOf": [
+            {
+              "required": [
+                "after_tool_calls"
+              ]
+            },
+            {
+              "required": [
+                "after_tool"
+              ]
+            },
+            {
+              "required": [
+                "after_s"
+              ]
+            }
+          ]
+        },
+        "send": {
+          "type": "string",
+          "enum": [
+            "interject",
+            "set_model"
+          ],
+          "default": "interject",
+          "description": "interject = x.ai/interject ext-request; set_model = session/set_model (RT-MSW-B)."
+        },
+        "text": {
+          "type": "string",
+          "pattern": ".{1,}",
+          "description": "send=interject: the interjection text; the scored nonce lives here. It MUST instruct the model to repeat that nonce verbatim in its next reply (F-3), because the drained pin reads only model-authored message chunks (see _validate_new_case rule 'echo', R-7: the case-level check needs case['assert']['ndjson'])."
+        },
+        "model": {
+          "type": "string",
+          "description": "send=set_model: target model id, sent as session/set_model modelId. The runner checks only that a set_model arm carries a string model and no text (_validate_step); it does not check the id against the case rows."
+        },
+        "interjection_id": {
+          "type": "string",
+          "description": "optional x.ai/interject interjectionId (originator dedup)."
+        },
+        "interject_timeout_s": {
+          "type": "number",
+          "minimum": 1
+        },
+        "require": {
+          "type": "boolean",
+          "default": true,
+          "description": "false = tolerate a non-fire: it suppresses the runner's BLOCKED cause only (the record is still written and the arm-status assert is still scored)."
         }
       }
     },
@@ -681,6 +809,18 @@
         "absent_ok": {
           "type": "boolean",
           "description": "present: absence is accepted ONLY on an error terminal (the honest-failure pin shape; a silent no-terminal run still FAILs)."
+        },
+        "where": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean",
+              "null"
+            ]
+          },
+          "description": "count/eq/ne: equality filters on the event's own fields, applied before counting or selecting (apex-bdfz plan r3 section 2.5.2), e.g. {\"status\": \"fired\"} on acp_interject. Dot-path keys mapped to scalar values only; the wire where's prefix / not_prefix forms are not part of this vocabulary. run.py _validate_where also checks the key and value shape."
         },
         "label": {
           "type": "string",
@@ -792,12 +932,16 @@
             "recon",
             "golden",
             "resp_body",
-            "resp_stream"
+            "resp_stream",
+            "reasoning_replay"
           ]
         },
         "file": {
           "type": "string",
           "description": "Glob of capture files relative to <case>/wire/ (req-*.json for requests, resp-*.jsonl for responses)."
+        },
+        "replay": {
+          "$ref": "#/definitions/reasoning_replay"
         },
         "golden": {
           "type": "string",
@@ -988,6 +1132,17 @@
       "required": [
         "kind",
         "file"
+      ],
+      "anyOf": [
+        {
+          "properties": {
+            "kind": {"enum": ["field", "grep", "size_lt", "count", "resp_status", "recon", "golden", "resp_body", "resp_stream"]}
+          }
+        },
+        {
+          "properties": {"kind": {"enum": ["reasoning_replay"]}},
+          "required": ["replay"]
+        }
       ]
     }
   },

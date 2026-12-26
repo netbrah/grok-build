@@ -49,12 +49,12 @@ pub(crate) fn default_agent_type() -> String {
     DEFAULT_AGENT_TYPE.to_owned()
 }
 /// ZC-APEX-FEATURE-1 (apex-ayl.127): the APEX zero-config deploy build
-/// repoints the built-in cli-chat-proxy base at the redacted.invalid LLM proxy, so
+/// repoints the built-in cli-chat-proxy base at the deployment LLM proxy, so
 /// the baked catalog rows (and every proxy-defaulted auxiliary endpoint)
 /// target the proxy with no config at all. Stock builds keep the public
 /// endpoint.
 #[cfg(feature = "apex-deploy")]
-pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://llm-proxy-api.ai.eng.redacted.invalid.com/v1";
+pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://api.example.invalid/v1";
 #[cfg(not(feature = "apex-deploy"))]
 pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://cli-chat-proxy.grok.com/v1";
 /// ZC-APEX-FEATURE-1 (apex-ayl.127, checkpoint 5 / DISAGREE-1): the
@@ -65,7 +65,7 @@ pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://cli-chat-proxy.grok.c
 /// rides it — without this gate the APEX key would be sent to `api.x.ai`
 /// in the deploy build (S-a `creds.base_url` assertion pins it).
 #[cfg(feature = "apex-deploy")]
-pub const XAI_API_BASE_URL_DEFAULT: &str = "https://llm-proxy-api.ai.eng.redacted.invalid.com/v1";
+pub const XAI_API_BASE_URL_DEFAULT: &str = CLI_CHAT_PROXY_BASE_URL_DEFAULT;
 #[cfg(not(feature = "apex-deploy"))]
 pub const XAI_API_BASE_URL_DEFAULT: &str = "https://api.x.ai/v1";
 const NO_INLINE_CITATIONS_RESPONSE_INCLUDE: &str = "no_inline_citations";

@@ -47,7 +47,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_BASE = "https://llm-proxy-api.ai.eng.redacted.invalid.com"
+DEFAULT_BASE = os.environ.get("GROK_UPSTREAM_URL", "https://api.example.invalid").rstrip("/")
 DEFAULT_KEY_ENV = "CODEX_LLM_PROXY_KEY"
 SCHEMA_VERSION = 1
 

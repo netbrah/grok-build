@@ -16,7 +16,7 @@
   "incident": {
     "session": "01a09d0e-1ccf-7790-877e-f1b4a5893ef7",
     "date": "2026-09-16",
-    "source_dir": "~/.grok/sessions/%2FUsers%2Fredacted.invalid%2FProjects%2Fbitbucket/01a09d0e-1ccf-7790-877e-f1b4a5893ef7/",
+    "source_dir": "~/.grok/sessions/%2Ftmp%2Ftest-home%2FProjects%2Fbitbucket/01a09d0e-1ccf-7790-877e-f1b4a5893ef7/",
     "files": [
       "chat_history.jsonl.pre-strip (53 recs, canonical pre-switch sol phase)",
       "chat_history.jsonl (post-strip head = first 46 recs: verified byte-identical to pre-strip minus the 7 reasoning items; qwen-era records follow)"

@@ -12,28 +12,28 @@
     "migration": 1
   },
   "capture_corpus": {
-    "path": "/Users/redacted.invalid/hts-native-declaration-evidence/implementation-lane3-S2/batch-1-U1/R14-corpus-index-final.json",
+    "path": "${HP8R_EVIDENCE_ROOT}/implementation-lane3-S2/batch-1-U1/R14-corpus-index-final.json",
     "sha256": "f29c9706627fc2bd820b73fdcc21adffb9e220f9531fd8aa695406c029f0b4f6",
     "schema_version": "hp8r-capture-corpus/4",
     "field_classifications": [
       {
-        "path": "/Users/redacted.invalid/hts-native-declaration-evidence/implementation-lane3-S2/batch-1-U1/R14-field-classification.json",
+        "path": "${HP8R_EVIDENCE_ROOT}/implementation-lane3-S2/batch-1-U1/R14-field-classification.json",
         "sha256": "2b47e207e50de53bb331eb507a5595ec5e2f0c8a14d97eab1893b31bb27cd919"
       },
       {
-        "path": "/Users/redacted.invalid/hts-native-declaration-evidence/implementation-lane3-S2/batch-1-U1/R9-error-field-classification.json",
+        "path": "${HP8R_EVIDENCE_ROOT}/implementation-lane3-S2/batch-1-U1/R9-error-field-classification.json",
         "sha256": "c1d8eb43d0abeae1110b1ca2b99bc8a721b34958077966d21b375da032e8d07c"
       },
       {
-        "path": "/Users/redacted.invalid/hts-native-declaration-evidence/implementation-lane3-S2/batch-1-U1/R10-field-classification.json",
+        "path": "${HP8R_EVIDENCE_ROOT}/implementation-lane3-S2/batch-1-U1/R10-field-classification.json",
         "sha256": "e3f44b688562eaf77201ffc3987f60172a52885f3271104fae7f05e9851122b6"
       },
       {
-        "path": "/Users/redacted.invalid/hts-native-declaration-evidence/implementation-lane3-S2/batch-1-U1/R12-field-classification.json",
+        "path": "${HP8R_EVIDENCE_ROOT}/implementation-lane3-S2/batch-1-U1/R12-field-classification.json",
         "sha256": "e41bd7b339312266988ba51fdda4163a2da6d1c9a8f902d4cbd5819a78eb0259"
       },
       {
-        "path": "/Users/redacted.invalid/hts-native-declaration-evidence/implementation-lane3-S2/batch-1-U1/R12-derived-capture-dispositions.json",
+        "path": "${HP8R_EVIDENCE_ROOT}/implementation-lane3-S2/batch-1-U1/R12-derived-capture-dispositions.json",
         "sha256": "d64061c41ba014a3231b6fb1c022b20be00a8f66984973bca23cadec7982ec65"
       }
     ]
@@ -44,16 +44,16 @@
   "source_base": "2fcd97294a23cfb19b1d6e4c1a788840a17dc569",
   "authority": "L3S2-R14 recursive ciphertext grammar and representation matrix; L3S2-R13 Messages signatures and UTC receipt identity; L3S2-R12 exact legacy reasons; R11 request identifiers and derived dispositions; L3S2-R10 non-streaming and opaque-identifier projection; R9 typed failures; R8 legacy corruption; R7 opaque projection; R6 systematic corpus derivation; R5/R4/R3/R2/R1; L3S2-C1..C3; tasks-r5 U1; OR-1",
   "approved_read_roots": [
-    "/Users/redacted.invalid/hts-native-declaration-evidence",
-    "/Users/redacted.invalid/Projects/upstream/grok/plans/harness/hosted-tool-search/captures/2026-09-25-wire-grounding",
-    "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/redteam/report",
-    "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses/smoke/wstream/report"
+    "${HP8R_EVIDENCE_ROOT}",
+    "${HP8R_CAPTURE_ROOT}/2026-09-25-wire-grounding",
+    "${REDTEAM_REPORT}",
+    "${WSTREAM_REPORT}"
   ],
   "sources": [
     {
       "id": "vertex-terminal.sse",
       "path": "fixtures/vertex-terminal.sse",
-      "source_path": "/Users/redacted.invalid/hts-native-declaration-evidence/cc-toolsearch-wire-20261020/existing/vertex-native-search/A3-tst.resp.raw",
+      "source_path": "${HP8R_EVIDENCE_ROOT}/cc-toolsearch-wire-20261020/existing/vertex-native-search/A3-tst.resp.raw",
       "source_class": "screened-provider-capture",
       "sha256": "141d031a9ee6a757657ad5fc5aa26a9579e6ae64cb3d846d647ec6bb115138c7",
       "hash_domain": "screened protocol payload only; excludes headers/config/cache identities",
@@ -76,7 +76,7 @@
     {
       "id": "responses-keyless.json",
       "path": "fixtures/responses-keyless.json",
-      "source_path": "/Users/redacted.invalid/Projects/upstream/grok/plans/harness/hosted-tool-search/captures/2026-09-25-wire-grounding/wire_resp_20260925T062640Z_R1_SOL_HOSTED.json",
+      "source_path": "${HP8R_CAPTURE_ROOT}/2026-09-25-wire-grounding/wire_resp_20260925T062640Z_R1_SOL_HOSTED.json",
       "source_class": "screened-provider-capture",
       "sha256": "b7ccb9da1d7722a19bdda3797d317a37c48a041c1bb972176617d6e04f73e555",
       "hash_domain": "screened protocol payload only; excludes headers/config/cache identities",
@@ -114,7 +114,7 @@
     {
       "id": "messages-tool-use.json",
       "path": "fixtures/messages-tool-use.json",
-      "source_path": "/Users/redacted.invalid/Projects/upstream/grok/plans/harness/hosted-tool-search/captures/2026-09-25-wire-grounding/wire_resp_20260925T062640Z_A1_OPUS_BASELINE.json",
+      "source_path": "${HP8R_CAPTURE_ROOT}/2026-09-25-wire-grounding/wire_resp_20260925T062640Z_A1_OPUS_BASELINE.json",
       "source_class": "screened-provider-capture",
       "sha256": "5c2a28df3a0cd80ab63f33da9b5cb998a9ebb35254b46c13a9e912b8c7a3fbd2",
       "hash_domain": "screened protocol payload only; excludes headers/config/cache identities",
@@ -1165,7 +1165,7 @@
   "synthetic_note": "All synthetic checkpoint files are hp8r observations of the SC semantic fields, not a product checkpoint writer or a claimed NativeSearchHistoryV1 serialization.",
   "vertex_bank_inventory": [
     {
-      "source_path": "/Users/redacted.invalid/hts-native-declaration-evidence/cc-toolsearch-wire-20261020/existing/vertex-native-search/A0-baseline.resp.raw",
+      "source_path": "${HP8R_EVIDENCE_ROOT}/cc-toolsearch-wire-20261020/existing/vertex-native-search/A0-baseline.resp.raw",
       "source_class": "screened-provider-capture",
       "used_as_product_coverage": false,
       "raw_key_sweep_exit": 1,
@@ -1179,7 +1179,7 @@
       "transformations": []
     },
     {
-      "source_path": "/Users/redacted.invalid/hts-native-declaration-evidence/cc-toolsearch-wire-20261020/existing/vertex-native-search/A1-nobeta.resp.raw",
+      "source_path": "${HP8R_EVIDENCE_ROOT}/cc-toolsearch-wire-20261020/existing/vertex-native-search/A1-nobeta.resp.raw",
       "source_class": "screened-provider-capture",
       "used_as_product_coverage": false,
       "raw_key_sweep_exit": 1,
@@ -1193,7 +1193,7 @@
       "transformations": []
     },
     {
-      "source_path": "/Users/redacted.invalid/hts-native-declaration-evidence/cc-toolsearch-wire-20261020/existing/vertex-native-search/A2-adv.resp.raw",
+      "source_path": "${HP8R_EVIDENCE_ROOT}/cc-toolsearch-wire-20261020/existing/vertex-native-search/A2-adv.resp.raw",
       "source_class": "screened-provider-capture",
       "used_as_product_coverage": false,
       "raw_key_sweep_exit": 1,
@@ -1207,7 +1207,7 @@
       "transformations": []
     },
     {
-      "source_path": "/Users/redacted.invalid/hts-native-declaration-evidence/cc-toolsearch-wire-20261020/existing/vertex-native-search/A3-tst.resp.raw",
+      "source_path": "${HP8R_EVIDENCE_ROOT}/cc-toolsearch-wire-20261020/existing/vertex-native-search/A3-tst.resp.raw",
       "source_class": "screened-provider-capture",
       "used_as_product_coverage": false,
       "raw_key_sweep_exit": 1,
@@ -1221,7 +1221,7 @@
       "transformations": []
     },
     {
-      "source_path": "/Users/redacted.invalid/hts-native-declaration-evidence/cc-toolsearch-wire-20261020/existing/vertex-native-search/A4-both.resp.raw",
+      "source_path": "${HP8R_EVIDENCE_ROOT}/cc-toolsearch-wire-20261020/existing/vertex-native-search/A4-both.resp.raw",
       "source_class": "screened-provider-capture",
       "used_as_product_coverage": false,
       "raw_key_sweep_exit": 1,
@@ -1235,7 +1235,7 @@
       "transformations": []
     },
     {
-      "source_path": "/Users/redacted.invalid/hts-native-declaration-evidence/cc-toolsearch-wire-20261020/existing/vertex-native-search/A5-sonnet.resp.raw",
+      "source_path": "${HP8R_EVIDENCE_ROOT}/cc-toolsearch-wire-20261020/existing/vertex-native-search/A5-sonnet.resp.raw",
       "source_class": "screened-provider-capture",
       "used_as_product_coverage": false,
       "raw_key_sweep_exit": 1,
@@ -1249,7 +1249,7 @@
       "transformations": []
     },
     {
-      "source_path": "/Users/redacted.invalid/hts-native-declaration-evidence/cc-toolsearch-wire-20261020/existing/vertex-native-search/N1-all-deferred.resp.raw",
+      "source_path": "${HP8R_EVIDENCE_ROOT}/cc-toolsearch-wire-20261020/existing/vertex-native-search/N1-all-deferred.resp.raw",
       "source_class": "screened-provider-capture",
       "used_as_product_coverage": false,
       "raw_key_sweep_exit": 1,
@@ -1261,7 +1261,7 @@
       "transformations": []
     },
     {
-      "source_path": "/Users/redacted.invalid/hts-native-declaration-evidence/cc-toolsearch-wire-20261020/existing/vertex-native-search/N2-cc-on-deferred.resp.raw",
+      "source_path": "${HP8R_EVIDENCE_ROOT}/cc-toolsearch-wire-20261020/existing/vertex-native-search/N2-cc-on-deferred.resp.raw",
       "source_class": "screened-provider-capture",
       "used_as_product_coverage": false,
       "raw_key_sweep_exit": 1,

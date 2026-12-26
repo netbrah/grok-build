@@ -8,7 +8,7 @@
  "driver": "headless",
  "model": "claude-opus-4-5",
  "wirecap": true,
- "cwd": "/Users/redacted.invalid/Projects/upstream/wt/grok-build-responses",
+ "cwd": "${GROK_REDTEAM_ROOT}",
  "disabled": true,
  "reason": "ENV-GATED (r1 run 2026-09-19T15:49Z): the baseline binary's live model list (target/release/grok-responses ed904f4270f0, models subcommand in the hermetic home) does not include ANY 4.5-gen claude row — only claude-sonnet-5 / claude-opus-5 / claude-haiku-4.5 family are live-provisioned in this environment (turn exited 1 pre-model-call with 'unknown model id', 0 wire calls). The F4 defect (catalog 1M/128K vs docs 200K/64K + withheld pin slug) is real and adjudicated (msgw-params-sweep-findings.md, first-hand re-verified against MD/default_models.json + MODEL/opus-4-5/overview.md L13); the live pin can only fire where a 4.5-gen model is provisioned.",
  "unblocks_at": "apex-ayl.111 — live 4.5-gen provisioning (or a live A/B environment where claude-opus-4-5 resolves); then flip disabled=false and run",
