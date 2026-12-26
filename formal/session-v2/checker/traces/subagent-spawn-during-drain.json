@@ -1,0 +1,20 @@
+{
+  "model": "SubagentTopology",
+  "events": [
+    {
+      "op": "drain",
+      "target": "root"
+    },
+    {
+      "op": "spawn",
+      "worker": "a1",
+      "parent": "root",
+      "plane": "StatelessTask",
+      "team_scope": null,
+      "cap_mode": "ReadOnly",
+      "depth": 1,
+      "has_team_tools": false,
+      "group_id": null
+    }
+  ]
+}

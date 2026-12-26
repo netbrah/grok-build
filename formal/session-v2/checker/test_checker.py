@@ -551,5 +551,65 @@ class StepExecutionTraceTests(unittest.TestCase):
             check(path)
 
 
+class SubagentTopologyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name) / "trace.json"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write(self, events):
+        self.path.write_text(json.dumps({"model": "SubagentTopology", "events": events}))
+        return self.path
+
+    def test_cross_team_message_in_peer_mesh_is_rejected(self):
+        path = self.write([
+            {"op": "config", "topology": "PeerMesh", "max_depth": 2, "max_resident": 2, "root_team": "t1"},
+            {"op": "spawn", "worker": "a1", "parent": "root", "plane": "Team", "team_scope": "t1", "cap_mode": "Write", "depth": 1, "has_team_tools": True, "group_id": None},
+            {"op": "spawn", "worker": "a2", "parent": "root", "plane": "Team", "team_scope": "t2", "cap_mode": "Write", "depth": 1, "has_team_tools": True, "group_id": None},
+            {"op": "send", "msg_id": "m1", "sender": "a1", "author_path": "/root/a1", "recipient": "a2", "team_scope": "t1", "plane": "Team"},
+        ])
+        self.assertEqual(check(path), "TopologyReachability")
+
+    def test_reload_depth_bump_violates_zero_token_idle_park(self):
+        path = self.write([
+            {"op": "config", "topology": "HubAndSpoke", "max_depth": 2, "max_resident": 1, "root_team": "t1"},
+            {"op": "spawn", "worker": "a1", "parent": "root", "plane": "Team", "team_scope": "t1", "cap_mode": "Write", "depth": 1, "has_team_tools": True, "group_id": None},
+            {"op": "finish_turn", "worker": "a1"},
+            {"op": "evict", "worker": "a1", "active_turns": 0, "dropped_msg_ids": []},
+            {"op": "reload", "worker": "a1", "depth": 2, "cap_mode": "Write"},
+        ])
+        self.assertEqual(check(path), "ZeroTokenIdlePark")
+
+    def test_reload_exceeding_residency_cap_violates_bound(self):
+        path = self.write([
+            {"op": "config", "topology": "HubAndSpoke", "max_depth": 2, "max_resident": 1, "root_team": "t1"},
+            {"op": "spawn", "worker": "a1", "parent": "root", "plane": "Team", "team_scope": "t1", "cap_mode": "Write", "depth": 1, "has_team_tools": True, "group_id": None},
+            {"op": "finish_turn", "worker": "a1"},
+            {"op": "evict", "worker": "a1", "active_turns": 0, "dropped_msg_ids": []},
+            {"op": "spawn", "worker": "a2", "parent": "root", "plane": "Team", "team_scope": "t1", "cap_mode": "Write", "depth": 1, "has_team_tools": True, "group_id": None},
+            {"op": "reload", "worker": "a1", "depth": 1, "cap_mode": "Write"},
+        ])
+        self.assertEqual(check(path), "HubAndSpokeReachabilityAndResidencyBound")
+
+    def test_teardown_with_unrejected_unread_mail_violates_no_silent_loss(self):
+        path = self.write([
+            {"op": "config", "topology": "HubAndSpoke", "max_depth": 2, "max_resident": 1, "root_team": "t1"},
+            {"op": "spawn", "worker": "a1", "parent": "root", "plane": "Team", "team_scope": "t1", "cap_mode": "Write", "depth": 1, "has_team_tools": True, "group_id": None},
+            {"op": "send", "msg_id": "m1", "sender": "root", "author_path": "/root", "recipient": "a1", "team_scope": "t1", "plane": "Team"},
+            {"op": "complete", "worker": "a1", "journaled_lanes": ["a1"], "released_name": True, "rejected_msg_ids": [], "dropped_msg_ids": []},
+        ])
+        self.assertEqual(check(path), "NoSilentMailboxLoss")
+
+    def test_leaked_reserved_name_on_teardown_violates_bounded_lifetime(self):
+        path = self.write([
+            {"op": "config", "topology": "HubAndSpoke", "max_depth": 2, "max_resident": 1, "root_team": "t1"},
+            {"op": "spawn", "worker": "a1", "parent": "root", "plane": "Team", "team_scope": "t1", "cap_mode": "Write", "depth": 1, "has_team_tools": True, "group_id": None},
+            {"op": "complete", "worker": "a1", "journaled_lanes": ["a1"], "released_name": False, "rejected_msg_ids": [], "dropped_msg_ids": []},
+        ])
+        self.assertEqual(check(path), "BoundedLifetimeAndTeardown")
+
+
 if __name__ == "__main__":
     unittest.main()

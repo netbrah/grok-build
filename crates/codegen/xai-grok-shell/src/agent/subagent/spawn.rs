@@ -84,6 +84,14 @@ struct ShellChildRunner {
     owners: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, AttemptOwner>>>,
     /// Owned: panics are logged, coordinator teardown aborts stragglers.
     presentations: std::cell::RefCell<Vec<tokio_util::task::AbortOnDropHandle<()>>>,
+    /// Per-team single-worker FIFO queues serializing synchronous `save_native_agents`
+    /// calls onto Layer 4A `StateDocUpdated("team-registry:<team_id>")` without revision races.
+    team_state_doc_queues:
+        std::cell::RefCell<std::collections::HashMap<String, crate::agent::teams::TeamStateDocQueue>>,
+    /// Per-team bounded LRU residency trackers (`V2Residency`, default cap 4) enforcing
+    /// `[agent_teams] max_resident_workers` and `ZeroTokenIdlePark` eviction on live spawns.
+    team_residencies:
+        std::cell::RefCell<std::collections::HashMap<String, crate::agent::teams::V2Residency>>,
 }
 /// A `Span` clone holds a registry ref across the `.await`s in `run`; a bare `Id` does not and panics in `Registry::clone_span` once the span closes.
 pub(crate) fn spawn_pipeline_parent(root_span: Option<&tracing::Span>) -> tracing::Span {
@@ -476,9 +484,41 @@ impl coordinator::ChildRunner for ShellChildRunner {
             .get()
             .resident_handle(&acp::SessionId::new(team))
             .ok_or_else(|| "Root session is unavailable".to_owned())?;
-        let path = crate::session::persistence::ensure_owner_only_session_dir(&handle.info)
-            .map_err(|error| error.to_string())?
-            .join("native_agents.json");
+        let directory = crate::session::persistence::ensure_owner_only_session_dir(&handle.info)
+            .map_err(|error| error.to_string())?;
+        let doc_key = crate::agent::teams::team_registry_doc_key(team);
+        let read_doc_bytes = |head: &xai_grok_session_kernel::step_fold::StateDocHead| -> Result<Vec<u8>, String> {
+            match &head.payload {
+                xai_grok_session_kernel::frame::Payload::Inline(raw) => Ok(raw.clone()),
+                xai_grok_session_kernel::frame::Payload::Cas(cas_ref) => {
+                    let hash = blake3::Hash::from_hex(&cas_ref.blake3)
+                        .map_err(|error| format!("Invalid Layer 4A team blob hash: {error}"))?;
+                    crate::session::storage::journal_v2::read_cas_blob(&directory, hash.as_bytes())
+                        .map_err(|error| format!("Invalid Layer 4A team state blob: {error}"))
+                }
+            }
+        };
+        if let Ok(folded) = crate::session::storage::journal_v2::read_step_state(
+            &directory,
+            crate::session::storage::journal_v2::DEFAULT_MAX_CRASH_RESTARTS,
+        ) {
+            if let Some(head) = folded.state_docs.get(&doc_key) {
+                let bytes = read_doc_bytes(head)?;
+                return serde_json::from_slice(&bytes)
+                    .map_err(|error| format!("Invalid Layer 4A team registry: {error}"));
+            }
+            // Read-only migration fallback for pre-disambiguation `"team:<team>"` registry docs
+            // (ignores incompatible `TeamStateDoc` JSON objects without failing).
+            let legacy_key = format!("team:{team}");
+            if let Some(head) = folded.state_docs.get(&legacy_key)
+                && let Ok(bytes) = read_doc_bytes(head)
+                && let Ok(records) = serde_json::from_slice(&bytes)
+            {
+                return Ok(records);
+            }
+        }
+        // Read-only fallback for pre-Wave-4B sessions that have not yet migrated into StateDocUpdated.
+        let path = directory.join("native_agents.json");
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| format!("Invalid native agent registry: {error}")),
@@ -497,17 +537,199 @@ impl coordinator::ChildRunner for ShellChildRunner {
             .get()
             .resident_handle(&acp::SessionId::new(team))
             .ok_or_else(|| "Root session is unavailable".to_owned())?;
-        let directory = crate::session::persistence::ensure_owner_only_session_dir(&handle.info)
-            .map_err(|error| error.to_string())?;
-        let temporary = directory.join(format!(".native-agents-{}.tmp", uuid::Uuid::now_v7()));
-        let bytes = serde_json::to_vec(records).map_err(|error| error.to_string())?;
-        crate::util::secure_file::write_secure_file(&temporary, &bytes)
-            .map_err(|error| error.to_string())?;
-        if let Err(error) = std::fs::rename(&temporary, directory.join("native_agents.json")) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error.to_string());
+        let mut bytes = serde_json::to_vec(records).map_err(|error| error.to_string())?;
+        let doc_key = crate::agent::teams::team_registry_doc_key(team);
+        let mut queues = self.team_state_doc_queues.borrow_mut();
+        if let Some(queue) = queues.get(team)
+            && queue.matches_target(&doc_key, &handle.persistence_tx)
+        {
+            match queue.enqueue(bytes) {
+                Ok(()) => return Ok(()),
+                Err(returned) => {
+                    bytes = returned;
+                }
+            }
         }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return Err("Layer 4A team persistence requires an active Tokio runtime".to_owned());
+        };
+        let host = crate::session::script_replay_host::SessionScriptReplayHost::new(
+            handle.persistence_tx.clone(),
+        );
+        let queue = crate::agent::teams::TeamStateDocQueue::spawn(doc_key, host, &rt);
+        queue
+            .enqueue(bytes)
+            .map_err(|_| "Layer 4A team persistence queue closed".to_owned())?;
+        queues.insert(team.to_owned(), queue);
         Ok(())
+    }
+
+    fn team_topology(
+        &self,
+        _team: &str,
+    ) -> Option<xai_grok_tools::implementations::grok_build::task::types::TeamTopologyMode> {
+        use xai_grok_tools::implementations::grok_build::task::types::TeamTopologyMode;
+        let configured = self
+            .agent_ref
+            .get()
+            .cfg
+            .borrow()
+            .agent_teams
+            .topology_mode
+            .as_deref()
+            .and_then(TeamTopologyMode::parse);
+        Some(configured.unwrap_or(TeamTopologyMode::HubAndSpoke))
+    }
+
+    fn team_wait_timeout_bounds(&self, _team: &str) -> (Option<u64>, Option<u64>) {
+        let cfg = self.agent_ref.get().cfg.borrow();
+        (
+            cfg.agent_teams.min_wait_timeout_ms,
+            cfg.agent_teams.max_wait_timeout_ms,
+        )
+    }
+
+    fn team_max_resident_workers(&self, _team: &str) -> Option<usize> {
+        let cfg = self.agent_ref.get().cfg.borrow();
+        Some(
+            cfg.agent_teams
+                .max_resident_workers
+                .unwrap_or(crate::agent::teams::DEFAULT_MAX_RESIDENT_WORKERS),
+        )
+    }
+
+    fn admit_team_worker_residency(
+        &self,
+        team: &str,
+        worker_id: &str,
+        replacing_worker_id: Option<&str>,
+        active_worker_ids: &std::collections::HashSet<String>,
+    ) -> Result<Option<String>, String> {
+        let cap = self
+            .team_max_resident_workers(team)
+            .unwrap_or(crate::agent::teams::DEFAULT_MAX_RESIDENT_WORKERS);
+        let agent = self.agent_ref.get();
+        let mut residencies = self.team_residencies.borrow_mut();
+        let residency = residencies
+            .entry(team.to_owned())
+            .or_insert_with(|| crate::agent::teams::V2Residency::new(cap));
+        residency.set_max_resident(cap);
+        let previous = residency.clone();
+        if let Some(old_id) = replacing_worker_id {
+            residency.remove(old_id);
+        }
+        let mut eligibility = |candidate: &str| {
+            let mut e = crate::agent::teams::WorkerEvictionEligibility {
+                active_turns: u32::from(active_worker_ids.contains(candidate)),
+                has_pending_approval: false,
+                has_running_hook: false,
+            };
+            if let Some(handle) = agent.resident_handle(&acp::SessionId::new(candidate)) {
+                if handle
+                    .current_prompt_id
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(true)
+                {
+                    e.active_turns = e.active_turns.max(1);
+                }
+                if handle
+                    .pending_interactions
+                    .lock()
+                    .map(|g| !g.is_empty())
+                    .unwrap_or(true)
+                {
+                    e.has_pending_approval = true;
+                }
+            }
+            e
+        };
+        let mut evicted_ids = match residency.evict_to_cap(cap, &mut eligibility) {
+            Ok(ids) => ids,
+            Err(err) => {
+                *residency = previous;
+                return Err(err.to_string());
+            }
+        };
+        let primary_evicted = match residency.admit_or_evict(worker_id.to_owned(), eligibility) {
+            Ok(evicted) => evicted,
+            Err(err) => {
+                *residency = previous;
+                return Err(err.to_string());
+            }
+        };
+        if let Some(evicted_id) = primary_evicted {
+            evicted_ids.push(evicted_id);
+        }
+        drop(residencies);
+        for evicted_id in &evicted_ids {
+            agent.request_session_shutdown(&acp::SessionId::new(evicted_id.as_str()));
+        }
+        Ok(evicted_ids.into_iter().next())
+    }
+
+    fn touch_team_worker_residency(&self, team: &str, worker_id: &str) {
+        if let Some(residency) = self.team_residencies.borrow_mut().get_mut(team) {
+            residency.touch(worker_id);
+        }
+    }
+
+    fn release_team_worker_residency(&self, team: &str, worker_id: Option<&str>) {
+        let mut residencies = self.team_residencies.borrow_mut();
+        match worker_id {
+            Some(id) => {
+                if let Some(residency) = residencies.get_mut(team) {
+                    residency.remove(id);
+                }
+            }
+            None => {
+                residencies.remove(team);
+            }
+        }
+    }
+
+    fn triage_native_message(
+        &self,
+        input: &xai_grok_tools::implementations::grok_build::task::types::NativeMessageTriageInput<'_>,
+    ) -> xai_grok_tools::implementations::grok_build::task::types::NativeMessageTriageDecision {
+        use crate::agent::teams::{
+            AmbientDecision, AmbientDeliveryMode, AmbientTriageInput, TeamMemberState,
+            triage_inbound_event,
+        };
+        use xai_grok_tools::implementations::grok_build::task::types::NativeMessageTriageDecision;
+
+        let recipient_state = if input.recipient_draining {
+            TeamMemberState::Draining
+        } else if input.recipient_idle_parked {
+            TeamMemberState::IdleParked
+        } else {
+            TeamMemberState::Running
+        };
+        let delivery_mode = if input.trigger_turn {
+            AmbientDeliveryMode::WakeWorker
+        } else {
+            AmbientDeliveryMode::Notify
+        };
+        match triage_inbound_event(&AmbientTriageInput {
+            sender_id: input.sender_id,
+            recipient_id: input.recipient_id,
+            recipient_state,
+            recipient_active_turns: input.recipient_active_turns,
+            recipient_muted: false,
+            trigger_turn: input.trigger_turn,
+            delivery_mode,
+            pending_non_urgent_from_sender: input.pending_non_urgent_from_sender,
+            supersedes_pending_notify: input.supersedes_pending_notify,
+        }) {
+            AmbientDecision::WakeNow => NativeMessageTriageDecision::WakeNow,
+            AmbientDecision::DeferQueued => NativeMessageTriageDecision::DeferQueued,
+            AmbientDecision::DropSuperseded { reason } => {
+                NativeMessageTriageDecision::DropSuperseded { reason }
+            }
+            AmbientDecision::ExplicitlyRejected { reason } => {
+                NativeMessageTriageDecision::ExplicitlyRejected { reason }
+            }
+        }
     }
 
     fn deliver_root_followup(
@@ -567,6 +789,8 @@ pub(crate) fn spawn_subagent_coordinator(
         agent_ref,
         presentations: Default::default(),
         owners: Default::default(),
+        team_state_doc_queues: Default::default(),
+        team_residencies: Default::default(),
     };
     let limit_sink: coordinator::SubagentLimitSink = std::sync::Arc::new(log_limit_notice);
     let config = coordinator::CoordinatorConfig {
@@ -897,5 +1121,140 @@ mod address_tests {
             }
             _ => panic!("expected ExtNotification"),
         }
+    }
+
+    #[tokio::test]
+    async fn shell_child_runner_propagates_agent_teams_knobs_residency_and_ambient_triage() {
+        use super::{GatewaySender, LocalRef, MvpAgent, ShellChildRunner};
+        use std::collections::HashSet;
+        use xai_grok_tools::implementations::grok_build::task::coordinator::ChildRunner;
+        use xai_grok_tools::implementations::grok_build::task::types::{
+            NativeMessageTriageDecision, NativeMessageTriageInput, TeamTopologyMode,
+        };
+
+        let auth_dir = tempfile::tempdir().unwrap();
+        let auth_manager = std::sync::Arc::new(xai_grok_login::AuthManager::new(
+            auth_dir.path(),
+            xai_grok_login::GrokComConfig::default(),
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cfg = crate::agent::config::Config::default();
+        cfg.agent_teams.topology_mode = Some("peer_mesh".into());
+        cfg.agent_teams.max_resident_workers = Some(2);
+        cfg.agent_teams.min_wait_timeout_ms = Some(20_000);
+        cfg.agent_teams.max_wait_timeout_ms = Some(60_000);
+
+        let agent = std::rc::Rc::new(
+            MvpAgent::new(GatewaySender::new(tx), &cfg, auth_manager, None, None)
+                .expect("valid test config"),
+        );
+        let runner = ShellChildRunner {
+            agent_ref: LocalRef::new(&agent),
+            owners: Default::default(),
+            presentations: Default::default(),
+            team_state_doc_queues: Default::default(),
+            team_residencies: Default::default(),
+        };
+
+        // All four [agent_teams] config knobs propagate live through ShellChildRunner.
+        assert_eq!(runner.team_topology("team-1"), Some(TeamTopologyMode::PeerMesh));
+        assert_eq!(runner.team_max_resident_workers("team-1"), Some(2));
+        assert_eq!(
+            runner.team_wait_timeout_bounds("team-1"),
+            (Some(20_000), Some(60_000))
+        );
+
+        // V2Residency cap (2) is enforced live: active workers cannot be evicted, idle LRU worker is evicted.
+        let mut active = HashSet::from(["w1".to_owned(), "w2".to_owned()]);
+        assert_eq!(
+            runner
+                .admit_team_worker_residency("team-1", "w1", None, &active)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            runner
+                .admit_team_worker_residency("team-1", "w2", None, &active)
+                .unwrap(),
+            None
+        );
+        let cap_err = runner
+            .admit_team_worker_residency("team-1", "w3", None, &active)
+            .unwrap_err();
+        assert!(
+            cap_err.contains("resident worker cap (2)"),
+            "unexpected cap err: {cap_err}"
+        );
+        // Touch w1 so w2 is LRU, mark both idle -> w3 evicts w2.
+        runner.touch_team_worker_residency("team-1", "w1");
+        active.clear();
+        assert_eq!(
+            runner
+                .admit_team_worker_residency("team-1", "w3", None, &active)
+                .unwrap(),
+            Some("w2".to_owned())
+        );
+
+        // Live cap shrink from 2 -> 1 drains excess idle workers so resident_count <= 1.
+        agent.cfg.borrow_mut().agent_teams.max_resident_workers = Some(1);
+        assert_eq!(
+            runner
+                .admit_team_worker_residency("team-1", "w4", None, &active)
+                .unwrap(),
+            Some("w1".to_owned())
+        );
+        assert_eq!(
+            runner
+                .team_residencies
+                .borrow()
+                .get("team-1")
+                .unwrap()
+                .resident_count(),
+            1
+        );
+        assert_eq!(
+            runner
+                .team_residencies
+                .borrow()
+                .get("team-1")
+                .unwrap()
+                .resident_ids()
+                .collect::<Vec<_>>(),
+            vec!["w4"]
+        );
+
+        // Ambient triage delegates to triage_inbound_event.
+        assert_eq!(
+            runner.triage_native_message(&NativeMessageTriageInput {
+                sender_id: "w1",
+                recipient_id: "w1",
+                recipient_running: true,
+                recipient_idle_parked: false,
+                recipient_draining: false,
+                recipient_active_turns: 1,
+                trigger_turn: false,
+                pending_non_urgent_from_sender: 0,
+                supersedes_pending_notify: false,
+            }),
+            NativeMessageTriageDecision::DropSuperseded {
+                reason: "self_loop_suppressed"
+            }
+        );
+        assert_eq!(
+            runner.triage_native_message(&NativeMessageTriageInput {
+                sender_id: "root",
+                recipient_id: "w1",
+                recipient_running: false,
+                recipient_idle_parked: false,
+                recipient_draining: true,
+                recipient_active_turns: 0,
+                trigger_turn: true,
+                pending_non_urgent_from_sender: 0,
+                supersedes_pending_notify: false,
+            }),
+            NativeMessageTriageDecision::ExplicitlyRejected {
+                reason: "recipient_draining"
+            }
+        );
     }
 }

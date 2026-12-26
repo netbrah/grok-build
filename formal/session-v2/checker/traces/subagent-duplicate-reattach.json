@@ -1,0 +1,21 @@
+{
+  "model": "SubagentTopology",
+  "events": [
+    {
+      "op": "spawn",
+      "worker": "a1",
+      "parent": "root",
+      "plane": "Team",
+      "team_scope": "t1",
+      "cap_mode": "Write",
+      "depth": 1,
+      "has_team_tools": true,
+      "group_id": null
+    },
+    {
+      "op": "reattach",
+      "worker": "a1",
+      "handle_count": 2
+    }
+  ]
+}

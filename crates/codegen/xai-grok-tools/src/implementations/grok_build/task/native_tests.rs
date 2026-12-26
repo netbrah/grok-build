@@ -1127,3 +1127,606 @@ async fn teardown_session_wakes_and_clears_native_waiters_without_dropping_chann
     );
     harness.actor.abort();
 }
+
+#[test]
+fn native_wait_timeout_clamp_enforces_10s_floor_3600s_ceiling_and_zero_poll() {
+    use crate::implementations::grok_build::task::types::{
+        MAX_WAIT_TIMEOUT_MS, MIN_WAIT_TIMEOUT_MS, clamp_native_wait_timeout_ms,
+        clamp_native_wait_timeout_ms_with_bounds,
+    };
+    assert_eq!(clamp_native_wait_timeout_ms(0), 0);
+    assert_eq!(clamp_native_wait_timeout_ms(1), MIN_WAIT_TIMEOUT_MS);
+    assert_eq!(clamp_native_wait_timeout_ms(9_999), MIN_WAIT_TIMEOUT_MS);
+    assert_eq!(clamp_native_wait_timeout_ms(10_000), 10_000);
+    assert_eq!(clamp_native_wait_timeout_ms(60_000), 60_000);
+    assert_eq!(clamp_native_wait_timeout_ms(3_600_001), MAX_WAIT_TIMEOUT_MS);
+
+    // Custom [agent_teams] bounds stay inside [10_000, 3_600_000] and preserve 0 poll.
+    assert_eq!(
+        clamp_native_wait_timeout_ms_with_bounds(0, Some(20_000), Some(60_000)),
+        0
+    );
+    assert_eq!(
+        clamp_native_wait_timeout_ms_with_bounds(12_000, Some(20_000), Some(60_000)),
+        20_000
+    );
+    assert_eq!(
+        clamp_native_wait_timeout_ms_with_bounds(90_000, Some(20_000), Some(60_000)),
+        60_000
+    );
+    assert_eq!(
+        clamp_native_wait_timeout_ms_with_bounds(5_000, Some(1_000), Some(9_999_999)),
+        MIN_WAIT_TIMEOUT_MS
+    );
+}
+
+#[tokio::test]
+async fn native_mailbox_enforces_depth_64_and_32kib_body_limit_without_silent_truncation() {
+    use crate::implementations::grok_build::task::types::{
+        MAX_TEAM_MAILBOX_DEPTH, MAX_TEAM_MESSAGE_BYTES,
+    };
+
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    let worker_id = uuid::Uuid::now_v7().to_string();
+    harness
+        .backend
+        .spawn(named_request(&worker_id, "worker"), None)
+        .await
+        .unwrap();
+    harness.requests.recv().await.unwrap();
+    harness.started.recv().await.unwrap();
+    harness.finish_one.send(worker_id.clone()).unwrap();
+    harness.completions.recv().await.unwrap();
+
+    let root = mailbox_identity("parent", "parent");
+
+    // Oversized (>32 KiB) message body must be rejected before enqueueing.
+    let oversized = native_message(
+        &root,
+        "/root/worker",
+        &"x".repeat(MAX_TEAM_MESSAGE_BYTES + 1),
+        false,
+    );
+    let err = harness
+        .backend
+        .native_agent(
+            root.clone(),
+            NativeAgentOperation::Message {
+                target: "/root/worker".into(),
+                message: oversized,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("32768"), "unexpected error: {err}");
+
+    // Queue exactly 64 passive messages: all must succeed with status "queued".
+    for idx in 0..MAX_TEAM_MAILBOX_DEPTH {
+        let mut msg = native_message(&root, "/root/worker", &format!("msg-{idx:02}"), false);
+        msg.message_id = format!("m-{idx:02}");
+        let out = harness
+            .backend
+            .native_agent(
+                root.clone(),
+                NativeAgentOperation::Message {
+                    target: "/root/worker".into(),
+                    message: msg,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["status"], "queued");
+    }
+
+    // 65th message must be rejected loudly at enqueue time (never silently truncated on reload).
+    let mut overflow = native_message(&root, "/root/worker", "msg-64-overflow", false);
+    overflow.message_id = "m-64".into();
+    let full_err = harness
+        .backend
+        .native_agent(
+            root.clone(),
+            NativeAgentOperation::Message {
+                target: "/root/worker".into(),
+                message: overflow,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(full_err.contains("64"), "unexpected overflow error: {full_err}");
+
+    // Persisted registry must contain all 64 queued messages with zero truncation.
+    let saved = harness
+        .registry
+        .lock()
+        .unwrap()
+        .get("parent")
+        .cloned()
+        .expect("saved registry");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].mailbox.len(), MAX_TEAM_MAILBOX_DEPTH);
+    harness.actor.abort();
+
+    // Reload into a fresh coordinator and verify all 64 messages survive restart intact.
+    let reloaded = harness_with_options(RunnerBehavior::default(), CoordinatorConfig::default());
+    reloaded
+        .registry
+        .lock()
+        .unwrap()
+        .insert("parent".to_owned(), saved);
+    let roster = reloaded
+        .backend
+        .native_agent(
+            root.clone(),
+            NativeAgentOperation::List { path_prefix: None },
+        )
+        .await
+        .unwrap();
+    assert!(
+        roster["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|agent| agent["task_name"] == "/root/worker")
+    );
+    // Attempting to enqueue a 65th passive message after reload must still hit the 64 cap.
+    let post_reload_err = reloaded
+        .backend
+        .native_agent(
+            root.clone(),
+            NativeAgentOperation::Message {
+                target: "/root/worker".into(),
+                message: native_message(&root, "/root/worker", "post-reload-65th", false),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        post_reload_err.contains("64"),
+        "expected cap 64 after reload, got: {post_reload_err}"
+    );
+    reloaded.actor.abort();
+}
+
+#[tokio::test]
+async fn native_queued_followups_drain_in_strict_fifo_order() {
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    harness
+        .refuse_live_followups
+        .store(true, std::sync::atomic::Ordering::Release);
+    harness
+        .backend
+        .spawn(named_request("fifo-worker", "worker"), None)
+        .await
+        .unwrap();
+    harness.requests.recv().await.unwrap();
+    harness.started.recv().await.unwrap();
+
+    let root = mailbox_identity("parent", "parent");
+    let sequence = [
+        ("passive-0", false, None),
+        ("followup-1", true, Some("prompt-1")),
+        ("passive-2", false, None),
+        ("followup-2", true, Some("prompt-2")),
+        ("followup-3", true, Some("prompt-3")),
+    ];
+    for (idx, (body, is_followup, prompt_id)) in sequence.iter().enumerate() {
+        let mut msg = native_message(&root, "/root/worker", body, *is_followup);
+        msg.message_id = format!("fifo-{idx}");
+        if let Some(native) = msg.native.as_mut() {
+            native.trigger_prompt_id = prompt_id.map(str::to_owned);
+        }
+        let ack = harness
+            .backend
+            .native_agent(
+                root.clone(),
+                NativeAgentOperation::Message {
+                    target: "/root/worker".into(),
+                    message: msg,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack["status"], "queued");
+    }
+
+    // Re-enable live delivery for the resumed turn, then complete turn 1.
+    harness
+        .refuse_live_followups
+        .store(false, std::sync::atomic::Ordering::Release);
+    harness.finish_one.send("fifo-worker".into()).unwrap();
+    harness.completions.recv().await.unwrap();
+
+    let resumed = tokio::time::timeout(std::time::Duration::from_secs(2), harness.requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.resume_from.as_deref(), Some("fifo-worker"));
+    // FIFO: the FIRST queued follow-up (prompt-1), never the last (prompt-3), triggers the resume.
+    assert_eq!(resumed.parent_prompt_id.as_deref(), Some("prompt-1"));
+    harness.started.recv().await.unwrap();
+
+    let mut delivered_bodies = Vec::new();
+    for _ in 0..sequence.len() {
+        let delivered =
+            tokio::time::timeout(std::time::Duration::from_secs(2), harness.followups.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        delivered_bodies.push(delivered.body);
+    }
+    assert_eq!(
+        delivered_bodies,
+        vec![
+            "passive-0",
+            "followup-1",
+            "passive-2",
+            "followup-2",
+            "followup-3",
+        ]
+    );
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn native_residency_cap_wait_bounds_topology_and_ambient_triage_propagate() {
+    use crate::implementations::grok_build::task::types::TeamTopologyMode;
+
+    let mut harness = harness_with_options(
+        RunnerBehavior {
+            team_topology: Some(TeamTopologyMode::HubAndSpoke),
+            team_wait_timeout_bounds: (Some(20_000), Some(60_000)),
+            team_max_resident_workers: Some(2),
+            ..Default::default()
+        },
+        CoordinatorConfig::default(),
+    );
+
+    // Spawn 2 active workers -> fills residency cap of 2.
+    for (id, name) in [("w1", "alpha"), ("w2", "beta")] {
+        harness
+            .backend
+            .spawn(named_request(id, name), None)
+            .await
+            .unwrap();
+        harness.requests.recv().await.unwrap();
+        harness.started.recv().await.unwrap();
+    }
+
+    // 3rd active worker must be rejected while both resident workers have active turns.
+    let w3_res = harness
+        .backend
+        .spawn(named_request("w3", "gamma"), None)
+        .await
+        .unwrap();
+    assert!(!w3_res.success);
+    assert!(
+        w3_res
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("resident worker cap (2)")),
+        "expected residency cap rejection, got: {:?}",
+        w3_res.error
+    );
+
+    // Finish w1 so it becomes idle and evictable -> spawning w3 now succeeds via LRU eviction.
+    harness.finish_one.send("w1".into()).unwrap();
+    harness.completions.recv().await.unwrap();
+    let w3_ok = harness
+        .backend
+        .spawn(named_request("w3", "gamma"), None)
+        .await
+        .unwrap();
+    assert!(w3_ok.success);
+    harness.requests.recv().await.unwrap();
+    harness.started.recv().await.unwrap();
+
+    // HubAndSpoke blocks direct peer-to-peer mail (w2 -> w3).
+    let w2 = mailbox_identity("parent", "w2");
+    let peer_err = harness
+        .backend
+        .native_agent(
+            w2.clone(),
+            NativeAgentOperation::Message {
+                target: "/root/gamma".into(),
+                message: native_message(&w2, "/root/gamma", "peer hello", false),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(peer_err.contains("HubAndSpoke"), "unexpected err: {peer_err}");
+
+    // Ambient triage coalesces duplicate non-urgent notifications while recipient is busy.
+    harness
+        .refuse_live_followups
+        .store(true, std::sync::atomic::Ordering::Release);
+    let root = mailbox_identity("parent", "parent");
+    let first = harness
+        .backend
+        .native_agent(
+            root.clone(),
+            NativeAgentOperation::Message {
+                target: "/root/beta".into(),
+                message: native_message(&root, "/root/beta", "status ping", false),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["status"], "queued");
+    let dup = harness
+        .backend
+        .native_agent(
+            root.clone(),
+            NativeAgentOperation::Message {
+                target: "/root/beta".into(),
+                message: native_message(&root, "/root/beta", "status ping", false),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup["status"], "superseded");
+    assert_eq!(dup["reason"], "coalesced_duplicate_non_urgent_burst");
+
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn notify_native_completion_preserves_queued_followup_when_resume_is_blocked() {
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    harness
+        .refuse_live_followups
+        .store(true, std::sync::atomic::Ordering::Release);
+    let worker_id = uuid::Uuid::now_v7().to_string();
+    harness
+        .backend
+        .spawn(named_request(&worker_id, "worker"), None)
+        .await
+        .unwrap();
+    harness.requests.recv().await.unwrap();
+    harness.started.recv().await.unwrap();
+
+    // Queue passive-0, followup-1, passive-2 while the worker is busy.
+    let root = mailbox_identity("parent", "parent");
+    for (idx, (body, triggers)) in [
+        ("passive-0", false),
+        ("followup-1", true),
+        ("passive-2", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut msg = native_message(&root, "/root/worker", body, triggers);
+        msg.message_id = format!("keep-{idx}");
+        let ack = harness
+            .backend
+            .native_agent(
+                root.clone(),
+                NativeAgentOperation::Message {
+                    target: "/root/worker".into(),
+                    message: msg,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack["status"], "queued");
+    }
+
+    // Stop the parent session right before the worker completes so resume inside
+    // `notify_native_completion` fails with "The parent session is stopped".
+    parent_backend(&harness).cancel_parent_session().await;
+    let _ = harness.finish_one.send(worker_id.clone());
+    harness.completions.recv().await.unwrap();
+
+    // No resumed worker was started, AND followup-1 must NOT be silently dropped:
+    // it must remain in its exact FIFO index (index 1) in the persisted mailbox!
+    assert!(harness.requests.try_recv().is_err());
+    let saved = harness
+        .registry
+        .lock()
+        .unwrap()
+        .get("parent")
+        .cloned()
+        .expect("saved registry");
+    assert_eq!(saved.len(), 1);
+    let bodies: Vec<&str> = saved[0].mailbox.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(bodies, vec!["passive-0", "followup-1", "passive-2"]);
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn native_followup_to_full_idle_mailbox_rejects_without_spawning_resumed_worker() {
+    use crate::implementations::grok_build::task::types::MAX_TEAM_MAILBOX_DEPTH;
+
+    let mut harness = harness(false, std::time::Duration::from_secs(60));
+    let worker_id = uuid::Uuid::now_v7().to_string();
+    harness
+        .backend
+        .spawn(named_request(&worker_id, "worker"), None)
+        .await
+        .unwrap();
+    harness.requests.recv().await.unwrap();
+    harness.started.recv().await.unwrap();
+    harness.finish_one.send(worker_id.clone()).unwrap();
+    harness.completions.recv().await.unwrap();
+
+    let root = mailbox_identity("parent", "parent");
+    for idx in 0..MAX_TEAM_MAILBOX_DEPTH {
+        let mut msg = native_message(&root, "/root/worker", &format!("passive-{idx}"), false);
+        msg.message_id = format!("full-{idx}");
+        let ack = harness
+            .backend
+            .native_agent(
+                root.clone(),
+                NativeAgentOperation::Message {
+                    target: "/root/worker".into(),
+                    message: msg,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack["status"], "queued");
+    }
+
+    // Sending a 65th triggering follow-up to the full IdleParked worker must fail
+    // BEFORE calling `handle_spawn` (no phantom resumed worker, agent_id unchanged).
+    let err = harness
+        .backend
+        .native_agent(
+            root.clone(),
+            NativeAgentOperation::Message {
+                target: "/root/worker".into(),
+                message: native_message(&root, "/root/worker", "overflow-followup", true),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("64"), "expected mailbox-full error, got: {err}");
+    assert!(
+        harness.requests.try_recv().is_err(),
+        "must not spawn a resumed worker when recipient mailbox is already full"
+    );
+    let saved = harness
+        .registry
+        .lock()
+        .unwrap()
+        .get("parent")
+        .cloned()
+        .expect("saved registry");
+    assert_eq!(saved[0].agent_id, worker_id);
+    assert_eq!(saved[0].mailbox.len(), MAX_TEAM_MAILBOX_DEPTH);
+    harness.actor.abort();
+}
+
+#[tokio::test]
+async fn native_residency_protects_queued_workers_and_does_not_evict_on_admission_reject() {
+    use crate::implementations::grok_build::task::admission::{LimitBehavior, SubagentLimits};
+
+    // Part A: Queued native workers (waiting at max_concurrent=1) must NOT be evicted as idle.
+    let mut queued_harness = harness_with_options(
+        RunnerBehavior {
+            team_max_resident_workers: Some(2),
+            ..Default::default()
+        },
+        CoordinatorConfig {
+            limits: SubagentLimits {
+                max_concurrent: 1,
+                behavior: LimitBehavior::Queue,
+            },
+            ..CoordinatorConfig::default()
+        },
+    );
+    // w1 starts active; w2 enters self.queued.
+    queued_harness
+        .backend
+        .spawn(named_request("w1", "alpha"), None)
+        .await
+        .unwrap();
+    queued_harness.requests.recv().await.unwrap();
+    queued_harness.started.recv().await.unwrap();
+
+    let w2_backend = queued_harness.backend.clone();
+    let w2_task = tokio::spawn(async move { w2_backend.spawn(named_request("w2", "beta"), None).await });
+    // Wait until w2 is registered in the residency tracker (queued in self.queued).
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let len = queued_harness
+                .residencies
+                .lock()
+                .unwrap()
+                .get("parent")
+                .map_or(0, |order| order.len());
+            if len == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("w2 should be admitted into residency while queued");
+
+    // w3 must be rejected at residency cap 2 because w1 is active and w2 is queued (not idle!).
+    let w3_res = queued_harness
+        .backend
+        .spawn(named_request("w3", "gamma"), None)
+        .await
+        .unwrap();
+    assert!(!w3_res.success);
+    assert!(
+        w3_res
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("resident worker cap (2)")),
+        "expected residency cap rejection while w2 is queued, got: {:?}",
+        w3_res.error
+    );
+    assert_eq!(
+        queued_harness
+            .residencies
+            .lock()
+            .unwrap()
+            .get("parent")
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["w1", "w2"]
+    );
+    w2_task.abort();
+    queued_harness.actor.abort();
+
+    // Part B: AdmissionDecision::Reject (LimitBehavior::Fail) must NOT evict an idle resident worker.
+    let mut reject_harness = harness_with_options(
+        RunnerBehavior {
+            team_max_resident_workers: Some(2),
+            ..Default::default()
+        },
+        CoordinatorConfig {
+            limits: SubagentLimits {
+                max_concurrent: 1,
+                behavior: LimitBehavior::Fail,
+            },
+            ..CoordinatorConfig::default()
+        },
+    );
+    // Spawn w1 and finish it -> w1 is idle & resident.
+    reject_harness
+        .backend
+        .spawn(named_request("w1", "alpha"), None)
+        .await
+        .unwrap();
+    reject_harness.requests.recv().await.unwrap();
+    reject_harness.started.recv().await.unwrap();
+    reject_harness.finish_one.send("w1".into()).unwrap();
+    reject_harness.completions.recv().await.unwrap();
+
+    // Spawn w2 -> active & resident (residency is now [w1 (idle), w2 (active)], full at cap 2).
+    reject_harness
+        .backend
+        .spawn(named_request("w2", "beta"), None)
+        .await
+        .unwrap();
+    reject_harness.requests.recv().await.unwrap();
+    reject_harness.started.recv().await.unwrap();
+
+    // Spawn w3 -> hits AdmissionDecision::Reject (max_concurrent=1, LimitBehavior::Fail).
+    // w1 must NOT be evicted from residency by the rejected spawn!
+    let w3_reject = reject_harness
+        .backend
+        .spawn(named_request("w3", "gamma"), None)
+        .await
+        .unwrap();
+    assert!(!w3_reject.success);
+    assert_eq!(
+        reject_harness
+            .residencies
+            .lock()
+            .unwrap()
+            .get("parent")
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["w1", "w2"],
+        "AdmissionDecision::Reject must not evict idle resident worker w1"
+    );
+    reject_harness.actor.abort();
+}

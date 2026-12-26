@@ -13,6 +13,7 @@ use xai_grok_sampling_types::{
 use xai_grok_shell_base::provider::{AuthMethod, Deployment, RouteProfile};
 
 const LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
+pub(crate) const OPENAI_SUBAGENT_HEADER_VALUE: &str = "collab_spawn";
 const RESERVED: [&str; 4] = ["web_search", "tool_search", "search_files", "clock"];
 
 #[derive(Default)]
@@ -54,33 +55,41 @@ impl SamplingClient {
         }
         if let Some(child) = &self.codex_child
             && self.wire.multi_agent.supports_subagent_headers
-            && self.provider.auth_method == AuthMethod::SessionToken
         {
-            let bounded = |id: &str| {
-                HeaderValue::from_str(id)
-                    .ok()
-                    .filter(|_| (1..=128).contains(&id.len()))
-                    .ok_or(SamplingError::InvalidConfiguration(
-                        "invalid child session identifier",
-                    ))
-            };
-            headers.insert(
-                "x-openai-subagent",
-                HeaderValue::from_static("thread_spawn"),
-            );
-            headers.insert(
-                "x-codex-parent-thread-id",
-                bounded(&child.parent_thread_id)?,
-            );
-            headers.insert("x-codex-window-id", bounded(&child.window_id)?);
-            let metadata =
-                json!({"thread_id":child.window_id,"parent_thread_id":child.parent_thread_id});
-            headers.insert(
-                "x-codex-turn-metadata",
-                HeaderValue::from_str(&metadata.to_string()).map_err(|_| {
-                    SamplingError::InvalidConfiguration("invalid child turn metadata")
-                })?,
-            );
+            if self.provider.auth_method == AuthMethod::SessionToken {
+                let bounded = |id: &str| {
+                    HeaderValue::from_str(id)
+                        .ok()
+                        .filter(|_| (1..=128).contains(&id.len()))
+                        .ok_or(SamplingError::InvalidConfiguration(
+                            "invalid child session identifier",
+                        ))
+                };
+                headers.insert(
+                    "x-openai-subagent",
+                    HeaderValue::from_static(OPENAI_SUBAGENT_HEADER_VALUE),
+                );
+                headers.insert(
+                    "x-codex-parent-thread-id",
+                    bounded(&child.parent_thread_id)?,
+                );
+                headers.insert("x-codex-window-id", bounded(&child.window_id)?);
+                let metadata = json!({
+                    "thread_id": child.window_id,
+                    "parent_thread_id": child.parent_thread_id
+                });
+                headers.insert(
+                    "x-codex-turn-metadata",
+                    HeaderValue::from_str(&metadata.to_string()).map_err(|_| {
+                        SamplingError::InvalidConfiguration("invalid child turn metadata")
+                    })?,
+                );
+            } else if self.provider.profile == RouteProfile::OpenAiPublicApi {
+                headers.insert(
+                    "x-openai-subagent",
+                    HeaderValue::from_static(OPENAI_SUBAGENT_HEADER_VALUE),
+                );
+            }
         }
         Ok(())
     }
@@ -1181,8 +1190,9 @@ mod tests {
         client.finalize_headers(&mut http).unwrap();
         assert_eq!(
             http.headers().get("x-openai-subagent").unwrap(),
-            "thread_spawn"
+            "collab_spawn"
         );
+        assert!(!http.headers().contains_key("openai-beta"));
         assert_eq!(
             http.headers().get("x-codex-parent-thread-id").unwrap(),
             "parent"
@@ -1210,6 +1220,43 @@ mod tests {
         let mut alias: rs::OutputItem = serde_json::from_value(body["input"][0].clone()).unwrap();
         attempt.normalize_item(&mut alias).unwrap();
         assert!(matches!(alias, rs::OutputItem::FunctionCall(c) if c.name == "web_search"));
+    }
+
+    #[test]
+    fn openai_public_api_stamps_collab_spawn_only_when_supported_and_blocks_spoofing() {
+        let mut client = client("https://api.openai.com/v1");
+        client.wire.multi_agent.supports_subagent_headers = true;
+        client.codex_child = Some(crate::config::CodexChild {
+            parent_thread_id: "parent-1".into(),
+            window_id: "child-1".into(),
+        });
+        let mut http = client
+            .post(client.endpoint("responses"))
+            .builder
+            .header("x-openai-subagent", "spoof")
+            .header("x-codex-parent-thread-id", "spoof-parent")
+            .build()
+            .unwrap();
+        client.finalize_headers(&mut http).unwrap();
+        assert_eq!(
+            http.headers().get("x-openai-subagent").unwrap(),
+            "collab_spawn"
+        );
+        assert!(!http.headers().contains_key("x-codex-parent-thread-id"));
+        assert!(!http.headers().contains_key("x-codex-window-id"));
+        assert!(!http.headers().contains_key("openai-beta"));
+
+        // When supports_subagent_headers is false, user spoofing stays blocked.
+        client.wire.multi_agent.supports_subagent_headers = false;
+        let mut spoofed = client
+            .post(client.endpoint("responses"))
+            .builder
+            .header("x-openai-subagent", "spoof")
+            .build()
+            .unwrap();
+        client.finalize_headers(&mut spoofed).unwrap();
+        assert!(!spoofed.headers().contains_key("x-openai-subagent"));
+        assert!(!spoofed.headers().contains_key("openai-beta"));
     }
 
     #[test]

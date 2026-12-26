@@ -12,11 +12,12 @@ from matrix import ROOT, read_matrix
 from pairing import pairing
 from replay import replay
 from step_execution import step_execution
+from subagent_topology import subagent_topology
 
 
 CHECKS = {"JournalAtomicity": journal, "CompactionV2": compaction,
           "BindingReplay": replay, "ToolSchemaPairing": pairing,
-          "StepExecution": step_execution}
+          "StepExecution": step_execution, "SubagentTopology": subagent_topology}
 
 
 def check(path, model=None):

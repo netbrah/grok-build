@@ -1407,6 +1407,21 @@ pub(crate) async fn run_shell_child(
         group: request.runtime_overrides.group.clone(),
         time_limit_ms: request.runtime_overrides.time_limit_ms,
         spawning_turn: request.parent_prompt_id.clone(),
+        team_id: request
+            .runtime_overrides
+            .native_agent
+            .as_ref()
+            .map(|_| ctx.parent_session_id.clone()),
+        team_role: request
+            .runtime_overrides
+            .native_agent
+            .as_ref()
+            .map(|_| request.subagent_type.clone()),
+        topology_mode: request
+            .runtime_overrides
+            .native_agent
+            .as_ref()
+            .map(|_| ctx.team_topology_mode.as_str().to_owned()),
     };
     if let Err(error) = completion_data.admit(contract, is_wake).await {
         let msg = format!("Subagent admission was not confirmed: {error}");

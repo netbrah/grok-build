@@ -26,6 +26,7 @@ struct TestControl {
     admission_gate: Option<AdmissionGate>,
     admitted_messages: Option<mpsc::UnboundedSender<(ActiveAgentMessageOperation, String)>>,
     followups: mpsc::UnboundedSender<AgentMailboxMessage>,
+    refuse_live_followups: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interruptions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -88,6 +89,12 @@ impl ChildControl for TestControl {
     }
 
     fn deliver_followup(&self, message: &AgentMailboxMessage) -> bool {
+        if self
+            .refuse_live_followups
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
         self.followups.send(message.clone()).is_ok()
     }
 }
@@ -118,6 +125,12 @@ pub(in crate::implementations::grok_build::task::coordinator) struct RunnerBehav
         Option<fn(&str) -> DurableResumeMetadata>,
     pub(in crate::implementations::grok_build::task::coordinator) resolve_ceiling:
         Option<fn(&SubagentRequest) -> SubagentInheritedCeiling>,
+    pub(in crate::implementations::grok_build::task::coordinator) team_topology:
+        Option<crate::implementations::grok_build::task::types::TeamTopologyMode>,
+    pub(in crate::implementations::grok_build::task::coordinator) team_wait_timeout_bounds:
+        (Option<u64>, Option<u64>),
+    pub(in crate::implementations::grok_build::task::coordinator) team_max_resident_workers:
+        Option<usize>,
 }
 
 struct TestRunner {
@@ -140,9 +153,13 @@ struct TestRunner {
     admitted_messages: Option<mpsc::UnboundedSender<(ActiveAgentMessageOperation, String)>>,
     admission_gate: Option<AdmissionGate>,
     followups: mpsc::UnboundedSender<AgentMailboxMessage>,
+    refuse_live_followups: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interruptions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     registry:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<NativeAgentRecord>>>>,
+    residencies: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<String>>>,
+    >,
 }
 
 impl ChildRunner for TestRunner {
@@ -175,6 +192,7 @@ impl ChildRunner for TestRunner {
         let admitted_messages = self.admitted_messages.clone();
         let admission_gate = self.admission_gate.clone();
         let followups = self.followups.clone();
+        let refuse_live_followups = self.refuse_live_followups.clone();
         let interruptions = self.interruptions.clone();
         let failed_wake_teardown_ready = self.failed_wake_teardown_ready.clone();
         Box::pin(async move {
@@ -284,6 +302,7 @@ impl ChildRunner for TestRunner {
                         None
                     },
                     followups,
+                    refuse_live_followups,
                     interruptions,
                 },
             };
@@ -443,6 +462,90 @@ impl ChildRunner for TestRunner {
     fn deliver_root_followup(&self, _root_session_id: &str, message: &AgentMailboxMessage) -> bool {
         message.native.is_some() && self.followups.send(message.clone()).is_ok()
     }
+
+    fn team_topology(
+        &self,
+        _team: &str,
+    ) -> Option<crate::implementations::grok_build::task::types::TeamTopologyMode> {
+        self.behavior.team_topology
+    }
+
+    fn team_wait_timeout_bounds(&self, _team: &str) -> (Option<u64>, Option<u64>) {
+        self.behavior.team_wait_timeout_bounds
+    }
+
+    fn team_max_resident_workers(&self, _team: &str) -> Option<usize> {
+        self.behavior.team_max_resident_workers
+    }
+
+    fn admit_team_worker_residency(
+        &self,
+        team: &str,
+        worker_id: &str,
+        replacing_worker_id: Option<&str>,
+        active_worker_ids: &std::collections::HashSet<String>,
+    ) -> Result<Option<String>, String> {
+        let Some(cap) = self.behavior.team_max_resident_workers else {
+            return Ok(None);
+        };
+        let cap = cap.max(1);
+        let mut map = self.residencies.lock().unwrap();
+        let order = map.entry(team.to_owned()).or_default();
+        let prev = order.clone();
+        if let Some(old_id) = replacing_worker_id
+            && let Some(pos) = order.iter().position(|id| id == old_id)
+        {
+            order.remove(pos);
+        }
+        if let Some(pos) = order.iter().position(|id| id == worker_id) {
+            if let Some(id) = order.remove(pos) {
+                order.push_back(id);
+            }
+            return Ok(None);
+        }
+        if order.len() < cap {
+            order.push_back(worker_id.to_owned());
+            return Ok(None);
+        }
+        let Some(evict_pos) = order
+            .iter()
+            .position(|candidate| !active_worker_ids.contains(candidate))
+        else {
+            *order = prev;
+            return Err(format!(
+                "resident worker cap ({cap}) reached with no idle evictable worker"
+            ));
+        };
+        let evicted = order.remove(evict_pos);
+        order.push_back(worker_id.to_owned());
+        Ok(evicted)
+    }
+
+    fn touch_team_worker_residency(&self, team: &str, worker_id: &str) {
+        let mut map = self.residencies.lock().unwrap();
+        if let Some(order) = map.get_mut(team)
+            && let Some(pos) = order.iter().position(|id| id == worker_id)
+            && let Some(id) = order.remove(pos)
+        {
+            order.push_back(id);
+        }
+    }
+
+    fn release_team_worker_residency(&self, team: &str, worker_id: Option<&str>) {
+        let mut map = self.residencies.lock().unwrap();
+        match worker_id {
+            Some(id) => {
+                if let Some(order) = map.get_mut(team)
+                    && let Some(pos) = order.iter().position(|existing| existing == id)
+                {
+                    order.remove(pos);
+                }
+            }
+            None => {
+                map.remove(team);
+            }
+        }
+    }
 }
 
 fn finished_result(request: &SubagentRequest) -> SubagentResult {
@@ -537,10 +640,15 @@ pub(in crate::implementations::grok_build::task::coordinator) struct Harness {
         mpsc::UnboundedReceiver<(ActiveAgentMessageOperation, String)>,
     pub(in crate::implementations::grok_build::task::coordinator) followups:
         mpsc::UnboundedReceiver<AgentMailboxMessage>,
+    pub(in crate::implementations::grok_build::task::coordinator) refuse_live_followups:
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(in crate::implementations::grok_build::task::coordinator) interruptions:
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub(in crate::implementations::grok_build::task::coordinator) registry:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<NativeAgentRecord>>>>,
+    pub(in crate::implementations::grok_build::task::coordinator) residencies: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<String>>>,
+    >,
     pub(in crate::implementations::grok_build::task::coordinator) actor: tokio::task::JoinHandle<()>,
 }
 
@@ -590,8 +698,10 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
     let (wake_run_tx, wake_runs) = mpsc::unbounded_channel();
     let (admitted_message_tx, admitted_messages) = mpsc::unbounded_channel();
     let (followup_tx, followups) = mpsc::unbounded_channel();
+    let refuse_live_followups = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let interruptions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let registry = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let residencies = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let actor = tokio::spawn(
         SubagentCoordinator::from_channel(
             command_rx,
@@ -613,8 +723,10 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
                 admitted_messages: Some(admitted_message_tx),
                 admission_gate: None,
                 followups: followup_tx,
+                refuse_live_followups: refuse_live_followups.clone(),
                 interruptions: interruptions.clone(),
                 registry: registry.clone(),
+                residencies: residencies.clone(),
             },
             config,
         )
@@ -640,8 +752,10 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
         wake_runs,
         admitted_messages,
         followups,
+        refuse_live_followups,
         interruptions,
         registry,
+        residencies,
         actor,
     }
 }
@@ -672,8 +786,10 @@ fn harness_with_admission_gate(
     let (wake_run_tx, wake_runs) = mpsc::unbounded_channel();
     let (admitted_message_tx, admitted_messages) = mpsc::unbounded_channel();
     let (followup_tx, followups) = mpsc::unbounded_channel();
+    let refuse_live_followups = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let interruptions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let registry = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let residencies = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let (entered_tx, admission_entered) = mpsc::unbounded_channel();
     let (admission_release, _) = tokio::sync::broadcast::channel(4);
     let gate = AdmissionGate {
@@ -704,8 +820,10 @@ fn harness_with_admission_gate(
                 admitted_messages: Some(admitted_message_tx),
                 admission_gate: Some(gate),
                 followups: followup_tx,
+                refuse_live_followups: refuse_live_followups.clone(),
                 interruptions: interruptions.clone(),
                 registry: registry.clone(),
+                residencies: residencies.clone(),
             },
             config,
         )
@@ -729,8 +847,10 @@ fn harness_with_admission_gate(
             wake_runs,
             admitted_messages,
             followups,
+            refuse_live_followups,
             interruptions,
             registry,
+            residencies,
             actor,
         },
         admission_entered,

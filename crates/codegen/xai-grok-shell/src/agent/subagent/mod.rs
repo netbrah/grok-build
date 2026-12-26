@@ -429,6 +429,10 @@ pub(crate) struct SubagentSpawnContext {
     /// Parent session id used to route child dialogs (`AcpPrompter` and `ExtRequest`), guaranteeing
     /// `PendingInteractionGuard` and dialog RPCs share one parent session key.
     pub interaction_routing_session_id: Option<acp::SessionId>,
+    /// Configured `[agent_teams] topology_mode` (`HubAndSpoke` default, `PeerMesh` opt-in),
+    /// persisted in `SubagentContract` for cold-revive contract verification.
+    pub team_topology_mode:
+        xai_grok_tools::implementations::grok_build::task::types::TeamTopologyMode,
 }
 const _: () = {
     const fn assert_send<T: Send>() {}

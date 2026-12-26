@@ -163,6 +163,10 @@ pub(crate) struct AgentRebuildSpec {
     /// conjunct is looked up live at build time, so model switches
     /// re-evaluate the gate against the session's own row (Q1.3/D-4).
     pub multi_agent_v2_feature: bool,
+    /// Opt-in `[features] agent_teams` gate (default false). Arms Layer 4A
+    /// team coordination for root and explicit team member children only;
+    /// never exposes `ToolKind::TeamCoordination` to `StatelessTask` children.
+    pub agent_teams_feature: bool,
     /// MA-3.1 (M-1): the session's own model id, interior-mutable so a
     /// mid-session model switch updates the gate input without a spec
     /// rebuild. The per-model row conjunct is looked up against this id at
@@ -207,6 +211,39 @@ pub(crate) fn native_agents_enabled_for(
         subagents_enabled
     };
     allowed_for_session && multi_agent_v2_feature && model_row.unwrap_or(false)
+}
+
+/// Combined Plane 2 team-coordination enablement gate.
+///
+/// Opt-in `[features] agent_teams = true` arms team coordination for the root session (when
+/// `subagents_enabled`) or explicit team member children (`native_agent_child == true`), while
+/// keeping `StatelessTask` children (`subagent_depth > 0 && !native_agent_child`) strictly dark.
+/// When `agent_teams_feature` is `false` (default), falls back to the quarantined
+/// `native_agents_enabled_for` gate.
+pub(crate) fn team_coordination_enabled_for(
+    subagents_enabled: bool,
+    subagent_depth: u32,
+    native_agent_child: bool,
+    agent_teams_feature: bool,
+    multi_agent_v2_feature: bool,
+    model_row: Option<bool>,
+) -> bool {
+    let allowed_for_session = if subagent_depth > 0 {
+        native_agent_child
+    } else {
+        subagents_enabled
+    };
+    if agent_teams_feature {
+        allowed_for_session
+    } else {
+        native_agents_enabled_for(
+            subagents_enabled,
+            subagent_depth,
+            native_agent_child,
+            multi_agent_v2_feature,
+            model_row,
+        )
+    }
 }
 impl AgentRebuildSpec {
     /// This is the canonical construction path; see module docs for the invariant.
@@ -306,6 +343,7 @@ impl AgentRebuildSpec {
             active_agent_messages_enabled,
             subagents_enabled,
             multi_agent_v2_feature,
+            agent_teams_feature,
             session_model_id,
             subagent_toggle,
             background_workflows_enabled,
@@ -395,10 +433,11 @@ impl AgentRebuildSpec {
             .get(session_model_key)
             .and_then(|entry| entry.info.multi_agent_v2);
         let definition_name = definition.name.clone();
-        let native_agents_enabled = native_agents_enabled_for(
+        let native_agents_enabled = team_coordination_enabled_for(
             *subagents_enabled,
             *subagent_depth,
             *native_agent_child,
+            *agent_teams_feature,
             *multi_agent_v2_feature,
             model_row,
         );
@@ -410,6 +449,7 @@ impl AgentRebuildSpec {
                 "subagents_enabled": *subagents_enabled,
                 "subagent_depth": *subagent_depth,
                 "native_agent_child": *native_agent_child,
+                "agent_teams_feature": *agent_teams_feature,
                 "multi_agent_v2_feature": *multi_agent_v2_feature,
                 "session_model": session_model_key,
                 "cursor_model": models_manager.current_model_id().0.as_ref(),
@@ -705,6 +745,7 @@ pub(crate) fn test_rebuild_spec_default() -> Arc<AgentRebuildSpec> {
         native_agent_child: false,
         permission_ceiling: None,
         multi_agent_v2_feature: false,
+        agent_teams_feature: false,
         session_model_id: Arc::new(std::sync::RwLock::new(agent_client_protocol::ModelId::new(
             "test-session-model",
         ))),
@@ -970,6 +1011,31 @@ mod legacy_tests {
             native_agents_enabled_for(false, 1, true, true, Some(true)),
             "native v2 child re-arms the gate even at max depth"
         );
+    }
+
+    #[test]
+    fn agent_teams_feature_gates_team_members_without_leaking_to_stateless_children() {
+        // Default off: preserves Plane 1 quarantine.
+        assert!(!team_coordination_enabled_for(
+            true, 0, false, false, false, None
+        ));
+        assert!(!team_coordination_enabled_for(
+            true, 1, true, false, false, None
+        ));
+        // Opt-in on: arms root (when subagents enabled) and explicit team children only.
+        assert!(team_coordination_enabled_for(
+            true, 0, false, true, false, None
+        ));
+        assert!(!team_coordination_enabled_for(
+            false, 0, false, true, false, None
+        ));
+        assert!(team_coordination_enabled_for(
+            false, 1, true, true, false, None
+        ));
+        // StatelessTask child (depth > 0, native_agent_child == false) NEVER leaks TeamCoordination.
+        assert!(!team_coordination_enabled_for(
+            true, 1, false, true, false, Some(true)
+        ));
     }
 
     /// MA-3.1 (M-1 RED, D-4 session semantics): the session's own row

@@ -61,6 +61,9 @@ pub enum Feature {
     MultiAgentV2,
     /// Opt-in OpenAI Responses WebSocket v2 persistent transport (default off).
     ResponsesWebsocketV2,
+    /// Opt-in Layer 4A agent teams (HubAndSpoke default, V2Residency LRU cap 4,
+    /// Ambient wake/defer triage). Default off; never re-enables multi_agent_v2.
+    AgentTeams,
 }
 
 /// How one feature is written on each surface it can be set from.
@@ -372,6 +375,15 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "responses_websocket_v2",
         path: "features.responses_websocket_v2",
         env: "GROK_RESPONSES_WEBSOCKET_V2",
+        default_enabled: false,
+        remote: None,
+        capability: None,
+    },
+    FeatureSpec {
+        id: Feature::AgentTeams,
+        key: "agent_teams",
+        path: "features.agent_teams",
+        env: "GROK_AGENT_TEAMS",
         default_enabled: false,
         remote: None,
         capability: None,

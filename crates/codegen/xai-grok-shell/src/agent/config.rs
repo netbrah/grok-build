@@ -1275,6 +1275,10 @@ pub struct Config {
     /// Optional rollout timing overrides for OpenAI Responses WebSocket v2 (`[responses_ws]`).
     #[serde(default, skip_serializing)]
     pub responses_ws: ResponsesWsRolloutConfig,
+    /// Optional settings for opt-in Layer 4A agent teams (`[agent_teams]`).
+    /// Team activation is gated separately by `[features] agent_teams` (default off).
+    #[serde(default, skip_serializing)]
+    pub agent_teams: AgentTeamsConfig,
     #[serde(default, skip_serializing)]
     pub managed_mcps: crate::config::ManagedMcpsConfig,
     /// `[auth]` alias: consumed by `xai_grok_login::expand_auth_alias` before serde.
@@ -1632,6 +1636,7 @@ impl Default for Config {
             memory_v2: crate::config::MemoryV2Settings::default(),
             compaction: CompactionConfig::default(),
             responses_ws: ResponsesWsRolloutConfig::default(),
+            agent_teams: AgentTeamsConfig::default(),
             managed_mcps: crate::config::ManagedMcpsConfig::default(),
             auth: None,
             desktop: None,
@@ -6527,6 +6532,24 @@ pub struct ResponsesWsRolloutConfig {
     /// Maximum WS `response.create` frames per turn including warmup and reconnects (default `2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_ws_creates_per_turn: Option<u32>,
+}
+
+/// Optional settings for opt-in Layer 4A agent teams (`[agent_teams]`).
+/// Team activation is gated separately by `[features] agent_teams` (default off).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AgentTeamsConfig {
+    /// Communication topology mode: `"hub_and_spoke"` (default) or `"peer_mesh"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_mode: Option<String>,
+    /// Maximum resident team workers per root session before LRU disk-park (default `4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_resident_workers: Option<usize>,
+    /// Minimum non-zero `wait_agent` timeout in milliseconds (default `10_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_wait_timeout_ms: Option<u64>,
+    /// Maximum `wait_agent` timeout in milliseconds (default `3_600_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wait_timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]

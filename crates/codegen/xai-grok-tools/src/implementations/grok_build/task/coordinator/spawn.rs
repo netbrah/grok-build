@@ -113,8 +113,13 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         }
         // Native (v2) named agents: validate the name, enforce the per-team
         // cap, and reserve the name before starting or queueing. Roll back the graph node
-        // on failure so rejected spawns leave no orphan lineage entry.
-        if let Err(error) = self.register_native_spawn(&mut request, spawner_child_id.as_deref()) {
+        // on failure so rejected spawns leave no orphan lineage entry. Skip residency
+        // admission/eviction when admission already rejected the spawn so an innocent
+        // idle resident worker is never shut down for a rejected child.
+        let admit_residency = !matches!(admission, AdmissionDecision::Reject(_));
+        if let Err(error) =
+            self.register_native_spawn(&mut request, spawner_child_id.as_deref(), admit_residency)
+        {
             self.graph.remove(&id);
             let _ = result_tx.send(rejected_spawn_result(&id, &error, false));
             return;
