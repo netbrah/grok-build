@@ -255,7 +255,8 @@ def verify_plan(plan):
                                        for c in plan["cases"]):
         raise MatrixError("invalid_case_identity")
     for pin in plan["pins"].values():
-        if file_hash(pin["path"]) != pin["sha256"]:
+        path = Path(pin["path"])
+        if not path.is_file() or file_hash(path) != pin["sha256"]:
             raise MatrixError("resume_pin_mismatch")
 
 
@@ -1242,6 +1243,8 @@ def run_batch(ledger, *, selection, max_cases, max_posts, concurrency=2, run_sec
               repeat=False, repeat_errors=False, executor=None, free_bytes=None):
     plan = ledger.plan
     verify_plan(plan)
+    if executor is None and "capture" not in plan["pins"]:
+        raise MatrixError("provider_capture_not_pinned")
     if (type(max_cases) is not int or max_cases < 1 or type(max_posts) is not int or max_posts < 1
             or concurrency not in (1, 2, 3, 4) or not selection):
         raise MatrixError("explicit_selection_and_positive_budgets_required")
@@ -1468,13 +1471,14 @@ def main(argv=None):
             binary = Path(args.binary).expanduser().resolve()
             if not re.fullmatch(r"[0-9a-f]{64}", args.binary_sha256) or file_hash(binary) != args.binary_sha256:
                 raise MatrixError("binary_pin_mismatch")
-            projection_path = args.config_projection
+            projection_path = Path(args.config_projection)
             projection = read_json(projection_path)
-            paths = {"driver": Path(__file__), "runner": HERE / "run.py", "capture": HERE / "provider_capture.py",
+            paths = {"driver": Path(__file__), "runner": HERE / "run.py", "config_projection": projection_path,
                      "wiretap": HERE.parent / "wiretap" / "wiretap.py", "profiles": Path(args.profiles),
                      "binary": binary, "python": Path(sys.executable)}
-            if projection_path:
-                paths["config_projection"] = Path(projection_path)
+            capture = HERE / "provider_capture.py"
+            if capture.is_file():
+                paths["capture"] = capture
             pins = {k: {"path": str(p.resolve()), "sha256": file_hash(p)} for k, p in paths.items()}
             plan = build_plan(catalog, pins, projection, {k: getattr(args, k) for k in LIMITS}, args.min_free_gib * 1024 ** 3)
             root = private_root(args.out, create=True)

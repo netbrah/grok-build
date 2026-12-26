@@ -10,10 +10,10 @@ default = "grok-4.6"
 default_reasoning_effort = "xhigh"
 
 [skills]
-paths = ["/x/eng/apex/apexai/bundled"]
+paths = ["/opt/apex/apexai/bundled"]
 
 [paths]
-extra_rule_dirs = ["/x/eng/apex/apexai/rules"]
+extra_rule_dirs = ["/opt/apex/apexai/rules"]
 
 [hints]
 new_session_worktree_mode = "never"
@@ -89,9 +89,9 @@ startup_timeout_sec = 60
 tool_timeout_sec = 60
 
 [mcp_servers.coverage-rs.env]
-COVERAGE_CIT_INDEX = "/x/eng/baero-gcov/gcov/cit-index/latest"
+COVERAGE_CIT_INDEX = "/opt/apex/gcov/cit-index/latest"
 RUST_LOG = "warn"
-COVERAGE_MTGR_INDEX = "/x/eng/baero-gcov/gcov/mtgr-coverage/latest"
+COVERAGE_MTGR_INDEX = "/opt/apex/gcov/mtgr-coverage/latest"
 
 [mcp_servers.reviewboard]
 command = "${REVIEWBOARD_MCP_BIN}"
@@ -155,14 +155,14 @@ NODE_EXTRA_CA_CERTS = "/etc/pki/tls/certs/ca-bundle.crt"
 HTTPS_PROXY = "http://proxy.example.invalid:3128/"
 
 [mcp_servers.activeiq]
-command = "/x/eng/apex/activeiq_mcp_proxy/activeiq-mcp-proxy"
+command = "/opt/apex/activeiq_mcp_proxy/activeiq-mcp-proxy"
 startup_timeout_sec = 90
 tool_timeout_sec = 90
 
 [mcp_servers.activeiq.env]
 AIQ_REMOTE_MCP_URL = "https://aiq.example.invalid/mcp"
-AIQ_TOKEN_COMMAND = "/x/eng/apex/apex-cse/refresh-aiq-token.sh"
-AIQ_CA_BUNDLE = "/x/eng/apex/activeiq_mcp_proxy/ca-bundle.pem"
+AIQ_TOKEN_COMMAND = "/opt/apex/apex-cse/refresh-aiq-token.sh"
+AIQ_CA_BUNDLE = "/opt/apex/activeiq_mcp_proxy/ca-bundle.pem"
 AIQ_HTTPS_PROXY = "http://proxy.example.invalid:3128/"
 
 [mcp_servers.cit]
@@ -175,8 +175,8 @@ JENKINS_STREAMLINE_USER = "${JENKINS_STREAMLINE_USER}"
 JENKINS_STREAMLINE_TOKEN = "${JENKINS_STREAMLINE_TOKEN}"
 
 [mcp_servers.asup]
-command = "/x/eng/apex/asup_mcp/.venv/bin/python"
-args = ["/x/eng/apex/asup_mcp/server.py"]
+command = "/opt/apex/asup_mcp/.venv/bin/python"
+args = ["/opt/apex/asup_mcp/server.py"]
 startup_timeout_sec = 60
 tool_timeout_sec = 60
 
