@@ -95,6 +95,8 @@ pub use types::{TodoGateDecision, TodoGateReason};
 mod goal;
 #[path = "acp_session_impl/named_workflow_args.rs"]
 mod named_workflow_args;
+#[path = "acp_session_impl/loop_guard.rs"]
+mod loop_guard;
 #[path = "acp_session_impl/turn.rs"]
 mod turn;
 #[path = "acp_session_impl/workflow.rs"]
@@ -463,7 +465,7 @@ impl State {
 /// An injection under that hold would outrun the user's next prompt; idle reporting uses `state_is_busy` instead because an interrupt really is idle.
 pub(crate) fn is_session_idle_for_injection(state: &State) -> bool {
     state.running_task.is_none()
-        && !state.finalization_gate.is_active()
+        && !state.finalization_gate.blocks_promotion()
         && state.pending_inputs.is_empty()
         && !state.notifications_suppressed
         && !state.hook_block_held()

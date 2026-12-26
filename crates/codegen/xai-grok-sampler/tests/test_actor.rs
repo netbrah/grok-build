@@ -23,8 +23,9 @@ use xai_grok_sampler::{
     SamplingErrorKind, SamplingEvent, StripReason,
 };
 use xai_grok_sampling_types::{
-    ConversationItem, ConversationRequest, DoomLoopRecoveryPolicy, INVALID_IMAGE_ERROR_CODE,
-    SyntheticReason, UserItem,
+    ConversationItem, ConversationRequest, DoomLoopRecoveryPolicy, HistoryProjector,
+    INVALID_IMAGE_ERROR_CODE, InputModality, RefusalProvenance, StopReason, SyntheticReason,
+    ToolSpec, UserItem, WireCapabilities,
 };
 use xai_grok_test_support::{SseEvent, sse};
 
@@ -79,6 +80,34 @@ fn test_config(base_url: String, model: &str) -> SamplerConfig {
         idle_timeout_secs: Some(30),
         ..Default::default()
     }
+}
+
+fn bind_wire(mut config: SamplerConfig, wire_capabilities: WireCapabilities) -> SamplerConfig {
+    use xai_grok_shell_base::provider::{
+        AuthMethod, ModelBinding, ProviderConfig, ProviderSelection,
+    };
+    config.route = Some(Arc::new(ModelBinding {
+        provider: ProviderConfig::resolve(
+            &ProviderSelection::default(),
+            &config.base_url,
+            config.model_family,
+            AuthMethod::ApiKey,
+            config.auth_scheme,
+        ),
+        helper_scope: None,
+        wire_capabilities,
+        model_family: config.model_family,
+        compression: None,
+        strict_responses_input: false,
+        normalize_content_types: false,
+    }));
+    config
+}
+
+fn image_route(config: SamplerConfig) -> SamplerConfig {
+    let mut wire = WireCapabilities::default();
+    wire.input_modalities.insert(InputModality::Image);
+    bind_wire(config, wire)
 }
 
 fn user_request(text: &str) -> ConversationRequest {
@@ -576,7 +605,7 @@ async fn invalid_image_code_strips_and_retries() {
     let server = MockServer::spawn(app).await;
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let handle = SamplerActor::spawn(
-        test_config(server.base_url(), "test-model"),
+        image_route(test_config(server.base_url(), "test-model")),
         RetryPolicy::default(),
         event_tx,
     );
@@ -655,7 +684,7 @@ async fn responses_invalid_image_strips_as_server_rejected() {
     let server = MockServer::spawn(app).await;
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let handle = SamplerActor::spawn(
-        responses_config(server.base_url(), None),
+        image_route(responses_config(server.base_url(), None)),
         RetryPolicy::default(),
         event_tx,
     );
@@ -1256,7 +1285,12 @@ async fn messages_refusal_stream_completes_with_single_request() {
 
     let (response, _metrics) = result.expect("refusal-terminated turn must complete");
     let a = response.assistant().expect("assistant item present");
-    assert_eq!(a.content.as_ref(), "I can't help with that.");
+    assert_eq!(response.stop_reason, Some(StopReason::ContentFilter));
+    assert!(matches!(
+        a.replay.as_ref().and_then(|m| m.refusal.as_ref()),
+        Some(RefusalProvenance::Api)
+    ));
+    assert!(a.content.is_empty() && a.tool_calls.is_empty());
     assert_eq!(
         counter.load(Ordering::SeqCst),
         1,
@@ -1825,10 +1859,20 @@ async fn responses_confident_doom_loop_signal_resamples_once() {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let mut config = responses_config(server.base_url(), Some(DoomLoopRecoveryPolicy::default()));
     config.max_retries = Some(0);
-    let handle = SamplerActor::spawn(config, RetryPolicy::default(), event_tx);
+    let mut wire = WireCapabilities::default();
+    wire.multi_agent.supports_multi_agent_mode_tag = true;
+    let handle = SamplerActor::spawn(bind_wire(config, wire), RetryPolicy::default(), event_tx);
+    let mut request = user_request("hi");
+    request.tools.push(ToolSpec {
+        name: "task".into(),
+        description: Some("Delegate work".into()),
+        parameters: json!({"type":"object", "properties":{}}),
+        namespace: None,
+        exposure: Default::default(),
+    });
 
     let collected = handle
-        .submit_and_collect_with_metadata(RequestId::from("req-doom-resample"), user_request("hi"))
+        .submit_and_collect_with_metadata(RequestId::from("req-doom-resample"), request)
         .await;
     server.shutdown();
 
@@ -1868,10 +1912,8 @@ async fn responses_confident_doom_loop_signal_resamples_once() {
 
     let bodies = bodies.lock().unwrap();
     let retry_input = bodies[1]["input"].as_array().unwrap();
-    // The unified multi-agent-mode item (apex-ayl.86, R-UNIFIED-ITEM)
-    // rides every responses-wire request: the resample's input grows to
-    // 5 — system, reasoning, assistant, the fresh developer item (before
-    // the last user message), and the reminder user turn.
+    // The advertised delegation tool and route support keep the developer
+    // policy immediately before the synthetic reminder during recovery.
     assert_eq!(retry_input.len(), 5);
     assert_eq!(retry_input[1]["summary"][0]["text"], "loop loop loop");
     assert_eq!(retry_input[2]["role"], "assistant");
@@ -2254,13 +2296,22 @@ async fn codex_remote_compaction_v2_carries_live_auth_and_splices_next_turn() {
     config
         .extra_headers
         .insert("x-openai-originator".into(), "grok-shell".into());
-    let client = xai_grok_sampler::SamplingClient::new(config).expect("codex client");
+    let client = xai_grok_sampler::SamplingClient::new(bind_wire(
+        config,
+        WireCapabilities {
+            supports_remote_compaction: true,
+            ..Default::default()
+        },
+    ))
+    .expect("codex client");
 
     let compact_request = ConversationRequest::from_items(vec![
         ConversationItem::system("authoritative instructions"),
         ConversationItem::user("keep this request"),
     ])
     .with_model("gpt-5.6-sol");
+    let source = client.replay_affinity(&compact_request);
+    let history = compact_request.items.clone();
     let result = client
         .compact_codex_conversation_v2(compact_request, "authoritative instructions", true)
         .await
@@ -2268,7 +2319,16 @@ async fn codex_remote_compaction_v2_carries_live_auth_and_splices_next_turn() {
 
     // Next turn: a conversation carrying the opaque compaction carrier must
     // splice the exact provider item at the typed placeholder's position.
-    let mut next_turn = ConversationRequest::from_items(vec![result.compaction_item]);
+    let mut checkpoint = [result.compaction_item];
+    HistoryProjector::stamp(&mut checkpoint, &source, 0, &Default::default());
+    HistoryProjector::seal_remote_compaction(
+        &mut checkpoint,
+        &history,
+        1,
+        "Summary:\nkeep this request".into(),
+    )
+    .unwrap();
+    let mut next_turn = ConversationRequest::from_items(checkpoint.into());
     next_turn.model = Some("gpt-5.6-sol".into());
     // STABLE-REMINDER-1 (apex-ayl.110): test client has no per-session
     // anchor state — `&mut None` (conv-id gating keeps this Legacy,

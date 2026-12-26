@@ -1,7 +1,7 @@
 //! `WebFetchClient` - shared HTTP client with cache, HTML-to-markdown
 //! conversion, URL validation, and SSRF protection.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
@@ -14,7 +14,7 @@ use super::config::{MAX_REDIRECTS, MAX_URL_LENGTH, USER_AGENT_STRING, WebFetchPa
 use super::domain::DomainMatcher;
 use super::error::WebFetchError;
 use super::http::HttpClient;
-use super::overflow::{OverflowHandler, RecoveryTools, inline_budget};
+use super::overflow::inline_budget;
 use super::ssrf;
 use crate::attribution::{SharedAttributionCallback, ToolConsumer};
 use crate::implementations::grok_build::storage::SessionFileWriter;
@@ -26,8 +26,8 @@ use crate::implementations::web_search::gemini::{
     parse_generate_content_url_context, parse_interactions_url_context,
 };
 use crate::implementations::web_search::UtilityApiBackend;
-use crate::types::SharedApiKeyProvider;
-use crate::types::output::{WebFetchContent, WebFetchOutput, WebFetchSourceArtifact};
+use crate::types::{SharedApiKeyProvider, output::{WebFetchContent, WebFetchOutput}};
+use crate::util::spill::{SpillContext, scrub};
 use scraper::{Html, Selector};
 
 const DEFAULT_DOWNLOAD_DIR: &str = "downloads";
@@ -148,7 +148,6 @@ pub struct WebFetchClient {
     download_writer: SessionFileWriter,
     image_writer: SessionFileWriter,
     video_writer: SessionFileWriter,
-    overflow: OverflowHandler,
 }
 
 struct ProcessedText {
@@ -156,8 +155,6 @@ struct ProcessedText {
     content_type: String,
     bytes: usize,
     was_truncated: bool,
-    artifact_path: Option<PathBuf>,
-    inline_fallback: Option<String>,
 }
 
 impl WebFetchClient {
@@ -245,7 +242,6 @@ impl WebFetchClient {
             download_writer: SessionFileWriter::new(DEFAULT_DOWNLOAD_DIR, "pdf"),
             image_writer: SessionFileWriter::new("images", "jpg"),
             video_writer: SessionFileWriter::new("videos", "mp4"),
-            overflow: OverflowHandler::new(),
         })
     }
 
@@ -302,7 +298,7 @@ impl WebFetchClient {
         let response = match req.send().await {
             Ok(resp) => resp,
             Err(err) => {
-                tracing::debug!(error = %err, "web_fetch url_context transport error; falling back to local");
+                tracing::debug!(error = %scrub(&err.to_string()), "web_fetch url_context transport error; falling back to local");
                 return RemoteUrlContextAttempt::Fallback(
                     RemoteFetchOutcome::TransportOrServerError,
                 );
@@ -329,7 +325,7 @@ impl WebFetchClient {
         let bytes = match response.bytes().await {
             Ok(b) => b,
             Err(err) => {
-                tracing::debug!(error = %err, "web_fetch url_context body read error; falling back to local");
+                tracing::debug!(error = %scrub(&err.to_string()), "web_fetch url_context body read error; falling back to local");
                 return RemoteUrlContextAttempt::Fallback(
                     RemoteFetchOutcome::TransportOrServerError,
                 );
@@ -338,7 +334,7 @@ impl WebFetchClient {
         let value: serde_json::Value = match serde_json::from_slice(&bytes) {
             Ok(v) => v,
             Err(err) => {
-                tracing::debug!(error = %err, "web_fetch url_context JSON parse error; falling back to local");
+                tracing::debug!(error = %scrub(&err.to_string()), "web_fetch url_context JSON parse error; falling back to local");
                 return RemoteUrlContextAttempt::Fallback(
                     RemoteFetchOutcome::PaywallOrBinaryOrUnsupported,
                 );
@@ -367,7 +363,7 @@ impl WebFetchClient {
         raw_url: &str,
         session_folder: Option<&Path>,
         read_tool_name: Option<&str>,
-        execute_tool_name: Option<&str>,
+        spill: Option<&SpillContext>,
     ) -> Result<WebFetchOutput, WebFetchError> {
         let mut url = validate_url(raw_url)?;
         upgrade_to_https(&mut url);
@@ -378,7 +374,7 @@ impl WebFetchClient {
         {
             let cache = self.cache.read();
             if let Some(cached) = cache.get(&url_str) {
-                tracing::debug!("web_fetch cache hit for {url_str}");
+                tracing::debug!("web_fetch cache hit");
                 return Ok(cached.clone());
             }
         }
@@ -434,7 +430,7 @@ impl WebFetchClient {
             url_class,
             session_folder,
             read_tool_name,
-            execute_tool_name,
+            spill,
         )
         .await
     }
@@ -446,7 +442,7 @@ impl WebFetchClient {
         url_class: FetchUrlClass,
         session_folder: Option<&Path>,
         read_tool_name: Option<&str>,
-        execute_tool_name: Option<&str>,
+        spill: Option<&SpillContext>,
     ) -> Result<WebFetchOutput, WebFetchError> {
         let decision = decide_web_fetch_route(
             true,
@@ -480,15 +476,7 @@ impl WebFetchClient {
                                 bytes = tracing::field::Empty
                             );
                             let processed = self
-                                .process_text_content(
-                                    text.as_bytes(),
-                                    "text/markdown",
-                                    session_folder,
-                                    RecoveryTools {
-                                        read: read_tool_name,
-                                        execute: execute_tool_name,
-                                    },
-                                )
+                                .process_text_content(text.as_bytes(), "text/markdown", spill)
                                 .await;
                             render_span.record("bytes", processed.bytes as i64);
                             drop(render_span);
@@ -499,10 +487,8 @@ impl WebFetchClient {
                                 content_type: processed.content_type,
                                 status_code: 200,
                                 bytes: processed.bytes,
-                                source_artifact: processed
-                                    .artifact_path
-                                    .map(|path| WebFetchSourceArtifact { path }),
-                                inline_fallback: processed.inline_fallback,
+                                source_artifact: None,
+                                inline_fallback: None,
                                 output_location: None,
                             });
                             {
@@ -597,6 +583,9 @@ impl WebFetchClient {
                 read_tool_name,
             )
             .await?;
+            if let Some(spill) = spill {
+                spill.remember_web_media(&body);
+            }
             return Ok(output);
         }
 
@@ -619,6 +608,9 @@ impl WebFetchClient {
                 read_tool_name,
             )
             .await?;
+            if let Some(spill) = spill {
+                spill.remember_web_media(&body);
+            }
             return Ok(output);
         }
 
@@ -640,6 +632,9 @@ impl WebFetchClient {
                 status_code,
             )
             .await?;
+            if let Some(spill) = spill {
+                spill.remember_web_media(&body);
+            }
             return Ok(output);
         }
 
@@ -652,17 +647,7 @@ impl WebFetchClient {
         }
 
         let render_span = tracing::info_span!("web_fetch.render", bytes = tracing::field::Empty);
-        let processed = self
-            .process_text_content(
-                &body,
-                &content_type,
-                session_folder,
-                RecoveryTools {
-                    read: read_tool_name,
-                    execute: execute_tool_name,
-                },
-            )
-            .await;
+        let processed = self.process_text_content(&body, &content_type, spill).await;
         render_span.record("bytes", processed.bytes as i64);
         drop(render_span);
         let was_truncated = processed.was_truncated;
@@ -673,10 +658,8 @@ impl WebFetchClient {
             content_type: processed.content_type,
             status_code,
             bytes: processed.bytes,
-            source_artifact: processed
-                .artifact_path
-                .map(|path| WebFetchSourceArtifact { path }),
-            inline_fallback: processed.inline_fallback,
+            source_artifact: None,
+            inline_fallback: None,
             output_location: None,
         });
 
@@ -693,8 +676,7 @@ impl WebFetchClient {
         &self,
         body: &[u8],
         content_type: &str,
-        session_folder: Option<&Path>,
-        tools: RecoveryTools<'_>,
+        spill: Option<&SpillContext>,
     ) -> ProcessedText {
         let raw_content = String::from_utf8_lossy(body);
         let content = if is_html(content_type) {
@@ -702,33 +684,25 @@ impl WebFetchClient {
         } else {
             raw_content.into_owned()
         };
-        let content = strip_base64_data_uris(content);
+        let content = scrub(&strip_base64_data_uris(content));
         let bytes = content.len();
         let output_content_type = if is_html(content_type) {
             "markdown".to_string()
         } else {
             content_type.to_owned()
         };
-        let overflow = self
-            .overflow
-            .process(
-                content,
-                inline_budget(
-                    self.params.context_window_tokens(),
-                    self.params.max_markdown_length(),
-                ),
-                session_folder,
-                &output_content_type,
-                tools,
-            )
-            .await;
+        let budget = inline_budget(
+            self.params.context_window_tokens(),
+            self.params.max_markdown_length(),
+        );
+        let spill = spill.cloned().unwrap_or_default();
+        let content = spill.render_scrubbed(content, budget).await;
+        // Session receipts and failed publications must never enter the shared URL cache.
         ProcessedText {
-            content: overflow.content,
+            content,
             content_type: output_content_type,
             bytes,
-            was_truncated: overflow.was_truncated,
-            artifact_path: overflow.artifact_path,
-            inline_fallback: overflow.path_free_content,
+            was_truncated: spill.captured().is_some(),
         }
     }
 }
@@ -1327,9 +1301,11 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_html_persists_exact_pre_truncation_markdown() {
-        let tmp = tempfile::tempdir().unwrap();
+        use crate::util::spill::tests::{REFERENCE, Store};
+        let spill = SpillContext::new(Arc::new(Store::default()));
         let client = WebFetchClient::new(&WebFetchParams {
-            context_window_tokens: Some(100),
+            context_window_tokens: Some(2_000),
+            max_markdown_length: Some(161),
             ..WebFetchParams::default()
         })
         .unwrap();
@@ -1341,15 +1317,7 @@ mod tests {
         let expected = strip_base64_data_uris(html_to_markdown(&test_converter(), &html));
 
         let processed = client
-            .process_text_content(
-                html.as_bytes(),
-                "text/html; charset=utf-8",
-                Some(tmp.path()),
-                RecoveryTools {
-                    read: Some("ReadAsset"),
-                    execute: Some("ExecuteAsset"),
-                },
-            )
+            .process_text_content(html.as_bytes(), "text/html; charset=utf-8", Some(&spill))
             .await;
 
         assert!(processed.was_truncated);
@@ -1357,13 +1325,9 @@ mod tests {
         assert_eq!(processed.bytes, expected.len());
         assert!(!processed.content.contains(tail));
         assert!(expected.contains(tail));
-        let artifact = tmp.path().join("web_fetch/1.md");
-        assert!(
-            processed
-                .content
-                .contains(artifact.to_string_lossy().as_ref())
-        );
-        assert_eq!(tokio::fs::read_to_string(artifact).await.unwrap(), expected);
+        assert!(processed.content.len() <= 161);
+        assert!(processed.content.contains(REFERENCE));
+        assert_eq!(spill.read(REFERENCE).await.unwrap(), expected);
     }
 
     // ── URL validation ──────────────────────────────────────────────────

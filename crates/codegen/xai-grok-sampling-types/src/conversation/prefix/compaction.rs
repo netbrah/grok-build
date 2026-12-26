@@ -51,6 +51,9 @@ fn source_pairs(history: &[Item]) -> Result<Vec<(u64, u64)>, CompactionError> {
             _ => {}
         }
     }
+    if !pending.is_empty() {
+        return Err(CompactionError::InvalidPair);
+    }
     Ok(pairs)
 }
 
@@ -61,6 +64,23 @@ impl HistoryProjector {
         items: &mut [Item],
         source: &[Item],
         snapshot_id: u64,
+        fallback: String,
+    ) -> Result<(), CompactionError> {
+        let branch = (1..=source.len() as u64)
+            .map(|position| {
+                snapshot_id
+                    .checked_add(position)
+                    .ok_or(CompactionError::InvalidCursor)
+            })
+            .collect::<Result<_, _>>()?;
+        Self::seal_remote_branch(items, branch, source_pairs(source)?, fallback)
+    }
+
+    /// Share the owner's immutable cut, including discovery pairs, with replay.
+    pub fn seal_remote_branch(
+        items: &mut [Item],
+        branch: Vec<u64>,
+        pairs: Vec<(u64, u64)>,
         fallback: String,
     ) -> Result<(), CompactionError> {
         if fallback.lines().skip(1).all(|line| line.trim().is_empty()) {
@@ -93,12 +113,8 @@ impl HistoryProjector {
         if source_binding.wire != ReplayWire::Responses {
             return Err(CompactionError::InvalidCheckpoint);
         }
-        let pairs = source_pairs(source)?;
-        let len = source.len() as u64;
+        let len = branch.len() as u64;
         compaction::validate_cut(len, len, &pairs)?;
-        let branch: Vec<_> = (1..=len)
-            .map(|position| snapshot_id.wrapping_add(position))
-            .collect();
         let through = branch.last().copied().ok_or(CompactionError::InvalidCut)?;
         let native_bytes =
             serde_json::to_vec(raw).map_err(|_| CompactionError::InvalidCheckpoint)?;

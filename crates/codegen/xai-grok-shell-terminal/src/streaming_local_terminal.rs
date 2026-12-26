@@ -13,6 +13,7 @@ use tokio::sync::Mutex;
 use crate::runner::{AsyncTerminalRunner, TerminalError, TerminalRunRequest, TerminalRunResult};
 use crate::{TerminalInfo, TerminalStatus};
 use xai_grok_tools::types::output::{BashOutput, ToolOutput};
+use xai_grok_tools::util::spill::{SpillContext, TerminalCapture, TerminalPipes, scrub};
 
 const DEFAULT_NOTIFICATION_INTERVAL_MS: u64 = 100;
 const READ_BUFFER_SIZE: usize = 8192;
@@ -451,9 +452,14 @@ pub struct StreamingLocalTerminalRunner {
 
 #[async_trait::async_trait]
 impl AsyncTerminalRunner for StreamingLocalTerminalRunner {
-    async fn run(
+    async fn run(&self, request: TerminalRunRequest) -> Result<TerminalRunResult, TerminalError> {
+        self.run_with_spill(request, None).await
+    }
+
+    async fn run_with_spill(
         &self,
         mut request: TerminalRunRequest,
+        spill: Option<SpillContext>,
     ) -> Result<TerminalRunResult, TerminalError> {
         let child = spawn_shell_command(&request.command, &request.cwd, &request.env)
             .map_err(|e| TerminalError::Other(format!("failed to start shell: {e}")))?;
@@ -490,6 +496,7 @@ impl AsyncTerminalRunner for StreamingLocalTerminalRunner {
                 output_state.clone(),
                 exit_notify.clone(),
                 request.output_file.clone(),
+                spill,
             )
             .await;
 
@@ -507,7 +514,7 @@ impl AsyncTerminalRunner for StreamingLocalTerminalRunner {
             let tool_call_id = tool_call_id_str.clone();
             let notifier = self.notifier.clone();
             let session = self.session_id.clone();
-            let command = request.command.clone();
+            let command = scrub(&request.command);
             let cwd = request.cwd.to_string();
 
             tokio::task::spawn_local(async move {
@@ -538,7 +545,9 @@ impl StreamingLocalTerminalRunner {
         output_state: Arc<Mutex<OutputState>>,
         exit_notify: Arc<tokio::sync::Notify>,
         output_file: Option<PathBuf>,
+        spill: Option<SpillContext>,
     ) -> Result<TerminalRunResult, TerminalError> {
+        let mut capture = TerminalCapture::new(spill);
         let (mut stdout, mut stderr) = take_child_io(&shell.child).await?;
 
         let mut output_buf = Vec::new();
@@ -592,6 +601,8 @@ impl StreamingLocalTerminalRunner {
             {
                 let state = output_state.lock().await;
                 if state.backgrounded {
+                    output_buf.extend_from_slice(capture.live_preview().as_bytes());
+                    truncated |= truncate_buffer(&mut output_buf, request.output_byte_limit);
                     // Flush file before returning
                     if let Some(ref mut file) = file_handle {
                         let _ = file.flush().await;
@@ -610,9 +621,19 @@ impl StreamingLocalTerminalRunner {
                 && stderr.is_none()
                 && let Some(process_status) = shell.try_wait().await
             {
-                // Flush file before returning
+                let clean = capture.push(TerminalPipes::default(), true, false);
+                output_buf.extend_from_slice(clean.as_bytes());
+                truncated |= truncate_buffer(&mut output_buf, request.output_byte_limit);
                 if let Some(ref mut file) = file_handle {
+                    let _ = file.write_all(clean.as_bytes()).await;
                     let _ = file.flush().await;
+                }
+                if capture.incomplete {
+                    truncated = true;
+                } else {
+                    capture
+                        .finish(xai_grok_tools::DEFAULT_TOOL_OUTPUT_BYTES, "")
+                        .await;
                 }
                 return self
                     .finish_exit(
@@ -643,63 +664,69 @@ impl StreamingLocalTerminalRunner {
             tokio::select! {
                 result = stdout_fut.as_mut() => {
                     match result {
-                        Ok(0) | Err(_) => stdout = None,
+                        Ok(0) => stdout = None,
+                        Err(_) => { stdout = None; capture.incomplete = true; },
                         Ok(n) => {
                             let Some(bytes) = stdout_tmp.get(..n) else { continue };
-                            output_buf.extend_from_slice(bytes);
-
-                            // Write to the file before any truncation so it always has the complete output
-                            if let Some(ref mut file) = file_handle && let Err(e) = file.write_all(bytes).await {
-                                    tracing::warn!("Failed to write stdout to output file: {}", e);
+                            let clean = capture.push(TerminalPipes { stdout: bytes.to_vec(), ..Default::default() }, false, false);
+                            output_buf.extend_from_slice(clean.as_bytes());
+                            if !clean.is_empty() && let Some(ref mut file) = file_handle && let Err(e) = file.write_all(clean.as_bytes()).await {
+                                tracing::warn!("Failed to write terminal output: {}", e);
                             }
                         }
                     }
                 }
                 result = stderr_fut.as_mut() => {
                     match result {
-                        Ok(0) | Err(_) => stderr = None,
+                        Ok(0) => stderr = None,
+                        Err(_) => { stderr = None; capture.incomplete = true; },
                         Ok(n) => {
                             let Some(bytes) = stderr_tmp.get(..n) else { continue };
-                            output_buf.extend_from_slice(bytes);
-
-                            if let Some(ref mut file) = file_handle && let Err(e) = file.write_all(bytes).await {
-                                    tracing::warn!("Failed to write stderr to output file: {}", e);
+                            let clean = capture.push(TerminalPipes { stderr: bytes.to_vec(), ..Default::default() }, false, false);
+                            output_buf.extend_from_slice(clean.as_bytes());
+                            if !clean.is_empty() && let Some(ref mut file) = file_handle && let Err(e) = file.write_all(clean.as_bytes()).await {
+                                tracing::warn!("Failed to write terminal output: {}", e);
                             }
                         }
                     }
                 }
                 _ = ticker.tick() => {
-                    // Truncation only affects the in-memory buffer; the file already has every byte, written on read
+                    // Notifications may include complete lines pending in the overlap.
                     if truncate_buffer(&mut output_buf, request.output_byte_limit) {
                         truncated = true;
                         last_sent_len = 0;
                     }
 
+                    let mut live = output_buf.clone();
+                    live.extend_from_slice(capture.live_preview().as_bytes());
+                    let live_truncated = truncate_buffer(&mut live, request.output_byte_limit) || truncated;
                     {
                         let mut state = output_state.lock().await;
-                        state.output = output_buf.clone();
-                        state.truncated = truncated;
+                        state.output = live.clone();
+                        state.truncated = live_truncated;
                     }
 
-                    if output_buf.len() > last_sent_len {
+                    if live.len() > last_sent_len {
                         // NOTE: This `send_update` is safe because `session_notification` is fire-and-forget (see gateway.rs)
                         // If it ever becomes blocking again, the deadline branch above won't save us once the ticker arm is selected
                         self.send_update(
                             &request.tool_call_id,
                             &request.command,
-                            &output_buf,
+                            &live,
                             0,
-                            truncated,
+                            live_truncated,
                             false,
                             None,
                             acp::ToolCallStatus::InProgress,
                             request.cwd.as_str(),
                         )
                         .await;
-                        last_sent_len = output_buf.len();
+                        last_sent_len = live.len();
                     }
                 }
                 _ = &mut sleep => {
+                    output_buf.extend_from_slice(capture.live_preview().as_bytes());
+                    let _ = truncate_buffer(&mut output_buf, request.output_byte_limit);
                     if let Some(ref mut file) = file_handle {
                         let _ = file.flush().await;
                     }
@@ -708,7 +735,7 @@ impl StreamingLocalTerminalRunner {
                             request,
                             &shell.child,
                             &output_buf,
-                            truncated,
+                            true,
                             &output_state,
                             &exit_notify,
                         )
@@ -817,7 +844,7 @@ impl StreamingLocalTerminalRunner {
             output_for_prompt: BashOutput::make_output_for_prompt(&String::from_utf8_lossy(output)),
             output: output.to_vec(),
             exit_code,
-            command: command.to_string(),
+            command: scrub(command),
             truncated,
             signal,
             timed_out,
@@ -1100,6 +1127,7 @@ async fn run_output_collector(
     };
 
     let mut output_buf = Vec::new();
+    let mut capture = TerminalCapture::default();
     let mut stdout_tmp = [0u8; READ_BUFFER_SIZE];
     let mut stderr_tmp = [0u8; READ_BUFFER_SIZE];
     let mut truncated = false;
@@ -1110,6 +1138,9 @@ async fn run_output_collector(
             && stderr.is_none()
             && let Some(process_status) = try_get_exit_status(&child_handle).await
         {
+            let clean = capture.push(TerminalPipes::default(), true, false);
+            output_buf.extend_from_slice(clean.as_bytes());
+            truncated |= truncate_buffer(&mut output_buf, output_byte_limit) || capture.incomplete;
             let exit_status = extract_exit_status(process_status);
             finalize_output_state(
                 &output_state,
@@ -1137,20 +1168,24 @@ async fn run_output_collector(
         tokio::select! {
             result = stdout_fut.as_mut() => {
                 match result {
-                    Ok(0) | Err(_) => stdout = None,
+                    Ok(0) => stdout = None,
+                        Err(_) => { stdout = None; capture.incomplete = true; },
                     Ok(n) => {
                         if let Some(bytes) = stdout_tmp.get(..n) {
-                            output_buf.extend_from_slice(bytes);
+                            let clean = capture.push(TerminalPipes { stdout: bytes.to_vec(), ..Default::default() }, false, false);
+                            output_buf.extend_from_slice(clean.as_bytes());
                         }
                     }
                 }
             }
             result = stderr_fut.as_mut() => {
                 match result {
-                    Ok(0) | Err(_) => stderr = None,
+                    Ok(0) => stderr = None,
+                        Err(_) => { stderr = None; capture.incomplete = true; },
                     Ok(n) => {
                         if let Some(bytes) = stderr_tmp.get(..n) {
-                            output_buf.extend_from_slice(bytes);
+                            let clean = capture.push(TerminalPipes { stderr: bytes.to_vec(), ..Default::default() }, false, false);
+                            output_buf.extend_from_slice(clean.as_bytes());
                         }
                     }
                 }
@@ -1161,7 +1196,8 @@ async fn run_output_collector(
                 {
                     let mut state = output_state.lock().await;
                     state.output = output_buf.clone();
-                    state.truncated = truncated;
+                    state.output.extend_from_slice(capture.live_preview().as_bytes());
+                    state.truncated = truncate_buffer(&mut state.output, output_byte_limit) || truncated;
                 }
             }
         }
@@ -1211,6 +1247,40 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spill_direct_stream_scrubs_before_logs_and_the_display_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output.log");
+        let notifier = Arc::new(TestNotifier {
+            notifications: Mutex::new(vec![]),
+        });
+        let runner = StreamingLocalTerminalRunner {
+            notifier: notifier.clone(),
+            session_id: acp::SessionId::new("direct-spill"),
+        };
+        let mut request = make_request(
+            "direct",
+            r#"printf 'Bearer '; printf '%070d\n' 1; printf '%020000d\n' 2"#,
+        );
+        request.output_file = Some(path.clone());
+        request.output_byte_limit = 256;
+        let spill = SpillContext::default();
+        let result = runner
+            .run_with_spill(request, Some(spill.clone()))
+            .await
+            .unwrap();
+        let log = std::fs::read_to_string(path).unwrap();
+        assert!(log.starts_with("Bearer [REDACTED_SECRET]\n"));
+        assert!(!log.contains(&format!("{:070}", 1)));
+        assert!(result.truncated);
+        assert!(result.combined_output.len() <= 256);
+        assert_eq!(spill.captured().unwrap().bytes, log.len());
+        let notifications = notifier.notifications.lock().await;
+        let wire = serde_json::to_string(&*notifications).unwrap();
+        assert!(!wire.contains(&format!("{:070}", 1)));
     }
 
     #[tokio::test]

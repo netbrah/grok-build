@@ -1,6 +1,7 @@
 //! A transcript owns the accepted bytes of one cut. Logical file names are
 //! projections for existing clients, never additional journal authorities.
 mod cas;
+mod compaction;
 mod compat_v1;
 mod lease;
 mod recovery;
@@ -24,6 +25,13 @@ pub(crate) use store::force_roll;
 pub(crate) use store::{Journal, import};
 
 type Files = BTreeMap<String, Vec<u8>>;
+type Outputs = BTreeMap<String, xai_grok_session_kernel::frame::Payload>;
+
+fn is_output_key(key: &str) -> bool {
+    key.strip_prefix("grok-output:").is_some_and(|id| {
+        id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
 
 fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
@@ -138,20 +146,50 @@ fn install(files: &mut Files, kind: FactKind, bytes: Vec<u8>) {
     }
 }
 
-fn project(root: &Path, journal: &chain::Journal<'_>) -> io::Result<Files> {
+fn project(root: &Path, journal: &chain::Journal<'_>) -> io::Result<(Files, Outputs)> {
     let mut files = Files::new();
+    let mut outputs = Outputs::new();
     for frame in &journal.frames {
-        if let Some(Operation::V1 { facts, .. }) = frame.operation() {
-            for fact in facts {
-                install(&mut files, fact.kind, cas::resolve(root, &fact.payload)?);
+        if let Some(Operation::V1 {
+            facts,
+            operation_id,
+        }) = frame.operation()
+        {
+            if is_output_key(operation_id) {
+                let [fact] = facts.as_slice() else {
+                    return Err(invalid("invalid output receipt"));
+                };
+                if fact.kind != FactKind::Receipt
+                    || !matches!(
+                        frame.entry(),
+                        xai_grok_session_kernel::frame::JournalEntryKind::Standalone
+                    )
+                {
+                    return Err(invalid("invalid output receipt"));
+                }
+                outputs.insert(operation_id.clone(), fact.payload.clone());
+            }
+            let changes = facts
+                .iter()
+                .map(|fact| Ok((fact.kind, cas::resolve(root, &fact.payload)?)))
+                .collect::<io::Result<Vec<_>>>()?;
+            if let xai_grok_session_kernel::frame::JournalEntryKind::CompactionCommitted(
+                checkpoint,
+            ) = frame.entry()
+            {
+                compaction::verify(checkpoint, &changes)?;
+            }
+            for (kind, bytes) in changes {
+                install(&mut files, kind, bytes);
             }
         }
     }
-    Ok(files)
+    Ok((files, outputs))
 }
 
 #[derive(Clone, Debug)]
 pub struct SessionTranscriptReader {
+    outputs: Outputs,
     root: PathBuf,
     files: Files,
     cut: Option<SegmentCutRef>,
@@ -244,13 +282,14 @@ impl SessionTranscriptReader {
         let root = dir.to_owned();
         let disk = recovery::scan(dir)?;
         let journal = chain::fold(&disk.frames).map_err(invalid)?;
-        let mut files = project(dir, &journal)?;
+        let (mut files, outputs) = project(dir, &journal)?;
         if !files.contains_key(SUMMARY_FILE) {
             let source = compat_v1::source(dir).ok_or(io::ErrorKind::NotFound)?;
             let files = compat_v1::read(&source)?;
             return Ok(Self {
                 root,
                 files,
+                outputs: Outputs::new(),
                 cut: None,
                 active: None,
             });
@@ -259,9 +298,19 @@ impl SessionTranscriptReader {
         Ok(Self {
             root,
             files,
+            outputs,
             cut: journal.tail,
             active: disk.active,
         })
+    }
+
+    /// The accepted receipt grants access. Never use model text as a path or digest.
+    pub(crate) fn read_spill(&self, reference: &str) -> io::Result<Vec<u8>> {
+        let payload = self
+            .outputs
+            .get(reference)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        cas::resolve(&self.root, payload)
     }
 
     pub fn accepted_cut(&self) -> Option<SegmentCutRef> {

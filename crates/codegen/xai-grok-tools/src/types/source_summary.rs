@@ -268,6 +268,9 @@ pub fn copy_call_facts(
     if let Some(slot) = from.get::<SourceSummarySlot>() {
         to.extensions.insert((*slot).clone());
     }
+    if let Some(spill) = from.get::<crate::util::spill::SpillContext>() {
+        to.extensions.insert((*spill).clone());
+    }
     if let Some(origin) = from.get::<crate::types::tool_call_origin::ToolCallOrigin>() {
         to.extensions.insert((*origin).clone());
     }

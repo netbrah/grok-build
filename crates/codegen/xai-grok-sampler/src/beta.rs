@@ -34,6 +34,7 @@ type Demotions = HashMap<Scope, BTreeSet<AnthropicBeta>>;
 /// Owned by one sampler session. Config clones and rebuilt clients share it.
 #[derive(Clone, Default)]
 pub struct SessionBetas {
+    pub(crate) prefix: crate::client::prefix::SessionPrefix,
     demotions: Arc<Mutex<Demotions>>,
     patch_json: Arc<AtomicBool>,
     // Local credentials have no durable account identifier. An opaque nonce
@@ -81,6 +82,7 @@ impl SamplerConfig {
     /// Auxiliary requests can omit attribution headers while using the same account.
     pub fn inherit_session_betas(&mut self, active: &Self) {
         self.session_betas = SessionBetas {
+            prefix: active.session_betas.prefix.clone(),
             demotions: active.session_betas.demotions.clone(),
             patch_json: active.session_betas.patch_json.clone(),
             local_scopes: active.session_betas.local_scopes.clone(),
@@ -116,7 +118,7 @@ impl std::fmt::Debug for SessionBetas {
 
 #[derive(Clone)]
 pub(crate) struct RouteBetas {
-    session: SessionBetas,
+    pub(crate) session: SessionBetas,
     scope: Arc<RouteScope>,
 }
 

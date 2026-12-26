@@ -5,8 +5,8 @@
 //! `<script>`/`<style>`/etc. stripped), and returns content to the model.
 //! Prefers `text/markdown` in the Accept header so doc sites that serve markdown
 //! directly bypass the HTML conversion entirely.
+//! Scrubbed overflow uses the active session store and bypasses the shared cache.
 
-mod artifact;
 mod cache;
 pub mod client;
 pub mod config;
@@ -216,7 +216,7 @@ impl xai_tool_runtime::Tool for WebFetchTool {
         use crate::types::tool_metadata::shared_resources;
         let resources = shared_resources(&ctx)?;
 
-        let (client, session_folder, read_tool_name, execute_tool_name) = {
+        let (client, session_folder, read_tool_name) = {
             let res = resources.lock().await;
             let client = res.require::<WebFetchClient>()?.clone();
             let session_folder = res.get::<SessionFolder>().map(|folder| folder.0.clone());
@@ -224,18 +224,16 @@ impl xai_tool_runtime::Tool for WebFetchTool {
             let read_tool_name = renderer
                 .and_then(|renderer| renderer.tool_for_kind(ToolKind::Read))
                 .map(str::to_owned);
-            let execute_tool_name = renderer
-                .and_then(|renderer| renderer.tool_for_kind(ToolKind::Execute))
-                .map(str::to_owned);
-            (client, session_folder, read_tool_name, execute_tool_name)
+            (client, session_folder, read_tool_name)
         };
 
+        let spill = crate::util::spill::SpillContext::from_call(&ctx);
         let output = match client
             .fetch(
                 &input.url,
                 session_folder.as_deref(),
                 read_tool_name.as_deref(),
-                execute_tool_name.as_deref(),
+                Some(&spill),
             )
             .await
         {

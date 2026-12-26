@@ -1,7 +1,5 @@
 use super::*;
 use crate::types::resources::InnerDispatch;
-use crate::util::mcp_truncate::McpDumpKind;
-use crate::util::query_tools::QueryTools;
 use std::sync::Arc;
 
 struct MockToolDispatch {
@@ -587,7 +585,6 @@ async fn truncation_limits_apply_to_success_and_error_outputs() {
     use crate::types::context::TruncationConfig;
     use crate::types::output::{MCPOutput, MCPOutputDetails};
     use crate::types::resources::{Resources, TruncationCfg};
-    use crate::util::truncate::format_bytes;
 
     for limit in [20_000, 5_000] {
         for is_error in [false, true] {
@@ -626,8 +623,8 @@ async fn truncation_limits_apply_to_success_and_error_outputs() {
             let text = match mcp.output() {
                 MCPOutputDetails::OkayOutput(text) | MCPOutputDetails::Error(text) => text,
             };
-            assert!(text.contains("[MCP output truncated:"));
-            assert!(text.contains(&format!("showing first {}", format_bytes(limit as u64))));
+            assert!(text.contains("[Output storage unavailable]"));
+            assert!(text.len() <= limit);
         }
     }
 }
@@ -669,128 +666,22 @@ fn schema_allows_arbitrary_properties_for_tool_input() {
     );
 }
 
-#[test]
-fn dump_classification_preserves_shape_and_query_steer() {
-    let row = "{'id': 0, 'name': 'user0', 'email': 'u0@example.com', 'age': 20}";
-    for (payload, expected) in [
-        (
-            format!(r#"{{"data":"{}"}}"#, "x".repeat(3_000)),
-            McpDumpKind::LongLineJson,
-        ),
-        (
-            format!("[{}]", vec!["\"x\""; 1_000].join(",")),
-            McpDumpKind::LongLineJson,
-        ),
-        ("{\n  \"name\": \"node\"\n}".to_owned(), McpDumpKind::Json),
-        ("   \n {\"a\":1} \n".to_owned(), McpDumpKind::Json),
-        (
-            "just some log output\nline two\nline three".to_owned(),
-            McpDumpKind::Other,
-        ),
-        ("{not valid json".to_owned(), McpDumpKind::Other),
-        ("[1, 2, 3".to_owned(), McpDumpKind::Other),
-        (
-            "id,name,age\n0,user0,20\n1,user1,21".to_owned(),
-            McpDumpKind::Other,
-        ),
-        (
-            format!("[{}]", vec![row; 60].join(", ")),
-            McpDumpKind::LongLineText,
-        ),
-        ("QUJD".repeat(800), McpDumpKind::LongLineText),
-        ("12345".to_owned(), McpDumpKind::Other),
-        ("true".to_owned(), McpDumpKind::Other),
-        ("null".to_owned(), McpDumpKind::Other),
-        ("\"a string\"".to_owned(), McpDumpKind::Other),
-        (String::new(), McpDumpKind::Other),
-    ] {
-        let kind = McpDumpKind::classify(&payload);
-        assert_eq!(expected, kind, "{payload}");
-        let is_json = matches!(kind, McpDumpKind::Json | McpDumpKind::LongLineJson);
-        assert_eq!(if is_json { "json" } else { "txt" }, kind.extension());
-        let steer = kind.steer(
-            "shell_tool",
-            QueryTools {
-                jq: Some("jq"),
-                python: Some("python3"),
-                sed: Some("sed"),
-                cut: Some("cut"),
-            },
-        );
-        if kind == McpDumpKind::Other {
-            assert!(steer.is_empty());
-        } else {
-            assert!(steer.contains("shell_tool"));
-            assert_eq!(kind != McpDumpKind::Json, steer.contains("grep"));
-            assert!(steer.contains(if is_json { "jq" } else { "python" }));
-            assert!(!steer.contains("if available"));
-            if kind == McpDumpKind::LongLineText {
-                assert!(!steer.contains("valid JSON"));
-            }
-        }
-    }
-}
-
-#[test]
-fn steer_names_only_installed_tools() {
-    let tools = QueryTools {
-        jq: None,
-        python: Some("python3"),
-        sed: None,
-        cut: None,
-    };
-    let steer = McpDumpKind::LongLineJson.steer("bash", tools);
-    assert!(
-        steer.contains("python3"),
-        "names the present python: {steer}"
-    );
-    assert!(!steer.contains("jq"), "must not name absent jq: {steer}");
-    assert!(
-        !steer.contains("if available"),
-        "no hedge once presence is known: {steer}"
-    );
-}
-
-#[test]
-fn steer_omits_examples_when_no_query_tools_present() {
-    let none = QueryTools::default();
-    let steer = McpDumpKind::LongLineJson.steer("bash", none);
-    assert!(
-        steer.contains("`bash`"),
-        "still names the shell tool: {steer}"
-    );
-    assert!(
-        !steer.contains("(e.g."),
-        "no examples when none present: {steer}"
-    );
-    assert!(
-        !steer.contains("jq") && !steer.contains("python"),
-        "{steer}"
-    );
-    assert!(
-        steer.contains("grep"),
-        "keeps the long-line warning: {steer}"
-    );
-}
-
 #[tokio::test]
-async fn truncated_json_steer_requires_a_saved_dump() {
+async fn spill_json_uses_the_injected_store_only() {
     use crate::types::context::TruncationConfig;
     use crate::types::output::{MCPOutput, MCPOutputDetails};
     use crate::types::resources::{Resources, SessionFolder, TruncationCfg};
 
-    for save_dump in [false, true] {
+    for enabled in [false, true] {
         let tmp = tempfile::TempDir::new().unwrap();
         let limit = 20_000;
         let mut resources = Resources::new();
-        if save_dump {
-            resources.insert(SessionFolder(tmp.path().to_path_buf()));
-        }
+        resources.insert(SessionFolder(tmp.path().to_path_buf()));
         let mut cfg = TruncationConfig::default();
         cfg.per_tool_max_output_bytes
             .insert("use_tool".to_owned(), limit);
         resources.insert(TruncationCfg(cfg));
-        let ctx = ctx_with_dispatch_and_resources(
+        let mut ctx = ctx_with_dispatch_and_resources(
             MockToolDispatch {
                 expected_tool_name: "server__tool".to_owned(),
                 return_output: ToolOutput::MCP(MCPOutput::okay_output(
@@ -801,6 +692,11 @@ async fn truncated_json_steer_requires_a_saved_dump() {
             },
             resources.into_shared(),
         );
+        if enabled {
+            ctx.insert(crate::util::spill::SpillContext::new(Arc::new(
+                crate::util::spill::tests::Store::default(),
+            )));
+        }
         let output = xai_tool_runtime::Tool::run(
             &UseTool,
             ctx,
@@ -817,27 +713,9 @@ async fn truncated_json_steer_requires_a_saved_dump() {
         let MCPOutputDetails::OkayOutput(text) = mcp.output() else {
             panic!("expected successful output");
         };
-        assert!(text.contains("[MCP output truncated:"));
-        assert_eq!(save_dump, text.contains("to query the saved file"));
-        assert!(!text.contains("if available"));
-        if save_dump {
-            let files: Vec<_> = std::fs::read_dir(tmp.path().join("mcp"))
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .collect();
-            assert_eq!(1, files.len());
-            assert_eq!(
-                Some("json"),
-                files
-                    .first()
-                    .unwrap()
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-            );
-            assert!(text.contains(".json. ") && text.contains("`bash`"));
-        } else {
-            assert!(!text.contains("ineffective on it"));
-        }
+        assert_eq!(enabled, text.contains("<persisted-output"));
+        assert_eq!(!enabled, text.contains("storage unavailable"));
+        assert!(!tmp.path().join("mcp").exists());
     }
 }
 

@@ -13,7 +13,10 @@ use crate::util::truncate::format_bytes;
 
 fn annotations(bash: &BashOutput) -> String {
     let mut s = String::new();
-    if bash.truncated {
+    if bash.truncated
+        && !bash.output_file.is_empty()
+        && !crate::util::spill::valid_reference(&bash.output_file)
+    {
         let shown = format_bytes(bash.output.len() as u64);
         let total = format_bytes(bash.total_bytes as u64);
         s.push_str(&format!(

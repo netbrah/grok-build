@@ -136,7 +136,7 @@ impl SessionActor {
         let queued_wake_ids: Vec<String>;
         {
             let state = self.state.lock().await;
-            if state.running_task.is_some() || state.finalization_gate.is_active() {
+            if state.running_task.is_some() || state.finalization_gate.blocks_promotion() {
                 let queue_depth = state.pending_inputs.len();
                 if queue_depth > 0 {
                     xai_grok_telemetry::unified_log::debug(
@@ -219,7 +219,7 @@ impl SessionActor {
         // Re-check after the await gap.
         if self.switches.pending()
             || state.running_task.is_some()
-            || state.finalization_gate.is_active()
+            || state.finalization_gate.blocks_promotion()
             || state.pending_inputs.is_empty()
         {
             return;

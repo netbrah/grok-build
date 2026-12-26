@@ -10,8 +10,7 @@ use crate::image_budget::{
 use crate::types::PruningConfig;
 
 /// Placeholder inserted when a tool result is hard-cleared.
-/// `pub(super)` so `mutations.rs` can use the same string on the retained conversation.
-pub(super) const HARD_CLEAR_PLACEHOLDER: &str = "[Tool result omitted — too old]";
+const HARD_CLEAR_PLACEHOLDER: &str = "[Tool result omitted — too old]";
 
 /// Separator inserted between head and tail in soft-trimmed results.
 const SOFT_TRIM_SEPARATOR: &str = "\n\n[…trimmed…]\n\n";

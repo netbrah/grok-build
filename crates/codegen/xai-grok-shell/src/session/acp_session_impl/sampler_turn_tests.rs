@@ -3312,6 +3312,11 @@ impl ParentGoldenWire {
                     );
                 }
                 let response_body = parent_golden_response(&path, &parsed_body);
+                let media_type = if path == "/v1/responses/compact" {
+                    "application/json"
+                } else {
+                    "text/event-stream"
+                };
                 captured.borrow_mut().push(ParentGoldenExchange {
                     path,
                     request_id,
@@ -3321,7 +3326,7 @@ impl ParentGoldenWire {
                     response_body: response_body.clone(),
                 });
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\nx-request-id: parent-capture-response\r\n\r\n{response_body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\nConnection: close\r\nx-request-id: parent-capture-response\r\n\r\n{response_body}",
                     response_body.len(),
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
@@ -3338,16 +3343,19 @@ impl ParentGoldenWire {
 
 fn parent_golden_response(path: &str, body: &serde_json::Value) -> String {
     let model = body["model"].as_str().unwrap();
-    // `kp-compact-remote` answers the same compaction but is not frozen in the golden record.
-    if model == "r12-compact-remote" || model == "kp-compact-remote" {
-        let events = [
-            serde_json::json!({"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","encrypted_content":"parent-fixture-opaque-compaction"}}),
-            serde_json::json!({"type":"response.completed","response":{"id":"resp_parent_compaction","usage":{"input_tokens":10,"output_tokens":5}}}),
-        ];
-        return events
-            .into_iter()
-            .map(|event| format!("data: {event}\n\n"))
-            .collect();
+    if model == "r12-compact-remote" {
+        assert_eq!(path, "/v1/responses/compact");
+        return serde_json::json!({
+            "object": "response.compaction",
+            "id": "resp_parent_compaction",
+            "output": [
+                {"type": "message", "role": "assistant", "status": "completed", "content": [
+                    {"type": "output_text", "text": "Preserve both Discovery families and the original task. Continue with the frozen parent constraints."}
+                ]},
+                {"type": "compaction", "encrypted_content": "parent-fixture-opaque-compaction"}
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        }).to_string();
     }
     if path == "/v1/responses" {
         return xai_grok_test_support::sse::responses_api_script_exact(
@@ -3455,30 +3463,32 @@ fn parent_golden_assert_body(actual: &serde_json::Value, expected_raw: &str, cas
     );
 }
 
-fn parent_golden_user_info_token<'a>(text: &'a str, marker: &str) -> &'a str {
-    assert!(text.starts_with("<user_info>\n"));
-    assert_eq!(text.matches(marker).count(), 1);
-    text.split_once(marker)
-        .unwrap()
-        .1
-        .split_once('\n')
-        .unwrap()
-        .0
-}
-
-fn parent_golden_map_compaction_host(outcome: &mut serde_json::Value) {
-    let text = outcome.pointer_mut("/after/1/content/0/text").unwrap();
-    let mut mapped = text.as_str().unwrap().to_owned();
-    for (marker, placeholder) in [
-        ("\nOS Version: ", "<host-os>"),
-        ("\nToday's date: ", "<local-date>"),
+fn assert_compact_wire(actual: &serde_json::Value, legacy: &serde_json::Value) {
+    parent_golden_validate_body(actual);
+    let body = &actual["parsed_body"];
+    let old = &legacy["parsed_body"];
+    let mut tools = old["tools"].clone();
+    tools[0] = serde_json::json!({"type": "tool_search"});
+    assert_eq!(body["tools"], tools);
+    assert_eq!(body["model"], old["model"]);
+    let (trigger, history) = old["input"].as_array().unwrap().split_last().unwrap();
+    assert_eq!(trigger, &serde_json::json!({"type": "compaction_trigger"}));
+    assert_eq!(body["input"].as_array().unwrap().as_slice(), history);
+    assert_eq!(body["instructions"], old["instructions"]);
+    assert_eq!(body["parallel_tool_calls"], old["parallel_tool_calls"]);
+    for obsolete in [
+        "stream",
+        "store",
+        "max_output_tokens",
+        "tool_choice",
+        "trigger",
+        "include",
     ] {
-        let token = parent_golden_user_info_token(&mapped, marker);
-        let start = mapped.find(marker).unwrap() + marker.len();
-        let end = start + token.len();
-        mapped.replace_range(start..end, placeholder);
+        assert!(
+            body.get(obsolete).is_none(),
+            "unary compact does not admit {obsolete}"
+        );
     }
-    *text = serde_json::Value::String(mapped);
 }
 
 fn parent_golden_assert_lifecycle(
@@ -3514,66 +3524,84 @@ fn parent_golden_assert_lifecycle(
             parent_golden_map_body_identity(body);
         }
     }
-    if matches!(case, "lifecycle-compaction/remote" | "remote-wire/received") {
-        // The hosted Responses route declares search by type only. Keep
-        // every other byte of the original client declaration fixture.
-        let body = if case == "remote-wire/received" {
-            &mut expected
-        } else {
-            &mut expected["bodies"][0]
-        };
-        let declaration = &mut body["parsed_body"]["tools"][0];
-        assert_eq!(declaration["type"], "tool_search");
-        assert_eq!(declaration["execution"], "client");
-        let old = declaration.to_string();
-        *declaration = serde_json::json!({"type":"tool_search"});
-        let new = declaration.to_string();
-        let raw = body["raw_body"].as_str().unwrap();
-        assert!(raw.contains(&old));
-        body["raw_body"] = raw.replacen(&old, &new, 1).into();
+    if case == "remote-wire/received" {
+        assert_compact_wire(&actual, &expected);
+        return;
     }
-    if matches!(
-        case,
-        "lifecycle-compaction/two-pass" | "lifecycle-compaction/full"
-    ) {
-        // The shared Messages builder now carries auto tool choice on both passes.
-        for body in expected["bodies"].as_array_mut().unwrap() {
-            let parsed = body["parsed_body"].as_object_mut().unwrap();
-            assert_eq!(parsed.remove("temperature"), Some(serde_json::json!(1.0)));
-            parsed.insert("tool_choice".into(), serde_json::json!({"type":"auto"}));
-            let raw = body["raw_body"].as_str().unwrap().replace(
-                r#""temperature":1.0"#, r#""tool_choice":{"type":"auto"}"#,
-            );
-            body["raw_body"] = raw.into();
+    if case.starts_with("lifecycle-compaction/") {
+        // Discovery admission and tool ordering are independent of the
+        // summarizer. The old streaming payload and two-pass note are gone.
+        for key in [
+            "input",
+            "selected_specs",
+            "token_kind",
+            "token_input",
+            "tool_tokens",
+            "admission",
+        ] {
+            assert_eq!(actual[key], expected[key], "captured {key} for {case}");
         }
-        let text = actual
-            .pointer("/after/1/content/0/text")
-            .unwrap()
-            .as_str()
-            .unwrap();
-        let os = parent_golden_user_info_token(text, "\nOS Version: ");
-        assert_eq!(os, std::env::consts::OS);
-        let date = parent_golden_user_info_token(text, "\nToday's date: ");
-        let environment = &value["environment"];
-        assert!(
-            Some(date) == environment["date_before"].as_str()
-                || Some(date) == environment["date_after"].as_str(),
-            "date must match immediately before or after compaction"
-        );
-        let parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
-        assert_eq!(parsed.format("%Y-%m-%d").to_string(), date);
-        let frozen_text = expected
-            .pointer("/after/1/content/0/text")
-            .unwrap()
-            .as_str()
-            .unwrap();
-        chrono::NaiveDate::parse_from_str(
-            parent_golden_user_info_token(frozen_text, "\nToday's date: "),
-            "%Y-%m-%d",
-        )
-        .unwrap();
-        parent_golden_map_compaction_host(&mut actual);
-        parent_golden_map_compaction_host(&mut expected);
+        let bodies = actual["bodies"].as_array().unwrap();
+        let rows: Vec<ConversationItem> = serde_json::from_value(actual["after"].clone()).unwrap();
+        assert_eq!(actual["after"][0], expected["after"][0]);
+        if case == "lifecycle-compaction/remote" {
+            assert_eq!(bodies.len(), 1);
+            assert_compact_wire(&bodies[0], &expected["bodies"][0]);
+            let (summary, native) = rows
+                .iter()
+                .find_map(|row| {
+                    xai_grok_sampling_types::conversation::HistoryProjector::compaction_native(row)
+                        .map(|native| (row, native))
+                })
+                .expect("native checkpoint accompanies the canonical summary");
+            assert!(
+                summary
+                    .text_content()
+                    .contains("Preserve both Discovery families")
+            );
+            let old = expected["after"].as_array().unwrap().last().unwrap();
+            assert_eq!(native.raw, old["kind"]["raw"]);
+            assert_eq!(native.id, old["kind"]["id"]);
+            assert!(native.source_affinity.is_some());
+        } else {
+            assert_eq!(bodies.len(), 3);
+            let old = expected["bodies"].as_array().unwrap().last().unwrap();
+            let instructions = [
+                "Summarize the older history.",
+                "Record recent state",
+                "Merge the older history",
+            ];
+            for (body, instruction) in bodies.iter().zip(instructions) {
+                let parsed = &body["parsed_body"];
+                assert_eq!(parsed["model"], old["parsed_body"]["model"]);
+                assert_eq!(parsed["system"], old["parsed_body"]["system"]);
+                assert!(parsed["messages"].to_string().contains(instruction));
+                let tools = |body: &serde_json::Value| {
+                    body["parsed_body"]["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|tool| tool["name"] != "historic__lookup")
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(tools(body), tools(old));
+            }
+            assert!(bodies.iter().any(|body| {
+                body["parsed_body"]["tools"]
+                    .to_string()
+                    .contains("historic__lookup")
+            }));
+            let rendered = rows
+                .iter()
+                .map(ConversationItem::text_content)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(rendered.matches("<recent-state-anchor>").count(), 1);
+            assert_eq!(rendered.matches("</recent-state-anchor>").count(), 1);
+            assert!(rendered.contains("Preserve both Discovery families"));
+        }
+        return;
     }
     if case.starts_with("lifecycle-refusals/") && !case.ends_with("/invalid") {
         // Capture now observes admitted Messages after removing the bridge
@@ -3581,20 +3609,6 @@ fn parent_golden_assert_lifecycle(
         let selected = expected["selected_specs"].as_array_mut().unwrap();
         assert_eq!(selected.remove(0)["name"], "search_tool");
         assert_eq!(selected.remove(0)["name"], "use_tool");
-    }
-    if case == "lifecycle-compaction/remote" {
-        // The canonical row is now the readable summary. Validate the native
-        // checkpoint independently before comparing the old wire fixture.
-        let row = actual["after"].as_array_mut().unwrap().pop().unwrap();
-        let old = expected["after"].as_array_mut().unwrap().pop().unwrap();
-        let summary: ConversationItem = serde_json::from_value(row).unwrap();
-        let native = xai_grok_sampling_types::conversation::HistoryProjector::compaction_native(&summary)
-            .expect("verified native checkpoint");
-        assert_eq!(old["type"], "backend_tool_call");
-        assert_eq!(old["kind"]["tool_type"], "codex_raw_input");
-        assert_eq!(native.raw, old["kind"]["raw"]);
-        assert_eq!(native.id, old["kind"]["id"]);
-        assert_eq!(summary.text_content(), old["kind"]["cross_provider_fallback"]);
     }
     assert_eq!(actual, expected, "frozen parent lifecycle outcome: {case}");
 }
@@ -4559,6 +4573,76 @@ async fn interim_messages_discovery_holds_cleanup_and_refusals() {
     }).await;
 }
 
+async fn compaction_fixture(surface: &str) -> ParentGoldenFixture {
+    let backend = if surface == "remote" {
+        ApiBackend::Responses
+    } else {
+        ApiBackend::Messages
+    };
+    let mut fixture = parent_golden_fixture(backend).await;
+    fixture.binding.config.model = if surface == "remote" {
+        "r12-compact-remote"
+    } else {
+        "r12-compact"
+    }
+    .into();
+    if surface == "remote" {
+        fixture.binding.config.max_completion_tokens = Some(24_000);
+    }
+    fixture
+        .actor
+        .chat_state_handle
+        .install_transport_binding(fixture.binding.clone())
+        .await
+        .unwrap();
+    let actor = std::sync::Arc::get_mut(&mut fixture.actor).unwrap();
+    actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Summary;
+    actor.compaction.verbatim_input = true;
+    {
+        let mut slot = actor.agent.borrow_mut();
+        let agent = &*slot;
+        let mut policy = agent.compaction_policy().clone();
+        policy.two_pass_enabled = surface == "two-pass";
+        policy.remote_compaction_v2 = surface == "remote";
+        policy.memory_flush_enabled = false;
+        policy.wall_clock_budget_secs = 30;
+        *slot = xai_grok_agent::Agent::new(
+            agent.definition().clone(),
+            agent.prompt_context().clone(),
+            agent.system_prompt().to_string(),
+            agent.tool_bridge().clone(),
+            agent.reminder_policy().clone(),
+            policy,
+            Vec::new(),
+            true,
+        );
+    }
+    fixture
+        .history
+        .insert(1, ConversationItem::user("Earlier work. ".repeat(3000)));
+    fixture.history.insert(
+        2,
+        ConversationItem::assistant("Earlier result. ".repeat(1800)),
+    );
+    actor
+        .chat_state_handle
+        .replace_conversation(fixture.history.clone());
+    if surface == "remote" {
+        let mut entry = support::entry_with_search_flag("r12-compact-remote", true);
+        entry.info.model_family = Some("codex".into());
+        entry.info.api_backend = ApiBackend::Responses;
+        entry.info.wire_capabilities = Some(xai_grok_sampling_types::WireCapabilities {
+            supports_remote_compaction: true,
+            tool_search: xai_grok_sampling_types::ToolSearchMode::Server,
+            ..Default::default()
+        });
+        actor
+            .models_manager
+            .insert_test_entry("r12-compact-remote", entry);
+    }
+    fixture
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn interim_messages_discovery_compaction_lifecycle() {
     const NAME: &str = "session::acp_session::sampler_turn::tests::interim_messages_discovery_compaction_lifecycle";
@@ -4567,37 +4651,8 @@ async fn interim_messages_discovery_compaction_lifecycle() {
     }
     tokio::task::LocalSet::new().run_until(async {
         for surface in ["two-pass", "full", "remote"] {
-            let backend = if surface == "remote" { ApiBackend::Responses } else { ApiBackend::Messages };
-            let mut fixture = parent_golden_fixture(backend).await;
-            fixture.binding.config.model = if surface == "remote" { "r12-compact-remote" } else { "r12-compact" }.into();
-            if surface == "remote" {
-                fixture.binding.config.max_completion_tokens = Some(24_000);
-            }
-            fixture.actor.chat_state_handle.install_transport_binding(fixture.binding.clone()).await.unwrap();
-            let actor = std::sync::Arc::get_mut(&mut fixture.actor).unwrap();
-            actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Summary;
-            actor.compaction.verbatim_input = true;
-            {
-                let mut slot = actor.agent.borrow_mut();
-                let agent = &*slot;
-                let mut policy = agent.compaction_policy().clone();
-                policy.two_pass_enabled = surface == "two-pass";
-                policy.remote_compaction_v2 = surface == "remote";
-                policy.memory_flush_enabled = false;
-                policy.wall_clock_budget_secs = 30;
-                *slot = xai_grok_agent::Agent::new(
-                    agent.definition().clone(), agent.prompt_context().clone(), agent.system_prompt().to_string(),
-                    agent.tool_bridge().clone(), agent.reminder_policy().clone(), policy, Vec::new(), true,
-                );
-            }
-            fixture.history.insert(1, ConversationItem::user("Earlier work. ".repeat(3000)));
-            fixture.history.insert(2, ConversationItem::assistant("Earlier result. ".repeat(1800)));
-            actor.chat_state_handle.replace_conversation(fixture.history.clone());
-            if surface == "remote" {
-                let mut entry = support::entry_with_search_flag("r12-compact-remote", true);
-                entry.info.model_family = Some("codex".into());
-                actor.models_manager.insert_test_entry("r12-compact-remote", entry);
-            }
+            let fixture = compaction_fixture(surface).await;
+            let actor = &fixture.actor;
             let prepared = actor.prepare_compaction_tool_surface(&fixture.binding).await.unwrap();
             let selected = prepared.tools;
             let admission = prepared.search_admission;
@@ -4607,21 +4662,18 @@ async fn interim_messages_discovery_compaction_lifecycle() {
             assert!(admission.unwrap().admitted());
             assert!(!selected.iter().any(|tool| tool.name == "search_tool" || tool.name == "use_tool"));
             assert_eq!(selected.iter().any(|tool| tool.name == "alpha__lookup" || tool.name == "zeta__fetch"), fixture.binding.config.api_backend == ApiBackend::Messages);
-            let mut prefire = serde_json::Value::Null;
-            if surface == "two-pass" {
-                assert!(fixture.actor.compaction.prefire.try_begin());
-                fixture.actor.run_prefire_pass1().await;
-                let cache = fixture.actor.compaction.prefire.take().expect("actual prefire creates NOTE1");
-                prefire = serde_json::json!({"note1":cache.note1,"prefix_len":cache.prefix_len,"model":cache.model_slug});
-                fixture.actor.compaction.prefire.store(cache);
-            }
-            let date_before = chrono::Local::now().format("%Y-%m-%d").to_string();
-            let result = tokio::time::timeout(std::time::Duration::from_secs(300), fixture.actor.run_compact()).await.expect("actual compaction entry completes");
-            let date_after = chrono::Local::now().format("%Y-%m-%d").to_string();
-            assert!(result.is_ok(), "actual {surface} compaction failed: {:?}", result.err());
+            let prefire = surface == "two-pass";
+            tokio::time::timeout(std::time::Duration::from_secs(300), async {
+                if prefire {
+                    let pin = fixture.actor.pin_compaction().await;
+                    fixture.actor.run_prefire_pinned(pin).await.expect("prefire compaction");
+                } else {
+                    fixture.actor.run_compact().await.expect("manual compaction");
+                }
+            }).await.expect("actual compaction entry completes");
             let after = fixture.actor.chat_state_handle.get_conversation().await;
             let exchanges = fixture.wire.exchanges.borrow();
-            assert_eq!(exchanges.len(), if surface == "two-pass" { 2 } else { 1 });
+            assert_eq!(exchanges.len(), if surface == "remote" { 1 } else { 3 });
             for exchange in exchanges.iter() {
                 let tools = exchange.parsed_body["tools"].as_array().unwrap();
                 assert!(!tools.iter().any(|tool| tool["name"] == "search_tool" || tool["name"] == "use_tool"));
@@ -4633,176 +4685,70 @@ async fn interim_messages_discovery_compaction_lifecycle() {
                 "token_input":token_input, "tool_tokens":tool_tokens, "prefire":prefire,
                 "after":after, "admission":admission.map(|value| serde_json::json!({"supports_search_tool":value.supports_search_tool,"has_searchable_tools":value.has_searchable_tools})),
                 "bodies":exchanges.iter().map(|exchange| serde_json::json!({"raw_body":String::from_utf8(exchange.raw_body.clone()).unwrap(),"parsed_body":exchange.parsed_body})).collect::<Vec<_>>(),
-            }, "environment":{"date_before":date_before,"date_after":date_after},
-                "provenance":{"header_flags":exchanges.iter().map(|exchange| &exchange.headers).collect::<Vec<_>>()}
+            }, "provenance":{"header_flags":exchanges.iter().map(|exchange| &exchange.headers).collect::<Vec<_>>()}
             }));
         }
     }).await;
 }
 
-/// kp-compact-summary: the Codex remote v2 install used to keep only the user messages that landed
-/// while the compaction ran, so a tool call and its result from the same window were dropped (and a
-/// later result for the call came back an orphan). The replace now carries the whole window, in
-/// order, from the history read the request was built from.
 #[tokio::test(flavor = "current_thread")]
-async fn kp_compact_summary_remote_v2_window_carries_calls_results_and_user_messages() {
-    const NAME: &str = "session::acp_session::sampler_turn::tests::kp_compact_summary_remote_v2_window_carries_calls_results_and_user_messages";
-    if parent_golden_isolated(NAME) {
-        return;
-    }
-    tokio::task::LocalSet::new().run_until(async {
-        let mut fixture = parent_golden_fixture(ApiBackend::Responses).await;
-        fixture.binding.config.model = "r12-compact-remote".into();
-        fixture.binding.config.max_completion_tokens = Some(24_000);
-        fixture.actor.chat_state_handle.install_transport_binding(fixture.binding.clone()).await.unwrap();
-        let actor = std::sync::Arc::get_mut(&mut fixture.actor).unwrap();
-        actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Summary;
-        actor.compaction.verbatim_input = true;
-        {
-            let mut slot = actor.agent.borrow_mut();
-            let agent = &*slot;
-            let mut policy = agent.compaction_policy().clone();
-            policy.two_pass_enabled = false;
-            policy.remote_compaction_v2 = true;
-            policy.memory_flush_enabled = false;
-            policy.wall_clock_budget_secs = 30;
-            *slot = xai_grok_agent::Agent::new(
-                agent.definition().clone(), agent.prompt_context().clone(), agent.system_prompt().to_string(),
-                agent.tool_bridge().clone(), agent.reminder_policy().clone(), policy, Vec::new(), true,
+async fn compaction_stale_pin_preserves_appended_calls_and_skips_the_request() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = compaction_fixture("remote").await;
+            let actor = &fixture.actor;
+            let pin = actor.pin_compaction().await.expect("paired history");
+            actor.chat_state_handle.push_assistant_response(
+                ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+                    namespace: None,
+                    id: "next".into(),
+                    name: "alpha__lookup".into(),
+                    arguments: "{}".into(),
+                }]),
             );
-        }
-        fixture.history.insert(1, ConversationItem::user("Earlier work. ".repeat(3000)));
-        fixture.history.insert(2, ConversationItem::assistant("Earlier result. ".repeat(1800)));
-        actor.chat_state_handle.replace_conversation(fixture.history.clone());
-        let mut entry = support::entry_with_search_flag("r12-compact-remote", true);
-        entry.info.model_family = Some("codex".into());
-        actor.models_manager.insert_test_entry("r12-compact-remote", entry);
-        let handle = fixture.actor.chat_state_handle.clone();
-        crate::session::acp_session::compaction::AFTER_HISTORY_READ.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move || {
-                Box::pin(async move {
-                    handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
-                        xai_grok_sampling_types::ToolCall {
-                            namespace: None,
-                            id: "toolu_kp_v2_win".into(),
-                            name: "alpha__lookup".into(),
-                            arguments: "{}".into(),
-                        },
-                    ]));
-                    handle.push_tool_result(ConversationItem::tool_result("toolu_kp_v2_win", "kp-v2 window result"));
-                    handle.push_user_message(ConversationItem::user("kp-v2 steer during the compaction"));
-                })
-            }));
-        });
-        let result = tokio::time::timeout(std::time::Duration::from_secs(300), fixture.actor.run_compact())
-            .await
-            .expect("actual compaction entry completes");
-        assert!(result.is_ok(), "actual remote compaction failed: {:?}", result.err());
-        let after = fixture.actor.chat_state_handle.get_conversation().await;
-        let text = serde_json::to_string(&after).unwrap();
-        assert!(text.contains("kp-v2 window result"), "the window's tool result was dropped by the v2 install");
-        assert!(text.contains("toolu_kp_v2_win"), "the window's tool call was dropped by the v2 install");
-        assert!(text.contains("kp-v2 steer during the compaction"), "the window's user message was dropped by the v2 install");
-        let call_at = after.iter().position(|item| matches!(item, ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id.as_ref() == "toolu_kp_v2_win")));
-        let result_at = after.iter().position(|item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id.as_str() == "toolu_kp_v2_win"));
-        assert!(call_at.is_some() && result_at.is_some() && call_at < result_at, "the call and result are out of order: {call_at:?} {result_at:?}");
-        for needle in ["kp-v2 window result", "toolu_kp_v2_win\",\"name", "kp-v2 steer during the compaction"] {
-            assert_eq!(text.matches(needle).count(), 1, "{needle} appears more than once: the window was carried twice");
-        }
-        let earlier = after
-            .iter()
-            .filter(|item| matches!(item, ConversationItem::User(_)) && serde_json::to_string(item).unwrap().contains("Earlier work. "))
-            .count();
-        assert!(earlier <= 1, "the user history before the snapshot was carried again: {earlier} items");
-    }).await;
+            actor
+                .chat_state_handle
+                .push_tool_result(ConversationItem::tool_result("next", "window result"));
+            actor
+                .chat_state_handle
+                .push_user_message(ConversationItem::user("new direction"));
+            let before = actor.chat_state_handle.get_conversation().await;
+            assert!(actor.run_compact_pinned(Some(pin)).await.is_err());
+            assert!(fixture.wire.exchanges.borrow().is_empty());
+            assert_eq!(
+                serde_json::to_value(actor.chat_state_handle.get_conversation().await).unwrap(),
+                serde_json::to_value(before).unwrap(),
+            );
+        })
+        .await;
 }
 
-/// kp-compact-summary review, kp-compact-retry: the Codex remote v2 install checks the stale prefix,
-/// then reads the retention set and replaces. A prompt that lands in that gap repairs the dangling
-/// call inside the summarised prefix, so the first replace is refused; the compaction retries once
-/// from a fresh read and installs, with the steer once.
 #[tokio::test(flavor = "current_thread")]
-async fn kp_compact_retry_remote_v2_prefix_repaired_after_the_check_retries_and_installs() {
-    const NAME: &str = "session::acp_session::sampler_turn::tests::kp_compact_retry_remote_v2_prefix_repaired_after_the_check_retries_and_installs";
-    if parent_golden_isolated(NAME) {
-        return;
-    }
-    tokio::task::LocalSet::new().run_until(async {
-        let mut fixture = parent_golden_fixture(ApiBackend::Responses).await;
-        fixture.binding.config.model = "kp-compact-remote".into();
-        fixture.binding.config.max_completion_tokens = Some(24_000);
-        fixture.actor.chat_state_handle.install_transport_binding(fixture.binding.clone()).await.unwrap();
-        let actor = std::sync::Arc::get_mut(&mut fixture.actor).unwrap();
-        actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Summary;
-        actor.compaction.verbatim_input = true;
-        {
-            let mut slot = actor.agent.borrow_mut();
-            let agent = &*slot;
-            let mut policy = agent.compaction_policy().clone();
-            policy.two_pass_enabled = false;
-            policy.remote_compaction_v2 = true;
-            policy.memory_flush_enabled = false;
-            policy.wall_clock_budget_secs = 30;
-            *slot = xai_grok_agent::Agent::new(
-                agent.definition().clone(), agent.prompt_context().clone(), agent.system_prompt().to_string(),
-                agent.tool_bridge().clone(), agent.reminder_policy().clone(), policy, Vec::new(), true,
+async fn compaction_unanswered_call_prevents_remote_submission_and_retry() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = compaction_fixture("remote").await;
+            let actor = &fixture.actor;
+            actor.chat_state_handle.push_assistant_response(
+                ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+                    namespace: None,
+                    id: "pending".into(),
+                    name: "alpha__lookup".into(),
+                    arguments: "{}".into(),
+                }]),
             );
-        }
-        fixture.history.insert(1, ConversationItem::user("Earlier work. ".repeat(3000)));
-        fixture.history.insert(2, ConversationItem::assistant("Earlier result. ".repeat(1800)));
-        actor.chat_state_handle.replace_conversation(fixture.history.clone());
-        // A call nobody answered sits in the history the compaction summarises.
-        actor.chat_state_handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
-            xai_grok_sampling_types::ToolCall {
-                namespace: None,
-                id: "toolu_kp_v2_dangling".into(),
-                name: "alpha__lookup".into(),
-                arguments: "{}".into(),
-            },
-        ]));
-        // The open call is not the last item, so its repair lands inside the summarised prefix.
-        actor.chat_state_handle.push_assistant_response(ConversationItem::assistant("kp-v2 note after the open call"));
-        let mut entry = support::entry_with_search_flag("kp-compact-remote", true);
-        entry.info.model_family = Some("codex".into());
-        actor.models_manager.insert_test_entry("kp-compact-remote", entry);
-        let handle = fixture.actor.chat_state_handle.clone();
-        let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let record = recorded.clone();
-        crate::session::acp_session::compaction::AFTER_RETENTION_READ.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move || {
-                Box::pin(async move {
-                    handle.push_user_message(ConversationItem::user("kp-v2 prefix steer"));
-                    *record.borrow_mut() = handle.get_conversation().await;
-                })
-            }));
-        });
-        let result = tokio::time::timeout(std::time::Duration::from_secs(300), fixture.actor.run_compact())
-            .await
-            .expect("actual compaction entry completes");
-        let after = fixture.actor.chat_state_handle.get_conversation().await;
-        let recorded = recorded.borrow();
-        assert!(!recorded.is_empty(), "setup: the retention hook ran");
-        assert!(
-            serde_json::to_string(&recorded.as_slice()).unwrap().contains("toolu_kp_v2_dangling"),
-            "setup: the dangling call is in the history"
-        );
-        assert!(result.is_ok(), "the v2 compaction did not retry over the changed prefix: {:?}", result.err());
-        // The opaque compaction item's cross-provider fallback quotes user messages as text, so
-        // count User items.
-        let steers = after
-            .iter()
-            .filter(|item| matches!(item, ConversationItem::User(_)) && serde_json::to_string(item).unwrap().contains("kp-v2 prefix steer"))
-            .count();
-        assert_eq!(steers, 1, "the steer is missing or twice");
-        let dangling_results = after
-            .iter()
-            .filter(|item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id.as_str() == "toolu_kp_v2_dangling"))
-            .count();
-        // The open call is inside the summarised prefix, and the v2 replacement is the opaque
-        // compaction item, so its synthetic result is not carried (unlike the local path, which
-        // keeps it once). Exactly 0: a carried or duplicated result fails here.
-        assert_eq!(dangling_results, 0, "the prefix's synthetic result was carried into the v2 replacement");
-    }).await;
+            actor
+                .chat_state_handle
+                .push_assistant_response(ConversationItem::assistant("after the open call"));
+            let before = actor.chat_state_handle.get_conversation().await;
+            assert!(actor.run_compact().await.is_err());
+            assert!(fixture.wire.exchanges.borrow().is_empty());
+            assert_eq!(
+                serde_json::to_value(actor.chat_state_handle.get_conversation().await).unwrap(),
+                serde_json::to_value(before).unwrap(),
+            );
+        })
+        .await;
 }
 
 fn identity_snapshot_handle(
@@ -6613,7 +6559,7 @@ async fn a3_post_compaction_build() {
         "A3 actual full compaction completes: {:?}",
         compacted.err()
     );
-    assert_eq!(fixture.wire.exchanges.borrow().len(), 1);
+    assert_eq!(fixture.wire.exchanges.borrow().len(), 3);
     let compact_body = fixture.wire.exchanges.borrow()[0].parsed_body.clone();
     let compact_tools = compact_body["tools"].as_array().unwrap();
     for name in ["bridge__discover", "bridge__invoke"] {

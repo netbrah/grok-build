@@ -496,6 +496,33 @@ async fn run_background_records_snapshots_and_threads_task_kind() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn spill_acp_snapshots_scrub_before_completion_and_transient_log() {
+    use xai_grok_tools::notification::types::ToolNotification;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("task.log");
+    let gateway = scripted_gateway(
+        vec![
+            ("first\nBearer qqq".into(), false),
+            (format!("first\nBearer {}\nend\n", "q".repeat(70)), false),
+        ],
+        Arc::default(),
+    );
+    let adapter = AcpTerminalAdapter::new(gateway, acp::SessionId::new("session"));
+    let (handle, mut notifications) = ToolNotificationHandle::channel();
+    let mut request = background_request(path.clone());
+    request.notification_handle = handle;
+    adapter.run_background(request).await.unwrap();
+    let completed = loop {
+        if let ToolNotification::TaskCompleted(snapshot) = notifications.recv().await.unwrap() {
+            break snapshot;
+        }
+    };
+    let clean = "first\nBearer [REDACTED_SECRET]\nend\n";
+    assert_eq!(completed.output, clean);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), clean);
+}
+
 /// A gateway whose `terminal/output` never replies, so live polls fail and `get_task` exercises its offline fallback.
 fn output_unavailable_gateway() -> GatewaySender {
     use xai_acp_lib::AcpClientMessage;
@@ -1365,7 +1392,9 @@ fn output_hangs_for_id_gateway(hang_id: &'static str) -> GatewaySender {
                     if args.request.terminal_id.0.as_ref() == hang_id {
                         held.push(args.response_tx);
                     } else {
-                        let text = format!("live-{}", args.request.terminal_id.0);
+                        // Send a complete echo line. In-flight partial records
+                        // are withheld until the next snapshot or EOF.
+                        let text = format!("live-{}\n", args.request.terminal_id.0);
                         let _ = args
                             .response_tx
                             .send(Ok(acp::TerminalOutputResponse::new(text, false)));
@@ -1425,7 +1454,7 @@ async fn list_tasks_continues_live_after_per_task_timeout() {
     );
     assert_eq!(
         by_id.remove("t-ok").as_deref(),
-        Some("live-t-ok"),
+        Some("live-t-ok\n"),
         "later ids still get a live terminal/output attempt after a prior timeout"
     );
     assert!(by_id.is_empty());

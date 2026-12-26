@@ -6,13 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::exit_watcher::{poll_for_terminal_exit, release_terminal, watch_for_exit};
-use super::output_recorder::{OutputRecorder, read_log_tail};
+use super::output_recorder::{OutputRecorder, read_log_tail, scrub_snapshot};
 use agent_client_protocol as acp;
 use xai_acp_lib::{AcpAgentGatewaySender as GatewaySender, acp_channel_failure};
 use xai_grok_tools::computer::types::{
     BackgroundHandle, ComputerError, KillOutcome, KillSource, TaskKind, TaskSnapshot,
     TerminalBackend, TerminalRunRequest, TerminalRunResult,
 };
+
+use xai_grok_tools::util::spill::{SpillContext, scrub};
 
 /// A snapshot's per-completion fields, grouped to avoid transposed positional args.
 #[derive(Clone)]
@@ -30,7 +32,8 @@ pub(super) struct TrackedTask {
     /// The client's terminal id, set when a foreground command was moved to the background under its tool call id.
     /// `None` means the task id is the terminal id.
     terminal_id: Option<acp::TerminalId>,
-    output_file: PathBuf,
+    pub(super) output_file: PathBuf,
+    pub(super) spill: Option<SpillContext>,
     start_time: std::time::SystemTime,
     /// Stamped once when the task completes, so repeated snapshots agree.
     end_time: Option<std::time::SystemTime>,
@@ -48,7 +51,7 @@ pub(super) struct TrackedTask {
     kind: TaskKind,
     owner_session_id: Option<String>,
     description: Option<String>,
-    output_byte_limit: usize,
+    pub(super) output_byte_limit: usize,
 }
 
 /// Hand-written because `SystemTime` has no `Default`; call sites build tasks with `..Default::default()`.
@@ -60,6 +63,7 @@ impl Default for TrackedTask {
             cwd: String::new(),
             terminal_id: None,
             output_file: PathBuf::new(),
+            spill: None,
             start_time: std::time::SystemTime::now(),
             end_time: None,
             completed: false,
@@ -93,8 +97,8 @@ impl TrackedTask {
         let completed = self.completed || out.exit_code.is_some() || out.signal.is_some();
         TaskSnapshot {
             task_id: task_id.to_string(),
-            command: self.command.clone(),
-            display_command: self.display_command.clone(),
+            command: scrub(&self.command),
+            display_command: self.display_command.as_deref().map(scrub),
             cwd: self.cwd.clone(),
             start_time: self.start_time,
             end_time: self
@@ -111,7 +115,7 @@ impl TrackedTask {
             kill_result_delivered: self.kill_result_delivered,
             kind: self.kind,
             owner_session_id: self.owner_session_id.clone(),
-            description: self.description.clone(),
+            description: self.description.as_deref().map(scrub),
             // ACP tracked tasks are only registered via run_background.
             is_backgrounded: true,
             output_total_bytes: 0,
@@ -237,6 +241,7 @@ impl AcpTerminalAdapter {
         request: TerminalRunRequest,
         terminal_id: acp::TerminalId,
         started_at: std::time::SystemTime,
+        spill: Option<SpillContext>,
     ) -> TerminalRunResult {
         let task_id = request.tool_call_id.clone();
         // Bounded: the block has already elapsed, so a stalled client must not hold the turn.
@@ -260,12 +265,24 @@ impl AcpTerminalAdapter {
             let mut recorder =
                 OutputRecorder::new(request.output_file.clone(), request.output_byte_limit);
             recorder.initialize().await;
-            if let Err(e) = recorder.append(&partial.output).await {
+            if let Err(e) = recorder
+                .append(
+                    &partial.output,
+                    partial.truncated,
+                    partial.exit_status.is_some(),
+                )
+                .await
+            {
                 tracing::warn!(task_id, error = %e, "output recorder failed to write foreground output");
             }
-            let total_bytes = partial.output.len();
+            let combined_output = scrub_snapshot(
+                &partial.output,
+                partial.truncated,
+                partial.exit_status.is_some(),
+            );
+            let total_bytes = combined_output.len();
             return TerminalRunResult {
-                combined_output: partial.output,
+                combined_output,
                 exit_code,
                 truncated: partial.truncated,
                 signal,
@@ -286,6 +303,7 @@ impl AcpTerminalAdapter {
                     cwd: request.working_directory.to_string_lossy().to_string(),
                     terminal_id: Some(terminal_id.clone()),
                     output_file: request.output_file.clone(),
+                    spill,
                     start_time: started_at,
                     kind: request.kind,
                     owner_session_id: request.owner_session_id.clone(),
@@ -299,7 +317,14 @@ impl AcpTerminalAdapter {
         let mut recorder =
             OutputRecorder::new(request.output_file.clone(), request.output_byte_limit);
         recorder.initialize().await;
-        if let Err(e) = recorder.append(&partial.output).await {
+        if let Err(e) = recorder
+            .append(
+                &partial.output,
+                partial.truncated,
+                partial.exit_status.is_some(),
+            )
+            .await
+        {
             tracing::warn!(task_id, error = %e, "output recorder failed to write pre-background output");
         }
         tokio::spawn(watch_for_exit(
@@ -313,9 +338,14 @@ impl AcpTerminalAdapter {
             request.workspace_permit,
         ));
 
-        let total_bytes = partial.output.len();
+        let combined_output = scrub_snapshot(
+            &partial.output,
+            partial.truncated,
+            partial.exit_status.is_some(),
+        );
+        let total_bytes = combined_output.len();
         TerminalRunResult {
-            combined_output: partial.output,
+            combined_output,
             exit_code: None,
             truncated: partial.truncated,
             signal: Some("auto_backgrounded".to_string()),
@@ -351,6 +381,7 @@ impl AcpTerminalAdapter {
         self,
         request: TerminalRunRequest,
         mut caller: tokio::sync::oneshot::Sender<()>,
+        spill: Option<SpillContext>,
     ) -> Result<TerminalRunResult, ComputerError> {
         let command = wrap_command(&request.command)?;
         let started_at = std::time::SystemTime::now();
@@ -384,7 +415,7 @@ impl AcpTerminalAdapter {
             }
             Err(_) if request.auto_background_on_timeout => {
                 return Ok(self
-                    .auto_background(request, create_res.terminal_id, started_at)
+                    .auto_background(request, create_res.terminal_id, started_at, spill)
                     .await);
             }
             Err(_) => {
@@ -417,17 +448,21 @@ impl AcpTerminalAdapter {
         release_terminal(&self.gateway, &self.session_id, &create_res.terminal_id).await;
 
         let (exit_code, signal) = parse_exit(&output.exit_status);
-        let total_bytes = output.output.len();
+        let combined_output = scrub_snapshot(&output.output, output.truncated, true);
+        let total_bytes = combined_output.len();
 
         let mut recorder =
             OutputRecorder::new(request.output_file.clone(), request.output_byte_limit);
         recorder.initialize().await;
-        if let Err(e) = recorder.append(&output.output).await {
+        if let Err(e) = recorder
+            .append(&output.output, output.truncated, true)
+            .await
+        {
             tracing::warn!(error = %e, "output recorder failed to write foreground output");
         }
 
         Ok(TerminalRunResult {
-            combined_output: output.output,
+            combined_output,
             exit_code,
             truncated: output.truncated,
             signal,
@@ -442,6 +477,7 @@ impl AcpTerminalAdapter {
         self,
         request: TerminalRunRequest,
         caller: tokio::sync::oneshot::Sender<()>,
+        spill: Option<SpillContext>,
     ) -> Result<BackgroundHandle, ComputerError> {
         let command = wrap_command(&request.command)?;
         let notification_handle = request.notification_handle.clone();
@@ -468,6 +504,7 @@ impl AcpTerminalAdapter {
                     display_command,
                     cwd,
                     output_file: output_file.clone(),
+                    spill,
                     kind: request.kind,
                     owner_session_id: request.owner_session_id.clone(),
                     description,
@@ -501,18 +538,38 @@ impl AcpTerminalAdapter {
 #[async_trait::async_trait]
 impl TerminalBackend for AcpTerminalAdapter {
     async fn run(&self, request: TerminalRunRequest) -> Result<TerminalRunResult, ComputerError> {
+        self.run_with_spill(request, None).await
+    }
+
+    async fn run_with_spill(
+        &self,
+        request: TerminalRunRequest,
+        spill: Option<SpillContext>,
+    ) -> Result<TerminalRunResult, ComputerError> {
+        let budget = request.output_byte_limit;
         let (caller, _lifetime) = tokio::sync::oneshot::channel();
-        tokio::spawn(self.clone().run_foreground(request, caller))
+        let background = spill.as_ref().map(SpillContext::detached);
+        let mut result = tokio::spawn(self.clone().run_foreground(request, caller, background))
             .await
-            .map_err(|error| ComputerError::io(error.to_string()))?
+            .map_err(|error| ComputerError::io(error.to_string()))??;
+        result.render_snapshot(spill, budget).await;
+        Ok(result)
     }
 
     async fn run_background(
         &self,
         request: TerminalRunRequest,
     ) -> Result<BackgroundHandle, ComputerError> {
+        self.run_background_with_spill(request, None).await
+    }
+
+    async fn run_background_with_spill(
+        &self,
+        request: TerminalRunRequest,
+        spill: Option<SpillContext>,
+    ) -> Result<BackgroundHandle, ComputerError> {
         let (caller, _lifetime) = tokio::sync::oneshot::channel();
-        tokio::spawn(self.clone().start_background(request, caller))
+        tokio::spawn(self.clone().start_background(request, caller, spill))
             .await
             .map_err(|error| ComputerError::io(error.to_string()))?
     }
@@ -545,7 +602,11 @@ impl TerminalBackend for AcpTerminalAdapter {
                     Resolved::Ready(tracked.to_snapshot(
                         task_id,
                         SnapshotOutput {
-                            output: output.output,
+                            output: scrub_snapshot(
+                                &output.output,
+                                output.truncated,
+                                output.exit_status.is_some(),
+                            ),
                             truncated: output.truncated,
                             exit_code,
                             signal,
@@ -557,7 +618,11 @@ impl TerminalBackend for AcpTerminalAdapter {
                     Resolved::Ready(TrackedTask::default().to_snapshot(
                         task_id,
                         SnapshotOutput {
-                            output: output.output,
+                            output: scrub_snapshot(
+                                &output.output,
+                                output.truncated,
+                                output.exit_status.is_some(),
+                            ),
                             truncated: output.truncated,
                             exit_code,
                             signal,
@@ -738,7 +803,11 @@ impl TerminalBackend for AcpTerminalAdapter {
                         return Some(TrackedTask::default().to_snapshot(
                             task_id,
                             SnapshotOutput {
-                                output: output.output,
+                                output: scrub_snapshot(
+                                    &output.output,
+                                    output.truncated,
+                                    output.exit_status.is_some(),
+                                ),
                                 truncated: output.truncated,
                                 exit_code,
                                 signal,

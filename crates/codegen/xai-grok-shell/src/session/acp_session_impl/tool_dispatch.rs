@@ -41,6 +41,7 @@ pub(super) async fn dispatch_tool(
         session_id,
         origin,
         xai_grok_tools::types::source_summary::SourceSummarySlot::new(),
+        xai_grok_tools::util::spill::SpillContext::default(),
         tokio_util::sync::CancellationToken::new(),
     )
     .await
@@ -52,6 +53,7 @@ pub(super) async fn dispatch_observed(
     session_id: &str,
     origin: xai_grok_tools::types::tool_call_origin::ToolCallOrigin,
     slot: xai_grok_tools::types::source_summary::SourceSummarySlot,
+    spill: xai_grok_tools::util::spill::SpillContext,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
     let mut ctx = xai_tool_runtime::ToolCallContext::new(
@@ -63,6 +65,7 @@ pub(super) async fn dispatch_observed(
     }
     ctx.insert(origin);
     ctx.insert(slot);
+    ctx.insert(spill);
     ctx.insert(xai_tool_runtime::Cancellation(cancellation));
     workspace_ops
         .call_tool_with_context(
@@ -269,6 +272,7 @@ impl SessionActor {
         command: String,
         prompt_blocks: &[acp::ContentBlock],
     ) -> PromptTurnResult {
+        use xai_grok_tools::util::spill::{SpillContext, incomplete_preview, scrub};
         tracing::info!("Handling direct bash command");
 
         // Send user message chunks to scrollback (so the user sees their command)
@@ -307,12 +311,13 @@ impl SessionActor {
 
         use xai_grok_tools::types::ToolInput;
         // Use the stripped command as the description so the pager shows the real command (not a generic label) while satisfying the required field
+        let shown_command = scrub(&command);
         let title_command = xai_grok_tools::util::strip_redundant_session_cd(
-            &command,
+            &shown_command,
             self.tool_context.cwd.as_path(),
         );
         let tool_input = ToolInput::Bash(BashToolInput {
-            command: command.clone(),
+            command: shown_command.clone(),
             timeout: None,
             description: title_command.clone().into_owned(),
             is_background: false,
@@ -389,33 +394,56 @@ impl SessionActor {
             output_file: None,            // No file logging for interactive bash mode
         };
 
-        let result = self.tool_context.terminal.run(request).await;
+        let spill = SpillContext::new(self.spill_store());
+        let result = self
+            .tool_context
+            .terminal
+            .run_with_spill(request, Some(spill.clone()))
+            .await;
         drop(permit);
 
         // Format the output
-        let (output, exit_code, timed_out, signal) = match result {
+        let (output, exit_code, timed_out, signal, truncated) = match result {
             Ok(res) => (
                 res.combined_output,
                 res.exit_code.unwrap_or(-1),
                 res.timed_out,
                 res.signal,
+                res.truncated,
             ),
-            Err(e) => (format!("Error running command: {}", e), -1, false, None),
-        };
-
-        // Full stdout for the TUI; prompt/history keep a last-N tail so dumps do not inflate the next turn
-        let full_output = output.trim_end().to_string();
-        let lines: Vec<&str> = full_output.lines().collect();
-        let total_lines = lines.len();
-        let history_output = if total_lines > BASH_MODE_FINAL_OUTPUT_LINES {
-            let start = total_lines - BASH_MODE_FINAL_OUTPUT_LINES;
-            let last_lines = lines.get(start..).unwrap_or(&[]).join("\n");
-            format!("... ({} lines)\n{}", total_lines, last_lines)
-        } else {
-            full_output.clone()
+            Err(e) => (
+                format!("Error running command: {}", e),
+                -1,
+                false,
+                None,
+                false,
+            ),
         };
 
         let is_backgrounded = signal.as_deref() == Some("backgrounded");
+        let captured = spill.captured();
+        let full_output = if truncated && captured.is_none() {
+            incomplete_preview("", 256)
+        } else {
+            scrub(&output)
+        };
+        let history_output = if let Some(captured) = captured {
+            captured.text
+        } else if is_backgrounded {
+            incomplete_preview(&full_output, xai_grok_tools::DEFAULT_TOOL_OUTPUT_BYTES)
+        } else {
+            // Keep short output inline. For a long transcript use the old
+            // last-ten-lines budget with room for retrieval instructions.
+            let tail = full_output
+                .trim_end()
+                .lines()
+                .rev()
+                .take(BASH_MODE_FINAL_OUTPUT_LINES)
+                .map(|line| line.len() + 1)
+                .sum::<usize>();
+            let budget = tail.clamp(256, xai_grok_tools::DEFAULT_TOOL_OUTPUT_BYTES);
+            spill.render(&full_output, budget).await
+        };
 
         // Send final tool call update
         // For backgrounded commands, don't mark as completed/failed; let the background task do that
@@ -429,8 +457,8 @@ impl SessionActor {
                 output_for_prompt: BashOutput::make_output_for_prompt(&history_output),
                 output: full_output.as_bytes().to_vec(),
                 exit_code,
-                command: command.clone(),
-                truncated: false,
+                command: shown_command.clone(),
+                truncated,
                 signal: signal.clone(),
                 timed_out,
                 description: None,
@@ -458,7 +486,7 @@ impl SessionActor {
         // Build a single user message for chat history that includes command, output, and exit code
         let user_message = format!(
             "I executed a terminal command: `{}`\n\nOutput:\n```\n{}\n```\n\n[exit code: {}]",
-            command, history_output, exit_code
+            shown_command, history_output, exit_code
         );
 
         // Add to chat history as a user message only

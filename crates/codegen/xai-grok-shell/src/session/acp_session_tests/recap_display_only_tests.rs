@@ -42,46 +42,9 @@ fn assert_rides_parent_prefix(
         .as_array()
         .expect("input must be present")
         .clone();
-    // apex-ayl.86 (R-UNIFIED-ITEM v2, census-fix-3 R-B): the auxiliary call
-    // egresses through the PATCHED responses path, so its parent prefix
-    // carries exactly one injected `<multi_agent_mode>` developer item that
-    // the unpatched `main_turn_input` expected value does not (post-cut
-    // contract: auxiliary body = parent main-turn input INCLUDING the unified
-    // item + exactly one appended instruction turn). Strip the single
-    // injected item from `actual` so the prefix-equality and
-    // one-instruction-turn intents below compare the parent conversation
-    // itself, as before the cut.
-    let mut seen_unified = false;
-    let actual: Vec<serde_json::Value> = raw
-        .into_iter()
-        .filter(|item| {
-            let is_unified = item.get("role").and_then(|role| role.as_str()) == Some("developer")
-                && item
-                    .get("content")
-                    .and_then(|content| content.as_array())
-                    .is_some_and(|parts| {
-                        parts.len() == 1
-                            && parts[0].get("type").and_then(|t| t.as_str()) == Some("input_text")
-                            && parts[0]
-                                .get("text")
-                                .and_then(|text| text.as_str())
-                                .is_some_and(|text| text.contains("<multi_agent_mode>"))
-                    });
-            if is_unified {
-                assert!(
-                    !seen_unified,
-                    "{label}: more than one injected <multi_agent_mode> item"
-                );
-                seen_unified = true;
-                return false;
-            }
-            true
-        })
-        .collect();
-    assert!(
-        seen_unified,
-        "{label}: the injected <multi_agent_mode> item is missing from the auxiliary input"
-    );
+    // These fixtures have no main-turn mode anchor. The auxiliary path
+    // must preserve the parent rows byte for byte without injecting one.
+    let actual = raw;
     assert!(
         actual.len() > expected.len(),
         "{label}: auxiliary input ({}) must extend the parent ({})",
@@ -351,6 +314,7 @@ async fn side_question_routes_on_the_session_id_when_the_key_is_not_forwarded() 
                 ConversationItem::assistant("it enforces shared-xor-mutable"),
             ]);
 
+            let guard = super::side_call::tests::AuxiliaryGuard::observe();
             actor
                 .handle_side_question("what does xor mean here?", Vec::new())
                 .await
@@ -358,15 +322,12 @@ async fn side_question_routes_on_the_session_id_when_the_key_is_not_forwarded() 
 
             let requests = server.requests();
             let req = requests.last().expect("a request must be recorded");
-            let session_id = actor.session_info.id.to_string();
-            assert_eq!(
-                req.header("x-grok-conv-id"),
-                Some(session_id.as_str()),
-                "on a backend that drops the cache key the conv id must be the parent session id"
-            );
-            let req_id = req
-                .header("x-grok-req-id")
-                .expect("req id must still be sent");
+            let sends = guard.sends();
+            assert_eq!(sends.len(), 1);
+            let request = &sends[0].1;
+            assert_eq!(request.x_grok_conv_id.as_deref(), Some(actor.session_info.id.0.as_ref()));
+            assert!(req.header("x-grok-conv-id").is_none());
+            let req_id = request.x_grok_req_id.as_deref().unwrap();
             assert!(
                 req_id.starts_with("xai-btw-"),
                 "the btw label moves to the req id: {req_id}"
@@ -905,7 +866,12 @@ async fn recap_request_uses_small_model_and_compact_transcript() {
                 entry.info.supports_reasoning_effort = true;
                 entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
                 entry.info.base_url = base_url;
+                let route = entry.info.bind(
+                    &server.url(),
+                    xai_grok_shell_base::provider::AuthMethod::Anonymous,
+                );
                 actor.models_manager.insert_test_entry(&recap_slug, entry);
+                route
             };
             let last_model = || {
                 let body = server
@@ -930,7 +896,12 @@ async fn recap_request_uses_small_model_and_compact_transcript() {
             actor.handle_recap(false).await;
             assert_eq!(last_model(), Some(session_model));
 
-            recap_model(server.url());
+            let guard = super::side_call::tests::AuxiliaryGuard::observe();
+            // Pin the full compatible route, including its provider capabilities.
+            let mut credentials = actor.chat_state_handle.get_credentials().await;
+            credentials.route = Some(recap_model(server.url()));
+            credentials.api_key = None;
+            actor.chat_state_handle.update_credentials(credentials);
             actor.handle_recap(false).await;
 
             let requests = server.requests();
@@ -939,10 +910,12 @@ async fn recap_request_uses_small_model_and_compact_transcript() {
                 .rev()
                 .find(|r| r.path.contains("responses"))
                 .expect("a responses request must be recorded");
-            let conv_id = recap_req
-                .header("x-grok-conv-id")
-                .expect("recap must send x-grok-conv-id");
-            assert!(conv_id.starts_with("recap-"), "{conv_id}");
+            let sends = guard.sends();
+            assert_eq!(sends.len(), 1);
+            let conv_id = sends[0].1.x_grok_conv_id.as_deref().unwrap();
+            assert!(conv_id.starts_with("recap-"));
+            // Correlation headers stay off the untrusted loopback transport.
+            assert!(recap_req.header("x-grok-conv-id").is_none());
 
             let body = recap_req.body.as_ref().expect("recap body must be JSON");
             assert_eq!(j(body, "model").as_str(), Some("grok-4.5"));
@@ -1196,6 +1169,7 @@ async fn side_question_request_rides_parent_prompt_cache() {
                 ConversationItem::assistant("it enforces shared-xor-mutable"),
             ]);
 
+            let guard = super::side_call::tests::AuxiliaryGuard::observe();
             let answer = actor
                 .handle_side_question("what does xor mean here?", Vec::new())
                 .await
@@ -1213,13 +1187,12 @@ async fn side_question_request_rides_parent_prompt_cache() {
                 .find(|r| r.path.contains("responses"))
                 .expect("a responses request must be recorded");
 
-            let conv_id = btw_req
-                .header("x-grok-conv-id")
-                .expect("side question must send x-grok-conv-id");
-            assert!(
-                conv_id.starts_with("btw-"),
-                "conv id keeps the btw-* label: {conv_id}"
-            );
+            let sends = guard.sends();
+            assert_eq!(sends.len(), 1);
+            let conv_id = sends[0].1.x_grok_conv_id.as_deref().unwrap();
+            assert!(conv_id.starts_with("btw-"));
+            // Correlation headers stay off the untrusted loopback transport.
+            assert!(btw_req.header("x-grok-conv-id").is_none());
 
             let body = btw_req.body.as_ref().expect("btw body must be JSON");
             assert_eq!(
@@ -1744,6 +1717,9 @@ async fn recap_client_and_request_keep_captured_row() {
                 fixture.actor.models_manager.insert_test_entry("u6-suggest-pinned", pinned);
             }
             if call == "prompt-session" {
+                // An anonymous loopback route must never pick up the active session.
+                fixture.a.credentials.api_key = None;
+                fixture.actor.chat_state_handle.install_transport_binding(fixture.a.clone()).await.unwrap();
                 let manager = std::sync::Arc::new(xai_grok_login::AuthManager::new(fixture.home.path(), xai_grok_login::GrokComConfig::default()));
                 manager.hot_swap(xai_grok_login::GrokAuth {
                     key: "u6-expired-bearer".into(), auth_mode: xai_grok_login::AuthMode::Oidc,
@@ -1823,11 +1799,11 @@ async fn recap_client_and_request_keep_captured_row() {
                     (None, None) => {}
                     (Some(_), None) | (None, Some(_)) => panic!("suggest edits changed resolver presence"),
                 }
-                assert_eq!(configs[1].bearer_resolver.is_some(), call == "prompt-session");
+                assert!(configs[1].bearer_resolver.is_none(), "loopback must never resolve a session bearer");
                 assert_eq!((request.reasoning_effort, request.ultra_wire_effort), (expected.reasoning_effort, expected.ultra_wire_effort));
                 assert_eq!(request.max_output_tokens, Some(328));
-                assert_eq!(guard.refreshes_before_send(), vec![if call == "prompt-session" { 2 } else { 0 }], "suggest preserves one preflight plus one gated reconstruction without extra preparation");
-                assert_eq!(refresh_count.load(std::sync::atomic::Ordering::SeqCst), if call == "prompt-session" { 2 } else { 0 }, "a hard-expired bearer must not drive another per-send refresh");
+                assert_eq!(guard.refreshes_before_send(), vec![0], "loopback must skip session refresh during preparation");
+                assert_eq!(refresh_count.load(std::sync::atomic::Ordering::SeqCst), 0, "loopback must skip session refresh during send");
             }
             if call == "prompt-session" {
                 assert!(fixture.server_b.requests().is_empty());
@@ -1993,7 +1969,7 @@ async fn auxiliary_mcp_selection_keeps_builtin_snapshot_and_captured_row() {
                         assert_compact_recap_request(&baseline, &history);
                     } else {
                         assert!(baseline.tools.iter().any(|tool| tool.exposure == ToolExposure::Deferred));
-                        assert_eq!(baseline.tools.iter().any(|tool| tool.name == "web_search"), !backend_search);
+                        assert!(baseline.tools.iter().any(|tool| tool.name == "web_search"));
                         assert_eq!(!baseline.hosted_tools.is_empty(), backend_search);
                     }
                     let binding = fixture.actor.chat_state_handle.capture_transport_binding().await.unwrap();
@@ -2011,7 +1987,7 @@ async fn auxiliary_mcp_selection_keeps_builtin_snapshot_and_captured_row() {
                     if call == "recap" {
                         assert_compact_recap_request(request, &history);
                     }
-                    let eligible = call == "btw" && backend == ApiBackend::Messages && flag;
+                    let eligible = call == "btw" && backend == ApiBackend::Messages;
                     let expected_tools: Vec<_> = baseline.tools.iter().cloned()
                         .chain(if eligible { mcp.clone() } else { Vec::new() }).collect();
                     let non_mcp: Vec<_> = request.tools.iter().filter(|tool| !mcp.iter().any(|m| m.name == tool.name)).cloned().collect();
@@ -2036,10 +2012,15 @@ async fn auxiliary_mcp_selection_keeps_builtin_snapshot_and_captured_row() {
                     if eligible {
                         let baseline_tools = baseline_body["tools"].as_array().unwrap();
                         let mut expected_wire = baseline_tools.clone();
-                        expected_wire.splice(baseline.tools.len()..baseline.tools.len(), mcp.iter().map(|spec| serde_json::json!({
-                            "name": spec.name, "description": spec.description,
-                            "input_schema": spec.parameters, "defer_loading": true,
-                        })));
+                        expected_wire.splice(baseline.tools.len()..baseline.tools.len(), mcp.iter().map(|spec| {
+                            let mut tool = serde_json::json!({
+                                "name": spec.name, "description": spec.description, "input_schema": spec.parameters,
+                            });
+                            if flag {
+                                tool["defer_loading"] = true.into();
+                            }
+                            tool
+                        }));
                         assert_eq!(body["tools"], serde_json::to_value(expected_wire).unwrap(),
                             "U6 actual auxiliary Messages wire preserves the builtin prefix, MCP schemas and native tail");
                     } else {

@@ -312,7 +312,6 @@ fn classify_sampling_error(err: SamplingError) -> CompactFailure {
     {
         return CompactFailure::Overflow(acp_err);
     }
-    // The collector already tried any uniquely identified replay correction.
     if err.is_model_bound_history_error() {
         return CompactFailure::ModelBound(acp_err);
     }
@@ -472,35 +471,21 @@ pub(crate) async fn generate_session_compact(
             "Applied image budget to compaction request"
         );
     }
+    let warm = client.requires_prefix_reuse();
     let choice = match tool_choice {
-        crate::util::config::CompactionToolChoice::Auto => ConversationToolChoice::Auto,
-        crate::util::config::CompactionToolChoice::None => ConversationToolChoice::None,
+        crate::util::config::CompactionToolChoice::Auto if warm => None,
+        crate::util::config::CompactionToolChoice::Auto => Some(ConversationToolChoice::Auto),
+        crate::util::config::CompactionToolChoice::None => Some(ConversationToolChoice::None),
     };
-    let mut request = tool_surface.compile(
-        sampling_config,
-        prepared_history.items,
-        &session_id,
-        Some(choice),
-    );
+    let request =
+        tool_surface.compile(sampling_config, prepared_history.items, &session_id, choice);
     let result = await_unless_cancelled(cancel, async {
         let send = async {
             #[cfg(test)]
             record_local_compact_request(&request);
-            let result = client
-                .conversation_collect_with_metrics(request.clone(), idle_timeout)
-                .await;
-            if let Err(error) = &result
-                && !error.is_policy_refusal()
-                && client.retry_replay(&mut request, error)
-            {
-                request.x_grok_req_id = Some(format!("xai-compact-{}", uuid::Uuid::new_v4()));
-                #[cfg(test)]
-                record_local_compact_request(&request);
-                return client
-                    .conversation_collect_with_metrics(request, idle_timeout)
-                    .await;
-            }
-            result
+            client
+                .conversation_collect_with_metrics(request, idle_timeout)
+                .await
         };
         if wall_clock_budget_secs == 0 {
             return Ok(send.await);
@@ -515,6 +500,14 @@ pub(crate) async fn generate_session_compact(
     })
     .await??;
     let (response, metrics) = result.map_err(classify_sampling_error)?;
+    tracing::debug!(
+        warm,
+        cached_prompt_tokens = response
+            .usage
+            .as_ref()
+            .map(|usage| usage.cached_prompt_tokens),
+        "compaction provider cache usage"
+    );
     compact_output(response, metrics)
 }
 
@@ -524,39 +517,35 @@ fn compact_output(
 ) -> Result<CompactOutput, CompactFailure> {
     let terminal = match response.stop_reason {
         Some(StopReason::ContentFilter) => return Err(CompactFailure::Refusal),
-        Some(StopReason::Stop | StopReason::Length) => response.stop_reason,
+        Some(StopReason::Stop) => response.stop_reason,
         Some(StopReason::ContextWindowExceeded) => {
             return Err(CompactFailure::Overflow(
                 acp::Error::internal_error()
                     .data(format!("{COMPACT_FAILED_PREFIX}context window exceeded")),
             ));
         }
-        Some(StopReason::ToolCalls) | None => {
+        Some(StopReason::Length | StopReason::ToolCalls) | None => {
             return Err(CompactFailure::Deterministic(
                 acp::Error::internal_error()
                     .data(format!("{COMPACT_FAILED_PREFIX}missing summary terminal")),
             ));
         }
     };
-    let content = response.assistant_text();
-    if content.trim().is_empty()
-        || !response.tool_calls().is_empty()
-        || response.discovery_items().next().is_some()
-        || response.backend_tool_items().next().is_some()
-    {
-        return Err(CompactFailure::Deterministic(
-            acp::Error::internal_error().data(format!(
+    let content = response
+        .completed_text()
+        .ok_or_else(|| {
+            CompactFailure::Deterministic(acp::Error::internal_error().data(format!(
                 "{COMPACT_FAILED_PREFIX}expected a nonempty text summary without tools"
-            )),
-        ));
-    }
+            )))
+        })?
+        .to_owned();
     let ttft_ms = metrics.time_to_first_token_ms;
     Ok(CompactOutput {
         content,
         stop_reason: response
             .raw_stop_reason
             .or_else(|| terminal.map(|r| r.as_ref().to_owned())),
-        truncated: terminal == Some(StopReason::Length),
+        truncated: false,
         ttft_ms,
         stream_ms: ttft_ms.map(|first| metrics.time_to_last_byte_ms.saturating_sub(first)),
         delta_count: u64::from(metrics.chunk_count),

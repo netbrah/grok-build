@@ -188,6 +188,16 @@ impl xai_tool_runtime::Tool for HashlineReadTool {
         input: ReadFileInput,
     ) -> Result<ReadFileOutput, xai_tool_runtime::ToolError> {
         use crate::types::tool_metadata::shared_resources;
+        if let Some(output) = crate::util::spill::read_output(
+            &ctx,
+            &input.path,
+            input.offset.and_then(|n| usize::try_from(n).ok()),
+            input.limit,
+        )
+        .await
+        {
+            return Ok(output);
+        }
         let resources = shared_resources(&ctx)?;
 
         // Delegate to run_read_file with the ORIGINAL offset/limit so that windowed-read semantics

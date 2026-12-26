@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 /// Auto-compaction is gated whenever `auto_compact_suppressed` is not [`SUPPRESS_NONE`].
 pub(crate) const SUPPRESS_NONE: u8 = 0;
@@ -30,133 +31,212 @@ pub(crate) struct PreviousModelInfo {
     pub context_window: u64,
 }
 
-/// Cached result of an **async** (background / prefire) pass-1 sample for two-pass compaction.
-/// Held on the session actor between the background pass-1 and the synchronous pass-2 apply at compaction time.
-#[derive(Clone, Debug)]
-pub(crate) struct AsyncCompactionCache {
-    /// The NOTE₁ text a successor assistant can use (extracted `<summary>` or full pass-1 output).
-    pub note1: String,
-    /// Number of leading conversation items pass-1 summarized (the prefix boundary in the LIVE conversation as of pass-1 time).
-    /// The pass-2 tail is `conversation[prefix_len..]`.
-    pub prefix_len: usize,
-    /// Fingerprint of `conversation[..prefix_len]` at pass-1 time.
-    /// Pass-2 only applies NOTE₁ when the current conversation still has this exact prefix.
-    pub fingerprint: xai_chat_state::CompactionSnapshot,
-    /// Model slug pass-1 ran under; invalidated on model switch.
-    pub model_slug: String,
-    /// Wall time pass-1 took (ms): latency that ran off the critical path when prefire finished before compact.
-    /// Not counted in telemetry TTFT unless the user waited on an in-flight pass-1.
-    pub pass1_latency_ms: u64,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StopGeneration(u64);
+
+#[derive(Debug, Default)]
+struct StopState {
+    generation: StopGeneration,
+    token: CancellationToken,
 }
 
-/// Holder count (not a bool): prefire and compact can overlap.
-/// The first `enter` installs a token; nested enters reuse it; `in_flight` stays true until the last scope drops.
-/// A normal turn stop is a no-op when idle.
+/// The store can order admission against Stop without crossing the shell mailbox.
+#[derive(Clone, Debug)]
+pub(crate) struct StopTicket {
+    owner: Arc<parking_lot::Mutex<StopState>>,
+    generation: StopGeneration,
+    token: CancellationToken,
+}
+
+impl StopTicket {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.0
+    }
+
+    pub(crate) fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.with_current(|| ()).is_some()
+    }
+
+    /// Only synchronous admission belongs here. Await the receipt after releasing the lock.
+    pub(crate) fn with_current<T>(&self, admit: impl FnOnce() -> T) -> Option<T> {
+        let current = self.owner.lock();
+        (self.generation == current.generation && !self.token.is_cancelled()).then(admit)
+    }
+}
+
+tokio::task_local! {
+    static WORKER_STOP: StopTicket;
+}
+
+pub(crate) struct StopWorker {
+    ticket: StopTicket,
+    settled: tokio_util::sync::DropGuard,
+}
+
+impl StopWorker {
+    pub(crate) async fn scope<F: Future>(self, future: F) -> F::Output {
+        let _settled = self.settled;
+        WORKER_STOP.scope(self.ticket, future).await
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CompactCancelGate {
-    token: RefCell<tokio_util::sync::CancellationToken>,
-    holders: AtomicUsize,
-}
-
-/// Decrements the holder count when a compact/prefire scope ends.
-pub(crate) struct CompactCancelScope<'a>(&'a CompactCancelGate);
-
-impl Drop for CompactCancelScope<'_> {
-    fn drop(&mut self) {
-        self.0.end();
-    }
+    owner: Arc<parking_lot::Mutex<StopState>>,
+    workers: RefCell<Vec<CancellationToken>>,
 }
 
 impl CompactCancelGate {
-    /// Start or join a compact/prefire scope.
-    /// Nested callers share one token, including a token already cancelled by stop, so overlapping prefire and compact both observe the same abort.
-    /// A later independent enter after holders drain installs a fresh token.
-    pub(crate) fn enter(&self) -> (tokio_util::sync::CancellationToken, CompactCancelScope<'_>) {
-        let prev = self.holders.fetch_add(1, Ordering::AcqRel);
-        let token = if prev == 0 {
-            let token = tokio_util::sync::CancellationToken::new();
-            self.token.replace(token.clone());
-            token
-        } else {
-            self.token.borrow().clone()
-        };
-        (token, CompactCancelScope(self))
-    }
-
-    fn end(&self) {
-        self.holders.fetch_sub(1, Ordering::AcqRel);
-    }
-
-    pub(crate) fn request_cancel(&self) {
-        if self.holders.load(Ordering::Acquire) > 0 {
-            self.token.borrow().cancel();
+    pub(crate) fn ticket(&self) -> StopTicket {
+        // A resumed worker must never acquire the successor's fresh token.
+        if let Ok(Some(ticket)) = WORKER_STOP
+            .try_with(|worker| Arc::ptr_eq(&self.owner, &worker.owner).then(|| worker.clone()))
+        {
+            return ticket;
+        }
+        let current = self.owner.lock();
+        StopTicket {
+            owner: self.owner.clone(),
+            generation: current.generation,
+            token: current.token.clone(),
         }
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.holders.load(Ordering::Acquire) > 0 && self.token.borrow().is_cancelled()
+    /// Register before spawning, so abort-before-first-poll also signals settlement.
+    pub(crate) fn worker(&self) -> StopWorker {
+        let ticket = self.ticket();
+        let settled = CancellationToken::new();
+        if ticket.is_current() {
+            let mut workers = self.workers.borrow_mut();
+            workers.retain(|worker| !worker.is_cancelled());
+            workers.push(settled.clone());
+        }
+        StopWorker {
+            ticket,
+            settled: settled.drop_guard(),
+        }
+    }
+
+    pub(crate) fn request_cancel(&self) -> StopDrain {
+        let mut current = self.owner.lock();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let old_token = if let Some(next) = current.generation.0.checked_add(1) {
+            current.generation = StopGeneration(next);
+            std::mem::take(&mut current.token)
+        } else {
+            // Exhaustion permanently closes admission. Never reuse a generation.
+            current.token.cancel();
+            current.token.clone()
+        };
+        drop(current);
+        let workers = self.workers.take();
+        old_token.cancel();
+        StopDrain { deadline, workers }
     }
 }
 
-/// `SessionActor` is `!Send` and single-threaded; the `AtomicBool` is only used for its ergonomic `compare_exchange` (no cross-thread sharing).
-/// The `RefCell`s need no locking (the `JoinHandle` is from `spawn_local`, so it is local to this LocalSet and never crosses threads).
+#[derive(Default)]
+pub(crate) struct StopDrains {
+    active: Option<Arc<StopDrain>>,
+}
+
+impl StopDrains {
+    pub(crate) fn begin(&mut self, mut drain: StopDrain) {
+        if !drain.is_waiting() {
+            return;
+        }
+        if let Some(previous) = self.active.take().filter(|previous| previous.is_waiting()) {
+            drain.deadline = previous.deadline;
+            drain.workers.extend(previous.workers.iter().cloned());
+        }
+        self.active = Some(Arc::new(drain));
+    }
+
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.active.as_ref().is_some_and(|drain| drain.is_waiting())
+    }
+
+    pub(crate) fn pending(&self) -> Option<Arc<StopDrain>> {
+        self.active.clone()
+    }
+
+    pub(crate) fn finish(&mut self, settled: &Arc<StopDrain>) {
+        self.active.take_if(|current| Arc::ptr_eq(current, settled));
+    }
+}
+
+pub(crate) struct StopDrain {
+    deadline: Instant,
+    workers: Vec<CancellationToken>,
+}
+
+impl StopDrain {
+    fn is_waiting(&self) -> bool {
+        Instant::now() < self.deadline && self.workers.iter().any(|w| !w.is_cancelled())
+    }
+
+    pub(crate) async fn wait(&self) {
+        let _ = tokio::time::timeout_at(self.deadline, async {
+            for worker in &self.workers {
+                worker.cancelled().await;
+            }
+        })
+        .await;
+    }
+}
+
+type PrefireResult = Result<(), agent_client_protocol::Error>;
+type PrefireHandle = tokio_util::task::AbortOnDropHandle<PrefireResult>;
+
+/// A completed task owns its slot until the receipt has been observed.
 #[derive(Default)]
 pub(crate) struct PrefireState {
-    /// Set while a background pass-1 sample is running, so the per-turn trigger never spawns a second concurrent job.
-    in_flight: AtomicBool,
-    cache: RefCell<Option<AsyncCompactionCache>>,
-    /// A rejected background pass must never start the foreground fallback.
-    pub(crate) refused: Cell<Option<xai_chat_state::TurnHead>>,
-    pub(crate) source: Cell<Option<xai_chat_state::TurnHead>>,
-    /// Pass-2 awaits this when compaction fires before prefire finished, so a still-running pass-1 is used rather than discarded for a single-pass.
-    handle: RefCell<Option<tokio::task::JoinHandle<()>>>,
+    handle: RefCell<Option<PrefireHandle>>,
+    last_automatic: Cell<Option<(xai_chat_state::TurnHead, u64)>>,
 }
 
 impl PrefireState {
-    /// Try to claim the single in-flight slot.
-    /// Returns `true` iff this caller won the race and should spawn pass-1 (the caller must later call [`Self::finish`]).
-    pub(crate) fn try_begin(&self) -> bool {
-        self.in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
+    /// Multiple overflow checks on the same revision share one automatic attempt.
+    pub(crate) fn claim(&self, head: xai_chat_state::TurnHead, generation: u64) -> bool {
+        let next = Some((head, generation));
+        self.last_automatic.replace(next) != next
     }
 
-    /// Release the in-flight slot (call exactly once after a `try_begin` win).
-    pub(crate) fn finish(&self) {
-        self.in_flight.store(false, Ordering::Release);
+    pub(crate) fn has_handle(&self) -> bool {
+        self.handle.borrow().is_some()
     }
 
-    pub(crate) fn is_in_flight(&self) -> bool {
-        self.in_flight.load(Ordering::Acquire)
+    pub(crate) fn set_handle(&self, handle: tokio::task::JoinHandle<PrefireResult>) {
+        self.handle
+            .borrow_mut()
+            .get_or_insert(PrefireHandle::new(handle));
     }
 
-    /// Stash the spawned pass-1 task handle so pass-2 can await it if it is still running when compaction fires.
-    pub(crate) fn set_handle(&self, handle: tokio::task::JoinHandle<()>) {
-        self.handle.replace(Some(handle));
+    pub(crate) fn take_handle(&self) -> Option<PrefireHandle> {
+        self.handle.take()
     }
 
-    /// Take the pass-1 task handle, if any, so the caller can await completion before reading the cache.
-    pub(crate) fn take_handle(&self) -> Option<tokio::task::JoinHandle<()>> {
-        self.handle.borrow_mut().take()
-    }
-
-    pub(crate) fn store(&self, cache: AsyncCompactionCache) {
-        self.cache.replace(Some(cache));
-    }
-
-    pub(crate) fn take(&self) -> Option<AsyncCompactionCache> {
-        self.cache.borrow_mut().take()
-    }
-
-    /// Drop any cached async pass-1 result (invalidation: model switch, rewind, apply, edits).
-    pub(crate) fn clear(&self) {
-        self.refused.take();
-        self.source.take();
-        self.cache.replace(None);
-    }
-
-    pub(crate) fn has_cache(&self) -> bool {
-        self.cache.borrow().is_some()
+    /// The prefire can rewrite the head. Join before building the primary request,
+    /// including below the auto threshold where the budget gate did not join it.
+    pub(crate) async fn finish_before_sample(&self, stop: StopTicket) -> PrefireResult {
+        let Some(handle) = self.take_handle() else {
+            return Ok(());
+        };
+        let cancelled = stop.token();
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => Err(crate::session::helpers::session_compact::CompactFailure::cancelled_error()),
+            outcome = handle => match outcome {
+                Ok(Err(error)) if crate::sampling::error::error_code_from_data(&error) == Some("compact_refused") => Err(error),
+                // A speculative failure below the threshold may still allow
+                // a normal request, including the parked credential flow.
+                _ => Ok(()),
+            }
+        }
     }
 }
 
@@ -199,113 +279,135 @@ impl CompactionConfig {
 }
 
 #[cfg(test)]
-mod prefire_state_tests {
+mod stop_generation_tests {
     use super::*;
+    use std::time::Duration;
 
-    fn dummy_cache() -> AsyncCompactionCache {
-        AsyncCompactionCache {
-            note1: "NOTE1".to_string(),
-            prefix_len: 3,
-            fingerprint: xai_chat_state::CompactionSnapshot::of(&[]),
-            model_slug: "grok".to_string(),
-            pass1_latency_ms: 5,
-        }
-    }
+    #[tokio::test(start_paused = true)]
+    async fn shared_deadline_releases_queue_but_never_revives_stale_work() {
+        let gate = CompactCancelGate::default();
+        let first = gate.worker();
+        let second = gate.worker();
+        let before = gate.ticket();
+        assert_eq!(before.with_current(|| 42), Some(42));
+        let drain = gate.request_cancel();
+        assert!(before.token().is_cancelled());
+        let after = gate.ticket();
+        assert!(after.is_current());
+        assert_eq!(after.generation(), before.generation() + 1);
 
-    /// Pass-2 must be able to await a still-running pass-1 and then read its cache.
-    /// An in-flight prefire is waited for, not discarded for a full single-pass.
-    #[tokio::test]
-    async fn take_handle_awaits_in_flight_pass1_then_cache_is_available() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let state = std::rc::Rc::new(PrefireState::default());
-                let worker = std::rc::Rc::clone(&state);
-                // Background pass-1 that stores its cache only after yielding, so the cache is absent at the moment pass-2 starts
-                let handle = tokio::task::spawn_local(async move {
-                    tokio::task::yield_now().await;
-                    worker.store(dummy_cache());
-                    worker.finish();
-                });
-                state.set_handle(handle);
+        tokio::time::advance(Duration::from_millis(4999)).await;
+        drop(first);
+        assert!(drain.is_waiting());
+        assert!(before.with_current(|| panic!("stale admission")).is_none());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!drain.is_waiting());
+        drain.wait().await;
 
-                assert!(!state.has_cache(), "cache absent before pass-1 completes");
-
-                if let Some(h) = state.take_handle() {
-                    let _ = h.await;
-                }
-
-                assert!(state.has_cache(), "cache present after awaiting pass-1");
-                assert_eq!(state.take().unwrap().note1, "NOTE1");
-                assert!(state.take_handle().is_none(), "handle consumed once taken");
+        second
+            .scope(async {
+                let stale = gate.ticket();
+                assert!(!stale.is_current());
+                assert!(stale.with_current(|| panic!("late install")).is_none());
+                assert!(CompactCancelGate::default().ticket().is_current());
             })
             .await;
+        assert_eq!(after.with_current(|| 43), Some(43));
     }
 
-    /// Pass-2 falls straight through to the single-pass path via the `take()?` that follows in the caller.
+    #[tokio::test(start_paused = true)]
+    async fn settlement_on_completion_abort_and_panic_wakes_without_grace() {
+        let gate = CompactCancelGate::default();
+        let done = gate.worker();
+        let panic = gate.worker();
+        let aborted = tokio::spawn(gate.worker().scope(std::future::pending::<()>()));
+        let never_polled = gate.worker().scope(std::future::pending::<()>());
+        let start = Instant::now();
+        let drain = gate.request_cancel();
+        aborted.abort();
+        assert!(aborted.await.unwrap_err().is_cancelled());
+        drop(never_polled);
+        done.scope(async {}).await;
+        assert!(drain.is_waiting());
+        assert!(
+            tokio::spawn(panic.scope(async { panic!("worker") }))
+                .await
+                .unwrap_err()
+                .is_panic()
+        );
+        drain.wait().await;
+        assert_eq!(Instant::now(), start);
+        assert!(!drain.is_waiting());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_stop_does_not_extend_draining() {
+        let gate = CompactCancelGate::default();
+        let mut drains = StopDrains::default();
+        let _a = gate.worker();
+        drains.begin(gate.request_cancel());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let _b = gate.worker();
+        drains.begin(gate.request_cancel());
+        assert!(drains.is_waiting());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!drains.is_waiting());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_aborts_a_prefire_already_taken_by_the_primary() {
+        let gate = CompactCancelGate::default();
+        let prefire = PrefireState::default();
+        let worker = gate.worker();
+        prefire.set_handle(tokio::spawn(worker.scope(std::future::pending())));
+        let wait = prefire.finish_before_sample(gate.ticket());
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("pending prefire completed before Stop"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(!prefire.has_handle());
+        let start = Instant::now();
+        let drain = gate.request_cancel();
+        assert!(wait.await.is_err());
+        drain.wait().await;
+        assert_eq!(Instant::now(), start);
+    }
+
     #[tokio::test]
-    async fn take_handle_is_none_without_a_spawned_pass1() {
-        let state = PrefireState::default();
-        assert!(state.take_handle().is_none());
-        assert!(state.take().is_none());
-    }
-}
-
-#[cfg(test)]
-mod compact_cancel_gate_tests {
-    use super::*;
-
-    #[test]
-    fn request_cancel_trips_shared_token() {
+    async fn a_finished_prefire_retains_its_refusal_until_the_primary_checks_it() {
         let gate = CompactCancelGate::default();
-        let (token, _scope) = gate.enter();
-        assert!(!token.is_cancelled());
-        gate.request_cancel();
-        assert!(token.is_cancelled());
-        assert!(gate.is_cancelled());
-    }
-
-    #[test]
-    fn request_cancel_is_noop_when_idle() {
-        let gate = CompactCancelGate::default();
-        gate.request_cancel();
-        let (token, _scope) = gate.enter();
-        assert!(!token.is_cancelled());
-        assert!(!gate.is_cancelled());
-    }
-
-    #[test]
-    fn nested_enter_keeps_in_flight_after_inner_drop() {
-        let gate = CompactCancelGate::default();
-        let (outer_tok, outer) = gate.enter();
-        let (inner_tok, inner) = gate.enter();
-        gate.request_cancel();
-        assert!(outer_tok.is_cancelled());
-        assert!(inner_tok.is_cancelled());
-        drop(inner);
-        assert!(gate.is_cancelled());
-        drop(outer);
-        assert!(!gate.is_cancelled());
-        let (next, _scope) = gate.enter();
-        assert!(!next.is_cancelled());
-    }
-
-    #[test]
-    fn join_while_cancelled_reuses_cancelled_token() {
-        let gate = CompactCancelGate::default();
-        let (_outer, outer) = gate.enter();
-        gate.request_cancel();
-        let (joined, joined_scope) = gate.enter();
-        assert!(
-            joined.is_cancelled(),
-            "nested enter during stop must keep sharing the cancelled token"
+        let prefire = PrefireState::default();
+        let refused = tokio::spawn(async {
+            Err(crate::session::helpers::session_compact::CompactFailure::refusal_error())
+        });
+        let receipt = refused.abort_handle();
+        prefire.set_handle(refused);
+        while !receipt.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(prefire.has_handle());
+        prefire.set_handle(tokio::spawn(async { Ok(()) }));
+        let error = prefire
+            .finish_before_sample(gate.ticket())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            crate::sampling::error::error_code_from_data(&error),
+            Some("compact_refused")
         );
-        drop(joined_scope);
-        drop(outer);
-        let (next, _scope) = gate.enter();
-        assert!(
-            !next.is_cancelled(),
-            "fresh enter after scopes drain must not inherit the prior stop"
-        );
+        assert!(!prefire.has_handle());
+    }
+
+    #[test]
+    fn generation_exhaustion_permanently_closes_admission() {
+        let gate = CompactCancelGate::default();
+        gate.owner.lock().generation = StopGeneration(u64::MAX);
+        let ticket = gate.ticket();
+        gate.request_cancel();
+        assert!(!ticket.is_current());
+        assert!(!gate.ticket().is_current());
+        assert_eq!(gate.ticket().generation(), u64::MAX);
     }
 }

@@ -537,6 +537,10 @@ pub(super) async fn run_session(
     loop {
         tokio::select! {
                 biased;
+                _ = session.wait_for_stopped_workers() => {
+                    SessionActor::maybe_start_running_task(session.clone(), completion_tx.clone()).await;
+                    SessionActor::maybe_drain_notifications(session.clone(), completion_tx.clone()).await;
+                }
                 changed = async {
                     match &mut storage_status {
                         Some(status) => status.changed().await,
@@ -1296,8 +1300,6 @@ pub(super) async fn run_session(
                             if let Some(notification) = replay_buffer.flush() {
                                 session.emit_buffered(notification).await;
                             }
-                            // Clear, don't flush: converting interjections to prompt turns would restart the model after a stop
-                            session.pending_interjections.clear();
                             // Do not abort turn summary here.
                             // Summaries spawn only after a successful turn, so a summary call still running describes that prior success.
                             // Cancel targets the current turn; the prior summary line shows until replaced, so it should still finish.
@@ -1333,10 +1335,12 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::CompactSession { respond_to } => {
                             let s = session.clone();
-                            tokio::task::spawn_local(async move {
-                                let compact_session = s.run_compact().await;
+                            let worker = s.compaction.cancel.worker();
+                            let pinned = s.pin_compaction().await;
+                            tokio::task::spawn_local(worker.scope(async move {
+                                let compact_session = s.run_compact_pinned(pinned).await;
                                 let _ = respond_to.send(compact_session);
-                            });
+                            }));
                         }
                         SessionCommand::ReloadPlugins { registry } => {
                             if !session.startup_hints.is_subagent {

@@ -361,7 +361,10 @@ impl std::fmt::Display for KillReason {
 
 fn annotations(bash: &BashOutput) -> String {
     let mut s = String::new();
-    if bash.truncated {
+    if bash.truncated
+        && !bash.output_file.is_empty()
+        && !crate::util::spill::valid_reference(&bash.output_file)
+    {
         let shown = format_bytes(bash.output.len() as u64);
         let total = format_bytes(bash.total_bytes as u64);
         s.push_str(&format!(
@@ -1515,7 +1518,7 @@ impl BashTool {
 Usage notes:
   - You can specify an optional ${{ params.execute.block_until_ms }} in milliseconds (up to ${{ max_block_until_ms | default(36000000) }}ms). A foreground command still running at ${{ params.execute.block_until_ms }} is moved to the background instead of killed; once backgrounded it runs until it exits (background cap ${{ background_cap_hours }}h). You will receive a task id; wait for it with ${{ tools.by_kind.background_task_action }}. `${{ params.execute.block_until_ms }}: 0` runs the command in the background immediately.
   - Background commands run until they exit${%- if tools.by_kind.kill_task_action %}, until you stop them with ${{ tools.by_kind.kill_task_action }},${%- endif %} or until the ${{ background_cap_hours }}h background cap.${%- if tools.by_kind.kill_task_action %} ${{ tools.by_kind.kill_task_action }}${%- else %} Stopping a command${%- endif %}${%- if is_windows %} terminates the child's Job Object, killing every descendant process immediately.${%- else %} sends SIGTERM to the process group, then SIGKILL after ~1s; processes that did not detach via `setsid` / `nohup` are killed with it.${%- endif %}
-  - If the output exceeds {max_output_bytes} characters, the middle is truncated (you keep the beginning and end) and the result includes the path to a log file with the full output, which you can read or search.
+  - The output preview is limited to {max_output_bytes} bytes. When a persisted-output reference is returned, use it as the path to retrieve the full scrubbed result.
   - Set `${{ params.execute.block_until_ms }}` to 0 to run the command in the background (e.g., dev servers, long builds): it returns a task id immediately and keeps running in the background.${%- if system_reminders_enabled %} You are notified when it completes, so you can keep working; only poll it with ${{ tools.by_kind.background_task_action }} when it needs close monitoring (long-running jobs that can hang or degrade before finishing), and poll later if you end up blocked on the result.${%- elif tools.by_kind.background_task_action %} Use ${{ tools.by_kind.background_task_action }} to monitor it or wait for it to finish.${%- endif %}${%- if has_unix_utilities %} You do not need to use '&' at the end of the command when using this parameter.${%- endif %}
 ${%- if shell_uses_semicolon %}
   - '&&' is not supported in this shell; chain sequential commands with ';'.
@@ -1532,7 +1535,7 @@ ${%- endif %}"#
 Usage notes:
   - You can specify an optional ${{ params.execute.timeout }} in milliseconds (up to ${{ max_timeout_ms | default(300000) }}ms). ${%- if auto_background_on_timeout %} ${%- if fg_budget_disabled %} A foreground command still running at ${{ params.execute.timeout }} is moved to the background instead of killed; once backgrounded it runs until it exits (background cap ${{ background_cap_hours }}h). You will receive a task id; wait for it with ${{ tools.by_kind.background_task_action }}. If you do not receive a task id, the command was killed at timeout instead.${%- else %} Foreground commands block this tool for at most about ${{ fg_budget_secs }}s. A command still running at that point is moved to the background — it is not killed and has not timed out — and you receive a task id; wait for it with ${{ tools.by_kind.background_task_action }}. If you do not receive a task id, the command was killed at timeout instead. ${{ params.execute.timeout }} is a separate kill deadline that only applies while the command is still in the foreground; once backgrounded the command runs until it exits (background cap ${{ background_cap_hours }}h). Setting ${{ params.execute.timeout }} never makes this tool wait longer than about ${{ fg_budget_secs }}s.${%- endif %} Commands launched with ${{ params.execute.is_background }}: true are not bounded by the default: with ${{ params.execute.timeout }} omitted or 0 they run until they exit or are killed; a positive ${{ params.execute.timeout }} still applies.${%- else %} If not specified, foreground commands will timeout after ${{ default_timeout_ms | default(120000) }}ms. Background tasks are not bounded by the default: with ${{ params.execute.timeout }} omitted or 0 they run until they exit or are killed; a positive ${{ params.execute.timeout }} still applies.${%- endif %}
   - Timeout enforcement: ${%- if auto_background_on_timeout %}when the timeout fires on an explicit `${{ params.execute.is_background }}: true` command, the wrapper${%- else %}when the timeout fires, the wrapper${%- endif %}${%- if is_windows %} terminates the child's Job Object, killing every descendant process immediately (no graceful-termination grace period).${%- else %} kills the child process group (SIGTERM, escalated to SIGKILL after a ~1s grace period). Descendants that did not detach via `setsid` / `nohup` will also be killed.${%- endif %} `${{ params.execute.timeout }}: 0` in `${%- if params is defined and params.execute is defined and params.execute.is_background %}${{ params.execute.is_background }}${%- else %}background${%- endif %}: true` mode disables the wrapper timeout entirely${%- if tools.by_kind.kill_task_action %}; the child's lifetime is owned by the model via ${{ tools.by_kind.kill_task_action }}${%- endif %}.
-  - If the output exceeds {max_output_bytes} characters, the middle is truncated (you keep the beginning and end) and the result includes the path to a log file with the full output, which you can read or search.
+  - The output preview is limited to {max_output_bytes} bytes. When a persisted-output reference is returned, use it as the path to retrieve the full scrubbed result.
   - You can use the ${{ params.execute.is_background }} parameter to run the command in the background (e.g., dev servers, long builds): it returns a task id immediately and keeps running in the background.${%- if system_reminders_enabled %} You are notified on completion, so do not poll or sleep-wait for it.${%- elif tools.by_kind.background_task_action %} Check on it later with the ${{ tools.by_kind.background_task_action }} tool.${%- endif %}${%- if has_unix_utilities %} You do not need to use '&' at the end of the command when using this parameter.${%- endif %}
 ${%- if shell_uses_semicolon %}
   - '&&' is not supported in this shell; chain sequential commands with ';'.
@@ -2012,9 +2015,13 @@ impl xai_tool_runtime::Tool for BashTool {
         let display_command: Option<String> = None;
 
         // --- Route to foreground or background ---
+        let spill = ctx
+            .get::<crate::util::spill::SpillContext>()
+            .as_deref()
+            .cloned();
         let output_file = session_folder
             .join("terminal")
-            .join(format!("{}.log", tool_call_id.as_str()));
+            .join(format!("{}.log", uuid::Uuid::now_v7()));
         let workspace_permit = ctx.get::<crate::contract::WorkspacePermit>();
 
         if input.is_background {
@@ -2047,18 +2054,27 @@ impl xai_tool_runtime::Tool for BashTool {
                 foreground_block_budget: None,
                 kind: crate::computer::types::TaskKind::Bash,
                 owner_session_id: owner_session_id.clone(),
-                description: Some(input.description.clone()).filter(|d| !d.trim().is_empty()),
+                description: Some(crate::util::spill::scrub(&input.description))
+                    .filter(|d| !d.trim().is_empty()),
             };
 
             let command_wait_span = tracing::info_span!("bash.command_wait");
-            let handle = match backend.run_background(request).await {
+            let handle = match backend
+                .run_background_with_spill(
+                    request,
+                    spill
+                        .as_ref()
+                        .map(crate::util::spill::SpillContext::detached),
+                )
+                .await
+            {
                 Ok(h) => h,
                 Err(e) => {
                     notification_handle.send_failed(BashExecutionFailed {
                         tool_call_id: tool_call_id.as_str().to_owned(),
-                        command: input.command.clone(),
+                        command: crate::util::spill::scrub(&input.command),
                         cwd: cwd.clone(),
-                        error: e.to_string(),
+                        error: crate::util::spill::scrub(&e.to_string()),
                     });
                     let bash_err = BashError::from(e);
                     return Err(bash_err.into());
@@ -2073,7 +2089,7 @@ impl xai_tool_runtime::Tool for BashTool {
             // Send backgrounded notification
             let base = BashNotificationBase {
                 tool_call_id: tool_call_id.as_str().to_owned(),
-                command: input.command.clone(),
+                command: crate::util::spill::scrub(&input.command),
                 output: Vec::new(),
                 total_bytes: 0,
                 truncated: false,
@@ -2085,7 +2101,8 @@ impl xai_tool_runtime::Tool for BashTool {
                 output_file: bg_output_file.clone(),
                 task_id: task_id.clone(),
                 monitor_description: None,
-                description: Some(input.description.clone()).filter(|d| !d.trim().is_empty()),
+                description: Some(crate::util::spill::scrub(&input.description))
+                    .filter(|d| !d.trim().is_empty()),
             });
 
             let retrieval_hint = Self::background_retrieval_hint(&resources, &task_id).await?;
@@ -2136,19 +2153,20 @@ impl xai_tool_runtime::Tool for BashTool {
                 foreground_block_budget: Self::effective_foreground_block_budget(&params),
                 kind: crate::computer::types::TaskKind::Bash,
                 owner_session_id: owner_session_id.clone(),
-                description: Some(input.description.clone()).filter(|d| !d.trim().is_empty()),
+                description: Some(crate::util::spill::scrub(&input.description))
+                    .filter(|d| !d.trim().is_empty()),
             };
 
             let command_wait_span =
                 tracing::info_span!("bash.command_wait", output_bytes = tracing::field::Empty,);
-            let result = match backend.run(request).await {
+            let result = match backend.run_with_spill(request, spill.clone()).await {
                 Ok(r) => r,
                 Err(e) => {
                     notification_handle.send_failed(BashExecutionFailed {
                         tool_call_id: tool_call_id.as_str().to_owned(),
-                        command: input.command.clone(),
+                        command: crate::util::spill::scrub(&input.command),
                         cwd: cwd.clone(),
-                        error: e.to_string(),
+                        error: crate::util::spill::scrub(&e.to_string()),
                     });
                     let bash_err = BashError::from(e);
                     return Err(bash_err.into());
@@ -2162,7 +2180,7 @@ impl xai_tool_runtime::Tool for BashTool {
             if auto_backgrounded || result.signal.as_deref() == Some("backgrounded") {
                 let base = BashNotificationBase {
                     tool_call_id: tool_call_id.as_str().to_owned(),
-                    command: input.command.clone(),
+                    command: crate::util::spill::scrub(&input.command),
                     output: result.combined_output.as_bytes().to_vec(),
                     total_bytes: result.total_bytes,
                     truncated: result.truncated,
@@ -2174,7 +2192,8 @@ impl xai_tool_runtime::Tool for BashTool {
                     output_file: output_file.clone(),
                     task_id: tool_call_id.as_str().to_owned(),
                     monitor_description: None,
-                    description: Some(input.description.clone()).filter(|d| !d.trim().is_empty()),
+                    description: Some(crate::util::spill::scrub(&input.description))
+                        .filter(|d| !d.trim().is_empty()),
                 });
 
                 let retrieval_hint =
@@ -2221,7 +2240,7 @@ impl xai_tool_runtime::Tool for BashTool {
             // Send completion notification
             let base = BashNotificationBase {
                 tool_call_id: tool_call_id.as_str().to_owned(),
-                command: input.command.clone(),
+                command: crate::util::spill::scrub(&input.command),
                 output: result.combined_output.as_bytes().to_vec(),
                 total_bytes: result.total_bytes,
                 truncated: result.truncated,
@@ -2243,7 +2262,15 @@ impl xai_tool_runtime::Tool for BashTool {
             }
 
             let mut bash = BashOutput {
-                output_for_prompt: BashOutput::make_output_for_prompt(&result.combined_output),
+                output_for_prompt: if spill
+                    .as_ref()
+                    .and_then(crate::util::spill::SpillContext::captured)
+                    .is_some()
+                {
+                    result.combined_output.clone()
+                } else {
+                    BashOutput::make_output_for_prompt(&result.combined_output)
+                },
                 output: result.combined_output.into_bytes(),
                 exit_code: result.exit_code.unwrap_or(-1),
                 command: input.command,
@@ -2252,7 +2279,7 @@ impl xai_tool_runtime::Tool for BashTool {
                 timed_out: result.timed_out,
                 description: Some(input.description).filter(|d| !d.trim().is_empty()),
                 current_dir: cwd.to_string_lossy().to_string(),
-                output_file: output_file.to_string_lossy().to_string(),
+                output_file: result.output_file.to_string_lossy().to_string(),
                 total_bytes: result.total_bytes,
                 output_delta: None,
                 was_bare_echo: false,
@@ -5432,7 +5459,7 @@ mod tests {
             BashTool::rendered_description(None, &renderer(reminders), params, BashVersion::Current)
         }
 
-        const CURRENT_DESCRIPTION_PRODUCT: &str = "Run a bash command and return its output.\n\nUsage notes:\n  - You can specify an optional block_until_ms in milliseconds (up to 36000000ms). A foreground command still running at block_until_ms is moved to the background instead of killed; once backgrounded it runs until it exits (background cap 10h). You will receive a task id; wait for it with get_task_output. `block_until_ms: 0` runs the command in the background immediately.\n  - Background commands run until they exit, until you stop them with kill_task, or until the 10h background cap. kill_task sends SIGTERM to the process group, then SIGKILL after ~1s; processes that did not detach via `setsid` / `nohup` are killed with it.\n  - If the output exceeds {max_output_bytes} characters, the middle is truncated (you keep the beginning and end) and the result includes the path to a log file with the full output, which you can read or search.\n  - Set `block_until_ms` to 0 to run the command in the background (e.g., dev servers, long builds): it returns a task id immediately and keeps running in the background. You are notified when it completes, so you can keep working; only poll it with get_task_output when it needs close monitoring (long-running jobs that can hang or degrade before finishing), and poll later if you end up blocked on the result. You do not need to use '&' at the end of the command when using this parameter.";
+        const CURRENT_DESCRIPTION_PRODUCT: &str = "Run a bash command and return its output.\n\nUsage notes:\n  - You can specify an optional block_until_ms in milliseconds (up to 36000000ms). A foreground command still running at block_until_ms is moved to the background instead of killed; once backgrounded it runs until it exits (background cap 10h). You will receive a task id; wait for it with get_task_output. `block_until_ms: 0` runs the command in the background immediately.\n  - Background commands run until they exit, until you stop them with kill_task, or until the 10h background cap. kill_task sends SIGTERM to the process group, then SIGKILL after ~1s; processes that did not detach via `setsid` / `nohup` are killed with it.\n  - The output preview is limited to {max_output_bytes} bytes. When a persisted-output reference is returned, use it as the path to retrieve the full scrubbed result.\n  - Set `block_until_ms` to 0 to run the command in the background (e.g., dev servers, long builds): it returns a task id immediately and keeps running in the background. You are notified when it completes, so you can keep working; only poll it with get_task_output when it needs close monitoring (long-running jobs that can hang or degrade before finishing), and poll later if you end up blocked on the result. You do not need to use '&' at the end of the command when using this parameter.";
 
         /// The `current` description is the two-knob text with `block_until_ms` in place of `timeout` and `is_background`.
         /// The kill-at-timeout sentences are gone. Nothing else changed.

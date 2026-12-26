@@ -41,7 +41,7 @@ fn user_killed_notice(task: &TaskSnapshot) -> &'static str {
 }
 /// Inline preview cap applied ONLY to bash completion reminders that ship
 /// with a disk-pointer footer.
-const MAX_INLINE_COMPLETION_BYTES: usize = 4_000;
+pub const MAX_INLINE_COMPLETION_BYTES: usize = 4_000;
 /// Byte cap for the child's final text inlined next to a polling tool; the rest is one poll away.
 pub const INLINE_SUBAGENT_OUTPUT_BYTES: usize = 16_000;
 /// Tags model-authored text could use to close the reminder wrapper; `<\/tag` matches the shell's
@@ -180,13 +180,20 @@ pub fn format_bash_completion(
              itself, or upstream sources of SIGTERM/SIGHUP.\n",
         );
     }
-    let disk_pointer_footer = read_tool_name.map(|name| {
-        format!(
-            "Use {} on {} for full content",
-            name,
-            task.output_file.display()
-        )
-    });
+    if crate::util::spill::valid_reference(&task.output_file.to_string_lossy()) {
+        msg.push_str("response:\n");
+        msg.push_str(&task.output);
+        return crate::util::spill::scrub(&msg);
+    }
+    let disk_pointer_footer = read_tool_name
+        .filter(|_| !task.output_file.as_os_str().is_empty())
+        .map(|name| {
+            format!(
+                "Use {} on {} for full content",
+                name,
+                task.output_file.display()
+            )
+        });
     render_completion_output_delivery(
         &mut msg,
         &task.task_id,
@@ -194,7 +201,7 @@ pub fn format_bash_completion(
         task_output_name,
         disk_pointer_footer.as_deref(),
     );
-    msg
+    crate::util::spill::scrub(&msg)
 }
 /// Format a model-facing auto-wake message for a completed **monitor** task. Uses the same
 /// `[monitor ended: <reason>]` wording as the monitor pipeline's terminal `MonitorEvent`, but is
@@ -359,6 +366,8 @@ pub fn render_completion_output_delivery(
     disk_pointer_footer: Option<&str>,
 ) {
     use std::fmt::Write as _;
+    let clean = crate::util::spill::scrub(output.text());
+    let output = PartialOutput::part_of(&clean, output.total_bytes());
     match task_output_name {
         Some(name) => {
             let _ = write!(buf, "Use {name}(\"{task_id}\") to see the full output.");

@@ -36,6 +36,9 @@ pub struct ReplayMetadata {
     pub custom_calls: BTreeSet<usize>,
     pub affinity: Option<ReplayAffinity>,
     pub prefix_binding: u64,
+    /// Ordinals owned by this assistant entry. Canonical results stay intact.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub shaken_results: BTreeSet<usize>,
     pub rewrite_seq: u64,
     /// Watermark at the system head, carried by the first surviving assistant.
     pub prefix_rewrite_seq: u64,
@@ -470,6 +473,31 @@ impl HistoryProjector {
                             restricted,
                         },
                     );
+            }
+        }
+    }
+
+    /// Apply only on a request copy. Reused provider IDs belong to the next call
+    /// once the previous call has been answered.
+    pub fn project_shake(items: &mut [Item]) {
+        let mut pending = BTreeSet::new();
+        for item in items {
+            match item {
+                Item::Assistant(a) => {
+                    for (ordinal, call) in a.tool_calls.iter().enumerate() {
+                        let id = call.id.as_ref();
+                        if a.replay.as_ref().is_some_and(|m| m.shaken_results.contains(&ordinal)) {
+                            pending.insert(id.to_owned());
+                        } else {
+                            pending.remove(id);
+                        }
+                    }
+                }
+                Item::ToolResult(r) if pending.remove(&r.tool_call_id) => {
+                    r.content = "[Earlier tool output omitted]".into();
+                    r.images.clear();
+                }
+                _ => {}
             }
         }
     }

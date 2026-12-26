@@ -248,6 +248,13 @@ pub enum PersistenceMsg {
     #[doc(hidden)]
     DispatchChat(Box<store_actor::DispatchChat>),
     #[doc(hidden)]
+    PublishOutput(Box<store_actor::OutputWrite>),
+    #[doc(hidden)]
+    ReadOutput {
+        reference: String,
+        reply: tokio::sync::oneshot::Sender<io::Result<Vec<u8>>>,
+    },
+    #[doc(hidden)]
     Resume {
         respond_to:
             tokio::sync::oneshot::Sender<io::Result<crate::session::storage::PersistedDataLight>>,
@@ -272,6 +279,11 @@ pub enum PersistenceMsg {
     },
     /// Replace the entire chat history (used for compaction)
     ReplaceChatHistory(Vec<ConversationItem>),
+    PublishCompaction {
+        expected: xai_chat_state::CompactionSnapshot,
+        commit: Box<xai_chat_state::persistence::CompactionCommit>,
+        respond_to: tokio::sync::oneshot::Sender<io::Result<()>>,
+    },
     PersistHistoryRewriteAndAck {
         expected: xai_chat_state::CompactionSnapshot,
         items: Vec<ConversationItem>,

@@ -9,7 +9,7 @@
 //! The invariant is broader: **no mid-turn user injection may leave duplicate results for one id.**
 //! The nudge is only the driver that reaches the vulnerable window.
 //!
-//! The unit test of `IdenticalToolCallRun`'s latch is `identical_tool_call_run_tests` in `turn.rs`.
+//! The period and threshold tests live in `loop_guard.rs`.
 //! This suite drives a real turn loop against a scripted model.
 //! A reordering that pushes the reminder between `record_assistant_response` and `execute_tool_calls` fails here.
 
@@ -66,7 +66,7 @@ fn tool_results_by_call_id(conv: &[ConversationItem]) -> HashMap<String, Vec<Str
 }
 
 /// A mid-turn system reminder must not fabricate a cancel `tool_result` that duplicates a live tool's result.
-/// Here the reminder is the stationarity nudge after 8 identical tool calls.
+/// Here the reminder follows four identical accepted Plan results.
 /// The regression: the nudge was pushed after the assistant `tool_use` was committed and before `execute_tool_calls`.
 #[tokio::test(flavor = "current_thread")]
 async fn mid_turn_user_injection_must_not_duplicate_tool_results_for_one_tool_use_id() {
@@ -227,12 +227,12 @@ async fn mid_turn_user_injection_must_not_duplicate_tool_results_for_one_tool_us
                 );
             }
 
-            assert!(
+            assert_eq!(
                 conv.iter()
-                    .any(|item| item.text_content().contains(STATIONARITY_NUDGE_MARKER)),
-                "action-stationarity nudge must still be delivered after the identical-call \
-                 run; deleting the nudge is not a valid fix for chat-history corruption. \
-                 conversation={conv:#?}"
+                    .filter(|item| item.text_content().contains(STATIONARITY_NUDGE_MARKER))
+                    .count(),
+                1,
+                "one uninterrupted run must deliver exactly one nudge"
             );
         })
         .await;

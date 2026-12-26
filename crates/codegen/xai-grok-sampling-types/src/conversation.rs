@@ -2054,6 +2054,25 @@ impl ConversationResponse {
             .unwrap_or_default()
     }
 
+    /// Only a completed text turn is a usable side-call answer or summary.
+    /// A tool in an earlier assistant item also disqualifies the response.
+    pub fn completed_text(&self) -> Option<&str> {
+        if self.stop_reason != Some(StopReason::Stop)
+            || !self.items.iter().all(|item| match item {
+                ConversationItem::Assistant(a) => {
+                    a.tool_calls.is_empty()
+                        && a.replay.as_ref().is_none_or(|r| r.refusal.is_none())
+                }
+                ConversationItem::Reasoning(_) => true,
+                _ => false,
+            })
+        {
+            return None;
+        }
+        let text = self.assistant()?.content.as_ref();
+        (!text.trim().is_empty()).then_some(text)
+    }
+
     /// Reasoning siblings that precede the trailing `Assistant`, in order.
     /// Used by streaming consumers and the empty-response retry logic that previously inspected `AssistantItem.reasoning`.
     pub fn reasoning_items(&self) -> impl Iterator<Item = &rs::ReasoningItem> {

@@ -150,6 +150,7 @@ impl xai_tool_runtime::Tool for WaitTasksTool {
         use crate::types::tool_metadata::shared_resources;
 
         let resources = shared_resources(&ctx)?;
+        let spill = ctx.get::<crate::util::spill::SpillContext>();
 
         if input.task_ids.is_empty() {
             return Err(xai_tool_runtime::ToolError::invalid_arguments(
@@ -175,6 +176,7 @@ impl xai_tool_runtime::Tool for WaitTasksTool {
                 Some(ms),
                 resources,
                 "wait_commands_or_subagents",
+                spill.as_deref(),
             )
             .await;
         }
@@ -195,7 +197,7 @@ impl xai_tool_runtime::Tool for WaitTasksTool {
             crate::implementations::grok_build::task_output::max_wait_block(),
         );
 
-        let (terminal, backend, read_file_name, max_output_bytes) = {
+        let (terminal, backend, read_file_name, max_output_bytes, owner) = {
             let res = resources.lock().await;
             let terminal = res.require::<Terminal>()?.0.clone();
             let backend = res.get::<SubagentBackendResource>().cloned();
@@ -212,7 +214,14 @@ impl xai_tool_runtime::Tool for WaitTasksTool {
                     )
                 })
                 .unwrap_or(DEFAULT_TOOL_OUTPUT_BYTES);
-            (terminal, backend, rfn, mob)
+            let owner = res
+                .get::<crate::types::resources::OwnerSessionId>()
+                .map(|o| o.0.clone());
+            (terminal, backend, rfn, mob, owner)
+        };
+        let scope = super::TaskReadScope {
+            owner: owner.as_deref(),
+            spill: spill.as_deref(),
         };
 
         let initial = resolve_tasks(
@@ -222,6 +231,7 @@ impl xai_tool_runtime::Tool for WaitTasksTool {
             &read_file_name,
             max_output_bytes,
             WaitHint::NotRequested,
+            scope,
         )
         .await;
 
@@ -246,6 +256,7 @@ impl xai_tool_runtime::Tool for WaitTasksTool {
                 &read_file_name,
                 max_output_bytes,
                 wait_hint,
+                scope,
             )
             .await
             .results

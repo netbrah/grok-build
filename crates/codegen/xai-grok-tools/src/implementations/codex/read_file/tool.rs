@@ -207,6 +207,16 @@ impl xai_tool_runtime::Tool for CodexReadFileTool {
                 "limit must be greater than zero".to_string(),
             ));
         }
+        if let Some(output) = crate::util::spill::read_output(
+            &ctx,
+            &input.file_path,
+            Some(input.offset),
+            Some(input.limit),
+        )
+        .await
+        {
+            return Ok(output);
+        }
         let path = PathBuf::from(&input.file_path);
         if !path.is_absolute() {
             return Ok(ReadFileOutput::FileReadError(
@@ -214,6 +224,14 @@ impl xai_tool_runtime::Tool for CodexReadFileTool {
             ));
         }
 
+        let (physical, _) = crate::util::read_policy::resolve_read_path(&path).await;
+        if crate::util::read_policy::session_blob(&path)
+            || crate::util::read_policy::session_blob(&physical)
+        {
+            return Ok(ReadFileOutput::PermissionDenied(
+                "Use an accepted output reference.".to_string(),
+            ));
+        }
         // 2. Read file via AsyncFileSystem.
         let fs;
         {

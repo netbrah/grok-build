@@ -396,8 +396,7 @@ pub struct BashOutput {
     pub description: Option<String>,
     /// the current working directory after the command completes
     pub current_dir: String,
-    /// Path to the output file where full output is stored.
-    /// Use read_file tool to retrieve full output when truncated.
+    /// Opaque session reference for spilled output, or the live terminal log.
     pub output_file: String,
     /// Total bytes of output (before truncation).
     pub total_bytes: usize,
@@ -886,7 +885,9 @@ impl ToolOutput {
                     if let Some(code) = r.exit_code {
                         lines.push(format!("Exit Code: {}", code));
                     }
-                    if !r.output_file.is_empty() {
+                    if !r.output_file.is_empty()
+                        && !crate::util::spill::valid_reference(&r.output_file)
+                    {
                         lines.push(format!("Output File: {}", r.output_file));
                     }
                     lines.push(String::new());
@@ -900,7 +901,7 @@ impl ToolOutput {
                     } else {
                         lines.push(r.output.clone());
                     }
-                    if r.truncated {
+                    if r.truncated && !r.truncation_hint.is_empty() {
                         lines.push(r.truncation_hint.clone());
                     }
                     lines.join("\n")
@@ -1324,10 +1325,14 @@ impl xai_tool_runtime::ToolOutput for BashOutput {
         if self.truncated {
             let shown = crate::util::truncate::format_bytes(self.output.len() as u64);
             let total = crate::util::truncate::format_bytes(self.total_bytes as u64);
-            stdout.push_str(&format!(
-                "\n[truncated: showing first/last {shown} of {total} - full output at: {}]",
-                self.output_file
-            ));
+            if !self.output_file.is_empty()
+                && !crate::util::spill::valid_reference(&self.output_file)
+            {
+                stdout.push_str(&format!(
+                    "\n[truncated: showing first/last {shown} of {total} - full output at: {}]",
+                    self.output_file
+                ));
+            }
             extra.insert("truncated".into(), serde_json::Value::Bool(true));
             extra.insert(
                 "total_bytes".into(),

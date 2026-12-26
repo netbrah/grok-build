@@ -876,14 +876,12 @@ impl SessionActor {
         }
     }
 
-    /// Abort and join an in-flight prefire pass-1 and drop its NOTE1 cache.
+    /// Stop the previous binding's prefire before publishing a new model.
     pub(super) async fn abort_and_clear_prefire(&self) {
         if let Some(handle) = self.compaction.prefire.take_handle() {
             handle.abort();
             let _ = handle.await;
-            self.compaction.prefire.finish();
         }
-        self.compaction.prefire.clear();
     }
 }
 

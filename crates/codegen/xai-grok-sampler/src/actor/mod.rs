@@ -27,7 +27,7 @@ pub struct SamplerActor {
     /// A finished task returns its `RequestId` (for `active_requests` cleanup) and the
     /// `<multi_agent_mode>` anchor as it stands after the egress (STABLE-REMINDER-1,
     /// apex-ayl.110 — written back to the per-session state on join).
-    tasks: JoinSet<(RequestId, Option<MultiAgentModeAnchor>)>,
+    tasks: JoinSet<(RequestId, Option<MultiAgentModeAnchor>, CancellationToken)>,
 }
 
 impl SamplerActor {
@@ -58,14 +58,21 @@ impl SamplerActor {
                 // Prefer cleaning up finished tasks before processing new commands, so `active_requests` does not stay stale longer than necessary
                 Some(joined) = self.tasks.join_next(), if !self.tasks.is_empty() => {
                     match joined {
-                        Ok((request_id, anchor)) => {
-                            // Task finished normally; remove from active set unless the user has already cancelled it (Cancel removes it too)
+                        Ok((request_id, anchor, token)) => {
+                            // A replacement with the same ID owns its own live token.
+                            if token.is_cancelled() && self.state.active_requests.get(&request_id)
+                                .is_some_and(|active| !active.cancel_token.is_cancelled())
+                            {
+                                continue;
+                            }
                             self.state.remove(&request_id);
                             // STABLE-REMINDER-1 (apex-ayl.110): the request owned the
                             // per-session `<multi_agent_mode>` anchor for the life of its
                             // egress; write the post-egress state back (unchanged for
                             // requests that never reached the responses seam).
-                            self.state.multi_agent_mode_anchor = anchor;
+                            self.state.config.session_betas.prefix.publish_if_current(&token, || {
+                                self.state.multi_agent_mode_anchor = anchor;
+                            });
                         }
                         Err(join_err) => {
                             tracing::warn!(
@@ -95,11 +102,11 @@ impl SamplerActor {
     fn start_request(
         &mut self,
         request_id: RequestId,
+        cancel_token: CancellationToken,
         request: Box<xai_grok_sampling_types::ConversationRequest>,
         config: Option<Box<SamplerConfig>>,
         completion_tx: Option<tokio::sync::oneshot::Sender<crate::handle::CollectedSamplingResult>>,
     ) {
-        let cancel_token = CancellationToken::new();
         let active = ActiveRequest {
             cancel_token: cancel_token.clone(),
         };
@@ -121,27 +128,32 @@ impl SamplerActor {
         let event_tx = self.event_tx.clone();
         let retry_policy = self.state.retry_policy.clone();
         let request_inner = *request;
-        self.tasks.spawn(request_task::run_request_task(
+        let task = request_task::run_request_task(
             request_id,
             request_inner,
             effective_config,
             retry_policy,
             event_tx,
-            cancel_token,
+            cancel_token.clone(),
             completion_tx,
             multi_agent_mode_anchor,
-        ));
+        );
+        self.tasks.spawn(async move {
+            let (id, anchor) = task.await;
+            (id, anchor, cancel_token)
+        });
     }
 
     fn handle_command(&mut self, cmd: SamplerCommand) {
         match cmd {
             SamplerCommand::Submit {
                 request_id,
+                cancel_token,
                 request,
                 config,
                 completion_tx,
             } => {
-                self.start_request(request_id, request, config, completion_tx);
+                self.start_request(request_id, cancel_token, request, config, completion_tx);
             }
             SamplerCommand::Cancel { request_id } => {
                 self.state.cancel(&request_id);

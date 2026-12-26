@@ -1151,6 +1151,24 @@ mod tests {
             None
         }
     }
+    fn mock_session_client(
+        mut config: WebSearchConfig,
+        provider: SharedApiKeyProvider,
+    ) -> WebSearchClient {
+        // The production constructor must reject session credentials on loopback.
+        assert!(WebSearchClient::new(&config, Some(provider.clone())).is_err());
+        let WebSearchConfig::Enabled { base_url, .. } = &mut config else {
+            panic!("expected enabled mock configuration")
+        };
+        let mock = std::mem::replace(
+            base_url,
+            xai_grok_config::CLI_CHAT_PROXY_BASE_URL_DEFAULT.to_owned(),
+        );
+        let mut client = WebSearchClient::new(&config, Some(provider)).expect("trusted route");
+        // Only the synthetic provider and the mock receive requests in this test.
+        client.base_url = mock;
+        client
+    }
     /// When the dynamic provider returns `None`, the static `api_key` from config must still be
     /// sent as the Authorization header. This is a regression scenario: API-key users past the
     /// 30-day client TTL saw 401 because no auth was sent.
@@ -1195,7 +1213,7 @@ mod tests {
             excluded_domains: None,
         };
         let provider: SharedApiKeyProvider = std::sync::Arc::new(NoneProvider);
-        let client = WebSearchClient::new(&config, Some(provider)).expect("client should build");
+        let client = mock_session_client(config, provider);
         let (content, _citations) = client
             .search("test query", None)
             .await
@@ -1250,7 +1268,7 @@ mod tests {
             excluded_domains: None,
         };
         let provider: SharedApiKeyProvider = std::sync::Arc::new(FreshProvider);
-        let client = WebSearchClient::new(&config, Some(provider)).expect("client should build");
+        let client = mock_session_client(config, provider);
         let (content, _citations) = client
             .search("test query", None)
             .await

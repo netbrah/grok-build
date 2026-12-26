@@ -177,6 +177,16 @@ impl xai_tool_runtime::Tool for ReadTool {
         }
 
         // ── Resolve path (single lock acquisition) ─────────────────
+        if let Some(output) = crate::util::spill::read_output(
+            &ctx,
+            &input.file_path,
+            input.offset.map(|n| n as usize),
+            input.limit.map(|n| n as usize),
+        )
+        .await
+        {
+            return Ok(output);
+        }
         let cwd = resolve_cwd(&ctx, &resources).await?;
         let (display_cwd, fs) = {
             let res = resources.lock().await;
@@ -185,6 +195,14 @@ impl xai_tool_runtime::Tool for ReadTool {
             (display_cwd, fs)
         };
         let resolved = resolve_model_path(&cwd, display_cwd.as_deref(), &input.file_path);
+        let (physical, _) = crate::util::read_policy::resolve_read_path(&resolved).await;
+        if crate::util::read_policy::session_blob(&resolved)
+            || crate::util::read_policy::session_blob(&physical)
+        {
+            return Ok(ReadFileOutput::PermissionDenied(
+                "Use an accepted output reference.".to_string(),
+            ));
+        }
         if let Err(error) =
             crate::types::memory_v2::validate_memory_v2_read(&resources, &resolved).await
         {

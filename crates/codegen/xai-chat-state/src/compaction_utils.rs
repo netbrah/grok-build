@@ -1018,7 +1018,12 @@ fn neutralize_compaction_control_tokens(text: &str) -> String {
 /// preamble. This is the user message content that replaces the compacted
 /// conversation.
 pub fn format_compact_summary_content(raw_summary: &str) -> String {
-    let cleaned = format_compact_summary(raw_summary);
+    let cleaned = match raw_summary.split_once("\n<recent-state-anchor>\n") {
+        Some((older, suffix)) if suffix.ends_with("\n</recent-state-anchor>") => {
+            format!("{}\n<recent-state-anchor>\n{suffix}", format_compact_summary(older))
+        }
+        _ => format_compact_summary(raw_summary),
+    };
     format!(
         "This session is being continued from a previous conversation that ran out of context. \
          The summary below covers the earlier portion of the conversation.\n\n{cleaned}"

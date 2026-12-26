@@ -4,10 +4,8 @@
 use super::SessionActor;
 use super::is_project_instructions;
 use crate::extensions::notification::MODEL_FAMILY_SWITCH_COMPACT_BANNER;
-use crate::remote::DEFAULT_CONTEXT_WINDOW;
 use crate::session::compaction_config::{
-    AsyncCompactionCache, SUPPRESS_AUTH, SUPPRESS_NONE, SUPPRESS_STICKY, SUPPRESS_TURN,
-    SUPPRESS_UNTIL_SUCCESS,
+    SUPPRESS_AUTH, SUPPRESS_NONE, SUPPRESS_STICKY, SUPPRESS_TURN, SUPPRESS_UNTIL_SUCCESS,
 };
 use crate::session::helpers::CompactionStateContext;
 use crate::session::helpers::compaction_context::CompactionInputs;
@@ -18,18 +16,23 @@ use crate::session::helpers::session_compact::{
     retain_session_asset_files,
 };
 use crate::session::persistence::PersistenceMsg;
-use crate::session::two_pass::{
-    TWO_PASS_DEFAULT_SPLIT_FRACTION, build_two_pass_pass1_history, build_two_pass_pass2_history,
-    note_for_two_pass_pass2, split_conversation_for_two_pass,
-};
+
+use crate::session::two_pass::build_two_pass_pass1_history;
+#[path = "compaction/operation.rs"]
+mod operation;
+#[path = "compaction/passes.rs"]
+mod passes;
+#[path = "compaction/prefix_reuse.rs"]
+mod prefix_reuse;
+#[path = "compaction/shake.rs"]
+mod shake;
 use agent_client_protocol as acp;
+use operation::CompactionPin;
 use std::sync::Arc;
 use xai_chat_state::compaction_image_context::CompactionImageContext;
 use xai_chat_state::compaction_utils::{
-    CompactedHistoryInput, CompactionAttempt, build_codex_remote_compaction_v2_history,
-    build_compacted_history, is_degenerate_summary,
-    prepare_conversation_for_verbatim_summarization, sanitize_compacted_history,
-    validate_compacted_history,
+    CompactedHistoryInput, build_compacted_history, is_degenerate_summary,
+    sanitize_compacted_history, validate_compacted_history,
 };
 use xai_grok_sampling_types::{
     ApiBackend, ConversationItem, ConversationRequest, build_messages_request,
@@ -73,65 +76,10 @@ fn prefire_lead_percent() -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_PREFIRE_LEAD_PERCENT)
 }
+#[cfg(test)]
 /// Include tool arguments, signatures, attachments and discovery payloads.
 fn fingerprint_prefix(items: &[ConversationItem]) -> xai_chat_state::CompactionSnapshot {
     xai_chat_state::CompactionSnapshot::of(items)
-}
-/// Prefix message for tool outputs that the Codex remote-compaction preflight had to
-/// shrink to fit the provider's context window.
-const CODEX_CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE: &str =
-    "Output exceeded the available model context and was truncated";
-/// Match codex-rs's remote-compaction preflight: when the request itself has
-/// crossed the effective context window, rewrite trailing tool outputs from
-/// newest to oldest. Do not discard ordinary messages or arbitrary history;
-/// if tool-output trimming cannot make the request fit, let the endpoint
-/// return the provider error intact.
-/// Provenance: open-grok@240c99c9 crates/codegen/xai-grok-shell/src/session/compaction.rs:51 :: rewrite_codex_tool_outputs_to_fit_context_window (adapted: the worktree `ConversationItem` has no `CustomToolOutput` variant and the worktree `ToolResult` has no `ordered_content` field)
-fn rewrite_codex_tool_outputs_to_fit_context_window(
-    items: &mut [ConversationItem],
-    input_budget: u64,
-) -> usize {
-    let mut rewritten = 0usize;
-    for index in (0..items.len()).rev() {
-        if xai_chat_state::estimate_conversation_tokens(items) <= input_budget {
-            break;
-        }
-        let did_rewrite = match items.get_mut(index).expect("index from same slice") {
-            ConversationItem::ToolResult(output) => {
-                output.content = Arc::<str>::from(CODEX_CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE);
-                output.images.clear();
-                true
-            }
-            // Halting here is the intended behaviour, not a defect: this reverse fit
-            // only shrinks tool OUTPUTS, and any other item means it cannot make the
-            // request fit, so the endpoint error is left intact (see the fn doc).
-            // A discovery pair is never shrunk to make room — `raw` is opaque provider
-            // state (wire invariant 6) and the pair is the loaded-tool-set record
-            // (ruling apex-waj.18 A-26). Any future shrink must be a typed stub that
-            // keeps both ids, never a byte edit of `raw`.
-            ConversationItem::Discovery { .. }
-            | ConversationItem::System(_)
-            | ConversationItem::User(_)
-            | ConversationItem::Assistant(_)
-            | ConversationItem::BackendToolCall(_)
-            | ConversationItem::Reasoning(_) => false,
-        };
-        if !did_rewrite {
-            break;
-        }
-        rewritten = rewritten.saturating_add(1);
-    }
-    rewritten
-}
-/// An in-flight Codex compaction may refresh auth once, and only while an
-/// attempt remains (a refresh on the final attempt would buy no retry).
-/// Provenance: open-grok@240c99c9 crates/codegen/xai-grok-shell/src/session/compaction.rs:90 :: codex_compaction_auth_refresh_allowed (verbatim)
-fn codex_compaction_auth_refresh_allowed(
-    attempt: u32,
-    max_attempts: u32,
-    already_refreshed: bool,
-) -> bool {
-    !already_refreshed && attempt < max_attempts
 }
 /// Local two-pass prefire is redundant when the compaction itself goes to the
 /// provider server: codex family + Responses backend + the v2 flag on.
@@ -145,39 +93,6 @@ fn codex_remote_compaction_v2_excludes_two_pass_prefire(
     model_family.is_some_and(|family| family == "codex")
         && api_backend == ApiBackend::Responses
         && remote_compaction_v2_enabled
-}
-/// Outcome of a background prefire pass-1 run, recorded on the `session.prefire_pass1` span as `compaction_prefire_outcome`.
-/// [`PrefireOutcome::as_str`] values are stable telemetry keys (telemetry/dashboards key off them); don't rename the strings.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, strum::AsRefStr, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-enum PrefireOutcome {
-    Cached,
-    Disabled,
-    DebugFailPass1,
-    TooSmall,
-    EmptySplit,
-    SampleFailed,
-    EmptyNote1,
-}
-/// Telemetry from one prefire pass-1 run; recorded onto the `session.prefire_pass1` span by [`SessionActor::run_prefire_pass1`].
-/// A `None` field means the run exited before that stage.
-struct PrefirePass1Run {
-    outcome: PrefireOutcome,
-    prefix_len: Option<usize>,
-    prefix_est_tokens: Option<u64>,
-    pass1_latency_ms: Option<u64>,
-    note1_chars: Option<usize>,
-}
-impl From<PrefireOutcome> for PrefirePass1Run {
-    fn from(outcome: PrefireOutcome) -> Self {
-        Self {
-            outcome,
-            prefix_len: None,
-            prefix_est_tokens: None,
-            pass1_latency_ms: None,
-            note1_chars: None,
-        }
-    }
 }
 // Test hook: runs once, on the compaction task, right after the retention read and before the
 // replace is sent, so a test can land a chat-state command inside that window deterministically.
@@ -293,6 +208,7 @@ impl SessionActor {
         self.sample_prefire(history, binding).await.ok()
     }
 
+    #[cfg(test)]
     async fn sample_prefire(
         &self,
         history: Vec<ConversationItem>,
@@ -334,7 +250,7 @@ impl SessionActor {
             wall_clock_budget_secs,
             tool_choice: self.compaction.tool_choice,
         });
-        let (cancel, _cancel_scope) = self.compaction.cancel.enter();
+        let cancel = self.compaction.cancel.ticket().token();
         Box::pin(generate_session_compact(
             history,
             compaction_tool_tokens,
@@ -379,235 +295,6 @@ impl SessionActor {
         let start_pct = threshold.saturating_sub(prefire_lead_percent());
         xai_token_estimation::exceeds_threshold(estimated_total, cw, start_pct as u8)
     }
-    /// Background pass-1: summarize the ~95% prefix into NOTE₁ and cache it for a later pass-2 apply.
-    /// Always releases the in-flight guard.
-    /// Spawned via `spawn_local` from the turn loop; reads a conversation snapshot and does not mutate session state.
-    #[tracing::instrument(
-        name = "session.prefire_pass1",
-        skip_all,
-        fields(
-            session_id = %self.session_info.id.0,
-            compaction_prefire_outcome = tracing::field::Empty,
-            compaction_pass1_latency_ms = tracing::field::Empty,
-            compaction_prefire_prefix_len = tracing::field::Empty,
-            compaction_prefire_prefix_est_tokens = tracing::field::Empty,
-            compaction_prefire_note1_chars = tracing::field::Empty,
-        )
-    )]
-    pub(crate) async fn run_prefire_pass1(self: &Arc<Self>) {
-        struct InFlightGuard<'a>(&'a crate::session::compaction_config::PrefireState);
-        impl Drop for InFlightGuard<'_> {
-            fn drop(&mut self) {
-                self.0.finish();
-            }
-        }
-        let _guard = InFlightGuard(&self.compaction.prefire);
-        let run = self.run_prefire_pass1_inner().await;
-        let span = tracing::Span::current();
-        span.record("compaction_prefire_outcome", run.outcome.as_ref());
-        if let Some(v) = run.prefix_len {
-            span.record("compaction_prefire_prefix_len", v as i64);
-        }
-        if let Some(v) = run.prefix_est_tokens {
-            span.record("compaction_prefire_prefix_est_tokens", v as i64);
-        }
-        if let Some(v) = run.pass1_latency_ms {
-            span.record("compaction_pass1_latency_ms", v as i64);
-        }
-        if let Some(v) = run.note1_chars {
-            span.record("compaction_prefire_note1_chars", v as i64);
-        }
-    }
-    async fn run_prefire_pass1_inner(self: &Arc<Self>) -> PrefirePass1Run {
-        if !self.two_pass_active() {
-            return PrefireOutcome::Disabled.into();
-        }
-        if std::env::var("GROK_DEBUG_TWO_PASS_FAIL_PASS1")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
-        {
-            tracing::info!(
-                target: "two_pass",
-                "two_pass: DEBUG GROK_DEBUG_TWO_PASS_FAIL_PASS1 — prefire pass1 produces no cache"
-            );
-            return PrefireOutcome::DebugFailPass1.into();
-        }
-        let Some((snapshot, conversation)) = self.capture_turn_history().await else {
-            return PrefireOutcome::SampleFailed.into();
-        };
-        if conversation.len() < 4 {
-            return PrefireOutcome::TooSmall.into();
-        }
-        let split = split_conversation_for_two_pass(&conversation, TWO_PASS_DEFAULT_SPLIT_FRACTION);
-        if split.prefix.is_empty() || split.tail.is_empty() {
-            return PrefireOutcome::EmptySplit.into();
-        }
-        let strips = super::side_call::should_strip_side_call_reasoning(
-            snapshot.binding.config.api_backend.clone(),
-            snapshot.binding.config.reasoning_effort,
-        );
-        let model_slug = snapshot.binding.config.model.clone();
-        let prefix_prepared = apply_turn_image_budget_and_prune(
-            &self.chat_state_handle,
-            &snapshot.binding.config,
-            prepare_conversation_for_verbatim_summarization(split.prefix.to_vec(), strips),
-        )
-        .await;
-        let prefix_est_tokens = prefix_prepared
-            .iter()
-            .map(xai_chat_state::estimate_item_tokens)
-            .sum::<u64>();
-        let prompt = build_compaction_prompt(None, false);
-        let pass1_history = build_two_pass_pass1_history(&prefix_prepared, &prompt);
-        let started = std::time::Instant::now();
-        let out = self.sample_prefire(pass1_history, snapshot.binding).await;
-        let pass1_latency_ms = started.elapsed().as_millis() as u64;
-        let attempted = |outcome: PrefireOutcome, note1_chars: Option<usize>| PrefirePass1Run {
-            outcome,
-            prefix_len: Some(split.split_idx),
-            prefix_est_tokens: Some(prefix_est_tokens),
-            pass1_latency_ms: Some(pass1_latency_ms),
-            note1_chars,
-        };
-        let out = match out {
-            Ok(out) => out,
-            Err(error) => {
-                if matches!(error, CompactFailure::Refusal) {
-                    self.compaction.prefire.clear();
-                    self.compaction.prefire.refused.set(Some(snapshot.head));
-                }
-                return attempted(PrefireOutcome::SampleFailed, None);
-            }
-        };
-        let note1 = note_for_two_pass_pass2(&out.content);
-        if note1.trim().is_empty() {
-            return attempted(PrefireOutcome::EmptyNote1, None);
-        }
-        let note1_chars = note1.chars().count();
-        let Some(prefix) = conversation.get(..split.split_idx) else {
-            return attempted(PrefireOutcome::SampleFailed, None);
-        };
-        let cache = AsyncCompactionCache {
-            note1,
-            prefix_len: split.split_idx,
-            fingerprint: fingerprint_prefix(prefix),
-            model_slug,
-            pass1_latency_ms,
-        };
-        tracing::info!(
-            target: "two_pass",
-            prefix_len = cache.prefix_len,
-            pass1_latency_ms = cache.pass1_latency_ms,
-            "two_pass: prefire pass1 cached NOTE1"
-        );
-        self.compaction.prefire.source.set(Some(snapshot.head));
-        self.compaction.prefire.store(cache);
-        attempted(PrefireOutcome::Cached, Some(note1_chars))
-    }
-    /// Runs only when a valid cached NOTE₁ exists for the current conversation.
-    /// if pass-1 is still in flight we do add that await into `ttft_ms` (first token of the final summary), because the user is blocked on it;.
-    /// `stream_ms` / `delta_count` / `itl_max_ms` are always pass-2 only (the only sample that streams the successor-visible summary).
-    async fn try_two_pass_pass2_apply(
-        &self,
-        user_context: Option<&str>,
-        strips_reasoning: bool,
-        live: &[ConversationItem],
-        head: xai_chat_state::TurnHead,
-        model_slug: &str,
-        sampler: &crate::session::helpers::full_replace_compaction::ShellCompactionSampler,
-    ) -> Result<Option<CompactOutput>, CompactFailure> {
-        if !self.two_pass_active() {
-            return Ok(None);
-        }
-        let mut prefire_waited_ms = 0u64;
-        if let Some(handle) = self.compaction.prefire.take_handle() {
-            let was_in_flight = self.compaction.prefire.is_in_flight();
-            let waited = std::time::Instant::now();
-            let _ = handle.await;
-            if was_in_flight {
-                prefire_waited_ms = waited.elapsed().as_millis() as u64;
-                tracing::Span::current()
-                    .record("compaction_prefire_waited_ms", prefire_waited_ms as i64);
-                tracing::info!(
-                    target: "two_pass",
-                    wait_ms = prefire_waited_ms,
-                    "two_pass: waited for in-flight prefire pass1 before pass2"
-                );
-            }
-        }
-        if self
-            .compaction
-            .prefire
-            .refused
-            .take()
-            .is_some_and(|source| {
-                source.branch == head.branch && source.install_generation == head.install_generation
-            })
-        {
-            return Err(CompactFailure::Refusal);
-        }
-        let Some(cache) = self.compaction.prefire.take() else {
-            return Ok(None);
-        };
-        if self.compaction.prefire.source.take().is_none_or(|source| {
-            source.branch != head.branch
-                || source.install_generation != head.install_generation
-                || source.switch_gen != head.switch_gen
-        }) {
-            return Ok(None);
-        }
-        let Some((prefix, tail)) = live.split_at_checked(cache.prefix_len) else {
-            tracing::Span::current().record("compaction_prefire_stale", true);
-            tracing::info!(
-                target: "two_pass",
-                "two_pass: cached NOTE1 stale or model changed; falling back to single-pass"
-            );
-            return Ok(None);
-        };
-        if cache.prefix_len == 0
-            || cache.model_slug != model_slug
-            || !cache.fingerprint.is_prefix_of(prefix)
-        {
-            tracing::Span::current().record("compaction_prefire_stale", true);
-            tracing::info!(
-                target: "two_pass",
-                "two_pass: cached NOTE1 stale or model changed; falling back to single-pass"
-            );
-            return Ok(None);
-        }
-        let prepared_tail =
-            prepare_conversation_for_verbatim_summarization(tail.to_vec(), strips_reasoning);
-        let prompt = build_compaction_prompt(user_context, false);
-        let pass2_history =
-            build_two_pass_pass2_history(prefix, &prepared_tail, &cache.note1, &prompt);
-        let started = std::time::Instant::now();
-        let mut out = sampler.sample_prepared(pass2_history).await?;
-        if is_degenerate_summary(&out.content) {
-            tracing::Span::current().record("compaction_prefire_stale", true);
-            tracing::info!(
-                target: "two_pass",
-                "two_pass: pass2 summary empty/degenerate; falling back to single-pass"
-            );
-            return Ok(None);
-        }
-        let pass2_latency_ms = started.elapsed().as_millis() as u64;
-        if prefire_waited_ms > 0 {
-            out.ttft_ms = Some(out.ttft_ms.unwrap_or(0).saturating_add(prefire_waited_ms));
-        }
-        let span = tracing::Span::current();
-        span.record("compaction_two_pass_used", true);
-        span.record("compaction_prefire_hit", true);
-        span.record("compaction_pass2_latency_ms", pass2_latency_ms as i64);
-        tracing::info!(
-            target: "two_pass",
-            prefix_len = cache.prefix_len,
-            tail_len = tail.len(),
-            prefire_waited_ms,
-            pass2_latency_ms,
-            pass1_bg_latency_ms = cache.pass1_latency_ms,
-            "two_pass: pass2 applied cached NOTE1 (prefire hit)"
-        );
-        Ok(Some(out))
-    }
 }
 pub(crate) struct AutoCompactTriggerInfo {
     pub tokens_used: u64,
@@ -631,7 +318,6 @@ fn fitted_input_budget(context_window: u64, tool_tokens: u64) -> u64 {
 enum CompactInputStage {
     Verbatim,
     VerbatimFitted,
-    Lossy,
 }
 /// Same image budget then tool-result prune a live turn request uses.
 pub(super) async fn apply_turn_image_budget_and_prune(
@@ -732,48 +418,54 @@ impl SessionActor {
         crate::session::SessionTranscriptReader::published_segment(&dir)
             .map(|path| path.to_string_lossy().into_owned())
     }
-    /// Increment the compaction counter and launch a pre-compaction memory flush.
-    ///
-    /// The counter is incremented before the flush check so the once-per-cycle guard does not suppress the first eligible flush.
-    async fn maybe_pre_compaction_flush(
-        self: &Arc<Self>,
+    /// Take the old memory image privately. Do not launch work or charge a
+    /// compaction until the matching journal receipt has arrived.
+    async fn memory_before_compaction(
+        &self,
         total_tokens: u64,
         context_window: u64,
+        next_count: u64,
+    ) -> Option<super::MemoryFlushSnapshot> {
+        if self.agent.borrow().compaction_policy().memory_flush_enabled
+            && xai_grok_memory::flush::should_flush(
+                total_tokens,
+                context_window,
+                self.compaction.threshold_percent.get(),
+                &self.memory.flush_config,
+                self.memory
+                    .last_flush_compaction
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                next_count,
+            )
+        {
+            Some(self.snapshot_memory_flush_state().await)
+        } else {
+            None
+        }
+    }
+
+    fn flush_after_receipt(
+        self: &Arc<Self>,
+        snapshot: super::MemoryFlushSnapshot,
+        count: u64,
         trigger: &'static str,
     ) {
-        let compaction_count = self
-            .compaction
-            .count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        if !self.agent.borrow().compaction_policy().memory_flush_enabled {
-            return;
-        }
-        let last_flush = self
-            .memory
-            .last_flush_compaction
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if xai_grok_memory::flush::should_flush(
-            total_tokens,
-            context_window,
-            self.compaction.threshold_percent.get(),
-            &self.memory.flush_config,
-            last_flush,
-            compaction_count,
-        ) {
-            let snapshot = self.snapshot_memory_flush_state().await;
-            tokio::task::spawn_local({
-                let session = self.clone();
-                async move {
-                    if session.run_memory_flush(trigger, Some(snapshot)).await {
-                        session
-                            .memory
-                            .last_flush_compaction
-                            .store(compaction_count, std::sync::atomic::Ordering::Relaxed);
+        let worker = self.compaction.cancel.worker();
+        let ticket = self.compaction.cancel.ticket();
+        let stop = ticket.token();
+        let session = self.clone();
+        tokio::task::spawn_local(worker.scope(async move {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {}
+                flushed = session.run_memory_flush(trigger, Some(snapshot)) => {
+                    if flushed {
+                        ticket.with_current(|| session.memory.last_flush_compaction
+                            .fetch_max(count, std::sync::atomic::Ordering::Relaxed));
                     }
                 }
-            });
-        }
+            }
+        }));
     }
     /// Tag the current `session.compact` span with `mode` (and `detail`, for `segments`), the A/B variant key for grouping outcomes in telemetry.
     fn record_compaction_variant(&self) {
@@ -799,20 +491,18 @@ impl SessionActor {
             error = tracing::field::Empty,
         )
     )]
-    pub(crate) async fn run_compact(self: &Arc<Self>) -> Result<(), acp::Error> {
-        let (_cancel, _cancel_scope) = self.compaction.cancel.enter();
+
+    pub(crate) async fn run_compact_pinned(
+        self: &Arc<Self>,
+        pin: Option<CompactionPin>,
+    ) -> Result<(), acp::Error> {
         self.record_compaction_variant();
         let total_tokens = self.chat_state_handle.get_total_tokens().await;
         tracing::Span::current().record("pre_tokens", total_tokens as i64);
-        let sampling_config = self.chat_state_handle.get_sampling_config().await;
-        let context_window = sampling_config
-            .as_ref()
-            .map(|c| c.context_window.get())
-            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
-        self.maybe_pre_compaction_flush(total_tokens, context_window, "pre_compaction")
-            .await;
+
         if let Err(e) = self
-            .run_compact_inner_retrying(
+            .run_compact_inner(
+                pin,
                 xai_grok_telemetry::events::CompactionTrigger::Manual,
                 false,
             )
@@ -1094,444 +784,6 @@ impl SessionActor {
             }
         }
     }
-    /// Codex remote compaction v2: the provider server compacts the conversation over the
-    /// Responses wire and we splice its opaque replacement history back in. Retries with a
-    /// single auth refresh inside the attempt budget; an auto trigger that still fails
-    /// suppresses further auto compaction.
-    /// Provenance: open-grok@240c99c9 crates/codegen/xai-grok-shell/src/session/compaction.rs:819 :: run_codex_remote_compact_request (adapted: v2-only — the worktree has no v1 unary endpoint, no `codex_turn_state` (DROP 2), and auth refresh goes through `refresh_token_if_expired` via `prepare_chat_completion`; prompt-cache affinity falls back to the session id, DROP 1)
-    #[allow(clippy::too_many_arguments)]
-    async fn run_codex_remote_compact(
-        &self,
-        provider_conversation: &[ConversationItem],
-        head: xai_chat_state::TurnHead,
-        snapshot: xai_chat_state::CompactionSnapshot,
-        window: &[ConversationItem],
-        binding: &mut xai_chat_state::RequestTransportBinding,
-        mut client: xai_grok_sampler::SamplingClient,
-        uses_session_token: bool,
-        user_context: Option<&str>,
-        auto_trigger: bool,
-        estimated_input_tokens: u64,
-        context_window: u64,
-        tool_surface: CompactionToolSurface,
-        compaction_tool_tokens: u64,
-        segment_messages: &[ConversationItem],
-        tokens_before: u64,
-        auto_continue: Option<crate::extensions::notification::AutoContinueInfo>,
-        compact_source: &'static str,
-        cancel: tokio_util::sync::CancellationToken,
-        compaction: xai_grok_telemetry::events::CompactionScope,
-        pre_compaction_ms: u64,
-    ) -> Result<(), acp::Error> {
-        const MAX_ATTEMPTS: u32 = 3;
-        let mut refreshed_auth = false;
-        let mut corrected_replay = false;
-        let mut suppress_compaction_trigger = false;
-        let base_instruction_count = provider_conversation
-            .iter()
-            .take_while(|item| matches!(item, ConversationItem::System(_)))
-            .count();
-        let (systems, rest) = provider_conversation.split_at(base_instruction_count);
-        let system_items = systems.to_vec();
-        let mut instructions = system_items
-            .iter()
-            .map(ConversationItem::text_content)
-            .filter(|text| !text.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        // Only the leading system prefix represents base instructions.
-        // Preserve any later system/reminder item in its original history
-        // position instead of moving it ahead of prior conversation.
-        let mut compact_input = rest.to_vec();
-        if let Some(context) = user_context.filter(|value| !value.trim().is_empty()) {
-            if !instructions.is_empty() {
-                instructions.push_str("\n\n");
-            }
-            instructions.push_str(&format!(
-                "<compaction_context>\n{context}\n</compaction_context>"
-            ));
-        }
-        let cross_provider_fallback =
-            xai_grok_sampling_types::codex_cross_provider_fallback(&compact_input, 32_000);
-        // codex-rs evaluates remote-compaction input against the model's
-        // effective context window and rewrites only trailing function
-        // outputs when necessary. Base instructions and tools also occupy
-        // that request budget even though they are not history items.
-        let compact_input_budget = context_window
-            .saturating_sub(xai_token_estimation::estimate_tokens(&instructions))
-            .saturating_sub(compaction_tool_tokens);
-        let rewritten_outputs = rewrite_codex_tool_outputs_to_fit_context_window(
-            &mut compact_input,
-            compact_input_budget,
-        );
-        if rewritten_outputs > 0 {
-            tracing::info!(
-                session_id = %self.session_info.id.0,
-                rewritten_outputs,
-                "rewrote trailing tool outputs before Codex remote compaction"
-            );
-        }
-        let mut request =
-            tool_surface.compile(&binding.config, compact_input, &self.session_info.id, None);
-        #[cfg(test)]
-        binding_tests::record_remote_request(&request);
-        let model_wait_start = std::time::Instant::now();
-        for attempt in 1..=MAX_ATTEMPTS {
-            let attempt_started = std::time::Instant::now();
-            #[cfg(test)]
-            record_remote_v2_attempt(&request);
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return self.emit_compact_cancelled(auto_trigger).await,
-                result = client.compact_codex_conversation_v2(
-                    request.clone(), &instructions, !suppress_compaction_trigger,
-                ) => result,
-            }
-            .map(|result| {
-                let usage = result.usage.as_ref();
-                tracing::info!(
-                    session_id = %self.session_info.id.0,
-                    response_id = %result.response_id,
-                    input_tokens = usage.map(|usage| usage.input_tokens),
-                    output_tokens = usage.map(|usage| usage.output_tokens),
-                    cached_tokens = usage
-                        .map(|usage| usage.input_tokens_details.cached_tokens),
-                    "Codex remote compaction v2 stream completed"
-                );
-                if let Some(usage) = usage {
-                    let usage = codex_compaction_v2_token_usage(usage);
-                    let api_duration_ms =
-                        u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    self.chat_state_handle.record_model_call_usage(
-                        request.model.clone(),
-                        usage.clone(),
-                        Some(api_duration_ms),
-                        None,
-                    );
-                    self.signals_handle()
-                        .record_token_usage(usage.completion_tokens, usage.reasoning_tokens);
-                }
-                build_codex_remote_compaction_v2_history(rest, result.compaction_item)
-            });
-            match result {
-                Ok(mut items) => {
-                    xai_grok_sampling_types::HistoryProjector::stamp(
-                        &mut items,
-                        &client.replay_affinity(&request),
-                        0,
-                        &Default::default(),
-                    );
-                    return self
-                        .install_codex_remote_compacted_history(
-                            items,
-                            head,
-                            snapshot,
-                            window,
-                            cross_provider_fallback,
-                            system_items,
-                            provider_conversation,
-                            segment_messages,
-                            tokens_before,
-                            auto_continue,
-                            compact_source,
-                            attempt,
-                            cancel,
-                            auto_trigger,
-                            compaction,
-                            xai_grok_telemetry::events::CompactionTiming {
-                                model_wait_ms: Some(model_wait_start.elapsed().as_millis() as u64),
-                                pre_compaction_ms: Some(pre_compaction_ms),
-                                post_compaction_ms: None,
-                            },
-                        )
-                        .await;
-                }
-                Err(error) => {
-                    if error.is_policy_refusal() {
-                        return Err(CompactFailure::refusal_error());
-                    }
-                    if attempt < MAX_ATTEMPTS && !corrected_replay {
-                        if error.is_compaction_trigger_item_rejection() {
-                            suppress_compaction_trigger = true;
-                        } else if client.retry_replay(&mut request, &error) {
-                            corrected_replay = true;
-                        }
-                        if suppress_compaction_trigger || corrected_replay {
-                            corrected_replay = true;
-                            request.x_grok_req_id =
-                                Some(format!("xai-compact-{}", uuid::Uuid::new_v4()));
-                            continue;
-                        }
-                    }
-                    if error.is_auth_error()
-                        && !error.is_model_bound_history_error()
-                        && uses_session_token
-                        && binding.credentials.auth_type == xai_chat_state::AuthType::SessionToken
-                        && codex_compaction_auth_refresh_allowed(
-                            attempt,
-                            MAX_ATTEMPTS,
-                            refreshed_auth,
-                        )
-                    {
-                        refreshed_auth = true;
-                        // Worktree adaptation of OG's `codex_auth::force_refresh` +
-                        // `update_codex_chat_credentials`: refresh the token, then
-                        // rebuild the client from the reconstructed config.
-                        client = self
-                            .prepare_chat_completion_from_binding(binding, false)
-                            .await?;
-                        continue;
-                    }
-                    let retry_after = match &error {
-                        xai_grok_sampling_types::SamplingError::Api {
-                            retry_after_secs, ..
-                        } => *retry_after_secs,
-                        _ => None,
-                    };
-                    if attempt < MAX_ATTEMPTS && error.is_retryable() {
-                        let delay = retry_after.unwrap_or(3).min(120);
-                        tracing::warn!(
-                            session_id = %self.session_info.id.0,
-                            attempt,
-                            delay,
-                            error = %error,
-                            "retrying Codex remote compaction request"
-                        );
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return self.emit_compact_cancelled(auto_trigger).await,
-                            _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
-                        }
-                        continue;
-                    }
-                    if auto_trigger {
-                        let reason = Self::classify_suppress_reason(&error.to_string());
-                        self.suppress_auto_compaction(
-                            reason,
-                            &error.to_string(),
-                            estimated_input_tokens,
-                            context_window,
-                        )
-                        .await;
-                    }
-                    return Err(self.to_acp_error(error));
-                }
-            }
-        }
-        unreachable!("Codex compact retry loop returns on every terminal attempt")
-    }
-    /// Installs the provider's replacement history for Codex remote compaction v2:
-    /// reattach the local system prefix, keep any in-flight user interjections,
-    /// persist the segment/checkpoint, swap the conversation, and reset the
-    /// compaction-adjacent session state.
-    /// Provenance: open-grok@240c99c9 crates/codegen/xai-grok-shell/src/session/compaction.rs:959 :: install_codex_remote_compacted_history (adapted: v2-only; the worktree has no `mark_history_compacted` experience ledger and uses `rearm_failed_server_announcements` for announcement state)
-    #[allow(clippy::too_many_arguments)]
-    async fn install_codex_remote_compacted_history(
-        &self,
-        mut compacted_history: Vec<ConversationItem>,
-        head: xai_chat_state::TurnHead,
-        snapshot: xai_chat_state::CompactionSnapshot,
-        window: &[ConversationItem],
-        cross_provider_fallback: String,
-        system_items: Vec<ConversationItem>,
-        conversation_snapshot: &[ConversationItem],
-        segment_messages: &[ConversationItem],
-        tokens_before: u64,
-        auto_continue: Option<crate::extensions::notification::AutoContinueInfo>,
-        compact_source: &'static str,
-        attempts: u32,
-        cancel: tokio_util::sync::CancellationToken,
-        auto_trigger: bool,
-        compaction: xai_grok_telemetry::events::CompactionScope,
-        mut timing: xai_grok_telemetry::events::CompactionTiming,
-    ) -> Result<(), acp::Error> {
-        let post_compaction_start = std::time::Instant::now();
-        if compacted_history.is_empty() {
-            return Err(acp::Error::internal_error()
-                .data("Codex remote compaction v2 returned no replacement history"));
-        }
-        xai_grok_sampling_types::HistoryProjector::seal_remote_compaction(
-            &mut compacted_history,
-            conversation_snapshot,
-            uuid::Uuid::new_v4().as_u128() as u64,
-            cross_provider_fallback,
-        )
-        .map_err(|_| Self::unacked_compaction_error())?;
-        let compacted_history_chars = compacted_history
-            .iter()
-            .map(|item| match item {
-                ConversationItem::BackendToolCall(item) => item.estimated_content_len(),
-                // The real payload, not `text_content()`: for a discovery item the
-                // bounded summary understates a multi-KB `tool_search_output` by orders
-                // of magnitude (tool_search.rs), and this number feeds the
-                // `compaction_summary_chars` telemetry a post-compaction cap check is
-                // judged against.
-                ConversationItem::Discovery { item } => item.estimated_model_visible_len(),
-                ConversationItem::System(_)
-                | ConversationItem::User(_)
-                | ConversationItem::Assistant(_)
-                | ConversationItem::ToolResult(_)
-                | ConversationItem::Reasoning(_) => item.text_content().chars().count(),
-            })
-            .sum::<usize>();
-        // Base instructions are request controls in codex-rs rather than part
-        // of replacement history. The unified conversation stores them as
-        // leading System items, so reattach them locally while keeping every
-        // provider output item exact and ordered after that prefix.
-        let mut replacement = system_items;
-        replacement.append(&mut compacted_history);
-        let prompt_index_at_compaction = self.chat_state_handle.get_prompt_index().await;
-        let original_user_info = self
-            .chat_state_handle
-            .get_conversation_item_at(1)
-            .await
-            .and_then(|item| match item {
-                ConversationItem::User(parts) => {
-                    parts
-                        .content
-                        .into_iter()
-                        .next()
-                        .and_then(|part| match part {
-                            xai_grok_sampling_types::ContentPart::Text { text } => {
-                                Some(text.as_ref().to_owned())
-                            }
-                            // The first part of a stored `User` row is whatever the harness
-                            // put there; a non-text part is not the user_info text.
-                            _ => None,
-                        })
-                }
-                // Stored index 1 is the `User(user_info)` row. Anything else — including a
-                // discovery row, which is provider state and is never the user_info source —
-                // simply has no user_info text (cut review WAJ21R2-13: named so this arm is a
-                // decision and not a silent catch-all over the seventh variant).
-                ConversationItem::Discovery { .. }
-                | ConversationItem::System(_)
-                | ConversationItem::Assistant(_)
-                | ConversationItem::ToolResult(_)
-                | ConversationItem::BackendToolCall(_)
-                | ConversationItem::Reasoning(_) => None,
-            });
-        if cancel.is_cancelled() {
-            return self.emit_compact_cancelled(auto_trigger).await;
-        }
-        self.retain_live_pending_discovery_items(&mut replacement, conversation_snapshot.len())
-            .await;
-        if self.memory.mode() == Some(crate::config::MemoryMode::V2) {
-            if self.memory.can_expose_v2() {
-                crate::session::helpers::memory_context::preserve_compacted_memory(
-                    conversation_snapshot,
-                    &mut replacement,
-                );
-            } else {
-                xai_chat_state::conversation_util::remove_memory_context(&mut replacement);
-            }
-        }
-        xai_chat_state::CompactionSnapshot::append_window(&mut replacement, window);
-        match self
-            .chat_state_handle
-            .install_compaction_at(replacement.clone(), snapshot, head, cancel.clone())
-            .await
-        {
-            xai_chat_state::CompactionInstall::Installed => {}
-            _ if cancel.is_cancelled() => return self.emit_compact_cancelled(auto_trigger).await,
-            xai_chat_state::CompactionInstall::PrefixChanged => {
-                return Err(Self::prefix_changed_compaction_error());
-            }
-            xai_chat_state::CompactionInstall::OwnerChanged
-            | xai_chat_state::CompactionInstall::NotAcked => {
-                return Err(Self::unacked_compaction_error());
-            }
-        }
-        let segments_queued = u32::from(self.persist_compaction_segment(
-            segment_messages,
-            "[OpenAI server-side compacted context]",
-        ));
-        self.chat_state_handle
-            .record_compaction_at(prompt_index_at_compaction);
-        self.persist_compaction_checkpoint(
-            &replacement,
-            prompt_index_at_compaction,
-            auto_continue,
-            original_user_info,
-        );
-        if self.startup_hints.inherited_prefix_len.is_some() {
-            // The server compacted the complete fork history into its opaque
-            // replacement item. Re-pinning the old prefix would defeat that
-            // compaction and immediately retrigger the threshold.
-            self.compaction
-                .prefix_released
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::Span::current().record("compaction_prefix_released", true);
-        }
-        // The replace may have carried results that landed after the retention read.
-        let new_len = self.chat_state_handle.get_conversation_len().await;
-        self.compaction
-            .auto_compact_suppressed
-            .store(SUPPRESS_NONE, std::sync::atomic::Ordering::Relaxed);
-        self.last_idle_flush_conversation_len
-            .store(new_len, std::sync::atomic::Ordering::Relaxed);
-        self.memory
-            .context_injected
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        let _ = self
-            .notifications
-            .persistence_tx
-            .send(PersistenceMsg::PlanState(
-                crate::tools::todo::TodoState::default(),
-            ));
-        self.agent
-            .borrow()
-            .tool_bridge()
-            .on_agents_md_compaction()
-            .await;
-        self.agent
-            .borrow()
-            .tool_bridge()
-            .on_skill_discovery_compaction()
-            .await;
-        self.rearm_failed_server_announcements().await;
-        self.plan_mode.lock().reset_after_compaction();
-        self.persist_plan_mode_state();
-        self.dispatch_hook(
-            xai_grok_hooks::event::HookEventName::PostCompact,
-            xai_grok_hooks::event::HookPayload::PostCompact {
-                source: compact_source.into(),
-            },
-            None,
-        )
-        .await;
-        let tokens_after = self.chat_state_handle.get_total_tokens().await;
-        let span = tracing::Span::current();
-        span.record("compaction_tokens_after", tokens_after as i64);
-        span.record("compaction_summary_chars", compacted_history_chars as i64);
-        span.record("compaction_attempts", attempts as i64);
-        span.record("compaction_degenerate_rejections", 0i64);
-        span.record("compaction_input_overflow_rejections", 0i64);
-        span.record("compaction_deterministic_rejections", 0i64);
-        span.record("compaction_transient_rejections", 0i64);
-        span.record("compaction_stop_reason", "responses_compaction_v2");
-        span.record("compaction_outcome", CompactionOutcome::Success.as_ref());
-        span.record("compaction_delta_count", 0i64);
-        timing.post_compaction_ms = Some(post_compaction_start.elapsed().as_millis() as u64);
-        compaction.complete(
-            xai_grok_telemetry::events::CompactionCompleteStats {
-                tokens_after,
-                two_pass_used: false,
-                segments_queued,
-                degenerate_retries: 0,
-                input_overflow_retries: 0,
-            },
-            timing,
-        );
-        tracing::info!(
-            session_id = %self.session_info.id.0,
-            tokens_before,
-            tokens_after,
-            attempts,
-            "installed Codex remote-compaction v2 replacement history"
-        );
-        Ok(())
-    }
     pub(crate) async fn budget_gate_before_sample(
         self: &Arc<Self>,
         may_compact: bool,
@@ -1549,6 +801,9 @@ impl SessionActor {
             reason_override: None,
         };
         if let Err(e) = self.run_compact_only(trigger, false).await {
+            if crate::sampling::error::error_code_from_data(&e) == Some("compact_refused") {
+                return Err(e);
+            }
             tracing::error!(error = %e, "Budget-gate compaction failed");
             if Self::is_auth_compact_error(&e) {
                 return Err(self.surface_compact_auth_failure(e).await);
@@ -1573,7 +828,10 @@ impl SessionActor {
         history: &mut Vec<ConversationItem>,
         history_len: usize,
     ) {
-        let pending = self.chat_state_handle.live_pending_discovery_items(history_len).await;
+        let pending = self
+            .chat_state_handle
+            .live_pending_discovery_items(history_len)
+            .await;
         #[cfg(test)]
         if let Some(hook) = AFTER_RETENTION_READ.with(|slot| slot.borrow_mut().take()) {
             hook().await;
@@ -1588,7 +846,9 @@ impl SessionActor {
                 history.push(item);
                 continue;
             };
-            if let Some(pos) = history.iter().skip(cursor)
+            if let Some(pos) = history
+                .iter()
+                .skip(cursor)
                 .position(|existing| item_digest(existing).as_deref() == Some(want.as_slice()))
             {
                 cursor += pos + 1;
@@ -1648,67 +908,38 @@ impl SessionActor {
         )
     }
 
-    fn is_prefix_changed_compaction_error(error: &acp::Error) -> bool {
-        crate::sampling::error::error_code_from_data(error) == Some(PREFIX_CHANGED_CODE)
-    }
-
-    /// `run_compact_inner`, retried once from a fresh history read and summary call when the
-    /// replace found the prefix changed (kp-compact-retry). Only the ext `compact` can overlap a
-    /// real prompt, whose retained prune or cancel insert rewrites the prefix in place; the
-    /// retry's read holds that rewrite. A second change is refused, and logged.
-    async fn run_compact_inner_retrying(
-        &self,
-        trigger: xai_grok_telemetry::events::CompactionTrigger,
-        lossy_input: bool,
-    ) -> Result<(), acp::Error> {
-        let mut source = None;
-        let first = self
-            .run_compact_inner(None, trigger, lossy_input, &mut source)
-            .await;
-        match first {
-            Err(error)
-                if Self::is_prefix_changed_compaction_error(&error)
-                    && !self.compaction.cancel.is_cancelled() =>
-            {
-                tracing::warn!(
-                    session_id = %self.session_info.id.0,
-                    "compaction: the history changed while the summary ran; retrying once from a fresh read"
-                );
-                let second = self
-                    .run_compact_inner(None, trigger, lossy_input, &mut source)
-                    .await;
-                if let Err(error) = &second
-                    && Self::is_prefix_changed_compaction_error(error)
-                {
-                    tracing::warn!(
-                        session_id = %self.session_info.id.0,
-                        "compaction refused: the history changed again during the retry; the session was not compacted"
-                    );
-                }
-                second
-            }
-            other => other,
-        }
-    }
-
     #[cfg(test)]
     async fn projected_caps_ok(
         &self,
         history: &[ConversationItem],
     ) -> Result<(), RequestValidationError> {
         let config = self.chat_state_handle.get_sampling_config().await.unwrap();
-        Self::check_compacted_prefix(history, &config)
+        self.check_compacted_prefix(history, &config, &CompactionToolSurface::default(), None)
     }
 
     fn check_compacted_prefix(
+        &self,
         history: &[ConversationItem],
         config: &xai_grok_sampling_types::SamplingConfig,
+        surface: &CompactionToolSurface,
+        client: Option<&xai_grok_sampler::SamplingClient>,
     ) -> Result<(), RequestValidationError> {
         let request = xai_grok_sampling_types::HistoryProjector::compile_prefix(
             config,
-            ConversationRequest::from_items(history.to_vec()),
+            ConversationRequest {
+                items: history.to_vec(),
+                tools: surface.tools.clone(),
+                hosted_tools: surface.hosted_tools.clone(),
+                search_admission: surface.search_admission,
+                x_grok_conv_id: Some(self.session_info.id.to_string()),
+                x_grok_session_id: Some(self.session_info.id.to_string()),
+                ..Default::default()
+            },
             xai_grok_sampling_types::PrefixPurpose::Main,
         );
+        if let Some(client) = client {
+            return client.check_compacted_messages_caps(request);
+        }
         let projected = build_messages_request(&request);
         xai_grok_sampling_types::request_validation::check_messages_request_caps(&projected)
     }
@@ -1754,7 +985,6 @@ impl SessionActor {
             .store(SUPPRESS_STICKY, std::sync::atomic::Ordering::Relaxed);
         acp_error
     }
-    /// Inner implementation of compaction that supports an optional `auto_continue` payload for the checkpoint.
     #[tracing::instrument(
         name = "session.compact_inner",
         skip_all,
@@ -1786,44 +1016,34 @@ impl SessionActor {
             compaction_prefix_released = tracing::field::Empty,
         )
     )]
+
     async fn run_compact_inner(
-        &self,
-        auto_continue: Option<crate::extensions::notification::AutoContinueInfo>,
+        self: &Arc<Self>,
+        pin: Option<CompactionPin>,
         trigger: xai_grok_telemetry::events::CompactionTrigger,
         lossy_input: bool,
-        original: &mut Option<(xai_chat_state::TurnHead, xai_chat_state::CompactionSnapshot)>,
     ) -> Result<(), acp::Error> {
-        let (cancel, _cancel_scope) = self.compaction.cancel.enter();
+        let mut pin = pin.ok_or_else(Self::unacked_compaction_error)?;
+        pin.check(self).await?;
+        if pin.items.is_empty() {
+            return Err(acp::Error::internal_error().data(format!(
+                "{COMPACTION_FAILED_GUARD_PREFIX}conversation is empty"
+            )));
+        }
+        let cancel = pin.stop.token();
+        let auto_trigger = matches!(trigger, xai_grok_telemetry::events::CompactionTrigger::Auto);
+        if auto_trigger
+            && !self
+                .compaction
+                .prefire
+                .claim(pin.turn.head, pin.stop.generation())
+        {
+            return Err(Self::prefix_changed_compaction_error());
+        }
         let tokens_before = self.chat_state_handle.get_total_tokens().await;
-        tracing::Span::current().record("compaction_tokens_before", tokens_before as i64);
-        self.signals_handle().record_compaction(tokens_before);
-        let trigger_str = match trigger {
-            xai_grok_telemetry::events::CompactionTrigger::Manual => "manual",
-            xai_grok_telemetry::events::CompactionTrigger::Auto => "auto",
-        };
-        let (captured, mut full_conversation) = self
-            .capture_turn_history()
-            .await
-            .ok_or_else(Self::unacked_compaction_error)?;
-        let head = captured.head;
-        let snapshot = xai_chat_state::CompactionSnapshot::of(&full_conversation);
-        // A retry captures the new head. If the old read is still its exact
-        // prefix, keep accepted interjections verbatim outside the summary.
-        let window = match original.as_ref() {
-            Some((first, _))
-                if first.branch != head.branch
-                    || first.install_generation != head.install_generation
-                    || first.switch_gen != head.switch_gen =>
-            {
-                return Err(Self::unacked_compaction_error());
-            }
-            Some((_, prior)) if prior.is_prefix_of(&full_conversation) => {
-                full_conversation.split_off(prior.len)
-            }
-            _ => Vec::new(),
-        };
-        *original = Some((head, snapshot.clone()));
-        let mut binding = captured.binding;
+        let trigger_str = if auto_trigger { "auto" } else { "manual" };
+        pin.trigger = trigger_str;
+        let mut binding = pin.turn.binding.clone();
         #[cfg(test)]
         binding_tests::after_capture(self, &binding).await;
         let sampling_config = &binding.config;
@@ -1842,10 +1062,6 @@ impl SessionActor {
             );
             span.record("compaction_trigger", trigger_str);
         }
-        let summary_strips_reasoning = super::side_call::should_strip_side_call_reasoning(
-            sampling_config.api_backend.clone(),
-            sampling_config.reasoning_effort,
-        );
         let model_id = sampling_config.model.clone();
         let compaction = xai_grok_telemetry::events::CompactionScope::begin(
             xai_grok_telemetry::events::CompactionBeginParams {
@@ -1884,59 +1100,93 @@ impl SessionActor {
             }
             tracing::info!(%hook_name, "Ignoring PreCompact block for automatic compaction");
         }
-        let max_retries = 3u32;
-        let retry_delay_secs = 3u64;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_HISTORY_READ.with(|slot| slot.borrow_mut().take()) {
+            hook().await;
+        }
+
+        pin.check(self).await?;
+        let assembly_start = std::time::Instant::now();
+        let shaken = pin.shake(self).await?;
+        if shaken
+            && auto_trigger
+            && !self
+                .compaction
+                .prefire
+                .claim(pin.turn.head, pin.stop.generation())
+        {
+            return Err(Self::prefix_changed_compaction_error());
+        }
+        let tool_surface = self.prepare_compaction_tool_surface(&binding).await?;
+        pin.check(self).await?;
+        let compaction_tool_tokens =
+            xai_chat_state::estimate_tool_specs_tokens(&tool_surface.tools);
+        let tokens_after = xai_chat_state::estimate_conversation_tokens(&pin.items)
+            .saturating_add(compaction_tool_tokens);
+        #[cfg(test)]
+        let sampling_config = self.reconstruct_full_config_from_binding(&binding).await;
+        #[cfg(test)]
+        binding_tests::record_reconstruction(&sampling_config);
+        let sampling_client = self
+            .prepare_chat_completion_from_binding(&mut binding, false)
+            .await?;
+        let below_target = |tokens| {
+            tokens < context_window
+                && !xai_token_estimation::exceeds_threshold(
+                    tokens,
+                    context_window,
+                    self.compaction.threshold_percent.get(),
+                )
+        };
+        if auto_trigger
+            && shaken
+            && below_target(tokens_after)
+            && below_target(self.chat_state_handle.get_estimated_total_tokens().await)
+            && self
+                .check_compacted_prefix(
+                    &pin.items,
+                    &binding.config,
+                    &tool_surface,
+                    Some(&sampling_client),
+                )
+                .is_ok()
+        {
+            pin.check(self).await?;
+            compaction.complete(
+                xai_grok_telemetry::events::CompactionCompleteStats {
+                    tokens_after,
+                    two_pass_used: false,
+                    segments_queued: 0,
+                    degenerate_retries: 0,
+                    input_overflow_retries: 0,
+                },
+                xai_grok_telemetry::events::CompactionTiming {
+                    model_wait_ms: None,
+                    pre_compaction_ms: Some(assembly_start.elapsed().as_millis() as u64),
+                    post_compaction_ms: None,
+                },
+            );
+            return Ok(());
+        }
+        pin.check(self).await?;
+        let summary_count = self
+            .compaction
+            .count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or_else(Self::unacked_compaction_error)?;
+        let flush_snapshot = self
+            .memory_before_compaction(tokens_before, context_window, summary_count)
+            .await;
+        pin.check(self).await?;
+        let full_conversation = &pin.items;
+        let codex_provider_conversation = full_conversation;
         let conv_len = full_conversation.len();
         let system_message = full_conversation
             .iter()
             .find(|item| matches!(item, ConversationItem::System(_)))
             .cloned();
         let history_len = full_conversation.len();
-        #[cfg(test)]
-        if let Some(hook) = AFTER_HISTORY_READ.with(|slot| slot.borrow_mut().take()) {
-            hook().await;
-        }
-        // The Codex v2 branch below operates on the raw provider conversation
-        // (leading system prefix included); `simplified_messages` is the separate
-        // summarization copy built just after.
-        let codex_provider_conversation = full_conversation.clone();
-        let assembly_start = std::time::Instant::now();
-        let segment_messages = if self.compaction.compaction_mode.writes_segments() {
-            xai_chat_state::compaction_utils::prepare_conversation_for_segment(
-                full_conversation.clone(),
-            )
-        } else {
-            Vec::new()
-        };
-        let verbatim_input_enabled = self.compaction.verbatim_input && !lossy_input;
-        let mut simplified_messages = if verbatim_input_enabled {
-            xai_chat_state::compaction_utils::prepare_conversation_for_verbatim_summarization(
-                full_conversation,
-                summary_strips_reasoning,
-            )
-        } else {
-            xai_chat_state::compaction_utils::prepare_conversation_for_summarization(
-                full_conversation,
-            )
-        };
-        if verbatim_input_enabled {
-            simplified_messages = apply_turn_image_budget_and_prune(
-                &self.chat_state_handle,
-                &binding.config,
-                simplified_messages,
-            )
-            .await;
-        }
-        let pre_compaction_ms = assembly_start.elapsed().as_millis() as u64;
-        if conv_len == 0 {
-            tracing::error!(
-                session_id = %self.session_info.id.0,
-                "Compaction failed: conversation is empty (ChatStateActor may have died)"
-            );
-            return Err(acp::Error::internal_error().data(format!(
-                "{COMPACTION_FAILED_GUARD_PREFIX}conversation is empty"
-            )));
-        }
         let system_message = match system_message {
             Some(msg) => msg,
             None => {
@@ -1950,46 +1200,23 @@ impl SessionActor {
                 )));
             }
         };
-        if simplified_messages.is_empty() {
-            tracing::error!(
-                session_id = %self.session_info.id.0,
-                conversation_len = conv_len,
-                "Compaction failed: simplified conversation is empty"
-            );
-            return Err(acp::Error::internal_error().data(format!(
-                "{COMPACTION_FAILED_GUARD_PREFIX}simplified conversation is empty"
-            )));
-        }
-        if !simplified_messages
-            .iter()
-            .any(|msg| matches!(msg, ConversationItem::System(_)))
-        {
-            tracing::error!(
-                session_id = %self.session_info.id.0,
-                conversation_len = conv_len,
-                simplified_len = simplified_messages.len(),
-                "Compaction failed: no system message in simplified conversation"
-            );
-            return Err(acp::Error::internal_error().data(format!(
-                "{COMPACTION_FAILED_GUARD_PREFIX}no system message in simplified conversation"
-            )));
-        }
-        let sampling_config = self.reconstruct_full_config_from_binding(&binding).await;
-        #[cfg(test)]
-        binding_tests::record_reconstruction(&sampling_config);
-        let sampling_client = self
-            .prepare_chat_completion_from_binding(&mut binding, false)
-            .await?;
-        let tool_surface = self.prepare_compaction_tool_surface(&binding).await?;
-        let compaction_tool_tokens =
-            xai_chat_state::estimate_tool_specs_tokens(&tool_surface.tools);
+        let segment_messages = if self.compaction.compaction_mode.writes_segments() {
+            xai_chat_state::compaction_utils::prepare_conversation_for_segment(
+                full_conversation.clone(),
+            )
+        } else {
+            Vec::new()
+        };
+
+        let pre_compaction_ms = assembly_start.elapsed().as_millis() as u64;
         #[cfg(test)]
         let compaction_token_input = serde_json::to_value(&tool_surface.tools).unwrap();
+        #[cfg(test)]
         let compaction_tools = tool_surface.tools.clone();
         #[cfg(test)]
         binding_tests::record_inputs(binding_tests::GeneratorInputs {
             site: "full",
-            history: simplified_messages.clone(),
+            history: pin.items.clone(),
             tools: compaction_tools.clone(),
             hosted: tool_surface.hosted_tools.clone(),
             token_kind: "specs",
@@ -2005,333 +1232,51 @@ impl SessionActor {
                 .wall_clock_budget_secs,
             tool_choice: self.compaction.tool_choice,
         });
-        if lossy_input {
-            simplified_messages = xai_chat_state::compaction_utils::fit_conversation_to_budget(
-                simplified_messages,
-                lossy_input_budget(context_window, compaction_tool_tokens),
-            );
-        }
-        tracing::info!(
-            num_tools = compaction_tools.len(),
-            tool_tokens = compaction_tool_tokens,
-            "Running compact with model '{}' (user model: '{}')",
-            &sampling_config.model,
-            &sampling_config.model
-        );
-        let mut last_error: Option<acp::Error> = None;
-        let mut last_failure_outcome = CompactionOutcome::Failed;
-        let mut last_failure_reason: Option<SuppressReason> = None;
-        let mut input_stage = if verbatim_input_enabled {
-            let (turns, stage) = start_verbatim_compact_turns(
-                simplified_messages,
-                compaction_tool_tokens,
-                context_window,
-            );
-            simplified_messages = turns;
-            stage
-        } else {
-            CompactInputStage::Lossy
-        };
+
         let use_short_prompt = false;
-        let started_at = chrono::Utc::now().to_rfc3339();
-        let estimated_input_tokens =
-            xai_chat_state::estimate_conversation_tokens(&simplified_messages);
-        let auto_trigger = matches!(trigger, xai_grok_telemetry::events::CompactionTrigger::Auto);
-        // A lower output cap cannot carry the remote-v2 trigger; retain the local engine's budget.
-        let remote_v2_selected = self.agent.borrow().compaction_policy().remote_compaction_v2
-            && sampling_config.api_backend == ApiBackend::Responses
-            && self.codex_model_family(&sampling_config.model)
-                == Some(xai_grok_sampling_types::ModelFamily::Codex);
-        let remote_v2_cap_supported = sampling_config
-            .max_completion_tokens
-            .is_none_or(|cap| cap >= 20_000);
-        if remote_v2_selected && remote_v2_cap_supported {
-            return Box::pin(self.run_codex_remote_compact(
-                &codex_provider_conversation,
-                head,
-                snapshot,
-                &window,
-                &mut binding,
-                sampling_client,
-                sampling_config.uses_session_token,
-                user_context.as_deref(),
-                auto_trigger,
-                estimated_input_tokens,
-                context_window,
-                tool_surface,
-                compaction_tool_tokens,
-                &segment_messages,
-                tokens_before,
-                auto_continue,
-                compact_source,
-                cancel,
-                compaction,
-                pre_compaction_ms,
-            ))
-            .await;
-        }
-        if remote_v2_selected {
-            tracing::warn!(
-                model = %sampling_config.model,
-                max_output_tokens = ?sampling_config.max_completion_tokens,
-                minimum_remote_output_tokens = 20_000,
-                "remote-v2 output cap is below the trigger minimum; using local compaction within the captured budget"
-            );
-        }
-        let wall_clock_budget_secs = self
-            .agent
-            .borrow()
-            .compaction_policy()
-            .wall_clock_budget_secs;
-        let sampler = crate::session::helpers::full_replace_compaction::ShellCompactionSampler::new(
-            use_short_prompt,
-            user_context.clone(),
-            tool_surface.clone(),
-            compaction_tool_tokens,
-            sampling_client,
-            self.session_info.id.clone(),
-            binding.config.clone(),
-            self.inference_idle_timeout,
-            wall_clock_budget_secs,
-            self.compaction.tool_choice,
-            cancel.clone(),
-        );
-        let observer =
-            crate::session::helpers::full_replace_compaction::ShellFullReplaceObserver::new(
-                trigger,
-                context_window,
-                compaction.compaction_id.clone(),
-                self.session_info.id.0.to_string(),
-                estimated_input_tokens,
-                retry_delay_secs,
-            );
-        let fr_config = xai_grok_compaction::FullReplaceConfig {
-            max_attempts: max_retries,
-            retry_delay_secs,
-            sampling_timeout_secs: 0,
+        let mut passes = passes::Passes {
+            actor: self,
+            pin: &pin,
+            client: pin.guard_client(self.chat_state_handle.clone(), sampling_client),
+            tools: tool_surface,
+            tool_tokens: compaction_tool_tokens,
+            prompt: build_compaction_prompt(user_context.as_deref(), use_short_prompt),
+            attempts: 0,
+            overflows: 0,
+            lossy: lossy_input,
         };
-        let mut request_turns = simplified_messages.clone();
-        let mut input_overflow_rejections: u32 = 0;
-        let two_pass_output = self
-            .try_two_pass_pass2_apply(
-                user_context.as_deref(),
-                summary_strips_reasoning,
-                &codex_provider_conversation,
-                head,
-                &binding.config.model,
-                &sampler,
-            )
-            .await
-            .map_err(CompactFailure::into_acp_error)?;
-        let two_pass_used = two_pass_output.is_some();
-        let mut compact_summary: Option<String> =
-            two_pass_output.as_ref().map(|o| o.content.clone());
-        while compact_summary.is_none() {
-            match xai_grok_compaction::sample_full_replace_summary(
-                &sampler,
-                &request_turns,
-                user_context.as_deref(),
-                &fr_config,
-                &observer,
-            )
-            .await
-            {
-                Ok(summary) => {
-                    compact_summary = Some(summary.summary);
-                    break;
+        let summary = match Box::pin(passes.summarize()).await {
+            Ok(summary) => summary,
+            Err(error) => {
+                if cancel.is_cancelled() || matches!(error, CompactFailure::Cancelled) {
+                    return self.emit_compact_cancelled(auto_trigger).await;
                 }
-                Err(xai_grok_compaction::FullReplaceError::NothingToCompact) => {
-                    last_error = Some(
-                        acp::Error::internal_error()
-                            .data(format!("{COMPACT_FAILED_PREFIX}nothing to compact")),
-                    );
-                    break;
-                }
-                Err(xai_grok_compaction::FullReplaceError::EmptyResponse) => {
-                    last_failure_outcome = if observer.degenerate_seen() {
-                        CompactionOutcome::Degenerate
-                    } else {
-                        CompactionOutcome::Transient
-                    };
-                    last_error = Some(acp::Error::internal_error().data(
-                        observer.last_error_message().unwrap_or_else(|| {
-                            format!("{COMPACT_FAILED_PREFIX}model returned empty response")
-                        }),
-                    ));
-                    break;
-                }
-                Err(xai_grok_compaction::FullReplaceError::Sampler {
-                    message,
-                    deterministic,
-                    context_overflow,
-                    model_bound,
-                }) => {
-                    if cancel.is_cancelled()
-                        || message.contains(
-                            crate::session::helpers::session_compact::COMPACT_CANCELLED_MSG,
-                        )
-                    {
-                        return self.emit_compact_cancelled(auto_trigger).await;
-                    }
-                    if sampler.refused() {
-                        return Err(CompactFailure::refusal_error());
-                    }
-                    if context_overflow {
-                        let next_stage = match input_stage {
-                            CompactInputStage::Verbatim => Some(CompactInputStage::VerbatimFitted),
-                            CompactInputStage::VerbatimFitted => Some(CompactInputStage::Lossy),
-                            CompactInputStage::Lossy => None,
-                        };
-                        if let Some(stage) = next_stage {
-                            input_overflow_rejections += 1;
-                            xai_grok_telemetry::session_ctx::log_event(
-                                xai_grok_telemetry::events::CompactionRetryDegraded {
-                                    trigger,
-                                    reason: "input_overflow",
-                                    from_stage: Some(input_stage.into()),
-                                    to_stage: Some(stage.into()),
-                                    summary_chars: None,
-                                    attempt: observer.attempt_count(),
-                                    context_window,
-                                    compaction_id: compaction.compaction_id.clone(),
-                                },
-                            );
-                            tracing::warn!(
-                                session_id = %self.session_info.id.0,
-                                ?stage,
-                                error = %message,
-                                "Compaction input overflowed deterministically; stepping down the input ladder to avoid an incompactable state"
-                            );
-                            let conv = codex_provider_conversation.clone();
-                            request_turns = match stage {
-                                CompactInputStage::VerbatimFitted => {
-                                    let verbatim = xai_chat_state::compaction_utils::prepare_conversation_for_verbatim_summarization(
-                                        conv,
-                                        summary_strips_reasoning,
-                                    );
-                                    let pruned = apply_turn_image_budget_and_prune(
-                                            &self.chat_state_handle,
-                                            &binding.config,
-                                            verbatim,
-                                        )
-                                        .await;
-                                    xai_chat_state::compaction_utils::fit_conversation_to_budget(
-                                        pruned,
-                                        fitted_input_budget(context_window, compaction_tool_tokens),
-                                    )
-                                }
-                                CompactInputStage::Lossy => {
-                                    xai_chat_state::compaction_utils::fit_conversation_to_budget(
-                                        xai_chat_state::compaction_utils::prepare_conversation_for_summarization(
-                                            conv,
-                                        ),
-                                        lossy_input_budget(context_window, compaction_tool_tokens),
-                                    )
-                                }
-                                CompactInputStage::Verbatim => {
-                                    unreachable!("ladder only steps forward")
-                                }
-                            };
-                            input_stage = stage;
-                            continue;
-                        }
-                        last_failure_outcome = CompactionOutcome::Deterministic;
-                        last_failure_reason = Some(SuppressReason::Size);
-                        if auto_trigger {
-                            self.suppress_auto_compaction(
-                                SuppressReason::Size,
-                                &message,
-                                estimated_input_tokens,
-                                context_window,
-                            )
-                            .await;
-                        }
-                        last_error = Some(acp::Error::internal_error().data(message));
-                        break;
-                    }
-                    if deterministic || model_bound {
-                        last_failure_outcome = CompactionOutcome::Deterministic;
-                        let reason = Self::classify_suppress_reason(&message);
-                        last_failure_reason = Some(reason);
-                        if auto_trigger {
-                            self.suppress_auto_compaction(
-                                reason,
-                                &message,
-                                estimated_input_tokens,
-                                context_window,
-                            )
-                            .await;
-                        }
-                        last_error = Some(acp::Error::internal_error().data(message));
-                        break;
-                    }
-                    last_failure_outcome = CompactionOutcome::Transient;
-                    last_error = Some(acp::Error::internal_error().data(message));
-                    break;
-                }
-            }
-        }
-        let telemetry = observer.into_telemetry();
-        if two_pass_output.is_none()
-            && let Some(request_chat_history) = sampler.take_last_attempted_items()
-        {
-            self.persist_compaction_request_artifact(
-                request_chat_history,
-                compaction_tools,
-                use_short_prompt,
-                &sampling_config.model,
-                trigger,
-                compact_summary
-                    .as_deref()
-                    .or(telemetry.last_rejected_summary.as_deref()),
-                last_error.as_ref(),
-                telemetry.attempts,
-                telemetry.attempt_details,
-                started_at,
-            );
-        }
-        let compact_output = match compact_summary {
-            Some(_) => match two_pass_output {
-                Some(tp) => tp,
-                None => sampler
-                    .take_last_success()
-                    .expect("a successful full-replace sample stashes its CompactOutput"),
-            },
-            None => {
-                let span = tracing::Span::current();
-                span.record("compaction_attempts", telemetry.attempts as i64);
-                span.record(
-                    "compaction_degenerate_rejections",
-                    telemetry.degenerate_rejections as i64,
+                pin.check(self).await?;
+                let suppress = matches!(
+                    error,
+                    CompactFailure::Deterministic(_)
+                        | CompactFailure::ModelBound(_)
+                        | CompactFailure::Overflow(_)
                 );
-                span.record(
-                    "compaction_input_overflow_rejections",
-                    input_overflow_rejections as i64,
-                );
-                span.record(
-                    "compaction_deterministic_rejections",
-                    telemetry.deterministic_rejections as i64,
-                );
-                span.record(
-                    "compaction_transient_rejections",
-                    telemetry.transient_rejections as i64,
-                );
-                span.record("compaction_outcome", last_failure_outcome.as_ref());
-                if let Some(reason) = last_failure_reason {
-                    span.record("compaction_failure_reason", reason.as_ref());
+                let err = error.into_acp_error();
+                if auto_trigger && suppress {
+                    let detail = crate::sampling::error::acp_error_message(&err);
+                    self.suppress_auto_compaction(
+                        Self::classify_suppress_reason(&detail),
+                        &detail,
+                        tokens_before,
+                        context_window,
+                    )
+                    .await;
                 }
-                return Err(last_error.unwrap_or_else(|| {
-                    acp::Error::internal_error().data("compaction failed: unknown error")
-                }));
+                return Err(err);
             }
         };
+        let two_pass_used = summary.recent.is_some();
+        let compact_output = summary.output;
         let generate_session_compact = compact_output.content.clone();
         let user_message_prefix = self.build_user_message_prefix().await;
-        // One source: the state context (last user query, agent-message anchor) comes from the
-        // read the summary comes from. A second read would include the window, which the replace
-        // carries raw, so a prompt or agent message that landed meanwhile would be in the image
-        // twice.
-        let conversation = &codex_provider_conversation;
+        let conversation = codex_provider_conversation;
         let (discovered_agents_md, all_skills_for_compaction, _edited_paths, mut state_context) =
             if use_short_prompt {
                 let empty_edited: std::collections::BTreeSet<String> = Default::default();
@@ -2734,22 +1679,6 @@ impl SessionActor {
         } else {
             system_reminder
         };
-        if let Some(ref recovery_backend) = memory_backend_impl {
-            let n = recovery_backend
-                .search_counter
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if n > 0 {
-                self.memory
-                    .compaction_recovery_count
-                    .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-                tracing::debug!(
-                    target: xai_grok_telemetry::memory_log::TARGET,
-                    count = n,
-                    "MEMORY_COMPACTION_RECOVERY: {} search(es) performed",
-                    n,
-                );
-            }
-        }
         let agents_md_reminder = self.agent.borrow().agents_md_user_reminder();
         let compaction_context = state_context.for_compaction();
         let compaction_state_context: &CompactionStateContext = &compaction_context;
@@ -2764,10 +1693,6 @@ impl SessionActor {
             "compaction: last-turn image context"
         );
         let transcript_hint = self.transcript_hint().await;
-        let summary_count = self
-            .compaction
-            .count
-            .load(std::sync::atomic::Ordering::Relaxed);
         let apply_start = std::time::Instant::now();
         let raw_compacted = build_compacted_history(CompactedHistoryInput {
             system_message: system_message.clone(),
@@ -2815,6 +1740,34 @@ impl SessionActor {
                 summary_count,
             })
         };
+
+        let native = summary.native.is_some();
+        let canonical = if native {
+            format!("Summary:\n{}", compact_output.content)
+        } else {
+            generate_session_compact.clone()
+        };
+        if let Some(row) = summary.native {
+            let system_len = pin
+                .items
+                .iter()
+                .take_while(|item| matches!(item, ConversationItem::System(_)))
+                .count();
+            let (system, rest) = pin.items.split_at(system_len);
+            let mut replacement =
+                xai_chat_state::compaction_utils::build_codex_remote_compaction_v2_history(
+                    rest, row,
+                );
+            xai_grok_sampling_types::HistoryProjector::seal_remote_branch(
+                &mut replacement,
+                pin.branch.ids.clone(),
+                pin.branch.pairs.clone(),
+                canonical.clone(),
+            )
+            .map_err(|_| Self::unacked_compaction_error())?;
+            compacted_history = system.to_vec();
+            compacted_history.extend(replacement);
+        }
         // kp-disc (formal hybrid): never drop live pending Discovery groups
         // (AwaitResults / ContinueOriginal) during compaction.
         self.retain_live_pending_discovery_items(&mut compacted_history, history_len)
@@ -2824,33 +1777,15 @@ impl SessionActor {
         // replace — an over-cap install bricks every subsequent turn with
         // a local pre-HTTP rejection. Fail loud; nothing is persisted,
         // nothing replaced.
-        if let Err(e) = Self::check_compacted_prefix(&compacted_history, &binding.config) {
+        if let Err(e) = self.check_compacted_prefix(
+            &compacted_history,
+            &binding.config,
+            &passes.tools,
+            Some(&passes.client),
+        ) {
             return Err(self.reject_over_cap_install(&e, auto_trigger).await);
         }
         let post_compaction_ms = apply_start.elapsed().as_millis() as u64;
-        let prompt_index_at_compaction = self.chat_state_handle.get_prompt_index().await;
-        let original_user_info = self
-            .chat_state_handle
-            .get_conversation_item_at(1)
-            .await
-            .and_then(|item| match item {
-                ConversationItem::User(parts) => {
-                    parts.content.into_iter().next().and_then(|p| match p {
-                        xai_grok_sampling_types::ContentPart::Text { text } => {
-                            Some(text.as_ref().to_owned())
-                        }
-                        _ => None,
-                    })
-                }
-                // Same arm as the one in `install_codex_remote_compacted_history`: index 1
-                // is the `User(user_info)` row and a discovery row is never that (WAJ21R2-13).
-                ConversationItem::Discovery { .. }
-                | ConversationItem::System(_)
-                | ConversationItem::Assistant(_)
-                | ConversationItem::ToolResult(_)
-                | ConversationItem::BackendToolCall(_)
-                | ConversationItem::Reasoning(_) => None,
-            });
         if cancel.is_cancelled() {
             return self.emit_compact_cancelled(auto_trigger).await;
         }
@@ -2867,7 +1802,7 @@ impl SessionActor {
             (compacted_history, false)
         } else {
             self.resolve_forked_compacted_history(
-                &codex_provider_conversation,
+                codex_provider_conversation,
                 compacted_history,
                 prefix_len,
                 tokens_before,
@@ -2877,43 +1812,74 @@ impl SessionActor {
         if self.memory.mode() == Some(crate::config::MemoryMode::V2) {
             if self.memory.can_expose_v2() {
                 crate::session::helpers::memory_context::preserve_compacted_memory(
-                    &codex_provider_conversation,
+                    codex_provider_conversation,
                     &mut compacted_history,
                 );
             } else {
                 xai_chat_state::conversation_util::remove_memory_context(&mut compacted_history);
             }
         }
-        xai_chat_state::CompactionSnapshot::append_window(&mut compacted_history, &window);
-        // A retained fork prefix or an accepted interjection can change the final projection.
-        if let Err(e) = Self::check_compacted_prefix(&compacted_history, &binding.config) {
+        if let Err(e) = self.check_compacted_prefix(
+            &compacted_history,
+            &binding.config,
+            &passes.tools,
+            Some(&passes.client),
+        ) {
             return Err(self.reject_over_cap_install(&e, auto_trigger).await);
         }
-        match self
-            .chat_state_handle
-            .install_compaction_at(compacted_history.clone(), snapshot, head, cancel.clone())
-            .await
-        {
-            xai_chat_state::CompactionInstall::Installed => {}
-            _ if cancel.is_cancelled() => return self.emit_compact_cancelled(auto_trigger).await,
-            xai_chat_state::CompactionInstall::PrefixChanged => {
-                return Err(Self::prefix_changed_compaction_error());
+
+        pin.install(
+            self,
+            compacted_history,
+            summary.source,
+            canonical,
+            summary.recent,
+            native,
+        )
+        .await?;
+        self.compaction
+            .count
+            .fetch_max(summary_count, std::sync::atomic::Ordering::Relaxed);
+        if let Some(snapshot) = flush_snapshot {
+            self.flush_after_receipt(
+                snapshot,
+                summary_count,
+                if auto_trigger {
+                    "pre_compact_on_error"
+                } else {
+                    "pre_compaction"
+                },
+            );
+        }
+        if let Some(ref recovery_backend) = memory_backend_impl {
+            let n = recovery_backend
+                .search_counter
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if n > 0 {
+                self.memory
+                    .compaction_recovery_count
+                    .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                tracing::debug!(
+                    target: xai_grok_telemetry::memory_log::TARGET,
+                    count = n,
+                    "MEMORY_COMPACTION_RECOVERY: {} search(es) performed",
+                    n,
+                );
             }
-            xai_chat_state::CompactionInstall::OwnerChanged
-            | xai_chat_state::CompactionInstall::NotAcked => {
-                return Err(Self::unacked_compaction_error());
-            }
+        }
+        self.signals_handle().record_compaction(tokens_before);
+        if let Some(usage) = summary.usage {
+            self.chat_state_handle.record_model_call_usage(
+                Some(model_id.clone()),
+                usage.clone(),
+                compact_output.model_wait_ms(),
+                None,
+            );
+            self.signals_handle()
+                .record_token_usage(usage.completion_tokens, usage.reasoning_tokens);
         }
         let segments_queued = u32::from(
             self.persist_compaction_segment(&segment_messages, &generate_session_compact),
-        );
-        self.chat_state_handle
-            .record_compaction_at(prompt_index_at_compaction);
-        self.persist_compaction_checkpoint(
-            &compacted_history,
-            prompt_index_at_compaction,
-            auto_continue,
-            original_user_info,
         );
         if release_prefix {
             self.compaction
@@ -3002,22 +1968,11 @@ impl SessionActor {
                 "compaction_summary_chars",
                 compact_output.content.chars().count() as i64,
             );
-            span.record("compaction_attempts", telemetry.attempts as i64);
-            span.record(
-                "compaction_degenerate_rejections",
-                telemetry.degenerate_rejections as i64,
-            );
+
+            span.record("compaction_attempts", passes.attempts as i64);
             span.record(
                 "compaction_input_overflow_rejections",
-                input_overflow_rejections as i64,
-            );
-            span.record(
-                "compaction_deterministic_rejections",
-                telemetry.deterministic_rejections as i64,
-            );
-            span.record(
-                "compaction_transient_rejections",
-                telemetry.transient_rejections as i64,
+                passes.overflows as i64,
             );
             let stop_reason = compact_output.stop_reason.as_deref().unwrap_or("stop");
             span.record("compaction_stop_reason", stop_reason);
@@ -3043,8 +1998,8 @@ impl SessionActor {
                 tokens_after,
                 two_pass_used,
                 segments_queued,
-                degenerate_retries: telemetry.degenerate_rejections,
-                input_overflow_retries: input_overflow_rejections,
+                degenerate_retries: 0,
+                input_overflow_retries: passes.overflows,
             },
             xai_grok_telemetry::events::CompactionTiming {
                 model_wait_ms: compact_output.model_wait_ms(),
@@ -3265,13 +2220,16 @@ impl SessionActor {
             error = tracing::field::Empty,
         )
     )]
-    pub(crate) async fn run_compact_only(
+    async fn run_auto_pinned(
         self: &Arc<Self>,
         trigger_info: AutoCompactTriggerInfo,
         lossy_input: bool,
+
+        pin: Option<CompactionPin>,
     ) -> Result<(), acp::Error> {
         use crate::extensions::notification::SessionUpdate as XaiSessionUpdate;
-        let (_cancel, _cancel_scope) = self.compaction.cancel.enter();
+
+        let ticket = self.compaction.cancel.ticket();
         let _compaction_phase = self.turn_phases.begin_compaction();
         self.record_compaction_variant();
         let tokens_before = self.chat_state_handle.get_total_tokens().await;
@@ -3280,8 +2238,6 @@ impl SessionActor {
             tokens_before: trigger_info.tokens_used,
             percentage: trigger_info.percentage,
         });
-        self.signals_handle()
-            .record_compaction(trigger_info.tokens_used);
         let reason = if trigger_info.reason_override == Some(MODEL_FAMILY_SWITCH_COMPACT_BANNER) {
             MODEL_FAMILY_SWITCH_COMPACT_BANNER.to_string()
         } else {
@@ -3294,15 +2250,10 @@ impl SessionActor {
             reason,
         })
         .await;
-        self.maybe_pre_compaction_flush(
-            trigger_info.tokens_used,
-            trigger_info.context_window,
-            "pre_compact_on_error",
-        )
-        .await;
         let compact_start = std::time::Instant::now();
         let result = self
-            .run_compact_inner_retrying(
+            .run_compact_inner(
+                pin,
                 xai_grok_telemetry::events::CompactionTrigger::Auto,
                 lossy_input,
             )
@@ -3328,7 +2279,7 @@ impl SessionActor {
                 let span = tracing::Span::current();
                 span.record("success", false);
                 span.record("error", e.to_string().as_str());
-                let cancelled = self.compaction.cancel.is_cancelled()
+                let cancelled = !ticket.is_current()
                     || matches!(
                         crate::session::helpers::session_compact::compact_error_kind(&e),
                         Some(crate::session::helpers::session_compact::CompactErrorKind::Cancelled)
@@ -3348,114 +2299,6 @@ impl SessionActor {
             }
         }
     }
-    /// `created_at` is taken from the caller-supplied `started_at` (captured before the retry loop) rather than `Utc::now()` here.
-    /// Transient retries then don't skew the timestamp away from when the call actually started.
-    /// Best-effort: send-failures are logged at `warn` and never shown to the user, because the artifact is purely for offline analysis.
-    #[allow(clippy::too_many_arguments)]
-    fn persist_compaction_request_artifact(
-        &self,
-        chat_history: Vec<ConversationItem>,
-        tools: Vec<xai_grok_sampling_types::ToolSpec>,
-        use_short_prompt: bool,
-        model: &str,
-        trigger: xai_grok_telemetry::events::CompactionTrigger,
-        summary: Option<&str>,
-        error: Option<&acp::Error>,
-        attempts: u32,
-        attempt_details: Vec<CompactionAttempt>,
-        started_at: String,
-    ) {
-        use crate::extensions::notification::CompactionRequestFile;
-        let request_id = uuid::Uuid::new_v4().to_string();
-        let trigger_str = match trigger {
-            xai_grok_telemetry::events::CompactionTrigger::Manual => "manual",
-            xai_grok_telemetry::events::CompactionTrigger::Auto => "auto",
-        };
-        let prompt_variant = if use_short_prompt {
-            "short"
-        } else {
-            "detailed"
-        };
-        let error_str = error.map(|e| {
-            e.data
-                .as_ref()
-                .and_then(|d| d.as_str())
-                .unwrap_or("<no error data>")
-                .to_owned()
-        });
-        let artifact = CompactionRequestFile {
-            schema_version: 2,
-            request_id,
-            created_at: started_at,
-            trigger: trigger_str.to_owned(),
-            prompt_variant: prompt_variant.to_owned(),
-            model: model.to_owned(),
-            chat_history,
-            tools,
-            summary: summary.map(str::to_owned),
-            error: error_str,
-            attempts,
-            attempt_details,
-        };
-        if self
-            .notifications
-            .persistence_tx
-            .send(PersistenceMsg::CompactionRequest(artifact))
-            .is_err()
-        {
-            tracing::warn!(
-                session_id = %self.session_info.id.0,
-                "Failed to send compaction request artifact to persistence channel"
-            );
-        }
-    }
-    /// Persist a compaction checkpoint.
-    /// Writes the compacted history to a separate file and records a `CompactionCheckpoint` marker in `updates.jsonl`.
-    /// `auto_continue` should be `Some` when this compaction was triggered by auto-compact and an auto-continue prompt will follow.
-    fn persist_compaction_checkpoint(
-        &self,
-        compacted_history: &[ConversationItem],
-        prompt_index_at_compaction: usize,
-        auto_continue: Option<crate::extensions::notification::AutoContinueInfo>,
-        original_user_info: Option<String>,
-    ) {
-        use crate::extensions::notification::{
-            CompactionCheckpointFile, CompactionCheckpointInfo, SessionUpdate as XaiSessionUpdate,
-        };
-        let checkpoint_id = uuid::Uuid::new_v4().to_string();
-        let checkpoint_file = format!("compaction_checkpoints/{checkpoint_id}.json");
-        let created_at = chrono::Utc::now().to_rfc3339();
-        let file_data = CompactionCheckpointFile {
-            checkpoint_id: checkpoint_id.clone(),
-            prompt_index_at_compaction,
-            compacted_history: compacted_history.to_vec(),
-            schema_version: 1,
-            created_at: created_at.clone(),
-            original_user_info,
-            reread_file_paths: vec![],
-        };
-        if self
-            .notifications
-            .persistence_tx
-            .send(PersistenceMsg::CompactionCheckpoint(file_data))
-            .is_err()
-        {
-            tracing::warn!("Failed to send compaction checkpoint file to persistence channel");
-        }
-        let info = CompactionCheckpointInfo {
-            checkpoint_id,
-            prompt_index_at_compaction,
-            checkpoint_file,
-            auto_continue,
-            schema_version: 1,
-            created_at,
-        };
-        self.persist_xai_update_only(XaiSessionUpdate::CompactionCheckpoint(Box::new(info)));
-        tracing::info!(
-            prompt_index_at_compaction,
-            "Persisted compaction checkpoint"
-        );
-    }
 }
 #[cfg(test)]
 #[path = "compaction_inline_auto_compact_flow_tests.rs"]
@@ -3467,8 +2310,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Each v2 send, including the post-strip retry. `record_remote_request` stays
-/// the single pre-loop slot the binding tests assert.
+/// Capture the one remote attempt before final wire projection.
 #[cfg(test)]
 fn record_remote_v2_attempt(request: &xai_grok_sampling_types::ConversationRequest) {
     REMOTE_V2_ATTEMPTS.with(|slot| slot.borrow_mut().push(request.clone()));
@@ -3782,6 +2624,19 @@ mod binding_tests {
             alpha_test_key: Some("u7-a-alpha".into()),
             client_version: Some("u7-a-version".into()),
         };
+        if case.expected_engine == ExpectedEngine::Remote {
+            let mut info = crate::agent::config::ModelInfo::fallback(&a.config.model);
+            info.api_backend = ApiBackend::Responses;
+            info.model_family = Some("codex".into());
+            info.wire_capabilities = Some(xai_grok_sampling_types::WireCapabilities {
+                supports_remote_compaction: true,
+                ..Default::default()
+            });
+            a.credentials.route = Some(info.bind(
+                &a.config.base_url,
+                xai_grok_shell_base::provider::AuthMethod::ApiKey,
+            ));
+        }
         let mut b = a.clone();
         b.config.model = "u7-installed-b".into();
         b.config.base_url = server_b.url();
@@ -3984,10 +2839,7 @@ mod binding_tests {
         let expected_history = if two_pass {
             two_pass_history(&fixture.history)
         } else {
-            prepare_conversation_for_verbatim_summarization(
-                fixture.history.clone(),
-                case.backend == ApiBackend::Messages,
-            )
+            fixture.history.clone()
         };
         assert_eq!(
             serde_json::to_value(&inputs.history).unwrap(),
@@ -4060,9 +2912,9 @@ mod binding_tests {
 
     async fn run_sender(fixture: &Fixture, case: &Case, two_pass: bool) -> bool {
         if case.expected_engine == ExpectedEngine::Remote {
-            for server in [&fixture.server_a, &fixture.server_b] {
-                server.enqueue_response("/v1/responses", ScriptedResponse::json(400, serde_json::json!({"error": {"type": "invalid_request_error", "message": "u7 terminal fixture rejection"}})));
-            }
+            fixture
+                .server_a
+                .enqueue_response("/v1/responses/compact", compact_success());
         }
         if two_pass {
             fixture
@@ -4074,11 +2926,10 @@ mod binding_tests {
             let result = fixture.actor.run_compact().await;
             assert!(
                 result.is_ok()
-                    || case.expected_engine == ExpectedEngine::Remote
                     || result
                         .as_ref()
                         .is_err_and(|e| crate::sampling::error::error_code_from_data(e)
-                            == Some("compaction_not_committed")),
+                            == Some(PREFIX_CHANGED_CODE)),
                 "local compaction unexpectedly failed: {result:?}"
             );
             result.is_ok()
@@ -4110,8 +2961,16 @@ mod binding_tests {
                 interleave.then(|| fixture.b.clone()),
                 fixture.refresh_count.clone(),
             );
+            let before = fixture.server_a.requests().len();
             let succeeded = run_sender(&fixture, &case, two_pass).await;
             let trace = guard.take();
+            if interleave && !two_pass {
+                assert!(!succeeded);
+                assert!(trace.inputs.is_none());
+                assert_eq!(fixture.server_a.requests().len(), before);
+                assert!(fixture.server_b.requests().is_empty());
+                continue;
+            }
             assert_eq!(
                 trace.remote_request.is_some(),
                 case.expected_engine == ExpectedEngine::Remote,
@@ -4125,14 +2984,21 @@ mod binding_tests {
             let requests = fixture.server_a.requests();
             assert_eq!(
                 requests.len(),
-                if interleave { 2 } else { 1 },
-                "one actual send per compaction invocation"
+                before
+                    + if two_pass || case.expected_engine == ExpectedEngine::Remote {
+                        1
+                    } else {
+                        3
+                    },
+                "one eligible warm attempt or three cold passes"
             );
             let request = requests.last().unwrap();
             assert_eq!(
                 request.path,
                 if case.backend == ApiBackend::Messages {
                     "/v1/messages"
+                } else if case.expected_engine == ExpectedEngine::Remote {
+                    "/v1/responses/compact"
                 } else {
                     "/v1/responses"
                 }
@@ -4147,7 +3013,7 @@ mod binding_tests {
             assert_eq!(body["model"], fixture.a.config.model);
             assert_eq!(
                 succeeded,
-                case.expected_engine == ExpectedEngine::Local && (two_pass || !interleave),
+                two_pass || !interleave,
                 "only the captured binding may install the sampled summary"
             );
             assert_inputs(
@@ -4327,19 +3193,6 @@ mod binding_tests {
         });
     }
 
-    fn take_refreshes() -> Vec<(&'static str, String, String)> {
-        TRACE.with(|trace| std::mem::take(&mut trace.borrow_mut().as_mut().unwrap().refreshes))
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum RemoteRetryCase {
-        TerminalFailure,
-        TransientThenAuthFailure,
-        FinalAttemptAuthFailure,
-        Cancelled,
-        RotatedBearer,
-    }
-
     fn retry_error(status: u16) -> ScriptedResponse {
         let mut response = ScriptedResponse::json(
             status,
@@ -4352,24 +3205,16 @@ mod binding_tests {
     }
 
     fn compact_success() -> ScriptedResponse {
-        use xai_grok_test_support::SseEvent;
-        ScriptedResponse::sse(vec![
-            SseEvent::with_event(
-                "response.output_item.done",
-                serde_json::json!({
-                    "type": "response.output_item.done", "output_index": 0,
-                    "item": {"type": "compaction", "encrypted_content": "u8-opaque-summary"}
-                })
-                .to_string(),
-            ),
-            SseEvent::with_event(
-                "response.completed",
-                serde_json::json!({
-                    "type": "response.completed", "response": {"id": "u8-compact-response"}
-                })
-                .to_string(),
-            ),
-        ])
+        ScriptedResponse::json(
+            200,
+            serde_json::json!({
+                "id":"complete", "object":"response.compaction",
+                "output":[
+                  {"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Keep the completed work and all constraints. ".repeat(20)}]},
+                  {"type":"compaction","encrypted_content":"opaque"}
+                ]
+            }),
+        )
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4378,38 +3223,66 @@ mod binding_tests {
         if isolated(NAME) {
             return;
         }
-        tokio::task::LocalSet::new().run_until(async {
-            for remote in [false, true] {
-                let mut fixture = fixture(&Case {
-                    backend: ApiBackend::Responses,
-                    admitted: true,
-                    session_token: false,
-                    remote,
-                    family: remote.then_some("codex"),
-                    expected_engine: if remote { ExpectedEngine::Remote } else { ExpectedEngine::Local },
-                }).await;
-                let events = ["response.output_text.delta", "response.refusal.delta"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(sequence, name)| {
-                        xai_grok_test_support::SseEvent::with_event(name, serde_json::json!({
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for remote in [false, true] {
+                    let mut fixture = fixture(&Case {
+                        backend: ApiBackend::Responses,
+                        admitted: true,
+                        session_token: false,
+                        remote,
+                        family: remote.then_some("codex"),
+                        expected_engine: if remote {
+                            ExpectedEngine::Remote
+                        } else {
+                            ExpectedEngine::Local
+                        },
+                    })
+                    .await;
+                    let events = ["response.output_text.delta", "response.refusal.delta"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(sequence, name)| {
+                            xai_grok_test_support::SseEvent::with_event(name, serde_json::json!({
                             "type": name, "output_index": 0, "content_index": 0,
                             "item_id": "msg", "sequence_number": sequence,
                             "delta": if sequence == 0 { "partial summary" } else { "declined" }
                         }).to_string())
-                    }).collect();
-                fixture.server_a.enqueue_response("/v1/responses", ScriptedResponse::sse(events));
-                let error = fixture.actor.run_compact().await.unwrap_err();
-                assert_eq!(crate::sampling::error::error_code_from_data(&error), Some("compact_refused"));
-                assert_eq!(fixture.server_a.requests().len(), 1);
-                assert!(fixture.server_b.requests().is_empty());
-                let actual = fixture.actor.chat_state_handle.get_conversation().await;
-                assert_eq!(serde_json::to_value(actual).unwrap(), serde_json::to_value(&fixture.history).unwrap());
-                assert!(!std::iter::from_fn(|| fixture._persistence.try_recv().ok()).any(|msg| matches!(
-                    msg, PersistenceMsg::CompactionCheckpoint(_) | PersistenceMsg::CompactionSegment(_)
-                )));
-            }
-        }).await;
+                        })
+                        .collect();
+                    if remote {
+                        fixture.server_a.enqueue_response("/v1/responses/compact", ScriptedResponse::json(200, serde_json::json!({
+                            "id":"policy", "status":"completed", "output":[{"type":"message", "role":"assistant", "content":[
+                                {"type":"output_text","text":"partial"}, {"type":"refusal","refusal":"declined"}
+                            ]}]
+                        })));
+                    } else {
+                        fixture.server_a.enqueue_response("/v1/responses", ScriptedResponse::sse(events));
+                    }
+                    let error = fixture.actor.run_compact().await.unwrap_err();
+                    assert_eq!(
+                        crate::sampling::error::error_code_from_data(&error),
+                        Some("compact_refused")
+                    );
+                    assert_eq!(fixture.server_a.requests().len(), 1);
+                    assert!(fixture.server_b.requests().is_empty());
+                    let actual = fixture.actor.chat_state_handle.get_conversation().await;
+                    assert_eq!(
+                        serde_json::to_value(actual).unwrap(),
+                        serde_json::to_value(&fixture.history).unwrap()
+                    );
+                    assert!(
+                        !std::iter::from_fn(|| fixture._persistence.try_recv().ok()).any(
+                            |msg| matches!(
+                                msg,
+                                PersistenceMsg::CompactionCheckpoint(_)
+                                    | PersistenceMsg::CompactionSegment(_)
+                            )
+                        )
+                    );
+                }
+            })
+            .await;
     }
 
     fn assert_refreshes(
@@ -4447,6 +3320,7 @@ mod binding_tests {
         source.config.base_url = crate::agent::config::XAI_API_BASE_URL_DEFAULT.into();
         source.credentials.auth_type = xai_chat_state::AuthType::SessionToken;
         source.credentials.api_key = None;
+        source.credentials.route = None;
         let initial = fixture
             .actor
             .assemble_sampler_config_without_refresh(&source)
@@ -4501,244 +3375,260 @@ mod binding_tests {
         assert!(fixture.server_b.requests().is_empty());
     }
 
-    async fn exercise_remote_auth_retry(session_token: bool, scenario: RemoteRetryCase) {
-        use xai_grok_test_support::{InferenceEndpoint, InferenceRequestMatcher};
-        let case = Case {
-            backend: ApiBackend::Responses,
-            admitted: true,
-            session_token,
-            remote: true,
-            family: Some("codex"),
-            expected_engine: ExpectedEngine::Remote,
-        };
-        let mut fixture = fixture(&case).await;
-        fixture.b.config.api_backend = ApiBackend::Responses;
-        let mut entry = support::entry_with_search_flag(&fixture.b.config.model, false);
-        entry.info.model_family = Some("codex".into());
-        fixture
-            .actor
-            .models_manager
-            .insert_test_entry(&fixture.b.config.model, entry);
-        let surface = legacy_surface(&fixture.actor).await;
-        let expected_config = fixture
-            .actor
-            .assemble_sampler_config_without_refresh(&fixture.a)
-            .await;
-        assert!(surface.tools.len() + surface.hosted.len() >= 2);
-        let matcher = InferenceRequestMatcher::foreground(InferenceEndpoint::Responses);
-        let last_attempt = matches!(scenario, RemoteRetryCase::FinalAttemptAuthFailure);
-        let mut first = fixture.server_a.expect_response_blocked(
-            "u8-first-remote-response",
-            matcher,
-            retry_error(if matches!(scenario, RemoteRetryCase::TerminalFailure) {
-                401
-            } else {
-                429
-            }),
-        );
-        let mut cancelled = if matches!(scenario, RemoteRetryCase::Cancelled) {
-            Some(fixture.server_a.expect_response_blocked(
-                "u8-cancel-before-install",
-                matcher,
-                compact_success(),
-            ))
-        } else {
-            let status = if last_attempt {
-                429
-            } else if matches!(scenario, RemoteRetryCase::TransientThenAuthFailure) {
-                401
-            } else {
-                400
-            };
-            fixture
-                .server_a
-                .enqueue_response("/v1/responses", retry_error(status));
-            fixture
-                .server_a
-                .enqueue_response("/v1/responses", retry_error(401));
-            None
-        };
-        fixture
-            .server_b
-            .enqueue_response("/v1/responses", retry_error(400));
-        let guard = TraceGuard::new(None, fixture.refresh_count.clone());
-        let actor = fixture.actor.clone();
-        let task = tokio::task::spawn_local(async move { actor.run_compact().await });
-        tokio::time::timeout(std::time::Duration::from_secs(10), first.wait_blocked())
-            .await
-            .expect("first remote compact response must reach its owned barrier");
-        assert_eq!(fixture.server_a.requests().len(), 1);
-        let initial_refreshes = take_refreshes();
-        assert_refreshes(
-            &initial_refreshes,
-            &["preflight"],
-            &fixture.a,
-            "U8 preserves the full sender's initial refresh sites",
-        );
-        assert_eq!(fixture.refresh_count.load(Ordering::SeqCst), 0);
-        fixture
-            .actor
-            .chat_state_handle
-            .install_transport_binding(fixture.b.clone())
-            .await
-            .unwrap();
-        if matches!(scenario, RemoteRetryCase::RotatedBearer) {
-            fixture
-                .actor
-                .auth_manager
-                .as_ref()
-                .unwrap()
-                .hot_swap(xai_grok_login::GrokAuth {
-                    key: "u8-live-rotated-bearer".into(),
-                    auth_mode: xai_grok_login::AuthMode::Oidc,
-                    refresh_token: Some("u8-refresh-token".into()),
-                    expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-                    ..xai_grok_login::GrokAuth::test_default()
-                });
-        }
-        first.release();
-        if let Some(expectation) = cancelled.as_mut() {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                expectation.wait_blocked(),
-            )
-            .await
-            .expect("retried remote compact must reach the cancellation barrier");
-            fixture.actor.compaction.cancel.request_cancel();
-            expectation.release();
-        }
-        let error = tokio::time::timeout(std::time::Duration::from_secs(10), task)
-            .await
-            .expect("bounded remote auth retry must complete")
-            .unwrap()
-            .expect_err("scripted terminal outcome");
-        first.assert_satisfied();
-        if let Some(expectation) = cancelled.as_ref() {
-            expectation.assert_satisfied();
-        }
-        let trace = guard.take();
-        assert!(
-            fixture.server_b.requests().is_empty(),
-            "U8 retry transport must never use installed B"
-        );
-        let requests = fixture.server_a.requests();
-        assert_eq!(
-            requests.len(),
-            match scenario {
-                RemoteRetryCase::TerminalFailure => 1,
-                RemoteRetryCase::FinalAttemptAuthFailure => 3,
-                _ => 2,
-            },
-            "only transient failures can retry this API-key route"
-        );
-        assert!(
-            trace.refreshes.is_empty(),
-            "an endpoint-owned key must never trigger session refresh"
-        );
-        assert_eq!(fixture.refresh_count.load(Ordering::SeqCst), 0);
-        assert_eq!(trace.captured.len(), 1);
-        assert_binding(&trace.captured[0], &fixture.a);
-        assert_binding(
-            &fixture
-                .actor
-                .chat_state_handle
-                .capture_transport_binding()
-                .await
-                .unwrap(),
-            &fixture.b,
-        );
-        let inputs = trace.inputs.as_ref().unwrap();
-        assert_eq!(
-            serde_json::to_value(&inputs.config).unwrap(),
-            serde_json::to_value(&expected_config).unwrap()
-        );
-        assert_eq!(
-            (
-                serde_json::to_value(&inputs.tools).unwrap(),
-                &inputs.hosted,
-                inputs.token_kind,
-                &inputs.token_input,
-                inputs.tool_tokens
-            ),
-            (
-                serde_json::to_value(&surface.tools).unwrap(),
-                &surface.hosted,
-                surface.token_kind,
-                &surface.token_input,
-                surface.tokens
-            ),
-            "U8 keeps the full sender's complete legacy tool and token surface",
-        );
-        assert_compact_prefix(&fixture, &surface, trace.remote_request.as_ref().unwrap());
-        for request in &requests {
-            assert_eq!(request.path, "/v1/responses");
-            assert_eq!(request.header("x-u7-row"), Some("a"));
-            assert_eq!(
-                request.authorization.as_deref(),
-                Some("Bearer u7-a-key"),
-                "the captured API key survives a session rotation and a switch"
-            );
-            let body = request.body.as_ref().unwrap();
-            assert_eq!(body["model"], fixture.a.config.model);
-            assert_eq!(body["reasoning"]["effort"], "high");
-            assert_eq!(body["store"], false);
-            assert_eq!(
-                request.body, requests[0].body,
-                "U8 retry preserves the complete initial A wire body"
-            );
-        }
-        if matches!(scenario, RemoteRetryCase::Cancelled) {
-            assert_eq!(
-                crate::session::helpers::session_compact::compact_error_kind(&error),
-                Some(crate::session::helpers::session_compact::CompactErrorKind::Cancelled)
-            );
-        } else {
-            let message = crate::sampling::error::acp_error_message(&error);
-            if !matches!(scenario, RemoteRetryCase::RotatedBearer) {
-                assert_eq!(error.code, acp::Error::auth_required().code);
-                assert_eq!(
-                    message,
-                    if session_token {
-                        crate::agent::auth_method::AUTH_ERROR_SESSION_EXPIRED
-                    } else {
-                        crate::agent::auth_method::AUTH_ERROR_API_KEY
-                    },
-                    "second or final auth failure retains its method-specific terminal outcome"
-                );
-            } else {
-                assert!(
-                    message.contains("u8 terminal fixture rejection"),
-                    "{message}"
-                );
-            }
-        }
-        assert_eq!(
-            serde_json::to_value(fixture.actor.chat_state_handle.get_conversation().await).unwrap(),
-            serde_json::to_value(&fixture.history).unwrap(),
-            "U8 failure or cancellation must not install replacement history",
-        );
-    }
-
     #[tokio::test(flavor = "current_thread")]
-    async fn remote_auth_retry_uses_bound_row_and_one_preflight() {
-        const NAME: &str = "session::acp_session::compaction::binding_tests::remote_auth_retry_uses_bound_row_and_one_preflight";
+    async fn compaction_cold_anchor_preserves_tags_and_whitespace_after_reopen() {
+        const NAME: &str = "session::acp_session::compaction::binding_tests::compaction_cold_anchor_preserves_tags_and_whitespace_after_reopen";
         if isolated(NAME) {
             return;
         }
         tokio::task::LocalSet::new()
             .run_until(async {
-                for session_token in [false, true] {
-                    for scenario in [
-                        RemoteRetryCase::TerminalFailure,
-                        RemoteRetryCase::TransientThenAuthFailure,
-                        RemoteRetryCase::FinalAttemptAuthFailure,
-                        RemoteRetryCase::Cancelled,
-                    ] {
-                        exercise_remote_auth_retry(session_token, scenario).await;
+                use xai_grok_test_support::sse;
+                let mut fixture = fixture(&Case {
+                    backend: ApiBackend::Responses,
+                    admitted: true,
+                    session_token: false,
+                    remote: false,
+                    family: None,
+                    expected_engine: ExpectedEngine::Local,
+                })
+                .await;
+                let (_root, _owner, chat, dir) =
+                    crate::session::persistence::store_actor::tests::test_store().await;
+                chat.install_transport_binding(fixture.a.clone())
+                    .await
+                    .unwrap();
+                assert!(
+                    chat.replace_conversation_guarded_acked(fixture.history)
+                        .await
+                );
+                Arc::get_mut(&mut fixture.actor).unwrap().chat_state_handle = chat;
+                let recent = "  <summary>keep this text</summary>\n\n\n  μ\t  \r\n";
+                for text in [
+                    "prior task",
+                    recent,
+                    "<analysis>discard this scratchpad</analysis><summary>older note</summary>",
+                ] {
+                    fixture.server_a.enqueue_response(
+                        "/v1/responses",
+                        ScriptedResponse::sse(sse::responses_api_script_exact(text, "u7-source-a")),
+                    );
+                }
+                fixture.actor.run_compact().await.unwrap();
+                let expected =
+                    format!("older note\n<recent-state-anchor>\n{recent}\n</recent-state-anchor>");
+                let reader = crate::session::SessionTranscriptReader::open(&dir).unwrap();
+                for rows in [
+                    fixture.actor.chat_state_handle.get_conversation().await,
+                    reader.chat_history().unwrap(),
+                ] {
+                    let texts = rows
+                        .iter()
+                        .map(ConversationItem::text_content)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert_eq!(texts.matches(&expected).count(), 1);
+                    assert!(!texts.contains("discard this scratchpad"));
+                }
+                assert_eq!(reader.updates().unwrap().len(), 1);
+                assert_eq!(fixture.server_a.requests().len(), 3);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compaction_native_and_canonical_receipts_round_trip_together() {
+        const NAME: &str = "session::acp_session::compaction::binding_tests::compaction_native_and_canonical_receipts_round_trip_together";
+        if isolated(NAME) {
+            return;
+        }
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                use xai_grok_sampling_types::HistoryProjector;
+                let mut fixture = fixture(&Case {
+                    backend: ApiBackend::Responses,
+                    admitted: true,
+                    session_token: false,
+                    remote: true,
+                    family: Some("codex"),
+                    expected_engine: ExpectedEngine::Remote,
+                })
+                .await;
+                let (_root, _owner, chat, dir) =
+                    crate::session::persistence::store_actor::tests::test_store().await;
+                chat.install_transport_binding(fixture.a.clone())
+                    .await
+                    .unwrap();
+                assert!(
+                    chat.replace_conversation_guarded_acked(fixture.history)
+                        .await
+                );
+                Arc::get_mut(&mut fixture.actor).unwrap().chat_state_handle = chat;
+                fixture
+                    .server_a
+                    .enqueue_response("/v1/responses/compact", compact_success());
+                fixture.actor.run_compact().await.unwrap();
+                assert_eq!(fixture.server_a.requests().len(), 1);
+                let reader = crate::session::SessionTranscriptReader::open(&dir).unwrap();
+                let rows = reader.chat_history().unwrap();
+                let views: Vec<_> = rows
+                    .iter()
+                    .filter(|row| HistoryProjector::compaction_native(row).is_some())
+                    .collect();
+                assert_eq!(views.len(), 1);
+                assert!(
+                    views[0]
+                        .text_content()
+                        .starts_with("Summary:\nKeep the completed work")
+                );
+                assert_eq!(reader.updates().unwrap().len(), 1);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compaction_one_warm_attempt_then_three_cold_passes() {
+        const NAME: &str = "session::acp_session::compaction::binding_tests::compaction_one_warm_attempt_then_three_cold_passes";
+        if isolated(NAME) {
+            return;
+        }
+        tokio::task::LocalSet::new().run_until(async {
+            trusted_session_preflight_keeps_captured_binding().await;
+            for response in [
+                retry_error(401), retry_error(429),
+                ScriptedResponse::json(200, serde_json::json!({"status":"incomplete","output":[]})),
+                ScriptedResponse::json(200, serde_json::json!({"id":"t","status":"completed","output":[{"type":"function_call","name":"read"}]})),
+                ScriptedResponse::json(200, serde_json::json!({"id":"t","status":"completed","output":[{"type":"compaction","encrypted_content":"opaque"}]})),
+                ScriptedResponse::text(200, "{"),
+            ] {
+                let fixture = fixture(&Case {
+                    backend:ApiBackend::Responses, admitted:true, session_token:false,
+                    remote:true, family:Some("codex"), expected_engine:ExpectedEngine::Remote
+                }).await;
+                fixture.server_a.enqueue_response("/v1/responses/compact",response);
+                let guard = TraceGuard::new(None,fixture.refresh_count.clone());
+                fixture.actor.run_compact().await.unwrap();
+                let trace = guard.take();
+                assert!(trace.remote_request.is_some());
+                assert_eq!(fixture.refresh_count.load(Ordering::SeqCst),0);
+                let requests = fixture.server_a.requests();
+                assert_eq!(requests.iter().map(|r|r.path.as_str()).collect::<Vec<_>>(),[
+                    "/v1/responses/compact","/v1/responses","/v1/responses","/v1/responses"
+                ]);
+                for (req, instruction) in requests[1..].iter().zip(["Summarize the older history", "Record recent state", "Merge the older history"]) {
+                    assert!(req.body.as_ref().unwrap().to_string().contains(instruction));
+                }
+                let installed = fixture.actor.chat_state_handle.get_conversation().await;
+                assert_eq!(installed.iter().filter(|r|r.text_content().contains("<recent-state-anchor>")).count(),1);
+                assert!(fixture.server_b.requests().is_empty());
+            }
+        }).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compaction_stop_and_head_changes_prevent_the_next_send_or_install() {
+        use xai_grok_test_support::{InferenceEndpoint, InferenceRequestMatcher, sse};
+        const NAME: &str = "session::acp_session::compaction::binding_tests::compaction_stop_and_head_changes_prevent_the_next_send_or_install";
+        if isolated(NAME) {
+            return;
+        }
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for stop in [true, false] {
+                    for (stage, instruction) in [
+                        "",
+                        "Summarize the older history",
+                        "Record recent state",
+                        "Merge the older history",
+                        "",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let fixture = fixture(&Case {
+                            backend: ApiBackend::Responses,
+                            admitted: true,
+                            session_token: false,
+                            remote: false,
+                            family: None,
+                            expected_engine: ExpectedEngine::Local,
+                        })
+                        .await;
+                        let actor = fixture.actor.clone();
+                        let change =
+                            move || async move {
+                                if stop {
+                                    actor.compaction.cancel.request_cancel();
+                                } else {
+                                    actor.chat_state_handle.push_user_message(
+                                        ConversationItem::user("accepted after pin"),
+                                    );
+                                    actor.chat_state_handle.get_conversation().await;
+                                }
+                            };
+                        let result = if instruction.is_empty() {
+                            let slot = if stage == 0 {
+                                &AFTER_HISTORY_READ
+                            } else {
+                                &AFTER_RETENTION_READ
+                            };
+                            slot.with(|s| s.replace(Some(Box::new(move || Box::pin(change())))));
+                            fixture.actor.run_compact().await
+                        } else {
+                            let response = || {
+                                ScriptedResponse::sse(sse::responses_api_script_exact(
+                                    &"preserve this history ".repeat(30),
+                                    "u7-source-a",
+                                ))
+                            };
+                            let mut foreground = fixture.server_a.expect_response_blocked(
+                                format!("turn {stage}"),
+                                InferenceRequestMatcher::foreground_containing(
+                                    InferenceEndpoint::Responses,
+                                    instruction,
+                                ),
+                                response(),
+                            );
+                            let mut auxiliary = fixture.server_a.expect_response_blocked(
+                                format!("side {stage}"),
+                                InferenceRequestMatcher::auxiliary_containing(
+                                    InferenceEndpoint::Responses,
+                                    instruction,
+                                ),
+                                response(),
+                            );
+                            let actor = fixture.actor.clone();
+                            let job =
+                                tokio::task::spawn_local(async move { actor.run_compact().await });
+                            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                                tokio::select! {
+                                    _ = foreground.wait_blocked() => {}
+                                    _ = auxiliary.wait_blocked() => {}
+                                }
+                            })
+                            .await
+                            .unwrap_or_else(|_| {
+                                panic!(
+                                    "stage {stage} was not reached after {} requests",
+                                    fixture.server_a.requests().len()
+                                )
+                            });
+                            change().await;
+                            foreground.release();
+                            auxiliary.release();
+                            job.await.unwrap()
+                        };
+                        assert!(result.is_err(), "stage {stage}");
+                        assert_eq!(fixture.server_a.requests().len(), stage.min(3));
+                        let rows = fixture.actor.chat_state_handle.get_conversation().await;
+                        assert_eq!(rows.len(), fixture.history.len() + usize::from(!stop));
+                        assert_eq!(
+                            serde_json::to_value(&rows[..fixture.history.len()]).unwrap(),
+                            serde_json::to_value(&fixture.history).unwrap()
+                        );
+                        assert!(fixture.server_b.requests().is_empty());
                     }
                 }
-                exercise_remote_auth_retry(true, RemoteRetryCase::RotatedBearer).await;
-                trusted_session_preflight_keeps_captured_binding().await;
             })
             .await;
     }
@@ -4882,8 +3772,16 @@ mod binding_tests {
                 interleave.then(|| fixture.b.clone()),
                 fixture.refresh_count.clone(),
             );
+            let before = fixture.server_a.requests().len();
             let succeeded = run_sender(fixture, &case, two_pass).await;
             let trace = guard.take();
+            if interleave && !two_pass {
+                assert!(!succeeded);
+                assert!(trace.inputs.is_none());
+                assert_eq!(fixture.server_a.requests().len(), before);
+                assert!(fixture.server_b.requests().is_empty());
+                continue;
+            }
             assert_eq!(
                 succeeded,
                 two_pass || !interleave,
@@ -4935,12 +3833,14 @@ mod binding_tests {
                 "U5 sender never selects the installed B transport"
             );
             let requests = fixture.server_a.requests();
-            assert_eq!(requests.len(), if index == 2 { 2 } else { 1 });
+            assert_eq!(requests.len(), before + if two_pass { 1 } else { 3 });
             let request = requests.last().unwrap();
             assert_eq!(
                 request.path,
                 if case.backend == ApiBackend::Messages {
                     "/v1/messages"
+                } else if case.expected_engine == ExpectedEngine::Remote {
+                    "/v1/responses/compact"
                 } else {
                     "/v1/responses"
                 }
@@ -5142,7 +4042,7 @@ mod binding_tests {
                 let (primary, before) = f10_primary_body(&fixture).await;
                 let guard = TraceGuard::new(None, fixture.refresh_count.clone());
                 if remote {
-                    fixture.server_a.enqueue_response("/v1/responses", compact_success());
+                    fixture.server_a.enqueue_response("/v1/responses/compact", compact_success());
                 }
                 if two_pass {
                     assert!(fixture.actor.two_pass_sample(two_pass_history(&fixture.history)).await.is_some());
@@ -5167,8 +4067,9 @@ mod binding_tests {
                 }
                 if remote {
                     assert_eq!(trace.remote_request.as_ref().unwrap().search_admission, primary.search_admission);
-                    assert!(compact["max_output_tokens"].as_u64().unwrap() >= 20_000);
-                    assert_eq!(compact["tool_choice"], "auto");
+                    assert_eq!(requests.last().unwrap().path, "/v1/responses/compact");
+                    assert!(compact.get("max_output_tokens").is_none());
+                    assert!(compact.get("tool_choice").is_none());
                     let input = compact["input"].as_array().unwrap();
                     let call = input.iter().position(|item| item["type"] == "tool_search_call").unwrap();
                     assert_eq!(input[call]["call_id"], "f10_search");
@@ -5254,7 +4155,7 @@ mod binding_tests {
                 );
                 assert!(fixture.server_b.requests().is_empty());
                 let requests = fixture.server_a.requests();
-                assert_eq!(requests.len(), 1);
+                assert_eq!(requests.len(), 3);
                 let body = requests[0].body.as_ref().unwrap();
                 assert_eq!(body["max_output_tokens"], 8192);
                 assert!(
@@ -5300,8 +4201,11 @@ mod binding_tests {
 
                 let hook_dir = tempfile::tempdir().unwrap();
                 let script = hook_dir.path().join("block_pre_compact.sh");
-                std::fs::write(&script, "#!/bin/sh\necho 'deny manual compact' >&2\nexit 2\n")
-                    .unwrap();
+                std::fs::write(
+                    &script,
+                    "#!/bin/sh\necho 'deny manual compact' >&2\nexit 2\n",
+                )
+                .unwrap();
                 std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
                 let spec = HookSpec {
@@ -5336,8 +4240,7 @@ mod binding_tests {
                 fixture.b.config.max_completion_tokens = Some(24_000);
                 Arc::get_mut(&mut fixture.actor)
                     .expect("fresh compaction fixture actor is uniquely owned")
-                    .hook_resolved_workspace_root =
-                    hook_dir.path().to_string_lossy().into_owned();
+                    .hook_resolved_workspace_root = hook_dir.path().to_string_lossy().into_owned();
                 *fixture.actor.hook_registry.borrow_mut() = Some(registry);
 
                 // Manual /compact must abort cleanly when the PreCompact hook blocks.
@@ -5358,16 +4261,15 @@ mod binding_tests {
                 fixture
                     .actor
                     .run_compact_inner(
-                        None,
+                        fixture.actor.pin_compaction().await,
                         xai_grok_telemetry::events::CompactionTrigger::Auto,
                         false,
-                        &mut None,
                     )
                     .await
                     .expect("auto compaction must never be deadlocked by a PreCompact hook block");
                 assert_eq!(
                     fixture.server_a.requests().len(),
-                    1,
+                    3,
                     "auto compaction must proceed to compact despite PreCompact exit 2"
                 );
             })

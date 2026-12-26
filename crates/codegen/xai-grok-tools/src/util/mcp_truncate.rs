@@ -19,16 +19,13 @@
 //!    [`ENV_GROK_MAX_MCP_OUTPUT_BYTES`] / [`ENV_MAX_MCP_OUTPUT_BYTES`]
 //! 4. Built-in default
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use xai_tool_runtime::ToolCallContext;
 
 use crate::types::output::{MCPOutputDetails, ToolOutput};
-use crate::types::tool::ToolKind;
 use crate::util::base64_images::{ExtractionResult, extract_base64_images};
-use crate::util::query_tools::{QueryTools, examples_clause};
-use crate::util::truncate::format_bytes;
+use crate::util::spill::SpillContext;
 
 /// Default inline limit for MCP tool output in chat state (bytes, not tokens).
 pub const MCP_MAX_OUTPUT_BYTES: usize = 20_000;
@@ -78,179 +75,31 @@ pub fn mcp_max_output_bytes() -> usize {
     }
 }
 
-pub(crate) const LONG_LINE_BYTES: usize = 2_000;
-
-/// How a truncated MCP payload is saved and described to the model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum McpDumpKind {
-    LongLineJson,
-    Json,
-    LongLineText,
-    Other,
-}
-
-impl McpDumpKind {
-    pub(crate) fn classify(text: &str) -> Self {
-        let trimmed = text.trim();
-        let is_json = matches!(trimmed.as_bytes().first(), Some(b'{' | b'['))
-            && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok();
-        let has_long_line = text.lines().map(str::len).max().unwrap_or(0) > LONG_LINE_BYTES;
-        match (is_json, has_long_line) {
-            (true, true) => Self::LongLineJson,
-            (true, false) => Self::Json,
-            (false, true) => Self::LongLineText,
-            (false, false) => Self::Other,
-        }
-    }
-
-    pub(crate) fn extension(self) -> &'static str {
-        match self {
-            Self::LongLineJson | Self::Json => "json",
-            Self::LongLineText | Self::Other => "txt",
-        }
-    }
-
-    pub(crate) fn steer(self, shell: &str, tools: QueryTools) -> String {
-        match self {
-            Self::LongLineJson => format!(
-                " The full output is valid JSON with a very long line, so \
-                 grep/read_file are ineffective on it — use `{shell}` to query the \
-                 saved file{eg}.",
-                eg = examples_clause(&tools.json_tools()),
-            ),
-            Self::Json => format!(
-                " The full output is valid JSON saved to the file above; use \
-                 `{shell}` to query it{eg}.",
-                eg = examples_clause(&tools.json_tools()),
-            ),
-            Self::LongLineText => format!(
-                " The full output has a very long line, so grep/read_file are \
-                 ineffective on it — use `{shell}` to slice/search the saved \
-                 file{eg}.",
-                eg = examples_clause(&tools.text_tools()),
-            ),
-            Self::Other => String::new(),
-        }
-    }
-}
-
-/// Resolved settings for truncating one MCP payload (inline limit, dump dir,
-/// shell tool name, call id). Build with [`McpTruncateContext::from_tool_ctx`].
 pub struct McpTruncateContext {
-    pub(crate) max_output_bytes: usize,
-    pub(crate) session_folder: Option<PathBuf>,
-    pub(crate) shell_tool: String,
-    pub(crate) call_id: String,
+    max_output_bytes: usize,
+    spill: SpillContext,
 }
 
 impl McpTruncateContext {
     pub async fn from_tool_ctx(ctx: &ToolCallContext, tool_key: &str) -> Self {
-        let call_id = ctx.call_id.as_str().to_string();
-        let resolved_default = mcp_max_output_bytes();
-        match crate::types::tool_metadata::shared_resources(ctx) {
-            Ok(res) => {
-                let guard = res.lock().await;
-                let max_output_bytes = guard
-                    .get::<crate::types::resources::TruncationCfg>()
-                    .map(|cfg| cfg.0.mcp_max_output_bytes_for(tool_key, resolved_default))
-                    .unwrap_or(resolved_default);
-                let session_folder = guard
-                    .get::<crate::types::resources::SessionFolder>()
-                    .map(|f| f.0.clone());
-                let shell_tool = guard
-                    .get::<crate::types::template_renderer::TemplateRenderer>()
-                    .and_then(|r| r.tool_for_kind(ToolKind::Execute))
-                    .map(str::to_string)
-                    .unwrap_or_else(|| "bash".to_string());
-                Self {
-                    max_output_bytes,
-                    session_folder,
-                    shell_tool,
-                    call_id,
-                }
-            }
-            Err(_) => Self {
-                max_output_bytes: resolved_default,
-                session_folder: None,
-                shell_tool: "bash".to_string(),
-                call_id,
-            },
+        let default = mcp_max_output_bytes();
+        let max_output_bytes = match crate::types::tool_metadata::shared_resources(ctx) {
+            Ok(res) => res
+                .lock()
+                .await
+                .get::<crate::types::resources::TruncationCfg>()
+                .map(|cfg| cfg.0.mcp_max_output_bytes_for(tool_key, default))
+                .unwrap_or(default),
+            Err(_) => default,
+        };
+        Self {
+            max_output_bytes,
+            spill: SpillContext::from_call(ctx),
         }
     }
 }
 
-/// Map a `call_id` to safe filename chars so a `/` or `..` in a wire-supplied
-/// id (only validated as non-empty) cannot escape the session `mcp/` dir.
-fn sanitized_stem(call_id: &str) -> String {
-    call_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-/// Truncate `text` in place when over the limit, dumping the full payload to
-/// the session `mcp/` dir (when available) with a pointer appended.
-async fn truncate_mcp_text(text: &mut String, trunc_ctx: &McpTruncateContext) {
-    if text.len() <= trunc_ctx.max_output_bytes {
-        return;
-    }
-
-    let total_bytes = text.len();
-    let kind = McpDumpKind::classify(text.as_str());
-
-    let output_file_path = trunc_ctx.session_folder.as_ref().map(|folder| {
-        folder.join("mcp").join(format!(
-            "{}.{}",
-            sanitized_stem(&trunc_ctx.call_id),
-            kind.extension()
-        ))
-    });
-
-    let file_hint = if let Some(ref path) = output_file_path {
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        match tokio::fs::write(path, text.as_bytes()).await {
-            Ok(()) => format!(" Full output written to: {}.", path.to_string_lossy()),
-            Err(e) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "Failed to write full MCP output to file"
-                );
-                String::new()
-            }
-        }
-    } else {
-        String::new()
-    };
-
-    let truncated =
-        crate::util::truncate::truncate_str(text.as_str(), trunc_ctx.max_output_bytes).to_owned();
-    let steer = if file_hint.is_empty() {
-        String::new()
-    } else {
-        kind.steer(&trunc_ctx.shell_tool, QueryTools::detect())
-    };
-    *text = format!(
-        "{}\n\n[MCP output truncated: showing first {} of {}.{}{}]",
-        truncated,
-        format_bytes(trunc_ctx.max_output_bytes as u64),
-        format_bytes(total_bytes as u64),
-        file_hint,
-        steer,
-    );
-}
-
-/// Bound the `MCP`/`Text` variants to the inline size limit, keeping a preview and dumping the text
-/// that remains after any MCP image extract. Other variants pass through. MCP data-URI images go
-/// into `extracted_images` before the bound.
+/// Extract images before previewing so the model receives the original media.
 pub async fn truncate_tool_output(
     mut output: ToolOutput,
     trunc_ctx: &McpTruncateContext,
@@ -260,9 +109,12 @@ pub async fn truncate_tool_output(
             let raw = match mcp.output_mut() {
                 MCPOutputDetails::OkayOutput(t) | MCPOutputDetails::Error(t) => std::mem::take(t),
             };
-            let ExtractionResult { mut text, images } = extract_base64_images(raw);
-            mcp.extracted_images = images;
-            truncate_mcp_text(&mut text, trunc_ctx).await;
+            let ExtractionResult { text, images } = extract_base64_images(raw);
+            mcp.extracted_images.extend(images);
+            let text = trunc_ctx
+                .spill
+                .render(&text, trunc_ctx.max_output_bytes)
+                .await;
             match mcp.output_mut() {
                 MCPOutputDetails::OkayOutput(t) | MCPOutputDetails::Error(t) => {
                     *t = text;
@@ -270,7 +122,10 @@ pub async fn truncate_tool_output(
             }
         }
         ToolOutput::Text(text_out) => {
-            truncate_mcp_text(&mut text_out.text, trunc_ctx).await;
+            text_out.text = trunc_ctx
+                .spill
+                .render(&text_out.text, trunc_ctx.max_output_bytes)
+                .await;
         }
         _ => {}
     }
@@ -282,12 +137,12 @@ mod tests {
     use super::*;
     use crate::util::base64_images::IMAGE_CONTENT_PLACEHOLDER;
 
-    fn cfg_with_folder(folder: PathBuf, max: usize) -> McpTruncateContext {
+    use crate::util::spill::tests::{REFERENCE, Store};
+
+    fn config(max_output_bytes: usize) -> McpTruncateContext {
         McpTruncateContext {
-            max_output_bytes: max,
-            session_folder: Some(folder),
-            shell_tool: "bash".to_string(),
-            call_id: "call-test".to_string(),
+            max_output_bytes,
+            spill: SpillContext::new(std::sync::Arc::new(Store::default())),
         }
     }
 
@@ -381,86 +236,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn text_over_limit_truncates_and_dumps_full_payload() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = cfg_with_folder(dir.path().to_path_buf(), 100);
-        let full = "x".repeat(5_000);
-
-        let out = truncate_tool_output(ToolOutput::Text(full.clone().into()), &cfg).await;
-
-        let ToolOutput::Text(t) = out else {
-            panic!("expected Text");
-        };
-        assert!(t.text.len() < full.len());
-        assert!(t.text.starts_with(&"x".repeat(100)), "preview prefix kept");
-        assert!(t.text.contains("[MCP output truncated:"));
-        assert!(t.text.contains("Full output written to:"));
-
-        let dump = dir.path().join("mcp").join("call-test.txt");
-        assert_eq!(tokio::fs::read_to_string(&dump).await.unwrap(), full);
-    }
-
-    #[tokio::test]
-    async fn boundary_exact_limit_untouched_one_over_truncates() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = cfg_with_folder(dir.path().to_path_buf(), 100);
-
-        let at = truncate_tool_output(ToolOutput::Text("a".repeat(100).into()), &cfg).await;
-        let ToolOutput::Text(t) = at else {
-            panic!("expected Text")
-        };
-        assert_eq!(t.text, "a".repeat(100), "exactly at limit is untouched");
-        assert!(
-            !dir.path().join("mcp").exists(),
-            "no dump when not truncated"
-        );
-
-        let over = truncate_tool_output(ToolOutput::Text("b".repeat(101).into()), &cfg).await;
-        let ToolOutput::Text(t) = over else {
-            panic!("expected Text")
-        };
-        assert!(
-            t.text.contains("[MCP output truncated:"),
-            "one over truncates"
-        );
-    }
-
-    #[tokio::test]
-    async fn traversal_in_call_id_cannot_escape_session_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = McpTruncateContext {
-            max_output_bytes: 100,
-            session_folder: Some(dir.path().to_path_buf()),
-            shell_tool: "bash".to_string(),
-            call_id: "../../evil".to_string(),
-        };
-
-        let out = truncate_tool_output(ToolOutput::Text("x".repeat(5_000).into()), &cfg).await;
-
-        let ToolOutput::Text(t) = out else {
-            panic!("expected Text");
-        };
-        let mcp_dir = dir.path().join("mcp");
-        assert!(!t.text.contains(".."), "no traversal sequence in pointer");
-        let entries: Vec<_> = std::fs::read_dir(&mcp_dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        assert_eq!(entries.len(), 1, "exactly one dump file");
-        assert!(
-            entries.first().is_some_and(|p| p.starts_with(&mcp_dir)),
-            "dump stayed inside mcp/"
-        );
+    async fn boundary_exact_limit_untouched_one_over_spills() {
+        let cfg = config(256);
+        let at = truncate_tool_output(ToolOutput::Text("a".repeat(256).into()), &cfg).await;
+        assert_eq!(at.to_prompt_format(), "a".repeat(256));
+        assert!(cfg.spill.read(REFERENCE).await.is_err());
+        let over = truncate_tool_output(ToolOutput::Text("b".repeat(257).into()), &cfg).await;
+        let text = over.to_prompt_format();
+        assert!(text.len() <= 256);
+        assert!(text.contains(REFERENCE));
+        assert_eq!(cfg.spill.read(REFERENCE).await.unwrap(), "b".repeat(257));
     }
 
     #[tokio::test]
     async fn non_text_variant_passes_through() {
-        let cfg = McpTruncateContext {
-            max_output_bytes: 1,
-            session_folder: None,
-            shell_tool: "bash".to_string(),
-            call_id: "call-test".to_string(),
-        };
+        let cfg = config(1);
 
         let out = truncate_tool_output(
             ToolOutput::SearchTool(crate::types::output::SearchToolOutput {
@@ -479,9 +269,8 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_data_uri_image_survives_truncate_intact() {
-        let dir = tempfile::tempdir().unwrap();
         let max = 20_000;
-        let cfg = cfg_with_folder(dir.path().to_path_buf(), max);
+        let cfg = config(max);
 
         let payload = "A".repeat(100_000);
         let prose = "x".repeat(30_000);
@@ -528,22 +317,9 @@ mod tests {
             !text.contains(&payload),
             "full payload must not remain inline"
         );
-        // Truncation footer is appended after the bound, so allow overhead.
-        let body_end = text
-            .find("\n\n[MCP output truncated:")
-            .unwrap_or(text.len());
-        assert!(
-            body_end <= max,
-            "inline body must stay within cap: body={body_end} max={max}"
-        );
-        assert!(
-            text.contains("[MCP output truncated:"),
-            "large leftover prose still triggers truncate"
-        );
-
-        // Dump is post-extraction (full leftover text), not the raw data URI.
-        let dump = dir.path().join("mcp").join("call-test.txt");
-        let dump_text = tokio::fs::read_to_string(&dump).await.unwrap();
+        assert!(text.len() <= max);
+        assert!(text.contains(REFERENCE));
+        let dump_text = cfg.spill.read(REFERENCE).await.unwrap();
         assert!(
             dump_text.contains(IMAGE_CONTENT_PLACEHOLDER),
             "dump should keep the placeholder"
@@ -564,12 +340,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_image_only_under_cap_still_extracts() {
-        let cfg = McpTruncateContext {
-            max_output_bytes: 20_000,
-            session_folder: None,
-            shell_tool: "bash".to_string(),
-            call_id: "call-img".to_string(),
-        };
+        let cfg = config(20_000);
         let payload = "B".repeat(50_000);
         let full = format!("data:image/jpeg;base64,{payload}");
 
@@ -597,14 +368,13 @@ mod tests {
             panic!("expected OkayOutput");
         };
         assert_eq!(text, IMAGE_CONTENT_PLACEHOLDER);
-        assert!(!text.contains("[MCP output truncated:"));
+        assert!(!text.contains(REFERENCE));
     }
 
     #[tokio::test]
     async fn mcp_multi_image_extract_then_truncate() {
-        let dir = tempfile::tempdir().unwrap();
         let max = 20_000;
-        let cfg = cfg_with_folder(dir.path().to_path_buf(), max);
+        let cfg = config(max);
 
         let p1 = "A".repeat(40_000);
         let p2 = "B".repeat(50_000);
@@ -641,25 +411,25 @@ mod tests {
         assert!(!text.contains("data:image"));
         assert!(!text.contains(&p1));
         assert!(!text.contains(&p2));
-        assert!(text.contains("[MCP output truncated:"));
+        assert!(text.contains(REFERENCE));
 
-        let dump = tokio::fs::read_to_string(dir.path().join("mcp").join("call-test.txt"))
-            .await
-            .unwrap();
+        let dump = cfg.spill.read(REFERENCE).await.unwrap();
         assert_eq!(dump.matches(IMAGE_CONTENT_PLACEHOLDER).count(), 2);
         assert!(!dump.contains("data:image"));
     }
 
     #[tokio::test]
     async fn mcp_error_path_extracts_before_truncate() {
-        let dir = tempfile::tempdir().unwrap();
         let max = 20_000;
-        let cfg = cfg_with_folder(dir.path().to_path_buf(), max);
+        let cfg = config(max);
 
         let payload = "C".repeat(80_000);
         let prose = "e".repeat(30_000);
         // Space terminator so LF-wrapped prose is not absorbed into the payload.
-        let full = format!("err data:image/png;base64,{payload} done\n{prose}");
+        let full = format!(
+            "err data:image/png;base64,{payload} done\n{prose}\nBearer {}",
+            "q".repeat(42)
+        );
 
         let out = truncate_tool_output(
             ToolOutput::MCP(crate::types::output::MCPOutput::errored(
@@ -675,6 +445,9 @@ mod tests {
             panic!("expected MCP");
         };
         assert!(mcp.is_error);
+        let stored = cfg.spill.read(REFERENCE).await.unwrap();
+        assert!(stored.contains("[REDACTED_SECRET]"));
+        assert!(!stored.contains(&"q".repeat(20)));
         assert_eq!(mcp.extracted_images.len(), 1);
         let Some(img) = mcp.extracted_images.first() else {
             panic!("expected extracted image");
@@ -688,6 +461,6 @@ mod tests {
         assert!(text.contains(IMAGE_CONTENT_PLACEHOLDER));
         assert!(!text.contains("data:image"));
         assert!(!text.contains(&payload));
-        assert!(text.contains("[MCP output truncated:"));
+        assert!(text.contains(REFERENCE));
     }
 }

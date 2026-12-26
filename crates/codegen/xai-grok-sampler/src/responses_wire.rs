@@ -627,7 +627,7 @@ impl SamplingClient {
                 }
             };
             let status = response.status();
-            if status.as_u16() != 422 || attempt.patch.is_none() {
+            if status.as_u16() != 422 || attempt.patch.is_none() || self.is_compaction() {
                 return Ok((response, sent_bearer, attempt, body));
             }
             let model_metadata = extract_model_metadata(response.headers());

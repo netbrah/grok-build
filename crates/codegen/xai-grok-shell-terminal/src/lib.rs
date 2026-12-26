@@ -200,12 +200,20 @@ impl TerminalRunner {
 #[async_trait::async_trait]
 impl AsyncTerminalRunner for TerminalRunner {
     async fn run(&self, request: TerminalRunRequest) -> Result<TerminalRunResult, TerminalError> {
+        self.run_with_spill(request, None).await
+    }
+
+    async fn run_with_spill(
+        &self,
+        request: TerminalRunRequest,
+        spill: Option<xai_grok_tools::util::spill::SpillContext>,
+    ) -> Result<TerminalRunResult, TerminalError> {
         if request.stream {
             StreamingLocalTerminalRunner {
                 notifier: self.notifier.clone(),
                 session_id: self.session_id.clone(),
             }
-            .run(request)
+            .run_with_spill(request, spill)
             .await
         } else {
             LocalTerminalRunner.run(request).await
