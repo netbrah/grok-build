@@ -689,6 +689,21 @@ pub(super) async fn run_session(
                                 },
                             );
                         }
+                        Some(xai_chat_state::ChatStateEvent::NativeHistoryTimeout {
+                            site,
+                            limit_ms,
+                            elapsed_ms,
+                        }) => {
+                            xai_grok_telemetry::unified_log::warn(
+                                "shell.native_history.timeout",
+                                Some(session.session_info.id.0.as_ref()),
+                                Some(serde_json::json!({
+                                    "site": site,
+                                    "limit_ms": limit_ms,
+                                    "elapsed_ms": elapsed_ms,
+                                })),
+                            );
+                        }
                         None => {
                             // Actor shut down; no more events
                         }

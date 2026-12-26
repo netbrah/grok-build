@@ -2369,7 +2369,9 @@ impl StorageAdapter for JsonlStorageAdapter {
                 .map_err(native_storage_io("projection_head_parent_sync"))?;
             super::sync_dir_durable(&native)
                 .map_err(native_storage_io("projection_native_dir_sync"))?;
-            adapter.s3_recover_selected(&native, &chat)?;
+            adapter
+                .s3_recover_selected(&native, &chat)
+                .map_err(post_publish_unknown_outcome)?;
             adapter
                 .native_phase("acknowledgement")
                 .map_err(native_storage_io("projection_acknowledgement_phase"))?;
@@ -2534,7 +2536,7 @@ impl StorageAdapter for JsonlStorageAdapter {
                         ..Default::default()
                     },
                 )
-                .map_err(native_io_error)?;
+                .map_err(native_storage_io("plain_rewrite_summary_patch"))?;
                 return Ok(());
             };
             let _locks = NativeDiskLocks::acquire(&native, &chat, "rewrite", Some(deadline))
@@ -2592,7 +2594,11 @@ impl StorageAdapter for JsonlStorageAdapter {
                 .map_err(native_io_error)?;
             super::sync_file_durable(&mirror).map_err(native_io_error)?;
             super::sync_parent_dir_durable(&chat).map_err(native_io_error)?;
-            adapter.s3_cleanup(&native, Some(&write.pending))?;
+            adapter.s3_cleanup_with_previous(
+                &native,
+                Some(&write.pending),
+                Some((&previous, current.as_deref())),
+            )?;
             Self::s3_reserve(
                 &native,
                 &write.checkpoint,
@@ -2604,6 +2610,7 @@ impl StorageAdapter for JsonlStorageAdapter {
             adapter
                 .s3_write_file(&native.join("backup.json"), &previous.bytes, "backup", false)
                 .map_err(native_io_error)?;
+            let mut barriers = NativeParentBarriers::default();
             for (hash, bytes) in &write.checkpoint.blobs {
                 let kind = match write.checkpoint.blob_kinds.get(hash).map(String::as_str) {
                     Some(
@@ -2617,17 +2624,24 @@ impl StorageAdapter for JsonlStorageAdapter {
                     _ => return Err(NativeUnavailable::InvalidReference),
                 };
                 adapter
-                    .s3_write_file(&native.join("blobs").join(format!("{hash}.json")), bytes, kind, true)
+                    .s3_write_file_deferred(
+                        &native.join("blobs").join(format!("{hash}.json")),
+                        bytes,
+                        kind,
+                        true,
+                        &mut barriers,
+                    )
                     .map_err(native_io_error)?;
             }
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native
                         .join("blobs")
                         .join(format!("{}.json", write.commit.checkpoint.digest)),
                     &write.checkpoint.bytes,
                     "checkpoint",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
             let after = write
@@ -2636,23 +2650,26 @@ impl StorageAdapter for JsonlStorageAdapter {
                 .as_ref()
                 .ok_or(NativeUnavailable::InvalidReference)?;
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native.join("history").join(format!("{}.jsonl", after.blob.digest)),
                     &write.image_bytes,
                     "image",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native
                         .join("blobs")
                         .join(format!("{}.json", digest(&write.authority_bytes))),
                     &write.authority_bytes,
                     "commit",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
+            adapter.s3_sync_parents(barriers).map_err(native_io_error)?;
             adapter.native_phase("staging").map_err(native_io_error)?;
             adapter
                 .s3_write_file(&native.join("staging.json"), &write.checkpoint.bytes, "staging", false)
@@ -2677,7 +2694,9 @@ impl StorageAdapter for JsonlStorageAdapter {
                 .native_phase("head_parent_sync")
                 .map_err(|_| NativeUnavailable::Indeterminate)?;
             super::sync_dir_durable(&native).map_err(|_| NativeUnavailable::Indeterminate)?;
-            adapter.s3_recover_selected(&native, &chat)?;
+            adapter
+                .s3_recover_selected(&native, &chat)
+                .map_err(post_publish_unknown_outcome)?;
             adapter
                 .native_phase("acknowledgement")
                 .map_err(|_| NativeUnavailable::Indeterminate)?;
@@ -2868,7 +2887,13 @@ impl StorageAdapter for JsonlStorageAdapter {
             };
             commit.validate()?;
             let bytes = encode_native(&commit, NATIVE_CONTROL_BYTES)?;
-            adapter.s3_cleanup(&native, Some(&pending))?;
+            adapter.s3_cleanup_with_compound(
+                &native,
+                Some(&pending),
+                &current,
+                &authority_bytes,
+                &previous,
+            )?;
             Self::s3_reserve(&native, &write.checkpoint, None, None, &bytes)?;
             adapter
                 .s3_write_file(
@@ -2926,7 +2951,9 @@ impl StorageAdapter for JsonlStorageAdapter {
                 .map_err(native_storage_io("checkpoint_authority_rename"))?;
             super::sync_dir_durable(&native)
                 .map_err(native_storage_io("checkpoint_native_dir_sync"))?;
-            adapter.s3_recover_selected(&native, &chat)?;
+            adapter
+                .s3_recover_selected(&native, &chat)
+                .map_err(post_publish_unknown_outcome)?;
             Ok(NativeAppendAck::Applied {
                 generation: commit.high_water,
                 digest: candidate_digest,
@@ -3070,6 +3097,14 @@ impl StorageAdapter for JsonlStorageAdapter {
                 write_durable(&directory.join("backup.json"), &previous.bytes)
                     .map_err(|_| NativeUnavailable::Persistence)?;
             }
+            let map_blob_error = |error: io::Error| {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    NativeUnavailable::InvalidReference
+                } else {
+                    NativeUnavailable::Persistence
+                }
+            };
+            let mut barriers = NativeParentBarriers::default();
             for (hash, bytes) in checkpoint
                 .blobs
                 .iter()
@@ -3080,40 +3115,11 @@ impl StorageAdapter for JsonlStorageAdapter {
                 )))
             {
                 let path = blobs.join(format!("{hash}.json"));
-                if path.exists() {
-                    let stored = crate::session::workflow::store::read_bounded_nofollow(
-                        &path,
-                        bytes.len() as u64,
-                    )
-                    .map_err(|_| NativeUnavailable::InvalidReference)?;
-                    if stored != bytes {
-                        return Err(NativeUnavailable::InvalidReference);
-                    }
-                    let mut options = OpenOptions::new();
-                    options.read(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt;
-                        options.custom_flags(libc::O_NOFOLLOW);
-                    }
-                    let file = options
-                        .open(&path)
-                        .map_err(|_| NativeUnavailable::Persistence)?;
-                    #[cfg(test)]
-                    if let Some(probe) = &adapter.file_sync_probe {
-                        probe().map_err(|_| NativeUnavailable::Persistence)?;
-                    }
-                    super::sync_file_durable(&file).map_err(|_| NativeUnavailable::Persistence)?;
-                    #[cfg(test)]
-                    if let Some(probe) = &adapter.parent_sync_probe {
-                        probe().map_err(|_| NativeUnavailable::Persistence)?;
-                    }
-                    super::sync_parent_dir_durable(&path)
-                        .map_err(|_| NativeUnavailable::Persistence)?;
-                } else {
-                    write_durable(&path, bytes).map_err(|_| NativeUnavailable::Persistence)?;
-                }
+                adapter
+                    .s3_write_file_deferred(&path, bytes, "blob", true, &mut barriers)
+                    .map_err(map_blob_error)?;
             }
+            adapter.s3_sync_parents(barriers).map_err(map_blob_error)?;
             write_durable(&directory.join("staging.json"), &checkpoint.bytes)
                 .map_err(|_| NativeUnavailable::Persistence)?;
             validate_history()?;
@@ -4227,6 +4233,19 @@ fn pre_strip_backup_error(
     xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::BackupNotDurable
 }
 
+/// After `s3_authority_rename` has published on disk, a `Persistence` I/O failure inside
+/// `s3_recover_selected` leaves an unknown outcome on disk and must map to `Indeterminate`
+/// (consistent with `authority_rename`, `head_parent_sync`, and `native_dir_sync`).
+fn post_publish_unknown_outcome(
+    reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    match reason {
+        NativeUnavailable::Persistence => NativeUnavailable::Indeterminate,
+        other => other,
+    }
+}
+
 fn native_io_error(
     error: io::Error,
 ) -> xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable {
@@ -4368,6 +4387,10 @@ impl JsonlStorageAdapter {
             if !synced.contains(&parent) {
                 barriers.check_deadline()?;
                 self.native_phase("dependency_directory_sync")?;
+                #[cfg(test)]
+                if let Some(probe) = &self.parent_sync_probe {
+                    probe()?;
+                }
                 super::sync_parent_dir_durable(destination)?;
                 synced.push(parent);
             }
@@ -4415,6 +4438,10 @@ impl JsonlStorageAdapter {
             }
             barriers.check_deadline()?;
             self.native_phase("dependency_file_sync")?;
+            #[cfg(test)]
+            if let Some(probe) = &self.file_sync_probe {
+                probe()?;
+            }
             super::sync_file_durable(&file)?;
             self.native_durable_event("file_synced", destination);
             barriers.files.push((
@@ -4447,6 +4474,10 @@ impl JsonlStorageAdapter {
         file.write_all(bytes)?;
         barriers.check_deadline()?;
         self.native_phase("dependency_file_sync")?;
+        #[cfg(test)]
+        if let Some(probe) = &self.file_sync_probe {
+            probe()?;
+        }
         super::sync_file_durable(&file)?;
         self.native_durable_event("file_synced", destination);
         // Unix keeps the synced handle open across the rename so the stamp below describes the
@@ -4513,9 +4544,11 @@ impl JsonlStorageAdapter {
             &native.join("authority.json"),
             xai_grok_sampling_types::native_search_history::NATIVE_CONTROL_BYTES,
         )?;
+        let header: serde_json::Value = serde_json::from_slice(&authority)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid native authority"))?;
         let named = std::cell::RefCell::new(Vec::new());
         let spent = std::cell::Cell::new(false);
-        let walked = Self::s3_generation_sync_with(&authority, &|reference| {
+        let read_ref = |reference: &xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef| {
             if expired() {
                 spent.set(true);
                 return Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence);
@@ -4528,7 +4561,19 @@ impl JsonlStorageAdapter {
                 .borrow_mut()
                 .push((Self::s3_reference_path(&native, reference)?, bytes.clone()));
             Ok(bytes)
-        });
+        };
+        let walked = if header.get("record_kind").is_some() {
+            Self::s3_generation_sync_with(&authority, &read_ref)
+        } else {
+            let blobs = native.join("blobs");
+            if std::fs::symlink_metadata(&blobs)?.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "native blobs directory is a symlink",
+                ));
+            }
+            Self::plain_generation_sync_with(&authority, &read_ref)
+        };
         if spent.get() {
             return Ok(0);
         }
@@ -4627,6 +4672,62 @@ impl JsonlStorageAdapter {
         Self::s3_generation_sync_with(authority_bytes, &|reference| {
             Self::s3_read_reference(native, reference)
         })
+    }
+
+    /// Plain-authority counterpart to [`Self::s3_generation_sync_with`]: decodes a
+    /// [`NativeGenerationAuthority`] and walks its checkpoint and retained blobs through `read`.
+    fn plain_generation_sync_with(
+        authority_bytes: &[u8],
+        read: &dyn Fn(
+            &xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef,
+        ) -> Result<
+            Vec<u8>,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    ) -> Result<
+        (
+            xai_grok_sampling_types::conversation::native_search_history::NativeGenerationAuthority,
+            xai_chat_state::persistence::native::NativeCheckpoint,
+        ),
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_chat_state::persistence::native::{NativeCheckpoint, digest};
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        let authority: NativeGenerationAuthority = serde_json::from_slice(authority_bytes)
+            .map_err(|_| NativeUnavailable::InvalidReference)?;
+        if !matches!(authority.schema_version, 1..=3)
+            || authority.high_water == 0
+            || authority.lineage.is_empty()
+            || authority.transaction.is_empty()
+            || authority.checkpoint.kind != "checkpoint"
+            || authority.checkpoint.byte_len > NATIVE_CONTROL_BYTES
+            || authority.checkpoint.digest.len() != 64
+            || !authority
+                .checkpoint
+                .digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(NativeUnavailable::InvalidReference);
+        }
+        let checkpoint_bytes = read(&authority.checkpoint)?;
+        if checkpoint_bytes.len() as u64 != authority.checkpoint.byte_len
+            || digest(&checkpoint_bytes) != authority.checkpoint.digest
+        {
+            return Err(NativeUnavailable::InvalidReference);
+        }
+        let mut checkpoint =
+            NativeCheckpoint::decode(checkpoint_bytes, |reference| read(reference))?;
+        if checkpoint.record.schema_version != authority.schema_version
+            || checkpoint.record.lineage.id != authority.lineage
+            || checkpoint.record.high_water != authority.high_water
+            || checkpoint.record.generation != authority.high_water
+        {
+            return Err(NativeUnavailable::InvalidReference);
+        }
+        checkpoint.authority_digest = Some(digest(authority_bytes));
+        checkpoint.legacy_anchor = Some(digest(authority_bytes));
+        Ok((authority, checkpoint))
     }
 
     /// `s3_generation_sync` that reads every reference through `read`.
@@ -4881,6 +4982,41 @@ impl JsonlStorageAdapter {
         pending: Option<&xai_chat_state::persistence::native::NativePendingProtection>,
     ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
     {
+        self.s3_cleanup_with_previous(native, pending, None)
+    }
+
+    fn s3_cleanup_with_compound(
+        &self,
+        native: &Path,
+        pending: Option<&xai_chat_state::persistence::native::NativePendingProtection>,
+        commit: &xai_grok_sampling_types::conversation::native_search_history::NativeCompoundCommit,
+        authority_bytes: &[u8],
+        selected: &xai_chat_state::persistence::native::NativeCheckpoint,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        use xai_chat_state::persistence::native::digest;
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        let pending = pending.ok_or(NativeUnavailable::Incomplete)?;
+        let mut roots = pending.dependencies.clone();
+        roots.insert(digest(authority_bytes));
+        roots.extend(selected.blobs.keys().cloned());
+        roots.insert(commit.checkpoint.digest.clone());
+        if let Some(image) = &commit.after_image {
+            roots.insert(image.blob.digest.clone());
+        }
+        if let Some(metadata) = &commit.projection {
+            roots.insert(metadata.digest.clone());
+        }
+        self.s3_cleanup_sweep(native, pending, &roots)
+    }
+
+    fn s3_cleanup_with_previous(
+        &self,
+        native: &Path,
+        pending: Option<&xai_chat_state::persistence::native::NativePendingProtection>,
+        preloaded: Option<(&xai_chat_state::persistence::native::NativeCheckpoint, Option<&str>)>,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
         use xai_chat_state::persistence::native::digest;
         use xai_grok_sampling_types::conversation::native_search_history::*;
         let pending = pending.ok_or(NativeUnavailable::Incomplete)?;
@@ -4889,15 +5025,22 @@ impl JsonlStorageAdapter {
             &native.join("authority.json"),
             NATIVE_CONTROL_BYTES,
         ) {
-            roots.insert(digest(&bytes));
+            let auth_digest = digest(&bytes);
+            roots.insert(auth_digest.clone());
             let header: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|_| NativeUnavailable::InvalidReference)?;
             if header.get("record_kind").is_some() {
                 let commit: NativeCompoundCommit = serde_json::from_slice(&bytes)
                     .map_err(|_| NativeUnavailable::InvalidReference)?;
                 commit.validate()?;
-                let (_, selected) = Self::s3_generation_sync(native, &bytes)?;
-                roots.extend(selected.blobs.keys().cloned());
+                if let Some((selected, Some(preloaded_digest))) = preloaded
+                    && preloaded_digest == auth_digest
+                {
+                    roots.extend(selected.blobs.keys().cloned());
+                } else {
+                    let (_, selected) = Self::s3_generation_sync(native, &bytes)?;
+                    roots.extend(selected.blobs.keys().cloned());
+                }
                 roots.insert(commit.checkpoint.digest);
                 if let Some(image) = commit.after_image {
                     roots.insert(image.blob.digest);
@@ -4905,10 +5048,26 @@ impl JsonlStorageAdapter {
                 if let Some(metadata) = commit.projection {
                     roots.insert(metadata.digest);
                 }
+            } else if let Some((selected, Some(preloaded_digest))) = preloaded
+                && preloaded_digest == auth_digest
+            {
+                roots.extend(selected.blobs.keys().cloned());
             } else if let Some((_, selected)) = Self::native_generation_sync(native)? {
                 roots.extend(selected.blobs.keys().cloned());
             }
         }
+        self.s3_cleanup_sweep(native, pending, &roots)
+    }
+
+    fn s3_cleanup_sweep(
+        &self,
+        native: &Path,
+        pending: &xai_chat_state::persistence::native::NativePendingProtection,
+        roots: &std::collections::BTreeSet<String>,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        use xai_chat_state::persistence::native::digest;
+        use xai_grok_sampling_types::conversation::native_search_history::*;
         let session = native.parent().ok_or(NativeUnavailable::InvalidReference)?;
         for (directory, location) in [
             (native.to_path_buf(), "native"),
@@ -4941,22 +5100,26 @@ impl JsonlStorageAdapter {
                         })
                         .map(str::to_owned)
                 } else if location == "blobs" && name.ends_with(".json") {
-                    let bytes = crate::session::workflow::store::read_bounded_nofollow(
-                        &entry.path(),
-                        metadata.len(),
-                    )
-                    .map_err(|_| NativeUnavailable::Persistence)?;
-                    let value: serde_json::Value =
-                        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-                    let kind = value.get("record_kind").and_then(serde_json::Value::as_str);
-                    if matches!(
-                        kind,
-                        Some("native_compound_commit" | "native_projection_metadata")
-                    ) {
-                        let hash = name.trim_end_matches(".json");
-                        (digest(&bytes) == hash).then(|| hash.to_owned())
-                    } else {
+                    let hash = name.trim_end_matches(".json");
+                    if roots.contains(hash) {
                         None
+                    } else {
+                        let bytes = crate::session::workflow::store::read_bounded_nofollow(
+                            &entry.path(),
+                            metadata.len(),
+                        )
+                        .map_err(|_| NativeUnavailable::Persistence)?;
+                        let value: serde_json::Value =
+                            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                        let kind = value.get("record_kind").and_then(serde_json::Value::as_str);
+                        if matches!(
+                            kind,
+                            Some("native_compound_commit" | "native_projection_metadata")
+                        ) {
+                            (digest(&bytes) == hash).then(|| hash.to_owned())
+                        } else {
+                            None
+                        }
                     }
                 } else {
                     None

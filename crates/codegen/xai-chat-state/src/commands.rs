@@ -87,6 +87,71 @@ impl CompactionSnapshot {
     }
 }
 
+/// Which branch in `settle_native_rewrite` refused to commit a compaction rewrite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeRewriteRefusalBranch {
+    NoIntent,
+    MemoryChanged,
+    BeforeEncodeFailed,
+    ReloadPending,
+    DiskReadFailed,
+    PendingProjectionReconciled,
+    DiskAuthorityMismatch,
+    LegacyAnchorMismatch,
+    CompoundRefused,
+    RewriteBuildFailed,
+    CommitRefused,
+    OutcomeUnknown,
+    ActorClosed,
+}
+
+impl NativeRewriteRefusalBranch {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoIntent => "no_intent",
+            Self::MemoryChanged => "memory_changed",
+            Self::BeforeEncodeFailed => "before_encode_failed",
+            Self::ReloadPending => "reload_pending",
+            Self::DiskReadFailed => "disk_read_failed",
+            Self::PendingProjectionReconciled => "pending_projection_reconciled",
+            Self::DiskAuthorityMismatch => "disk_authority_mismatch",
+            Self::LegacyAnchorMismatch => "legacy_anchor_mismatch",
+            Self::CompoundRefused => "compound_refused",
+            Self::RewriteBuildFailed => "rewrite_build_failed",
+            Self::CommitRefused => "commit_refused",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::ActorClosed => "actor_closed",
+        }
+    }
+}
+
+/// Structured reason why a compaction install returned [`CompactionInstall::NotAcked`].
+/// Contains only non-sensitive metadata (no session content, file paths, or secrets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeRewriteRefusal {
+    pub branch: NativeRewriteRefusalBranch,
+    pub unavailable: Option<
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    >,
+    pub last_timeout_site: Option<&'static str>,
+    pub memory_generation: Option<u64>,
+    pub disk_generation: Option<u64>,
+    pub compound_route: bool,
+}
+
+impl NativeRewriteRefusal {
+    pub const fn actor_closed() -> Self {
+        Self {
+            branch: NativeRewriteRefusalBranch::ActorClosed,
+            unavailable: None,
+            last_timeout_site: None,
+            memory_generation: None,
+            disk_generation: None,
+            compound_route: false,
+        }
+    }
+}
+
 /// What a compaction replace did (kp-compact-retry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompactionInstall {
@@ -96,7 +161,7 @@ pub enum CompactionInstall {
     /// summarised prefix; memory is unchanged. A fresh read and summary can succeed.
     PrefixChanged,
     /// The storage did not acknowledge the image (or the actor is gone); memory is unchanged.
-    NotAcked,
+    NotAcked(NativeRewriteRefusal),
 }
 
 /// Commands sent to the ChatStateActor via mpsc channel.
@@ -559,6 +624,16 @@ pub enum ChatStateCommand {
             >,
         >,
     },
+    NativePrimaryCaptureStatus {
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        expects_primary: bool,
+        reply: oneshot::Sender<
+            Result<
+                (),
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
     ReadNativeHistory {
         reply: oneshot::Sender<
             Result<
@@ -566,6 +641,15 @@ pub enum ChatStateCommand {
                 xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
             >,
         >,
+    },
+    ReadNativeHistoryWithEpoch {
+        reply: oneshot::Sender<(
+            Result<
+                crate::persistence::native::NativeRead,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+            u64,
+        )>,
     },
     /// Read the checkpoint from disk and install it when one is present.
     /// `Ok(false)` means the read succeeded and disk has no checkpoint.

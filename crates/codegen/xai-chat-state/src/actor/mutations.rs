@@ -119,11 +119,156 @@ thread_local! {
 }
 
 impl ChatStateActor {
+    /// Only unknown-outcome failures (`Indeterminate`) may clear `unavailable` after a
+    /// FIFO-barriered re-read (owner policy: clear only unknown outcomes; known-bad states like
+    /// pre-publish `Persistence`, `Capacity`, `InvalidReference`, `Fidelity`, `StaleHistory` stay
+    /// closed). Post-publish storage I/O failures in `jsonl/mod.rs` map to `Indeterminate`.
+    pub(super) fn is_clearable_io_reason(
+        reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    ) -> bool {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        matches!(reason, NativeUnavailable::Indeterminate)
+    }
+
+    /// Install a disk-confirmed checkpoint and raise the monotonic confirmed generation floor.
+    pub(super) fn install_native_checkpoint(
+        &mut self,
+        checkpoint: Option<std::sync::Arc<crate::persistence::native::NativeCheckpoint>>,
+    ) {
+        if let Some(cp) = &checkpoint {
+            self.state.native.confirmed_generation = self
+                .state
+                .native
+                .confirmed_generation
+                .max(cp.record.generation);
+        }
+        self.state.native.checkpoint = checkpoint;
+    }
+
+    /// Latch a known-bad (non-clearable) unavailable state. Preserves an earlier known-bad
+    /// reason if one is already set, upgrades a clearable latch to known-bad, and optionally
+    /// schedules a disk reload (which syncs disk without ever clearing `unavailable`).
+    pub(super) fn fail_native_known_bad(
+        &mut self,
+        reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        needs_reload: bool,
+    ) {
+        if self.state.native.unavailable.is_none() || self.state.native.unavailable_clearable {
+            self.state.native.unavailable = Some(reason);
+        }
+        self.state.native.unavailable_clearable = false;
+        self.state.native.unavailable_epoch =
+            self.state.native.unavailable_epoch.saturating_add(1);
+        self.state.native.reload_after_reject |= needs_reload;
+    }
+
+    /// Latch a storage-I/O / unknown-outcome failure (`Indeterminate` is clearable; non-clearable
+    /// reasons such as pre-publish `Persistence` delegate to `fail_native_known_bad`).
+    /// Never overwrites or downgrades an earlier known-bad latch.
+    pub(super) fn fail_native_io(
+        &mut self,
+        reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        needs_reload: bool,
+    ) {
+        if !Self::is_clearable_io_reason(reason) {
+            self.fail_native_known_bad(reason, needs_reload);
+            return;
+        }
+        if self.state.native.unavailable.is_none() {
+            self.state.native.unavailable = Some(reason);
+            self.state.native.unavailable_clearable = true;
+        }
+        self.state.native.unavailable_epoch =
+            self.state.native.unavailable_epoch.saturating_add(1);
+        self.state.native.reload_after_reject |= needs_reload;
+    }
+
+    fn record_lease_capture_failure(
+        slot: &mut Option<
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+        reason: xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    ) {
+        if slot.is_none()
+            || (!Self::is_clearable_io_reason(reason)
+                && slot.is_some_and(Self::is_clearable_io_reason))
+        {
+            *slot = Some(reason);
+        }
+    }
+
+    pub(super) fn read_native_history_result(
+        &self,
+    ) -> Result<
+        crate::persistence::native::NativeRead,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        if let Some(reason) = self.state.native.unavailable {
+            Err(reason)
+        } else if self.state.native.reload_after_reject {
+            // q2: transient; memory may lag the disk. Does not set `unavailable`.
+            Err(NativeUnavailable::Indeterminate)
+        } else if let Some(checkpoint) = &self.state.native.checkpoint
+            && let Err(reason) = checkpoint.matches_history(&self.state.conversation)
+        {
+            Err(reason)
+        } else if let Some(lineage) = &self.state.native.lineage {
+            Ok(crate::persistence::native::NativeRead {
+                lineage: lineage.clone(),
+                checkpoint: self.state.native.checkpoint.clone(),
+            })
+        } else {
+            Err(NativeUnavailable::Persistence)
+        }
+    }
+
+    /// Raise `install_generation` and `binding_generation` above any producing/compound
+    /// generation present in the installed checkpoint.
+    pub(super) fn raise_native_generation_floors(&mut self) {
+        let producing = self
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .map_or(0, |checkpoint| {
+                checkpoint
+                    .source
+                    .producing_bindings
+                    .iter()
+                    .filter_map(|binding| binding.generation)
+                    .max()
+                    .unwrap_or(0)
+            });
+        let compound = self
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.compound_proof.as_ref())
+            .map_or(0, |proof| proof.metadata().binding_generation);
+        match producing.max(compound).checked_add(1) {
+            Some(floor) => {
+                self.state.native.install_generation =
+                    self.state.native.install_generation.max(floor);
+                self.state.native.binding_generation =
+                    self.state.native.binding_generation.max(floor);
+            }
+            None => self.fail_native_known_bad(
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Capacity,
+                false,
+            ),
+        }
+    }
+
     fn note_native_history_change(&mut self) {
         if let Some(revision) = self.state.native.history_revision.checked_add(1) {
             self.state.native.history_revision = revision;
         } else {
-            self.state.native.unavailable = Some(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Capacity);
+            self.fail_native_known_bad(
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Capacity,
+                false,
+            );
         }
     }
     /// Apply `mutate` and drive the derived-state matrix for `kind`.
@@ -492,16 +637,63 @@ impl ChatStateActor {
 
     /// Commit the waiting rewrite as one native compound (n15, RECON=split): CAS on the
     /// authority memory knows, then the rewritten checkpoint and history behind the authority
-    /// rename. Memory takes the image (plus anything appended since) only when the write is
-    /// acknowledged. A stale authority (a landed projection is pending, or disk moved) or a
-    /// failed write changes nothing; the rewrite runs again at its next trigger. Returns whether
+    /// Commit the pending rewrite through its compound (native) or plain guarded path before
+    /// memory takes the image. Memory takes the image (plus anything appended since) only when the
+    /// write is acknowledged. A stale authority (a landed projection is pending, or disk moved) or
+    /// a failed write changes nothing; the rewrite runs again at its next trigger. Returns whether
     /// memory took the rewrite.
     pub(super) async fn settle_native_rewrite(&mut self) -> bool {
-        use crate::persistence::native::{NativeHistoryRewrite, history_boundary};
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let Some(mut intent) = self.state.native.pending_rewrite.take() else {
-            return false;
+        self.settle_native_rewrite_detailed().await.is_ok()
+    }
+
+    pub(super) async fn settle_native_rewrite_detailed(
+        &mut self,
+    ) -> Result<(), crate::NativeRewriteRefusal> {
+        use crate::persistence::native::{
+            NativeHistoryRewrite, NativeTimedOutRewrite, history_boundary,
         };
+        use crate::{NativeRewriteRefusal, NativeRewriteRefusalBranch};
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let make_refusal =
+            |actor: &Self,
+             branch: NativeRewriteRefusalBranch,
+             disk_generation: Option<u64>,
+             compound_route: bool| {
+                NativeRewriteRefusal {
+                    branch,
+                    unavailable: actor.state.native.unavailable,
+                    last_timeout_site: actor.state.native.last_timeout_site,
+                    memory_generation: actor
+                        .state
+                        .native
+                        .checkpoint
+                        .as_ref()
+                        .map(|checkpoint| checkpoint.record.generation),
+                    disk_generation,
+                    compound_route,
+                }
+            };
+        let Some(mut intent) = self.state.native.pending_rewrite.take() else {
+            return Err(make_refusal(
+                self,
+                NativeRewriteRefusalBranch::NoIntent,
+                None,
+                false,
+            ));
+        };
+        if self.state.native.reload_after_reject {
+            let compound_route = self.native_rewrites_are_compound();
+            tracing::info!(
+                kind = intent.kind,
+                "native rewrite deferred: reload after timeout is still pending"
+            );
+            return Err(make_refusal(
+                self,
+                NativeRewriteRefusalBranch::ReloadPending,
+                None,
+                compound_route,
+            ));
+        }
         let mut reconciled = false;
         loop {
             let conversation = &self.state.conversation;
@@ -510,7 +702,12 @@ impl ChatStateActor {
                     != Some(intent.base_boundary.clone())
             {
                 tracing::info!(kind = intent.kind, "native rewrite dropped: memory changed under it");
-                return false;
+                return Err(make_refusal(
+                    self,
+                    NativeRewriteRefusalBranch::MemoryChanged,
+                    None,
+                    self.native_rewrites_are_compound(),
+                ));
             }
             let before = conversation.clone();
             let mut after = intent.image.clone();
@@ -525,27 +722,57 @@ impl ChatStateActor {
                 .and_then(|pin| pin.before(&before))
                 .map_or_else(|| crate::persistence::native::canonical_before(&before), Ok)
             else {
-                return false;
+                return Err(make_refusal(
+                    self,
+                    NativeRewriteRefusalBranch::BeforeEncodeFailed,
+                    None,
+                    self.native_rewrites_are_compound(),
+                ));
             };
             // The plain path (no pending projection, no compound lineage) is the guarded replace:
             // the storage refuses it under a compound authority and checks `before`.
-            let write = if self.native_rewrites_are_compound() {
+            let compound_route = self.native_rewrites_are_compound();
+            let write = if compound_route {
+                let read_limit = std::time::Duration::from_secs(5);
+                let read_started = tokio::time::Instant::now();
                 let read = match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                    read_limit,
                     self.persistence.read_native_history(),
                 )
                 .await
                 {
                     Ok(Ok(Ok(read))) => read,
+                    Err(_) => {
+                        self.record_native_timeout("rewrite_read", read_limit, read_started);
+                        tracing::info!(
+                            kind = intent.kind,
+                            "native rewrite deferred: the disk authority could not be read"
+                        );
+                        return Err(make_refusal(
+                            self,
+                            NativeRewriteRefusalBranch::DiskReadFailed,
+                            None,
+                            true,
+                        ));
+                    }
                     other => {
                         tracing::info!(
                             kind = intent.kind,
                             reason = ?other.map(|reply| reply.map(|read| read.map(|_| ()))),
                             "native rewrite deferred: the disk authority could not be read"
                         );
-                        return false;
+                        return Err(make_refusal(
+                            self,
+                            NativeRewriteRefusalBranch::DiskReadFailed,
+                            None,
+                            true,
+                        ));
                     }
                 };
+                let disk_generation = read
+                    .checkpoint
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.record.generation);
                 let known =
                     self.state.native.checkpoint.as_ref().map(|checkpoint| &checkpoint.bytes);
                 if read.checkpoint.as_ref().map(|checkpoint| &checkpoint.bytes) != known {
@@ -578,13 +805,23 @@ impl ChatStateActor {
                             ?result,
                             "native rewrite dropped: the pending projection was reconciled under it"
                         );
-                        return false;
+                        return Err(make_refusal(
+                            self,
+                            NativeRewriteRefusalBranch::PendingProjectionReconciled,
+                            disk_generation,
+                            true,
+                        ));
                     }
                     tracing::info!(
                         kind = intent.kind,
                         "native rewrite deferred: the disk authority is not the one memory knows"
                     );
-                    return false;
+                    return Err(make_refusal(
+                        self,
+                        NativeRewriteRefusalBranch::DiskAuthorityMismatch,
+                        disk_generation,
+                        true,
+                    ));
                 }
                 // kp-wedge (B_anchor): the first compound CASes on the legacy head memory knows,
                 // not on whichever head the read found (formal's WedgeFix CasOK: Disk = mak).
@@ -604,14 +841,24 @@ impl ChatStateActor {
                         kind = intent.kind,
                         "native rewrite deferred: the disk's legacy head is not the one memory knows"
                     );
-                    return false;
+                    return Err(make_refusal(
+                        self,
+                        NativeRewriteRefusalBranch::LegacyAnchorMismatch,
+                        disk_generation,
+                        true,
+                    ));
                 }
                 match &read.checkpoint {
                     Some(checkpoint) => match checkpoint.prepare_rewrite_from(before_file.clone(), &before, &after) {
                         Ok(write) => Some(write),
                         Err(reason) => {
                             tracing::warn!(kind = intent.kind, ?reason, "native rewrite deferred: compound refused");
-                            return false;
+                            return Err(make_refusal(
+                                self,
+                                NativeRewriteRefusalBranch::CompoundRefused,
+                                disk_generation,
+                                true,
+                            ));
                         }
                     },
                     None => None,
@@ -622,15 +869,25 @@ impl ChatStateActor {
             // kp-wedge item 2: the storage decides a plain rewrite under a legacy head from the
             // disk (formal's `stalehead`); memory sends no flag.
             let Ok(rewrite) = NativeHistoryRewrite::with_before(before_file, &after, write.clone()) else {
-                return false;
+                return Err(make_refusal(
+                    self,
+                    NativeRewriteRefusalBranch::RewriteBuildFailed,
+                    None,
+                    compound_route,
+                ));
             };
             // Ruling A: a strip intent has the storage write the durable pre-strip copy first.
             let rewrite = rewrite.with_pre_strip_backup(intent.strip_backup);
+            let write_limit = std::time::Duration::from_secs(5);
+            let write_started = tokio::time::Instant::now();
             let acknowledged = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
+                write_limit,
                 self.persistence.persist_native_rewrite_and_ack(rewrite.clone()),
             )
             .await;
+            if acknowledged.is_err() {
+                self.record_native_timeout("rewrite_write", write_limit, write_started);
+            }
             let landed = match acknowledged {
                 Ok(Ok(Ok(()))) => Some(true),
                 // Refused before any write: the CAS on the authority, or a pre-strip copy that
@@ -644,24 +901,44 @@ impl ChatStateActor {
                 Some(true) => {}
                 Some(false) => {
                     tracing::info!(kind = intent.kind, "native rewrite deferred: the rewrite did not commit");
-                    return false;
+                    return Err(make_refusal(
+                        self,
+                        NativeRewriteRefusalBranch::CommitRefused,
+                        None,
+                        compound_route,
+                    ));
                 }
                 None => {
-                    // The write may still land after both deadlines (formal's LATE): disk would
-                    // be rewritten with memory on the old history, so fail native closed.
+                    // The write may still land after both deadlines (formal's LATE): fail native
+                    // closed and keep the rewrite so the FIFO-barriered reload can adopt it (C3)
+                    // if it lands, or recover if it did not land (C2). Never overwrite an earlier
+                    // known-bad latch (`fail_native_io` preserves it and keeps `clearable = false`).
                     tracing::error!(
                         kind = intent.kind,
                         "native rewrite outcome unknown: native history fails closed"
                     );
-                    self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
-                    return false;
+                    self.state.native.timed_out_rewrite = Some(NativeTimedOutRewrite {
+                        intent,
+                        before_len: before.len(),
+                        before_boundary: history_boundary(&before).ok(),
+                        after,
+                        rewrite,
+                    });
+                    self.fail_native_io(NativeUnavailable::Indeterminate, true);
+                    return Err(make_refusal(
+                        self,
+                        NativeRewriteRefusalBranch::OutcomeUnknown,
+                        None,
+                        compound_route,
+                    ));
                 }
             }
+            self.state.native.timed_out_rewrite = None;
             if let Some(write) = write {
-                self.state.native.checkpoint = Some(write.checkpoint);
+                self.install_native_checkpoint(Some(write.checkpoint));
             }
             self.install_rewritten_conversation(after, intent.compaction, intent.reseed);
-            return true;
+            return Ok(());
         }
     }
 
@@ -670,12 +947,14 @@ impl ChatStateActor {
         &mut self,
         rewrite: &crate::persistence::native::NativeHistoryRewrite,
     ) -> Option<bool> {
-        let Ok(Ok(Ok(read))) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.persistence.read_native_reconcile(),
-        )
-        .await
-        else {
+        let limit = std::time::Duration::from_secs(5);
+        let started = tokio::time::Instant::now();
+        let reply = tokio::time::timeout(limit, self.persistence.read_native_reconcile()).await;
+        if reply.is_err() {
+            self.record_native_timeout("rewrite_reconcile_read", limit, started);
+            return None;
+        }
+        let Ok(Ok(Ok(read))) = reply else {
             return None;
         };
         Some(match &rewrite.write {
@@ -685,7 +964,7 @@ impl ChatStateActor {
     }
 
     /// Memory takes a committed rewrite; a compaction or a full replace also reseeds token totals.
-    fn install_rewritten_conversation(
+    pub(super) fn install_rewritten_conversation(
         &mut self,
         items: Vec<ConversationItem>,
         compaction: bool,
@@ -721,42 +1000,18 @@ impl ChatStateActor {
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(limit, self.persistence.read_native_history()).await;
         if result.is_err() {
-            super::warn_native_timeout("bootstrap_read", limit, started);
+            self.record_native_timeout("bootstrap_read", limit, started);
         }
         match result {
             Ok(Ok(Ok(read))) => {
                 if let Some(checkpoint) = &read.checkpoint
                     && let Err(reason) = checkpoint.matches_history(&self.state.conversation)
                 {
-                    self.state.native.unavailable = Some(reason);
+                    self.fail_native_known_bad(reason, false);
                 }
                 self.state.native.lineage = Some(read.lineage);
-                self.state.native.checkpoint = read.checkpoint;
-                let producing = self
-                    .state
-                    .native
-                    .checkpoint
-                    .as_ref()
-                    .map_or(0, |checkpoint| {
-                        checkpoint
-                            .source
-                            .producing_bindings
-                            .iter()
-                            .filter_map(|binding| binding.generation)
-                            .max()
-                            .unwrap_or(0)
-                    });
-                let compound = self
-                    .state
-                    .native
-                    .checkpoint
-                    .as_ref()
-                    .and_then(|checkpoint| checkpoint.compound_proof.as_ref())
-                    .map_or(0, |proof| proof.metadata().binding_generation);
-                match producing.max(compound).checked_add(1) {
-                    Some(floor) => { self.state.native.install_generation = floor; self.state.native.binding_generation = floor; }
-                    None => self.state.native.unavailable = Some(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Capacity),
-                }
+                self.install_native_checkpoint(read.checkpoint);
+                self.raise_native_generation_floors();
                 // n17: snapshot the owner-less Pending primaries once, before any lease exists,
                 // and reject them before the kp-port-b load pass.
                 self.state.native.orphan_primaries = self
@@ -770,8 +1025,12 @@ impl ChatStateActor {
                 // kp-port-b load pass; with no bound build yet this is Inactive.
                 self.apply_native_load_cancels(false);
             }
-            Ok(Ok(Err(reason))) => self.state.native.unavailable = Some(reason),
-            _ => self.state.native.unavailable = Some(NativeUnavailable::Indeterminate),
+            Ok(Ok(Err(reason))) => {
+                self.fail_native_io(reason, Self::is_clearable_io_reason(reason));
+            }
+            _ => {
+                self.fail_native_io(NativeUnavailable::Indeterminate, true);
+            }
         }
     }
 
@@ -864,7 +1123,7 @@ impl ChatStateActor {
             .native
             .leases
             .values()
-            .filter(|lease| !lease.capability.is_finished())
+            .filter(|lease| !lease.capability.is_finished() && !lease.capability.is_unavailable())
             .try_fold(0u64, |total, lease| {
                 total
                     .checked_add(lease.reserved_bytes)
@@ -889,6 +1148,7 @@ impl ChatStateActor {
                 publication,
                 primary_pending: None,
                 primary_decision: None,
+                capture_failure: None,
                 origin: None,
                 receipt: None,
             },
@@ -980,11 +1240,26 @@ impl ChatStateActor {
                 owner.inputs = None;
             }
             if !owner.admitted {
-                self.state.native.leases.remove(&lease.ordinal());
+                if owner.capture_failure.is_none() {
+                    self.state.native.leases.remove(&lease.ordinal());
+                } else {
+                    // The lease stays so the status query can still read its capture
+                    // failure, but a finished lease rejects every later attempt, so its
+                    // buffered attempts can never be published. Keeping them would make
+                    // `native_source_unretained` true and refuse compaction, for good
+                    // under a known-bad latch that stops begin from collecting the lease.
+                    owner.pending.clear();
+                }
             }
             return Ok(NativeAppendAck::Released);
         };
-        let encoded = encode_native(attempt.as_ref(), NATIVE_RESPONSE_BYTES)?;
+        let encoded = match encode_native(attempt.as_ref(), NATIVE_RESPONSE_BYTES) {
+            Ok(encoded) => encoded,
+            Err(reason) => {
+                Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
+                return Err(reason);
+            }
+        };
         let observation_digest = digest(&encoded);
         if let Some(checkpoint) = &self.state.native.checkpoint
             && let Some(old) = checkpoint.ledger.observations.iter().find(|old| {
@@ -996,6 +1271,10 @@ impl ChatStateActor {
             if old.digest == observation_digest {
                 return Ok(NativeAppendAck::Unchanged);
             }
+            Self::record_lease_capture_failure(
+                &mut owner.capture_failure,
+                NativeUnavailable::ConflictingObservation,
+            );
             lease.unavailable(NativeUnavailable::ConflictingObservation);
             return Err(NativeUnavailable::ConflictingObservation);
         }
@@ -1007,25 +1286,61 @@ impl ChatStateActor {
             .iter()
             .find(|old| old.attempt == attempt.attempt)
         {
-            if encode_native(old.as_ref(), NATIVE_RESPONSE_BYTES)? == encoded {
+            let old_encoded = match encode_native(old.as_ref(), NATIVE_RESPONSE_BYTES) {
+                Ok(encoded) => encoded,
+                Err(reason) => {
+                    Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
+                    return Err(reason);
+                }
+            };
+            if old_encoded == encoded {
                 return Ok(NativeAppendAck::Unchanged);
             }
+            Self::record_lease_capture_failure(
+                &mut owner.capture_failure,
+                NativeUnavailable::ConflictingObservation,
+            );
             lease.unavailable(NativeUnavailable::ConflictingObservation);
             return Err(NativeUnavailable::ConflictingObservation);
         }
+        // Guard pre-issued leases against writing under an active unavailable latch or pending
+        // reload: never bypass known-bad states or overwrite them with Indeterminate (Finding 1/3).
+        if let Some(reason) = self.state.native.unavailable {
+            Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
+            lease.unavailable(reason);
+            return Err(reason);
+        }
+        if self.state.native.reload_after_reject {
+            Self::record_lease_capture_failure(
+                &mut owner.capture_failure,
+                NativeUnavailable::Indeterminate,
+            );
+            return Err(NativeUnavailable::Indeterminate);
+        }
         if !attempt.admitted && !owner.admitted {
-            let pending_bytes = owner
-                .pending
-                .iter()
-                .try_fold(encoded.len() as u64, |total, item| {
-                    total.checked_add(
-                        encode_native(item.as_ref(), NATIVE_RESPONSE_BYTES)
-                            .ok()?
-                            .len() as u64,
-                    )
-                })
-                .ok_or(NativeUnavailable::Capacity)?;
+            let Some(pending_bytes) =
+                owner
+                    .pending
+                    .iter()
+                    .try_fold(encoded.len() as u64, |total, item| {
+                        total.checked_add(
+                            encode_native(item.as_ref(), NATIVE_RESPONSE_BYTES)
+                                .ok()?
+                                .len() as u64,
+                        )
+                    })
+            else {
+                Self::record_lease_capture_failure(
+                    &mut owner.capture_failure,
+                    NativeUnavailable::Capacity,
+                );
+                return Err(NativeUnavailable::Capacity);
+            };
             if pending_bytes > NATIVE_CONTROL_BYTES {
+                Self::record_lease_capture_failure(
+                    &mut owner.capture_failure,
+                    NativeUnavailable::Capacity,
+                );
                 return Err(NativeUnavailable::Capacity);
             }
             owner.pending.push(attempt);
@@ -1065,8 +1380,9 @@ impl ChatStateActor {
                 std::sync::Arc::new(candidate)
             }
             Err(reason) => {
+                Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
                 lease.unavailable(reason);
-                self.state.native.unavailable = Some(reason);
+                self.fail_native_known_bad(reason, false);
                 return Err(reason);
             }
         };
@@ -1104,6 +1420,12 @@ impl ChatStateActor {
         .await;
         if result.is_err() {
             super::warn_native_timeout("capture_write", limit, started);
+            self.state.native.last_timeout_site = Some("capture_write");
+            let _ = self.event_tx.send(ChatStateEvent::NativeHistoryTimeout {
+                site: "capture_write",
+                limit_ms: u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
         }
         match result {
             Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
@@ -1129,7 +1451,15 @@ impl ChatStateActor {
                         candidate.pending_primary(&lease, &attempts, &self.state.conversation)
                     });
                 match installed {
-                    Ok(pending) => owner.primary_pending = pending,
+                    Ok(pending) => {
+                        owner.primary_pending = pending;
+                        if owner
+                            .capture_failure
+                            .is_some_and(Self::is_clearable_io_reason)
+                        {
+                            owner.capture_failure = None;
+                        }
+                    }
                     Err(reason) => {
                         tracing::warn!(
                             site = "capture_install",
@@ -1137,26 +1467,80 @@ impl ChatStateActor {
                             generation = candidate.record.generation,
                             "native capture write acknowledged but not installed; native history fails closed"
                         );
-                        self.state.native.unavailable = Some(reason);
+                        // C6: disk already advanced to `candidate.record.generation`, so reload
+                        // disk for compaction, but NEVER clear `unavailable` (even for
+                        // `Indeterminate` — preserves `InstallFailClosed`).
+                        if let Some(owner) = self.state.native.leases.get_mut(&lease.ordinal()) {
+                            Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
+                        }
+                        self.fail_native_known_bad(reason, true);
                         lease.unavailable(reason);
                         return Err(reason);
                     }
                 }
-                self.state.native.checkpoint =
-                    Some(Self::anchor_on_legacy_head(candidate, &transaction));
+                self.install_native_checkpoint(Some(Self::anchor_on_legacy_head(
+                    candidate,
+                    &transaction,
+                )));
                 Ok(NativeAppendAck::Applied { generation, digest })
             }
             Ok(Ok(Err(reason))) => {
-                self.state.native.unavailable = Some(reason);
+                if let Some(owner) = self.state.native.leases.get_mut(&lease.ordinal()) {
+                    Self::record_lease_capture_failure(&mut owner.capture_failure, reason);
+                }
+                self.fail_native_io(reason, true);
                 lease.unavailable(reason);
                 Err(reason)
             }
             _ => {
-                self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+                if let Some(owner) = self.state.native.leases.get_mut(&lease.ordinal()) {
+                    Self::record_lease_capture_failure(
+                        &mut owner.capture_failure,
+                        NativeUnavailable::Indeterminate,
+                    );
+                }
+                self.fail_native_io(NativeUnavailable::Indeterminate, true);
                 lease.unavailable(NativeUnavailable::Indeterminate);
                 Err(NativeUnavailable::Indeterminate)
             }
         }
+    }
+
+    pub(super) fn native_primary_capture_status(
+        &self,
+        lease: &xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        expects_primary: bool,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        if let Some(reason) = self.state.native.unavailable {
+            return Err(reason);
+        }
+        if self.state.native.reload_after_reject {
+            return Err(NativeUnavailable::Indeterminate);
+        }
+        let Some(owner) = self.state.native.leases.get(&lease.ordinal()) else {
+            if !expects_primary && !lease.is_unavailable() && lease.is_finished() {
+                return Ok(());
+            }
+            return Err(if lease.is_unavailable() {
+                NativeUnavailable::Indeterminate
+            } else {
+                NativeUnavailable::StaleHistory
+            });
+        };
+        if !owner.capability.same_lease(lease)
+            || self.state.native.lineage.as_deref() != Some(lease.lineage())
+        {
+            return Err(NativeUnavailable::StaleHistory);
+        }
+        if let Some(reason) = owner.capture_failure {
+            return Err(reason);
+        }
+        if expects_primary && owner.primary_pending.is_none() {
+            return Err(NativeUnavailable::Indeterminate);
+        }
+        Ok(())
     }
 
     pub(super) async fn resolve_native_primary(
@@ -1190,13 +1574,32 @@ impl ChatStateActor {
                 Err(NativeUnavailable::ConflictingObservation)
             };
         }
-        if let Some(reason) = self.state.native.unavailable {
+        let pending = owner.primary_pending.clone();
+        let capture_failure = owner.capture_failure;
+        let refusal = self.state.native.unavailable.or_else(|| {
+            self.state
+                .native
+                .reload_after_reject
+                .then_some(NativeUnavailable::Indeterminate)
+        });
+        if let Some(reason) = refusal {
+            if let Some(owner) = self.state.native.leases.get_mut(&lease.ordinal()) {
+                if let Some(pending) = owner.primary_pending.take() {
+                    let key = (
+                        owner.capability.request().to_owned(),
+                        lease.ordinal(),
+                        pending.attempt(),
+                    );
+                    if !self.state.native.orphan_primaries.contains(&key) {
+                        self.state.native.orphan_primaries.push(key);
+                    }
+                }
+                owner.inputs = None;
+            }
+            lease.unavailable(reason);
             return Err(reason);
         }
-        let pending = owner
-            .primary_pending
-            .clone()
-            .ok_or(NativeUnavailable::StaleHistory)?;
+        let pending = pending.ok_or(capture_failure.unwrap_or(NativeUnavailable::StaleHistory))?;
         if decision == NativePrimaryDecision::Committed && !pending.authorized() {
             return Err(NativeUnavailable::Cancelled);
         }
@@ -1245,14 +1648,16 @@ impl ChatStateActor {
         )
         .await;
         if result.is_err() {
-            super::warn_native_timeout("primary_write", limit, started);
+            self.record_native_timeout("primary_write", limit, started);
         }
         match result {
             Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
                 if generation == candidate.record.generation && digest == expected_digest =>
             {
-                self.state.native.checkpoint =
-                    Some(Self::anchor_on_legacy_head(candidate, &transaction));
+                self.install_native_checkpoint(Some(Self::anchor_on_legacy_head(
+                    candidate,
+                    &transaction,
+                )));
                 let owner = self
                     .state
                     .native
@@ -1265,12 +1670,20 @@ impl ChatStateActor {
                 Ok(NativeAppendAck::Applied { generation, digest })
             }
             Ok(Ok(Err(reason))) => {
-                self.state.native.unavailable = Some(reason);
+                if let Some(owner) = self.state.native.leases.get_mut(&lease.ordinal()) {
+                    owner.primary_pending = None;
+                    owner.inputs = None;
+                }
+                self.fail_native_io(reason, true);
                 lease.unavailable(reason);
                 Err(reason)
             }
             _ => {
-                self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+                if let Some(owner) = self.state.native.leases.get_mut(&lease.ordinal()) {
+                    owner.primary_pending = None;
+                    owner.inputs = None;
+                }
+                self.fail_native_io(NativeUnavailable::Indeterminate, true);
                 lease.unavailable(NativeUnavailable::Indeterminate);
                 Err(NativeUnavailable::Indeterminate)
             }
@@ -1382,7 +1795,7 @@ impl ChatStateActor {
                 Ok(Some(candidate)) => std::sync::Arc::new(candidate),
                 Ok(None) => return NativeCancelQueued::NoTarget,
                 Err(reason) => {
-                    self.state.native.unavailable = Some(reason);
+                    self.fail_native_known_bad(reason, false);
                     return NativeCancelQueued::Held;
                 }
             };
@@ -1442,11 +1855,12 @@ impl ChatStateActor {
         if self.state.native.orphan_primaries.is_empty()
             || !(selected || self.native_cancel_writes_in_inactive())
             || self.state.native.unavailable.is_some()
+            || self.state.native.reload_after_reject
         {
             return;
         }
-        let keys = std::mem::take(&mut self.state.native.orphan_primaries);
-        for key in keys {
+        let mut keys = std::mem::take(&mut self.state.native.orphan_primaries).into_iter();
+        while let Some(key) = keys.next() {
             let Some(previous) = self.state.native.checkpoint.clone() else {
                 return;
             };
@@ -1455,7 +1869,7 @@ impl ChatStateActor {
                 Ok(None) => continue,
                 Err(reason) => {
                     tracing::warn!(site = "orphan_primary_reject", request = %key.0, ?reason, "native orphan primary reject refused; leaving it Pending");
-                    return;
+                    continue;
                 }
             };
             let transaction = format!("primary-reject:{}:{}:{}", key.0, key.1, key.2);
@@ -1483,9 +1897,18 @@ impl ChatStateActor {
                     } else {
                         Self::anchor_on_legacy_head(candidate, &transaction)
                     };
-                    self.state.native.checkpoint = Some(installed);
+                    self.install_native_checkpoint(Some(installed));
                 }
                 outcome => {
+                    // Treat timeout, dropped reply, mismatched ack, AND `Err(Indeterminate)`
+                    // (lock-busy / post-publish unknown outcome) as unknown outcomes so `key` is
+                    // re-queued for the reload pass; give up on explicit non-clearable storage
+                    // errors like `Persistence` per n17 failure policy 4 so a read-only disk does
+                    // not retry infinitely.
+                    let unknown_outcome = !matches!(
+                        outcome,
+                        Ok(Ok(Err(reason))) if !Self::is_clearable_io_reason(reason)
+                    );
                     let outcome = match outcome {
                         Ok(Ok(Ok(_))) => "mismatched ack".to_string(),
                         Ok(Ok(Err(reason))) => format!("{reason:?}"),
@@ -1493,6 +1916,12 @@ impl ChatStateActor {
                         Err(_) => "timeout".to_string(),
                     };
                     tracing::warn!(site = "orphan_primary_reject", request = %key.0, outcome = %outcome, "native orphan primary reject write failed; leaving it Pending");
+                    let mut remaining = Vec::new();
+                    if unknown_outcome {
+                        remaining.push(key);
+                    }
+                    remaining.extend(keys);
+                    self.state.native.orphan_primaries = remaining;
                     // q2: the write may still be queued and land late, so memory is unknown
                     // until the next command re-reads the disk. Native stays available.
                     self.state.native.reload_after_reject = true;
@@ -1557,12 +1986,17 @@ impl ChatStateActor {
         for ack in acks {
             let received = tokio::time::timeout_at(deadline, ack.receiver).await;
             if received.is_err() && !std::mem::replace(&mut warned, true) {
-                super::warn_native_timeout("cancel_ack_settle", limit, started);
+                self.record_native_timeout("cancel_ack_settle", limit, started);
             }
             let failure = match received {
                 Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
                     if generation == ack.generation && digest == ack.digest =>
                 {
+                    self.state.native.confirmed_generation = self
+                        .state
+                        .native
+                        .confirmed_generation
+                        .max(generation);
                     // kp-wedge (B_anchor step 1): once the ordinary cancel write is acknowledged,
                     // memory's checkpoint (still that write's) is anchored on its legacy head.
                     if let Some(transaction) = &ack.legacy_transaction
@@ -1570,15 +2004,17 @@ impl ChatStateActor {
                         && crate::persistence::native::digest(&checkpoint.bytes) == ack.digest
                         && checkpoint.legacy_anchor.is_none()
                     {
-                        self.state.native.checkpoint =
-                            Some(Self::anchor_on_legacy_head(checkpoint, transaction));
+                        self.install_native_checkpoint(Some(Self::anchor_on_legacy_head(
+                            checkpoint,
+                            transaction,
+                        )));
                     }
                     continue;
                 }
                 Ok(Ok(Err(reason))) => reason,
                 _ => NativeUnavailable::Indeterminate,
             };
-            self.state.native.unavailable.get_or_insert(failure);
+            self.fail_native_io(failure, true);
         }
     }
 

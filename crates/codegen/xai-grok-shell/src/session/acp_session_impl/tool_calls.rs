@@ -355,19 +355,26 @@ impl SessionActor {
         if let Some(model) = requested_model.as_deref() {
             tracing::Span::current().record("model_id", model);
         }
+        let mut native_unavailable_epoch = 0;
         let native_handoff = if self.current_row_native_history().await
             == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
         {
-            self.chat_state_handle
-                .read_native_history()
-                .await
-                .map_err(|reason| {
-                    crate::sampling::error::local_error(
+            let (read, unavailable_epoch) = self
+                .chat_state_handle
+                .read_native_history_with_epoch()
+                .await;
+            native_unavailable_epoch = unavailable_epoch;
+            let read = match read {
+                Ok(read) => read,
+                Err(reason) => {
+                    self.pin_native_hold_for_owning_turn().await;
+                    return Err(crate::sampling::error::local_error(
                         "native_history_read_refused",
                         format!("native history read refused: {reason:?}"),
-                    )
-                })?
-                .checkpoint
+                    ));
+                }
+            };
+            read.checkpoint
                 .and_then(|checkpoint| {
                     let origin = checkpoint.source.producing_bindings.last()?.clone();
                     (checkpoint.ledger.lifecycle.exchanges.get(&origin.request).map(String::as_str)
@@ -442,7 +449,8 @@ impl SessionActor {
             None
         };
         if native_handoff.is_some() {
-            self.arm_native_hold_latch().await;
+            self.arm_native_hold_latch_at_epoch(native_unavailable_epoch)
+                .await;
         }
         let mut final_result: Option<ToolLoop> = None;
         let mut deferred_followups: Vec<ConversationItem> = Vec::new();
