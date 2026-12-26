@@ -330,6 +330,7 @@ mod tests {
                 tool_configuration: Some(serde_json::json!({"enabled": false})),
             }]),
             mcp_toolset_server: Some("u2-server".into()),
+            ws_config: crate::config::ResponsesWsConfig::default(),
         }
     }
 

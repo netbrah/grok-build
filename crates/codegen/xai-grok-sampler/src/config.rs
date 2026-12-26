@@ -28,6 +28,47 @@ pub struct CodexChild {
     pub window_id: String,
 }
 
+/// Rollout-configurable timings and opt-in flags for OpenAI Responses WebSocket v2 transport.
+/// Ephemeral transport policy; never persisted in SessionJournal v2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ResponsesWsConfig {
+    /// Opt-in flag enabling Responses WebSocket v2 transport on eligible routes (default `false`).
+    pub enabled: bool,
+    /// Opt-in flag enabling `generate=false` WebSocket prewarm before Turn 1 (default `false`).
+    pub prewarm_enabled: bool,
+    /// WebSocket handshake + connect timeout in milliseconds (default `15_000`).
+    pub connect_timeout_ms: u64,
+    /// Maximum wait on Turn 1 connect before falling back cleanly to HTTP SSE (default `1_500`).
+    pub turn_connect_wait_ms: u64,
+    /// Idle close timeout when no turn or tool execution is active (default `180_000`).
+    pub idle_close_ms: u64,
+    /// Idle close timeout while awaiting local tool execution outputs (default `600_000`).
+    pub tool_wait_idle_close_ms: u64,
+    /// WebSocket ping keepalive interval sent only during active turns or tool wait (default `30_000`).
+    pub ping_interval_ms: u64,
+    /// Pre-output transport failure ceiling before disabling WS for the remainder of the session (default `2`).
+    pub max_transport_failures: u32,
+    /// Maximum WebSocket `response.create` frames per turn including warmup and pre-output reconnects (default `2`).
+    pub max_ws_creates_per_turn: u32,
+}
+
+impl Default for ResponsesWsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            prewarm_enabled: false,
+            connect_timeout_ms: 15_000,
+            turn_connect_wait_ms: 1_500,
+            idle_close_ms: 180_000,
+            tool_wait_idle_close_ms: 600_000,
+            ping_interval_ms: 30_000,
+            max_transport_failures: 2,
+            max_ws_creates_per_turn: 2,
+        }
+    }
+}
+
 /// All knobs that control a single sampling request.
 /// Auth is selected separately via `auth_scheme`, while `api_backend` controls only the request/response protocol shape.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -209,6 +250,9 @@ pub struct SamplerConfig {
     /// or ambient API key. Skipped by serde/JsonSchema so config schema is unchanged.
     #[serde(skip)]
     pub uses_session_token: bool,
+    /// Rollout-configurable OpenAI Responses WebSocket v2 transport settings (ephemeral, never persisted in journals).
+    #[serde(default)]
+    pub ws_config: ResponsesWsConfig,
 }
 
 impl Default for SamplerConfig {
@@ -269,6 +313,7 @@ impl Default for SamplerConfig {
             codex_child: None,
             route: None,
             uses_session_token: false,
+            ws_config: ResponsesWsConfig::default(),
         }
     }
 }

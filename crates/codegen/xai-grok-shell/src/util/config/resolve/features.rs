@@ -441,3 +441,159 @@ mod multi_agent_v2_feature_tests {
         ));
     }
 }
+
+/// Opt-in OpenAI Responses WebSocket v2 transport gate (registry row
+/// `responses_websocket_v2`, default off):
+/// requirements pin > `GROK_RESPONSES_WEBSOCKET_V2` > `[features] responses_websocket_v2` > default (false).
+pub(crate) fn resolve_responses_websocket_v2_feature() -> bool {
+    use crate::agent::config::{Feature, FeatureSources};
+    let user_cfg = crate::config::load_effective_config().ok();
+    let requirements = crate::config::load_merged_requirements();
+    let env = FeatureSources::from_process_env(Feature::ResponsesWebsocketV2).env;
+    compose_responses_websocket_v2_feature(requirements.as_ref(), user_cfg.as_ref(), env)
+}
+
+fn compose_responses_websocket_v2_feature(
+    requirements: Option<&TomlValue>,
+    user: Option<&TomlValue>,
+    env: Option<bool>,
+) -> bool {
+    use crate::agent::config::{Feature, FeatureSources};
+    let feature = Feature::ResponsesWebsocketV2;
+    let from_toml = |v: Option<&TomlValue>| -> Option<bool> {
+        v?.get("features")?.get(feature.key())?.as_bool()
+    };
+    feature
+        .resolve(FeatureSources {
+            pin: from_toml(requirements),
+            env,
+            config: from_toml(user),
+            remote: None,
+        })
+        .value
+}
+
+/// Resolve rollout-configurable Responses WebSocket v2 settings from the
+/// `[features] responses_websocket_v2` flag and optional `[responses_ws]` timing overrides.
+pub(crate) fn resolve_responses_ws_config() -> xai_grok_sampler::ResponsesWsConfig {
+    use crate::agent::config::{Feature, FeatureSources};
+    let user_cfg = crate::config::load_effective_config().ok();
+    let requirements = crate::config::load_merged_requirements();
+    let env = FeatureSources::from_process_env(Feature::ResponsesWebsocketV2).env;
+    compose_responses_ws_config(requirements.as_ref(), user_cfg.as_ref(), env)
+}
+
+fn compose_responses_ws_config(
+    requirements: Option<&TomlValue>,
+    user: Option<&TomlValue>,
+    env: Option<bool>,
+) -> xai_grok_sampler::ResponsesWsConfig {
+    let mut cfg = xai_grok_sampler::ResponsesWsConfig {
+        enabled: compose_responses_websocket_v2_feature(requirements, user, env),
+        ..Default::default()
+    };
+    let Some(table) = user.and_then(|v| v.get("responses_ws")).and_then(|v| v.as_table()) else {
+        return cfg;
+    };
+    let read_u64 = |key: &str| table.get(key).and_then(|v| v.as_integer()).and_then(|n| u64::try_from(n).ok());
+    let read_u32 = |key: &str| table.get(key).and_then(|v| v.as_integer()).and_then(|n| u32::try_from(n).ok());
+    if let Some(v) = table.get("prewarm_enabled").and_then(|v| v.as_bool()) {
+        cfg.prewarm_enabled = v;
+    }
+    if let Some(v) = read_u64("connect_timeout_ms") {
+        cfg.connect_timeout_ms = v;
+    }
+    if let Some(v) = read_u64("turn_connect_wait_ms") {
+        cfg.turn_connect_wait_ms = v;
+    }
+    if let Some(v) = read_u64("idle_close_ms") {
+        cfg.idle_close_ms = v;
+    }
+    if let Some(v) = read_u64("tool_wait_idle_close_ms") {
+        cfg.tool_wait_idle_close_ms = v;
+    }
+    if let Some(v) = read_u64("ping_interval_ms") {
+        cfg.ping_interval_ms = v;
+    }
+    if let Some(v) = read_u32("max_transport_failures") {
+        cfg.max_transport_failures = v;
+    }
+    if let Some(v) = read_u32("max_ws_creates_per_turn") {
+        cfg.max_ws_creates_per_turn = v;
+    }
+    cfg
+}
+
+#[cfg(test)]
+mod responses_websocket_v2_feature_tests {
+    use super::{compose_responses_websocket_v2_feature, compose_responses_ws_config};
+
+    fn features_toml(v: bool) -> toml::Value {
+        toml::from_str(&format!("[features]\nresponses_websocket_v2 = {v}\n")).unwrap()
+    }
+
+    #[test]
+    fn responses_websocket_v2_defaults_dark_and_respects_pin_over_env_over_config() {
+        assert!(!compose_responses_websocket_v2_feature(None, None, None));
+        assert!(compose_responses_websocket_v2_feature(
+            None,
+            Some(&features_toml(true)),
+            None
+        ));
+        assert!(compose_responses_websocket_v2_feature(
+            None,
+            Some(&features_toml(false)),
+            Some(true)
+        ));
+        assert!(!compose_responses_websocket_v2_feature(
+            None,
+            Some(&features_toml(true)),
+            Some(false)
+        ));
+        assert!(compose_responses_websocket_v2_feature(
+            Some(&features_toml(true)),
+            None,
+            Some(false)
+        ));
+        assert!(!compose_responses_websocket_v2_feature(
+            Some(&features_toml(false)),
+            None,
+            Some(true)
+        ));
+    }
+
+    #[test]
+    fn responses_websocket_v2_rollout_timings_merge_from_toml() {
+        let doc: toml::Value = toml::from_str(
+            r#"
+[features]
+responses_websocket_v2 = true
+
+[responses_ws]
+prewarm_enabled = true
+connect_timeout_ms = 9000
+turn_connect_wait_ms = 2000
+idle_close_ms = 120000
+tool_wait_idle_close_ms = 450000
+ping_interval_ms = 15000
+max_transport_failures = 3
+max_ws_creates_per_turn = 4
+"#,
+        )
+        .unwrap();
+        let cfg = compose_responses_ws_config(None, Some(&doc), None);
+        assert!(cfg.enabled);
+        assert!(cfg.prewarm_enabled);
+        assert_eq!(cfg.connect_timeout_ms, 9_000);
+        assert_eq!(cfg.turn_connect_wait_ms, 2_000);
+        assert_eq!(cfg.idle_close_ms, 120_000);
+        assert_eq!(cfg.tool_wait_idle_close_ms, 450_000);
+        assert_eq!(cfg.ping_interval_ms, 15_000);
+        assert_eq!(cfg.max_transport_failures, 3);
+        assert_eq!(cfg.max_ws_creates_per_turn, 4);
+
+        // Pin off disables transport even if user enabled it.
+        let pinned_off = compose_responses_ws_config(Some(&features_toml(false)), Some(&doc), None);
+        assert!(!pinned_off.enabled);
+    }
+}

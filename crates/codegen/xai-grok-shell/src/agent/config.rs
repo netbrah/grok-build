@@ -1272,6 +1272,9 @@ pub struct Config {
     pub memory_v2: crate::config::MemoryV2Settings,
     #[serde(default, skip_serializing)]
     pub compaction: CompactionConfig,
+    /// Optional rollout timing overrides for OpenAI Responses WebSocket v2 (`[responses_ws]`).
+    #[serde(default, skip_serializing)]
+    pub responses_ws: ResponsesWsRolloutConfig,
     #[serde(default, skip_serializing)]
     pub managed_mcps: crate::config::ManagedMcpsConfig,
     /// `[auth]` alias: consumed by `xai_grok_login::expand_auth_alias` before serde.
@@ -1628,6 +1631,7 @@ impl Default for Config {
             memory: crate::config::MemorySettings::default(),
             memory_v2: crate::config::MemoryV2Settings::default(),
             compaction: CompactionConfig::default(),
+            responses_ws: ResponsesWsRolloutConfig::default(),
             managed_mcps: crate::config::ManagedMcpsConfig::default(),
             auth: None,
             desktop: None,
@@ -6495,6 +6499,36 @@ pub struct AutoModeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
 }
+/// Rollout timing overrides for OpenAI Responses WebSocket v2 (`[responses_ws]`).
+/// Transport activation is gated separately by `[features] responses_websocket_v2` (default off).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ResponsesWsRolloutConfig {
+    /// Opt-in `generate=false` prewarm before Turn 1 (default `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prewarm_enabled: Option<bool>,
+    /// WebSocket connect + handshake timeout in milliseconds (default `15_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_ms: Option<u64>,
+    /// Turn 1 connect wait budget before falling back to HTTP SSE (default `1_500`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_connect_wait_ms: Option<u64>,
+    /// Idle socket close timeout between turns in milliseconds (default `180_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_close_ms: Option<u64>,
+    /// Idle socket close timeout while waiting on local tools in milliseconds (default `600_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_wait_idle_close_ms: Option<u64>,
+    /// Keepalive ping interval during active turns or tool waits in milliseconds (default `30_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ping_interval_ms: Option<u64>,
+    /// Pre-output transport failure ceiling before disabling WS for the session (default `2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_transport_failures: Option<u32>,
+    /// Maximum WS `response.create` frames per turn including warmup and reconnects (default `2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ws_creates_per_turn: Option<u32>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Features {
     /// when set, the agent may ask permission for tool executions
@@ -7695,6 +7729,7 @@ pub(crate) fn sampling_config_for_model(
         header_injector: None,
         model_family: info.model_family,
         strict_responses_input: info.strict_responses_input,
+        ws_config: crate::util::config::resolve_responses_ws_config(),
     }
 }
 pub(crate) fn inject_route_headers(

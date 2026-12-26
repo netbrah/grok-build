@@ -17,6 +17,7 @@ use crate::handle::SamplerHandle;
 use state::{ActiveRequest, ActorState};
 
 use crate::types::RequestId;
+use crate::ws_responses::WsResponsesSession;
 
 /// Construct via [`SamplerActor::spawn`]; the returned [`SamplerHandle`] is the only supported way to interact with it.
 pub struct SamplerActor {
@@ -24,10 +25,15 @@ pub struct SamplerActor {
     event_tx: mpsc::UnboundedSender<SamplingEvent>,
     state: ActorState,
     /// The actor's run loop selects on `cmd_rx.recv()` and `tasks.join_next()`.
-    /// A finished task returns its `RequestId` (for `active_requests` cleanup) and the
-    /// `<multi_agent_mode>` anchor as it stands after the egress (STABLE-REMINDER-1,
-    /// apex-ayl.110 — written back to the per-session state on join).
-    tasks: JoinSet<(RequestId, Option<MultiAgentModeAnchor>, CancellationToken)>,
+    /// A finished task returns its `RequestId` (for `active_requests` cleanup),
+    /// the `<multi_agent_mode>` anchor as it stands after the egress, and the
+    /// ephemeral `WsResponsesSession` (written back to in-memory actor state on join).
+    tasks: JoinSet<(
+        RequestId,
+        Option<MultiAgentModeAnchor>,
+        Option<WsResponsesSession>,
+        CancellationToken,
+    )>,
 }
 
 impl SamplerActor {
@@ -58,7 +64,7 @@ impl SamplerActor {
                 // Prefer cleaning up finished tasks before processing new commands, so `active_requests` does not stay stale longer than necessary
                 Some(joined) = self.tasks.join_next(), if !self.tasks.is_empty() => {
                     match joined {
-                        Ok((request_id, anchor, token)) => {
+                        Ok((request_id, anchor, ws_session, token)) => {
                             // A replacement with the same ID owns its own live token.
                             if token.is_cancelled() && self.state.active_requests.get(&request_id)
                                 .is_some_and(|active| !active.cancel_token.is_cancelled())
@@ -73,6 +79,11 @@ impl SamplerActor {
                             self.state.config.session_betas.prefix.publish_if_current(&token, || {
                                 self.state.multi_agent_mode_anchor = anchor;
                             });
+                            if let Some(ws_session) = ws_session
+                                && self.state.ws_session.is_none()
+                            {
+                                self.state.ws_session = Some(ws_session);
+                            }
                         }
                         Err(join_err) => {
                             tracing::warn!(
@@ -125,6 +136,12 @@ impl SamplerActor {
         // per-session `<multi_agent_mode>` anchor; its write-back on join is
         // authoritative (in-memory only, never persisted).
         let multi_agent_mode_anchor = self.state.multi_agent_mode_anchor.clone();
+        let ws_session = self.state.ws_session.take().or_else(|| {
+            effective_config
+                .ws_config
+                .enabled
+                .then(|| WsResponsesSession::with_shared_fallback(std::sync::Arc::clone(&self.state.ws_fallback)))
+        });
         let event_tx = self.event_tx.clone();
         let retry_policy = self.state.retry_policy.clone();
         let request_inner = *request;
@@ -137,10 +154,11 @@ impl SamplerActor {
             cancel_token.clone(),
             completion_tx,
             multi_agent_mode_anchor,
+            ws_session,
         );
         self.tasks.spawn(async move {
-            let (id, anchor) = task.await;
-            (id, anchor, cancel_token)
+            let (id, anchor, ws_session) = task.await;
+            (id, anchor, ws_session, cancel_token)
         });
     }
 

@@ -45,12 +45,12 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 <header>
 <h1>config.toml reference</h1>
 <p class="sub">xai-grok-shell · agent <code>Config</code> surface + <code>[model.&lt;id&gt;]</code> override rows · JSON Schema draft-07, rendered from the live types</p>
-<p class="ver">content hash <code>fnv1a-64 27c5f5be45e63cc3</code> · 55 root properties · 59 model-row fields · 26 enum definitions · 30 endpoint fields · 131 definitions</p>
+<p class="ver">content hash <code>fnv1a-64 845a85a7b1395e8c</code> · 56 root properties · 59 model-row fields · 26 enum definitions · 30 endpoint fields · 133 definitions</p>
 <p class="regen">regenerate: <code>cargo run -p xai-grok-shell --bin config-schema-write -- --html</code></p>
 <p class="prov">provenance: bead <code>apex-33z</code> CONFIG-REFERENCE-HTML-1 · donor pattern: codex config-schema golden via apex-hw0 (<code>config_schema.rs</code>)</p>
 </header>
 <nav class="toc">
-<a href="#root">root (55)</a>
+<a href="#root">root (56)</a>
 <a href="#model">model rows (59)</a>
 <a href="#enums">enums (26)</a>
 <a href="#endpoints">endpoints (30)</a>
@@ -58,7 +58,7 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 <input id="q" type="search" placeholder="filter field names…" autocomplete="off">
 </nav>
 <main>
-<section id="root"><h2>root properties (55)</h2>
+<section id="root"><h2>root properties (56)</h2>
 <table><thead><tr><th>property</th><th>required</th><th>type</th><th>description</th></tr></thead><tbody>
 <tr class="f" data-name="agent"><th><code><a class="ref" href="#def-AgentSelectionConfig">agent</a></code></th><td><span class="opt">optional</span></td><td class="type"><a class="ref" href="#def-AgentSelectionConfig">AgentSelectionConfig</a></td><td class="desc">Set in `config.toml` under `[agent]` to choose which agent definition is used for all sessions (unless overridden by CLI flag or ACP meta).</td></tr>
 <tr class="f" data-name="announcements"><th><code>announcements</code></th><td><span class="opt">optional</span></td><td class="type"><span class="t">array of</span> <a class="ref" href="#def-RemoteAnnouncement">RemoteAnnouncement</a></td><td class="desc">Top-level `announcements` array: consumed by `resolve_announcements`.</td></tr>
@@ -101,6 +101,7 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 <tr class="f" data-name="prompt_suggestions"><th><code><a class="ref" href="#def-PromptSuggestConfig">prompt_suggestions</a></code></th><td><span class="opt">optional</span></td><td class="type"><a class="ref" href="#def-PromptSuggestConfig">PromptSuggestConfig</a></td><td class="desc">Declared so documented sampling keys are not reported as unrecognized.</td></tr>
 <tr class="f" data-name="relay"><th><code><a class="ref" href="#def-RelayConfig">relay</a></code></th><td><span class="opt">optional</span></td><td class="type"><a class="ref" href="#def-RelayConfig">RelayConfig</a></td><td class="desc"><span class="dash">—</span></td></tr>
 <tr class="f" data-name="repo_changes_dedup"><th><code><a class="ref" href="#def-RepoChangesDedupConfig">repo_changes_dedup</a></code></th><td><span class="opt">optional</span></td><td class="type"><a class="ref" href="#def-RepoChangesDedupConfig">RepoChangesDedupConfig</a></td><td class="desc"><span class="dash">—</span></td></tr>
+<tr class="f" data-name="responses_ws"><th><code><a class="ref" href="#def-ResponsesWsRolloutConfig">responses_ws</a></code></th><td><span class="opt">optional</span></td><td class="type"><a class="ref" href="#def-ResponsesWsRolloutConfig">ResponsesWsRolloutConfig</a></td><td class="desc">Optional rollout timing overrides for OpenAI Responses WebSocket v2 (`[responses_ws]`).</td></tr>
 <tr class="f" data-name="sandbox"><th><code><a class="ref" href="#def-SandboxSettingsConfig">sandbox</a></code></th><td><span class="opt">optional</span></td><td class="type"><a class="ref" href="#def-SandboxSettingsConfig">SandboxSettingsConfig</a></td><td class="desc">`[sandbox]` section from config.toml.</td></tr>
 <tr class="f" data-name="session"><th><code><a class="ref" href="#def-SessionConfig">session</a></code></th><td><span class="opt">optional</span></td><td class="type"><a class="ref" href="#def-SessionConfig">SessionConfig</a></td><td class="desc"><span class="dash">—</span></td></tr>
 <tr class="f" data-name="shell_environment_policy"><th><code><a class="ref" href="#def-ShellEnvironmentPolicyKnownKeys">shell_environment_policy</a></code></th><td><span class="opt">optional</span></td><td class="type"><a class="ref" href="#def-ShellEnvironmentPolicyKnownKeys">ShellEnvironmentPolicyKnownKeys</a></td><td class="desc">Validation only; the value is parsed at spawn by `resolve_shell_env_policy`.</td></tr>
@@ -253,7 +254,7 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 <tr class="f" data-name="trace_upload_url"><th><code>trace_upload_url</code></th><td class="type"><span class="t">string</span><span class="optmark" title="nullable (Option)">?</span></td><td class="desc">Env: `GROK_TRACE_UPLOAD_URL`. Where trace uploads go.</td></tr>
 <tr class="f" data-name="xai_api_base_url"><th><code>xai_api_base_url</code></th><td class="type"><span class="t">string</span></td><td class="desc">Base URL for the public xAI API.</td></tr>
 </tbody></table></section>
-<section id="defs"><h2>definition index (105 — the 26 anchored vocabulary definitions live in the enum appendix)</h2>
+<section id="defs"><h2>definition index (107 — the 26 anchored vocabulary definitions live in the enum appendix)</h2>
 <table><thead><tr><th>definition</th><th>shape</th><th>description</th></tr></thead><tbody>
 <tr id="def-AgentSelectionConfig"><th><code>AgentSelectionConfig</code></th><td>object</td><td class="desc">Set in `config.toml` under `[agent]`: Priority (highest to lowest): ACP session-level `_meta.agentProfile`<br>CLI `--agent-profile` flag `[agent]` config.toml section (this config) `GROK_AGENT` env var<br>Default `grok-build` agent</td></tr>
 <tr id="def-AnnouncementCta"><th><code>AnnouncementCta</code></th><td>object</td><td class="desc">Optional call-to-action on an announcement (clients render it as a clickable link/button).<br>The server only emits it with both fields non-empty and the url https; parsing here stays tolerant like the parent struct.<br>`caption` is optional dim helper text after the button; absent means none.</td></tr>
@@ -332,6 +333,8 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 <tr id="def-RelayConfig"><th><code>RelayConfig</code></th><td>object</td><td class="desc"><span class="dash">—</span></td></tr>
 <tr id="def-RemoteAnnouncement"><th><code>RemoteAnnouncement</code></th><td>object</td><td class="desc">Announcement from remote settings or local override.</td></tr>
 <tr id="def-RepoChangesDedupConfig"><th><code>RepoChangesDedupConfig</code></th><td>object</td><td class="desc"><span class="dash">—</span></td></tr>
+<tr id="def-ResponsesWsConfig"><th><code>ResponsesWsConfig</code></th><td>object</td><td class="desc">Rollout-configurable timings and opt-in flags for OpenAI Responses WebSocket v2 transport.<br>Ephemeral transport policy; never persisted in SessionJournal v2.</td></tr>
+<tr id="def-ResponsesWsRolloutConfig"><th><code>ResponsesWsRolloutConfig</code></th><td>object</td><td class="desc">Rollout timing overrides for OpenAI Responses WebSocket v2 (`[responses_ws]`).<br>Transport activation is gated separately by `[features] responses_websocket_v2` (default off).</td></tr>
 <tr id="def-S3AccessCredentials"><th><code>S3AccessCredentials</code></th><td>object</td><td class="desc"><span class="dash">—</span></td></tr>
 <tr id="def-SamplerConfig"><th><code>SamplerConfig</code></th><td>object</td><td class="desc">All knobs that control a single sampling request.<br>Auth is selected separately via `auth_scheme`, while `api_backend` controls only the request/response protocol shape.</td></tr>
 <tr id="def-SandboxSettingsConfig"><th><code>SandboxSettingsConfig</code></th><td>object</td><td class="desc">`[sandbox]` section from config.toml.</td></tr>
@@ -363,7 +366,7 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 </tbody></table></section>
 
 </main>
-<footer>Rendered deterministically from the live schema: sorted traversal, no timestamps, std-only, self-contained (no external assets). Self-identifies via fnv1a-64 content hash <code>27c5f5be45e63cc3</code> over the canonicalized, default-stripped schema JSON. Guarded by the golden <code>agent::config_schema_tests::config_reference_html_matches</code>.</footer>
+<footer>Rendered deterministically from the live schema: sorted traversal, no timestamps, std-only, self-contained (no external assets). Self-identifies via fnv1a-64 content hash <code>845a85a7b1395e8c</code> over the canonicalized, default-stripped schema JSON. Guarded by the golden <code>agent::config_schema_tests::config_reference_html_matches</code>.</footer>
 <script>
 (function () {
   var box = document.getElementById('q');

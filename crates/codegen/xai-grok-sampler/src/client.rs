@@ -62,7 +62,8 @@ pub(crate) mod prefix;
 pub use prefix::PrefixComparison;
 
 #[path = "responses_wire.rs"]
-mod responses_wire;
+pub(crate) mod responses_wire;
+pub(crate) use responses_wire as responses_wire_attempt;
 
 pub use xai_grok_sampling_types::ApiBackend;
 
@@ -961,17 +962,17 @@ const RESPONSES_KNOWN_EVENT_TYPES: [&str; 49] = [
 ];
 
 /// Per-request `x-grok-*` headers. Empty values and absent optional fields are omitted.
-struct GrokRequestHeaders<'a> {
-    conv_id: &'a str,
-    req_id: &'a str,
-    model_id: &'a str,
-    session_id: &'a str,
-    turn_idx: Option<&'a str>,
+pub(crate) struct GrokRequestHeaders<'a> {
+    pub(crate) conv_id: &'a str,
+    pub(crate) req_id: &'a str,
+    pub(crate) model_id: &'a str,
+    pub(crate) session_id: &'a str,
+    pub(crate) turn_idx: Option<&'a str>,
     /// Turn-level resubmit attempt; the proxy counts retry traffic by it.
-    transient_retry: Option<&'a str>,
-    agent_id: &'a str,
-    deployment_id: Option<&'a str>,
-    user_id: Option<&'a str>,
+    pub(crate) transient_retry: Option<&'a str>,
+    pub(crate) agent_id: &'a str,
+    pub(crate) deployment_id: Option<&'a str>,
+    pub(crate) user_id: Option<&'a str>,
 }
 
 impl GrokRequestHeaders<'_> {
@@ -1011,6 +1012,39 @@ impl GrokRequestHeaders<'_> {
             b = b.header("x-grok-user-id", id);
         }
         b
+    }
+}
+
+/// Owned post-defaults, pre-framing Responses request shared between HTTP SSE
+/// and Responses WebSocket v2 so both transports run identical pre-send logic.
+pub struct PreparedResponsesStream {
+    pub(crate) body: serde_json::Value,
+    pub(crate) model_id: String,
+    pub(crate) conv_id: String,
+    pub(crate) req_id: String,
+    pub(crate) session_id: String,
+    pub(crate) turn_idx: Option<String>,
+    pub(crate) transient_retry: Option<String>,
+    pub(crate) agent_id: String,
+    pub(crate) deployment_id: Option<String>,
+    pub(crate) user_id: Option<String>,
+    pub(crate) deferred_seeds: Vec<serde_json::Value>,
+    pub(crate) doom_loop: Option<crate::doom_loop::DoomLoopSignalCollector>,
+}
+
+impl PreparedResponsesStream {
+    pub(crate) fn grok_headers(&self) -> GrokRequestHeaders<'_> {
+        GrokRequestHeaders {
+            conv_id: &self.conv_id,
+            req_id: &self.req_id,
+            model_id: &self.model_id,
+            session_id: &self.session_id,
+            turn_idx: self.turn_idx.as_deref(),
+            transient_retry: self.transient_retry.as_deref(),
+            agent_id: &self.agent_id,
+            deployment_id: self.deployment_id.as_deref(),
+            user_id: self.user_id.as_deref(),
+        }
     }
 }
 
@@ -1345,7 +1379,7 @@ fn decode_responses_sse_frame(
     decode_responses_sse_frame_for_model(event_name, data, dialect, "")
 }
 
-fn decode_responses_sse_frame_for_model(
+pub(crate) fn decode_responses_sse_frame_for_model(
     event_name: &str,
     data: &str,
     dialect: ResponsesWireDialect,
@@ -2165,6 +2199,7 @@ struct ClientDefaults {
     /// the operator's unpin toggle). Feeds the typed send-boundary gate
     /// (`apply_enc_affinity_gate`) at the drop_orphaned sites.
     enc_affinity_pin: Option<String>,
+    ws_config: crate::config::ResponsesWsConfig,
 }
 
 /// Endpoint URL builder, resolved once at client construction so each request only appends its path.
@@ -2476,7 +2511,7 @@ fn classify_rejection(
 }
 
 /// The one way a 401 becomes a `SamplingError::Auth` with a wire-derived credential classification: from the fragment its [`SentRequest`] captured.
-fn auth_rejected(message: String, sent_bearer: Option<&str>) -> SamplingError {
+pub(crate) fn auth_rejected(message: String, sent_bearer: Option<&str>) -> SamplingError {
     SamplingError::Auth {
         message,
         credential: SentCredential::from_sent_fragment(sent_bearer),
@@ -2981,6 +3016,7 @@ impl SamplingClient {
                 .get(xai_grok_sampling_types::ENC_AFFINITY_PIN_HEADER)
                 .map(|value| value.as_str().to_string())
                 .filter(|value| !value.is_empty()),
+            ws_config: config.ws_config,
         };
 
         let endpoint = EndpointTemplate::new(&config.base_url, &config.query_params);
@@ -3011,6 +3047,165 @@ impl SamplingClient {
     pub fn with_input_byte_limit(mut self, limit: usize) -> Self {
         self.input_byte_limit = Some(limit);
         self
+    }
+
+    pub(crate) fn ws_config(&self) -> &crate::config::ResponsesWsConfig {
+        &self.defaults.ws_config
+    }
+
+    pub(crate) fn provider_config(&self) -> &xai_grok_shell_base::provider::ProviderConfig {
+        &self.provider
+    }
+
+    pub(crate) fn base_url_str(&self) -> &str {
+        &self.base_url
+    }
+
+    pub(crate) fn responses_endpoint_url(&self) -> String {
+        self.endpoint("responses")
+    }
+
+    pub(crate) fn auth_scheme(&self) -> AuthScheme {
+        self.defaults.auth_scheme
+    }
+
+    pub(crate) fn codex_child(&self) -> Option<&crate::config::CodexChild> {
+        self.codex_child.as_ref()
+    }
+
+    pub(crate) fn model_family(&self) -> Option<xai_grok_sampling_types::ModelFamily> {
+        self.defaults.model_family
+    }
+
+    pub(crate) fn strict_responses_input(&self) -> bool {
+        self.defaults.strict_responses_input
+    }
+
+    pub(crate) fn check_ws_input_bytes(&self, bytes: usize) -> Result<()> {
+        self.check_input_bytes(bytes)
+    }
+
+    pub(crate) fn record_ws_401(&self, sent_suffix: Option<&str>) {
+        self.record_401_attribution(
+            crate::attribution::SamplingConsumer::ResponsesStream,
+            sent_suffix,
+        );
+    }
+
+    /// Build connection-level sanitized WebSocket handshake headers with fresh
+    /// bearer resolution and route header filtering.
+    pub(crate) async fn build_ws_base_headers(
+        &self,
+        grok_headers: &GrokRequestHeaders<'_>,
+    ) -> Result<HeaderMap> {
+        self.prepare_bearer().await;
+        let mut headers = self.default_headers.clone();
+        if let Some(resolver) = &self.bearer_resolver {
+            headers.remove(AUTHORIZATION);
+            headers.remove(HeaderName::from_static("x-api-key"));
+            headers.remove(HeaderName::from_static("x-goog-api-key"));
+            if let Some(fresh) = resolver.current_bearer() {
+                match self.defaults.auth_scheme {
+                    AuthScheme::XApiKey | AuthScheme::XGoogApiKey => {
+                        let name = self
+                            .defaults
+                            .auth_scheme
+                            .key_header_name()
+                            .expect("key-style scheme has a header name");
+                        if let Ok(v) = HeaderValue::from_str(&fresh) {
+                            headers.insert(HeaderName::from_static(name), v);
+                        }
+                    }
+                    AuthScheme::Bearer => {
+                        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {fresh}")) {
+                            headers.insert(AUTHORIZATION, v);
+                        }
+                    }
+                }
+            }
+        }
+        // Include only session-stable `x-grok-*` headers when permitted by the bound route.
+        if self
+            .provider
+            .permits_header("x-grok-session-id", &self.base_url)
+        {
+            crate::ws_responses::insert_nonempty_header(
+                &mut headers,
+                "x-grok-conv-id",
+                grok_headers.conv_id,
+            );
+            crate::ws_responses::insert_nonempty_header(
+                &mut headers,
+                "x-grok-session-id",
+                grok_headers.session_id,
+            );
+            crate::ws_responses::insert_nonempty_header(
+                &mut headers,
+                "x-grok-agent-id",
+                grok_headers.agent_id,
+            );
+            if let Some(id) = grok_headers.deployment_id {
+                crate::ws_responses::insert_nonempty_header(
+                    &mut headers,
+                    "x-grok-deployment-id",
+                    id,
+                );
+            }
+            if let Some(id) = grok_headers.user_id {
+                crate::ws_responses::insert_nonempty_header(&mut headers, "x-grok-user-id", id);
+            }
+        }
+        Self::filter_headers(
+            &self.provider,
+            &self.defaults.api_backend,
+            &self.base_url,
+            &mut headers,
+        );
+        // Stamp transport-owned Responses headers AFTER `filter_headers` (mirroring
+        // `post_responses` + `stamp_responses_headers`) so user headers cannot spoof
+        // them while admitted `OpenAiProxy` routes still send Lite/subagent headers.
+        if self.responses_lite() {
+            headers.insert(
+                HeaderName::from_static("x-openai-internal-codex-responses-lite"),
+                HeaderValue::from_static("true"),
+            );
+        }
+        if let Some(child) = &self.codex_child
+            && self.wire.multi_agent.supports_subagent_headers
+            && self.provider.auth_method == xai_grok_shell_base::provider::AuthMethod::SessionToken
+        {
+            let bounded = |id: &str| {
+                HeaderValue::from_str(id)
+                    .ok()
+                    .filter(|_| (1..=128).contains(&id.len()))
+                    .ok_or(SamplingError::InvalidConfiguration(
+                        "invalid child session identifier",
+                    ))
+            };
+            headers.insert(
+                HeaderName::from_static("x-openai-subagent"),
+                HeaderValue::from_static("thread_spawn"),
+            );
+            headers.insert(
+                HeaderName::from_static("x-codex-parent-thread-id"),
+                bounded(&child.parent_thread_id)?,
+            );
+            headers.insert(
+                HeaderName::from_static("x-codex-window-id"),
+                bounded(&child.window_id)?,
+            );
+            let metadata = serde_json::json!({
+                "thread_id": child.window_id,
+                "parent_thread_id": child.parent_thread_id
+            });
+            headers.insert(
+                HeaderName::from_static("x-codex-turn-metadata"),
+                HeaderValue::from_str(&metadata.to_string()).map_err(|_| {
+                    SamplingError::InvalidConfiguration("invalid child turn metadata")
+                })?,
+            );
+        }
+        Ok(headers)
     }
 
     fn check_input_bytes(&self, bytes: usize) -> Result<()> {
@@ -4259,7 +4454,7 @@ impl SamplingClient {
     #[allow(clippy::type_complexity)]
     async fn create_response_stream_inner(
         &self,
-        mut request: CreateResponseWrapper,
+        request: CreateResponseWrapper,
         region: crate::span_timing::Region,
         d_anchor: &mut DAnchorState,
     ) -> Result<(
@@ -4267,14 +4462,38 @@ impl SamplingClient {
         Option<ResponseModelMetadata>,
         Option<crate::doom_loop::DoomLoopSignalCollector>,
     )> {
-        let mut span_timing = StreamSpanTiming::start(region);
+        self.create_response_stream_with_ws_inner(
+            request,
+            region,
+            d_anchor,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(300),
+        )
+        .await
+    }
+
+    /// Pre-framing preparation shared identically by HTTP SSE and Responses WebSocket v2.
+    pub(crate) fn prepare_responses_stream_request(
+        &self,
+        mut request: CreateResponseWrapper,
+        d_anchor: &mut DAnchorState,
+    ) -> Result<PreparedResponsesStream> {
         self.apply_response_defaults(&mut request)?;
 
         request.inner.stream = Some(true);
 
-        let x_grok_conv_id = request.x_grok_conv_id.as_deref().unwrap_or_default();
-        let x_grok_req_id = request.x_grok_req_id.as_deref().unwrap_or_default();
+        let conv_id = request.x_grok_conv_id.clone().unwrap_or_default();
+        let req_id = request.x_grok_req_id.clone().unwrap_or_default();
         let model_id = request.inner.model.clone().unwrap_or_default();
+        let session_id = request.x_grok_session_id.clone().unwrap_or_default();
+        let turn_idx = request.x_grok_turn_idx.clone();
+        let transient_retry = request.x_grok_transient_retry.clone();
+        let agent_id = request.x_grok_agent_id.clone().unwrap_or_default();
+        let deployment_id = request.x_grok_deployment_id.clone();
+        let user_id = request.x_grok_user_id.clone();
 
         // Drop process-local trace data (see note in `create_response`).
         request.trace.take();
@@ -4285,17 +4504,6 @@ impl SamplingClient {
             "Sending responses API stream request"
         );
 
-        let grok_headers = GrokRequestHeaders {
-            conv_id: x_grok_conv_id,
-            req_id: x_grok_req_id,
-            model_id: &model_id,
-            session_id: request.x_grok_session_id.as_deref().unwrap_or_default(),
-            turn_idx: request.x_grok_turn_idx.as_deref(),
-            transient_retry: request.x_grok_transient_retry.as_deref(),
-            agent_id: request.x_grok_agent_id.as_deref().unwrap_or_default(),
-            deployment_id: request.x_grok_deployment_id.as_deref(),
-            user_id: request.x_grok_user_id.as_deref(),
-        };
         let extra_tool_entries = std::mem::take(&mut request.extra_tool_entries);
         let mut request_body = serde_json::to_value(&request.inner).map_err(|e| {
             tracing::error!("Failed to serialize responses request: {}", e);
@@ -4340,12 +4548,98 @@ impl SamplingClient {
             &mut request_body,
             self.defaults.strict_responses_input,
         );
-        let doom_loop = self.defaults.doom_loop_recovery.map(crate::doom_loop::DoomLoopSignalCollector::new);
+        let doom_loop = self
+            .defaults
+            .doom_loop_recovery
+            .map(crate::doom_loop::DoomLoopSignalCollector::new);
+
+        Ok(PreparedResponsesStream {
+            body: request_body,
+            model_id,
+            conv_id,
+            req_id,
+            session_id,
+            turn_idx,
+            transient_retry,
+            agent_id,
+            deployment_id,
+            user_id,
+            deferred_seeds: request.deferred_seeds,
+            doom_loop,
+        })
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    async fn create_response_stream_with_ws_inner(
+        &self,
+        request: CreateResponseWrapper,
+        region: crate::span_timing::Region,
+        d_anchor: &mut DAnchorState,
+        ws_session: Option<&crate::ws_responses::WsResponsesSession>,
+        ws_budget: Option<&mut crate::ws_responses::WsTurnBudget>,
+        output_observed: Arc<AtomicBool>,
+        cancel_token: tokio_util::sync::CancellationToken,
+        idle_timeout: std::time::Duration,
+    ) -> Result<(
+        BoxStream<'static, Result<ResponsesStreamItem>>,
+        Option<ResponseModelMetadata>,
+        Option<crate::doom_loop::DoomLoopSignalCollector>,
+    )> {
+        let mut span_timing = StreamSpanTiming::start(region);
+        let prepared = self.prepare_responses_stream_request(request, d_anchor)?;
+
+        if let Some(session) = ws_session {
+            let mut local_budget;
+            let budget = match ws_budget {
+                Some(b) => b,
+                None => {
+                    local_budget = crate::ws_responses::WsTurnBudget::new(
+                        self.defaults.ws_config.max_ws_creates_per_turn,
+                    );
+                    &mut local_budget
+                }
+            };
+            match self
+                .try_stream_responses_ws(
+                    &prepared,
+                    session,
+                    budget,
+                    Arc::clone(&output_observed),
+                    cancel_token,
+                    idle_timeout,
+                )
+                .await?
+            {
+                crate::ws_responses::WsTurnDispatch::Streamed { stream, doom_loop } => {
+                    if let Some(received) = &self.attempt_status {
+                        received.store(200, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    span_timing.span().record(STATUS_CODE, 200_i64);
+                    span_timing.span().record(SUCCESS, true);
+                    return Ok((
+                        span_timing.hold_until_first_content(stream, responses_stream_item_class),
+                        None,
+                        doom_loop,
+                    ));
+                }
+                crate::ws_responses::WsTurnDispatch::FallbackToHttp => {
+                    if output_observed.load(Ordering::Acquire) {
+                        return Err(SamplingError::EventStreamError(
+                            "refusing HTTP fallback after model output was observed".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let model_id = prepared.model_id.clone();
+        let grok_headers = prepared.grok_headers();
+        let doom_loop = prepared.doom_loop.clone();
         let (response, sent_bearer, mut attempt, request_body) = self
             .post_responses(
-                request_body,
+                prepared.body.clone(),
                 &grok_headers,
-                &request.deferred_seeds,
+                &prepared.deferred_seeds,
                 responses_wire::ResponsesTransport::Stream(&mut span_timing),
                 self.patch_mode(),
             )
@@ -5657,6 +5951,169 @@ impl SamplingClient {
             *d_anchor = anchor;
         }
         result
+    }
+
+    /// Streaming Responses conversation turn with optional ephemeral WebSocket v2
+    /// session, explicit WS create budget, and pre-output-only HTTP SSE fallback.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub async fn conversation_stream_responses_with_ws(
+        &self,
+        mut request: ConversationRequest,
+        d_anchor: &mut Option<MultiAgentModeAnchor>,
+        ws_session: Option<&crate::ws_responses::WsResponsesSession>,
+        ws_budget: Option<&mut crate::ws_responses::WsTurnBudget>,
+        output_observed: Arc<AtomicBool>,
+        cancel_token: tokio_util::sync::CancellationToken,
+        idle_timeout: std::time::Duration,
+    ) -> Result<(
+        BoxStream<'static, Result<ResponsesStreamItem>>,
+        Option<ResponseModelMetadata>,
+        Option<crate::doom_loop::DoomLoopSignalCollector>,
+    )> {
+        self.apply_conversation_defaults(&mut request)?;
+
+        let trace = request.trace.take();
+        let x_grok_conv_id = request.x_grok_conv_id.clone();
+        let x_grok_req_id = request.x_grok_req_id.clone();
+        let x_grok_session_id = request.x_grok_session_id.clone();
+        let x_grok_turn_idx = request.x_grok_turn_idx.clone();
+        let x_grok_transient_retry = request.x_grok_transient_retry.clone();
+        let x_grok_agent_id = request.x_grok_agent_id.clone();
+
+        request.drop_orphaned_tool_results();
+        let _ = xai_grok_sampling_types::apply_enc_affinity_gate(
+            &mut request.items,
+            self.defaults.enc_affinity_pin.as_deref(),
+        );
+        xai_grok_sampling_types::debug_assert_namespaced_tools_are_codex(&request);
+        let extra_tools = request.responses_tool_entries();
+        let raw_input_replacements = request.raw_responses_input_replacements(replay_dialect_for(
+            responses_wire_dialect_for_model_family(self.defaults.model_family),
+            self.provider.quirks.rejects_x_search_custom_call,
+        ));
+        let responses_request: rs::CreateResponse = (&request).into();
+        let anchor_binding = x_grok_conv_id
+            .as_ref()
+            .filter(|id| !id.is_empty())
+            .map(|id| (id.clone(), self.replay_affinity(&request)));
+
+        let mut wrapper = CreateResponseWrapper::new(responses_request);
+        wrapper.x_grok_conv_id = x_grok_conv_id;
+        wrapper.x_grok_req_id = x_grok_req_id;
+        wrapper.x_grok_session_id = x_grok_session_id;
+        wrapper.x_grok_turn_idx = x_grok_turn_idx;
+        wrapper.x_grok_transient_retry = x_grok_transient_retry;
+        wrapper.x_grok_agent_id = x_grok_agent_id;
+        wrapper.extra_tool_entries = extra_tools;
+        wrapper.deferred_seeds = request.deferred_seed_entries();
+        wrapper.raw_input_replacements = raw_input_replacements;
+        wrapper.traceparent = request.traceparent.take();
+        if let Some(trace) = trace {
+            wrapper.trace = Some(trace);
+        }
+
+        let mut d_anchor_state = if anchor_binding.is_some() {
+            DAnchorState::Anchor(d_anchor.take().filter(|a| a.binding == anchor_binding))
+        } else {
+            DAnchorState::Legacy
+        };
+        let region = crate::span_timing::stream_span!(
+            "http.create_response_stream",
+            endpoint = %self.endpoint("responses"),
+            model_id = wrapper.inner.model.as_deref().unwrap_or(""),
+        );
+        self.adopt_traceparent(region.span(), wrapper.traceparent.as_deref());
+        let result = if region.span().is_disabled() {
+            self.create_response_stream_with_ws_inner(
+                wrapper,
+                region,
+                &mut d_anchor_state,
+                ws_session,
+                ws_budget,
+                output_observed,
+                cancel_token,
+                idle_timeout,
+            )
+            .await
+        } else {
+            let span = region.span().clone();
+            self.create_response_stream_with_ws_inner(
+                wrapper,
+                region,
+                &mut d_anchor_state,
+                ws_session,
+                ws_budget,
+                output_observed,
+                cancel_token,
+                idle_timeout,
+            )
+            .instrument(span)
+            .await
+        };
+        if let DAnchorState::Anchor(mut anchor) = d_anchor_state {
+            if let Some(a) = &mut anchor {
+                a.binding = anchor_binding;
+            }
+            *d_anchor = anchor;
+        }
+        result
+    }
+
+    /// Authenticated `generate=false` WebSocket v2 prewarm for a conversation prefix.
+    pub async fn prewarm_conversation_responses_ws(
+        &self,
+        mut request: ConversationRequest,
+        d_anchor: &mut Option<MultiAgentModeAnchor>,
+        ws_session: &crate::ws_responses::WsResponsesSession,
+        ws_budget: &mut crate::ws_responses::WsTurnBudget,
+        cancel_token: &tokio_util::sync::CancellationToken,
+    ) -> Result<crate::ws_responses::PrewarmWsOutcome> {
+        self.apply_conversation_defaults(&mut request)?;
+        request.drop_orphaned_tool_results();
+        let _ = xai_grok_sampling_types::apply_enc_affinity_gate(
+            &mut request.items,
+            self.defaults.enc_affinity_pin.as_deref(),
+        );
+        let extra_tools = request.responses_tool_entries();
+        let raw_input_replacements = request.raw_responses_input_replacements(replay_dialect_for(
+            responses_wire_dialect_for_model_family(self.defaults.model_family),
+            self.provider.quirks.rejects_x_search_custom_call,
+        ));
+        let responses_request: rs::CreateResponse = (&request).into();
+        let anchor_binding = request
+            .x_grok_conv_id
+            .as_ref()
+            .filter(|id| !id.is_empty())
+            .map(|id| (id.clone(), self.replay_affinity(&request)));
+        let mut wrapper = CreateResponseWrapper::new(responses_request);
+        wrapper.x_grok_conv_id = request.x_grok_conv_id.clone();
+        wrapper.x_grok_req_id = request.x_grok_req_id.clone();
+        wrapper.x_grok_session_id = request.x_grok_session_id.clone();
+        wrapper.x_grok_turn_idx = request.x_grok_turn_idx.clone();
+        wrapper.x_grok_transient_retry = request.x_grok_transient_retry.clone();
+        wrapper.x_grok_agent_id = request.x_grok_agent_id.clone();
+        wrapper.extra_tool_entries = extra_tools;
+        wrapper.deferred_seeds = request.deferred_seed_entries();
+        wrapper.raw_input_replacements = raw_input_replacements;
+        wrapper.traceparent = request.traceparent.take();
+        if let Some(trace) = request.trace.take() {
+            wrapper.trace = Some(trace);
+        }
+
+        let mut d_anchor_state = if anchor_binding.is_some() {
+            DAnchorState::Anchor(d_anchor.take().filter(|a| a.binding == anchor_binding))
+        } else {
+            DAnchorState::Legacy
+        };
+        let prepared = self.prepare_responses_stream_request(wrapper, &mut d_anchor_state)?;
+        if let DAnchorState::Anchor(mut anchor) = d_anchor_state {
+            if let Some(a) = &mut anchor {
+                a.binding = anchor_binding;
+            }
+            *d_anchor = anchor;
+        }
+        self.prewarm_responses_ws(&prepared, ws_session, ws_budget, cancel_token)
+            .await
     }
 
     /// Send a conversation request using the Responses API (non-streaming).

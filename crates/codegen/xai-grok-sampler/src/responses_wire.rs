@@ -16,7 +16,7 @@ const LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
 const RESERVED: [&str; 4] = ["web_search", "tool_search", "search_files", "clock"];
 
 #[derive(Default)]
-pub(super) struct Attempt {
+pub(crate) struct Attempt {
     patch: Option<PatchMode>,
     lite: bool,
     aliases: BTreeMap<String, String>,
@@ -94,13 +94,60 @@ impl SamplingClient {
             && self.wire.supports_prompt_cache_options
     }
 
-    pub(super) fn patch_mode(&self) -> PatchMode {
+    pub(crate) fn patch_mode(&self) -> PatchMode {
         if self.openai_responses() && self.wire.custom_tools == CustomTools::ResponsesCustomGrammar
         {
             self.betas.patch_mode()
         } else {
             PatchMode::Json
         }
+    }
+
+    /// Resolve effective patch mode for a request body + deferred seeds.
+    pub(crate) fn effective_patch_mode(
+        &self,
+        body: &Value,
+        seeds: &[Value],
+        mode: PatchMode,
+    ) -> PatchMode {
+        if mode == PatchMode::Freeform
+            && !body
+                .get("tools")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .chain(seeds)
+                .any(|tool| {
+                    tool.get("name").and_then(Value::as_str) == Some("apply_patch") && flat(tool)
+                })
+        {
+            PatchMode::Json
+        } else {
+            mode
+        }
+    }
+
+    /// Shared pre-send Responses framing and validation executed identically by
+    /// HTTP SSE (`post_responses`) and Responses WebSocket v2 (`ws_responses`).
+    /// Runs `apply_route_options`, tool aliasing, developer prompt placement,
+    /// Lite wrapping, `guard_native_responses`, and `outbound_lint_gate`.
+    pub(crate) fn prepare_responses_attempt(
+        &self,
+        mut body: Value,
+        headers: &GrokRequestHeaders<'_>,
+        seeds: &[Value],
+        mode: PatchMode,
+        streaming: bool,
+    ) -> Result<(Value, Attempt)> {
+        let effective_mode = self.effective_patch_mode(&body, seeds, mode);
+        let thread = if headers.conv_id.is_empty() {
+            headers.session_id
+        } else {
+            headers.conv_id
+        };
+        let attempt = self.frame_responses(&mut body, thread, seeds, effective_mode)?;
+        self.outbound_lint_gate(headers.model_id, &body, streaming)?;
+        Ok((body, attempt))
     }
 
     pub(super) fn frame_responses(
@@ -578,34 +625,17 @@ impl SamplingClient {
         mut transport: ResponsesTransport<'_>,
         mut mode: PatchMode,
     ) -> Result<(reqwest::Response, Option<String>, Attempt, Value)> {
-        if mode == PatchMode::Freeform
-            && !body
-                .get("tools")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .chain(seeds)
-                .any(|tool| {
-                    tool.get("name").and_then(Value::as_str) == Some("apply_patch") && flat(tool)
-                })
-        {
-            mode = PatchMode::Json;
-        }
+        mode = self.effective_patch_mode(&body, seeds, mode);
         let mut source = Some(body);
         loop {
-            let mut body = if mode == PatchMode::Freeform {
+            let body = if mode == PatchMode::Freeform {
                 source.as_ref().expect("initial attempt").clone()
             } else {
                 source.take().expect("single JSON attempt")
             };
-            let thread = if headers.conv_id.is_empty() {
-                headers.session_id
-            } else {
-                headers.conv_id
-            };
-            let attempt = self.frame_responses(&mut body, thread, seeds, mode)?;
             let streaming = !matches!(transport, ResponsesTransport::Unary);
-            self.outbound_lint_gate(headers.model_id, &body, streaming)?;
+            let (body, attempt) =
+                self.prepare_responses_attempt(body, headers, seeds, mode, streaming)?;
             self.prepare_bearer().await;
             let SentRequest {
                 builder,
@@ -771,7 +801,7 @@ impl Attempt {
         Ok(())
     }
 
-    pub(super) fn normalize_event(
+    pub(crate) fn normalize_event(
         &mut self,
         mut item: ResponsesStreamItem,
     ) -> Result<ResponsesStreamItem> {

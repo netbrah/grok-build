@@ -59,6 +59,8 @@ pub enum Feature {
     /// named agents. Gated per model (the model row's `multi_agent_v2` is the
     /// other conjunct, MA-3 spec Q1.3); ships dark for all proxy models.
     MultiAgentV2,
+    /// Opt-in OpenAI Responses WebSocket v2 persistent transport (default off).
+    ResponsesWebsocketV2,
 }
 
 /// How one feature is written on each surface it can be set from.
@@ -363,6 +365,15 @@ pub const FEATURES: &[FeatureSpec] = &[
         env: "GROK_FILE_ACCELERATION",
         default_enabled: false,
         remote: Some(|settings| settings.file_acceleration_enabled),
+        capability: None,
+    },
+    FeatureSpec {
+        id: Feature::ResponsesWebsocketV2,
+        key: "responses_websocket_v2",
+        path: "features.responses_websocket_v2",
+        env: "GROK_RESPONSES_WEBSOCKET_V2",
+        default_enabled: false,
+        remote: None,
         capability: None,
     },
 ];

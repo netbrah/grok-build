@@ -37,6 +37,7 @@ use crate::stream::{
     stream_chat_completions, stream_generate_content, stream_interactions, stream_messages,
 };
 use crate::types::RequestId;
+use crate::ws_responses::{WsResponsesSession, WsTurnBudget};
 
 /// Default per-chunk idle timeout when neither config nor caller supplies one.
 /// Matches the shell's session-level default of 5 minutes.
@@ -81,6 +82,7 @@ enum AttemptOutcome {
 /// [`tokio::task::JoinSet::join_next`]) and the `<multi_agent_mode>` anchor as it stands after
 /// this request's egress (STABLE-REMINDER-1, apex-ayl.110 — the actor writes it back to the
 /// per-session state; a request that never reached the responses seam returns it unchanged).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_request_task(
     request_id: RequestId,
     request: ConversationRequest,
@@ -90,11 +92,21 @@ pub(crate) async fn run_request_task(
     cancel_token: CancellationToken,
     completion: Option<oneshot::Sender<CollectedSamplingResult>>,
     multi_agent_mode_anchor: Option<MultiAgentModeAnchor>,
-) -> (RequestId, Option<MultiAgentModeAnchor>) {
+    ws_session: Option<WsResponsesSession>,
+) -> (
+    RequestId,
+    Option<MultiAgentModeAnchor>,
+    Option<WsResponsesSession>,
+) {
     // STABLE-REMINDER-1 (apex-ayl.110): the per-session `<multi_agent_mode>`
     // anchor, cloned from the actor state at Submit; the responses egress
     // may update it, and it is returned for the actor's write-back.
     let mut d_anchor = multi_agent_mode_anchor;
+    let mut ws_session = ws_session;
+    if config.ws_config.enabled && ws_session.is_none() {
+        ws_session = Some(WsResponsesSession::new());
+    }
+    let mut ws_budget = WsTurnBudget::new(config.ws_config.max_ws_creates_per_turn);
     let mut completion = CompletionState::new(completion);
     let idle_timeout = Duration::from_secs(
         config
@@ -115,7 +127,7 @@ pub(crate) async fn run_request_task(
         Err(err) => {
             let terminal_event_queued = emit_failed(&event_tx, &request_id, &err);
             send_completion(&mut completion, Err(err), terminal_event_queued);
-            return (request_id, d_anchor);
+            return (request_id, d_anchor, ws_session);
         }
     };
 
@@ -152,7 +164,7 @@ pub(crate) async fn run_request_task(
         );
         if cancel_token.is_cancelled() {
             handle_cancellation(&event_tx, &request_id, &mut completion);
-            return (request_id, d_anchor);
+            return (request_id, d_anchor, ws_session);
         }
         attempt_number = attempt_number.saturating_add(1);
 
@@ -175,7 +187,7 @@ pub(crate) async fn run_request_task(
                 Err(err) => {
                     let terminal_event_queued = emit_failed(&event_tx, &request_id, &err);
                     send_completion(&mut completion, Err(err), terminal_event_queued);
-                    return (request_id, d_anchor);
+                    return (request_id, d_anchor, ws_session);
                 }
             }
         }
@@ -201,6 +213,8 @@ pub(crate) async fn run_request_task(
             doom_check,
             Arc::clone(&output_observed),
             &mut d_anchor,
+            ws_session.as_ref(),
+            &mut ws_budget,
         )
         .instrument(sampling_span.clone());
         let outcome = match permit {
@@ -209,7 +223,7 @@ pub(crate) async fn run_request_task(
         };
 
         let effective_max_retries =
-            if retry_policy.retry_only_before_output && output_observed.load(Ordering::Relaxed) {
+            if retry_policy.retry_only_before_output && output_observed.load(Ordering::Acquire) {
                 0
             } else {
                 max_retries
@@ -353,7 +367,7 @@ pub(crate) async fn run_request_task(
                     Ok((*response, metrics)),
                     terminal_event_queued,
                 );
-                return (request_id, d_anchor);
+                return (request_id, d_anchor, ws_session);
             }
             AttemptOutcome::Empty {
                 context,
@@ -393,7 +407,7 @@ pub(crate) async fn run_request_task(
                 )
                 .await
                 {
-                    return (request_id, d_anchor);
+                    return (request_id, d_anchor, ws_session);
                 }
             }
             AttemptOutcome::Failed {
@@ -408,7 +422,7 @@ pub(crate) async fn run_request_task(
                     // Callers that opted into `retry_only_before_output` cannot retract text already handed to them
                     // A resample would leave the poisoned prefix in the accepted output, so fail the request instead
                     if retry_policy.retry_only_before_output
-                        && output_observed.load(Ordering::Relaxed)
+                        && output_observed.load(Ordering::Acquire)
                     {
                         let terminal_event_queued = emit_failed(&event_tx, &request_id, &error);
                         send_completion(
@@ -416,7 +430,7 @@ pub(crate) async fn run_request_task(
                             Err(clone_error(&error)),
                             terminal_event_queued,
                         );
-                        return (request_id, d_anchor);
+                        return (request_id, d_anchor, ws_session);
                     }
                     let backoff = retry_mod::doom_loop_backoff(doom_retry_count + 1);
                     doom_retry_count += 1;
@@ -452,7 +466,7 @@ pub(crate) async fn run_request_task(
                         continue;
                     }
                     handle_cancellation(&event_tx, &request_id, &mut completion);
-                    return (request_id, d_anchor);
+                    return (request_id, d_anchor, ws_session);
                 }
                 if !apply_retry_decision(
                     &error,
@@ -471,12 +485,12 @@ pub(crate) async fn run_request_task(
                 )
                 .await
                 {
-                    return (request_id, d_anchor);
+                    return (request_id, d_anchor, ws_session);
                 }
             }
             AttemptOutcome::Cancelled => {
                 handle_cancellation(&event_tx, &request_id, &mut completion);
-                return (request_id, d_anchor);
+                return (request_id, d_anchor, ws_session);
             }
             AttemptOutcome::InitFailed { error } => {
                 if !apply_retry_decision(
@@ -496,7 +510,7 @@ pub(crate) async fn run_request_task(
                 )
                 .await
                 {
-                    return (request_id, d_anchor);
+                    return (request_id, d_anchor, ws_session);
                 }
             }
         }
@@ -720,6 +734,8 @@ async fn run_one_attempt(
     doom_check: Option<xai_grok_sampling_types::DoomLoopRecoveryPolicy>,
     output_observed: Arc<AtomicBool>,
     d_anchor: &mut Option<MultiAgentModeAnchor>,
+    ws_session: Option<&WsResponsesSession>,
+    ws_budget: &mut WsTurnBudget,
 ) -> AttemptOutcome {
     let length_policy = request.length_policy;
     match client.api_backend() {
@@ -745,7 +761,15 @@ async fn run_one_attempt(
         }
         ApiBackend::Responses => {
             let (raw, metadata, doom_loop) = match client
-                .conversation_stream_responses(request, d_anchor)
+                .conversation_stream_responses_with_ws(
+                    request,
+                    d_anchor,
+                    ws_session,
+                    Some(ws_budget),
+                    Arc::clone(&output_observed),
+                    cancel_token.clone(),
+                    idle_timeout,
+                )
                 .await
             {
                 Ok(parts) => parts,
@@ -905,7 +929,7 @@ async fn drive_l2(
             }
             next = l2.next() => match next {
                 Some(SamplingEvent::Completed { response, metrics, .. }) => {
-                    output_observed.store(true, Ordering::Relaxed);
+                    output_observed.store(true, Ordering::Release);
                     await_first_output_span.take();
                     if response.stop_reason == Some(xai_grok_sampling_types::StopReason::ContentFilter) {
                         let mut response = response;
@@ -1047,7 +1071,7 @@ async fn drive_l2(
                             | SamplingEvent::MessagesToolSearchDisplay { .. }
                     ) {
                         crate::cache_monitor::PromptCacheFanout::release();
-                        output_observed.store(true, Ordering::Relaxed);
+                        output_observed.store(true, Ordering::Release);
                         await_first_output_span.take();
                     }
                     let _ = event_tx.send(retag(other, &request_id));

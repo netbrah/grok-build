@@ -36,6 +36,7 @@ mod span_timing;
 pub mod stream;
 mod stream_classify;
 pub mod types;
+pub mod ws_responses;
 
 // Public re-exports: the API consumers see
 pub use actor::SamplerActor;
@@ -45,8 +46,8 @@ pub use attribution::{
 };
 pub use client::{ApiBackend, SamplingClient, user_agent_string_for};
 pub use config::{
-    AuthScheme, BearerResolver, HeaderInjector, OriginClientInfo, RequestCompression, RetryPolicy,
-    SamplerConfig, SharedBearerResolver, SharedHeaderInjector,
+    AuthScheme, BearerResolver, HeaderInjector, OriginClientInfo, RequestCompression,
+    ResponsesWsConfig, RetryPolicy, SamplerConfig, SharedBearerResolver, SharedHeaderInjector,
 };
 pub use doom_loop::DoomLoopSignalCollector;
 pub use events::{
@@ -64,4 +65,8 @@ pub use retry::{
 pub use sampling_log::AuthInfo;
 pub use stream::{collect_response, stream_chat_completions, stream_messages, stream_responses};
 pub use types::{RequestId, ResponsesStreamItem};
+pub use ws_responses::{
+    NonIncrementalReason, PrewarmWsOutcome, WsConnectionKey, WsFallbackState, WsRequestEnvelope,
+    WsResponsesSession, WsSendPlan, WsTurnBudget,
+};
 pub use xai_grok_sampling_types::ConversationGroupId;

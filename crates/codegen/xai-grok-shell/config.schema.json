@@ -3927,6 +3927,138 @@
       ],
       "type": "string"
     },
+    "ResponsesWsConfig": {
+      "description": "Rollout-configurable timings and opt-in flags for OpenAI Responses WebSocket v2 transport.\nEphemeral transport policy; never persisted in SessionJournal v2.",
+      "properties": {
+        "connect_timeout_ms": {
+          "description": "WebSocket handshake + connect timeout in milliseconds (default `15_000`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "description": "Opt-in flag enabling Responses WebSocket v2 transport on eligible routes (default `false`).",
+          "type": "boolean"
+        },
+        "idle_close_ms": {
+          "description": "Idle close timeout when no turn or tool execution is active (default `180_000`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_transport_failures": {
+          "description": "Pre-output transport failure ceiling before disabling WS for the remainder of the session (default `2`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_ws_creates_per_turn": {
+          "description": "Maximum WebSocket `response.create` frames per turn including warmup and pre-output reconnects (default `2`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ping_interval_ms": {
+          "description": "WebSocket ping keepalive interval sent only during active turns or tool wait (default `30_000`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prewarm_enabled": {
+          "description": "Opt-in flag enabling `generate=false` WebSocket prewarm before Turn 1 (default `false`).",
+          "type": "boolean"
+        },
+        "tool_wait_idle_close_ms": {
+          "description": "Idle close timeout while awaiting local tool execution outputs (default `600_000`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turn_connect_wait_ms": {
+          "description": "Maximum wait on Turn 1 connect before falling back cleanly to HTTP SSE (default `1_500`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ResponsesWsRolloutConfig": {
+      "description": "Rollout timing overrides for OpenAI Responses WebSocket v2 (`[responses_ws]`).\nTransport activation is gated separately by `[features] responses_websocket_v2` (default off).",
+      "properties": {
+        "connect_timeout_ms": {
+          "description": "WebSocket connect + handshake timeout in milliseconds (default `15_000`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "idle_close_ms": {
+          "description": "Idle socket close timeout between turns in milliseconds (default `180_000`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_transport_failures": {
+          "description": "Pre-output transport failure ceiling before disabling WS for the session (default `2`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_ws_creates_per_turn": {
+          "description": "Maximum WS `response.create` frames per turn including warmup and reconnects (default `2`).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ping_interval_ms": {
+          "description": "Keepalive ping interval during active turns or tool waits in milliseconds (default `30_000`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "prewarm_enabled": {
+          "description": "Opt-in `generate=false` prewarm before Turn 1 (default `false`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "tool_wait_idle_close_ms": {
+          "description": "Idle socket close timeout while waiting on local tools in milliseconds (default `600_000`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "turn_connect_wait_ms": {
+          "description": "Turn 1 connect wait budget before falling back to HTTP SSE (default `1_500`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RouteProfile": {
       "description": "The requested deployment profile can restrict an endpoint's native features.",
       "enum": [
@@ -4311,6 +4443,14 @@
             "string",
             "null"
           ]
+        },
+        "ws_config": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ResponsesWsConfig"
+            }
+          ],
+          "description": "Rollout-configurable OpenAI Responses WebSocket v2 transport settings (ephemeral, never persisted in journals)."
         }
       },
       "required": [
@@ -6032,6 +6172,15 @@
           "$ref": "#/definitions/RepoChangesDedupConfig"
         }
       ]
+    },
+    "responses_ws": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ResponsesWsRolloutConfig"
+        }
+      ],
+      "description": "Optional rollout timing overrides for OpenAI Responses WebSocket v2 (`[responses_ws]`).",
+      "writeOnly": true
     },
     "sandbox": {
       "allOf": [
