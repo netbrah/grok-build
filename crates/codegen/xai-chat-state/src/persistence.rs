@@ -240,6 +240,21 @@ pub mod native {
         pub lineage: Option<String>,
         pub checkpoint: Option<Arc<NativeCheckpoint>>,
         pub unavailable: Option<NativeUnavailable>,
+        /// Monotonic count of transitions into native unavailability (both clearable and
+        /// known-bad). Allows owning-turn hold latches to observe that native continuity degraded
+        /// during the turn even after round 2's FIFO reload clears `unavailable = None`.
+        pub unavailable_epoch: u64,
+        /// True only when `unavailable` was set from `None` by a clearable unknown-outcome
+        /// failure (`Indeterminate`, see `is_clearable_io_reason`), never by a known-bad reason
+        /// (including pre-publish `Persistence`) or post-ack install failure. Decouples disk
+        /// reload (which always runs when `reload_after_reject` is set) from clearing
+        /// `unavailable` (formal C6).
+        pub unavailable_clearable: bool,
+        /// Highest checkpoint generation confirmed on disk by this actor. Optimistic cancel writes
+        /// (`write_native_cancel`) do not advance this until acknowledged in
+        /// `settle_native_cancel_ack`, so monotonicity allows reloading gen N if an optimistic
+        /// gen N+1 cancel write never landed.
+        pub confirmed_generation: u64,
         pub leases: BTreeMap<u64, NativeActorLease>,
         pub next_lease: u64,
         pub issuer: NativeHistoryAuthorityIssuer,
@@ -256,10 +271,26 @@ pub mod native {
         /// A prefix rewrite computed but not yet committed (n15, RECON=split). Memory keeps its
         /// history until the native compound is acknowledged.
         pub pending_rewrite: Option<NativeRewriteIntent>,
+        /// C3 (formal fleet-compaction fix): a compaction/prefix rewrite whose outcome was unknown
+        /// after both deadlines. Kept until the FIFO-barriered reload decides whether it landed
+        /// (adopt it) or did not (discard it).
+        pub timed_out_rewrite: Option<NativeTimedOutRewrite>,
+        /// Most recent native-history timeout site recorded by this actor (observability only).
+        pub last_timeout_site: Option<&'static str>,
         /// kp-wedge item 1 (c_raw): the raw bytes the load read, as len + digest state. Cleared by
         /// every whole-file write and every installed rewrite; checked against memory's prefix at
         /// use.
         pub loaded_pin: Option<LoadedHistoryPin>,
+    }
+
+    /// Snapshot of an unacknowledged rewrite retained for C3 late-landing adoption (compound or plain).
+    #[derive(Debug, Clone)]
+    pub(crate) struct NativeTimedOutRewrite {
+        pub intent: NativeRewriteIntent,
+        pub before_len: usize,
+        pub before_boundary: Option<NativeHistoryBoundary>,
+        pub after: Vec<ConversationItem>,
+        pub rewrite: NativeHistoryRewrite,
     }
 
     /// A rewrite of memory's first `base_len` items into `image`, waiting for its compound.
@@ -2347,6 +2378,7 @@ pub mod native {
         pub publication: NativePrimaryPublication,
         pub primary_pending: Option<NativePrimaryPending>,
         pub primary_decision: Option<NativePrimaryDecision>,
+        pub capture_failure: Option<NativeUnavailable>,
         pub origin: Option<serde_json::Value>,
         pub receipt: Option<String>,
     }

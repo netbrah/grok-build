@@ -938,13 +938,42 @@ async fn native_history_evidence_ack_failure_preserves_sampling_terminal() {
             assert!(!observed.iter().any(|event| matches!(event, xai_grok_sampler::SamplingEvent::Completed { .. })));
             drop(observed);
             let acknowledged = session.actor.chat_state_handle.read_native_history().await;
-            assert!(acknowledged.is_err(), "R6: failed or absent disk acknowledgement must never publish a ready generation");
-            if matches!(policy, NativeAckPolicy::WriteFailure) {
-                assert!(!session.directory.path().join("native_history/current.json").exists());
-            } else {
-                let bytes = std::fs::read(session.directory.path().join("native_history/current.json")).unwrap();
-                let record: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(record["generation"], 1, "lost ACK is indeterminate, not proof that disk did not commit");
+            match policy {
+                NativeAckPolicy::WriteFailure => {
+                    assert!(
+                        acknowledged.is_err(),
+                        "R6: known-bad WriteFailure (Persistence) must stay failed closed and never publish a ready generation"
+                    );
+                    assert!(!session.directory.path().join("native_history/current.json").exists());
+                }
+                NativeAckPolicy::HoldReply => {
+                    // The FIFO proxy parks forever (`std::future::pending()`), so the C1
+                    // FIFO-barriered reload cannot drain behind the stalled write and stays failed
+                    // closed (`Indeterminate`).
+                    assert!(
+                        acknowledged.is_err(),
+                        "R6 / C1: while the FIFO persistence channel is still blocked by HoldReply, reload must stay failed closed"
+                    );
+                    let bytes = std::fs::read(session.directory.path().join("native_history/current.json")).unwrap();
+                    let record: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(record["generation"], 1, "lost ACK is indeterminate, not proof that disk did not commit");
+                }
+                NativeAckPolicy::LoseReply => {
+                    let bytes = std::fs::read(session.directory.path().join("native_history/current.json")).unwrap();
+                    let record: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(record["generation"], 1, "lost ACK is indeterminate, not proof that disk did not commit");
+                    // Owner policy (3:03 PM ET): once the FIFO channel drains and the re-read
+                    // confirms disk committed generation 1 matching memory, the unknown-outcome
+                    // `Indeterminate` state clears and reloads generation 1 from disk.
+                    let recovered = acknowledged.expect(
+                        "owner policy: FIFO-barriered re-read recovers after unknown-outcome LoseReply when disk matches"
+                    );
+                    assert_eq!(
+                        recovered.checkpoint.as_ref().map(|cp| cp.record.generation),
+                        Some(1)
+                    );
+                }
+                NativeAckPolicy::Pass => unreachable!(),
             }
         }
     }).await;
@@ -1344,11 +1373,18 @@ async fn u2_disk_transaction_matrix() {
         transaction: "u2-indeterminate-directory-sync".into(),
         checkpoint: Arc::new(next),
     };
-    let authority_barrier = candidate.checkpoint.blobs.len() + 4;
-    let barriers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let probe = barriers.clone();
+    // With batched blob directory syncs (`s3_sync_parents`), parent barriers before authority
+    // publication are: 1 (backup.json) + 1 (blobs/) + 1 (staging.json) + 1 (authority.json) = 4.
+    let probe_directory = directory.clone();
+    let probe_digest = xai_chat_state::persistence::native::digest(&candidate.checkpoint.bytes);
+    let authority_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed_hit = authority_hit.clone();
     let uncertain = adapter.clone().with_parent_sync_probe(move || {
-        if probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == authority_barrier {
+        let authority: Value = serde_json::from_slice(&std::fs::read(
+            probe_directory.join("authority.json"),
+        )?)?;
+        if authority["checkpoint"]["digest"] == probe_digest {
+            observed_hit.store(true, std::sync::atomic::Ordering::SeqCst);
             Err(std::io::Error::other("injected authority directory sync"))
         } else {
             Ok(())
@@ -1361,10 +1397,7 @@ async fn u2_disk_transaction_matrix() {
         Err(NativeUnavailable::Indeterminate),
         "U2: authority publication without its directory barrier is indeterminate, not Applied"
     );
-    assert_eq!(
-        barriers.load(std::sync::atomic::Ordering::SeqCst),
-        authority_barrier
-    );
+    assert!(authority_hit.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(
         adapter
             .persist_native_generation_and_ack(&info, candidate)
@@ -2374,6 +2407,17 @@ async fn native_history_retry_reestablishes_blob_durability() {
                 .join("blobs")
                 .join(format!("{}.json", digest(&candidate.checkpoint.bytes)));
             assert!(!checkpoint_blob.exists());
+            let new_blobs = candidate
+                .checkpoint
+                .blobs
+                .keys()
+                .filter(|hash| !directory.join("blobs").join(format!("{hash}.json")).exists())
+                .count()
+                + 1;
+            assert!(
+                new_blobs <= candidate.checkpoint.blobs.len(),
+                "setup: gen 2 retains durable blobs from gen 1"
+            );
             let old_authority = std::fs::read(directory.join("authority.json")).unwrap();
             let old_current = std::fs::read(directory.join("current.json")).unwrap();
             let failed = Arc::new(AtomicBool::new(false));
@@ -2413,7 +2457,10 @@ async fn native_history_retry_reestablishes_blob_durability() {
                     .exists()
             }));
 
-            let reused_checkpoint_barrier = candidate.checkpoint.blobs.len() + 2;
+            // Gen 1's blobs are already durable in `native_durable`; only the un-durable
+            // `checkpoint_blob` (whose directory barrier failed in `first`) crosses a blob
+            // file/directory barrier on retry (barrier #2, right after `backup.json`).
+            let reused_checkpoint_barrier = 2;
             for fault in ["file", "directory"] {
                 let files = Arc::new(AtomicUsize::new(0));
                 let parents = Arc::new(AtomicUsize::new(0));
@@ -2492,15 +2539,18 @@ async fn native_history_retry_reestablishes_blob_durability() {
                     digest: digest(&candidate.checkpoint.bytes)
                 }
             );
+            // `new_blobs + 4` file barriers: backup.json + each un-durable gen-2 blob +
+            // staging.json + authority.json + current.json (gen 1's durable blobs are reused).
             assert_eq!(
                 files.load(Ordering::SeqCst),
-                candidate.checkpoint.blobs.len() + 5,
-                "R10 F1: every reused blob file crosses a barrier before Applied"
+                new_blobs + 4,
+                "R10 F1: every un-durable reused blob file crosses a barrier while durable blobs are reused"
             );
+            // 5 directory barriers: backup.json + 1 batched blobs/ + staging.json + authority.json + current.json.
             assert_eq!(
                 parents.load(Ordering::SeqCst),
-                candidate.checkpoint.blobs.len() + 5,
-                "R10 F1: every reused blob directory crosses a barrier before Applied"
+                5,
+                "R10 F1: un-durable reused blobs cross a batched directory barrier before Applied"
             );
             let loaded = adapter
                 .read_native_history(&info)
@@ -8586,15 +8636,37 @@ async fn u5a_resolution_failure_controls() {
             "native resolution failure does not replace the ordinary refusal"
         );
         if let Some(file) = lock {
+            // While the lock still blocks disk reads, FIFO reload cannot finish so the actor stays
+            // failed closed (`Indeterminate`).
+            assert!(
+                matches!(
+                    session.actor.chat_state_handle.read_native_history().await,
+                    Err(NativeUnavailable::Indeterminate)
+                ),
+                "lost or failed native acknowledgement stays unavailable while disk is unreachable"
+            );
             fs2::FileExt::unlock(&file).unwrap();
             assert_eq!(u5a_disk_parts(&session).0, before.0);
         }
+        // Owner policy (3:03 PM ET): once disk is reachable behind the FIFO barrier, unknown-outcome
+        // `Indeterminate` reloads disk, C4 rejects any orphaned Pending primary, and clears
+        // `unavailable` with no fabricated active links.
+        let recovered = session
+            .actor
+            .chat_state_handle
+            .read_native_history()
+            .await
+            .expect("owner policy: FIFO-barriered re-read recovers after unknown-outcome primary ack failure");
+        let checkpoint = recovered.checkpoint.expect("recovered checkpoint");
         assert!(
-            matches!(
-                session.actor.chat_state_handle.read_native_history().await,
-                Err(NativeUnavailable::Indeterminate)
-            ),
-            "lost or failed native acknowledgement is unavailable, never fabricated success"
+            !checkpoint.ledger.transitions.iter().any(|t| {
+                t.get("primary_resolution").and_then(|v| v.as_str()) == Some("Pending")
+            }),
+            "C4 must leave no orphaned Pending primary after recovery"
+        );
+        assert!(
+            checkpoint.active.view_links.is_empty(),
+            "rejected primary must never fabricate active view links"
         );
         assert_eq!(
             session.executions.load(std::sync::atomic::Ordering::SeqCst),

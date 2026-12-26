@@ -535,11 +535,25 @@ impl SessionActor {
                     Ok(Ok(_)) => {}
                     Ok(Err(reason)) => {
                         lease.unavailable(reason);
+                        if !matches!(
+                            reason,
+                            NativeUnavailable::StaleHistory | NativeUnavailable::Cancelled
+                        ) {
+                            self.pin_native_hold_for_owning_turn().await;
+                        }
                         tracing::warn!(?reason, "passive native evidence was not acknowledged");
                     }
                     Err(_) => {
                         lease.unavailable(NativeUnavailable::Indeterminate);
                         tracing::warn!("passive native evidence acknowledgement timed out");
+                        xai_grok_telemetry::unified_log::warn(
+                            "shell.native_history.timeout",
+                            Some(self.session_info.id.0.as_ref()),
+                            Some(serde_json::json!({
+                                "site": "shell_capture_wait",
+                                "limit_ms": 6000u64,
+                            })),
+                        );
                     }
                 }
             }

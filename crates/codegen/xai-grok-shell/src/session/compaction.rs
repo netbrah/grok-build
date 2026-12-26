@@ -1529,7 +1529,8 @@ impl SessionActor {
             xai_chat_state::CompactionInstall::PrefixChanged => {
                 return Err(Self::prefix_changed_compaction_error());
             }
-            xai_chat_state::CompactionInstall::NotAcked => {
+            xai_chat_state::CompactionInstall::NotAcked(refusal) => {
+                self.log_compaction_not_acked(refusal);
                 return Err(Self::unacked_compaction_error());
             }
         }
@@ -1740,6 +1741,28 @@ impl SessionActor {
                  /compact or rewind"
             ),
         )
+    }
+
+    fn log_compaction_not_acked(&self, refusal: xai_chat_state::NativeRewriteRefusal) {
+        Self::log_compaction_not_acked_for_session(self.session_info.id.0.as_ref(), refusal);
+    }
+
+    fn log_compaction_not_acked_for_session(
+        session_id: &str,
+        refusal: xai_chat_state::NativeRewriteRefusal,
+    ) {
+        xai_grok_telemetry::unified_log::warn(
+            "shell.compaction.not_acked",
+            Some(session_id),
+            Some(serde_json::json!({
+                "reason": refusal.branch.as_str(),
+                "compound_route": refusal.compound_route,
+                "unavailable": refusal.unavailable.map(|reason| format!("{reason:?}")),
+                "timeout_site": refusal.last_timeout_site,
+                "memory_generation": refusal.memory_generation,
+                "disk_generation": refusal.disk_generation,
+            })),
+        );
     }
 
     /// kp-bud (b): memory did not take the compacted history (the storage did not acknowledge
@@ -3124,7 +3147,8 @@ impl SessionActor {
             xai_chat_state::CompactionInstall::PrefixChanged => {
                 return Err(Self::prefix_changed_compaction_error());
             }
-            xai_chat_state::CompactionInstall::NotAcked => {
+            xai_chat_state::CompactionInstall::NotAcked(refusal) => {
+                self.log_compaction_not_acked(refusal);
                 return Err(Self::unacked_compaction_error());
             }
         }
@@ -5437,5 +5461,43 @@ mod binding_tests {
                 );
             })
             .await;
+    }
+
+    #[test]
+    fn fleet_compaction_not_acked_records_reason_and_timeout_site_in_unified_log() {
+        use xai_chat_state::{NativeRewriteRefusal, NativeRewriteRefusalBranch};
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+
+        xai_grok_telemetry::unified_log::redirect_to_temp_for_tests();
+        let session_id = format!("fleet-not-acked-{}", uuid::Uuid::new_v4());
+        SessionActor::log_compaction_not_acked_for_session(
+            &session_id,
+            NativeRewriteRefusal {
+                branch: NativeRewriteRefusalBranch::DiskAuthorityMismatch,
+                unavailable: Some(NativeUnavailable::Indeterminate),
+                last_timeout_site: Some("primary_write"),
+                memory_generation: Some(7),
+                disk_generation: Some(8),
+                compound_route: true,
+            },
+        );
+        let raw = xai_grok_telemetry::unified_log::snapshot_session_log(&session_id)
+            .expect("unified.jsonl must contain the compaction refusal entry");
+        let text = String::from_utf8(raw).unwrap();
+        let entry: serde_json::Value = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|line| line["msg"] == "shell.compaction.not_acked")
+            .unwrap_or_else(|| panic!("missing shell.compaction.not_acked entry in: {text}"));
+        assert_eq!(entry["lvl"], "warn");
+        assert_eq!(entry["sid"], session_id);
+        assert_eq!(entry["ctx"]["reason"], "disk_authority_mismatch");
+        assert_eq!(entry["ctx"]["timeout_site"], "primary_write");
+        assert_eq!(entry["ctx"]["unavailable"], "Indeterminate");
+        assert_eq!(entry["ctx"]["memory_generation"], 7);
+        assert_eq!(entry["ctx"]["disk_generation"], 8);
+        assert_eq!(entry["ctx"]["compound_route"], true);
+        let ctx_str = entry["ctx"].to_string();
+        assert!(!ctx_str.contains('/'), "ctx must not contain file paths: {ctx_str}");
     }
 }

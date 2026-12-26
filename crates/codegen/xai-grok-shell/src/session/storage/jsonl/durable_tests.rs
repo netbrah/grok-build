@@ -4927,3 +4927,651 @@ async fn native_wedge_strip_rewrite_refuses_when_the_backup_cannot_be_made_durab
         }
     }).await;
 }
+
+// ============================================================================
+// Stage 1A repro tests: PR #46 sync-once parity for plain generation writer,
+// rewrite writer, and plain-authority reopen cache warming.
+// ============================================================================
+
+/// Plain-authority `persist_native_generation_and_ack` must batch its blob directory barrier
+/// (1 `dependency_directory_sync` per commit, not 1 per blob), remember content-addressed blobs
+/// in `native_durable`, and reuse already-durable retained blobs without re-syncing them.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_plain_generation_writer_reuses_durable_blobs_and_batches_dir_sync() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xai_chat_state::persistence::native::NativeWrite;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (fixture, _history, _head, gen1) = native_wedge_legacy().await;
+            assert!(!gen1.compound_lineage);
+            assert!(
+                gen1.blobs.len() >= 2,
+                "setup: need multiple retained blobs, got {}",
+                gen1.blobs.len()
+            );
+            let binding = gen1.source.producing_bindings[0].origin_ref.clone();
+            let gen2_cp = gen1
+                .with_snapshot(br#"{"model":"fleet-plain-2","tools":[]}"#, binding.clone())
+                .unwrap();
+            let gen3_cp = gen2_cp
+                .with_snapshot(br#"{"model":"fleet-plain-3","tools":[]}"#, binding)
+                .unwrap();
+
+            // Cold write (gen 2): forget durability, then commit gen 2.
+            super::native_durable::forget_under(fixture.directory.path());
+            let cold_file_syncs = Arc::new(AtomicUsize::new(0));
+            let cold_dir_syncs = Arc::new(AtomicUsize::new(0));
+            let cold_reuses = Arc::new(AtomicUsize::new(0));
+            let cold_adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                fixture.directory.path().to_path_buf(),
+            )
+            .with_native_projection_probe({
+                let f = cold_file_syncs.clone();
+                let d = cold_dir_syncs.clone();
+                let r = cold_reuses.clone();
+                move |phase| {
+                    match phase {
+                        "dependency_file_sync" => {
+                            f.fetch_add(1, Ordering::SeqCst);
+                        }
+                        "dependency_directory_sync" => {
+                            d.fetch_add(1, Ordering::SeqCst);
+                        }
+                        "dependency_durable_reuse" => {
+                            r.fetch_add(1, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                }
+            });
+            cold_adapter
+                .persist_native_generation_and_ack(
+                    &fixture.info,
+                    NativeWrite {
+                        previous_generation: gen1.record.generation,
+                        transaction: "fleet-plain-gen2".into(),
+                        checkpoint: Arc::new(gen2_cp.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                cold_dir_syncs.load(Ordering::SeqCst),
+                1,
+                "plain generation commit must batch blob directory syncs to 1 for blobs/"
+            );
+            let blobs_dir = fixture.directory.path().join("native_history/blobs");
+            for hash in gen2_cp.blobs.keys() {
+                assert!(
+                    super::native_durable::remembered(&blobs_dir.join(format!("{hash}.json"))),
+                    "plain generation commit must remember durable blob {hash}"
+                );
+            }
+
+            // Warm write (gen 3): all retained blobs from gen 2 must hit durable reuse.
+            let warm_file_syncs = Arc::new(AtomicUsize::new(0));
+            let warm_dir_syncs = Arc::new(AtomicUsize::new(0));
+            let warm_reuses = Arc::new(AtomicUsize::new(0));
+            let warm_adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                fixture.directory.path().to_path_buf(),
+            )
+            .with_native_projection_probe({
+                let f = warm_file_syncs.clone();
+                let d = warm_dir_syncs.clone();
+                let r = warm_reuses.clone();
+                move |phase| {
+                    match phase {
+                        "dependency_file_sync" => {
+                            f.fetch_add(1, Ordering::SeqCst);
+                        }
+                        "dependency_directory_sync" => {
+                            d.fetch_add(1, Ordering::SeqCst);
+                        }
+                        "dependency_durable_reuse" => {
+                            r.fetch_add(1, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                }
+            });
+            warm_adapter
+                .persist_native_generation_and_ack(
+                    &fixture.info,
+                    NativeWrite {
+                        previous_generation: gen2_cp.record.generation,
+                        transaction: "fleet-plain-gen3".into(),
+                        checkpoint: Arc::new(gen3_cp.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                warm_reuses.load(Ordering::SeqCst) >= gen2_cp.blobs.len(),
+                "warm plain generation commit must reuse all {} retained blobs, reused={}",
+                gen2_cp.blobs.len(),
+                warm_reuses.load(Ordering::SeqCst)
+            );
+            assert!(
+                warm_file_syncs.load(Ordering::SeqCst) < gen3_cp.blobs.len(),
+                "warm plain generation commit must not re-sync retained blobs: file_syncs={} total_blobs={}",
+                warm_file_syncs.load(Ordering::SeqCst),
+                gen3_cp.blobs.len()
+            );
+            assert_eq!(
+                warm_dir_syncs.load(Ordering::SeqCst),
+                1,
+                "warm plain generation commit must pay at most 1 directory sync for new blobs"
+            );
+        })
+        .await;
+}
+
+/// Compound rewrite writer (`persist_native_rewrite_and_ack`) must batch dependency parent
+/// directory syncs (once for `blobs/`, once for `history/`) rather than syncing `blobs/` per blob.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_rewrite_writer_batches_dependency_dir_syncs() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xai_chat_state::persistence::native::NativeHistoryRewrite;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (fixture, history, _head, checkpoint) = native_wedge_legacy().await;
+            assert!(
+                checkpoint.blobs.len() >= 2,
+                "setup: need multiple blobs, got {}",
+                checkpoint.blobs.len()
+            );
+            super::native_durable::forget_under(fixture.directory.path());
+
+            let write = checkpoint
+                .prepare_rewrite(&history, &native_wedge_compacted())
+                .unwrap();
+            let rewrite =
+                NativeHistoryRewrite::new(&history, &native_wedge_compacted(), Some(write))
+                    .unwrap();
+
+            let dep_dir_syncs = Arc::new(AtomicUsize::new(0));
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                fixture.directory.path().to_path_buf(),
+            )
+            .with_native_projection_probe({
+                let d = dep_dir_syncs.clone();
+                move |phase| {
+                    if phase == "dependency_directory_sync" {
+                        d.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
+            });
+            adapter
+                .persist_native_rewrite_and_ack(&fixture.info, rewrite)
+                .await
+                .unwrap();
+
+            // Expect O(1) directory syncs independent of blob count (7 fixed barriers:
+            // backup.json, batched blobs/, batched history/, staging.json, chat mirror,
+            // materialized.json, current.json) instead of 1 per blob in blobs/.
+            assert_eq!(
+                dep_dir_syncs.load(Ordering::SeqCst),
+                7,
+                "rewrite writer must batch blobs/ directory syncs instead of syncing per blob; got {} dir syncs for {} blobs",
+                dep_dir_syncs.load(Ordering::SeqCst),
+                checkpoint.blobs.len()
+            );
+        })
+        .await;
+}
+
+/// `reopen_native_durable` must warm the durability cache for plain-authority sessions (not just
+/// compound-authority sessions), so resumed plain sessions do not re-sync every retained blob on
+/// their first write or compaction.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_reopen_native_durable_warms_plain_authority_session() {
+    use xai_chat_state::persistence::native::digest;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (fixture, _history, _head, checkpoint) = native_wedge_legacy().await;
+            assert!(!checkpoint.compound_lineage);
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                fixture.directory.path().to_path_buf(),
+            );
+            super::native_durable::forget_under(fixture.directory.path());
+            let blobs_dir = fixture.directory.path().join("native_history/blobs");
+            let cp_path = blobs_dir.join(format!("{}.json", digest(&checkpoint.bytes)));
+            assert!(!super::native_durable::remembered(&cp_path));
+
+            adapter.reopen_native_durable(&fixture.info).await;
+
+            assert!(
+                super::native_durable::remembered(&cp_path),
+                "reopen_native_durable must warm the plain authority checkpoint blob"
+            );
+            for hash in checkpoint.blobs.keys() {
+                assert!(
+                    super::native_durable::remembered(&blobs_dir.join(format!("{hash}.json"))),
+                    "reopen_native_durable must warm plain retained blob {hash}"
+                );
+            }
+        })
+        .await;
+}
+
+/// Finding 5c: after `s3_authority_rename` publishes on disk in compound writers
+/// (`persist_native_checkpoint_and_ack`, `persist_native_projection_and_ack`,
+/// `persist_native_rewrite_and_ack`), an I/O failure inside `s3_recover_selected` must map to
+/// `NativeUnavailable::Indeterminate` (unknown outcome after publish), NOT `Persistence`.
+#[tokio::test(flavor = "current_thread")]
+async fn fleet_r2_compound_post_publish_s3_recover_maps_to_indeterminate() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, NativePendingProtection, NativeWrite};
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+
+            // 1. `persist_native_projection_and_ack`: fail inside `s3_recover_selected` at "materialization"
+            //    (AFTER `s3_authority_rename` has published).
+            {
+                let directory = tempfile::tempdir().unwrap();
+                native_crash_copy_tree(fixture.directory.path(), directory.path());
+                let adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                    directory.path().to_path_buf(),
+                )
+                .with_native_projection_probe(|phase| {
+                    if phase == "materialization" {
+                        return Err(io::Error::other("post-publish materialization IO error"));
+                    }
+                    Ok(())
+                });
+                let result = adapter
+                    .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                    .await;
+                assert_eq!(
+                    result.err(),
+                    Some(NativeUnavailable::Indeterminate),
+                    "Finding 5c: post-publish s3_recover_selected error in persist_native_projection_and_ack must map to Indeterminate"
+                );
+            }
+
+            // First commit the projection cleanly so we have a compound authority on disk for (2) & (3).
+            let compound_dir = tempfile::tempdir().unwrap();
+            native_crash_copy_tree(fixture.directory.path(), compound_dir.path());
+            let clean_adapter =
+                JsonlStorageAdapter::with_explicit_session_dir(compound_dir.path().to_path_buf());
+            clean_adapter
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            let compound_cp = clean_adapter
+                .read_native_history(&fixture.info)
+                .await
+                .unwrap()
+                .checkpoint
+                .unwrap();
+            let loaded_history = clean_adapter
+                .load_session(&fixture.info)
+                .await
+                .unwrap()
+                .chat_history;
+
+            // 2. `persist_native_checkpoint_and_ack`: fail inside `s3_recover_selected` at
+            //    "current_checkpoint_mirror" (AFTER `s3_authority_rename` has published).
+            {
+                let directory = tempfile::tempdir().unwrap();
+                native_crash_copy_tree(compound_dir.path(), directory.path());
+                let lease = xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease::issue(
+                    compound_cp.record.lineage.id.clone(),
+                    "fleet-r2-compound-cp".into(),
+                    10,
+                    10,
+                    xai_grok_sampling_types::conversation::native_search_history::NATIVE_SOURCE_BYTES,
+                );
+                let attempt = std::sync::Arc::new(
+                    xai_grok_sampling_types::conversation::native_search_history::NativeAttemptEvidence {
+                        attempt: 1,
+                        admitted: true,
+                        response_started: true,
+                        provider_response_id: Some(serde_json::json!("msg_r2_pp")),
+                        source_stop_reason: Some("end_turn".into()),
+                        stream_complete: true,
+                        status: xai_grok_sampling_types::conversation::native_search_history::NativeResponseStatus::Accepted,
+                        blocks: vec![xai_grok_sampling_types::conversation::native_search_history::NativeCapturedBlock {
+                            wire_index: 0,
+                            arrival_ordinal: 0,
+                            raw: serde_json::json!({"type":"text","text":"r2 pp"}).to_string(),
+                            partial_json: None,
+                            state: xai_grok_sampling_types::conversation::native_search_history::NativeBlockState::ClosedFaithful,
+                        }],
+                        usage: std::collections::BTreeMap::new(),
+                        messages_metadata: xai_grok_sampling_types::conversation::native_search_history::NativeMessagesCapture::CompatibilityUnrecorded,
+                        latency_ms: Some(1),
+                        http_dispatches: 1,
+                        observed_bytes: 32,
+                        failed_block: None,
+                        view_roles: vec![None],
+                        view_digests: Vec::new(),
+                    },
+                );
+                let next_cp = std::sync::Arc::new(
+                    xai_chat_state::persistence::native::NativeCheckpoint::append_with_identity(
+                        Some(&compound_cp),
+                        &lease,
+                        &[attempt],
+                        &loaded_history,
+                        None,
+                    )
+                    .unwrap(),
+                );
+                let write = NativeWrite {
+                    previous_generation: compound_cp.record.generation,
+                    transaction: "r2-pp-cp".into(),
+                    checkpoint: next_cp,
+                };
+                let before_head =
+                    std::fs::read(directory.path().join("native_history/authority.json")).unwrap();
+                let post_publish = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                    directory.path().to_path_buf(),
+                )
+                .with_native_projection_probe({
+                    let post_publish = post_publish.clone();
+                    move |phase| {
+                        if phase == "before_history_directory_sync" {
+                            post_publish.store(true, std::sync::atomic::Ordering::SeqCst);
+                        } else if phase == "current_checkpoint_mirror"
+                            && post_publish.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            return Err(io::Error::other("post-publish mirror IO error"));
+                        }
+                        Ok(())
+                    }
+                });
+                let result = adapter
+                    .persist_native_checkpoint_and_ack(
+                        &fixture.info,
+                        write,
+                        Some(NativePendingProtection::default()),
+                    )
+                    .await;
+                let after_head =
+                    std::fs::read(directory.path().join("native_history/authority.json")).unwrap();
+                assert_ne!(
+                    before_head, after_head,
+                    "precondition: authority.json must have already published before post-publish mirror failure"
+                );
+                assert_eq!(
+                    result.err(),
+                    Some(NativeUnavailable::Indeterminate),
+                    "Finding 5c: post-publish s3_recover_selected error in persist_native_checkpoint_and_ack must map to Indeterminate"
+                );
+            }
+
+            // 3. `persist_native_rewrite_and_ack`: fail inside `s3_recover_selected` at "materialization"
+            //    (AFTER `s3_authority_rename` has published).
+            {
+                let directory = tempfile::tempdir().unwrap();
+                native_crash_copy_tree(compound_dir.path(), directory.path());
+                let after = vec![xai_grok_sampling_types::ConversationItem::user(
+                    "[r2 compound rewrite pp]",
+                )];
+                let rw_write = compound_cp.prepare_rewrite(&loaded_history, &after).unwrap();
+                let rewrite =
+                    NativeHistoryRewrite::new(&loaded_history, &after, Some(rw_write)).unwrap();
+                let adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                    directory.path().to_path_buf(),
+                )
+                .with_native_projection_probe(|phase| {
+                    if phase == "materialization" {
+                        return Err(io::Error::other("post-publish rewrite materialization IO error"));
+                    }
+                    Ok(())
+                });
+                let result = adapter
+                    .persist_native_rewrite_and_ack(&fixture.info, rewrite)
+                    .await;
+                assert_eq!(
+                    result.err(),
+                    Some(NativeUnavailable::Indeterminate),
+                    "Finding 5c: post-publish s3_recover_selected error in persist_native_rewrite_and_ack must map to Indeterminate"
+                );
+            }
+        })
+        .await;
+}
+
+/// PR #90 review P1-1 regression (real `JsonlStorageAdapter`):
+/// After `persist_native_rewrite_and_ack` publishes `authority.json` and then fails transiently at
+/// `"head_parent_sync"` or `"materialization"` (leaving `chat_history.jsonl` still at `before`):
+/// - `read_native_reconcile()` must recover via `s3_recover_selected`, materialize
+///   `chat_history.jsonl` to `rewrite.image_bytes`, and return `{ authority: new, chat: after }`.
+/// - An ordinary `append_chat_message_commit_aware()` arriving before `read_native_reconcile()`
+///   must materialize `after_image` first via `s3_before_ordinary` and append cleanly without
+///   `divergent_mirror`.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn pr90_p1_1_post_publish_rewrite_failure_recovers_on_reconcile_and_ordinary_append() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, history_jsonl};
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (fixture, history, _head, checkpoint) = native_wedge_legacy().await;
+            let after = vec![ConversationItem::user("[pr90 p1-1 compacted]")];
+
+            // Leg A & Leg B: fail at "head_parent_sync" and at "materialization", then call
+            // `read_native_reconcile()`.
+            for fail_phase in ["head_parent_sync", "materialization"] {
+                let directory = tempfile::tempdir().unwrap();
+                native_crash_copy_tree(fixture.directory.path(), directory.path());
+                let rw_write = checkpoint.prepare_rewrite(&history, &after).unwrap();
+                let expected_auth = rw_write.authority_bytes.clone();
+                let rewrite =
+                    NativeHistoryRewrite::new(&history, &after, Some(rw_write)).unwrap();
+                let expected_chat = rewrite.image_bytes.clone();
+                let before_chat =
+                    std::fs::read(directory.path().join("chat_history.jsonl")).unwrap();
+
+                let failing_adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                    directory.path().to_path_buf(),
+                )
+                .with_native_projection_probe(move |phase| {
+                    if phase == fail_phase {
+                        return Err(io::Error::other(format!("injected {fail_phase} error")));
+                    }
+                    Ok(())
+                });
+                assert_eq!(
+                    failing_adapter
+                        .persist_native_rewrite_and_ack(&fixture.info, rewrite)
+                        .await
+                        .err(),
+                    Some(NativeUnavailable::Indeterminate),
+                    "precondition ({fail_phase}): post-publish failure maps to Indeterminate"
+                );
+                assert_eq!(
+                    std::fs::read(directory.path().join("native_history/authority.json")).unwrap(),
+                    expected_auth.as_ref(),
+                    "precondition ({fail_phase}): authority.json must already be published"
+                );
+                assert_eq!(
+                    std::fs::read(directory.path().join("chat_history.jsonl")).unwrap(),
+                    before_chat,
+                    "precondition ({fail_phase}): chat_history.jsonl is still unmaterialized before reconcile"
+                );
+
+                let clean_adapter =
+                    JsonlStorageAdapter::with_explicit_session_dir(directory.path().to_path_buf());
+                let reconcile = clean_adapter
+                    .read_native_reconcile(&fixture.info)
+                    .await
+                    .expect("read_native_reconcile must recover unmaterialized compound rewrite");
+                assert_eq!(reconcile.authority.as_deref(), Some(expected_auth.as_ref()));
+                assert_eq!(
+                    reconcile.chat.as_ref(),
+                    expected_chat.as_ref(),
+                    "read_native_reconcile ({fail_phase}) must materialize and return after_image"
+                );
+                assert_eq!(
+                    std::fs::read(directory.path().join("chat_history.jsonl")).unwrap(),
+                    expected_chat.as_ref(),
+                    "chat_history.jsonl on disk must be materialized after read_native_reconcile"
+                );
+            }
+
+            // Leg C: ordinary append arriving immediately after post-publish "materialization"
+            // failure must materialize `after_image` first and append cleanly (no divergent_mirror).
+            {
+                let directory = tempfile::tempdir().unwrap();
+                native_crash_copy_tree(fixture.directory.path(), directory.path());
+                let rw_write = checkpoint.prepare_rewrite(&history, &after).unwrap();
+                let expected_auth = rw_write.authority_bytes.clone();
+                let rewrite =
+                    NativeHistoryRewrite::new(&history, &after, Some(rw_write)).unwrap();
+
+                let failing_adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                    directory.path().to_path_buf(),
+                )
+                .with_native_projection_probe(|phase| {
+                    if phase == "materialization" {
+                        return Err(io::Error::other("injected materialization error"));
+                    }
+                    Ok(())
+                });
+                assert_eq!(
+                    failing_adapter
+                        .persist_native_rewrite_and_ack(&fixture.info, rewrite)
+                        .await
+                        .err(),
+                    Some(NativeUnavailable::Indeterminate)
+                );
+
+                let clean_adapter =
+                    JsonlStorageAdapter::with_explicit_session_dir(directory.path().to_path_buf());
+                let tail = ConversationItem::user("post-publish appended tail");
+                clean_adapter
+                    .append_chat_message_commit_aware(&fixture.info, &tail)
+                    .await
+                    .expect("ordinary append after post-publish failure must materialize and succeed");
+                let reconcile = clean_adapter
+                    .read_native_reconcile(&fixture.info)
+                    .await
+                    .expect("reconcile after ordinary append must succeed without divergent_mirror");
+                let mut expected_items = after.clone();
+                expected_items.push(tail);
+                assert_eq!(reconcile.authority.as_deref(), Some(expected_auth.as_ref()));
+                assert_eq!(
+                    reconcile.chat.as_ref(),
+                    history_jsonl(&expected_items).unwrap().as_slice(),
+                    "disk chat must equal materialized after_image + appended tail"
+                );
+            }
+        })
+        .await;
+}
+
+/// PR #90 review P2-2 regression: `persist_native_generation_and_ack` must write blobs with
+/// their real `s3_temporary`-allowed kinds (never `"blob"`), so any crash-orphaned temp file in
+/// `native_history/blobs/` is recognized by `s3_temporary`, accepted by `s3_reserve`, and removed
+/// by `s3_cleanup_sweep`.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn pr90_p2_2_persist_native_generation_uses_s3_temporary_allowed_blob_kinds() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use xai_chat_state::persistence::native::{NativePendingProtection, NativeWrite};
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (fixture, _history, _head, gen1) = native_wedge_legacy().await;
+            let binding = gen1.source.producing_bindings[0].origin_ref.clone();
+            let gen2 = gen1
+                .with_snapshot(br#"{"model":"pr90-p2-2","tools":[]}"#, binding)
+                .unwrap();
+
+            // Fail inside `s3_write_file_deferred` at `dependency_file_sync` (after the temp file
+            // is created and written in `blobs/`, before `rename`).
+            let failing_adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                fixture.directory.path().to_path_buf(),
+            )
+            .with_native_projection_probe(|phase| {
+                if phase == "dependency_file_sync" {
+                    return Err(io::Error::other("crash before temp rename"));
+                }
+                Ok(())
+            });
+            assert_eq!(
+                failing_adapter
+                    .persist_native_generation_and_ack(
+                        &fixture.info,
+                        NativeWrite {
+                            previous_generation: gen1.record.generation,
+                            transaction: "pr90-p2-2-crash".into(),
+                            checkpoint: Arc::new(gen2.clone()),
+                        },
+                    )
+                    .await
+                    .err(),
+                Some(NativeUnavailable::Persistence)
+            );
+
+            let native_dir = fixture.directory.path().join("native_history");
+            let blobs_dir = native_dir.join("blobs");
+            let temps: Vec<String> = std::fs::read_dir(&blobs_dir)
+                .unwrap()
+                .filter_map(|entry| {
+                    let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+                    name.starts_with(".s3-").then_some(name)
+                })
+                .collect();
+            assert!(
+                !temps.is_empty(),
+                "precondition: crashing at dependency_file_sync must leave a temp file in blobs/"
+            );
+            for temp in &temps {
+                assert!(
+                    !temp.starts_with(".s3-blob-"),
+                    "persist_native_generation_and_ack must never emit .s3-blob-*.tmp: {temp}"
+                );
+                assert!(
+                    JsonlStorageAdapter::s3_temporary(temp, "blobs").is_some(),
+                    "temp file {temp} must be recognized by s3_temporary(\"blobs\")"
+                );
+            }
+
+            // `s3_reserve` must accept the orphaned temp file without `InvalidReference`.
+            let auth_bytes = std::fs::read(native_dir.join("authority.json")).unwrap();
+            JsonlStorageAdapter::s3_reserve(&native_dir, &gen1, None, None, &auth_bytes)
+                .expect("s3_reserve must accept crash-orphaned temp files from persist_native_generation_and_ack");
+
+            // `s3_cleanup_sweep` must delete every crash-orphaned temp file.
+            let clean_adapter = JsonlStorageAdapter::with_explicit_session_dir(
+                fixture.directory.path().to_path_buf(),
+            );
+            let mut roots: BTreeSet<String> = gen1.blobs.keys().cloned().collect();
+            roots.insert(xai_chat_state::persistence::native::digest(&gen1.bytes));
+            clean_adapter
+                .s3_cleanup_sweep(&native_dir, &NativePendingProtection::default(), &roots)
+                .expect("s3_cleanup_sweep must succeed");
+            let remaining_temps: Vec<String> = std::fs::read_dir(&blobs_dir)
+                .unwrap()
+                .filter_map(|entry| {
+                    let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+                    name.starts_with(".s3-").then_some(name)
+                })
+                .collect();
+            assert!(
+                remaining_temps.is_empty(),
+                "s3_cleanup_sweep must remove all orphaned temp files, remaining: {remaining_temps:?}"
+            );
+        })
+        .await;
+}
+
+
