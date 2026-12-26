@@ -1074,6 +1074,7 @@ mod tests {
 
     #[test]
     fn render_smoke_shows_tabs_and_copy_shortcut() {
+        let _embedded = crate::views::modal_window::pin_embedded(false);
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
         let mut state = state_with_session();
@@ -1439,6 +1440,7 @@ mod tests {
 
     #[test]
     fn popup_height_is_capped_on_tall_terminals() {
+        let _embedded = crate::views::modal_window::pin_embedded(false);
         let area = Rect::new(0, 0, 100, 60);
         let mut buf = Buffer::empty(area);
         let mut state = state_with_session();
