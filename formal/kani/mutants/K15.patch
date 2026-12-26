@@ -1,0 +1,9 @@
+--- a/crates/codegen/xai-grok-session-kernel/src/frame.rs
++++ b/crates/codegen/xai-grok-session-kernel/src/frame.rs
+@@ -309,5 +309,5 @@
+     tool_allows_safe: bool,
+     caller_requests_safe: bool,
+ ) -> ReplayPolicy {
+-    if tool_allows_safe && caller_requests_safe {
++    if tool_allows_safe || caller_requests_safe {
+         ReplayPolicy::Safe

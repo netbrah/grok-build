@@ -1,0 +1,12 @@
+{
+  "model": "StepExecution",
+  "events": [
+    {"op": "config", "gen": 1, "max_crash_restarts": 2},
+    {"op": "intend", "gen": 1, "step_id": "wf-0", "parent": null, "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": null,
+     "workflow": {"run_id": "wf-alpha", "seq": 0, "call_kind": "ask", "request_hash": "rh0", "prev_lane_key": "root", "lane_key": "lane-0"}},
+    {"op": "attempt", "gen": 1, "step_id": "wf-0", "attempt_no": 1},
+    {"op": "settle", "gen": 1, "step_id": "wf-0", "outcome": "Succeeded"},
+    {"op": "intend", "gen": 1, "step_id": "wf-1", "parent": null, "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": null,
+     "workflow": {"run_id": "wf-alpha", "seq": 1, "call_kind": "tool", "request_hash": "rh1", "prev_lane_key": "wrong-lane", "lane_key": "lane-1"}}
+  ]
+}

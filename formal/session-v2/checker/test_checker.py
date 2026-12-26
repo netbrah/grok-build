@@ -398,5 +398,158 @@ class TlcTests(unittest.TestCase):
             verify(self.mutant, 12, self.killed, self.trace)
 
 
+class StepExecutionTraceTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "step-observation.json"
+
+    def write(self, events):
+        self.path.write_text(json.dumps({"model": "StepExecution", "events": events}))
+        return self.path
+
+    def test_step_execution_positive_and_negative_traces(self):
+        for name in (
+            "step-lifecycle-valid",
+            "step-crash-recovery-valid",
+            "step-deep-tree-recovery-valid",
+            "step-workflow-replay-valid",
+        ):
+            self.assertEqual(check(TRACES / f"{name}.json"), "-")
+        expected = {
+            "step-exec-before-intent": "IntentAndAttemptBeforeEffect",
+            "step-retry-never-on-recover": "NeverStepAtMostOnce",
+            "step-unbounded-safe-crash": "SafeStepBoundedCrashRetries",
+            "step-crash-interrupts-parked": "ParkedStepSurvivesCrashUninterrupted",
+            "step-double-consume-signal": "SignalSingleUsePerStepKey",
+            "step-late-result-after-recovery": "MemoizedResultStable",
+            "step-lease-leaked-on-crash": "UnresolvedLeaseChargedOnRecover",
+            "step-spawn-under-cancelling-parent": "NoChildSpawnUnderDrainingOrSettledParent",
+            "step-settle-parent-with-live-child": "ChildCancellationBottomUp",
+            "step-park-human-without-payload": "ParkedHumanInteractionHasPayload",
+            "step-workflow-seq-drift": "WorkflowSeqDeterministicReplay",
+            "step-workflow-lane-key-drift": "WorkflowSeqDeterministicReplay",
+        }
+        for name, invariant in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(check(TRACES / f"{name}.json"), invariant)
+
+    def test_zero_blob_human_interaction_is_rejected(self):
+        path = self.write([
+            {"op": "config", "gen": 1, "max_crash_restarts": 2},
+            {"op": "intend", "gen": 1, "step_id": "s1", "parent": None, "detached": False,
+             "tool_safe": False, "caller_safe": False, "lease_id": None, "workflow": None},
+            {"op": "attempt", "gen": 1, "step_id": "s1", "attempt_no": 1},
+            {"op": "park", "gen": 1, "step_id": "s1", "reason": "HumanInteraction",
+             "prompt_payload_blob": "0" * 64},
+        ])
+        self.assertEqual(check(path), "ParkedHumanInteractionHasPayload")
+
+    def test_workflow_replay_mismatch_is_rejected(self):
+        data = json.loads((TRACES / "step-workflow-replay-valid.json").read_text())
+        data["events"][-1]["request_hash"] = "mutated"
+        self.path.write_text(json.dumps(data))
+        self.assertEqual(check(self.path), "WorkflowSeqDeterministicReplay")
+
+    def test_double_keyed_replay_policy_requires_both_booleans(self):
+        for tool_safe, caller_safe in ((False, False), (True, False), (False, True)):
+            with self.subTest(tool_safe=tool_safe, caller_safe=caller_safe):
+                path = self.write([
+                    {"op": "config", "gen": 1, "max_crash_restarts": 2},
+                    {"op": "intend", "gen": 1, "step_id": "s1", "parent": None, "detached": False,
+                     "tool_safe": tool_safe, "caller_safe": caller_safe, "lease_id": None,
+                     "workflow": None},
+                    {"op": "attempt", "gen": 1, "step_id": "s1", "attempt_no": 1},
+                    {"op": "recover", "gen": 2, "observed": {
+                        "s1": {"state": "Intended", "outcome": None, "lease": "None", "crash_restarts": 0}
+                    }},
+                ])
+                self.assertEqual(check(path), "NeverStepAtMostOnce")
+
+    def test_safe_overflow_cannot_settle_parent_with_live_child_on_recover(self):
+        path = self.write([
+            {"op": "config", "gen": 1, "max_crash_restarts": 0},
+            {"op": "intend", "gen": 1, "step_id": "p", "parent": None, "detached": False,
+             "tool_safe": True, "caller_safe": True, "lease_id": None, "workflow": None},
+            {"op": "attempt", "gen": 1, "step_id": "p", "attempt_no": 1},
+            {"op": "intend", "gen": 1, "step_id": "c", "parent": "p", "detached": False,
+             "tool_safe": False, "caller_safe": False, "lease_id": None, "workflow": None},
+            {"op": "attempt", "gen": 1, "step_id": "c", "attempt_no": 1},
+            {"op": "park", "gen": 1, "step_id": "c", "reason": "Timer", "prompt_payload_blob": None},
+            {"op": "recover", "gen": 2, "observed": {
+                "p": {"state": "Settled", "outcome": "RestartLimitExceeded", "lease": "None", "crash_restarts": 0},
+                "c": {"state": "Parked", "outcome": None, "lease": "None", "crash_restarts": 0},
+            }},
+        ])
+        self.assertEqual(check(path), "ChildCancellationBottomUp")
+
+    def test_deep_tree_grandparent_settling_above_completing_child_is_rejected(self):
+        data = json.loads((TRACES / "step-deep-tree-recovery-valid.json").read_text())
+        data["events"] = data["events"][:9]
+        data["events"][8]["observed"]["gp"]["state"] = "Settled"
+        data["events"][8]["observed"]["gp"]["outcome"] = "Interrupted"
+        self.path.write_text(json.dumps(data))
+        self.assertEqual(check(self.path), "ChildCancellationBottomUp")
+
+    def test_recover_rejects_bogus_state_transitions_and_cancel_after_settle(self):
+        # Running Never cannot become Parked on recover.
+        bad_park = self.write([
+            {"op": "config", "gen": 1, "max_crash_restarts": 2},
+            {"op": "intend", "gen": 1, "step_id": "s1", "parent": None, "detached": False,
+             "tool_safe": False, "caller_safe": False, "lease_id": None, "workflow": None},
+            {"op": "attempt", "gen": 1, "step_id": "s1", "attempt_no": 1},
+            {"op": "recover", "gen": 2, "observed": {
+                "s1": {"state": "Parked", "outcome": None, "lease": "None", "crash_restarts": 0},
+            }},
+        ])
+        with self.assertRaises(ValueError):
+            check(bad_park)
+
+        # Intended step cannot silently settle or drop its lease on recover.
+        bad_intended = self.write([
+            {"op": "config", "gen": 1, "max_crash_restarts": 2},
+            {"op": "intend", "gen": 1, "step_id": "s1", "parent": None, "detached": False,
+             "tool_safe": False, "caller_safe": False, "lease_id": "L1", "workflow": None},
+            {"op": "recover", "gen": 2, "observed": {
+                "s1": {"state": "Settled", "outcome": "Succeeded", "lease": "None", "crash_restarts": 0},
+            }},
+        ])
+        with self.assertRaises(ValueError):
+            check(bad_intended)
+
+        # Cancel on an already settled step is rejected.
+        bad_cancel = self.write([
+            {"op": "config", "gen": 1, "max_crash_restarts": 2},
+            {"op": "intend", "gen": 1, "step_id": "s1", "parent": None, "detached": False,
+             "tool_safe": False, "caller_safe": False, "lease_id": None, "workflow": None},
+            {"op": "attempt", "gen": 1, "step_id": "s1", "attempt_no": 1},
+            {"op": "settle", "gen": 1, "step_id": "s1", "outcome": "Succeeded"},
+            {"op": "cancel", "gen": 1, "step_id": "s1", "out_of_band": True},
+        ])
+        with self.assertRaises(ValueError):
+            check(bad_cancel)
+
+    def test_safe_overflow_rejects_mutated_crash_restarts_on_recover(self):
+        path = self.write([
+            {"op": "config", "gen": 1, "max_crash_restarts": 2},
+            {"op": "intend", "gen": 1, "step_id": "s1", "parent": None, "detached": False,
+             "tool_safe": True, "caller_safe": True, "lease_id": None, "workflow": None},
+            {"op": "attempt", "gen": 1, "step_id": "s1", "attempt_no": 1},
+            {"op": "recover", "gen": 2, "observed": {
+                "s1": {"state": "Intended", "outcome": None, "lease": "None", "crash_restarts": 1},
+            }},
+            {"op": "attempt", "gen": 2, "step_id": "s1", "attempt_no": 2},
+            {"op": "recover", "gen": 3, "observed": {
+                "s1": {"state": "Intended", "outcome": None, "lease": "None", "crash_restarts": 2},
+            }},
+            {"op": "attempt", "gen": 3, "step_id": "s1", "attempt_no": 3},
+            {"op": "recover", "gen": 4, "observed": {
+                "s1": {"state": "Settled", "outcome": "RestartLimitExceeded", "lease": "None", "crash_restarts": 0},
+            }},
+        ])
+        with self.assertRaises(ValueError):
+            check(path)
+
+
 if __name__ == "__main__":
     unittest.main()

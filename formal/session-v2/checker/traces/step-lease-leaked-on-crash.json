@@ -1,0 +1,11 @@
+{
+  "model": "StepExecution",
+  "events": [
+    {"op": "config", "gen": 1, "max_crash_restarts": 2},
+    {"op": "intend", "gen": 1, "step_id": "s1", "parent": null, "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": "lease-1", "workflow": null},
+    {"op": "attempt", "gen": 1, "step_id": "s1", "attempt_no": 1},
+    {"op": "recover", "gen": 2, "observed": {
+      "s1": {"state": "Settled", "outcome": "Interrupted", "lease": "None", "crash_restarts": 0}
+    }}
+  ]
+}

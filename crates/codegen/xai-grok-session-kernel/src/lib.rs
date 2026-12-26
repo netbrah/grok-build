@@ -17,3 +17,4 @@ pub mod chain;
 pub mod compaction;
 pub mod frame;
 pub mod pairing;
+pub mod step_fold;

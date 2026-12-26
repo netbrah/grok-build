@@ -1,0 +1,9 @@
+--- a/crates/codegen/xai-grok-session-kernel/src/step_fold.rs
++++ b/crates/codegen/xai-grok-session-kernel/src/step_fold.rs
+@@ -87,5 +87,5 @@
+ pub const fn can_start_attempt(replay: ReplayPolicy, attempts: u32, phase: StepPhase) -> bool {
+     match replay {
+-        ReplayPolicy::Never => matches!(phase, StepPhase::Intended) && attempts == 0,
++        ReplayPolicy::Never => matches!(phase, StepPhase::Intended),
+         ReplayPolicy::Safe => matches!(phase, StepPhase::Intended | StepPhase::Running),
+     }

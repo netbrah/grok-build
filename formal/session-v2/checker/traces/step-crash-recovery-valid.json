@@ -1,0 +1,25 @@
+{
+  "model": "StepExecution",
+  "events": [
+    {"op": "config", "gen": 1, "max_crash_restarts": 2},
+    {"op": "intend", "gen": 1, "step_id": "safe-step", "parent": null, "detached": false, "tool_safe": true, "caller_safe": true, "lease_id": "lease-s", "workflow": null},
+    {"op": "attempt", "gen": 1, "step_id": "safe-step", "attempt_no": 1},
+    {"op": "intend", "gen": 1, "step_id": "parked-step", "parent": null, "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": null, "workflow": null},
+    {"op": "attempt", "gen": 1, "step_id": "parked-step", "attempt_no": 1},
+    {"op": "park", "gen": 1, "step_id": "parked-step", "reason": "HumanInteraction", "prompt_payload_blob": "deadbeef"},
+    {"op": "recover", "gen": 2, "observed": {
+      "safe-step": {"state": "Intended", "outcome": null, "lease": "Charged", "crash_restarts": 1},
+      "parked-step": {"state": "Parked", "outcome": null, "lease": "None", "crash_restarts": 0}
+    }},
+    {"op": "attempt", "gen": 2, "step_id": "safe-step", "attempt_no": 2},
+    {"op": "checkpoint", "gen": 2, "step_id": "safe-step"},
+    {"op": "recover", "gen": 3, "observed": {
+      "safe-step": {"state": "Intended", "outcome": null, "lease": "Charged", "crash_restarts": 1},
+      "parked-step": {"state": "Parked", "outcome": null, "lease": "None", "crash_restarts": 0}
+    }},
+    {"op": "attempt", "gen": 3, "step_id": "safe-step", "attempt_no": 3},
+    {"op": "settle", "gen": 3, "step_id": "safe-step", "outcome": "Succeeded"},
+    {"op": "resume", "gen": 3, "step_id": "parked-step", "wake": "HumanResponse", "signal_key": null},
+    {"op": "settle", "gen": 3, "step_id": "parked-step", "outcome": "Succeeded"}
+  ]
+}

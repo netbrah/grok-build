@@ -1,0 +1,10 @@
+{
+  "model": "StepExecution",
+  "events": [
+    {"op": "config", "gen": 1, "max_crash_restarts": 2},
+    {"op": "intend", "gen": 1, "step_id": "parent", "parent": null, "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": null, "workflow": null},
+    {"op": "attempt", "gen": 1, "step_id": "parent", "attempt_no": 1},
+    {"op": "cancel", "gen": 1, "step_id": "parent", "out_of_band": true},
+    {"op": "intend", "gen": 1, "step_id": "child", "parent": "parent", "detached": false, "tool_safe": false, "caller_safe": false, "lease_id": null, "workflow": null}
+  ]
+}

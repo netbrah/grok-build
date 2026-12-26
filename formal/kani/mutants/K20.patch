@@ -1,0 +1,9 @@
+--- a/crates/codegen/xai-grok-session-kernel/src/step_fold.rs
++++ b/crates/codegen/xai-grok-session-kernel/src/step_fold.rs
+@@ -153,5 +153,5 @@
+ pub const fn recover_lease_status(status: LeaseStatus, step_was_running: bool) -> LeaseStatus {
+     match (status, step_was_running) {
+-        (LeaseStatus::Active, true) => LeaseStatus::Charged,
++        (LeaseStatus::Active, true) => LeaseStatus::None,
+         _ => status,
+     }
