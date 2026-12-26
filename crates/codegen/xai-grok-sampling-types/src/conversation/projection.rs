@@ -280,7 +280,7 @@ pub fn project_switch_history(
     for (idx, item) in items.iter().enumerate() {
         match item {
             ConversationItem::Reasoning(r) => {
-                let owner = owners[idx];
+                let owner = owners.get(idx).copied().flatten();
                 projected.push(ConversationItem::Reasoning(project_reasoning(
                     r,
                     owner,
@@ -440,8 +440,8 @@ pub(crate) fn inert_route(boundary: Boundary) -> TargetRoute {
 pub(crate) fn forward_owner_models(items: &[ConversationItem]) -> Vec<Option<&str>> {
     let mut owners = vec![None; items.len()];
     let mut next: Option<&str> = None;
-    for (i, item) in items.iter().enumerate().rev() {
-        owners[i] = next;
+    for (slot, item) in owners.iter_mut().zip(items.iter()).rev() {
+        *slot = next;
         if let ConversationItem::Assistant(a) = item
             && let Some(m) = a.model_id.as_deref()
         {
@@ -780,29 +780,33 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 
     let mut w = [0u32; 64];
     for chunk in msg.chunks_exact(64) {
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (slot, word) in w.iter_mut().zip(chunk.chunks_exact(4)) {
+            if let [b0, b1, b2, b3] = *word {
+                *slot = u32::from_be_bytes([b0, b1, b2, b3]);
+            }
         }
         for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
+            let (Some(&w15), Some(&w2), Some(&w16), Some(&w7)) =
+                (w.get(i - 15), w.get(i - 2), w.get(i - 16), w.get(i - 7))
+            else {
+                break;
+            };
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            if let Some(slot) = w.get_mut(i) {
+                *slot = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1);
+            }
         }
 
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (
-            h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
-        );
-        for i in 0..64 {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for (&k, &wi) in SHA256_K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(k)
+                .wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -816,19 +820,14 @@ fn sha256(data: &[u8]) -> [u8; 32] {
             a = temp1.wrapping_add(temp2);
         }
 
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+        for (state, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *state = state.wrapping_add(delta);
+        }
     }
 
     let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    for (dst, word) in out.chunks_exact_mut(4).zip(h) {
+        dst.copy_from_slice(&word.to_be_bytes());
     }
     out
 }
@@ -1371,8 +1370,10 @@ fn native_policy_backing(
             .iter()
             .filter(|binding| binding.request == block.coordinates.producing_binding)
             .collect();
-        if snapshot.version != 1 || binding.len() != 1 || snapshot.binding != binding[0].origin_ref
-        {
+        let &[binding] = binding.as_slice() else {
+            return Err(NativeUnavailable::InvalidReference);
+        };
+        if snapshot.version != 1 || snapshot.binding != binding.origin_ref {
             return Err(NativeUnavailable::InvalidReference);
         }
         native_policy_blob(history, &snapshot.binding, "producing_binding")?;
@@ -1564,9 +1565,9 @@ fn native_apply_f_budget(
                 group.members.contains(&member.source) && member.duplicate_of.is_none()
             })
             .collect();
-        if emitted.len() != 2 {
+        let [_, result_member] = emitted.as_slice() else {
             return Err(NativeUnavailable::InvalidReference);
-        }
+        };
         let mut bytes = 0usize;
         for member in &emitted {
             if !selected.contains(&member.source) {
@@ -1586,7 +1587,7 @@ fn native_apply_f_budget(
         if bytes > 256 {
             return Err(NativeUnavailable::Capacity);
         }
-        candidates.push((index, emitted[1].source.occurrence, bytes));
+        candidates.push((index, result_member.source.occurrence, bytes));
     }
     candidates.sort_by_key(|(_, result, _)| *result);
     let notice = native_render_neutral(
@@ -1603,8 +1604,8 @@ fn native_apply_f_budget(
         if retained < 3 && retained_bytes + bytes + notice.text.len() <= 1024 {
             retained += 1;
             retained_bytes += bytes;
-        } else {
-            decision.groups[index].action = NativeHistoryAction::Strip;
+        } else if let Some(group) = decision.groups.get_mut(index) {
+            group.action = NativeHistoryAction::Strip;
         }
     }
     for group in &decision.groups {
@@ -1809,15 +1810,25 @@ pub(super) fn prepare_native_history_reproject(
         };
         NativeResource::GroupMembers.admit(group.record.members.len() as u64, references)?;
         let (mut action, waiting_clients) = if group.state == NativeGroupState::Completed {
-            let call = &group.primary[0].2;
-            let output = &group.primary[1].2;
+            let [primary_call, primary_output] = group.primary.as_slice() else {
+                return Err(NativeUnavailable::InvalidReference);
+            };
+            let call = &primary_call.2;
+            let output = &primary_output.2;
             let mut backing = true;
             for coordinate in &group.record.members {
-                let block = &history.source.ordered_blocks[coordinate.occurrence as usize];
+                let block = history
+                    .source
+                    .ordered_blocks
+                    .get(coordinate.occurrence as usize)
+                    .ok_or(NativeUnavailable::InvalidReference)?;
+                let raw_item = raw
+                    .get(&coordinate.occurrence)
+                    .ok_or(NativeUnavailable::InvalidReference)?;
                 backing &= native_policy_backing(
                     history,
                     block,
-                    raw[&coordinate.occurrence].raw(),
+                    raw_item.raw(),
                     tools,
                     current,
                     messages_replay_declarations,
@@ -1829,7 +1840,7 @@ pub(super) fn prepare_native_history_reproject(
                 output_id_present: output.item_id_present,
                 completed: true,
                 result_error: output.result_error,
-                referenced_members: native_candidate_references(group.primary[1].1.raw())?.len()
+                referenced_members: native_candidate_references(primary_output.1.raw())?.len()
                     as u64,
             };
             qualified.intact_membership = true;
@@ -1887,11 +1898,12 @@ pub(super) fn prepare_native_history_reproject(
             (action, Vec::new())
         } else {
             if group.state == NativeGroupState::LivePending
-                && group.primary[0].2.family == NativeReplayFamily::ResponsesServer
+                && let Some(primary_call) = group.primary.first()
+                && primary_call.2.family == NativeReplayFamily::ResponsesServer
             {
                 let shape = NativeReplayShape {
                     family: NativeReplayFamily::ResponsesServer,
-                    keyless_server: group.primary[0].2.keyless_server,
+                    keyless_server: primary_call.2.keyless_server,
                     output_id_present: false,
                     completed: false,
                     result_error: false,
@@ -1921,10 +1933,10 @@ pub(super) fn prepare_native_history_reproject(
             .prior_f
             .and_then(|prior| prior.groups.iter().find(|old| old.key == group.record.key))
         {
-            if group.primary.len() != 2
-                || prior.call != group.primary[0].0
-                || prior.result != group.primary[1].0
-            {
+            let [primary_call, primary_result] = group.primary.as_slice() else {
+                return Err(NativeUnavailable::InvalidReference);
+            };
+            if prior.call != primary_call.0 || prior.result != primary_result.0 {
                 return Err(NativeUnavailable::InvalidReference);
             }
             action = match prior.disposition {
@@ -1935,10 +1947,20 @@ pub(super) fn prepare_native_history_reproject(
             };
         }
         let neutral = if matches!(action, NativeHistoryAction::F | NativeHistoryAction::Strip) {
-            let call = &group.primary[0].0;
-            let result = &group.primary[1];
-            let call_block = &history.source.ordered_blocks[call.occurrence as usize];
-            let result_block = &history.source.ordered_blocks[result.0.occurrence as usize];
+            let [primary_call, result] = group.primary.as_slice() else {
+                return Err(NativeUnavailable::InvalidReference);
+            };
+            let call = &primary_call.0;
+            let call_block = history
+                .source
+                .ordered_blocks
+                .get(call.occurrence as usize)
+                .ok_or(NativeUnavailable::InvalidReference)?;
+            let result_block = history
+                .source
+                .ordered_blocks
+                .get(result.0.occurrence as usize)
+                .ok_or(NativeUnavailable::InvalidReference)?;
             decision.f_provenance.groups.push(NativeFGroup {
                 key: group.record.key.clone(),
                 call: call.clone(),
@@ -1982,6 +2004,7 @@ pub(super) fn prepare_native_history_reproject(
             members: group.record.members.clone(),
             waiting_clients,
         });
+        let first_primary_coord = group.primary.first().map(|member| &member.0);
         for coordinate in &group.record.members {
             let duplicate_of = group
                 .record
@@ -1998,16 +2021,26 @@ pub(super) fn prepare_native_history_reproject(
                         | NativeHistoryAction::ContinueOriginal
                 );
             let emit_neutral = duplicate_of.is_none() && selected.contains(coordinate);
+            let raw_value = if emit {
+                Some(
+                    raw.get(&coordinate.occurrence)
+                        .ok_or(NativeUnavailable::InvalidReference)?
+                        .raw()
+                        .clone(),
+                )
+            } else {
+                None
+            };
             decision.members.push(NativePreparedMember {
                 source: coordinate.clone(),
                 action,
                 duplicate_of,
-                raw: emit.then(|| raw[&coordinate.occurrence].raw().clone()),
+                raw: raw_value,
                 neutral: neutral
                     .filter(|_| action == NativeHistoryAction::F && emit_neutral)
                     .map(|(status, count)| {
                         native_render_neutral(
-                            if coordinate == &group.primary[0].0 {
+                            if first_primary_coord == Some(coordinate) {
                                 NativeNeutralKind::Call
                             } else {
                                 NativeNeutralKind::Result

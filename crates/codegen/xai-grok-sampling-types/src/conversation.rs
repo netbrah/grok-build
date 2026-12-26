@@ -1523,16 +1523,27 @@ fn x_search_call_wire_value(call: &rs::CustomToolCall) -> serde_json::Value {
         "id": call.id,
         "status": "completed",
     });
-    if !call.call_id.is_empty() {
-        value["call_id"] = serde_json::Value::String(call.call_id.clone());
-    }
-    if !call.name.is_empty() {
-        value["name"] = serde_json::Value::String(call.name.clone());
-    }
-    if !call.input.is_empty() {
-        value["arguments"] = serde_json::Value::String(call.input.clone());
-        if let Ok(action) = serde_json::from_str::<serde_json::Value>(&call.input) {
-            value["action"] = action;
+    if let Some(obj) = value.as_object_mut() {
+        if !call.call_id.is_empty() {
+            obj.insert(
+                "call_id".to_owned(),
+                serde_json::Value::String(call.call_id.clone()),
+            );
+        }
+        if !call.name.is_empty() {
+            obj.insert(
+                "name".to_owned(),
+                serde_json::Value::String(call.name.clone()),
+            );
+        }
+        if !call.input.is_empty() {
+            obj.insert(
+                "arguments".to_owned(),
+                serde_json::Value::String(call.input.clone()),
+            );
+            if let Ok(action) = serde_json::from_str::<serde_json::Value>(&call.input) {
+                obj.insert("action".to_owned(), action);
+            }
         }
     }
     value
@@ -3633,12 +3644,14 @@ pub fn lone_server_tool_use_indices(
         }
         let run_start = index
             + 1
-            + conversation[index + 1..]
+            + conversation
                 .iter()
+                .skip(index + 1)
                 .take_while(|next| is_assistant_side(next))
                 .count();
-        let run = conversation[run_start..]
+        let run = conversation
             .iter()
+            .skip(run_start)
             .take_while(|next| !is_assistant_side(next));
         let mut run_len = 0;
         let mut run_has_text = false;

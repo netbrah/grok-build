@@ -468,8 +468,8 @@ fn clean_orphaned_items_with_owners(
 
     let mut raw_owners: Vec<Option<&str>> = vec![None; raw_items.len()];
     let mut next_owner: Option<&str> = None;
-    for (idx, item) in raw_items.iter().enumerate().rev() {
-        raw_owners[idx] = next_owner;
+    for (slot, item) in raw_owners.iter_mut().zip(raw_items.iter()).rev() {
+        *slot = next_owner;
         match item {
             ConversationItem::Assistant(a) => {
                 if let Some(model_id) = a.model_id.as_deref() {

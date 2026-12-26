@@ -183,10 +183,12 @@ impl CapturedBlock {
     fn native_materialized_input(&self) -> Result<Option<u64>, CaptureError> {
         use xai_grok_sampling_types::conversation::native_search_history::*;
         if matches!(
-            self.raw["type"].as_str(),
+            self.raw.get("type").and_then(serde_json::Value::as_str),
             Some("tool_use" | "server_tool_use")
-        ) && self.raw["input"]
-            .as_object()
+        ) && self
+            .raw
+            .get("input")
+            .and_then(serde_json::Value::as_object)
             .is_some_and(|object| object.is_empty())
             && !self.raw_json.is_empty()
         {
@@ -484,15 +486,20 @@ impl CapturedBlock {
         }
         // Non-empty start input stays authoritative, matching the existing stream accumulator.
         if matches!(
-            self.raw["type"].as_str(),
+            self.raw.get("type").and_then(serde_json::Value::as_str),
             Some("tool_use" | "server_tool_use")
-        ) && self.raw["input"]
-            .as_object()
+        ) && self
+            .raw
+            .get("input")
+            .and_then(serde_json::Value::as_object)
             .is_some_and(|object| object.is_empty())
             && !self.raw_json.is_empty()
         {
-            self.raw["input"] =
+            let parsed =
                 serde_json::from_str(&self.raw_json).map_err(|_| CaptureError::InvalidInput)?;
+            if let Some(slot) = self.raw.get_mut("input") {
+                *slot = parsed;
+            }
         }
         self.raw_json.clear();
         self.typed_json.clear();

@@ -146,9 +146,9 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
     let forward_model: Vec<Option<&str>> = {
         let mut lookup = vec![None; items.len()];
         let mut next: Option<&str> = None;
-        for i in (0..items.len()).rev() {
-            lookup[i] = next;
-            if let ConversationItem::Assistant(a) = &items[i] {
+        for (slot, item) in lookup.iter_mut().zip(items.iter()).rev() {
+            *slot = next;
+            if let ConversationItem::Assistant(a) = item {
                 next = a.model_id.as_deref();
             }
         }
@@ -240,7 +240,7 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
                 flush_user(&mut pending_user, &mut contents);
                 let owner_model: Option<&str> = match model_buffer.owner_model {
                     Some(m) => m,
-                    None => forward_model[idx],
+                    None => forward_model.get(idx).copied().flatten(),
                 };
                 let r8_suppressed = r8_active
                     && matches!(owner_model, Some(m) if !same_gemini_model(m, model_slug));
@@ -445,11 +445,13 @@ impl ModelBuffer<'_> {
 
         if let Some(sig) = self.signature.take() {
             let target = if has_calls {
-                first_call_at
+                parts.get_mut(first_call_at)
             } else {
-                parts.len() - 1
+                parts.last_mut()
             };
-            parts[target].thought_signature = Some(sig);
+            if let Some(part) = target {
+                part.thought_signature = Some(sig);
+            }
         }
         if policy.unsigned_call_sentinel {
             for part in parts.iter_mut().skip(first_call_at) {

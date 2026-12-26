@@ -106,8 +106,13 @@ impl GeminiUtilityRequest {
             },
             "tools": [tool],
         });
-        if let Some(instruction) = &self.system_instruction {
-            body["systemInstruction"] = json!({"parts": [{"text": instruction}]});
+        if let Some(instruction) = &self.system_instruction
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert(
+                "systemInstruction".to_owned(),
+                json!({"parts": [{"text": instruction}]}),
+            );
         }
         body
     }
@@ -137,8 +142,10 @@ impl GeminiUtilityRequest {
                 "max_output_tokens": self.max_output_tokens,
             },
         });
-        if let Some(instruction) = &self.system_instruction {
-            body["system_instruction"] = json!(instruction);
+        if let Some(instruction) = &self.system_instruction
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("system_instruction".to_owned(), json!(instruction));
         }
         body
     }

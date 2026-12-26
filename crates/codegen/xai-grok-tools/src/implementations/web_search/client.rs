@@ -462,7 +462,7 @@ impl WebSearchClient {
             }
         };
         parsed.ok_or_else(|| {
-            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+            let head = String::from_utf8_lossy(bytes.get(..512).unwrap_or(bytes.as_ref()));
             err(format!(
                 "{wire_label} returned 200 but the body is not a successful search (head: {head})"
             ))

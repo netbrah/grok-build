@@ -166,12 +166,15 @@ pub(crate) fn clean_orphaned_blocks_by_adjacency(messages: &mut Vec<crate::messa
     let len = messages.len();
     // Assistant pass: keep only tool_use blocks answered by the next user message.
     for i in 0..len {
-        if !matches!(messages[i].role, MessageRole::Assistant) {
+        let Some(msg) = messages.get(i) else {
+            continue;
+        };
+        if !matches!(msg.role, MessageRole::Assistant) {
             continue;
         }
         // Immutable phases first so the neighbour lookups do not fight the
         // later mutable strip.
-        let use_ids: std::collections::HashSet<String> = match &messages[i].content {
+        let use_ids: std::collections::HashSet<String> = match &msg.content {
             MessageContent::Blocks(blocks) => blocks
                 .iter()
                 .filter_map(|b| match b {
@@ -209,7 +212,9 @@ pub(crate) fn clean_orphaned_blocks_by_adjacency(messages: &mut Vec<crate::messa
                 stripped = use_ids.len() - matched.len(),
                 "MW-1: stripping non-adjacent tool_use block(s) from assistant message {i}"
             );
-            if let MessageContent::Blocks(blocks) = &mut messages[i].content {
+            if let Some(MessageContent::Blocks(blocks)) =
+                messages.get_mut(i).map(|m| &mut m.content)
+            {
                 blocks.retain(|b| match b {
                     ContentBlock::ToolUse { id, .. } => {
                         matched.iter().any(|m| m.as_str() == id.as_str())
@@ -221,10 +226,13 @@ pub(crate) fn clean_orphaned_blocks_by_adjacency(messages: &mut Vec<crate::messa
     }
     // User pass: keep only tool_result blocks paired with the preceding assistant.
     for i in 0..len {
-        if !matches!(messages[i].role, MessageRole::User) {
+        let Some(msg) = messages.get(i) else {
+            continue;
+        };
+        if !matches!(msg.role, MessageRole::User) {
             continue;
         }
-        let result_ids: std::collections::HashSet<String> = match &messages[i].content {
+        let result_ids: std::collections::HashSet<String> = match &msg.content {
             MessageContent::Blocks(blocks) => blocks
                 .iter()
                 .filter_map(|b| match b {
@@ -237,21 +245,23 @@ pub(crate) fn clean_orphaned_blocks_by_adjacency(messages: &mut Vec<crate::messa
         if result_ids.is_empty() {
             continue;
         }
-        let prev_use_ids: std::collections::HashSet<String> =
-            if i > 0 && matches!(messages[i - 1].role, MessageRole::Assistant) {
-                match &messages[i - 1].content {
-                    MessageContent::Blocks(blocks) => blocks
+        let prev_use_ids: std::collections::HashSet<String> = i
+            .checked_sub(1)
+            .and_then(|prev| messages.get(prev))
+            .filter(|m| matches!(m.role, MessageRole::Assistant))
+            .and_then(|m| match &m.content {
+                MessageContent::Blocks(blocks) => Some(
+                    blocks
                         .iter()
                         .filter_map(|b| match b {
                             ContentBlock::ToolUse { id, .. } => Some(id.clone()),
                             _ => None,
                         })
                         .collect(),
-                    MessageContent::Text(_) => std::collections::HashSet::new(),
-                }
-            } else {
-                std::collections::HashSet::new()
-            };
+                ),
+                MessageContent::Text(_) => None,
+            })
+            .unwrap_or_default();
         let matched: std::collections::HashSet<&String> =
             result_ids.intersection(&prev_use_ids).collect();
         if matched.len() < result_ids.len() {
@@ -259,7 +269,9 @@ pub(crate) fn clean_orphaned_blocks_by_adjacency(messages: &mut Vec<crate::messa
                 stripped = result_ids.len() - matched.len(),
                 "MW-1: stripping non-adjacent tool_result block(s) from user message {i}"
             );
-            if let MessageContent::Blocks(blocks) = &mut messages[i].content {
+            if let Some(MessageContent::Blocks(blocks)) =
+                messages.get_mut(i).map(|m| &mut m.content)
+            {
                 blocks.retain(|b| match b {
                     ContentBlock::ToolResult { tool_use_id, .. } => {
                         matched.iter().any(|m| m.as_str() == tool_use_id.as_str())
@@ -1784,7 +1796,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 // R8 / t4″: see the rule above. The assistant's text +
                 // tool_use always stand.
                 let r8_suppressed = r8_active
-                    && match owner_models[item_idx] {
+                    && match owner_models.get(item_idx).copied().flatten() {
                         Some(m) => {
                             m != model_slug
                                 && !(slug_is_claude
@@ -1957,24 +1969,20 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         // server members are appended AFTER this block, so "last" keeps
         // its pre-cut semantics — the final client tool, never a server
         // member (which carries no cc by config).
-        if req.tool_cache_breakpoint == Some(ToolCacheBreakpoint::Last) && !mapped.is_empty() {
-            let last = mapped.len() - 1;
-            // R-6 (apex-waj.36 cut 1): the marker is PINNED to the last
-            // STATIC client tool — this block runs BEFORE the placeholder
-            // and materialised appends below, so `last` (and the bytes of
-            // tools[0..=last]) are promotion-invariant. Marking the
-            // pre-cut `mapped[len-1]` after the appends would move the
-            // marker onto a materialised entry on every promotion (the R-6
-            // money mutant: a silent, billed per-promotion cache write of
-            // the whole tools block). Off/None = zero cache_control under
-            // tools[].
-            // The scrutinee is `&mut mapped[last]`: the field binds by
-            // implicit `&mut` (an explicit `ref mut` is illegal here).
-            if let ToolParam::Custom(crate::messages::ToolCustom { cache_control, .. }) =
-                &mut mapped[last]
-            {
-                *cache_control = Some(crate::messages::CacheControl::ephemeral());
-            }
+        // R-6 (apex-waj.36 cut 1): the marker is PINNED to the last
+        // STATIC client tool — this block runs BEFORE the placeholder
+        // and materialised appends below, so the final static entry (and
+        // its preceding tool bytes) are promotion-invariant. Marking the
+        // pre-cut `mapped[len-1]` after the appends would move the
+        // marker onto a materialised entry on every promotion (the R-6
+        // money mutant: a silent, billed per-promotion cache write of
+        // the whole tools block). Off/None = zero cache_control under
+        // tools[].
+        if req.tool_cache_breakpoint == Some(ToolCacheBreakpoint::Last)
+            && let Some(ToolParam::Custom(crate::messages::ToolCustom { cache_control, .. })) =
+                mapped.last_mut()
+        {
+            *cache_control = Some(crate::messages::CacheControl::ephemeral());
         }
         // D2 Materialise (apex-waj.36 cut 1; SPEC-W2 R-7): the
         // DeferredToolPlaceholder takes a FIXED index — the first slot
