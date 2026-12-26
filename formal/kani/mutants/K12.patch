@@ -1,0 +1,7 @@
+--- a/crates/codegen/xai-grok-session-kernel/src/chain.rs
++++ b/crates/codegen/xai-grok-session-kernel/src/chain.rs
+@@ -50,3 +50,3 @@
+ ) -> bool {
+-    seal.prev_gen < generation
++    seal.prev_gen.checked_add(1) == Some(generation)
+         && seal.accepted_through_seq.checked_add(1) == Some(seq)

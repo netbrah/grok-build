@@ -14712,6 +14712,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "xai-grok-session-kernel"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "crc",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "xai-grok-session-search"
 version = "0.1.0"
 dependencies = [

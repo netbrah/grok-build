@@ -5,9 +5,12 @@ Run the bounded safety checks from the repository root.
 ```sh
 formal/session-v2/run_tlc.sh
 python3 -m unittest discover -s formal/session-v2/checker -v
+RUST_MIN_STACK=8388608 cargo test -p xai-grok-session-kernel --test conformance
 ```
 
 The runner checks the [trace matrix](checker/README.md), then runs TLC breadth first with one worker, fingerprint polynomial 0 and deadlock detection enabled. It needs Python 3, Java and a TLC jar. Set `TLA2TOOLS_JAR` or `TLA2TOOLS` (default `formal/tools/tla2tools.jar`) and optionally `JAVA` to select the executable. With the macOS system launcher, the script can use Homebrew OpenJDK. Use `--out /tmp/new-directory` to keep each TLC log and JSON counterexample. The default run uses temporary storage.
+
+The Rust integration test sends observations from the live kernel to `checker/check_trace.py`. It also changes one observation in each trace and checks that the checker rejects it for the expected invariant.
 
 ## Bounds and assumptions
 
