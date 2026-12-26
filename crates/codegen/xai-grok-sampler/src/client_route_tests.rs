@@ -171,6 +171,7 @@ fn memory_headers_are_private_on_every_wire_and_attempt() {
             "X-XaI-PriVate",
             "X-GroK-Req-ID",
             "Api-Revision",
+            "Anthropic-Version",
             "X-XAI-Token-Auth",
         ] {
             config
@@ -186,6 +187,10 @@ fn memory_headers_are_private_on_every_wire_and_attempt() {
             if backend == ApiBackend::Interactions {
                 assert!(!headers.contains_key("api-revision"));
             }
+            assert_eq!(
+                headers.contains_key("anthropic-version"),
+                backend == ApiBackend::Messages
+            );
             assert_eq!(headers.get(AUTHORIZATION).unwrap(), "Bearer destination");
         };
         check(&client.default_headers);
@@ -214,4 +219,72 @@ fn memory_headers_are_private_on_every_wire_and_attempt() {
             check(req.headers());
         }
     }
+}
+
+#[test]
+fn auxiliary_responses_get_a_cache_key_without_attribution_headers() {
+    let client = SamplingClient::new(SamplerConfig {
+        base_url: PROD_CLI_CHAT_PROXY_BASE_URL.into(),
+        model: "gpt-6.1-terra".into(),
+        model_family: Some(ModelFamily::Codex),
+        api_backend: ApiBackend::Responses,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut keys = std::collections::HashSet::new();
+    for _ in 0..2 {
+        let mut request = CreateResponseWrapper::new(rs::CreateResponse::default());
+        client.apply_response_defaults(&mut request).unwrap();
+        let mut body = serde_json::to_value(&request.inner).unwrap();
+        client.apply_route_options(&mut body).unwrap();
+        let key = uuid::Uuid::parse_str(body["prompt_cache_key"].as_str().unwrap()).unwrap();
+        assert!(keys.insert(key));
+        client.apply_response_defaults(&mut request).unwrap();
+        assert_eq!(request.inner.prompt_cache_key.unwrap(), key.to_string());
+    }
+    let mut request = CreateResponseWrapper::new(rs::CreateResponse::default());
+    request.x_grok_conv_id = Some(" ".into());
+    request.x_grok_session_id = Some("existing-session".into());
+    client.apply_response_defaults(&mut request).unwrap();
+    assert_eq!(
+        request.inner.prompt_cache_key.as_deref(),
+        Some("existing-session")
+    );
+}
+
+#[test]
+fn effective_header_credential_isolates_replay_and_beta_demotion() {
+    let mut config = SamplerConfig {
+        base_url: "https://api.anthropic.com/v1".into(),
+        api_backend: ApiBackend::Messages,
+        auth_scheme: AuthScheme::XApiKey,
+        ..Default::default()
+    };
+    let declared = [AnthropicBeta::Effort];
+    let mut scopes = std::collections::HashSet::new();
+    for key in ["first", "second"] {
+        config.extra_headers.insert("X-Api-Key".into(), key.into());
+        let client = SamplingClient::new(config.clone()).unwrap();
+        assert_eq!(client.default_headers["x-api-key"], key);
+        let scope = client.betas.account_scope();
+        assert!(!scope.is_empty());
+        assert_eq!(
+            scope,
+            config.replay_affinity(&Default::default()).account_scope
+        );
+        assert!(scopes.insert(scope));
+        let attempt = client.betas.snapshot("model", &declared);
+        assert_eq!(attempt.sent, declared);
+        let rejection = serde_json::json!({"error":{"unsupported_beta": declared[0]}}).to_string();
+        client.betas.observe(
+            &attempt,
+            reqwest::StatusCode::BAD_REQUEST,
+            rejection.as_bytes(),
+        );
+        assert!(client.betas.snapshot("model", &declared).sent.is_empty());
+    }
+    config
+        .extra_headers
+        .insert("authorization".into(), "Bearer conflict".into());
+    assert!(SamplingClient::new(config).is_err());
 }

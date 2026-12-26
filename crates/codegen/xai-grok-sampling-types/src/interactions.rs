@@ -407,7 +407,14 @@ impl Step {
     /// Return a clone with `signature` stripped (used when `ServerToolReplayRegime::StripSig` is active).
     pub fn without_signature(&self) -> Self {
         let mut cloned = self.clone();
-        match &mut cloned {
+        if let Some(signature) = cloned.signature_mut() {
+            *signature = None;
+        }
+        cloned
+    }
+
+    pub(crate) fn signature_mut(&mut self) -> Option<&mut Option<String>> {
+        match self {
             Self::Thought { signature, .. }
             | Self::FunctionCall { signature, .. }
             | Self::FunctionResult { signature, .. }
@@ -416,15 +423,12 @@ impl Step {
             | Self::GoogleSearchCall { signature, .. }
             | Self::GoogleSearchResult { signature, .. }
             | Self::UrlContextCall { signature, .. }
-            | Self::UrlContextResult { signature, .. } => {
-                *signature = None;
-            }
+            | Self::UrlContextResult { signature, .. } => Some(signature),
             Self::UserInput { .. }
             | Self::SystemInput { .. }
             | Self::ModelOutput { .. }
-            | Self::Other => {}
+            | Self::Other => None,
         }
-        cloned
     }
 
     /// Brief human-readable preview for summaries and token estimation.

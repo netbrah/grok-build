@@ -135,6 +135,26 @@ fn route(backend: ApiBackend, output: StructuredOutput) -> MemoryRoute {
 }
 
 #[test]
+fn memory_jobs_reject_plan_bindings_even_with_a_static_key() {
+    use xai_grok_config::RouteProfile;
+    for profile in [RouteProfile::ChatGptPlan, RouteProfile::CopilotPlan] {
+        let mut entry = row(
+            "plan",
+            ApiBackend::Responses,
+            StructuredOutput::NativeJsonSchema,
+        );
+        entry.info.provider.profile = Some(profile);
+        let credentials = resolve_credentials_enforced(&entry, None, false);
+        let mut config = sampling_config_for_model(&entry, credentials, None, None, None, None);
+        config.api_key = Some("static".into());
+        assert!(matches!(
+            MemoryRoute::checked(config, None),
+            Err("memory jobs cannot use plan credentials")
+        ));
+    }
+}
+
+#[test]
 fn memory_batch_cache_prefix_and_generation_budget_survive_repairs() {
     let messages = route(ApiBackend::Messages, StructuredOutput::NativeJsonSchema);
     let responses = route(ApiBackend::Responses, StructuredOutput::NativeJsonSchema);

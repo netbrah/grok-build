@@ -258,7 +258,10 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
                 for tc in &a.tool_calls {
                     model_buffer.calls.push(Part::function_call(FunctionCall {
                         id: policy.echo_call_ids.then(|| tc.id.to_string()),
-                        name: tc.name.clone(),
+                        name: crate::project_stored_tool_call_name(
+                            tc.namespace.as_deref(),
+                            &tc.name,
+                        ),
                         args: Some(tool_call_args(&tc.arguments, &tc.name)),
                     }));
                 }
@@ -597,7 +600,7 @@ fn function_name_for_result(items: &[ConversationItem], tool_call_id: &str) -> S
                 .tool_calls
                 .iter()
                 .find(|tc| &*tc.id == tool_call_id)
-                .map(|tc| tc.name.clone()),
+                .map(|tc| crate::project_stored_tool_call_name(tc.namespace.as_deref(), &tc.name)),
             _ => None,
         })
         .unwrap_or_else(|| {

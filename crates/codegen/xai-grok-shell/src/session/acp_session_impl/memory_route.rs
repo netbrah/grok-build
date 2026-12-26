@@ -314,6 +314,17 @@ impl MemoryRoute {
         effort: Option<ReasoningEffort>,
     ) -> Result<Self, &'static str> {
         if config
+            .route
+            .as_ref()
+            .is_some_and(|route| route.provider.is_leased())
+            || config
+                .bearer_resolver
+                .as_ref()
+                .is_some_and(|r| r.is_leased_credential())
+        {
+            return Err("memory jobs cannot use plan credentials");
+        }
+        if config
             .api_key
             .as_deref()
             .is_none_or(|key| key.trim().is_empty())

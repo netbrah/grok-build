@@ -703,7 +703,10 @@ fn build_interactions_request_with_options(
                     for tc in &a.tool_calls {
                         steps.push(Step::FunctionCall {
                             id: (!tc.id.is_empty()).then(|| tc.id.to_string()),
-                            name: tc.name.clone(),
+                            name: crate::project_stored_tool_call_name(
+                                tc.namespace.as_deref(),
+                                &tc.name,
+                            ),
                             arguments: parse_tool_call_arguments(&tc.arguments, &tc.name),
                             signature: None,
                         });
@@ -956,7 +959,7 @@ fn function_name_for_result(items: &[ConversationItem], tool_call_id: &str) -> S
                 .tool_calls
                 .iter()
                 .find(|tc| tc.id.as_ref() == tool_call_id)
-                .map(|tc| tc.name.clone()),
+                .map(|tc| crate::project_stored_tool_call_name(tc.namespace.as_deref(), &tc.name)),
             _ => None,
         })
         .unwrap_or_default()

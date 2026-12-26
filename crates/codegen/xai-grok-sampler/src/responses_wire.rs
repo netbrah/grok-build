@@ -103,6 +103,19 @@ impl SamplingClient {
             && self.wire.supports_prompt_cache_options
     }
 
+    pub(crate) fn reject_patch_grammar(
+        &self,
+        mode: PatchMode,
+        status: reqwest::StatusCode,
+        bytes: &[u8],
+        body: &Value,
+    ) -> bool {
+        mode == PatchMode::Freeform
+            && status.as_u16() == 422
+            && grammar_rejection(bytes, body)
+            && self.betas.reject_grammar(mode, status)
+    }
+
     pub(crate) fn patch_mode(&self) -> PatchMode {
         if self.openai_responses() && self.wire.custom_tools == CustomTools::ResponsesCustomGrammar
         {
@@ -184,6 +197,27 @@ impl SamplingClient {
             .ok_or(SamplingError::InvalidConfiguration(
                 "invalid Responses request",
             ))?;
+        let model = object
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(&self.defaults.model);
+        let slug = model.rsplit('/').next().unwrap_or(model);
+        let known_openai = xai_grok_sampling_types::catalog_family(slug)
+            == xai_grok_sampling_types::CatalogFamily::OpenAi;
+        if !xai_grok_sampling_types::catalog_wire::openai_reasoning_slug(slug)
+            && (known_openai
+                || (self.provider.profile == RouteProfile::OpenAiPublicApi
+                    && !self.wire.thinking
+                    && object
+                        .get("reasoning")
+                        .and_then(|r| r.get("effort"))
+                        .is_none()))
+        {
+            object.remove("reasoning");
+            if let Some(include) = object.get_mut("include").and_then(Value::as_array_mut) {
+                include.retain(|v| v != "reasoning.encrypted_content");
+            }
+        }
         if !self.wire.supports_service_tier {
             object.remove("service_tier");
         }
@@ -263,6 +297,7 @@ impl SamplingClient {
         }
         match self.provider.profile {
             RouteProfile::ChatGptPlan => {
+                self.validate_responses_budget(body)?;
                 xai_grok_auth::strip_chatgpt_plan_responses_keys(body);
             }
             RouteProfile::CopilotPlan => {
@@ -286,6 +321,48 @@ impl SamplingClient {
             _ => {}
         }
         Ok(attempt)
+    }
+}
+
+// Responses requires an object at the root of each function schema. Constraints
+// within a property (including nested unions) are valid and must survive.
+fn normalize_function_schema(tool: &mut Value) {
+    match tool.get("type").and_then(Value::as_str) {
+        Some("namespace") => {
+            if let Some(tools) = tool.get_mut("tools").and_then(Value::as_array_mut) {
+                tools.iter_mut().for_each(normalize_function_schema);
+            }
+        }
+        Some("function") => {
+            let Some(schema) = tool.get_mut("parameters").and_then(Value::as_object_mut) else {
+                return;
+            };
+            for key in ["enum", "const", "not"] {
+                schema.remove(key);
+            }
+            for key in ["oneOf", "anyOf", "allOf"] {
+                let Some(Value::Array(branches)) = schema.remove(key) else {
+                    continue;
+                };
+                for mut branch in branches {
+                    let Some(Value::Object(fields)) = branch.get_mut("properties").map(Value::take)
+                    else {
+                        continue;
+                    };
+                    if let Some(properties) = schema
+                        .entry("properties")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                    {
+                        for (name, field) in fields {
+                            properties.entry(name).or_insert(field);
+                        }
+                    }
+                }
+            }
+            schema.insert("type".into(), "object".into());
+        }
+        _ => {}
     }
 }
 
@@ -414,6 +491,7 @@ impl Attempt {
                 .filter_map(|tool| tool.get("name")?.as_str().map(str::to_owned)),
         );
         for tool in tools {
+            normalize_function_schema(tool);
             if tool.get("type").and_then(Value::as_str) != Some("function") || !flat(tool) {
                 continue;
             }
@@ -513,9 +591,17 @@ impl Attempt {
                                 json!({"patch":patch}).to_string().into(),
                             );
                         }
+                        let custom =
+                            obj.get("type").and_then(Value::as_str) == Some("custom_tool_call");
+                        let prefix = if custom { "ctc_" } else { "fc_" };
+                        if obj
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| !id.starts_with(prefix))
+                        {
+                            obj.remove("id");
+                        }
                         if let Some(id) = obj.get("call_id").and_then(Value::as_str) {
-                            let custom =
-                                obj.get("type").and_then(Value::as_str) == Some("custom_tool_call");
                             patch_outputs.insert(id.to_owned(), custom);
                         }
                     }
@@ -666,15 +752,8 @@ impl SamplingClient {
             if streaming {
                 builder = builder.header(ACCEPT, HeaderValue::from_static("text/event-stream"));
             }
-            if matches!(transport, ResponsesTransport::Stream(_))
-                && let Some(policy) = self.defaults.doom_loop_recovery
-            {
-                builder = builder
-                    .header(DOOM_LOOP_CHECK_HEADER, policy.window_tokens.to_string())
-                    .header(
-                        EXACT_REPETITION_CHECK_HEADER,
-                        DEFAULT_EXACT_REPETITION_MIN_TOKENS.to_string(),
-                    );
+            if matches!(transport, ResponsesTransport::Stream(_)) {
+                builder = builder.headers(self.repetition_check_headers());
             }
             let request = if matches!(transport, ResponsesTransport::Compaction) {
                 let mut beta_headers = HeaderMap::new();
@@ -712,10 +791,7 @@ impl SamplingClient {
             {
                 return Err(policy);
             }
-            if mode != PatchMode::Freeform
-                || !grammar_rejection(&bytes, &body)
-                || !self.betas.reject_grammar(mode, status)
-            {
+            if !self.reject_patch_grammar(mode, status, &bytes, &body) {
                 return Err(SamplingError::Api {
                     status,
                     message: user_facing_api_error_message(status, &bytes),
@@ -928,6 +1004,165 @@ mod tests {
     }
 
     const PATCH: &str = "*** Begin Patch\n*** Add File: a.txt\n+  exact  \n*** End Patch\n";
+
+    fn test_headers(model_id: &str) -> GrokRequestHeaders<'_> {
+        GrokRequestHeaders {
+            conv_id: "thread",
+            req_id: "req",
+            model_id,
+            session_id: "thread",
+            turn_idx: None,
+            transient_retry: None,
+            agent_id: "",
+            deployment_id: None,
+            user_id: None,
+        }
+    }
+
+    #[test]
+    fn responses_function_schema_keeps_properties_and_nested_constraints() {
+        let client = client("https://api.openai.com/v1");
+        let nested = json!({"oneOf":[{"const":"a"},{"enum":["b","c"]}]});
+        let tool = json!({
+            "type":"function", "name":"use_tool", "parameters":{
+                "type":"object", "properties":{"choice":nested}, "required":["choice"],
+                "oneOf":[{"required":["choice"]}], "anyOf":[{"properties":{"extra":{"type":"string"}}}],
+                "allOf":[], "not":{}, "enum":[], "const":{}
+            }
+        });
+        let body = json!({
+            "model":"gpt-4.1-mini","input":"hi","max_output_tokens":100,"store":false,
+            "tools":[tool,{"type":"namespace","name":"workflow","tools":[tool]}]
+        });
+        let (sent, _) = client
+            .prepare_responses_attempt(
+                body,
+                &test_headers("gpt-4.1-mini"),
+                &[],
+                PatchMode::Json,
+                false,
+            )
+            .unwrap();
+        for schema in [
+            &sent["tools"][0]["parameters"],
+            &sent["tools"][1]["tools"][0]["parameters"],
+        ] {
+            assert_eq!(
+                schema,
+                &json!({
+                    "type":"object","properties":{"choice":nested,"extra":{"type":"string"}},"required":["choice"]
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn responses_reasoning_is_gated_on_the_wire_model() {
+        let client = client("https://api.openai.com/v1");
+        for (model, supported) in [
+            ("gpt-4.1-mini", false),
+            ("gpt-4.1", false),
+            ("gpt-4o", false),
+            ("openai/gpt-4o-mini-2024-07-18", false),
+            ("unknown", false),
+            ("o3-mini", true),
+            ("gpt-5.4", true),
+        ] {
+            let mut body = json!({
+                "model":model, "input":"hello", "max_output_tokens":1024, "stream":true, "store":false,
+                "reasoning":{"summary":"concise"}, "include":["reasoning.encrypted_content"]
+            });
+            if model != "unknown" {
+                body["reasoning"]["effort"] = json!("medium");
+            }
+            let (sent, _) = client
+                .prepare_responses_attempt(body, &test_headers(model), &[], PatchMode::Json, true)
+                .unwrap();
+            assert_eq!(sent.get("reasoning").is_some(), supported, "{model}");
+            assert_eq!(
+                sent["include"].as_array().unwrap().len(),
+                usize::from(supported)
+            );
+        }
+    }
+
+    #[test]
+    fn apply_patch_replay_drops_only_mismatched_item_ids_and_keeps_call_pairs() {
+        let client = client("https://api.openai.com/v1");
+        for (mode, original, expected) in [
+            (PatchMode::Freeform, "fc_old", None),
+            (PatchMode::Json, "ctc_old", None),
+            (PatchMode::Json, "fc_valid", Some("fc_valid")),
+            (PatchMode::Freeform, "ctc_valid", Some("ctc_valid")),
+        ] {
+            let mut body = patch_request();
+            body["input"][1]["id"] = json!(original);
+            client
+                .frame_responses(&mut body, "thread", &[], mode)
+                .unwrap();
+            let call = &body["input"][1];
+            let result = &body["input"][2];
+            assert_eq!(call.get("id").and_then(Value::as_str), expected);
+            assert_eq!(call["call_id"], "c");
+            assert_eq!(call["call_id"], result["call_id"]);
+            let kind = if mode == PatchMode::Json {
+                "function_call"
+            } else {
+                "custom_tool_call"
+            };
+            assert_eq!(call["type"], kind);
+            assert_eq!(result["type"], format!("{kind}_output"));
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_headers_recheck_destination_and_match_stream_policy() {
+        #[derive(Debug)]
+        struct Injector;
+        impl crate::HeaderInjector for Injector {
+            fn inject(&self, headers: &mut HeaderMap) {
+                headers.insert("traceparent", HeaderValue::from_static("trace"));
+                headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer injected"));
+                headers.insert("x-api-key", HeaderValue::from_static("injected"));
+            }
+        }
+        #[derive(Debug)]
+        struct BaseOnly;
+        impl crate::config::BearerResolver for BaseOnly {
+            fn current_bearer(&self) -> Option<String> {
+                Some("test".into())
+            }
+            fn is_session_token(&self) -> bool {
+                true
+            }
+            fn permits_destination(&self, destination: &str) -> bool {
+                destination == PROD_CLI_CHAT_PROXY_BASE_URL
+            }
+        }
+        let headers = test_headers("gpt-5");
+        for url in ["https://api.openai.com/v1", PROD_CLI_CHAT_PROXY_BASE_URL] {
+            let mut client = client(url);
+            client.defaults.doom_loop_recovery = Some(Default::default());
+            client.header_injector = Some(Arc::new(Injector));
+            let ws = client.build_ws_base_headers(&headers).await.unwrap();
+            assert_eq!(ws["traceparent"], "trace");
+            assert!(!ws.contains_key(AUTHORIZATION));
+            assert!(!ws.contains_key("x-api-key"));
+            for name in [DOOM_LOOP_CHECK_HEADER, EXACT_REPETITION_CHECK_HEADER] {
+                assert_eq!(ws.contains_key(name), url == PROD_CLI_CHAT_PROXY_BASE_URL);
+            }
+            assert!(client.ws_auth_admitted());
+            client.uses_mtls = true;
+            assert!(!client.ws_auth_admitted());
+            client.uses_mtls = false;
+            client.bearer_resolver = Some(Arc::new(BaseOnly));
+            assert_eq!(
+                client.ws_auth_admitted(),
+                url == PROD_CLI_CHAT_PROXY_BASE_URL
+            );
+            assert!(client.build_ws_base_headers(&headers).await.is_err());
+        }
+    }
 
     fn request() -> Value {
         json!({
@@ -1632,7 +1867,10 @@ mod tests {
         );
         let cfg = SamplerConfig {
             base_url: "https://api.openai.com/v1".into(),
-            api_key: Some("leased-tok".into()),
+            bearer_resolver: Some(Arc::new(xai_grok_auth::LeasedCredentialProvider::new(
+                xai_grok_auth::LeasedRouteKind::ChatGptPlan,
+                Some("leased-tok".into()),
+            ))),
             api_backend: ApiBackend::Responses,
             route: Some(std::sync::Arc::new(ModelBinding {
                 provider: chatgpt_provider,
@@ -1646,10 +1884,11 @@ mod tests {
             ..Default::default()
         };
         let client = SamplingClient::new(cfg).unwrap();
-        let mut body = json!({
+        let body = json!({
             "model": "gpt-5",
             "input": [{"role": "user", "content": "hi"}],
             "background": true,
+            "store": false,
             "conversation": "c1",
             "max_output_tokens": 100,
             "max_tool_calls": 2,
@@ -1666,8 +1905,16 @@ mod tests {
             "truncation": "auto",
             "user": "u1"
         });
-        client
-            .frame_responses(&mut body, "sess-1", &[], PatchMode::Json)
+        let headers = test_headers("gpt-5");
+        let mut invalid = body.clone();
+        invalid["max_output_tokens"] = json!(0);
+        assert!(
+            client
+                .prepare_responses_attempt(invalid, &headers, &[], PatchMode::Json, false)
+                .is_err()
+        );
+        let (body, _) = client
+            .prepare_responses_attempt(body, &headers, &[], PatchMode::Json, false)
             .unwrap();
         for stripped in xai_grok_auth::CHATGPT_PLAN_STRIPPED_RESPONSES_KEYS {
             assert!(
@@ -1695,7 +1942,10 @@ mod tests {
         let ccfg = SamplerConfig {
             base_url: "https://api.githubcopilot.com".into(),
             model: "grok-4".into(),
-            api_key: Some("leased-copilot".into()),
+            bearer_resolver: Some(Arc::new(xai_grok_auth::LeasedCredentialProvider::new(
+                xai_grok_auth::LeasedRouteKind::CopilotPlan,
+                Some("leased-copilot".into()),
+            ))),
             api_backend: ApiBackend::Responses,
             extra_headers,
             route: Some(std::sync::Arc::new(ModelBinding {
@@ -1721,10 +1971,11 @@ mod tests {
         assert!(grok_body["reasoning"].get("summary").is_none());
         assert_eq!(grok_body["reasoning"]["effort"], "high");
 
-        let mut req = reqwest::Request::new(
-            reqwest::Method::POST,
-            reqwest::Url::parse("https://api.githubcopilot.com/responses").unwrap(),
-        );
+        let mut req = cclient
+            .post(cclient.responses_endpoint_url())
+            .builder
+            .build()
+            .unwrap();
         req.headers_mut().insert(
             "Copilot-Integration-Id",
             HeaderValue::from_static("user-spoofed"),
@@ -1754,13 +2005,14 @@ mod tests {
             "subscription_sharing_invalid_user",
         ] {
             let err_body = json!({"error": {"code": code}}).to_string();
-            let err = classify_rejection(
-                ApiBackend::Responses,
-                reqwest::StatusCode::FORBIDDEN,
-                Some(true),
-                err_body.as_bytes(),
-            )
-            .expect("subscription_sharing code must classify as refusal");
+            let err = client
+                .classify_rejection_with_lease(
+                    ApiBackend::Responses,
+                    reqwest::StatusCode::FORBIDDEN,
+                    Some(true),
+                    err_body.as_bytes(),
+                )
+                .expect("subscription_sharing code must classify as refusal");
             assert_eq!(err.should_retry_header(), Some(false));
             assert!(matches!(
                 crate::retry::classify_error(&err, 0, 3, 3),
@@ -1782,11 +2034,15 @@ mod tests {
         }
 
         impl crate::config::BearerResolver for TestLeasedResolver {
+            fn leased_credential(&self) -> Option<&xai_grok_auth::LeasedCredentialProvider> {
+                Some(&self.inner)
+            }
             fn current_bearer(&self) -> Option<String> {
                 self.inner.snapshot().token
             }
             fn permits_destination(&self, url: &str) -> bool {
-                !*self.deny_destination.read().unwrap() && self.inner.permits_destination(url)
+                !*self.deny_destination.read().unwrap()
+                    && xai_grok_auth::AuthCredentialProvider::permits_destination(&self.inner, url)
             }
             fn invalidate_cached_lease(&self) {
                 self.inner.invalidate_cached_lease();
@@ -1867,7 +2123,10 @@ mod tests {
         assert_eq!(ambient_custom.profile, RouteProfile::Custom);
         let ambient_cfg = SamplerConfig {
             base_url: "https://api.githubcopilot.com".into(),
-            api_key: Some("leased-tok".into()),
+            bearer_resolver: Some(Arc::new(xai_grok_auth::LeasedCredentialProvider::new(
+                xai_grok_auth::LeasedRouteKind::ChatGptPlan,
+                Some("leased-tok".into()),
+            ))),
             api_backend: ApiBackend::Responses,
             route: Some(Arc::new(ModelBinding {
                 provider: ambient_custom,
@@ -1925,10 +2184,11 @@ mod tests {
         assert_eq!(chatgpt_client.api_backend(), ApiBackend::Responses);
 
         // Resolver permits_destination is re-checked on finalize_headers.
-        let mut ok_req = reqwest::Request::new(
-            reqwest::Method::POST,
-            reqwest::Url::parse("https://api.openai.com/v1/responses").unwrap(),
-        );
+        let mut ok_req = chatgpt_client
+            .post(chatgpt_client.responses_endpoint_url())
+            .builder
+            .build()
+            .unwrap();
         assert!(chatgpt_client.finalize_headers(&mut ok_req).is_ok());
         *deny_flag.write().unwrap() = true;
         assert!(chatgpt_client.finalize_headers(&mut ok_req).is_err());
@@ -1965,6 +2225,14 @@ mod tests {
             "subscription_sharing_invalid_user must invalidate cached lease token"
         );
 
+        assert!(chatgpt_client.finalize_headers(&mut ok_req).is_err());
+        let mut after = chatgpt_client
+            .post(chatgpt_client.responses_endpoint_url())
+            .builder
+            .build()
+            .unwrap();
+        assert!(chatgpt_client.finalize_headers(&mut after).is_err());
+
         // 5. CopilotPlan splits model routing between Responses (OpenAI + Grok) and
         // ChatCompletions (Anthropic + Gemini + third-party) and preserves Gemini thought_signature.
         let make_copilot = |model: &str, family: ModelFamily| {
@@ -1981,7 +2249,10 @@ mod tests {
             SamplingClient::new(SamplerConfig {
                 base_url: "https://api.githubcopilot.com".into(),
                 model: model.into(),
-                api_key: Some("leased-copilot".into()),
+                bearer_resolver: Some(Arc::new(xai_grok_auth::LeasedCredentialProvider::new(
+                    xai_grok_auth::LeasedRouteKind::CopilotPlan,
+                    Some("leased-copilot".into()),
+                ))),
                 api_backend: ApiBackend::Responses,
                 route: Some(Arc::new(ModelBinding {
                     provider,

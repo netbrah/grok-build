@@ -2244,6 +2244,33 @@ fn default_model_row_auth_scheme_reaches_model_info() {
 }
 
 #[test]
+fn messages_auth_defaults_follow_the_destination_and_respect_overrides() {
+    for (url, scheme, expected) in [
+        ("https://api.anthropic.com/v1", None, AuthScheme::XApiKey),
+        (
+            "https://api.anthropic.com/v1",
+            Some(AuthScheme::Bearer),
+            AuthScheme::Bearer,
+        ),
+        (
+            "https://anthropic.proxy.example/v1",
+            None,
+            AuthScheme::Bearer,
+        ),
+        ("http://127.0.0.1:1234/v1", None, AuthScheme::Bearer),
+    ] {
+        let row = ConfigModelOverride {
+            base_url: Some(url.into()),
+            api_backend: Some(ApiBackend::Messages),
+            auth_scheme: scheme,
+            ..Default::default()
+        };
+        let entry = row.apply("claude", None, &EndpointsConfig::default());
+        assert_eq!(entry.info.auth_scheme, expected);
+    }
+}
+
+#[test]
 fn auth_scheme_override_absent_preserves_prefetched_scheme() {
     let mut model = test_model_entry("custom", "https://example.test/v1", None, None, None);
     model.info.auth_scheme = AuthScheme::XApiKey;
@@ -13669,6 +13696,94 @@ fn interactions_backend_config_defaults_and_server_tools() {
         ])
     );
     assert_eq!(entry.info.tool_search, ToolSearchMode::Off);
+}
+
+#[test]
+fn binding_preserves_public_openai_subagent_opt_in() {
+    let mut info = ModelInfo::fallback("gpt-5");
+    let mut wire = xai_grok_sampling_types::WireCapabilities::default();
+    wire.multi_agent.supports_subagent_headers = true;
+    info.wire_capabilities = Some(wire);
+    let enabled = |url| {
+        info.bind(url, ProviderAuth::ApiKey)
+            .wire_capabilities
+            .multi_agent
+            .supports_subagent_headers
+    };
+    assert!(enabled("https://api.openai.com/v1"));
+    assert!(!enabled("https://custom.example/v1"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn plan_resolution_uses_verified_issuer_after_pinning_and_never_falls_back() {
+    use xai_grok_auth::LeasedRouteKind;
+    use xai_grok_config::LoadedConfig;
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = EnvGuard::set("GROK_HOME", home.path());
+    let _managed = EnvGuard::set("GROK_MANAGED_CONFIG_PATH", home.path().join("managed.toml"));
+    let _campaign = EnvGuard::set("GROK_CAMPAIGNS_OVERRIDE", "[]");
+    let _key = EnvGuard::set("XAI_API_KEY", "ambient");
+    let file = home.path().join("config.toml");
+    let count = home.path().join("count");
+    for kind in [LeasedRouteKind::ChatGptPlan, LeasedRouteKind::CopilotPlan] {
+        let resolve = |url: &str, auth: &str| {
+            let src = format!(
+                r#"
+                [auth_provider.issuer]
+                command = "echo mint >> count; printf issued"
+                [model_providers.plan]
+                route_profile = "{}"
+                base_url = "{url}"
+                api_backend = "responses"
+                {auth}
+                [model.plan_chat]
+                model_provider = "plan"
+            "#,
+                kind.as_str()
+            );
+            std::fs::write(&file, src).unwrap();
+            let config = Config::from_loaded_config(&LoadedConfig::load().unwrap()).unwrap();
+            let models = resolve_model_list(&config, None);
+            let model = &models["plan_chat"];
+            let creds = resolve_credentials(model, Some("session"));
+            assert!(creds.api_key.is_none());
+            assert_eq!(
+                creds.route.as_ref().unwrap().provider.auth_method,
+                ProviderAuth::LeasedCredential
+            );
+            sampling_config_for_model(model, creds, None, None, None, None)
+        };
+        let helper = r#"auth_provider = "issuer""#;
+        let before = std::fs::read_to_string(&count).unwrap_or_default();
+        for bad in [
+            resolve("https://other.example/v1", helper),
+            resolve(kind.expected_origin(), r#"api_key = "byok""#),
+        ] {
+            assert!(bad.bearer_resolver.is_none());
+            assert!(xai_grok_sampler::SamplingClient::new(bad).is_err());
+        }
+        let valid = resolve(kind.expected_origin(), helper);
+        let resolver = valid.bearer_resolver.clone().unwrap();
+        xai_grok_sampler::SamplingClient::new(valid).unwrap();
+        assert_eq!(std::fs::read_to_string(&count).unwrap_or_default(), before);
+        assert_eq!(resolver.leased_credential().unwrap().kind(), kind);
+        assert!(resolver.current_bearer().is_none());
+        resolver.prepare_for_send().await;
+        assert_eq!(resolver.current_bearer().as_deref(), Some("issued"));
+        assert_eq!(
+            std::fs::read_to_string(&count).unwrap(),
+            format!("{before}mint\n")
+        );
+        resolver.invalidate_cached_lease();
+        assert!(resolver.current_bearer().is_none());
+        let helper = resolve_model_auth_facts_and_provider("plan_chat")
+            .1
+            .unwrap();
+        assert!(helper.cached_token().is_none());
+    }
 }
 
 #[cfg(unix)]

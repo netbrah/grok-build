@@ -320,6 +320,15 @@ impl Default for SamplerConfig {
 
 /// Cheap sync read of the current bearer for [`SamplerConfig::bearer_resolver`].
 pub trait BearerResolver: Send + Sync + std::fmt::Debug {
+    /// A plan must supply its kind-bound cache for both final authorization and revocation.
+    fn leased_credential(&self) -> Option<&xai_grok_auth::LeasedCredentialProvider> {
+        None
+    }
+
+    fn is_leased_credential(&self) -> bool {
+        self.leased_credential().is_some()
+    }
+
     /// Live account credentials require an independently verified HTTPS origin.
     fn is_session_token(&self) -> bool {
         false
@@ -348,7 +357,26 @@ pub trait BearerResolver: Send + Sync + std::fmt::Debug {
     }
 
     /// Invalidate any cached leased token (for example on `subscription_sharing_invalid_user`).
-    fn invalidate_cached_lease(&self) {}
+    fn invalidate_cached_lease(&self) {
+        if let Some(lease) = self.leased_credential() {
+            lease.invalidate_cached_lease();
+        }
+    }
+}
+
+impl BearerResolver for xai_grok_auth::LeasedCredentialProvider {
+    fn leased_credential(&self) -> Option<&Self> {
+        Some(self)
+    }
+
+    fn current_bearer(&self) -> Option<String> {
+        self.authorize_destination(self.kind().expected_origin())
+            .ok()
+    }
+
+    fn permits_destination(&self, url: &str) -> bool {
+        xai_grok_auth::validate_leased_destination(self.kind(), url).is_ok()
+    }
 }
 
 pub type SharedBearerResolver = std::sync::Arc<dyn BearerResolver>;

@@ -2002,7 +2002,7 @@ fn splice_extra_tool_entries(
 }
 
 /// Parse `Retry-After` as integer seconds, capped at 120; HTTP-dates yield `None`.
-fn extract_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+pub(crate) fn extract_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
@@ -2010,7 +2010,7 @@ fn extract_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .map(|s| s.min(120))
 }
 
-fn extract_should_retry(headers: &reqwest::header::HeaderMap) -> Option<bool> {
+pub(crate) fn extract_should_retry(headers: &reqwest::header::HeaderMap) -> Option<bool> {
     headers
         .get("x-should-retry")
         .and_then(|v| v.to_str().ok())
@@ -2025,7 +2025,9 @@ fn extract_should_retry(headers: &reqwest::header::HeaderMap) -> Option<bool> {
         })
 }
 
-fn extract_model_metadata(headers: &reqwest::header::HeaderMap) -> Option<ResponseModelMetadata> {
+pub(crate) fn extract_model_metadata(
+    headers: &reqwest::header::HeaderMap,
+) -> Option<ResponseModelMetadata> {
     let context_window = headers
         .get("x-grok-context-window")
         .and_then(|v| v.to_str().ok())
@@ -2119,6 +2121,84 @@ fn apply_env_http_headers(
     }
 }
 
+pub(crate) fn configured_headers(
+    config: &SamplerConfig,
+    provider: &xai_grok_shell_base::provider::ProviderConfig,
+) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    // Merge configured and environment headers before applying the bound credential.
+    for (key, value) in &config.extra_headers {
+        if !provider.permits_header(key, &config.base_url) {
+            continue;
+        }
+        let header_name = HeaderName::try_from(key.as_str())
+            .map_err(|_| SamplingError::InvalidConfiguration("Invalid extra header name"))?;
+        let header_value = HeaderValue::from_str(value)
+            .map_err(|_| SamplingError::InvalidConfiguration("Invalid extra header value"))?;
+        headers.insert(header_name, header_value);
+    }
+    apply_env_http_headers(
+        &config.env_http_headers,
+        |var| std::env::var(var).ok(),
+        &mut headers,
+    );
+    if let Some(ref api_key) = config.api_key {
+        // A configured auth override must not replace or supplement a bound key.
+        if config.route.is_some() {
+            headers.remove(AUTHORIZATION);
+            headers.remove("x-api-key");
+            headers.remove("x-goog-api-key");
+        }
+        match config.auth_scheme {
+            AuthScheme::XApiKey | AuthScheme::XGoogApiKey => {
+                let header_value = HeaderValue::from_str(api_key).map_err(|_| {
+                    tracing::debug!("Invalid api_key: cannot be converted to a valid HTTP header");
+                    SamplingError::auth_unknown(
+                        "Invalid api_key: cannot be converted to a valid HTTP header",
+                    )
+                })?;
+                let name = config
+                    .auth_scheme
+                    .key_header_name()
+                    .expect("key-style scheme has a header name");
+                headers.insert(HeaderName::from_static(name), header_value);
+            }
+            AuthScheme::Bearer => {
+                let bearer = format!("Bearer {}", api_key);
+                let header_value = HeaderValue::from_str(&bearer).map_err(|_| {
+                    tracing::debug!(
+                        "Invalid api_key: cannot be converted to a valid HTTP Authorization header"
+                    );
+                    SamplingError::auth_unknown(
+                        "Invalid api_key: cannot be converted to a valid HTTP Authorization header",
+                    )
+                })?;
+                headers.insert(AUTHORIZATION, header_value);
+            }
+        }
+    }
+
+    if config.bearer_resolver.is_none()
+        && ["authorization", "x-api-key", "x-goog-api-key"]
+            .iter()
+            .filter(|name| headers.contains_key(**name))
+            .count()
+            > 1
+    {
+        return Err(SamplingError::InvalidConfiguration(
+            "conflicting credential headers",
+        ));
+    }
+    Ok(headers)
+}
+
+#[derive(Default)]
+pub(crate) struct AttemptStatus {
+    pub(crate) status_code: std::sync::atomic::AtomicU16,
+    pub(crate) websocket: AtomicBool,
+}
+
 /// HTTP client for sampling. Cheap to clone.
 /// Carries an `Arc`-backed `reqwest::Client` and the default headers/request-defaults computed from a [`SamplerConfig`] at construction time.
 #[derive(Clone)]
@@ -2127,13 +2207,14 @@ pub struct SamplingClient {
     input_byte_limit: Option<usize>,
     compact_byte_limit: usize,
     // Only set on the private client owned by a single sampler request task.
-    attempt_status: Option<Arc<std::sync::atomic::AtomicU16>>,
+    attempt_status: Option<Arc<AttemptStatus>>,
     betas: crate::beta::RouteBetas,
     delivery: prefix::Delivery,
     codex_child: Option<crate::config::CodexChild>,
     provider: xai_grok_shell_base::provider::ProviderConfig,
     wire: xai_grok_sampling_types::WireCapabilities,
     http: reqwest::Client,
+    uses_mtls: bool,
     default_headers: HeaderMap,
     base_url: String,
     defaults: ClientDefaults,
@@ -2463,27 +2544,12 @@ pub(crate) fn inject_copilot_gemini_thought_signatures(
 }
 
 /// Read structured provider evidence before assigning an authentication failure.
-fn classify_rejection(
+pub(crate) fn classify_rejection(
     backend: ApiBackend,
     status: reqwest::StatusCode,
     should_retry: Option<bool>,
     bytes: &[u8],
 ) -> Option<SamplingError> {
-    if let Some(refusal) = xai_grok_auth::SubscriptionSharingRefusal::parse_from_body(bytes) {
-        return Some(SamplingError::Api {
-            status,
-            message: format!(
-                "Leased route refused request (non-retryable): {}",
-                refusal.as_str()
-            ),
-            model_metadata: None,
-            retry_after_secs: None,
-            should_retry: Some(false),
-            error_code: Some(xai_grok_sampling_types::ApiErrorCode::Other(
-                refusal.as_str().to_owned(),
-            )),
-        });
-    }
     let code = parse_error_code(bytes)
         .filter(|c| c.is_policy_refusal())
         .or_else(|| structured_policy_code(&serde_json::from_slice(bytes).ok()?));
@@ -2765,6 +2831,8 @@ impl SamplingClient {
             None => {
                 let method = if session {
                     AuthMethod::SessionToken
+                } else if config.bearer_resolver.is_some() {
+                    AuthMethod::ExecCommand
                 } else {
                     AuthMethod::ApiKey
                 };
@@ -2784,18 +2852,48 @@ impl SamplingClient {
             }
         };
         let leased_kind = leased_route_kind_for(provider.profile);
-        if leased_kind.is_some() || provider.auth_method == AuthMethod::LeasedCredential {
+        if provider.is_leased()
+            || config.bearer_resolver.as_ref().is_some_and(|resolver| {
+                resolver.is_leased_credential() || resolver.leased_credential().is_some()
+            })
+        {
             let Some(kind) = leased_kind else {
                 return Err(SamplingError::InvalidConfiguration(
                     "leased credential requires an explicit ChatGptPlan or CopilotPlan route",
                 ));
             };
-            if provider.auth_method != AuthMethod::LeasedCredential
+            let injected_auth = config
+                .extra_headers
+                .keys()
+                .chain(config.env_http_headers.keys())
+                .any(|key| {
+                    matches!(
+                        key.to_ascii_lowercase().as_str(),
+                        "authorization"
+                            | "proxy-authorization"
+                            | "x-api-key"
+                            | "x-goog-api-key"
+                            | "cookie"
+                            | "chatgpt-account-id"
+                            | "openai-organization"
+                            | "openai-project"
+                    )
+                });
+            if session
+                || config.api_key.is_some()
+                || injected_auth
+                || !config.query_params.is_empty()
+                || config.auth_scheme != AuthScheme::Bearer
+                || provider.auth_method != AuthMethod::LeasedCredential
+                || !provider.admits_openai(&config.base_url)
                 || xai_grok_auth::validate_leased_destination(kind, &config.base_url).is_err()
-                || config
-                    .bearer_resolver
-                    .as_ref()
-                    .is_some_and(|resolver| !resolver.permits_destination(&config.base_url))
+                || config.bearer_resolver.as_ref().is_none_or(|resolver| {
+                    !resolver.is_leased_credential()
+                        || resolver
+                            .leased_credential()
+                            .is_none_or(|lease| lease.kind() != kind)
+                        || !resolver.permits_destination(&config.base_url)
+                })
             {
                 return Err(SamplingError::InvalidConfiguration(
                     "leased route requires a leased credential and exact pinned HTTPS origin",
@@ -2827,62 +2925,8 @@ impl SamplingClient {
         if !provider.admits_lite(&config.base_url) {
             wire.responses_framing = xai_grok_sampling_types::ResponsesFraming::Standard;
         }
-        let betas = crate::beta::RouteBetas::new(&config, &provider);
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        // Merge configured and environment headers before applying the bound credential.
-        for (key, value) in &config.extra_headers {
-            if !provider.permits_header(key, &config.base_url) {
-                continue;
-            }
-            let header_name = HeaderName::try_from(key.as_str())
-                .map_err(|_| SamplingError::InvalidConfiguration("Invalid extra header name"))?;
-            let header_value = HeaderValue::from_str(value)
-                .map_err(|_| SamplingError::InvalidConfiguration("Invalid extra header value"))?;
-            headers.insert(header_name, header_value);
-        }
-        apply_env_http_headers(
-            &config.env_http_headers,
-            |var| std::env::var(var).ok(),
-            &mut headers,
-        );
-        if let Some(ref api_key) = config.api_key {
-            // A configured auth override must not replace or supplement a bound key.
-            if config.route.is_some() {
-                headers.remove(AUTHORIZATION);
-                headers.remove("x-api-key");
-                headers.remove("x-goog-api-key");
-            }
-            match config.auth_scheme {
-                AuthScheme::XApiKey | AuthScheme::XGoogApiKey => {
-                    let header_value = HeaderValue::from_str(api_key).map_err(|_| {
-                        tracing::debug!(
-                            "Invalid api_key: cannot be converted to a valid HTTP header"
-                        );
-                        SamplingError::auth_unknown(
-                            "Invalid api_key: cannot be converted to a valid HTTP header",
-                        )
-                    })?;
-                    let name = config
-                        .auth_scheme
-                        .key_header_name()
-                        .expect("key-style scheme has a header name");
-                    headers.insert(HeaderName::from_static(name), header_value);
-                }
-                AuthScheme::Bearer => {
-                    let bearer = format!("Bearer {}", api_key);
-                    let header_value = HeaderValue::from_str(&bearer).map_err(|_| {
-                        tracing::debug!(
-                            "Invalid api_key: cannot be converted to a valid HTTP Authorization header"
-                        );
-                        SamplingError::auth_unknown(
-                            "Invalid api_key: cannot be converted to a valid HTTP Authorization header",
-                        )
-                    })?;
-                    headers.insert(AUTHORIZATION, header_value);
-                }
-            }
-        }
+        let mut headers = configured_headers(&config, &provider)?;
+        let betas = crate::beta::RouteBetas::from_headers(&config, &provider, &headers);
 
         // Add x-grok-client-version header for version gating at the proxy.
         if let Some(client_version) = config.client_version.as_ref()
@@ -3028,6 +3072,7 @@ impl SamplingClient {
             betas,
             wire,
             http,
+            uses_mtls: config.mtls_cert_dir.is_some(),
             default_headers: headers,
             base_url: config.base_url,
             defaults,
@@ -3096,15 +3141,38 @@ impl SamplingClient {
         );
     }
 
-    /// Build connection-level sanitized WebSocket handshake headers with fresh
-    /// bearer resolution and route header filtering.
-    pub(crate) async fn build_ws_base_headers(
-        &self,
-        grok_headers: &GrokRequestHeaders<'_>,
-    ) -> Result<HeaderMap> {
-        self.prepare_bearer().await;
+    pub(crate) fn ws_auth_admitted(&self) -> bool {
+        !self.uses_mtls
+            && !(self.provider.profile
+                == xai_grok_shell_base::provider::RouteProfile::OpenAiPublicApi
+                && self.bearer_resolver.is_some())
+    }
+
+    pub(crate) async fn before_ws_send(&self, body: &serde_json::Value) -> Result<()> {
+        let canonical = self
+            .http
+            .post(self.responses_endpoint_url())
+            .json(body)
+            .build()?;
+        self.before_send(&canonical).await
+    }
+
+    fn repetition_check_headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(policy) = self.defaults.doom_loop_recovery {
+            headers.insert(DOOM_LOOP_CHECK_HEADER, policy.window_tokens.into());
+            headers.insert(
+                EXACT_REPETITION_CHECK_HEADER,
+                DEFAULT_EXACT_REPETITION_MIN_TOKENS.into(),
+            );
+        }
+        headers
+    }
+
+    fn request_headers(&self) -> HeaderMap {
         let mut headers = self.default_headers.clone();
         if let Some(resolver) = &self.bearer_resolver {
+            // Sole auth source: without a live bearer, send no credential rather than a stale seed key.
             headers.remove(AUTHORIZATION);
             headers.remove(HeaderName::from_static("x-api-key"));
             headers.remove(HeaderName::from_static("x-goog-api-key"));
@@ -3128,6 +3196,38 @@ impl SamplingClient {
                 }
             }
         }
+        if let Some(injector) = &self.header_injector {
+            // Telemetry may add tracing, never credentials.
+            let mut injected = HeaderMap::new();
+            injector.inject(&mut injected);
+            injected.remove(AUTHORIZATION);
+            injected.remove("x-api-key");
+            injected.remove("x-goog-api-key");
+            for (name, value) in &injected {
+                headers.append(name, value.clone());
+            }
+        }
+        headers
+    }
+
+    /// Build connection-level sanitized WebSocket handshake headers with fresh
+    /// bearer resolution and route header filtering.
+    pub(crate) async fn build_ws_base_headers(
+        &self,
+        grok_headers: &GrokRequestHeaders<'_>,
+    ) -> Result<HeaderMap> {
+        self.prepare_bearer().await;
+        if self
+            .bearer_resolver
+            .as_ref()
+            .is_some_and(|resolver| !resolver.permits_destination(&self.responses_endpoint_url()))
+        {
+            return Err(SamplingError::InvalidConfiguration(
+                "credential provider rejected WebSocket destination",
+            ));
+        }
+        let mut headers = self.request_headers();
+        headers.extend(self.repetition_check_headers());
         // Include only session-stable `x-grok-*` headers when permitted by the bound route.
         if self
             .provider
@@ -3239,32 +3339,7 @@ impl SamplingClient {
         {
             crate::prewarm::note_first_sampling_use(&self.base_url);
         }
-        let mut headers = self.default_headers.clone();
-        if let Some(resolver) = &self.bearer_resolver {
-            // Sole auth source: without a live bearer, send no credential rather than a stale seed key.
-            headers.remove(AUTHORIZATION);
-            headers.remove(HeaderName::from_static("x-api-key"));
-            headers.remove(HeaderName::from_static("x-goog-api-key"));
-            if let Some(fresh) = resolver.current_bearer() {
-                match self.defaults.auth_scheme {
-                    AuthScheme::XApiKey | AuthScheme::XGoogApiKey => {
-                        let name = self
-                            .defaults
-                            .auth_scheme
-                            .key_header_name()
-                            .expect("key-style scheme has a header name");
-                        if let Ok(v) = HeaderValue::from_str(&fresh) {
-                            headers.insert(HeaderName::from_static(name), v);
-                        }
-                    }
-                    AuthScheme::Bearer => {
-                        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {fresh}")) {
-                            headers.insert(AUTHORIZATION, v);
-                        }
-                    }
-                }
-            }
-        }
+        let mut headers = self.request_headers();
         {
             tracing::info!(
                 target: crate::sampling_log::TARGET,
@@ -3279,17 +3354,6 @@ impl SamplingClient {
             );
         }
         let sent_bearer = Self::sent_fragment_from_headers(&headers, &self.defaults.auth_scheme);
-        if let Some(injector) = &self.header_injector {
-            // Telemetry may add tracing, never credentials.
-            let mut injected = HeaderMap::new();
-            injector.inject(&mut injected);
-            injected.remove(AUTHORIZATION);
-            injected.remove("x-api-key");
-            injected.remove("x-goog-api-key");
-            for (name, value) in &injected {
-                headers.append(name, value.clone());
-            }
-        }
         let empty_grok_names: Vec<_> = headers
             .keys()
             .filter(|name| {
@@ -3436,6 +3500,17 @@ impl SamplingClient {
         Ok(())
     }
 
+    fn validate_responses_budget(&self, body: &serde_json::Value) -> Result<()> {
+        let max = body
+            .get("max_output_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(RequestValidationError::MissingRequiredField {
+                field: "max_output_tokens",
+            })?;
+        self.validate_output_budget(max)
+    }
+
     /// Check exactly the value about to be encoded, after all raw replacements.
     fn outbound_lint_gate(
         &self,
@@ -3444,10 +3519,10 @@ impl SamplingClient {
         streaming: bool,
     ) -> Result<()> {
         use xai_grok_sampling_types::conversation::{outbound_lint, projection::model_boundary_class};
-        let max = body.get("max_output_tokens").and_then(serde_json::Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or(RequestValidationError::MissingRequiredField { field: "max_output_tokens" })?;
-        self.validate_output_budget(max)?;
+        // ChatGPT Plan validates the local budget immediately before stripping it.
+        if self.provider.profile != xai_grok_shell_base::provider::RouteProfile::ChatGptPlan {
+            self.validate_responses_budget(body)?;
+        }
         if body.get("stream").and_then(serde_json::Value::as_bool).unwrap_or(false) != streaming {
             return Err(RequestValidationError::WirePolicyMismatch { field: "stream" }.into());
         }
@@ -3501,6 +3576,33 @@ impl SamplingClient {
         Ok(request)
     }
 
+    fn plan_refusal(
+        profile: xai_grok_shell_base::provider::RouteProfile,
+        resolver: Option<&dyn crate::config::BearerResolver>,
+        status: reqwest::StatusCode,
+        bytes: &[u8],
+    ) -> Option<SamplingError> {
+        if profile != xai_grok_shell_base::provider::RouteProfile::ChatGptPlan {
+            return None;
+        }
+        let refusal = xai_grok_auth::SubscriptionSharingRefusal::parse_from_body(bytes)?;
+        if refusal.invalidates_cached_lease()
+            && let Some(lease) = resolver.and_then(|r| r.leased_credential())
+        {
+            lease.invalidate_cached_lease();
+        }
+        Some(SamplingError::Api {
+            status,
+            message: format!("Leased route refused request: {}", refusal.as_str()),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: Some(false),
+            error_code: Some(xai_grok_sampling_types::ApiErrorCode::Other(
+                refusal.as_str().to_owned(),
+            )),
+        })
+    }
+
     /// Classify leased-route terminal refusals (invalidating cached lease tokens on
     /// `subscription_sharing_invalid_user`), non-retryable leased-route 401/403 errors
     /// (zero silent fallback), and generic structured policy rejections.
@@ -3511,25 +3613,13 @@ impl SamplingClient {
         should_retry: Option<bool>,
         bytes: &[u8],
     ) -> Option<SamplingError> {
-        if let Some(refusal) = xai_grok_auth::SubscriptionSharingRefusal::parse_from_body(bytes) {
-            if refusal.invalidates_cached_lease()
-                && let Some(resolver) = &self.bearer_resolver
-            {
-                resolver.invalidate_cached_lease();
-            }
-            return Some(SamplingError::Api {
-                status,
-                message: format!(
-                    "Leased route refused request (non-retryable): {}",
-                    refusal.as_str()
-                ),
-                model_metadata: None,
-                retry_after_secs: None,
-                should_retry: Some(false),
-                error_code: Some(xai_grok_sampling_types::ApiErrorCode::Other(
-                    refusal.as_str().to_owned(),
-                )),
-            });
+        if let Some(error) = Self::plan_refusal(
+            self.provider.profile,
+            self.bearer_resolver.as_deref(),
+            status,
+            bytes,
+        ) {
+            return Some(error);
         }
         if let Some(kind) = leased_route_kind_for(self.provider.profile)
             && matches!(
@@ -3708,7 +3798,9 @@ impl SamplingClient {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<reqwest::Response> {
-        if self.wire.embeddings == xai_grok_sampling_types::Embeddings::None {
+        if self.provider.is_leased()
+            || self.wire.embeddings == xai_grok_sampling_types::Embeddings::None
+        {
             return Err(SamplingError::InvalidConfiguration(
                 "embeddings unavailable",
             ));
@@ -3773,6 +3865,9 @@ impl SamplingClient {
         if *backend == ApiBackend::Interactions {
             headers.remove("api-revision");
         }
+        if *backend != ApiBackend::Messages {
+            headers.remove("anthropic-version");
+        }
         let forbidden: Vec<_> = headers
             .keys()
             .filter(|key| !provider.permits_header(key.as_str(), url))
@@ -3791,25 +3886,42 @@ impl SamplingClient {
                 "request left the bound origin",
             ));
         }
-        let leased_kind = leased_route_kind_for(self.provider.profile);
-        if leased_kind.is_some()
-            || self.provider.auth_method == xai_grok_shell_base::provider::AuthMethod::LeasedCredential
-        {
-            let Some(kind) = leased_kind else {
-                return Err(SamplingError::InvalidConfiguration(
-                    "leased credential requires an explicit ChatGptPlan or CopilotPlan route",
-                ));
+        if let Some(kind) = leased_route_kind_for(self.provider.profile) {
+            let rejected = SamplingError::InvalidConfiguration(
+                "leased route requires a current bearer for its pinned destination",
+            );
+            let Some(resolver) = &self.bearer_resolver else {
+                return Err(rejected);
             };
-            if self.provider.auth_method != xai_grok_shell_base::provider::AuthMethod::LeasedCredential
-                || xai_grok_auth::validate_leased_destination(kind, url.as_str()).is_err()
-                || self
-                    .bearer_resolver
-                    .as_ref()
-                    .is_some_and(|resolver| !resolver.permits_destination(url.as_str()))
+            let Some(lease) = resolver.leased_credential() else {
+                return Err(rejected);
+            };
+            let path = match self.defaults.api_backend {
+                ApiBackend::Responses => "responses",
+                ApiBackend::ChatCompletions => "chat/completions",
+                _ => return Err(rejected),
+            };
+            if !self.provider.admits_openai(&self.base_url)
+                || lease.kind() != kind
+                || !resolver.permits_destination(url.as_str())
+                || reqwest::Url::parse(&self.endpoint(path)).as_ref() != Ok(&url)
             {
-                return Err(SamplingError::InvalidConfiguration(
-                    "leased route destination failed fixed-origin verification",
-                ));
+                return Err(rejected);
+            }
+            let Ok(token) = lease.authorize_destination(url.as_str()) else {
+                return Err(rejected);
+            };
+            let mut auth = request.headers().get_all(AUTHORIZATION).iter();
+            if token.is_empty()
+                || token.bytes().any(|b| !b.is_ascii_graphic())
+                || auth
+                    .next()
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("Bearer "))
+                    != Some(token.as_str())
+                || auth.next().is_some()
+            {
+                return Err(rejected);
             }
         } else if self
             .bearer_resolver
@@ -3828,12 +3940,21 @@ impl SamplingClient {
                 "session token destination is not trusted",
             ));
         }
+        // Defaults and injected headers were filtered in post. Preserve only
+        // the session-id added by post_responses after that boundary.
+        let session_id = (self.provider.profile
+            == xai_grok_shell_base::provider::RouteProfile::ChatGptPlan)
+            .then(|| request.headers_mut().remove("session-id"))
+            .flatten();
         Self::filter_headers(
             &self.provider,
             &self.defaults.api_backend,
             url.as_str(),
             request.headers_mut(),
         );
+        if let Some(session_id) = session_id {
+            request.headers_mut().insert("session-id", session_id);
+        }
         if self.provider.profile == xai_grok_shell_base::provider::RouteProfile::CopilotPlan {
             request.headers_mut().insert(
                 HeaderName::from_static("copilot-integration-id"),
@@ -3855,6 +3976,10 @@ impl SamplingClient {
         attempt: &crate::beta::BetaAttempt,
     ) -> Result<()> {
         self.finalize_headers(request)?;
+        request
+            .headers_mut()
+            .entry("anthropic-version")
+            .or_insert(HeaderValue::from_static("2023-06-01"));
         if !attempt.sent.is_empty() {
             let value = attempt
                 .sent
@@ -4019,7 +4144,9 @@ impl SamplingClient {
 
         let status = response.status();
         if let Some(received) = &self.attempt_status {
-            received.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
+            received
+                .status_code
+                .store(status.as_u16(), Ordering::Relaxed);
         }
         span_timing
             .span()
@@ -4234,10 +4361,15 @@ impl SamplingClient {
                 .as_deref()
                 .is_none_or(|key| key.trim().is_empty())
         {
-            request.inner.prompt_cache_key = request
-                .x_grok_conv_id
-                .clone()
-                .or_else(|| request.x_grok_session_id.clone());
+            request.inner.prompt_cache_key = Some(
+                request
+                    .x_grok_conv_id
+                    .iter()
+                    .chain(&request.x_grok_session_id)
+                    .find(|id| !id.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            );
         }
         // The API defaults `store` to true, which breaks ZDR compliance
         if request.inner.store.is_none() {
@@ -4603,7 +4735,7 @@ impl SamplingClient {
                     &mut local_budget
                 }
             };
-            match self
+            let dispatch = self
                 .try_stream_responses_ws(
                     &prepared,
                     session,
@@ -4612,11 +4744,20 @@ impl SamplingClient {
                     cancel_token,
                     idle_timeout,
                 )
-                .await?
-            {
+                .await;
+            if let Some(attempt) = &self.attempt_status {
+                attempt.websocket.store(
+                    matches!(
+                        dispatch,
+                        Ok(crate::ws_responses::WsTurnDispatch::Streamed { .. }) | Err(_)
+                    ),
+                    Ordering::Relaxed,
+                );
+            }
+            match dispatch? {
                 crate::ws_responses::WsTurnDispatch::Streamed { stream, doom_loop } => {
                     if let Some(received) = &self.attempt_status {
-                        received.store(200, std::sync::atomic::Ordering::Relaxed);
+                        received.status_code.store(200, Ordering::Relaxed);
                     }
                     span_timing.span().record(STATUS_CODE, 200_i64);
                     span_timing.span().record(SUCCESS, true);
@@ -4626,6 +4767,7 @@ impl SamplingClient {
                         doom_loop,
                     ));
                 }
+                crate::ws_responses::WsTurnDispatch::BypassToHttp => {}
                 crate::ws_responses::WsTurnDispatch::FallbackToHttp => {
                     if output_observed.load(Ordering::Acquire) {
                         return Err(SamplingError::EventStreamError(
@@ -4650,7 +4792,9 @@ impl SamplingClient {
             .await?;
         let status = response.status();
         if let Some(received) = &self.attempt_status {
-            received.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
+            received
+                .status_code
+                .store(status.as_u16(), Ordering::Relaxed);
         }
         span_timing
             .span()
@@ -4724,6 +4868,8 @@ impl SamplingClient {
         let responses_wire_dialect =
             responses_wire_dialect_for_model_family(self.defaults.model_family);
         let requested_model = model_id.clone();
+        let profile = self.provider.profile;
+        let resolver = self.bearer_resolver.clone();
 
         // Every non-terminal wire frame reaches layer 2. Frames without model
         // output become explicit heartbeats so idle accounting still sees
@@ -4746,6 +4892,16 @@ impl SamplingClient {
                             backend = "responses",
                             data = %data,
                         );
+
+                        if let Some(error) = Self::plan_refusal(
+                            profile,
+                            resolver.as_deref(),
+                            reqwest::StatusCode::FORBIDDEN,
+                            data.as_bytes(),
+                        ) {
+                            *had_transport_error = true;
+                            return std::future::ready(Some(Err(error)));
+                        }
 
                         // Intercept the non-standard doom-loop event before typed deserialization
                         // async-openai's event enum does not know it and would fail to parse it
@@ -4996,8 +5152,9 @@ impl SamplingClient {
         include_compaction_trigger: bool,
         mode: xai_grok_sampling_types::PatchMode,
     ) -> Result<CodexRemoteCompactionV2Result> {
-        if responses_wire_dialect_for_model_family(self.defaults.model_family)
-            != ResponsesWireDialect::Codex
+        if self.provider.is_leased()
+            || responses_wire_dialect_for_model_family(self.defaults.model_family)
+                != ResponsesWireDialect::Codex
             || self.defaults.api_backend != ApiBackend::Responses
         {
             return Err(SamplingError::InvalidConfiguration(
@@ -5148,19 +5305,34 @@ impl SamplingClient {
         }
     }
 
-    fn project_messages(&self, request: &ConversationRequest) -> messages::MessagesRequest {
-        let model = request.model.as_deref().unwrap_or(&self.defaults.model);
-        let attempt = self.betas.snapshot(model, &self.wire.anthropic_betas);
-        let mut sent = attempt.sent;
-        if self.wire.tool_search != xai_grok_sampling_types::ToolSearchMode::Client
-            || self.provider.auth_method == xai_grok_shell_base::provider::AuthMethod::Anonymous
-        {
-            sent.retain(|beta| *beta != xai_grok_sampling_types::AnthropicBeta::MidConversationToolChanges);
-        }
+    fn message_betas(&self, model: &str) -> crate::beta::BetaAttempt {
+        let model = if model.is_empty() {
+            &self.defaults.model
+        } else {
+            model
+        };
+        crate::replay::effective_betas(&self.betas, &self.provider, &self.wire, model)
+    }
+
+    fn project_messages(&self, source: &ConversationRequest) -> messages::MessagesRequest {
+        let (binding, attempt) = self.attempt_affinity(source, &ApiBackend::Messages);
+        self.project_messages_for(source, &binding, &attempt)
+    }
+
+    fn project_messages_for(
+        &self,
+        source: &ConversationRequest,
+        binding: &xai_grok_sampling_types::ReplayAffinity,
+        attempt: &crate::beta::BetaAttempt,
+    ) -> messages::MessagesRequest {
+        // A demotion changes the replay affinity as well as the tool surface.
+        // Each attempt starts from the same canonical history.
+        let mut projected = source.clone();
+        xai_grok_sampling_types::HistoryProjector::project(&mut projected, binding, &self.wire);
         xai_grok_sampling_types::build_messages_request_for_route(
-            request,
+            &projected,
             &attempt.demoted,
-            &sent,
+            &attempt.sent,
             self.wire.context_management,
         )
     }
@@ -5170,12 +5342,12 @@ impl SamplingClient {
         model: &str,
         streaming: bool,
         encoded: &EncodedMessagesRequest,
-    ) -> Result<crate::beta::BetaAttempt> {
+        attempt: &crate::beta::BetaAttempt,
+    ) -> Result<()> {
         use xai_grok_sampling_types::request_validation::{
             MessagesWirePolicy, validate_wire_request,
         };
 
-        let attempt = self.betas.snapshot(model, &self.wire.anthropic_betas);
         let policy = MessagesWirePolicy {
             model,
             max_output_tokens: self.messages_output_ceiling(model),
@@ -5186,7 +5358,7 @@ impl SamplingClient {
                 .then_some(self.wire.context_management),
         };
         validate_wire_request(encoded, policy)?;
-        Ok(attempt)
+        Ok(())
     }
 
     /// REQVALID-1 47b (D-5): encode the conversation request for the
@@ -5212,7 +5384,8 @@ impl SamplingClient {
     ) -> Result<(ConversationRequest, EncodedMessagesRequest)> {
         let mut request = request.clone();
         self.apply_defaults_for(&mut request, &ApiBackend::Messages);
-        let mut messages_request = self.project_messages(&request);
+        let (binding, attempt) = self.attempt_affinity(&request, &ApiBackend::Messages);
+        let mut messages_request = self.project_messages_for(&request, &binding, &attempt);
         self.apply_message_defaults(&mut messages_request);
         messages_request.set_stream(Some(true));
         let encoded =
@@ -5220,8 +5393,8 @@ impl SamplingClient {
                 &messages_request,
             )
             .map_err(SamplingError::from)?;
-        self.validate_messages(messages_request.model(), true, &encoded)?;
-        Ok((request, encoded))
+        self.validate_messages(messages_request.model(), true, &encoded, &attempt)?;
+        Ok((request, encoded.with_replay_affinity(binding)))
     }
 
     /// Create a message using the Anthropic Messages API (non-streaming).
@@ -5229,13 +5402,15 @@ impl SamplingClient {
         &self,
         request: MessagesRequestWrapper,
     ) -> Result<messages::MessagesResponse> {
-        self.create_message_attempt(request, None).await
+        let attempt = self.message_betas(request.inner.model());
+        self.create_message_attempt(request, None, attempt).await
     }
 
     async fn create_message_attempt(
         &self,
         mut request: MessagesRequestWrapper,
         source: Option<&ConversationRequest>,
+        attempt: crate::beta::BetaAttempt,
     ) -> Result<messages::MessagesResponse> {
         self.apply_message_defaults(&mut request.inner);
 
@@ -5267,7 +5442,7 @@ impl SamplingClient {
             )
             .map_err(SamplingError::from)?;
 
-        let attempt = self.validate_messages(&model_id, false, &encoded)?;
+        self.validate_messages(&model_id, false, &encoded, &attempt)?;
         tracing::debug!("create_message: {:?}", &request.inner);
         tracing::debug!("endpoint: {:?}", self.endpoint("messages"));
 
@@ -5350,8 +5525,9 @@ impl SamplingClient {
                 && source.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
                 && self.wire.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
             {
-                request.inner = self.project_messages(source);
-                return Box::pin(self.create_message_attempt(request, None)).await;
+                let (binding, retry) = self.attempt_affinity(source, &ApiBackend::Messages);
+                request.inner = self.project_messages_for(source, &binding, &retry);
+                return Box::pin(self.create_message_attempt(request, None, retry)).await;
             }
             let message = user_facing_api_error_message(status, bytes.as_ref());
             tracing::warn!(
@@ -5409,7 +5585,8 @@ impl SamplingClient {
         BoxStream<'static, Result<messages::MessageStreamEvent>>,
         Option<ResponseModelMetadata>,
     )> {
-        self.create_message_stream_attempt(request, carrier, dispatch, None)
+        let attempt = self.message_betas(request.inner.model());
+        self.create_message_stream_attempt(request, carrier, dispatch, None, attempt)
             .await
     }
 
@@ -5419,6 +5596,7 @@ impl SamplingClient {
         carrier: Option<EncodedMessagesRequest>,
         dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         source: Option<&ConversationRequest>,
+        attempt: crate::beta::BetaAttempt,
     ) -> Result<(
         BoxStream<'static, Result<messages::MessageStreamEvent>>,
         Option<ResponseModelMetadata>,
@@ -5431,11 +5609,11 @@ impl SamplingClient {
         // merge: origin/main parents the messages stream span on request.traceparent
         self.adopt_traceparent(region.span(), request.traceparent.as_deref());
         if region.span().is_disabled() {
-            self.create_message_stream_inner(request, carrier, dispatch, region, source)
+            self.create_message_stream_inner(request, carrier, dispatch, region, source, attempt)
                 .await
         } else {
             let span = region.span().clone();
-            self.create_message_stream_inner(request, carrier, dispatch, region, source)
+            self.create_message_stream_inner(request, carrier, dispatch, region, source, attempt)
                 .instrument(span)
                 .await
         }
@@ -5459,6 +5637,7 @@ impl SamplingClient {
         dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         region: crate::span_timing::Region,
         source: Option<&ConversationRequest>,
+        attempt: crate::beta::BetaAttempt,
     ) -> Result<(
         BoxStream<'static, Result<messages::MessageStreamEvent>>,
         Option<ResponseModelMetadata>,
@@ -5490,7 +5669,7 @@ impl SamplingClient {
                 .map_err(SamplingError::from)?
             }
         };
-        let attempt = self.validate_messages(request.inner.model(), true, &encoded)?;
+        self.validate_messages(request.inner.model(), true, &encoded, &attempt)?;
 
         let x_grok_conv_id = request.x_grok_conv_id.as_deref().unwrap_or_default();
         let x_grok_req_id = request.x_grok_req_id.as_deref().unwrap_or_default();
@@ -5564,7 +5743,9 @@ impl SamplingClient {
 
         let status = response.status();
         if let Some(received) = &self.attempt_status {
-            received.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
+            received
+                .status_code
+                .store(status.as_u16(), Ordering::Relaxed);
         }
         span_timing
             .span()
@@ -5602,9 +5783,12 @@ impl SamplingClient {
             {
                 // Only a pre-output, explicitly named beta rejection can rebuild.
                 // The second request has no source and cannot retry again.
-                request.inner = self.project_messages(source);
-                return Box::pin(self.create_message_stream_attempt(request, None, None, None))
-                    .await;
+                let (binding, retry) = self.attempt_affinity(source, &ApiBackend::Messages);
+                request.inner = self.project_messages_for(source, &binding, &retry);
+                return Box::pin(
+                    self.create_message_stream_attempt(request, None, None, None, retry),
+                )
+                .await;
             }
             let message = user_facing_api_error_message(status, bytes.as_ref());
             span_timing.span().record(ERROR, message.as_str());
@@ -5693,18 +5877,29 @@ impl SamplingClient {
     // Unified Conversation API
     // =========================================================================
 
-    pub(crate) fn track_attempt_status(&mut self) -> Arc<std::sync::atomic::AtomicU16> {
-        let status = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    pub(crate) fn track_attempt_status(&mut self) -> Arc<AttemptStatus> {
+        let status = Arc::new(AttemptStatus::default());
         self.attempt_status = Some(status.clone());
         status
     }
 
     pub fn replay_affinity(&self, request: &ConversationRequest) -> xai_grok_sampling_types::ReplayAffinity {
+        self.attempt_affinity(request, &self.defaults.api_backend).0
+    }
+
+    fn attempt_affinity(
+        &self,
+        request: &ConversationRequest,
+        backend: &ApiBackend,
+    ) -> (
+        xai_grok_sampling_types::ReplayAffinity,
+        crate::beta::BetaAttempt,
+    ) {
         crate::replay::affinity(
             &self.betas,
             &self.provider,
             &self.wire,
-            &self.defaults.api_backend,
+            backend,
             request.model.as_deref().filter(|s| !s.is_empty()).unwrap_or(&self.defaults.model),
             self.defaults.enc_affinity_pin.as_deref(),
             request.reasoning_effort.or(self.defaults.reasoning_effort),
@@ -5723,19 +5918,18 @@ impl SamplingClient {
     }
 
     fn apply_defaults_for(&self, request: &mut ConversationRequest, backend: &ApiBackend) {
-        let mut target = self.replay_affinity(request);
-        target.wire = backend.into();
         request.developer_reminders = *backend == ApiBackend::Responses && self.openai_responses();
         // Messages projects a fresh copy with the exact beta snapshot at encode.
         // Keep the source intact for one rejected-beta rebuild.
         if *backend != ApiBackend::Messages {
+            let (target, _) = self.attempt_affinity(request, backend);
             let tier1 = *backend == ApiBackend::Responses
                 && self.openai_responses()
                 && self.wire.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
                 && xai_grok_sampling_types::gpt_at_least(&target.wire_model_id, 5, 4);
             request.project_deferred_tools(backend, tier1, false, tier1 && self.responses_lite());
+            xai_grok_sampling_types::HistoryProjector::project(request, &target, &self.wire);
         }
-        xai_grok_sampling_types::HistoryProjector::project(request, &target, &self.wire);
         if request.model.is_none() {
             request.model = Some(self.defaults.model.clone());
         }
@@ -6236,16 +6430,22 @@ impl SamplingClient {
     )> {
         self.apply_defaults_for(&mut request, &ApiBackend::Messages);
 
-        // Rebuild a cached request when a rejected beta changes its wire shape.
-        let model = request.model.as_deref().unwrap_or(&self.defaults.model);
-        let demoted = self
-            .betas
-            .snapshot(model, &self.wire.anthropic_betas)
-            .demoted;
-        if demoted.contains(&xai_grok_sampling_types::AnthropicBeta::ContextManagement)
-            || (request.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
-                && demoted.contains(&xai_grok_sampling_types::AnthropicBeta::MidConversationToolChanges))
+        let (binding, attempt) = self.attempt_affinity(&request, &ApiBackend::Messages);
+        if let Some(cached) = &request.encoded
+            && cached
+                .replay_affinity()
+                .is_some_and(|prior| prior != &binding)
         {
+            // Tool and context demotions are recoverable by rebuilding the
+            // body. Other stale carriers must still pass the local caps gate.
+            use xai_grok_sampling_types::AnthropicBeta::{
+                ContextManagement, MidConversationToolChanges,
+            };
+            if !attempt.demoted.contains(&ContextManagement)
+                && !attempt.demoted.contains(&MidConversationToolChanges)
+            {
+                self.validate_messages(&binding.wire_model_id, true, cached, &attempt)?;
+            }
             request.invalidate_encoded();
         }
         let carrier = request.encoded.take();
@@ -6263,7 +6463,7 @@ impl SamplingClient {
             headers.fill_model(request.model.clone().unwrap_or_else(|| self.defaults.model.clone()));
             headers
         } else {
-            self.project_messages(&request)
+            self.project_messages_for(&request, &binding, &attempt)
         };
 
         let mut wrapper = MessagesRequestWrapper::new(messages_request);
@@ -6280,7 +6480,7 @@ impl SamplingClient {
         }
 
         let result = self
-            .create_message_stream_attempt(wrapper, carrier, dispatch, Some(&request))
+            .create_message_stream_attempt(wrapper, carrier, dispatch, Some(&request), attempt)
             .await;
         if result.is_err() {
             request.invalidate_encoded();
@@ -6303,7 +6503,8 @@ impl SamplingClient {
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
 
-        let messages_request = self.project_messages(&request);
+        let (binding, attempt) = self.attempt_affinity(&request, &ApiBackend::Messages);
+        let messages_request = self.project_messages_for(&request, &binding, &attempt);
 
         let mut wrapper = MessagesRequestWrapper::new(messages_request);
         wrapper.x_grok_conv_id = x_grok_conv_id;
@@ -6317,7 +6518,9 @@ impl SamplingClient {
             wrapper.trace = Some(trace);
         }
 
-        let result = self.create_message_attempt(wrapper, Some(&request)).await;
+        let result = self
+            .create_message_attempt(wrapper, Some(&request), attempt)
+            .await;
         if result.is_err() {
             request.invalidate_encoded();
         }
@@ -6531,7 +6734,7 @@ impl SamplingClient {
         if let Some(limit) = request.inner.generation_config.as_ref().and_then(|c| c.max_output_tokens) {
             self.validate_output_budget(limit)?;
         }
-        let body = serde_json::to_vec(&request.inner)?;
+        let body = tokio_util::bytes::Bytes::from(serde_json::to_vec(&request.inner)?);
 
         tracing::debug!(
             base_url = %self.base_url,
@@ -6558,7 +6761,7 @@ impl SamplingClient {
         let http_request = grok_headers
             .apply(self, builder)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
-            .body(body);
+            .body(body.clone());
 
         let built_request = http_request.build().map_err(|e| {
             tracing::error!("Failed to build HTTP request: {}", e);
@@ -6577,7 +6780,9 @@ impl SamplingClient {
 
         let status = response.status();
         if let Some(received) = &self.attempt_status {
-            received.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
+            received
+                .status_code
+                .store(status.as_u16(), Ordering::Relaxed);
         }
         span_timing
             .span()
@@ -6594,7 +6799,7 @@ impl SamplingClient {
                 should_retry,
                 &bytes,
             ) {
-                return Err(error);
+                return Err(crate::replay::with_gemini_coordinate(error, &body));
             }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 span_timing.span().record(ERROR, "unauthorized (401)");
@@ -6813,7 +7018,7 @@ impl SamplingClient {
         if let Some(limit) = request.inner.generation_config.as_ref().and_then(|c| c.max_output_tokens) {
             self.validate_output_budget(limit)?;
         }
-        let body = serde_json::to_vec(&request.inner)?;
+        let body = tokio_util::bytes::Bytes::from(serde_json::to_vec(&request.inner)?);
 
         tracing::debug!(
             base_url = %self.base_url,
@@ -6841,7 +7046,7 @@ impl SamplingClient {
         let http_request = grok_headers
             .apply(self, builder)
             .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
-            .body(body);
+            .body(body.clone());
 
         let built_request = http_request.build().map_err(|e| {
             tracing::error!("Failed to build HTTP request: {}", e);
@@ -6855,7 +7060,9 @@ impl SamplingClient {
 
         let status = response.status();
         if let Some(received) = &self.attempt_status {
-            received.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
+            received
+                .status_code
+                .store(status.as_u16(), Ordering::Relaxed);
         }
         span_timing
             .span()
@@ -6872,7 +7079,7 @@ impl SamplingClient {
                 should_retry,
                 &bytes,
             ) {
-                return Err(error);
+                return Err(crate::replay::with_gemini_coordinate(error, &body));
             }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 span_timing.span().record(ERROR, "unauthorized (401)");
@@ -7592,7 +7799,7 @@ mod tests {
             if observed.expected_completion == V3n5Completion::Success {
                 let received = &observed.received[0];
                 let (body, index) = v3n5_parent_indexes(&observed.name);
-                let expected = v3n5_loopback_headers(body, index);
+                let expected = v3n5_loopback_headers(observed.path, body, index);
                 let actual = v3n5_fixed_headers(&received.headers);
                 for name in received.headers.keys() {
                     if name.as_str().starts_with("x-grok-") {
@@ -8015,17 +8222,19 @@ mod tests {
         serde_json::from_str(&headers).expect("frozen parent multimap")
     }
 
-    // Keep the frozen parent controls. Only first-party extensions and the
-    // corresponding content length change on the loopback receiver.
     fn v3n5_loopback_body(index: usize) -> String {
         V3N5_PARENT_BODIES[index].replace(r#","no_inline_citations""#, "")
     }
 
     fn v3n5_loopback_headers(
+        path: V3n5Path,
         body: usize,
         index: usize,
     ) -> std::collections::BTreeMap<String, Vec<String>> {
         let mut headers = v3n5_parent_headers(index);
+        if path.backend() == ApiBackend::Messages {
+            headers.insert("anthropic-version".into(), vec!["2023-06-01".into()]);
+        }
         headers.retain(|name, _| !name.starts_with("x-grok-"));
         headers.insert(
             "content-length".into(),
@@ -8065,7 +8274,7 @@ mod tests {
             );
             assert_eq!(
                 v3n5_fixed_headers(&received.headers),
-                v3n5_loopback_headers(body_index, header_index),
+                v3n5_loopback_headers(observed.path, body_index, header_index),
                 "V3N5_NONEMPTY_PRESERVATION: {}",
                 observed.name
             );
@@ -15035,7 +15244,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn copilot_plan_rejects_empty_model_and_messages_errors_use_lease_classification() {
+    async fn copilot_plan_rejects_empty_model_and_messages_ignore_plan_refusals() {
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -15061,7 +15270,10 @@ mod tests {
             let err = SamplingClient::new(SamplerConfig {
                 base_url: "https://api.githubcopilot.com".into(),
                 model: empty_model.into(),
-                api_key: Some("leased-copilot".into()),
+                bearer_resolver: Some(Arc::new(xai_grok_auth::LeasedCredentialProvider::new(
+                    xai_grok_auth::LeasedRouteKind::CopilotPlan,
+                    Some("leased-copilot".into()),
+                ))),
                 api_backend: ApiBackend::Messages,
                 route: Some(Arc::new(ModelBinding {
                     provider,
@@ -15081,9 +15293,7 @@ mod tests {
             );
         }
 
-        // 2. Both `create_message_attempt` and `create_message_stream_inner` must route HTTP
-        //    errors through `classify_rejection_with_lease` (invalidating cached leases and
-        //    returning non-retryable Api errors instead of SamplingError::Auth on 401).
+        // A non-plan Messages endpoint cannot revoke a lease using a lookalike error.
         #[derive(Debug)]
         struct CountingLeaseResolver(Arc<AtomicUsize>);
         impl crate::config::BearerResolver for CountingLeaseResolver {
@@ -15136,20 +15346,14 @@ mod tests {
         };
 
         let attempt_err = client
-            .create_message_attempt(make_msg_req(), None)
+            .create_message_attempt(
+                make_msg_req(),
+                None,
+                client.message_betas("claude-opus-4-6"),
+            )
             .await
-            .expect_err("non-streaming messages must classify lease refusal");
-        assert!(
-            matches!(
-                attempt_err,
-                SamplingError::Api {
-                    should_retry: Some(false),
-                    error_code: Some(xai_grok_sampling_types::ApiErrorCode::Other(ref code)),
-                    ..
-                } if code == "subscription_sharing_invalid_user"
-            ),
-            "expected non-retryable leased refusal on create_message_attempt, got {attempt_err:?}"
-        );
+            .expect_err("non-streaming Messages must reject the unauthorized response");
+        assert!(matches!(attempt_err, SamplingError::Auth { .. }));
 
         let stream_err = match client
             .create_message_stream_inner(
@@ -15158,28 +15362,182 @@ mod tests {
                 None,
                 crate::span_timing::Region::from_span(tracing::Span::none()),
                 None,
+                client.message_betas("claude-opus-4-6"),
             )
             .await
         {
-            Ok(_) => panic!("streaming messages must classify lease refusal"),
+            Ok(_) => panic!("streaming Messages must reject the unauthorized response"),
             Err(err) => err,
         };
-        assert!(
-            matches!(
-                stream_err,
-                SamplingError::Api {
-                    should_retry: Some(false),
-                    error_code: Some(xai_grok_sampling_types::ApiErrorCode::Other(ref code)),
-                    ..
-                } if code == "subscription_sharing_invalid_user"
-            ),
-            "expected non-retryable leased refusal on create_message_stream_inner, got {stream_err:?}"
-        );
-        assert_eq!(
-            invalidations.load(Ordering::SeqCst),
-            2,
-            "both Messages error paths must invalidate cached lease via classify_rejection_with_lease"
-        );
+        assert!(matches!(stream_err, SamplingError::Auth { .. }));
+        assert_eq!(invalidations.load(Ordering::SeqCst), 0);
         server.await.unwrap();
+    }
+
+    fn chatgpt_plan_config() -> SamplerConfig {
+        use xai_grok_auth::{CHATGPT_PLAN_ORIGIN, LeasedCredentialProvider, LeasedRouteKind};
+        use xai_grok_sampling_types::{Embeddings, ModelFamily, WireCapabilities};
+        use xai_grok_shell_base::provider::{
+            AuthMethod, ModelBinding, ProviderConfig, ProviderSelection, RouteProfile,
+        };
+        let family = Some(ModelFamily::Codex);
+        let provider = ProviderConfig::resolve(
+            &ProviderSelection {
+                profile: Some(RouteProfile::ChatGptPlan),
+                ..Default::default()
+            },
+            CHATGPT_PLAN_ORIGIN,
+            family,
+            AuthMethod::LeasedCredential,
+            AuthScheme::Bearer,
+        );
+        let mut wire = WireCapabilities::default();
+        wire.supports_remote_compaction = true;
+        wire.embeddings = Embeddings::OpenAiCompatible;
+        SamplerConfig {
+            base_url: CHATGPT_PLAN_ORIGIN.into(),
+            model: "gpt-5".into(),
+            api_backend: ApiBackend::Responses,
+            model_family: family,
+            bearer_resolver: Some(Arc::new(LeasedCredentialProvider::new(
+                LeasedRouteKind::ChatGptPlan,
+                Some("current".into()),
+            ))),
+            route: Some(Arc::new(ModelBinding {
+                provider,
+                helper_scope: None,
+                wire_capabilities: wire,
+                model_family: family,
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plan_requires_explicit_matching_lease_and_no_static_auth() {
+        #[derive(Debug)]
+        struct Generic;
+        impl crate::BearerResolver for Generic {
+            fn current_bearer(&self) -> Option<String> {
+                Some("ordinary".into())
+            }
+        }
+        let mut config = chatgpt_plan_config();
+        config.route = None;
+        assert!(SamplingClient::new(config).is_err());
+        let mut config = chatgpt_plan_config();
+        config.api_key = Some("static".into());
+        assert!(SamplingClient::new(config).is_err());
+        for resolver in [
+            None,
+            Some(Arc::new(Generic) as crate::SharedBearerResolver),
+            Some(Arc::new(xai_grok_auth::LeasedCredentialProvider::new(
+                xai_grok_auth::LeasedRouteKind::CopilotPlan,
+                Some("wrong".into()),
+            ))),
+        ] {
+            let mut config = chatgpt_plan_config();
+            config.bearer_resolver = resolver;
+            assert!(SamplingClient::new(config).is_err());
+        }
+        for name in [
+            "Authorization",
+            "X-API-Key",
+            "X-Goog-Api-Key",
+            "Cookie",
+            "ChatGPT-Account-Id",
+            "OpenAI-Organization",
+            "OpenAI-Project",
+        ] {
+            let mut config = chatgpt_plan_config();
+            config.extra_headers.insert(name.into(), "injected".into());
+            assert!(SamplingClient::new(config).is_err());
+            let mut config = chatgpt_plan_config();
+            config
+                .env_http_headers
+                .insert(name.into(), "UNSET_KEY".into());
+            assert!(SamplingClient::new(config).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_checks_final_headers_and_excludes_auxiliary_endpoints() {
+        let mut config = chatgpt_plan_config();
+        config
+            .extra_headers
+            .insert("Session-Id".into(), "injected".into());
+        let client = SamplingClient::new(config).unwrap();
+        let request = || {
+            client
+                .post(client.endpoint("responses"))
+                .builder
+                .build()
+                .unwrap()
+        };
+        let mut normal = request();
+        for name in ["session-id", "cookie", "chatgpt-account-id"] {
+            assert!(!normal.headers().contains_key(name));
+        }
+        normal
+            .headers_mut()
+            .insert("session-id", HeaderValue::from_static("typed"));
+        client.finalize_headers(&mut normal).unwrap();
+        assert_eq!(normal.headers().get("session-id").unwrap(), "typed");
+        let mut duplicate = request();
+        duplicate
+            .headers_mut()
+            .append(AUTHORIZATION, HeaderValue::from_static("Bearer injected"));
+        assert!(client.finalize_headers(&mut duplicate).is_err());
+        let mut missing = request();
+        missing.headers_mut().remove(AUTHORIZATION);
+        assert!(client.finalize_headers(&mut missing).is_err());
+        let mut wrong_path = client
+            .post(client.endpoint("messages"))
+            .builder
+            .build()
+            .unwrap();
+        assert!(client.finalize_headers(&mut wrong_path).is_err());
+        assert!(!client.supports_codex_compaction());
+        assert!(matches!(
+            client
+                .post_embedding("embeddings", &serde_json::json!({}))
+                .await,
+            Err(SamplingError::InvalidConfiguration(_))
+        ));
+        let lease = client
+            .bearer_resolver
+            .as_ref()
+            .unwrap()
+            .leased_credential()
+            .unwrap();
+        lease.set_lease_token(Some("rotated".into()));
+        assert!(client.finalize_headers(&mut normal).is_err());
+        for token in ["", "   ", "bad token", "line\nbreak"] {
+            lease.set_lease_token(Some(token.into()));
+            assert!(client.finalize_headers(&mut request()).is_err());
+        }
+    }
+
+    #[test]
+    fn chatgpt_stream_refusal_overrides_transient_type_and_invalidates_lease() {
+        let client = SamplingClient::new(chatgpt_plan_config()).unwrap();
+        let resolver = client.bearer_resolver.as_deref().unwrap();
+        let frame = br#"{"type":"response.failed","response":{"error":{"type":"server_error","code":"subscription_sharing_invalid_user"}}}"#;
+        let err = SamplingClient::plan_refusal(
+            client.provider.profile,
+            Some(resolver),
+            reqwest::StatusCode::FORBIDDEN,
+            frame,
+        )
+        .unwrap();
+        assert_eq!(err.should_retry_header(), Some(false));
+        assert!(matches!(
+            crate::retry::classify_error(&err, 0, 3, 3),
+            crate::retry::RetryDecision::Fatal(_)
+        ));
+        assert!(resolver.current_bearer().is_none());
     }
 }

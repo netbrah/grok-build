@@ -1061,6 +1061,15 @@ impl SessionActor {
         &self,
         captured: &xai_chat_state::RequestTransportBinding,
     ) -> Option<xai_grok_login::AuthProviderRef> {
+        // Plan credentials never participate in API key refresh or 401 recovery.
+        if captured
+            .credentials
+            .route
+            .as_ref()
+            .is_some_and(|r| r.provider.is_leased())
+        {
+            return None;
+        }
         if let Some(scope) = captured
             .credentials
             .route
@@ -1416,6 +1425,15 @@ impl SessionActor {
         let gate = self.auth_gate(&cfg.model, &cfg.base_url);
         let session_allowed = route.provider.allows_session(&cfg.base_url);
         let use_bearer_resolver = gate.active() && session_allowed;
+        let plan_resolver = if route.provider.is_leased() {
+            route.helper_scope.as_ref().and_then(|scope| {
+                crate::agent::config::resolve_model_auth_facts_and_provider(&scope.model_key)
+                    .1?
+                    .plan_resolver(&route, &cfg.model, &cfg.base_url)
+            })
+        } else {
+            None
+        };
         // Session path: only seed a wire-valid AT
         // Hard-expired keys must not land in default headers when the resolver has nothing to stamp
         let api_key = if use_bearer_resolver {
@@ -1531,8 +1549,7 @@ impl SessionActor {
             // Attribute sampler 401s against the bearer sent on the wire.
             // `None` for sessions spawned without an `AuthManager` (BYOK direct, certain test fixtures)
             attribution_callback: self.attribution_callback.clone(),
-            // Per-request bearer override is only valid for session-token auth.
-            // Explicit API-key/env-key models must keep their configured bearer and must not be overwritten by the interactive session token
+            // Plans and interactive sessions have separate credential authorities.
             bearer_resolver: if use_bearer_resolver {
                 self.auth_manager.as_ref().map(|am| {
                     if let Some(turn) = &pinned {
@@ -1545,7 +1562,7 @@ impl SessionActor {
                     }
                 })
             } else {
-                None
+                plan_resolver
             },
             supports_backend_search: self.supports_backend_search.get(),
             compactions_remaining: self.compactions_remaining.get(),

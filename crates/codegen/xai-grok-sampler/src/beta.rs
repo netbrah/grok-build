@@ -143,17 +143,43 @@ impl RouteBetas {
     }
 
     pub fn new(config: &SamplerConfig, provider: &ProviderConfig) -> Self {
+        let headers = crate::client::configured_headers(config, provider).unwrap_or_default();
+        Self::from_headers(config, provider, &headers)
+    }
+
+    pub(crate) fn from_headers(
+        config: &SamplerConfig,
+        provider: &ProviderConfig,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Self {
         let origin = reqwest::Url::parse(&config.base_url)
             .map(|url| url.origin().ascii_serialization())
             .unwrap_or_default();
-        // Session and helper refreshes keep the same scope. A different
-        // static key must not inherit the previous credential's rejections.
-        let static_key = if provider.auth_method == AuthMethod::ApiKey {
-            config
-                .api_key
-                .as_deref()
-                .filter(|key| !key.is_empty())
-                .map(|key| blake3::hash(key.as_bytes()))
+        // Bind the nonce to the single effective credential, including its header name.
+        let static_key = if matches!(
+            provider.auth_method,
+            AuthMethod::ApiKey | AuthMethod::Anonymous
+        ) && config.bearer_resolver.is_none()
+        {
+            ["authorization", "x-api-key", "x-goog-api-key"]
+                .into_iter()
+                .find_map(|name| {
+                    let value = headers.get(name)?.as_bytes();
+                    if value
+                        .strip_prefix(b"Bearer ")
+                        .unwrap_or(value)
+                        .trim_ascii()
+                        .is_empty()
+                    {
+                        return None;
+                    }
+                    Some(
+                        blake3::Hasher::new()
+                            .update(name.as_bytes())
+                            .update(value)
+                            .finalize(),
+                    )
+                })
         } else {
             None
         };

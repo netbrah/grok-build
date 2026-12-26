@@ -399,7 +399,12 @@ fn beta_reprojection_uses_ordinary_search_without_promoting_hidden_tools() {
             .as_bytes(),
     );
     assert!(matches!(
-        client.validate_messages("wire-test", true, &cached),
+        client.validate_messages(
+            "wire-test",
+            true,
+            &cached,
+            &client.message_betas("wire-test")
+        ),
         Err(SamplingError::RequestValidation(
             RequestValidationError::DemotedBetaRequired { .. }
         ))
@@ -465,7 +470,12 @@ fn context_management_is_typed_opt_in_and_demotes_with_the_sent_beta() {
             .is_none()
     );
     assert!(matches!(
-        no_beta.validate_messages("wire-test", true, &cached),
+        no_beta.validate_messages(
+            "wire-test",
+            true,
+            &cached,
+            &no_beta.message_betas("wire-test")
+        ),
         Err(SamplingError::RequestValidation(
             RequestValidationError::WirePolicyMismatch {
                 field: "context_management"
@@ -481,12 +491,22 @@ fn context_management_is_typed_opt_in_and_demotes_with_the_sent_beta() {
     let encoded = validate_and_encode_messages_request(&typed).unwrap();
     assert!(
         client
-            .validate_messages("wire-test", false, &encoded)
+            .validate_messages(
+                "wire-test",
+                false,
+                &encoded,
+                &client.message_betas("wire-test")
+            )
             .is_ok()
     );
     assert!(
         no_beta
-            .validate_messages("wire-test", false, &encoded)
+            .validate_messages(
+                "wire-test",
+                false,
+                &encoded,
+                &no_beta.message_betas("wire-test")
+            )
             .is_err()
     );
 
@@ -501,7 +521,12 @@ fn context_management_is_typed_opt_in_and_demotes_with_the_sent_beta() {
             .as_bytes(),
     );
     assert!(matches!(
-        client.validate_messages("wire-test", true, &cached),
+        client.validate_messages(
+            "wire-test",
+            true,
+            &cached,
+            &client.message_betas("wire-test")
+        ),
         Err(SamplingError::RequestValidation(
             RequestValidationError::DemotedBetaRequired {
                 beta: AnthropicBeta::ContextManagement
@@ -641,9 +666,25 @@ async fn deferred_beta_rejection_rebuilds_once_and_sticks_on_unary_and_cached_st
         let wire = &mut Arc::make_mut(cfg.route.as_mut().unwrap()).wire_capabilities;
         wire.anthropic_betas = vec![AnthropicBeta::ClaudeCode, beta];
         wire.tool_search = ToolSearchMode::Client;
+        cfg.api_key = Some("fixture".into());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut req = request();
         req.tool_search = ToolSearchMode::Client;
+        req.reasoning_effort = Some(ReasoningEffort::Medium);
+        let mut thinking = xai_grok_sampling_types::synthesized_reasoning_item("a prior thought");
+        thinking.encrypted_content = Some("first-beta-signature".into());
+        req.items.extend([
+            ConversationItem::Reasoning(thinking.into()),
+            ConversationItem::assistant_with_model("previous response", "wire-test"),
+            ConversationItem::user("new turn"),
+        ]);
+        let original_binding = cfg.replay_affinity(&req);
+        xai_grok_sampling_types::HistoryProjector::stamp(
+            &mut req.items,
+            &original_binding,
+            0,
+            &Default::default(),
+        );
         req.tools = ["ready", "hidden"].into_iter().map(|name| ToolSpec {
             name: name.into(),
             description: Some(format!("live {name}")),
@@ -667,7 +708,10 @@ async fn deferred_beta_rejection_rebuilds_once_and_sticks_on_unary_and_cached_st
         assert!(rebuilt.conversation_stream_messages(req).await.is_err());
         let calls = received.lock().unwrap();
         assert_eq!(calls.len(), 3, "one rebuild and one subsequent request");
+        assert_eq!(calls[1].1["messages"], calls[2].1["messages"]);
         for (i, (headers, body)) in calls.iter().enumerate() {
+            assert_eq!(headers["anthropic-version"], "2023-06-01");
+            assert_eq!(body.to_string().contains("first-beta-signature"), i == 0);
             let sent = headers.get("anthropic-beta").unwrap().to_str().unwrap();
             assert!(sent.contains("claude-code-20250219"));
             assert_eq!(sent.contains("mid-conversation-tool-changes"), i == 0);
@@ -681,6 +725,50 @@ async fn deferred_beta_rejection_rebuilds_once_and_sticks_on_unary_and_cached_st
             if i > 0 {
                 assert!(body["messages"].to_string().contains("live ready"));
             }
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn messages_filters_ineligible_tool_beta_from_affinity_body_and_headers() {
+    use xai_grok_sampling_types::{ToolExposure, ToolSearchMode, ToolSpec};
+    for anonymous in [false, true] {
+        let (mut cfg, received, server) = rejecting_endpoint().await;
+        let beta = AnthropicBeta::MidConversationToolChanges;
+        let route = Arc::make_mut(cfg.route.as_mut().unwrap());
+        route.wire_capabilities.anthropic_betas = vec![beta];
+        if anonymous {
+            route.provider.auth_method = AuthMethod::Anonymous;
+            route.wire_capabilities.tool_search = ToolSearchMode::Client;
+        }
+        cfg.extra_headers
+            .insert("anthropic-version".into(), "custom".into());
+        let mut req = request();
+        req.tool_search = ToolSearchMode::Client;
+        req.tools.push(ToolSpec {
+            name: "hidden".into(),
+            description: None,
+            parameters: json!({"type":"object"}),
+            exposure: ToolExposure::Deferred,
+            namespace: None,
+        });
+        assert!(cfg.replay_affinity(&req).replay_affecting_betas.is_empty());
+        let client = SamplingClient::new(cfg).unwrap();
+        assert!(
+            client
+                .replay_affinity(&req)
+                .replay_affecting_betas
+                .is_empty()
+        );
+        assert!(client.conversation_messages(req.clone()).await.is_err());
+        assert!(client.conversation_stream_messages(req).await.is_err());
+        let calls = received.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (headers, body) in calls.iter() {
+            assert_eq!(headers["anthropic-version"], "custom");
+            assert!(!headers.contains_key("anthropic-beta"));
+            assert!(!body.to_string().contains("defer_loading"));
         }
         server.abort();
     }

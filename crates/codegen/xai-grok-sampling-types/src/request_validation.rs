@@ -273,9 +273,20 @@ pub(crate) fn bounded_json_len<T: serde::Serialize>(
 pub struct EncodedMessagesRequest {
     bytes: Vec<u8>,
     facts: validate::WireFacts,
+    replay_affinity: Option<Box<crate::ReplayAffinity>>,
 }
 
 impl EncodedMessagesRequest {
+    /// Bind a conversation carrier to the history projection that produced it.
+    pub fn with_replay_affinity(mut self, binding: crate::ReplayAffinity) -> Self {
+        self.replay_affinity = Some(Box::new(binding));
+        self
+    }
+
+    pub fn replay_affinity(&self) -> Option<&crate::ReplayAffinity> {
+        self.replay_affinity.as_deref()
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -465,6 +476,7 @@ pub(crate) fn encode_caps(request: &MessagesRequest) -> Result<EncodedMessagesRe
     Ok(EncodedMessagesRequest {
         bytes,
         facts: request.into(),
+        replay_affinity: None,
     })
 }
 
