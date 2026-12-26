@@ -2330,6 +2330,9 @@ mod tests {
                 E::SubagentStart => HookEventNameWire::SubagentStart,
                 E::SubagentStop => HookEventNameWire::SubagentStop,
                 E::SubagentEnd => HookEventNameWire::SubagentEnd,
+                E::TaskCreated => HookEventNameWire::TaskCreated,
+                E::TeammateIdle => HookEventNameWire::TeammateIdle,
+                E::TaskCompleted => HookEventNameWire::TaskCompleted,
                 E::PreCompact => HookEventNameWire::PreCompact,
                 E::PostCompact => HookEventNameWire::PostCompact,
             }
@@ -2349,6 +2352,9 @@ mod tests {
             E::SubagentStart,
             E::SubagentStop,
             E::SubagentEnd,
+            E::TaskCreated,
+            E::TeammateIdle,
+            E::TaskCompleted,
             E::PreCompact,
             E::PostCompact,
         ] {

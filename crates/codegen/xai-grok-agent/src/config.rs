@@ -268,6 +268,7 @@ fn grok_build_core_toolset_with(
         task_output_tool_config(),
         wait_tasks_tool_config(),
         task_tool_config(),
+        (&grok_build::WaitForTool).into(),
         (&grok_build::SchedulerCreateTool).into(),
         (&grok_build::SchedulerDeleteTool).into(),
         (&grok_build::SchedulerListTool).into(),
@@ -322,6 +323,7 @@ pub fn grok_build_hashline_toolset(
         task_output_tool_config(),
         wait_tasks_tool_config(),
         task_tool_config(),
+        (&grok_build::WaitForTool).into(),
         (&grok_build::WebSearchTool).into(),
         (&grok_build::SchedulerCreateTool).into(),
         (&grok_build::SchedulerDeleteTool).into(),
@@ -398,6 +400,7 @@ fn grok_build_plan_toolset() -> ToolServerConfig {
             (&grok_build::TodoWriteTool).into(),
             task_output_tool_config(),
             task_tool_config(),
+            (&grok_build::WaitForTool).into(),
             (&grok_build::SchedulerCreateTool).into(),
             (&grok_build::SchedulerDeleteTool).into(),
             (&grok_build::SchedulerListTool).into(),
@@ -426,6 +429,7 @@ fn orchestrator_toolset() -> ToolServerConfig {
             (&grok_build::GrepTool).into(),
             // Subagent orchestration
             task_tool_config(),
+            (&grok_build::WaitForTool).into(),
             task_output_tool_config(),
             wait_tasks_tool_config(),
             kill_task_tool_config(),
@@ -506,6 +510,7 @@ fn grok_build_ask_user_toolset() -> ToolServerConfig {
             task_output_tool_config(),
             wait_tasks_tool_config(),
             task_tool_config(),
+            (&grok_build::WaitForTool).into(),
             (&grok_build::SchedulerCreateTool).into(),
             (&grok_build::SchedulerDeleteTool).into(),
             (&grok_build::SchedulerListTool).into(),
@@ -1435,6 +1440,14 @@ impl AgentDefinition {
             && self.source_path.is_none()
             && self.scope == AgentScope::BuiltIn
     }
+    /// Provenance only. The worker must separately verify its final tool inventory.
+    pub fn is_builtin_reader(&self, role: &str) -> bool {
+        matches!(
+            (role, self.builtin_name),
+            ("explore", Some(BuiltinAgentName::Explore)) | ("plan", Some(BuiltinAgentName::Plan))
+        )
+    }
+
     pub fn include_browser_verification(&self) -> bool {
         matches!(
             self.builtin_name,

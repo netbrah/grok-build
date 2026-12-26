@@ -1,9 +1,13 @@
 //! A transcript owns the accepted bytes of one cut. Logical file names are
 //! projections for existing clients, never additional journal authorities.
 mod cas;
+pub(crate) mod child;
+#[cfg(test)]
+mod child_tests;
 mod compaction;
 mod compat_v1;
 mod lease;
+mod lineage;
 mod recovery;
 mod segment;
 mod store;
@@ -146,9 +150,19 @@ fn install(files: &mut Files, kind: FactKind, bytes: Vec<u8>) {
     }
 }
 
-fn project(root: &Path, journal: &chain::Journal<'_>) -> io::Result<(Files, Outputs)> {
+struct View {
+    files: Files,
+    outputs: Outputs,
+    inherited: Option<Vec<u8>>,
+}
+
+fn project(root: &Path, journal: &chain::Journal<'_>, depth: usize) -> io::Result<View> {
     let mut files = Files::new();
     let mut outputs = Outputs::new();
+    let inherited = lineage::inherited(root, journal, depth)?;
+    if let Some(prefix) = &inherited {
+        files.insert(CHAT_HISTORY_FILE.to_owned(), prefix.clone());
+    }
     for frame in &journal.frames {
         if let Some(Operation::V1 {
             facts,
@@ -169,10 +183,13 @@ fn project(root: &Path, journal: &chain::Journal<'_>) -> io::Result<(Files, Outp
                 }
                 outputs.insert(operation_id.clone(), fact.payload.clone());
             }
-            let changes = facts
+            let mut changes = facts
                 .iter()
                 .map(|fact| Ok((fact.kind, cas::resolve(root, &fact.payload)?)))
                 .collect::<io::Result<Vec<_>>>()?;
+            if let Some(base) = &inherited {
+                lineage::restore(base, &mut changes)?;
+            }
             if let xai_grok_session_kernel::frame::JournalEntryKind::CompactionCommitted(
                 checkpoint,
             ) = frame.entry()
@@ -184,7 +201,11 @@ fn project(root: &Path, journal: &chain::Journal<'_>) -> io::Result<(Files, Outp
             }
         }
     }
-    Ok((files, outputs))
+    Ok(View {
+        files,
+        outputs,
+        inherited,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +286,12 @@ impl SessionTranscriptReader {
         let summary = if let Some(fact) = metadata {
             serde_json::from_slice(&cas::resolve(dir, &fact.payload)?).map_err(invalid)?
         } else {
+            if disk.frames.iter().any(|frame| {
+                matches!(frame.operation(),
+                Some(Operation::V1 { operation_id, .. }) if operation_id == child::CONTRACT)
+            }) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
             let source = compat_v1::source(dir).ok_or(io::ErrorKind::NotFound)?;
             compat_v1::summary(&source)?
         };
@@ -282,8 +309,13 @@ impl SessionTranscriptReader {
         let root = dir.to_owned();
         let disk = recovery::scan(dir)?;
         let journal = chain::fold(&disk.frames).map_err(invalid)?;
-        let (mut files, outputs) = project(dir, &journal)?;
+        let View {
+            mut files, outputs, ..
+        } = project(dir, &journal, 0)?;
         if !files.contains_key(SUMMARY_FILE) {
+            if journal.operations.contains_key(child::CONTRACT) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
             let source = compat_v1::source(dir).ok_or(io::ErrorKind::NotFound)?;
             let files = compat_v1::read(&source)?;
             return Ok(Self {

@@ -87,7 +87,7 @@ pub enum SubagentCancelOutcomeDto {
     /// The id is unknown (never existed, or evicted), so no finish event is coming.
     NotFound,
     /// Unknown future `kind` (`#[serde(other)]`): lets an old client still parse and fall back to the legacy bool.
-    /// `From` never produces this variant.
+    /// Also used when the coordinator cannot confirm the outcome.
     #[serde(other)]
     Unknown,
 }
@@ -104,6 +104,7 @@ impl From<SubagentCancelOutcome> for SubagentCancelOutcomeDto {
     fn from(outcome: SubagentCancelOutcome) -> Self {
         match outcome {
             SubagentCancelOutcome::Cancelled => Self::Cancelled,
+            SubagentCancelOutcome::Abandoned => Self::Unknown,
             SubagentCancelOutcome::AlreadyFinished { status } => Self::AlreadyFinished { status },
             SubagentCancelOutcome::NotFound => Self::NotFound,
         }

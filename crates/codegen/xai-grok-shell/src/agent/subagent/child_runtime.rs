@@ -12,6 +12,7 @@ use crate::session::{SessionCommand, SessionThread};
 
 /// Shell runtime handle retained while a child is active.
 pub(crate) struct NativeShellChildRuntime {
+    pub(super) lifecycle: Option<super::lifecycle::WorkerLifecycle>,
     pub(crate) child_cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     pub(crate) message_delivery: crate::session::message_delivery::MessageDeliveryHandle,
     pub(crate) active_message_target_session_id: String,
@@ -27,6 +28,16 @@ pub(crate) struct NativeShellChildRuntime {
     pub(crate) force_queue_envelope: bool,
     pub(crate) active_message_parent_session_id: String,
     pub(crate) active_message_parent_prompt_index: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+pub(super) fn interrupt_turn(child_cmd_tx: &mpsc::UnboundedSender<SessionCommand>) -> bool {
+    child_cmd_tx
+        .send(SessionCommand::Cancel(crate::session::CancelOptions {
+            cancel_subagents: false,
+            kill_background_tasks: false,
+            ..Default::default()
+        }))
+        .is_ok()
 }
 
 impl ChildControl for NativeShellChildRuntime {
@@ -85,10 +96,17 @@ impl ChildControl for NativeShellChildRuntime {
             self.active_message_parent_session_id.clone(),
             std::sync::Arc::new(tokio::sync::Mutex::new(parent_prompt_index)),
         );
+        let lifecycle = self.lifecycle.clone();
         Box::pin(async move {
-            message_delivery
+            let admission = message_delivery
                 .send(envelope, receipt_sink, parent_telemetry_ctx)
-                .await
+                .await;
+            if matches!(admission, ActiveMessageAdmission::Admitted)
+                && let Some(worker) = lifecycle
+            {
+                worker.work();
+            }
+            admission
         })
     }
 
@@ -97,13 +115,7 @@ impl ChildControl for NativeShellChildRuntime {
     }
 
     fn interrupt(&self) -> bool {
-        self.child_cmd_tx
-            .send(SessionCommand::Cancel(crate::session::CancelOptions {
-                cancel_subagents: false,
-                kill_background_tasks: false,
-                ..Default::default()
-            }))
-            .is_ok()
+        interrupt_turn(&self.child_cmd_tx)
     }
 
     fn accepts_native_message(&self, message: &AgentMailboxMessage) -> bool {
@@ -117,11 +129,16 @@ impl ChildControl for NativeShellChildRuntime {
         if !self.accepts_native_message(message) {
             return false;
         }
-        self.child_cmd_tx
+        let sent = self
+            .child_cmd_tx
             .send(SessionCommand::AgentMessage {
                 message: message.clone(),
             })
-            .is_ok()
+            .is_ok();
+        if sent && let Some(worker) = &self.lifecycle {
+            worker.work();
+        }
+        sent
     }
 
     fn deliver_followup(&self, message: &AgentMailboxMessage) -> bool {

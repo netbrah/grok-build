@@ -86,6 +86,7 @@ impl ChildRunner for SnapshotProbeRunner {
                     definition_background: false,
                     control: SnapshotProbeControl {
                         runtime: ShellChildRuntime::Native(NativeShellChildRuntime {
+                            lifecycle: None,
                             message_delivery:
                                 crate::session::message_delivery::MessageDeliveryHandle::new(
                                     child_cmd_tx.clone(),

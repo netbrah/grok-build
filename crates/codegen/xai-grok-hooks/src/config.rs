@@ -1433,11 +1433,14 @@ mod tests {
         }"#;
         let (specs, errors) = parse_hook_file(json, Path::new("/tmp/settings.json"));
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
-        assert_eq!(specs.len(), 2);
-        let has_pre = specs.iter().any(|s| s.event == HookEventName::PreToolUse);
-        let has_post = specs.iter().any(|s| s.event == HookEventName::PostToolUse);
-        assert!(has_pre, "expected PreToolUse hook");
-        assert!(has_post, "expected PostToolUse hook");
+        assert_eq!(specs.len(), 3);
+        for event in [
+            HookEventName::PreToolUse,
+            HookEventName::TaskCreated,
+            HookEventName::PostToolUse,
+        ] {
+            assert!(specs.iter().any(|s| s.event == event), "missing {event}");
+        }
     }
 
     #[test]

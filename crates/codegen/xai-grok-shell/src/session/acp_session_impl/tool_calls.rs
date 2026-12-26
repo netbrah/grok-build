@@ -74,6 +74,7 @@ fn is_interruptible_wait_tool(tool_name: &str, args: &serde_json::Value) -> bool
         | "get_command_or_subagent_output"
         | "get_task_or_subagent_output"
         | "get_terminal_command_output" => xai_tool_types::task_output_waits_from_json(args),
+        "wait_for" => args.get("action").and_then(serde_json::Value::as_str) == Some("wait"),
         "wait_tasks" | "wait_commands_or_subagents" | "wait_tasks_or_subagents" => true,
         // `wait_agent` defaults to a 30s blocking wait; only explicit `timeout_ms: 0` is a poll.
         "wait_agent" => args
@@ -763,6 +764,20 @@ impl SessionActor {
             self.mark_parallel_tool_calls(approved.iter().map(|call| call.call_id.as_str()));
         }
         let store = self.spill_store();
+        let spawn_batch = crate::agent::subagent::wait_for::SpawnBatch::begin(
+            self.tool_context.subagent_event_tx.clone().or_else(|| {
+                self.tool_context
+                    .subagent_coordinator_sender
+                    .as_ref()
+                    .map(|sender| sender.event_sender().0)
+            }),
+            session_id.as_ref(),
+            approved
+                .iter()
+                .filter(|call| call.authored_arguments().get("group").is_some())
+                .map(|call| call.call_id.clone())
+                .collect(),
+        );
         let dispatch_futures: Vec<_> = approved
             .iter()
             .enumerate()
@@ -787,24 +802,7 @@ impl SessionActor {
                 let display_cwd = display_cwd.clone();
                 let interruptible =
                     is_interruptible_wait_tool(&prepared.tool_name, prepared.authored_arguments());
-                let prepared = {
-                    let mut dispatch_prepared = prepared.clone();
-                    if interruptible
-                        && let InterruptedWaitFilter::Rewritten { kept, requested } =
-                            apply_interrupted_wait_filter(
-                                &blocking_wait_depth,
-                                &mut dispatch_prepared.parsed_args,
-                            )
-                    {
-                        tracing::info!(
-                            tool = %dispatch_prepared.tool_name,
-                            kept = kept.len(),
-                            requested,
-                            "strip post-interrupt side-work from wait_all"
-                        );
-                    }
-                    Arc::new(dispatch_prepared)
-                };
+                let prepared = Arc::new(prepared.clone());
                 let authored_tool_kind = inventory.tool_kind(&prepared.tool_name);
                 let authored_path_param_names = authored_tool_kind
                     .map(|kind| {
@@ -1050,6 +1048,7 @@ impl SessionActor {
         let drainer = tokio::spawn(
             worker.scope(
                 async move {
+                    let _spawn_batch = spawn_batch;
                     while let Some(item) = dispatch_stream.next().await {
                         if dispatch_tx.send(item).is_err() {
                             break;
@@ -1655,6 +1654,21 @@ impl SessionActor {
                 }
             }
         };
+        // Any filtering must precede parsing, hooks and approval. A post-approval
+        // change to the wait set no longer matches the authorized arguments.
+        let mut raw_arguments = call.function.arguments.clone();
+        if is_interruptible_wait_tool(&call.function.name, &raw_input)
+            && let InterruptedWaitFilter::Rewritten { kept, requested } =
+                apply_interrupted_wait_filter(&self.tool_context.blocking_wait_depth, &mut raw_input)
+        {
+            raw_arguments = raw_input.to_string();
+            tracing::info!(
+                tool = %call.function.name,
+                kept = kept.len(),
+                requested,
+                "strip post-interrupt side-work from wait_all"
+            );
+        }
         let bridge = self.tool_bridge_handle();
         let parsed = match wrapper_parse {
             Some(Err(_)) if concatenated_json_count >= 2 => {
@@ -1705,7 +1719,6 @@ impl SessionActor {
         let resolved_tool_name = dispatch_target_name
             .clone()
             .unwrap_or_else(|| call.function.name.clone());
-        let mut raw_arguments = call.function.arguments.clone();
         let mut rewriting_hook: Option<String> = None;
         let mut hook_ask: Option<HookAsk> = None;
         let mut hook_additional_context = Vec::new();
@@ -2633,6 +2646,12 @@ impl SessionActor {
                 };
                 (label, acp::ToolKind::Other, vec![], vec![])
             }
+            ToolInput::WaitFor(input) => (
+                format!("{:?} worker {}", input.action, input.target),
+                acp::ToolKind::Other,
+                vec![],
+                vec![],
+            ),
             ToolInput::WaitTasks(wait) => (
                 format!(
                     "Wait tasks: {} ids, mode={}",
@@ -3919,6 +3938,8 @@ mod plan_mode_edit_gate_tests {
                     description: "d".into(),
                     subagent_type: "general-purpose".into(),
                     subagent_type_specified: false,
+                    group: None,
+                    time_limit_ms: None,
                     run_in_background: false,
                     capability_mode: None,
                     isolation: None,
@@ -4079,6 +4100,19 @@ mod wait_interrupt_tests {
         );
         assert!(!should_flush_held_queue_before_wait(false, true, false));
     }
+    #[test]
+    fn worker_wait_is_interruptible_but_other_controls_are_immediate() {
+        for action in ["wait", "status", "kill", "interrupt"] {
+            assert_eq!(
+                is_interruptible_wait_tool(
+                    "wait_for",
+                    &serde_json::json!({"target": "worker", "action": action})
+                ),
+                action == "wait"
+            );
+        }
+    }
+
     #[test]
     fn interruptible_wait_tool_only_when_timeout_positive() {
         assert!(is_interruptible_wait_tool(

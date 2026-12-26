@@ -109,6 +109,7 @@ impl acp::Client for SubagentFinishedRecorder {
 #[derive(Clone, Default)]
 pub struct RecordingClient {
     records: std::rc::Rc<std::cell::RefCell<RecordedStream>>,
+    worker_hooks_changed: std::rc::Rc<tokio::sync::Notify>,
     subagents: SubagentFinishedRecorder,
 }
 
@@ -116,6 +117,7 @@ pub struct RecordingClient {
 struct RecordedStream {
     agent_text: String,
     updates: Vec<serde_json::Value>,
+    worker_hooks: Vec<serde_json::Value>,
 }
 
 #[allow(dead_code)]
@@ -128,6 +130,23 @@ impl RecordingClient {
     /// Raw JSON of every recorded `session_notification` update, in arrival order.
     pub fn recorded_updates(&self) -> Vec<serde_json::Value> {
         self.records.borrow().updates.clone()
+    }
+
+    /// Worker observers travel on the extension channel, independently of prompt responses.
+    pub async fn wait_for_worker_hooks(&self, count: usize) -> Vec<serde_json::Value> {
+        tokio::time::timeout(RPC_TIMEOUT, async {
+            while self.records.borrow().worker_hooks.len() < count {
+                self.worker_hooks_changed.notified().await;
+            }
+            self.records.borrow().worker_hooks.clone()
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "expected {count} worker hooks, saw {:?}",
+                self.records.borrow().worker_hooks
+            )
+        })
     }
 
     /// Waits until at least one `subagent_finished` ext notification arrives and returns
@@ -171,6 +190,16 @@ impl acp::Client for RecordingClient {
     }
 
     async fn ext_notification(&self, args: acp::ExtNotification) -> acp::Result<()> {
+        if args.method.as_ref() == "x.ai/hooks/event"
+            && let Ok(event) = serde_json::from_str::<serde_json::Value>(args.params.get())
+            && matches!(
+                event["hookEventName"].as_str(),
+                Some("task_created" | "teammate_idle" | "task_completed")
+            )
+        {
+            self.records.borrow_mut().worker_hooks.push(event);
+            self.worker_hooks_changed.notify_one();
+        }
         acp::Client::ext_notification(&self.subagents, args).await
     }
 }
@@ -435,8 +464,14 @@ impl Drop for RestoreProcessGlobals {
 }
 
 fn set_test_env(grok_home: &std::path::Path, server_url: &str) {
+    let xdg_config = grok_home.join(".config");
+    std::fs::create_dir_all(&xdg_config).expect("private XDG config home");
     // SAFETY: the only live threads are the mock's HTTP workers, which never read env.
     unsafe {
+        // Isolate HOME and XDG_CONFIG_HOME alongside GROK_HOME so offline ACP tests never
+        // load ambient user hooks or ~/.claude.json MCP servers during a turn.
+        std::env::set_var("HOME", grok_home);
+        std::env::set_var("XDG_CONFIG_HOME", &xdg_config);
         std::env::set_var("GROK_HOME", grok_home);
         std::env::set_var("GROK_CLI_CHAT_PROXY_BASE_URL", server_url);
         std::env::set_var("GROK_XAI_API_BASE_URL", server_url);

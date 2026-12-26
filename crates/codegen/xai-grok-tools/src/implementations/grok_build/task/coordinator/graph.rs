@@ -99,6 +99,12 @@ impl SpawnGraph {
         })
     }
 
+    pub(super) fn depth(&self, child_id: &str) -> usize {
+        self.nodes
+            .get(child_id)
+            .map_or(0, |node| node.spawner_chain.len())
+    }
+
     pub(super) fn is_ancestor(&self, child_id: &str, ancestor_id: &str) -> bool {
         self.nodes
             .get(child_id)

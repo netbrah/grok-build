@@ -53,7 +53,13 @@ rl.on("line", (line) => {
       waitingForActiveMsg = true;
       return;
     }
-    setTimeout(() => emit({ type: "run.idle", final_text: lastText }), 20);
+    setTimeout(() => {
+      emit({ type: "run.idle", final_text: lastText });
+      if (msg.prompt === "DUPLICATE_IDLE") {
+        emit({ type: "run.progress", turns, tool_calls: toolCalls, tokens_used: 120 });
+        emit({ type: "run.idle", final_text: lastText });
+      }
+    }, 20);
   } else if (msg.type === "run.message") {
     if (waitingForActiveMsg) {
       waitingForActiveMsg = false;

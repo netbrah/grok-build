@@ -471,7 +471,11 @@ impl SessionActor {
             return (full_message, None);
         }
 
-        let destination = get_prompt_file_path(&self.session_info, prompt_index);
+        let destination = if self.startup_hints.stateless_child {
+            Err(std::io::Error::other("stateless worker has no prompt directory"))
+        } else {
+            get_prompt_file_path(&self.session_info, prompt_index)
+        };
         let file_path = destination.as_ref().cloned().unwrap_or_default();
         let info = self.resolve_read_tool_info().await;
 
@@ -496,6 +500,10 @@ impl SessionActor {
         // The join-failure fallback must also carry no dangling file reference
         // The file may not have been written if the task never ran to completion
         let join_fallback = strip_offload_notice(&bounded.message, &bounded.notice);
+
+        if self.startup_hints.stateless_child {
+            return (join_fallback, None);
+        }
 
         // 0600 via the secure-file helper; on a blocking thread so the large write doesn't stall the executor
         let offload_span = region!("turn.prompt_offload_write", Parent::Inherit);

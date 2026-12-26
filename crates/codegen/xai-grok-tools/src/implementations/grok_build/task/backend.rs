@@ -17,11 +17,12 @@ use super::types::{
     AgentListRequest, AgentMailboxIdentity, HandedOffForegroundSubagent, ListAgentsOutput,
     NativeAgentOperation, NativeAgentRequest, SpawnedSubagentRef, SubagentActiveMessageRequest,
     SubagentCancelOutcome, SubagentCancelRequest, SubagentCancelTarget, SubagentDescribeOutcome,
-    SubagentDescribeRequest, SubagentEvent, SubagentEventSender, SubagentHandOffForegroundRequest,
-    SubagentInspectRequest, SubagentInspection, SubagentListRunningRequest, SubagentQueryRequest,
-    SubagentRegistryCounts, SubagentRegistryCountsRequest, SubagentRequest, SubagentResult,
-    SubagentSnapshot, SubagentSpawnRequest, SubagentSpawnedRefsRequest,
-    SubagentValidateTypeOutcome, SubagentValidateTypeRequest,
+    SubagentDescribeRequest, SubagentDrainOutcome, SubagentEvent, SubagentEventSender,
+    SubagentHandOffForegroundRequest, SubagentInspectRequest, SubagentInspection,
+    SubagentListRunningRequest, SubagentQueryRequest, SubagentRegistryCounts,
+    SubagentRegistryCountsRequest, SubagentRequest, SubagentResult, SubagentSnapshot,
+    SubagentSpawnRequest, SubagentSpawnedRefsRequest, SubagentValidateTypeOutcome,
+    SubagentValidateTypeRequest, WorkerControlOutcome,
 };
 use crate::register_resource;
 use xai_tool_runtime::ToolError;
@@ -48,6 +49,11 @@ pub trait SubagentBackend: Send + Sync + 'static {
         block: bool,
         timeout_ms: Option<u64>,
     ) -> Option<SubagentSnapshot>;
+
+    /// Only a session-bound backend can authorize worker controls.
+    async fn wait_for(&self, _input: xai_tool_types::WaitForToolInput) -> WorkerControlOutcome {
+        WorkerControlOutcome::Unsupported
+    }
 
     /// Admit one bounded message to an owned active descendant.
     ///
@@ -372,13 +378,12 @@ impl ChannelBackend {
     }
 
     /// Delete-path teardown: cancel `parent_session_id`'s children and wait, up to `budget`, for the coordinator to drain
-    /// them. Owns the event shape and the wait policy so the host does not rebuild them. Best-effort: on a closed channel
-    /// or an elapsed budget it logs and returns (the coordinator keeps admission closed until its own backstop deadline).
+    /// them. Only a confirmed drain allows the caller to release session resources.
     pub async fn teardown_session_and_drain(
         &self,
         parent_session_id: &str,
         budget: std::time::Duration,
-    ) {
+    ) -> SubagentDrainOutcome {
         let (respond_to, response_rx) = oneshot::channel();
         if self
             .tx
@@ -388,16 +393,12 @@ impl ChannelBackend {
             })
             .is_err()
         {
-            return;
+            return SubagentDrainOutcome::Abandoned;
         }
-        // Err = budget elapsed with children still finishing; Ok = drained or
-        // the responder was dropped.
-        if tokio::time::timeout(budget, response_rx).await.is_err() {
-            tracing::warn!(
-                parent_session_id,
-                budget_ms = budget.as_millis() as u64,
-                "subagents still running after session-delete drain budget"
-            );
+        match tokio::time::timeout(budget, response_rx).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => SubagentDrainOutcome::Abandoned,
+            Err(_) => SubagentDrainOutcome::Pending,
         }
     }
 
@@ -517,6 +518,25 @@ impl Drop for CancelResultReceiverOnDrop {
 
 #[async_trait::async_trait]
 impl SubagentBackend for ChannelBackend {
+    async fn wait_for(&self, input: xai_tool_types::WaitForToolInput) -> WorkerControlOutcome {
+        let Some(parent_session_id) = self.parent_session_id() else {
+            return WorkerControlOutcome::NotFound;
+        };
+        let (respond_to, receiver) = oneshot::channel();
+        if self
+            .tx
+            .send(SubagentEvent::WaitFor {
+                parent_session_id,
+                input,
+                respond_to,
+            })
+            .is_err()
+        {
+            return WorkerControlOutcome::Abandoned;
+        }
+        receiver.await.unwrap_or(WorkerControlOutcome::Abandoned)
+    }
+
     async fn spawn(
         &self,
         mut request: SubagentRequest,

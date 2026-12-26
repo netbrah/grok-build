@@ -138,6 +138,48 @@ async fn client_hooks_fire_without_file_registry() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn task_completed_client_observer_deduplicates_receipt_replay() {
+    use xai_grok_hooks::event::{HookEventName, HookPayload, TaskIdentity};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (actor, mut gateway, _persistence) = test_actor().await;
+            install_client_hook(&actor, HookEventName::TaskCompleted, &["receipt-observer"]);
+            let mut delivered = std::collections::HashSet::new();
+            let payload = HookPayload::TaskCompleted {
+                task: TaskIdentity {
+                    parent_session_id: actor.session_id_string(),
+                    spawner_session_id: "direct".into(),
+                    subagent_id: "child".into(),
+                    attempt_id: "attempt".into(),
+                    tier: 2,
+                    subagent_type: "explore".into(),
+                    group: None,
+                },
+                delivery_id: "accepted-receipt".into(),
+                rank: 0,
+                outcome: "completed".into(),
+                usage: Default::default(),
+                output_ref: None,
+            };
+            let envelope = actor
+                .worker_observation(payload.clone(), &mut delivered)
+                .unwrap();
+            assert_eq!(envelope.hook_event_name, HookEventName::TaskCompleted);
+            assert!(actor.worker_observation(payload, &mut delivered).is_none());
+            let xai_acp_lib::AcpClientMessage::ExtNotification(args) = gateway.try_recv().unwrap()
+            else {
+                panic!("expected an observer notification");
+            };
+            let body: serde_json::Value = serde_json::from_str(args.request.params.get()).unwrap();
+            assert_eq!(body["hookEventName"], "task_completed");
+            assert_eq!(body["deliveryId"], "accepted-receipt");
+            assert_eq!(body["hookCallbackId"], "receipt-observer");
+            assert!(gateway.try_recv().is_err());
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn pre_tool_use_resolves_meta_dispatch_tool_name_end_to_end() {
     let local = tokio::task::LocalSet::new();
     local

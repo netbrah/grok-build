@@ -195,6 +195,7 @@ fn cursor_shell_can_background(
 const TASK_LIFECYCLE_TOOLS: &[&str] = &[
     "get_task_output",
     "wait_tasks",
+    "wait_for",
     "kill_task",
     "scheduler_create",
     "scheduler_delete",
@@ -1172,6 +1173,15 @@ impl AgentBuilder {
         }
         if let Some(mode) = definition.capability_mode {
             mode.filter_tool_config(&mut tool_config);
+        }
+        // An admitted worker cannot gain new capabilities from late default,
+        // profile or coordination injections during a rebuild.
+        if self.prompt_audience == PromptAudience::Subagent
+            && definition.permission_capabilities_ceiling.is_some()
+        {
+            tool_config.tools.retain(|tool| {
+                definition.tool_config.tools.iter().any(|allowed| allowed.id == tool.id)
+            });
         }
         // Native spawn delegates to Task and must follow its final visibility.
         let task_present = tool_config

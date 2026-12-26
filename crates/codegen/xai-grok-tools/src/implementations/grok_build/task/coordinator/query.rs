@@ -5,31 +5,14 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 
 use super::super::coordinator_state::{
-    BlockingWaiter, CompletedChild, ListRequest, OUTPUT_UNAVAILABLE_PLACEHOLDER, ProgressFuture,
-    ProgressTarget, RunningSeed, completed_inspection, completed_snapshot, pending_inspection,
-    pending_snapshot, queued_inspection, queued_snapshot, running_inspection, running_seed,
+    CompletedChild, ListRequest, OUTPUT_UNAVAILABLE_PLACEHOLDER, ProgressFuture, ProgressTarget,
+    RunningSeed, completed_inspection, completed_snapshot, pending_inspection, pending_snapshot,
+    queued_inspection, queued_snapshot, running_inspection, running_seed,
 };
 use super::super::types::{SubagentInspection, SubagentSnapshot};
 use super::{ChildControl, ChildRunner, SubagentCoordinator, SubagentProgress};
 
-const DEFAULT_QUERY_BLOCK_TIMEOUT_MS: u64 = 30_000;
-
 impl<R: ChildRunner> SubagentCoordinator<R> {
-    fn push_blocking_waiter(
-        &mut self,
-        id: String,
-        timeout_ms: Option<u64>,
-        respond_to: oneshot::Sender<Option<SubagentSnapshot>>,
-    ) {
-        self.waiters.entry(id).or_default().push(BlockingWaiter {
-            deadline: tokio::time::Instant::now()
-                + std::time::Duration::from_millis(
-                    timeout_ms.unwrap_or(DEFAULT_QUERY_BLOCK_TIMEOUT_MS),
-                ),
-            respond_to,
-        });
-    }
-
     pub(super) fn handle_query(
         &mut self,
         id: String,
@@ -38,52 +21,19 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         timeout_ms: Option<u64>,
         respond_to: oneshot::Sender<Option<SubagentSnapshot>>,
     ) {
-        if !self.is_reachable_from_session(&id, parent_session_id.as_deref()) {
-            let _ = respond_to.send(None);
-            return;
-        }
-        if let Some(child) = self.completed.get(&id) {
-            let snapshot = (!child.request.owner.is_workflow())
-                .then(|| self.completed_snapshot_for_query(child));
-            let _ = respond_to.send(snapshot);
-            return;
-        }
-        if let Some(child) = self.active.get(&id) {
-            if child.request.owner.is_workflow() {
-                let _ = respond_to.send(None);
-                return;
-            }
-            if block {
-                self.push_blocking_waiter(id, timeout_ms, respond_to);
-            } else {
-                self.queue_active_progress(&id, ProgressTarget::Query(respond_to));
-            }
-            return;
-        }
-        if let Some(child) = self.pending.get(&id) {
-            if child.request.owner.is_workflow() {
-                let _ = respond_to.send(None);
-                return;
-            }
-            if block {
-                self.push_blocking_waiter(id, timeout_ms, respond_to);
-            } else {
-                let _ = respond_to.send(Some(pending_snapshot(child)));
-            }
-            return;
-        }
-        if let Some(queued) = self.queued.iter().find(|queued| queued.request.id == id) {
-            if block {
-                self.push_blocking_waiter(id, timeout_ms, respond_to);
-            } else {
-                let _ = respond_to.send(Some(queued_snapshot(
-                    &queued.request,
-                    queued.queued_at.into_std(),
-                )));
-            }
-            return;
-        }
-        let _ = respond_to.send(None);
+        // The mixed wrapper has already translated polling and chosen a single
+        // deadline. Its remaining time can be shorter than the minimum request.
+        let timeout = block.then(|| {
+            timeout_ms
+                .unwrap_or(30_000)
+                .min(xai_tool_types::MAX_WAIT_BLOCK_MS_DEFAULT)
+        });
+        self.observe_worker(
+            &id,
+            parent_session_id.as_deref(),
+            timeout,
+            super::super::coordinator_state::WaitReply::Query(respond_to),
+        );
     }
 
     pub(super) fn handle_inspect(
@@ -114,6 +64,12 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         child.persisted_output_ref.as_deref().map(|reference| {
             self.runner
                 .load_persisted_output(reference)
+                .map(|text| {
+                    super::super::coordinator_state::cap_completion_output(
+                        &text,
+                        super::super::super::task_output::WORKER_RESPONSE_BYTES,
+                    )
+                })
                 .unwrap_or_else(|| Arc::from(OUTPUT_UNAVAILABLE_PLACEHOLDER))
         })
     }
@@ -187,9 +143,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
     pub(super) fn queue_active_progress(&mut self, id: &str, target: ProgressTarget) {
         let Some(child) = self.active.get(id) else {
             match target {
-                ProgressTarget::Query(tx) => {
-                    let _ = tx.send(self.ready_snapshot(id));
-                }
                 ProgressTarget::Inspect(tx) => {
                     let value = self
                         .completed
@@ -219,9 +172,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         let still_active = self.active.contains_key(&seed.subagent_id);
         if !still_active {
             match target {
-                ProgressTarget::Query(respond_to) => {
-                    let _ = respond_to.send(self.ready_snapshot(&seed.subagent_id));
-                }
                 ProgressTarget::Inspect(respond_to) => {
                     let value = self
                         .completed
@@ -237,9 +187,6 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         }
         let inspection = running_inspection(seed, progress);
         match target {
-            ProgressTarget::Query(respond_to) => {
-                let _ = respond_to.send(Some(inspection.snapshot));
-            }
             ProgressTarget::Inspect(respond_to) => {
                 let _ = respond_to.send(Some(inspection));
             }

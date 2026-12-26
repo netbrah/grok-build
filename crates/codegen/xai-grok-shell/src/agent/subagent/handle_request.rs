@@ -1,6 +1,6 @@
 use super::attempt_runner::{
     InitialChildPromptReadiness, OneTurnAttemptInput, OneTurnAttemptOutcome, OneTurnTraceCapture,
-    OneTurnUsageInput, capture_and_fold_one_turn_usage, run_one_turn_attempt,
+    OneTurnUsageInput, capture_one_turn_usage, run_one_turn_attempt,
     wait_initial_child_prompt_readiness,
 };
 use super::prompt_turn_receipt::{
@@ -584,6 +584,30 @@ pub(crate) async fn run_shell_child(
         cwd,
         &definition,
     );
+    let revival = match (&completion_data.parent_store, &resume_source) {
+        (Some(store), Some(source)) => match store.revive(source, &ctx.parent_session_id).await {
+            Ok(prior) => Some(prior),
+            Err(error) => {
+                let msg = format!("Cannot revive subagent: {error}");
+                return child_run_output(failure_result(&request, &msg), completion_data, None);
+            }
+        },
+        _ => None,
+    };
+    if let Some(prior) = &revival {
+        effective_runtime.capability_mode = xai_grok_subagent_resolution::intersect_capability_modes(
+            effective_runtime.capability_mode, prior.contract.ceiling.capability_mode,
+        );
+        request.runtime_overrides.time_limit_ms = match (
+            request.runtime_overrides.time_limit_ms, prior.contract.time_limit_ms,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if prior.remaining_ms == Some(0) {
+            return child_run_output(failure_result(&request, "Worker time limit exhausted"), completion_data, None);
+        }
+    }
     let prompt = request.prompt.clone();
     if let Some(ref err) = effective_runtime.persona_error {
         tracing::error!(
@@ -643,6 +667,374 @@ pub(crate) async fn run_shell_child(
             TaskModelAdmissionError::Unavailable(message) => message,
         };
         return child_run_output(failure_result(&request, &message), completion_data, None);
+    }
+    if effective_runtime.reasoning_effort.is_some() || effective_runtime.capability_mode.is_some() {
+        tracing::info!(
+            subagent_id = %request.id,
+            reasoning_effort = ?effective_runtime.reasoning_effort,
+            capability_mode = ?effective_runtime.capability_mode,
+            "Resolved runtime overrides for subagent"
+        );
+    }
+    effective_runtime.capability_mode = xai_grok_subagent_resolution::intersect_capability_modes(
+        effective_runtime.capability_mode,
+        definition.capability_mode,
+    );
+    definition.capability_mode = effective_runtime.capability_mode;
+    let child_depth = request
+        .runtime_overrides
+        .spawn_depth
+        .unwrap_or(ctx.parent_depth.saturating_add(1))
+        .max(ctx.parent_depth.saturating_add(1))
+        .max(revival.as_ref().map_or(0, |r| r.contract.depth));
+    if !request.owner.is_workflow() && child_depth > ctx.subagents_max_depth {
+        let error = format!(
+            "Subagent nesting depth {child_depth} exceeds maximum depth {}",
+            ctx.subagents_max_depth
+        );
+        return child_run_output(failure_result(&request, &error), completion_data, None);
+    }
+    let tools_before_policy = definition.tool_config.tools.len();
+    let allow_nested_subagents = child_depth < ctx.subagents_max_depth;
+    xai_grok_subagent_resolution::apply_child_tool_policy(
+        &mut definition,
+        effective_runtime.capability_mode,
+        allow_nested_subagents,
+    );
+    if let Some(mode) = effective_runtime.capability_mode {
+        tracing::info!(
+            subagent_id = %request.id,
+            capability_mode = ?mode,
+            tools_remaining = definition.tool_config.tools.len(),
+            "Applied capability mode filter to agent tool config"
+        );
+    }
+    if !allow_nested_subagents && definition.tool_config.tools.len() < tools_before_policy {
+        tracing::info!(
+            subagent_id = %request.id,
+            child_depth,
+            "Stripped task tool from child at max depth"
+        );
+    }
+    if request.owner.is_workflow() {
+        definition.tool_config.tools.retain(|tool| {
+            !matches!(
+                tool.id.rsplit(':').next(),
+                Some("scheduler_create" | "scheduler_list" | "scheduler_delete")
+            )
+        });
+    }
+    let is_plugin_agent = definition.plugin_name.is_some();
+    let yolo_policy_block = xai_grok_workspace::permission::resolution::yolo_disabled_by_policy();
+    let mut parent_caps = ctx.parent_permission_capabilities.unwrap_or_else(|| {
+        if ctx.yolo_mode {
+            PermissionCapabilities::bypass()
+        } else if let Some(mode) = ctx
+            .agent_config
+            .as_ref()
+            .and_then(|c| c.cli_agent_overrides.permission_mode.as_ref())
+        {
+            mode.capabilities()
+        } else {
+            PermissionCapabilities::default_ask()
+        }
+    });
+    if let Some(spawner_ceiling) = request.runtime_overrides.permission_ceiling {
+        parent_caps = parent_caps.intersect(spawner_ceiling);
+    }
+    if let Some(caps) = revival.as_ref().and_then(|r| r.contract.ceiling.permission_ceiling) {
+        parent_caps = parent_caps.intersect(caps);
+    }
+    let mut child_caps = definition.child_permission_ceiling();
+    if is_plugin_agent {
+        child_caps = child_caps.intersect(PermissionMode::Default.capabilities());
+    }
+    let mut effective_permission_caps = parent_caps.intersect(child_caps);
+    if yolo_policy_block.is_some() {
+        effective_permission_caps = effective_permission_caps.without_bypass();
+    }
+    let agent_permission_mode = resolve_subagent_permission_mode(
+        PermissionMode::from_capabilities(effective_permission_caps),
+        is_plugin_agent,
+        yolo_policy_block,
+    );
+    if agent_permission_mode != definition.permission_mode {
+        if is_plugin_agent {
+            tracing::warn!(
+                agent = %definition.name,
+                plugin = ?definition.plugin_name,
+                "ignoring escalating permissionMode on plugin agent (not supported for security)"
+            );
+        } else if yolo_policy_block.is_some()
+            && definition.permission_mode == PermissionMode::BypassPermissions
+        {
+            tracing::warn!(
+                agent = %definition.name,
+                "ignoring subagent permissionMode=bypassPermissions: always-approve disabled by managed policy"
+            );
+        }
+    }
+    definition.permission_mode = agent_permission_mode;
+    definition.permission_capabilities_ceiling = Some(effective_permission_caps);
+    if !effective_permission_caps.allow_mutations {
+        definition.remove_file_edit_tools();
+    }
+
+    let ceiling = SubagentInheritedCeiling {
+        capability_mode: effective_runtime.capability_mode,
+        permission_ceiling: Some(effective_permission_caps),
+    };
+    let mod_runtime = super::mod_adapter::detect(&definition, &ctx);
+    let vendor = match &mod_runtime {
+        Some(Ok(validated)) => {
+            let ModelOverride::Override(model) = &definition.model else {
+                return child_run_output(failure_result(&request, "Mod agent must declare a model"), completion_data, None);
+            };
+            if super::mod_adapter::read_only(ceiling).is_none() {
+                return child_run_output(failure_result(&request, "mod protocol cannot enforce this permission ceiling"), completion_data, None);
+            }
+            Some(format!("{}/{model}", validated.config.namespace))
+        }
+        Some(Err(error)) => return child_run_output(failure_result(&request, error), completion_data, None),
+        None => None,
+    };
+    if request.fork_context && resume_source.is_none() {
+        effective_runtime.model = Some(ctx.model_id.0.to_string());
+    }
+    let (mut effective_sampling_config, mut effective_model_id) = resolve_effective_model_config(
+        effective_runtime.model.as_deref(),
+        &request.subagent_type,
+        &definition.model,
+        &ctx,
+    )
+    .await;
+    let subagent_max_turns = resolve_subagent_max_turns(definition.max_turns, ctx.parent_max_turns);
+    {
+        let model_str = &effective_sampling_config.model;
+        let model_unknown = !model_str.is_empty()
+            && !ctx.available_models.is_empty()
+            && !ctx.available_models.contains_key(model_str)
+            && !ctx
+                .available_models
+                .values()
+                .any(|e| e.info().has_model_id(model_str));
+        if model_unknown {
+            let (parent_config, parent_mid) = read_parent_sampling_config(&ctx).await;
+            tracing::warn!(
+                subagent_id = %request.id,
+                resolved_model = %model_str,
+                parent_model = %parent_config.model,
+                "Resolved subagent model not found in available models — \
+                 falling back to parent model"
+            );
+            effective_sampling_config = parent_config;
+            effective_model_id = parent_mid;
+        }
+    }
+    // Q2 (item 9, MA-2): observe the fail-closed credential guard on a v2
+    // explicit-model spawn; the notice rides the terminal result. The pinned
+    // parent-route fall-through (D-2) is untouched — see
+    // `native_model_guard_notice`.
+    let mut model_notices: Vec<String> = Vec::new();
+    model_notices.extend(
+        native_model_guard_notice(
+            request.runtime_overrides.native_agent.is_some(),
+            request.runtime_overrides.model_override_provenance,
+            effective_runtime.model.as_deref(),
+            &ctx.available_models,
+        )
+        .into_iter(),
+    );
+    // Only a fresh coordinator launch carries an initial assignment. A wake
+    // or resume gets follow-ups through the peer mailbox, never this seed.
+    // Vendor sessions fold their initial message into the sidecar prompt.
+    // They cannot consume the native launch envelope.
+    if vendor.is_some() && !is_wake && request.runtime_overrides.native_agent.as_ref()
+        .and_then(|native| native.message.as_ref())
+        .and_then(|message| message.native.as_ref()).is_some_and(|message| message.encrypted)
+    {
+        return child_run_output(failure_result(&request, "encrypted native messages are not supported by mod subagents"), completion_data, None);
+    }
+    let assignment = if vendor.is_none() && !is_wake && request.resume_from.is_none()
+        && let Some(native) = &request.runtime_overrides.native_agent
+        && let Some(message) = &native.message
+    {
+        match crate::session::native_agents::message_item(
+            message,
+            &effective_sampling_config.api_backend,
+            false,
+            crate::session::native_agents::Delivery::Launch {
+                team: &request.parent_session_id,
+                spawner: spawner_session_id.as_deref().unwrap_or(&request.parent_session_id),
+                child: &request.id,
+            },
+        ) {
+            Ok(item) => Some(item),
+            Err(error) => return child_run_output(failure_result(&request, &error), completion_data, None),
+        }
+    } else {
+        None
+    };
+    if vendor.is_none()
+        && let Some(ref source) = resume_source
+        && let Some(ref source_model) = source.model_id
+        && effective_model_id.0.as_ref() != source_model.as_str()
+    {
+        if let Some(resolved) = resolve_model_override_to_config(source_model, &ctx) {
+            tracing::info!(
+                subagent_id = %request.id,
+                resolved_model = %effective_model_id.0,
+                source_model = source_model,
+                "Pinning resumed child to source model"
+            );
+            effective_sampling_config = resolved.0;
+            effective_model_id = resolved.1;
+        } else {
+            let msg = format!(
+                "Cannot resume from subagent '{}': source model '{source_model}' \
+                 is no longer available in the model catalogue.",
+                source.subagent_id,
+            );
+            return child_run_output(failure_result(&request, &msg), completion_data, None);
+        }
+    }
+    if vendor.is_none() && effective_permission_caps.allow_mutations
+        && request.runtime_overrides.harness_agent_type.is_none()
+        && let Some(model) = crate::agent::config::find_model_by_id(
+            &ctx.available_models,
+            effective_model_id.0.as_ref(),
+        )
+        && matches!(model.info.agent_type.as_str(), "grok-build" | "codex")
+    {
+        let profile = xai_grok_sampling_types::FileEditToolProfile::for_model(
+            &model.info.agent_type,
+            effective_sampling_config.effective_patch_mode(),
+        );
+        let _ = definition.select_file_edit_profile(profile);
+    }
+    if let Some(raw) = effective_runtime.reasoning_effort.as_deref() {
+        // ANTHROPIC-WIRE-2 (cut 7): value-level gate — the parsed effort must
+        // be carried by the effective model's `reasoning_efforts` menu
+        // (defense in depth: the task tool already rejected unsupported
+        // values model-visibly pre-spawn; in-process spawners get the
+        // warn-and-ignore). No-menu models — claude included, whose reasoning
+        // is controlled by the wire's thinking config, not this field (the
+        // W1 ruling) — land in the reject arm.
+        let error = ctx
+            .models_manager
+            .task_effort_error(raw, Some(effective_model_id.0.as_ref()));
+        match (error, raw.parse::<ReasoningEffort>()) {
+            (None, Ok(eff)) => ctx.models_manager.apply_supported_effort(
+                &mut effective_sampling_config,
+                Some(eff),
+                &acp::SessionId::new(request.id.clone()),
+                crate::sampling::EffortTarget::NewSession,
+            ),
+            (_, Err(err)) => {
+                tracing::warn!(
+                    value = raw,
+                    error = %err,
+                    "subagent reasoning_effort: parse failed, ignoring override"
+                )
+            }
+            (Some(error), Ok(_)) => {
+                tracing::warn!(
+                    value = raw,
+                    model = %effective_model_id.0,
+                    error = %error,
+                    "subagent reasoning_effort: not supported by the effective model; ignoring override"
+                )
+            }
+        }
+    }
+    effective_sampling_config.inherit_replay_scopes(&ctx.sampling_config);
+    // Explicit-model children still share the captured parent's opaque lineage.
+    let inherited_group = if let Some(parent) = &ctx.parent_chat_state {
+        parent
+            .capture_turn_snapshot()
+            .await
+            .and_then(|snapshot| snapshot.binding.config.conversation_group_id)
+    } else {
+        None
+    };
+    let group = inherited_group
+        .or_else(|| ctx.sampling_config.conversation_group_id.clone())
+        .or_else(|| effective_sampling_config.conversation_group_id.take())
+        .unwrap_or_else(|| crate::sampling::derive_conversation_group_id(&ctx.parent_session_id));
+    effective_sampling_config.conversation_group_id =
+        Some(xai_grok_sampling_types::lineage_cache_key(group.as_ref()).into());
+    let subagent_model_id = effective_sampling_config.model.clone();
+    let auto_compact_threshold_percent =
+        ctx.resolve_auto_compact_threshold_percent(&subagent_model_id);
+    let subagent_id = request.id.clone();
+    let child_session_id = acp::SessionId::new(subagent_id.clone());
+    let agent_memory_scope = agent_memory_scope_for_mode(definition.memory, ctx.memory_mode);
+    let agent_name_for_memory = definition.name.clone();
+    if let Some(scope) = agent_memory_scope && vendor.is_none() && effective_permission_caps.allow_mutations {
+        let memory_tools: Vec<xai_grok_tools::registry::types::ToolConfig> = vec![
+            (&grok_build::ReadFileTool).into(),
+            (&grok_build::SearchReplaceTool).into(),
+            (&opencode::OpenCodeWriteTool).into(),
+        ];
+        for tc in memory_tools {
+            if !definition.tool_config.tools.iter().any(|t| t.id == tc.id) {
+                definition.tool_config.tools.push(tc);
+            }
+        }
+        if let Some(injection) = agent_memory_prompt(scope, &agent_name_for_memory, &ctx.parent_cwd)
+        {
+            definition
+                .prompt_body
+                .get_or_insert_default()
+                .push_str(&injection);
+        }
+    }
+    let isolated = resume_source.as_ref().map_or(
+        effective_runtime.isolation != xai_tool_types::SubagentIsolationMode::None,
+        |source| source.worktree_path.is_some(),
+    );
+    let stateless = vendor.is_none() && admission::stateless(
+        &request, &definition, isolated, resume_source.is_some() || is_wake,
+    );
+    let allow_nested_subagents = allow_nested_subagents && !stateless;
+    if stateless {
+        definition.inject_default_tools = false;
+        definition.mcp_inheritance = McpInheritance::None;
+        ctx.parent_mcp_pool = None;
+        ctx.parent_tool_definitions = None;
+        ctx.parent_v2_storage = None;
+        ctx.memory_config = None;
+        ctx.active_agent_messages_enabled = false;
+        ctx.goal_enabled = false;
+        ctx.background_workflows_enabled = false;
+        ctx.gcs_upload_method = None;
+        request.prompt = xai_grok_subagent_resolution::context::strip_worker_noise(&request.prompt);
+    }
+    let prompt = if stateless { request.prompt.clone() } else { prompt };
+    let runtime = if vendor.is_some() { "mod" } else { "native" };
+    let model = vendor.unwrap_or_else(|| effective_model_id.0.to_string());
+    if let Some(prior) = &revival {
+        if prior.contract.runtime != runtime || prior.contract.model != model {
+            return child_run_output(failure_result(&request, "Subagent runtime or model changed"), completion_data, None);
+        }
+        definition.tool_config.tools.retain(|t| prior.contract.allowed_tools.contains(&t.id));
+    }
+    // Agent memory and the model-specific edit profile can change this list.
+    // Freeze it before allocation and enforce the same ceiling in AgentBuilder.
+    xai_grok_subagent_resolution::apply_child_tool_policy(
+        &mut definition, effective_runtime.capability_mode, allow_nested_subagents,
+    );
+    let mut allowed_tools: Vec<_> = definition.tool_config.tools.iter().map(|t| t.id.clone()).collect();
+    if let Some(Ok(validated)) = &mod_runtime {
+        allowed_tools = super::mod_adapter::allowed_tools(&ctx, &definition, validated, ceiling);
+    }
+    allowed_tools.sort();
+    allowed_tools.dedup();
+    if revival.as_ref().is_some_and(|r| allowed_tools.iter().any(|id| !r.contract.allowed_tools.contains(id))) {
+        return child_run_output(failure_result(&request, "Subagent tool grants changed"), completion_data, None);
+    }
+    if cancel_token.is_cancelled() {
+        return child_run_output(cancelled_result(&request, "Subagent cancelled before allocation"), completion_data, None);
     }
     // Fail-closed: when isolation=worktree is requested, never silently fall
     // back to the shared parent workspace. A silent fallback would let a
@@ -972,118 +1364,65 @@ pub(crate) async fn run_shell_child(
             None => request.cwd = None,
         }
     }
-    if effective_runtime.reasoning_effort.is_some() || effective_runtime.capability_mode.is_some() {
-        tracing::info!(
-            subagent_id = %request.id,
-            reasoning_effort = ?effective_runtime.reasoning_effort,
-            capability_mode = ?effective_runtime.capability_mode,
-            "Resolved runtime overrides for subagent"
-        );
-    }
-    effective_runtime.capability_mode = xai_grok_subagent_resolution::intersect_capability_modes(
-        effective_runtime.capability_mode,
-        definition.capability_mode,
-    );
-    definition.capability_mode = effective_runtime.capability_mode;
-    let child_depth = request
-        .runtime_overrides
-        .spawn_depth
-        .unwrap_or(ctx.parent_depth + 1);
-    if !request.owner.is_workflow() && child_depth > ctx.subagents_max_depth {
-        let error = format!(
-            "Subagent nesting depth {child_depth} exceeds maximum depth {}",
-            ctx.subagents_max_depth
-        );
-        return child_run_output(failure_result(&request, &error), completion_data, None);
-    }
-    let tools_before_policy = definition.tool_config.tools.len();
-    let allow_nested_subagents = child_depth < ctx.subagents_max_depth;
-    xai_grok_subagent_resolution::apply_child_tool_policy(
-        &mut definition,
-        effective_runtime.capability_mode,
-        allow_nested_subagents,
-    );
-    if let Some(mode) = effective_runtime.capability_mode {
-        tracing::info!(
-            subagent_id = %request.id,
-            capability_mode = ?mode,
-            tools_remaining = definition.tool_config.tools.len(),
-            "Applied capability mode filter to agent tool config"
-        );
-    }
-    if !allow_nested_subagents && definition.tool_config.tools.len() < tools_before_policy {
-        tracing::info!(
-            subagent_id = %request.id,
-            child_depth,
-            "Stripped task tool from child at max depth"
-        );
-    }
-    if request.owner.is_workflow() {
-        definition.tool_config.tools.retain(|tool| {
-            !matches!(
-                tool.id.rsplit(':').next(),
-                Some("scheduler_create" | "scheduler_list" | "scheduler_delete")
-            )
-        });
-    }
-    let is_plugin_agent = definition.plugin_name.is_some();
-    let yolo_policy_block = xai_grok_workspace::permission::resolution::yolo_disabled_by_policy();
-    let mut parent_caps = ctx.parent_permission_capabilities.unwrap_or_else(|| {
-        if ctx.yolo_mode {
-            PermissionCapabilities::bypass()
-        } else if let Some(mode) = ctx
-            .agent_config
-            .as_ref()
-            .and_then(|c| c.cli_agent_overrides.permission_mode.as_ref())
-        {
-            mode.capabilities()
-        } else {
-            PermissionCapabilities::default_ask()
-        }
-    });
-    if let Some(spawner_ceiling) = request.runtime_overrides.permission_ceiling {
-        parent_caps = parent_caps.intersect(spawner_ceiling);
-    }
-    let mut child_caps = definition.child_permission_ceiling();
-    if is_plugin_agent {
-        child_caps = child_caps.intersect(PermissionMode::Default.capabilities());
-    }
-    let mut effective_permission_caps = parent_caps.intersect(child_caps);
-    if yolo_policy_block.is_some() {
-        effective_permission_caps = effective_permission_caps.without_bypass();
-    }
-    let agent_permission_mode = resolve_subagent_permission_mode(
-        PermissionMode::from_capabilities(effective_permission_caps),
-        is_plugin_agent,
-        yolo_policy_block,
-    );
-    if agent_permission_mode != definition.permission_mode {
-        if is_plugin_agent {
-            tracing::warn!(
-                agent = %definition.name,
-                plugin = ?definition.plugin_name,
-                "ignoring escalating permissionMode on plugin agent (not supported for security)"
-            );
-        } else if yolo_policy_block.is_some()
-            && definition.permission_mode == PermissionMode::BypassPermissions
-        {
-            tracing::warn!(
-                agent = %definition.name,
-                "ignoring subagent permissionMode=bypassPermissions: always-approve disabled by managed policy"
-            );
-        }
-    }
-    definition.permission_mode = agent_permission_mode;
-    definition.permission_capabilities_ceiling = Some(effective_permission_caps);
-    if !effective_permission_caps.allow_mutations {
-        definition.remove_file_edit_tools();
-    }
-
-    let ceiling = SubagentInheritedCeiling {
-        capability_mode: effective_runtime.capability_mode,
-        permission_ceiling: Some(effective_permission_caps),
+    let override_cwd = select_override_cwd(resume_source.as_ref(), request.cwd.as_deref());
+    let effective_cwd = resolve_child_cwd(worktree_path.as_deref(), override_cwd, &ctx.parent_cwd)
+        .to_string_lossy()
+        .into_owned();
+    let child_session_info = SessionInfo {
+        id: child_session_id.clone(),
+        cwd: effective_cwd,
     };
-    if let Some(validated) = super::mod_adapter::detect(&definition, &ctx) {
+    let child_session_dir = session::persistence::session_dir(&child_session_info);
+    let fork = if !stateless && mod_runtime.is_none() && !is_wake && completion_data.parent_store.is_some() {
+        match prepare_fork(&request, resume_source.as_ref(), &ctx, &child_session_info, &effective_sampling_config).await {
+            Ok(fork) => fork,
+            Err(error) => {
+                let msg = format!("Cannot pin child source: {error}");
+                return child_run_output(failure_result(&request, &msg), completion_data, None);
+            }
+        }
+    } else { None };
+    let tier = if stateless { 1 } else { 2 };
+    let contract = admission::SubagentContract {
+        schema_version: 1,
+        child: request.id.clone(),
+        parent: ctx.parent_session_id.clone(),
+        root: ctx.parent_session_id.clone(),
+        spawner: spawner_session_id.clone().unwrap_or_else(|| ctx.parent_session_id.clone()),
+        attempt: attempt_identity.to_string(),
+        subagent_type: request.subagent_type.clone(),
+        tier,
+        task_digest: admission::task_digest(&request),
+        ceiling,
+        allowed_tools,
+        runtime: runtime.to_owned(),
+        depth: child_depth,
+        binding_ref: admission::binding(&model, runtime),
+        model,
+        workspace: child_session_info.cwd.clone(),
+        isolation: isolated,
+        fork,
+        resume_from: request.resume_from.clone(),
+        resumable: !stateless,
+        group: request.runtime_overrides.group.clone(),
+        time_limit_ms: request.runtime_overrides.time_limit_ms,
+        spawning_turn: request.parent_prompt_id.clone(),
+    };
+    if let Err(error) = completion_data.admit(contract, is_wake).await {
+        let msg = format!("Subagent admission was not confirmed: {error}");
+        return child_run_output(SubagentResult::indeterminate(request.id.clone(), request.id, msg), completion_data, None);
+    }
+    completion_data
+        .admitted_with_reminder(
+            cancel_token.clone(),
+            revival.as_ref().and_then(|r| r.remaining_ms),
+            revival.as_ref().is_some_and(|r| r.time_limit_reminded),
+        )
+        .await;
+    if cancel_token.is_cancelled() {
+        return child_run_output(cancelled_result(&request, "Subagent cancelled at admission"), completion_data, None);
+    }
+    if let Some(validated) = mod_runtime {
         return super::mod_adapter::run(super::mod_adapter::Dispatch {
             validated,
             ceiling,
@@ -1110,179 +1449,7 @@ pub(crate) async fn run_shell_child(
         })
         .await;
     }
-    if request.fork_context {
-        effective_runtime.model = Some(ctx.model_id.0.to_string());
-    }
-    let (mut effective_sampling_config, mut effective_model_id) = resolve_effective_model_config(
-        effective_runtime.model.as_deref(),
-        &request.subagent_type,
-        &definition.model,
-        &ctx,
-    )
-    .await;
-    let subagent_max_turns = resolve_subagent_max_turns(definition.max_turns, ctx.parent_max_turns);
-    {
-        let model_str = &effective_sampling_config.model;
-        let model_unknown = !model_str.is_empty()
-            && !ctx.available_models.is_empty()
-            && !ctx.available_models.contains_key(model_str)
-            && !ctx
-                .available_models
-                .values()
-                .any(|e| e.info().has_model_id(model_str));
-        if model_unknown {
-            let (parent_config, parent_mid) = read_parent_sampling_config(&ctx).await;
-            tracing::warn!(
-                subagent_id = %request.id,
-                resolved_model = %model_str,
-                parent_model = %parent_config.model,
-                "Resolved subagent model not found in available models — \
-                 falling back to parent model"
-            );
-            effective_sampling_config = parent_config;
-            effective_model_id = parent_mid;
-        }
-    }
-    // Q2 (item 9, MA-2): observe the fail-closed credential guard on a v2
-    // explicit-model spawn; the notice rides the terminal result. The pinned
-    // parent-route fall-through (D-2) is untouched — see
-    // `native_model_guard_notice`.
-    let mut model_notices: Vec<String> = Vec::new();
-    model_notices.extend(
-        native_model_guard_notice(
-            request.runtime_overrides.native_agent.is_some(),
-            request.runtime_overrides.model_override_provenance,
-            effective_runtime.model.as_deref(),
-            &ctx.available_models,
-        )
-        .into_iter(),
-    );
-    // Only a fresh coordinator launch carries an initial assignment. A wake
-    // or resume gets follow-ups through the peer mailbox, never this seed.
-    let assignment = if !is_wake && request.resume_from.is_none()
-        && let Some(native) = &request.runtime_overrides.native_agent
-        && let Some(message) = &native.message
-    {
-        match crate::session::native_agents::message_item(
-            message,
-            &effective_sampling_config.api_backend,
-            false,
-            crate::session::native_agents::Delivery::Launch {
-                team: &request.parent_session_id,
-                spawner: spawner_session_id.as_deref().unwrap_or(&request.parent_session_id),
-                child: &request.id,
-            },
-        ) {
-            Ok(item) => Some(item),
-            Err(error) => return child_run_output(failure_result(&request, &error), completion_data, None),
-        }
-    } else {
-        None
-    };
-    if let Some(ref source) = resume_source
-        && let Some(ref source_model) = source.model_id
-        && effective_model_id.0.as_ref() != source_model.as_str()
-    {
-        if let Some(resolved) = resolve_model_override_to_config(source_model, &ctx) {
-            tracing::info!(
-                subagent_id = %request.id,
-                resolved_model = %effective_model_id.0,
-                source_model = source_model,
-                "Pinning resumed child to source model"
-            );
-            effective_sampling_config = resolved.0;
-            effective_model_id = resolved.1;
-        } else {
-            let msg = format!(
-                "Cannot resume from subagent '{}': source model '{source_model}' \
-                 is no longer available in the model catalogue.",
-                source.subagent_id,
-            );
-            return child_run_output(failure_result(&request, &msg), completion_data, None);
-        }
-    }
-    if effective_permission_caps.allow_mutations
-        && request.runtime_overrides.harness_agent_type.is_none()
-        && let Some(model) = crate::agent::config::find_model_by_id(
-            &ctx.available_models,
-            effective_model_id.0.as_ref(),
-        )
-        && matches!(model.info.agent_type.as_str(), "grok-build" | "codex")
-    {
-        let profile = xai_grok_sampling_types::FileEditToolProfile::for_model(
-            &model.info.agent_type,
-            effective_sampling_config.effective_patch_mode(),
-        );
-        let _ = definition.select_file_edit_profile(profile);
-    }
-    if let Some(raw) = effective_runtime.reasoning_effort.as_deref() {
-        // ANTHROPIC-WIRE-2 (cut 7): value-level gate — the parsed effort must
-        // be carried by the effective model's `reasoning_efforts` menu
-        // (defense in depth: the task tool already rejected unsupported
-        // values model-visibly pre-spawn; in-process spawners get the
-        // warn-and-ignore). No-menu models — claude included, whose reasoning
-        // is controlled by the wire's thinking config, not this field (the
-        // W1 ruling) — land in the reject arm.
-        let error = ctx
-            .models_manager
-            .task_effort_error(raw, Some(effective_model_id.0.as_ref()));
-        match (error, raw.parse::<ReasoningEffort>()) {
-            (None, Ok(eff)) => ctx.models_manager.apply_supported_effort(
-                &mut effective_sampling_config,
-                Some(eff),
-                &acp::SessionId::new(request.id.clone()),
-                crate::sampling::EffortTarget::NewSession,
-            ),
-            (_, Err(err)) => {
-                tracing::warn!(
-                    value = raw,
-                    error = %err,
-                    "subagent reasoning_effort: parse failed, ignoring override"
-                )
-            }
-            (Some(error), Ok(_)) => {
-                tracing::warn!(
-                    value = raw,
-                    model = %effective_model_id.0,
-                    error = %error,
-                    "subagent reasoning_effort: not supported by the effective model; ignoring override"
-                )
-            }
-        }
-    }
-    effective_sampling_config.inherit_replay_scopes(&ctx.sampling_config);
-    // Explicit-model children still share the captured parent's opaque lineage.
-    let inherited_group = if let Some(parent) = &ctx.parent_chat_state {
-        parent
-            .capture_turn_snapshot()
-            .await
-            .and_then(|snapshot| snapshot.binding.config.conversation_group_id)
-    } else {
-        None
-    };
-    let group = inherited_group
-        .or_else(|| ctx.sampling_config.conversation_group_id.clone())
-        .or_else(|| effective_sampling_config.conversation_group_id.take())
-        .unwrap_or_else(|| crate::sampling::derive_conversation_group_id(&ctx.parent_session_id));
-    effective_sampling_config.conversation_group_id =
-        Some(xai_grok_sampling_types::lineage_cache_key(group.as_ref()).into());
-    let subagent_model_id = effective_sampling_config.model.clone();
-    let auto_compact_threshold_percent =
-        ctx.resolve_auto_compact_threshold_percent(&subagent_model_id);
-    let subagent_id = request.id.clone();
-    let child_session_id = acp::SessionId::new(subagent_id.clone());
-    let override_cwd = select_override_cwd(resume_source.as_ref(), request.cwd.as_deref());
-    let effective_cwd = resolve_child_cwd(worktree_path.as_deref(), override_cwd, &ctx.parent_cwd)
-        .to_string_lossy()
-        .into_owned();
-    let child_session_info = SessionInfo {
-        id: child_session_id.clone(),
-        cwd: effective_cwd,
-    };
-    let child_session_dir = session::persistence::session_dir(&child_session_info);
-    if let Err(e) = crate::util::grok_home::ensure_sessions_cwd_dir(&child_session_info.cwd) {
-        tracing::warn!(?e, "failed to ensure sessions cwd dir for subagent session");
-    }
+
     let parent_session_dir = session::persistence::session_dir(&SessionInfo {
         id: acp::SessionId::new(ctx.parent_session_id.clone()),
         cwd: ctx.parent_cwd.to_string_lossy().to_string(),
@@ -1454,6 +1621,9 @@ pub(crate) async fn run_shell_child(
         reporter.clone(),
         &ctx,
     );
+    if stateless {
+        start_artifacts.stateless();
+    }
     start_artifacts.publish_at(PublicationBoundary::Prepared);
     if !is_wake {
         completion_data.mark_spawned_notification_emitted();
@@ -1531,7 +1701,9 @@ pub(crate) async fn run_shell_child(
     };
     let turn_number = wake_persistence.turn_number(completion_data.turn_number);
     completion_data.turn_number = Some(turn_number);
-    let persistence = match session::persistence::new_with_explicit_dir(
+    let persistence = if stateless {
+        session::persistence::PersistenceHandle::noop()
+    } else { match session::persistence::new_with_explicit_dir(
         &child_session_info,
         persistence_dir,
         effective_model_id.clone(),
@@ -1564,7 +1736,7 @@ pub(crate) async fn run_shell_child(
                 completion_data,
             );
         }
-    };
+    }};
     let child_cwd = resolve_child_cwd(worktree_path.as_deref(), override_cwd, &ctx.parent_cwd);
     let covered_by_parent = xai_fsnotify::watch_root_covers(&ctx.parent_cwd, &child_cwd);
     let subagent_fs_watch = FsWatchCapabilities {
@@ -1645,27 +1817,6 @@ pub(crate) async fn run_shell_child(
     );
     let attribution_callback: Option<xai_grok_sampler::SharedAttributionCallback> =
         effective_sampling_config.attribution_callback.clone();
-    let agent_memory_scope = agent_memory_scope_for_mode(definition.memory, ctx.memory_mode);
-    let agent_name_for_memory = definition.name.clone();
-    if let Some(scope) = agent_memory_scope {
-        let memory_tools: Vec<xai_grok_tools::registry::types::ToolConfig> = vec![
-            (&grok_build::ReadFileTool).into(),
-            (&grok_build::SearchReplaceTool).into(),
-            (&opencode::OpenCodeWriteTool).into(),
-        ];
-        for tc in memory_tools {
-            if !definition.tool_config.tools.iter().any(|t| t.id == tc.id) {
-                definition.tool_config.tools.push(tc);
-            }
-        }
-        if let Some(injection) = agent_memory_prompt(scope, &agent_name_for_memory, &ctx.parent_cwd)
-        {
-            definition
-                .prompt_body
-                .get_or_insert_default()
-                .push_str(&injection);
-        }
-    }
     if let Some(ref hooks_config) = definition.hooks {
         if is_plugin_agent {
             tracing::warn!(
@@ -1837,6 +1988,7 @@ pub(crate) async fn run_shell_child(
         crate::session::StartupHints {
             inherited_prefix_len: Some(inherited_prefix_len),
             is_subagent: true,
+            stateless_child: stateless,
             is_native_agent_child: request.runtime_overrides.native_agent.is_some(),
             non_interactive: ctx.parent_non_interactive,
             parent_session_id: Some(ctx.parent_session_id.clone()),
@@ -2024,7 +2176,7 @@ pub(crate) async fn run_shell_child(
         Ok(r) => r,
         Err(e) => {
             let msg = format!("Failed to spawn child session: {e}");
-            let mut result = if completion_data.has_emitted_spawned_notification() {
+            let mut result = if !stateless && completion_data.has_emitted_spawned_notification() {
                 fail_subagent(
                     &msg,
                     &subagent_id,
@@ -2032,6 +2184,7 @@ pub(crate) async fn run_shell_child(
                     &subagent_meta_dir,
                     start.elapsed().as_millis() as u64,
                     &gcs_upload_ctx,
+                    &completion_data,
                 )
             } else {
                 failure_result(&request, &msg)
@@ -2047,6 +2200,12 @@ pub(crate) async fn run_shell_child(
         deferred_history_install,
         ..
     } = child_init;
+    if stateless && !admission::check_inventory(&child_toolset) {
+        let _ = child_handle.cmd_tx.send(SessionCommand::Shutdown(crate::session::ShutdownKind::Graceful));
+        let _ = await_session_thread_exit(&child_thread, UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT).await;
+        return child_run_output(failure_result(&request, "Stateless worker inventory exceeded its read-only ceiling"), completion_data, None);
+    }
+    let _monitor = completion_data.monitor_native(&child_handle, ctx.parent_pending_interactions.clone(), ctx.inference_idle_timeout_secs);
     session::bind_installed_toolset(
         &ctx.workspace_ops,
         &child_handle.info.id,
@@ -2119,6 +2278,7 @@ pub(crate) async fn run_shell_child(
                 effective_model_id: tracker_model_id.clone(),
                 definition_background,
                 control: ShellChildRuntime::Native(super::child_runtime::NativeShellChildRuntime {
+                    lifecycle: completion_data.worker_lifecycle(),
                     child_cmd_tx: child_handle.cmd_tx.clone(),
                     message_delivery: child_handle.message_delivery(),
                     active_message_target_session_id: child_session_id.0.to_string(),
@@ -2308,9 +2468,10 @@ pub(crate) async fn run_shell_child(
             UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT,
             unpromoted_disposition,
             start_artifacts.terminal_persistence_allowed(),
+            &completion_data,
         )
         .await;
-        if restore_wake_after_teardown {
+        if restore_wake_after_teardown && !result.is_indeterminate() {
             if let Some(wake_persistence_tx) = wake_persistence_tx.as_ref() {
                 wake_persistence
                     .abort(wake_persistence_tx, false, &request.id, turn_number)
@@ -2356,13 +2517,21 @@ pub(crate) async fn run_shell_child(
         turn_token_totals,
         turn_number,
     } = trace;
+    completion_data.worker_draining();
     let admission = if promoted && !reporter.finalizing().await {
         AdmissionSettlement::Uncertain
     } else {
         AdmissionSettlement::Settled
     };
     let receipt_settlement = receipt_drain.settle(admission).await;
+    if promoted && receipt_settlement.disposition == super::prompt_turn_receipt::PromptTurnReceiptDisposition::Completed {
+        completion_data.worker_idle();
+    }
+    completion_data.worker_finished();
     let receipt_disposition = receipt_settlement.disposition;
+    if matches!(receipt_disposition, super::prompt_turn_receipt::PromptTurnReceiptDisposition::AdmissionUncertain | super::prompt_turn_receipt::PromptTurnReceiptDisposition::TimedOut) {
+        completion_data.state.lock().abandoned = true;
+    }
     let mut final_prompt_id = child_prompt_id;
     let mut final_turn_tokens = turn_token_totals;
     let mut final_receipt = None;
@@ -2609,9 +2778,7 @@ pub(crate) async fn run_shell_child(
     }
     let terminal_persistence_allowed = start_artifacts.terminal_persistence_allowed();
     if terminal_persistence_allowed {
-        completion_data
-            .set_persisted_output_dir(persist_subagent_output(&subagent_meta_dir, &result));
-        persist_subagent_completion(&subagent_meta_dir, &result, &gcs_upload_ctx);
+        completion_data.defer_metadata(subagent_meta_dir.clone(), gcs_upload_ctx, &result);
     }
     let final_status = result.status().to_string();
     let snapshot_dispose_enabled =
@@ -2627,31 +2794,15 @@ pub(crate) async fn run_shell_child(
         0
     };
     completion_data.set_telemetry_tokens(telemetry_tokens);
-    let fold_acked = capture_and_fold_one_turn_usage(
+    let usage = capture_one_turn_usage(
         &mut result,
         OneTurnUsageInput {
             child_handle: &child_handle,
             task_budget_usage: task_output_budget.as_ref().map(|budget| budget.usage()),
             cancellation_may_hide_usage,
-            parent_cmd_tx: ctx.parent_cmd_tx.as_ref(),
-            parent_prompt_id: request.parent_prompt_id.as_deref(),
         },
-    )
-    .await;
-    if !fold_acked {
-        tracing::warn!(
-            subagent_id = %request.id,
-            parent_prompt_id = ?request.parent_prompt_id,
-            "subagent usage fold unacked; marking parent bill incomplete via fallback"
-        );
-        mark_child_usage_not_applied_with_fallback(
-            ctx.parent_cmd_tx.as_ref(),
-            &ctx.subagent_event_tx,
-            &ctx.parent_session_id,
-            request.parent_prompt_id.clone(),
-        )
-        .await;
-    }
+    ).await;
+    completion_data.state.lock().usage = Some(usage);
     let outcome = if result.success {
         xai_grok_telemetry::events::Outcome::Completed
     } else if result.cancelled {
@@ -2708,35 +2859,11 @@ pub(crate) async fn run_shell_child(
         }
         (None, None) => {}
     }
-    {
+    if !stateless {
         let (respond_to, ack) = oneshot::channel();
-        if child_handle
-            .cmd_tx
-            .send(SessionCommand::FlushComplete { respond_to })
-            .is_ok()
-        {
-            match tokio::time::timeout(CHILD_COMPLETION_FLUSH_TIMEOUT, ack).await {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(error))) => {
-                    tracing::warn!(
-                        subagent_id = %request.id,
-                        %error,
-                        "child transcript flush failed before completion"
-                    )
-                }
-                Ok(Err(_)) => {
-                    tracing::warn!(
-                        subagent_id = %request.id,
-                        "child session dropped the transcript flush ack before completion"
-                    )
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        subagent_id = %request.id,
-                        "child transcript flush timed out before completion"
-                    )
-                }
-            }
+        if child_handle.cmd_tx.send(SessionCommand::FlushComplete { respond_to }).is_err()
+            || !matches!(tokio::time::timeout(CHILD_COMPLETION_FLUSH_TIMEOUT, ack).await, Ok(Ok(Ok(())))) {
+            completion_data.state.lock().abandoned = true;
         }
     }
     crate::waterfall::mark(&request.id, crate::waterfall::stage::FLUSH_DONE);
@@ -2750,13 +2877,15 @@ pub(crate) async fn run_shell_child(
             child_session_id = %child_session_id.0,
             "completed child actor did not exit before the teardown bound"
         );
+        completion_data.state.lock().abandoned = true;
+        return child_run_output(SubagentResult::indeterminate(request.id.clone(), request.id, "Child exit unconfirmed, workspace quarantined"), completion_data, None);
     }
     ctx.workspace_ops
         .end_local_session(child_session_id.0.as_ref());
     let mut disposed_snapshot_ref: Option<String> = None;
     let mut worktree_removed = false;
     if let Some(ref wt_path) = worktree_path {
-        if snapshot_dispose_enabled {
+        if snapshot_dispose_enabled && !completion_data.state.lock().abandoned {
             let disposal = dispose_worktree_after_completion(
                 wt_path,
                 &resolve_subagent_source_repo(&ctx),

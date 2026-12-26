@@ -89,6 +89,47 @@ impl PersistenceHandle {
     }
 }
 
+pub struct ReceiptWrite {
+    id: String,
+    bytes: Vec<u8>,
+    reply: Reply<()>,
+}
+
+impl std::fmt::Debug for ReceiptWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceiptWrite")
+            .field("size", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// The reply acknowledges the synced fact. Losing the reply leaves its ID
+/// available for an identical retry, including after writer handover.
+pub(crate) async fn record_receipt(
+    tx: &mpsc::UnboundedSender<PersistenceMsg>,
+    id: &str,
+    bytes: Vec<u8>,
+) -> io::Result<()> {
+    enqueue_receipt(tx, id, bytes)?
+        .await
+        .map_err(|_| closed())?
+}
+
+pub(crate) fn enqueue_receipt(
+    tx: &mpsc::UnboundedSender<PersistenceMsg>,
+    id: &str,
+    bytes: Vec<u8>,
+) -> io::Result<oneshot::Receiver<io::Result<()>>> {
+    let (reply, response) = oneshot::channel();
+    tx.send(PersistenceMsg::RecordReceipt(Box::new(ReceiptWrite {
+        id: id.to_owned(),
+        bytes,
+        reply,
+    })))
+    .map_err(|_| closed())?;
+    Ok(response)
+}
+
 pub struct OutputWrite {
     reference: String,
     bytes: Vec<u8>,
@@ -142,6 +183,10 @@ enum Barrier {
 }
 
 enum SessionChange {
+    Receipt {
+        id: String,
+        bytes: Vec<u8>,
+    },
     Output {
         reference: String,
         bytes: Vec<u8>,
@@ -329,6 +374,13 @@ impl LocalIoPort {
 
     pub(crate) fn send(&self, msg: PersistenceMsg) -> io::Result<()> {
         let change = match msg {
+            PersistenceMsg::RecordReceipt(write) => {
+                let ReceiptWrite { id, bytes, reply } = *write;
+                return self.commit(Commit::write(
+                    SessionChange::Receipt { id, bytes },
+                    Some(reply),
+                ));
+            }
             PersistenceMsg::PublishOutput(write) => {
                 let OutputWrite {
                     reference,
@@ -1602,6 +1654,12 @@ impl SessionStorageBackend for LocalJsonlCasStore {
 
     async fn commit(&mut self, change: SessionChange) -> io::Result<()> {
         match change {
+            SessionChange::Receipt { id, bytes } => {
+                self.flush_and_sync().await?;
+                let result = self.storage.record_receipt(&self.info, id, bytes).await;
+                self.observe_io(&result);
+                return result;
+            }
             SessionChange::Output {
                 reference,
                 bytes,
@@ -2050,7 +2108,7 @@ impl SessionStorageBackend for LocalJsonlCasStore {
 }
 
 #[cfg(test)]
-pub(in crate::session) mod tests {
+pub(crate) mod tests {
     use super::*;
     fn projected_text(path: impl AsRef<Path>) -> io::Result<String> {
         String::from_utf8(projected(path)?).map_err(io::Error::other)
@@ -2109,7 +2167,7 @@ pub(in crate::session) mod tests {
         attach(handle, vec![]).await.unwrap()
     }
 
-    pub(in crate::session) async fn test_store() -> (
+    pub(crate) async fn test_store() -> (
         tempfile::TempDir,
         PersistenceHandle,
         ChatStateHandle,
@@ -3538,6 +3596,46 @@ pub(in crate::session) mod tests {
     async fn retire(handle: &PersistenceHandle) {
         handle.tx.send(PersistenceMsg::Retire(Retire(()))).unwrap();
         handle.tx.closed().await;
+    }
+
+    #[tokio::test]
+    async fn subagent_receipt_survives_lost_reply_and_writer_retirement() {
+        use crate::session::storage::journal_v2::child;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = TestGrokHomeGuard::set(home.path());
+        let info = session_info(home.path(), "receipt-owner");
+        let dir = session_dir(&info);
+        let (handle, _) = new(&info, default_model_id(), deps()).await.unwrap();
+        let release = hold_writer(&handle).await;
+        let id = "worker/child/attempt/terminal";
+        let bytes = br#"{"rank":0}"#.to_vec();
+        let lost = enqueue_receipt(&handle.tx, id, bytes.clone()).unwrap();
+        drop(lost);
+        let mut retry = Box::pin(record_receipt(&handle.tx, id, bytes.clone()));
+        assert!(futures::poll!(&mut retry).is_pending());
+        assert!(child::receipt(&dir, id).await.unwrap().is_none());
+        release.send(()).unwrap();
+        retry.await.unwrap();
+        let (_, cut) = child::receipt_with_cut(&dir, id).await.unwrap().unwrap();
+        assert!(
+            record_receipt(&handle.tx, id, b"different".to_vec())
+                .await
+                .is_err()
+        );
+        retire(&handle).await;
+        assert_eq!(
+            record_receipt(&handle.tx, id, bytes.clone())
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(child::record(&dir, id, bytes.clone()).await.unwrap(), cut);
+        assert_eq!(
+            child::receipts(&dir).await.unwrap(),
+            vec![(id.to_owned(), bytes)]
+        );
     }
 
     #[tokio::test]

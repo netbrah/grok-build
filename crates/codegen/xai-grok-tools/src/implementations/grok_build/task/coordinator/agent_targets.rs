@@ -27,6 +27,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
             || child.attempt_id != *holder.attempt_id()
             || child.generation != holder.generation()
             || child.cancellation.is_cancelled()
+            || self.retiring.contains_key(&child.request.id)
             || child.explicitly_killed
             || child.active_messages.is_finalizing()
         {

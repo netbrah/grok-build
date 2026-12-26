@@ -478,6 +478,8 @@ mod tests {
                 description: "spawn".into(),
                 subagent_type: "general-purpose".into(),
                 subagent_type_specified: false,
+                time_limit_ms: None,
+                group: None,
                 run_in_background: false,
                 capability_mode: None,
                 isolation: None,

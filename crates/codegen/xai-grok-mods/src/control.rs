@@ -44,6 +44,35 @@ impl ModChildControl {
         }
     }
 
+    /// A synchronous snapshot lets the worker monitor inspect a stall without
+    /// moving the coordinator's local progress future to another executor.
+    pub fn progress_snapshot(&self) -> SubagentProgress {
+        self.progress.lock().clone()
+    }
+
+    /// A host-generated steering message uses the same pending row and
+    /// consumption acknowledgement as other sidecar messages.
+    pub fn remind_time_limit(&self, attempt: &str, remaining_ms: u64) -> bool {
+        if !self.live_steer || self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let id = format!("time-limit-{attempt}");
+        let mut pending = self.pending.lock();
+        if !pending.insert(id.clone()) {
+            return false;
+        }
+        if self.tx.send(HostFrame::Message {
+            message_id: id.clone(),
+            mode: MessageMode::Steer,
+            from: "system".into(),
+            text: format!("You have {remaining_ms} ms left in your time limit. Finish the current work and report the result."),
+        }).is_err() {
+            pending.remove(&id);
+            return false;
+        }
+        true
+    }
+
     fn followup(&self, m: &AgentMailboxMessage) -> bool {
         if !self.accepts_native_message(m) || self.closed.load(Ordering::Acquire) {
             return false;
@@ -69,7 +98,7 @@ impl ChildControl for ModChildControl {
     type ProgressFuture = LocalBoxFuture<SubagentProgress>;
 
     fn progress(&self) -> Self::ProgressFuture {
-        let p = self.progress.lock().clone();
+        let p = self.progress_snapshot();
         Box::pin(std::future::ready(p))
     }
 

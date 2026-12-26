@@ -480,6 +480,8 @@ pub enum AgentMessageDeliveryStatus {
 
 #[derive(Debug, Clone, Default)]
 pub struct SubagentRuntimeOverrides {
+    pub group: Option<String>,
+    pub time_limit_ms: Option<u64>,
     /// Native (named) v2 spawn parameters; `None` for every v1 spawn.
     pub native_agent: Option<NativeAgentSpawn>,
     /// Override the model (e.g. "test-model").
@@ -715,8 +717,10 @@ impl SubagentCapabilityModeExt for SubagentCapabilityMode {
 }
 
 /// Result returned by a completed subagent.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentResult {
+    /// The worker exit or terminal receipt could not be established.
+    pub indeterminate: bool,
     pub success: bool,
     /// The subagent's final output text. Stored as `Arc<str>` so cloning into per-consumer summaries
     /// (`SubagentCompletionSummary`, snapshot status, etc.) is a refcount bump rather than a full copy. Subagent outputs
@@ -758,6 +762,7 @@ pub struct SubagentResult {
 impl Default for SubagentResult {
     fn default() -> Self {
         Self {
+            indeterminate: false,
             success: false,
             output: Arc::from(""),
             error: None,
@@ -781,6 +786,28 @@ impl Default for SubagentResult {
 }
 
 impl SubagentResult {
+    #[must_use]
+    pub fn indeterminate(
+        subagent_id: impl Into<String>,
+        child_session_id: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        let error = error.into();
+        Self {
+            indeterminate: true,
+            output_usage_incomplete: true,
+            ..Self::failed(
+                subagent_id,
+                child_session_id,
+                format!("Indeterminate worker outcome. {error}"),
+            )
+        }
+    }
+
+    pub fn is_indeterminate(&self) -> bool {
+        self.indeterminate
+    }
+
     #[must_use]
     pub fn failed(
         subagent_id: impl Into<String>,
@@ -820,9 +847,11 @@ impl SubagentResult {
         }
     }
 
-    /// Terminal status string: `"cancelled"`, `"completed"`, or `"failed"`.
+    /// Terminal or indeterminate status for worker presentation.
     pub fn status(&self) -> &'static str {
-        if self.cancelled {
+        if self.indeterminate {
+            "indeterminate"
+        } else if self.cancelled {
             "cancelled"
         } else if self.success {
             "completed"
@@ -830,6 +859,23 @@ impl SubagentResult {
             "failed"
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentDrainOutcome {
+    Drained,
+    Pending,
+    Abandoned,
+}
+
+#[derive(Debug)]
+pub enum WorkerControlOutcome {
+    Snapshot(SubagentSnapshot),
+    Pending,
+    Interrupted,
+    Unsupported,
+    NotFound,
+    Abandoned,
 }
 
 // Query protocol
@@ -979,6 +1025,7 @@ pub struct SubagentCancelRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubagentCancelOutcome {
     Cancelled,
+    Abandoned,
     AlreadyFinished { status: String },
     NotFound,
 }
@@ -1270,9 +1317,22 @@ pub struct SubagentDescribeRequest {
 /// Coordinator message enum. Kept exhaustive so every actor command is handled.
 pub enum SubagentEvent {
     Spawn(SubagentSpawnRequest),
+    BeginSpawnBatch {
+        parent_session_id: String,
+        batch: uuid::Uuid,
+        calls: Vec<String>,
+    },
+    SealSpawnBatch {
+        batch: uuid::Uuid,
+    },
     /// Native (named) v2 agent operation: list / message / interrupt / wait.
     NativeAgent(NativeAgentRequest),
     Query(SubagentQueryRequest),
+    WaitFor {
+        parent_session_id: String,
+        input: xai_tool_types::WaitForToolInput,
+        respond_to: oneshot::Sender<WorkerControlOutcome>,
+    },
     /// Roster query for the team's named agents (model-facing `list_agents`).
     ListAgents(AgentListRequest),
     Cancel(SubagentCancelRequest),
@@ -1286,7 +1346,7 @@ pub enum SubagentEvent {
     /// time-bound the wait).
     TeardownSession {
         parent_session_id: String,
-        respond_to: Option<oneshot::Sender<()>>,
+        respond_to: Option<oneshot::Sender<SubagentDrainOutcome>>,
     },
     /// Re-open Task spawns for a parent session after a prior ParentSession stop.
     /// Emitted at the start of each user turn so Stop's late-spawn gate does not

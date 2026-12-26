@@ -610,6 +610,16 @@ pub enum SessionCommand {
     XaiSessionNotification {
         notification: SessionNotification,
     },
+    /// Receipt-backed worker observations bypass echoed client notifications.
+    WorkerLifecycle {
+        payload: Box<xai_grok_hooks::event::HookPayload>,
+        observed: Option<oneshot::Sender<()>>,
+    },
+    WorkerTimeReminder {
+        subagent_id: String,
+        deadline: tokio::time::Instant,
+        stopped: tokio_util::sync::CancellationToken,
+    },
     /// Apply subagent usage into parent ledgers.
     /// Acks `()` once chat state has applied it (prompt-attributed or session-only).
     /// Drop the oneshot on failure so the child treats the fold as not landed.

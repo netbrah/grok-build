@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -151,6 +150,46 @@ pub struct ChildRunOutput<D> {
     pub snapshot_ref: Option<String>,
 }
 
+/// Higher ranks dominate until the terminal receipt is sealed.
+#[derive(Debug, Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Ending {
+    Completed,
+    Failed,
+    Cancelled,
+    Abandoned,
+}
+
+impl Ending {
+    pub fn from_result(result: &SubagentResult) -> Self {
+        if result.is_indeterminate() {
+            Self::Abandoned
+        } else if result.cancelled {
+            Self::Cancelled
+        } else if result.success {
+            Self::Completed
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupWake {
+    pub cohort_id: String,
+    pub summary: String,
+    pub member_ids: Vec<String>,
+    pub(super) overflow: Option<String>,
+}
+
+impl GroupWake {
+    /// Use the complete ordered text for framing and spill publication. The public
+    /// summary stays bounded for hosts that only render the preview.
+    pub fn full_summary(&self) -> &str {
+        self.overflow.as_deref().unwrap_or(&self.summary)
+    }
+}
+
 /// Coordinator-owned delivery decision passed to host presentation.
 #[derive(Debug, Clone)]
 pub struct CompletionDisposition {
@@ -202,6 +241,37 @@ pub trait ChildRunner: 'static {
         harness_agent_type: Option<String>,
         parent_session_id: String,
     ) -> Self::DescribeFuture;
+
+    /// Seal an accepted worker result before any waiter, presentation or wake.
+    /// Returning the original output synchronously keeps in-memory runners allocation-free.
+    #[allow(clippy::result_large_err)]
+    fn settle(
+        &self,
+        _request: SubagentRequest,
+        _attempt_id: xai_message_delivery_core::AttemptId,
+        _ending: Ending,
+        output: ChildRunOutput<Self::CompletionData>,
+    ) -> Result<Self::RunFuture, ChildRunOutput<Self::CompletionData>> {
+        Err(output)
+    }
+
+    /// Coalesces only the automatic parent wake. Individual receipts remain available.
+    fn on_group_wake(&self, _parent_session_id: &str, _wake: GroupWake) {}
+
+    /// Must enqueue on a surviving owner without blocking or claiming durable success.
+    fn on_abandoned(
+        &self,
+        _request: &SubagentRequest,
+        _attempt_id: &xai_message_delivery_core::AttemptId,
+    ) {
+    }
+
+    fn admitted(&self, _data: &Self::CompletionData) -> bool {
+        true
+    }
+    fn can_wake(&self, _data: &Self::CompletionData) -> bool {
+        true
+    }
 
     /// Present the terminal lifecycle, then invoke `terminal_published`.
     fn on_completed(
@@ -361,7 +431,8 @@ impl std::fmt::Debug for CoordinatorConfig {
 /// Runner-side channel back into the actor.
 pub struct ChildReporter<C> {
     pub(super) subagent_id: String,
-    pub(super) tx: mpsc::UnboundedSender<InternalEvent<C>>,
+    pub(super) attempt_id: xai_message_delivery_core::AttemptId,
+    pub(super) tx: mpsc::UnboundedSender<AttemptEvent<C>>,
 }
 
 impl<C> Clone for ChildReporter<C> {
@@ -369,11 +440,26 @@ impl<C> Clone for ChildReporter<C> {
         Self {
             subagent_id: self.subagent_id.clone(),
             tx: self.tx.clone(),
+            attempt_id: self.attempt_id.clone(),
         }
     }
 }
 
+pub(super) struct AttemptEvent<C> {
+    pub(super) id: String,
+    pub(super) attempt: xai_message_delivery_core::AttemptId,
+    pub(super) event: InternalEvent<C>,
+}
+
 impl<C: 'static> ChildReporter<C> {
+    fn send(&self, event: InternalEvent<C>) -> Result<(), mpsc::error::SendError<AttemptEvent<C>>> {
+        self.tx.send(AttemptEvent {
+            id: self.subagent_id.clone(),
+            attempt: self.attempt_id.clone(),
+            event,
+        })
+    }
+
     /// Promote the pending child to active. The acknowledgement closes the
     /// cancel-at-promote race: `false` means cancellation won and the adapter
     /// must tear down the half-initialized runtime.
@@ -398,7 +484,6 @@ impl<C: 'static> ChildReporter<C> {
     ) -> bool {
         let (respond_to, response_rx) = oneshot::channel();
         if self
-            .tx
             .send(InternalEvent::Started {
                 subagent_id: self.subagent_id.clone(),
                 child,
@@ -417,7 +502,6 @@ impl<C: 'static> ChildReporter<C> {
     pub async fn settle_deferred_start(&self, is_committed: bool) -> bool {
         let (respond_to, response_rx) = oneshot::channel();
         if self
-            .tx
             .send(InternalEvent::SettleDeferredStart {
                 subagent_id: self.subagent_id.clone(),
                 is_committed,
@@ -444,18 +528,17 @@ impl<C: 'static> ChildReporter<C> {
 
     pub(super) fn request_finalizing(&self) -> Option<oneshot::Receiver<bool>> {
         let (respond_to, response_rx) = oneshot::channel();
-        self.tx
-            .send(InternalEvent::Finalizing {
-                subagent_id: self.subagent_id.clone(),
-                respond_to,
-            })
-            .ok()
-            .map(|_| response_rx)
+        self.send(InternalEvent::Finalizing {
+            subagent_id: self.subagent_id.clone(),
+            respond_to,
+        })
+        .ok()
+        .map(|_| response_rx)
     }
 
     /// Stop advertising the live address to the spawner session; lineage is unaffected.
     pub fn drop_spawner_claim(&self) {
-        let _ = self.tx.send(InternalEvent::DropSpawnerClaim {
+        let _ = self.send(InternalEvent::DropSpawnerClaim {
             subagent_id: self.subagent_id.clone(),
         });
     }
@@ -478,7 +561,6 @@ impl<C: 'static> ChildReporter<C> {
     async fn resolve_type(&self, subagent_id: String, subagent_type: String) -> bool {
         let (respond_to, response_rx) = oneshot::channel();
         if self
-            .tx
             .send(InternalEvent::ResolvedSubagentType {
                 subagent_id,
                 subagent_type,
@@ -499,7 +581,6 @@ impl<C: 'static> ChildReporter<C> {
     ) -> SubagentResumeLookup {
         let (respond_to, response_rx) = oneshot::channel();
         if self
-            .tx
             .send(InternalEvent::ResumeSource {
                 source_id: source_id.to_owned(),
                 parent_session_id: parent_session_id.to_owned(),
@@ -621,6 +702,7 @@ pub(super) struct ActiveChild<C> {
 }
 
 pub(super) struct CompletedChild {
+    pub(super) attempt_id: xai_message_delivery_core::AttemptId,
     pub(super) completion_age: u64,
     pub(super) terminal_published: Arc<std::sync::atomic::AtomicBool>,
     pub(super) request: SubagentRequest,
@@ -636,12 +718,58 @@ pub(super) struct CompletedChild {
     pub(super) agent_address: Option<AgentAddress>,
     pub(super) spawner_session_id: Option<String>,
     pub(super) wake_eligible: bool,
+    pub(super) resumable: bool,
     pub(super) result: SubagentResult,
+}
+
+pub(super) enum WaitReply {
+    Query(oneshot::Sender<Option<SubagentSnapshot>>),
+    Control(oneshot::Sender<super::types::WorkerControlOutcome>),
+}
+
+impl WaitReply {
+    pub(super) fn closed(&mut self, cx: &mut Context<'_>) -> bool {
+        match self {
+            Self::Query(tx) => tx.poll_closed(cx).is_ready(),
+            Self::Control(tx) => tx.poll_closed(cx).is_ready(),
+        }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        match self {
+            Self::Query(tx) => tx.is_closed(),
+            Self::Control(tx) => tx.is_closed(),
+        }
+    }
+
+    pub(super) fn send(self, snapshot: Option<SubagentSnapshot>) -> bool {
+        use super::types::WorkerControlOutcome;
+        match self {
+            Self::Query(tx) => tx.send(snapshot).is_ok(),
+            Self::Control(tx) => tx
+                .send(snapshot.map_or(
+                    WorkerControlOutcome::NotFound,
+                    WorkerControlOutcome::Snapshot,
+                ))
+                .is_ok(),
+        }
+    }
+
+    pub(super) fn abandon(self, snapshot: Option<SubagentSnapshot>) {
+        match self {
+            Self::Query(tx) => {
+                let _ = tx.send(snapshot);
+            }
+            Self::Control(tx) => {
+                let _ = tx.send(super::types::WorkerControlOutcome::Abandoned);
+            }
+        }
+    }
 }
 
 pub(super) struct BlockingWaiter {
     pub(super) deadline: tokio::time::Instant,
-    pub(super) respond_to: oneshot::Sender<Option<SubagentSnapshot>>,
+    pub(super) respond_to: WaitReply,
 }
 
 pub(super) struct BufferedCompletion {
@@ -657,18 +785,29 @@ impl BufferedCompletion {
 
 pub(super) struct TaggedFuture<F> {
     pub(super) subagent_id: String,
+    pub(super) attempt: xai_message_delivery_core::AttemptId,
+    pub(super) receipt: bool,
     pub(super) future: Pin<Box<F>>,
 }
 
 impl<F: Future> Future for TaggedFuture<F> {
-    type Output = (String, F::Output);
+    type Output = (
+        String,
+        xai_message_delivery_core::AttemptId,
+        bool,
+        F::Output,
+    );
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.future
-            .as_mut()
-            .poll(cx)
-            .map(|output| (this.subagent_id.clone(), output))
+        this.future.as_mut().poll(cx).map(|output| {
+            (
+                this.subagent_id.clone(),
+                this.attempt.clone(),
+                this.receipt,
+                output,
+            )
+        })
     }
 }
 
@@ -710,7 +849,6 @@ pub(super) struct RunningSeed {
 }
 
 pub(super) enum ProgressTarget {
-    Query(oneshot::Sender<Option<SubagentSnapshot>>),
     Inspect(oneshot::Sender<Option<SubagentInspection>>),
     List { request_id: u64, index: usize },
 }
@@ -1186,19 +1324,4 @@ pub fn completion_summary(
         output,
         full_output_bytes: result.output.len(),
     }
-}
-
-pub(super) fn workflow_outstanding<C>(
-    pending: &HashMap<String, PendingChild>,
-    active: &HashMap<String, ActiveChild<C>>,
-    run_id: &str,
-) -> usize {
-    pending
-        .values()
-        .filter(|child| child.request.owner.workflow_run_id() == Some(run_id))
-        .count()
-        + active
-            .values()
-            .filter(|child| child.request.owner.workflow_run_id() == Some(run_id))
-            .count()
 }

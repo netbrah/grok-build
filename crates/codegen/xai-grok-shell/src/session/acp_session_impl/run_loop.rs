@@ -328,7 +328,7 @@ pub(super) fn spawn_after_reaping<F: Future<Output = ()> + 'static>(
         if let Err(e) = finished
             && e.is_panic()
         {
-            tracing::warn!(error = %e, "MCP startup task panicked");
+            tracing::warn!(error = %e, "session background task panicked");
         }
     }
     tasks.spawn_local(fut);
@@ -513,6 +513,8 @@ pub(super) async fn run_session(
         });
     }
     let startup_tasks = StartupTasks::spawn(&session, completion_tx.clone());
+    let mut task_observers = tokio::task::JoinSet::new();
+    let mut delivered_receipts = std::collections::HashSet::new();
     let mut storage_status = session.memory.v2_status.clone();
     if session.memory.can_write_v2() {
         session.resume_v2_capture().await;
@@ -1481,6 +1483,26 @@ pub(super) async fn run_session(
                         }
                         SessionCommand::XaiSessionNotification { notification } => {
                             session.handle_xai_session_notification(notification).await;
+                        }
+                        SessionCommand::WorkerLifecycle { payload, observed } => {
+                            if let Some(envelope) = session.worker_observation(*payload, &mut delivered_receipts) {
+                                let actor = Arc::clone(&session);
+                                spawn_after_reaping(&mut task_observers, async move {
+                                    actor.dispatch_observer_envelope(envelope).await;
+                                });
+                            }
+                            if let Some(observed) = observed {
+                                let _ = observed.send(());
+                            }
+                        }
+                        SessionCommand::WorkerTimeReminder { subagent_id, deadline, stopped } => {
+                            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if !stopped.is_cancelled() && !remaining.is_zero() {
+                                session.push_harness_reminder(&format!(
+                                    "Worker {subagent_id} has {} ms left in its time limit. Finish the current work and report the result.",
+                                    remaining.as_millis().max(1),
+                                ));
+                            }
                         }
                         SessionCommand::RecordSubagentUsage {
                             by_model,

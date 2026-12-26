@@ -525,3 +525,53 @@ fn empty_requested_ids_do_not_consume_the_set() {
         Some(ids(&["orig-a"]).as_slice())
     );
 }
+
+#[test]
+fn indeterminate_wait_result_counts_as_terminal() {
+    let result = ToolRunResult {
+        output: ToolOutput::TaskOutput(TaskOutputOutput::Result(TaskOutputResult {
+            task_id: "worker-1".into(),
+            status: "indeterminate".into(),
+            ..Default::default()
+        })),
+        prompt_text: String::new(),
+        effective_tool_name: None,
+    };
+    assert_eq!(finished_wait_ids(&result), ids(&["worker-1"]));
+}
+
+#[test]
+fn wait_for_target_is_extracted_and_not_rewritten_as_task_ids() {
+    let args = serde_json::json!({
+        "action": "wait",
+        "target": "worker-1",
+        "timeout_ms": 30_000
+    });
+    assert_eq!(wait_task_ids_from_args(&args), ids(&["worker-1"]));
+
+    let interrupted = interrupted_wait_tool_result(&args, WaitInterruptCause::HumanInterjection);
+    match &interrupted.output {
+        ToolOutput::TaskOutput(TaskOutputOutput::Result(res)) => {
+            assert_eq!(res.task_id, "worker-1");
+            assert_eq!(res.status, "cancelled");
+            assert!(
+                res.output.contains("resume with the called task_ids only"),
+                "interrupted wait_for result must include resume guidance"
+            );
+        }
+        other => panic!("unexpected output: {other:?}"),
+    }
+
+    let state = BlockingWaitState::new();
+    state.note_interrupted_wait(ids(&["worker-1"]));
+    let mut target_args = serde_json::json!({
+        "action": "wait",
+        "target": "worker-1"
+    });
+    assert_eq!(
+        apply_interrupted_wait_filter(&state, &mut target_args),
+        InterruptedWaitFilter::Unchanged
+    );
+    assert!(target_args.get("task_ids").is_none());
+    assert_eq!(target_args.get("target").unwrap(), "worker-1");
+}

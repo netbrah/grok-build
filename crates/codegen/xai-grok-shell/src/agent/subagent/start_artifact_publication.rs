@@ -33,6 +33,7 @@ pub(super) struct PreparedStartArtifacts {
 pub(super) struct StartArtifactPublication {
     boundary: PublicationBoundary,
     durable_publication: bool,
+    stateless: bool,
     prepared: PreparedStartArtifacts,
     gateway: GatewaySender,
     reporter: xai_grok_tools::implementations::grok_build::task::coordinator::ChildReporter<
@@ -63,6 +64,7 @@ impl StartArtifactPublication {
         Self {
             boundary,
             durable_publication: false,
+            stateless: false,
             prepared,
             gateway,
             reporter,
@@ -78,6 +80,10 @@ impl StartArtifactPublication {
         }
     }
 
+    pub(super) fn stateless(&mut self) {
+        self.stateless = true;
+    }
+
     pub(super) fn publish_at(&mut self, boundary: PublicationBoundary) -> bool {
         if self.boundary == boundary {
             self.publish();
@@ -86,6 +92,7 @@ impl StartArtifactPublication {
     }
 
     pub(super) fn terminal_persistence_allowed(&mut self) -> bool {
+        if self.stateless { return false; }
         if self.boundary == PublicationBoundary::Prepared && !self.durable_publication {
             self.durable_publication =
                 write_subagent_meta(&self.prepared.meta_dir, &self.prepared.meta);
@@ -110,10 +117,10 @@ impl StartArtifactPublication {
             ),
         };
         #[cfg(test)]
-        let metadata_written = !self.fail_metadata_write
+        let metadata_written = !self.stateless && !self.fail_metadata_write
             && write_subagent_meta(&self.prepared.meta_dir, &self.prepared.meta);
         #[cfg(not(test))]
-        let metadata_written = write_subagent_meta(&self.prepared.meta_dir, &self.prepared.meta);
+        let metadata_written = !self.stateless && write_subagent_meta(&self.prepared.meta_dir, &self.prepared.meta);
         self.durable_publication = metadata_written;
         metadata_persist_span.close();
         if self.durable_publication

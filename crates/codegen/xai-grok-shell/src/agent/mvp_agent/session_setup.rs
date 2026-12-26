@@ -1779,23 +1779,30 @@ impl MvpAgent {
         unfinished_subagents: &[crate::session::storage::UnfinishedSubagent],
     ) {
         let session_id = session_id.clone();
-        let orphan_parent = self
-            .resident_handle(&session_id)
-            .map(|handle| (handle.cmd_tx.clone(), handle.info.cwd.clone()));
-        if let Some((parent_cmd_tx, session_cwd)) = orphan_parent {
-            let session_dir = crate::session::persistence::session_dir(&SessionInfo {
-                id: session_id.clone(),
-                cwd: session_cwd,
-            });
+        if let Some(handle) = self.resident_handle(&session_id) {
+            let session_dir = crate::session::persistence::session_dir(&handle.info);
+            let backend = xai_grok_tools::implementations::grok_build::task::backend::ChannelBackend::new(
+                self.subagent_event_tx.event_sender().0,
+            );
+            let settled = match crate::agent::subagent::recover_worker_receipts(
+                &handle, &self.gateway, &backend,
+            ).await {
+                Ok(ids) => ids,
+                Err(error) => {
+                    tracing::warn!(%error, "worker receipts unavailable, deferring orphan recovery");
+                    return;
+                }
+            };
+            let remaining: Vec<_> = unfinished_subagents.iter()
+                .filter(|row| !settled.contains(&row.subagent_id))
+                .cloned().collect();
             crate::agent::subagent::reconcile_orphaned_subagents_with_backend(
-                unfinished_subagents,
-                &xai_grok_tools::implementations::grok_build::task::backend::ChannelBackend::new(
-                    self.subagent_event_tx.event_sender().0,
-                ),
+                &remaining,
+                &backend,
                 &session_dir,
                 session_id.0.as_ref(),
                 &self.gateway,
-                Some(&parent_cmd_tx),
+                Some(&handle.cmd_tx),
                 crate::agent::subagent::ORPHAN_RECONCILE_REASON,
                 self.session_registry.live_orphan_heal_lock(&session_id),
             )

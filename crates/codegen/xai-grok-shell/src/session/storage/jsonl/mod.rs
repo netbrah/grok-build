@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use xai_chat_state::StrictAppendAck;
 use xai_grok_workspace::session::file_state::RewindPoint;
 mod copy;
+pub(super) use copy::{restamp_copied_usage, seed_signals_turn_from_usage};
 #[derive(Clone)]
 enum SessionDirMode {
     FromRoot(PathBuf),
@@ -1140,6 +1141,10 @@ impl StorageAdapter for JsonlStorageAdapter {
             w.sync()
         })
         .await
+    }
+    async fn record_receipt(&self, info: &Info, id: String, bytes: Vec<u8>) -> io::Result<()> {
+        self.transact(info, move |w| w.record_receipt(&id, bytes).map(drop))
+            .await
     }
     async fn publish_output(
         &self,

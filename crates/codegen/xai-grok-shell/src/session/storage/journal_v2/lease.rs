@@ -46,6 +46,10 @@ fn read(root: &Path, generation: u64) -> io::Result<Lease> {
 }
 
 pub(super) fn reservations(root: &Path) -> io::Result<Vec<Lease>> {
+    through(root, u64::MAX)
+}
+
+pub(super) fn through(root: &Path, last: u64) -> io::Result<Vec<Lease>> {
     let mut leases = Vec::new();
     for file in optional(fs::list(&root.join("lease")))?.unwrap_or_default() {
         let name = file
@@ -60,6 +64,9 @@ pub(super) fn reservations(root: &Path) -> io::Result<Vec<Lease>> {
             .and_then(|n| n.strip_suffix(".json"))
             .and_then(|n| n.parse::<u64>().ok())
             .ok_or_else(|| invalid("invalid lease reservation"))?;
+        if generation > last {
+            continue;
+        }
         if file != path(root, generation) {
             return Err(invalid("noncanonical lease name"));
         }

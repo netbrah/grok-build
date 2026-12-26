@@ -2493,6 +2493,10 @@ async fn read_parent_sampling_config_fallback_wires_bearer_resolver() {
     );
     ctx.sampling_config.model = "grok-4.5".to_string();
     ctx.sampling_config.base_url = "https://api.x.ai/v1".to_string();
+    ctx.sampling_config.route = Some(test_model_entry(&ctx.sampling_config.model).info.bind(
+        &ctx.sampling_config.base_url,
+        xai_grok_shell_base::provider::AuthMethod::SessionToken,
+    ));
     let (config, _) = read_parent_sampling_config(&ctx).await;
     assert!(config.bearer_resolver.is_some());
 }
@@ -2626,6 +2630,10 @@ async fn read_parent_sampling_config_resolves_backend_search_from_catalog() {
 async fn read_parent_sampling_config_fallback_resolves_backend_search_from_catalog() {
     let mut entry = test_model_entry("grok-4.5");
     entry.info.supports_backend_search = true;
+    let route = entry.info.bind(
+        &entry.info.base_url,
+        xai_grok_shell_base::provider::AuthMethod::SessionToken,
+    );
     let mut models = indexmap::IndexMap::new();
     models.insert("grok-4.5".to_string(), entry);
     let mut ctx = ctx_with_toggle(HashMap::new());
@@ -2634,6 +2642,7 @@ async fn read_parent_sampling_config_fallback_resolves_backend_search_from_catal
     ctx.sampling_config.model = "grok-4.5".to_string();
     ctx.sampling_config.api_backend = crate::sampling::ApiBackend::Responses;
     ctx.sampling_config.base_url = "https://api.x.ai/v1".to_string();
+    ctx.sampling_config.route = Some(route);
     ctx.sampling_config.supports_backend_search = false;
     ctx.models_manager = crate::agent::remote_config::ModelsManager::new(
         None,

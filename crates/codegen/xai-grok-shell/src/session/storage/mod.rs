@@ -1278,6 +1278,8 @@ pub trait StorageAdapter: Send + Sync {
         messages: &[ConversationItem],
     ) -> io::Result<()>;
 
+    async fn record_receipt(&self, info: &Info, id: String, bytes: Vec<u8>) -> io::Result<()>;
+
     async fn publish_output(
         &self,
         info: &Info,

@@ -259,6 +259,14 @@ impl SessionActor {
         agent_timestamp_ms_override: Option<i64>,
         is_replay: bool,
     ) {
+        if self.startup_hints.is_subagent
+            && !is_replay
+            && let acp::SessionUpdate::AgentMessageChunk(chunk)
+            | acp::SessionUpdate::AgentThoughtChunk(chunk) = &update
+            && matches!(&chunk.content, acp::ContentBlock::Text(t) if !t.text.is_empty())
+        {
+            self.signals_handle().record_worker_activity();
+        }
         self.close_rewind_window().await;
         if let acp::SessionUpdate::ToolCall(tool_call) = &update
             && matches!(tool_call.kind, acp::ToolKind::Edit)
@@ -629,6 +637,29 @@ impl SessionActor {
             "agentTimestampMs": agent_timestamp_ms,
         })
     }
+    /// Only the worker owner can enqueue these observations. Echoed ACP
+    /// updates still drive the separate SubagentStart and SubagentStop hooks.
+    pub(super) fn worker_observation(
+        &self,
+        payload: xai_grok_hooks::event::HookPayload,
+        delivered_receipts: &mut std::collections::HashSet<String>,
+    ) -> Option<xai_grok_hooks::event::HookEventEnvelope> {
+        use xai_grok_hooks::event::{HookEventName, HookPayload};
+        let event = match &payload {
+            HookPayload::TaskCreated { .. } => HookEventName::TaskCreated,
+            HookPayload::TeammateIdle { .. } => HookEventName::TeammateIdle,
+            HookPayload::TaskCompleted { delivery_id, .. } => {
+                if !delivered_receipts.insert(delivery_id.clone()) {
+                    return None;
+                }
+                HookEventName::TaskCompleted
+            }
+            _ => return None,
+        };
+        self.may_have_hooks_for(event)
+            .then(|| self.fire_hook(event, None, payload))
+    }
+
     /// Handle xAI session notifications: store them in persistence.
     /// These are client-side events (like diff reviews) that should be part of session history.
     /// Exception: `SubagentProgress` ticks are transient and return before the store.
