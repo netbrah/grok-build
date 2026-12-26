@@ -2,6 +2,169 @@
 
 use super::*;
 
+/// Immutable from promotion (including the child start gate) through the
+/// exact finalization lease. The transport owns the resolved ModelBinding,
+/// provider/helper authority and effective effort. Its token may refresh.
+pub(super) struct TurnContext {
+    pub(super) snapshot: xai_chat_state::TurnSnapshot,
+    pub(super) route: Arc<xai_grok_shell_base::provider::ModelBinding>,
+    pub(super) account: Option<super::sampler_turn::AccountScope>,
+    pub(super) auth_gate: super::sampler_turn::SessionTokenAuthGate,
+    pub(super) inventory: Arc<xai_grok_tools::contract::ToolInventory>,
+    pub(super) epoch: TurnEpoch,
+    pub(super) hosted_tools: Vec<xai_grok_sampling_types::HostedTool>,
+}
+
+pub(super) struct TurnPin<'a> {
+    session: &'a SessionActor,
+    pub(super) context: std::rc::Rc<TurnContext>,
+    direct: bool,
+}
+
+impl TurnPin<'_> {
+    pub(super) async fn finish(self) {
+        let session = self.session;
+        let direct = self.direct;
+        drop(self);
+        if direct {
+            let _ = Box::pin(session.publish_ready_switch()).await;
+        }
+    }
+}
+
+impl Drop for TurnPin<'_> {
+    fn drop(&mut self) {
+        if self.direct
+            && self
+                .session
+                .switches
+                .turn
+                .borrow()
+                .as_ref()
+                .is_some_and(|active| std::rc::Rc::ptr_eq(active, &self.context))
+        {
+            self.session.switches.turn.take();
+        }
+    }
+}
+
+impl SessionActor {
+    pub(super) fn turn_inventory(&self) -> Arc<xai_grok_tools::contract::ToolInventory> {
+        self.switches
+            .turn
+            .borrow()
+            .as_ref()
+            .map(|turn| turn.inventory.clone())
+            .unwrap_or_else(|| self.tool_bridge_handle().inventory())
+    }
+
+    /// Side calls may observe this turn's accepted appends and token refreshes.
+    /// A later model, changed authority, or foreign branch cannot enter its prefix.
+    pub(crate) async fn capture_turn_history(
+        &self,
+    ) -> Option<(xai_chat_state::TurnSnapshot, Vec<ConversationItem>)> {
+        let opening = self.switches.turn.borrow().clone();
+        let (mut live, mut items) = self.chat_state_handle.capture_turn_history().await?;
+        if let Some(turn) = opening {
+            self.check_turn_account().ok()?;
+            let original = &turn.snapshot;
+            if !self
+                .switches
+                .turn
+                .borrow()
+                .as_ref()
+                .is_some_and(|current| std::rc::Rc::ptr_eq(current, &turn))
+                || live.head.branch != original.head.branch
+                || live.head.switch_gen != original.head.switch_gen
+                || live.head.install_generation != original.head.install_generation
+                || live.binding.config.model != original.binding.config.model
+                || live.binding.config.base_url != original.binding.config.base_url
+                || live.binding.config.api_backend != original.binding.config.api_backend
+                || live.binding.credentials.route != original.binding.credentials.route
+                || live.binding.credentials.auth_type != original.binding.credentials.auth_type
+            {
+                return None;
+            }
+            let refreshed = live.binding.credentials.api_key.take();
+            live.binding.clone_from(&original.binding);
+            live.binding.credentials.api_key = refreshed;
+            if let Some(prompt) = &original.system_prompt {
+                // The first request can persist a frozen memory block after opening.
+                let memory = live.system_prompt.as_deref().and_then(|system| {
+                    system
+                        .find(xai_chat_state::MEMORY_CONTEXT_OPEN_TAG)
+                        .and_then(|start| system.get(start..))
+                });
+                let prompt = match memory {
+                    Some(block) if !prompt.contains(xai_chat_state::MEMORY_CONTEXT_OPEN_TAG) => {
+                        Arc::<str>::from(format!("{}\n\n{block}", prompt.trim_end_matches('\n')))
+                    }
+                    _ => prompt.clone(),
+                };
+                let _ = xai_chat_state::conversation_util::replace_or_insert_system_head(
+                    &mut items, &prompt,
+                );
+                live.system_prompt = Some(prompt);
+            }
+        }
+        Some((live, items))
+    }
+
+    pub(super) async fn capture_turn_context(
+        &self,
+        epoch: TurnEpoch,
+    ) -> Result<std::rc::Rc<TurnContext>, acp::Error> {
+        self.consume_legacy_switch_marker();
+        let snapshot = self
+            .chat_state_handle
+            .capture_turn_snapshot()
+            .await
+            .ok_or_else(|| acp::Error::internal_error().data("turn opening capture failed"))?;
+        if self.switches.pending() || self.switches.turn.borrow().is_some() {
+            return Err(acp::Error::internal_error().data("turn opening superseded"));
+        }
+        let route = crate::agent::config::captured_route(
+            &snapshot.binding.credentials,
+            &snapshot.binding.config,
+            &self.models_manager.models(),
+        );
+        let config = &snapshot.binding.config;
+        let auth_gate = self.auth_gate(&config.model, &config.base_url);
+        let account = self.session_account_scope();
+        let context = std::rc::Rc::new(TurnContext {
+            snapshot,
+            account,
+            auth_gate,
+            route,
+            inventory: self.tool_bridge_handle().inventory(),
+            hosted_tools: self.hosted_tools_for_turn(),
+            epoch,
+        });
+        self.switches.turn.replace(Some(context.clone()));
+        Ok(context)
+    }
+
+    /// Direct entry (without a queued AgentTask) uses the same capture and
+    /// shares it with all nested tool loops and continuation calls.
+    pub(super) async fn pin_turn(&self) -> Result<TurnPin<'_>, acp::Error> {
+        if let Some(context) = self.switches.turn.borrow().clone() {
+            return Ok(TurnPin {
+                session: self,
+                context,
+                direct: false,
+            });
+        }
+        self.maybe_refresh_model_metadata_on_resume().await;
+        self.apply_supported_context_window_selection().await;
+        let context = self.capture_turn_context(self.turn_report.epoch()).await?;
+        Ok(TurnPin {
+            session: self,
+            context,
+            direct: true,
+        })
+    }
+}
+
 pub(super) struct TurnSubagentScopeGuard {
     current_prompt_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     prompt_id: String,
@@ -352,6 +515,17 @@ impl SessionActor {
             // (a never-started queued row must not disturb another turn).
             self.clear_pinned_prompt_if_current(prompt_id).await;
         }
+        if lease.binding.epoch().is_some_and(|epoch| {
+            self.switches
+                .turn
+                .borrow()
+                .as_ref()
+                .is_some_and(|turn| turn.epoch == epoch)
+        }) {
+            self.switches.turn.take();
+        }
+        // Keep admission closed through the binding CAS and shell swap.
+        let _ = self.publish_ready_switch().await;
         self.state.lock().await.finish_finalization(lease)
     }
 }

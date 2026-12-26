@@ -1,7 +1,4 @@
-//! Model-bound strip persistence policy (`acp_session_impl/model_bound_strip.rs`).
-//! XSWITCH-1 (apex-ayl.58): covers the buffer on `ModelBoundStateStripped`, the deferred
-//! persist that waits for the stripped retry to terminal (`Completed` or `Failed`), and the
-//! portable-transcript contract of the stored history.
+//! Retry notices never rewrite the canonical conversation.
 
 use super::support::*;
 use super::*;
@@ -130,11 +127,9 @@ fn model_bound_stripped(request_id: &RequestId, stripped: usize) -> SamplingEven
     }
 }
 
-/// The durable path: a confirmed model-bound strip is buffered on the event (stored history
-/// untouched) and persisted when the stripped retry terminals `Completed`, leaving the
-/// portable transcript in stored history.
+/// Completion consumes the retry notice and keeps the native record.
 #[tokio::test(flavor = "current_thread")]
-async fn model_bound_stripped_persists_on_completed_terminal() {
+async fn model_bound_strip_preserves_history_on_completed_terminal() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -162,20 +157,19 @@ async fn model_bound_stripped_persists_on_completed_terminal() {
             );
 
             actor.handle_sampling_event(completed_event(&rid)).await;
-            let conv = wait_for_conversation(&actor, |c| !has_model_bound_items(c)).await;
-            assert_eq!(conv.len(), 2, "the portable user + assistant items survive");
+            let conv = wait_for_conversation(&actor, |c| actor.pending_model_bound_strip.lock().is_empty() && has_model_bound_items(c)).await;
+            assert_eq!(conv.len(), model_bound_history().len());
             assert!(
                 actor.pending_model_bound_strip.lock().is_empty(),
-                "the pending entry must be cleared after the persist"
+                "the pending entry must be cleared after the terminal"
             );
         })
         .await;
 }
 
-/// A `Failed` terminal persists too: the server rejected the markers either way, and the
-/// portable transcript is the correct stored state for the next turn.
+/// A failed attempt has no accepted overlay.
 #[tokio::test(flavor = "current_thread")]
-async fn model_bound_stripped_persists_on_failed_terminal() {
+async fn model_bound_strip_preserves_history_on_failed_terminal() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -194,11 +188,11 @@ async fn model_bound_stripped_persists_on_failed_terminal() {
             settle().await;
 
             actor.handle_sampling_event(failed_event(&rid)).await;
-            let conv = wait_for_conversation(&actor, |c| !has_model_bound_items(c)).await;
-            assert_eq!(conv.len(), 2, "the portable items survive the failed terminal");
+            let conv = wait_for_conversation(&actor, |c| actor.pending_model_bound_strip.lock().is_empty() && has_model_bound_items(c)).await;
+            assert_eq!(conv.len(), model_bound_history().len());
             assert!(
                 actor.pending_model_bound_strip.lock().is_empty(),
-                "the pending entry must be cleared after the persist"
+                "the pending entry must be cleared after the terminal"
             );
         })
         .await;
@@ -232,7 +226,7 @@ async fn no_model_bound_strip_event_means_no_persist() {
 }
 
 /// The stored conversation may have been replaced (e.g. by a rewind) after the strip event
-/// was buffered: the persist is a typed NoMatch and leaves the new history intact.
+/// was buffered: the terminal must leave the new history intact.
 #[tokio::test(flavor = "current_thread")]
 async fn model_bound_strip_on_already_portable_history_is_no_match() {
     let local = tokio::task::LocalSet::new();
@@ -301,7 +295,7 @@ async fn rewind_cancels_queued_model_bound_strip() {
                 .await;
             assert!(
                 actor.pending_model_bound_strip.lock().contains_key(&rid),
-                "precondition: strip queued for deferred persist"
+                "precondition: strip queued until terminal"
             );
 
             // Give the seeded turn a tracked prompt so the rewind target is valid
@@ -350,11 +344,7 @@ async fn rewind_cancels_queued_model_bound_strip() {
         .await;
 }
 
-/// np-fix-order-400-retry (apex ruling 15 addendum 8), o9. The stored
-/// conversation is the family-2 full wipe: every `Reasoning` item is gone,
-/// the discovery pair stays, and the next turn replays the retried response's
-/// reasoning rather than the wiped block. Drives the real sampler so a
-/// classifier or request-local strip mutant cannot pass.
+/// Replay the captured order diagnostic with a structured rejection code.
 const ORDER_400_BODY: &str = include_str!(
     "../../../../xai-grok-sampling-types/testdata/order_400/bk_bucketed_opus55_body.json"
 );
@@ -364,6 +354,7 @@ fn order_400_store_items() -> Vec<ConversationItem> {
     let mut reasoning = t::synthesized_reasoning_item("OLD_ORDER_THINKING");
     reasoning.encrypted_content = Some("sig-order-400".to_string());
     let mut assistant = t::AssistantItem {
+        replay: None,
         content: "portable answer".into(),
         tool_calls: Vec::new(),
         model_id: None,
@@ -412,7 +403,11 @@ fn order_400_store_items() -> Vec<ConversationItem> {
 fn order_400_refusal() -> xai_grok_test_support::ScriptedResponse {
     xai_grok_test_support::ScriptedResponse::json(
         400,
-        serde_json::from_str(ORDER_400_BODY).expect("order 400 capture is json"),
+        {
+            let mut body: serde_json::Value = serde_json::from_str(ORDER_400_BODY).unwrap();
+            body["error"]["code"] = "invalid_signature".into();
+            body
+        },
     )
 }
 
@@ -457,7 +452,7 @@ fn thinking_texts(req: &xai_grok_sampling_types::messages::MessagesRequest) -> V
 
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
-async fn order_400_strip_persists_once() {
+async fn order_400_commits_overlay_only_on_accepted_response() {
     let _retry_env = xai_grok_test_support::EnvGuard::unset("GROK_MAX_RETRIES");
     let local = tokio::task::LocalSet::new();
     local
@@ -478,8 +473,7 @@ async fn order_400_strip_persists_once() {
                 .await
                 .0,
             );
-            seed(&actor, order_400_store_items()).await;
-            let _ = persist_rx.drain();
+
 
             let server = xai_grok_test_support::MockInferenceServer::start()
                 .await
@@ -495,6 +489,11 @@ async fn order_400_strip_persists_once() {
                 max_completion_tokens: Some(4096),
                 ..Default::default()
             };
+            let binding = config.replay_affinity(&Default::default());
+            let mut canonical = order_400_store_items();
+            xai_grok_sampling_types::HistoryProjector::stamp(&mut canonical, &binding, 0, &Default::default());
+            seed(&actor, canonical.clone()).await;
+            let _ = persist_rx.drain();
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
             let sampler = xai_grok_sampler::SamplerActor::spawn(
                 config.clone(),
@@ -507,7 +506,7 @@ async fn order_400_strip_persists_once() {
             let rid = RequestId::from("order-400-persist");
             own_request(&actor, &rid);
             let request = {
-                let mut items = order_400_store_items();
+                let mut items = canonical;
                 // Discovery stays in the store. The sampler request is the
                 // open tool loop, so the first body carries one signed thinking
                 // block and the strip has something to remove.
@@ -545,19 +544,19 @@ async fn order_400_strip_persists_once() {
                 }
                 tokio::task::yield_now().await;
             }
-            assert_eq!(strips, 1, "the persisted strip fires once");
             assert!(
                 collected.result.is_ok(),
                 "the stripped retry succeeds: {:?}",
                 collected.result.as_ref().err()
             );
 
+            assert_eq!(strips, 1, "one surgical retry");
             let stripped = actor.chat_state_handle.get_conversation().await;
             assert!(
                 stripped
                     .iter()
-                    .all(|item| !matches!(item, ConversationItem::Reasoning(_))),
-                "the stored conversation drops every Reasoning item: {stripped:?}"
+                    .any(|item| matches!(item, ConversationItem::Reasoning(_))),
+                "the stored conversation retains reasoning: {stripped:?}"
             );
             assert_eq!(
                 stripped
@@ -568,35 +567,9 @@ async fn order_400_strip_persists_once() {
                 "the discovery pair is kept: {stripped:?}"
             );
 
-            let persisted_strips: Vec<_> = persist_rx
-                .drain()
-                .into_iter()
-                .filter_map(|record| match record {
-                    xai_chat_state::PersistenceRecord::ReplaceHistoryForStrip(items) => Some(items),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(
-                persisted_strips.len(),
-                1,
-                "the strip rewrite is persisted exactly once: {persisted_strips:?}"
-            );
-            let saved = &persisted_strips[0];
-            assert!(
-                saved
-                    .iter()
-                    .all(|item| !matches!(item, ConversationItem::Reasoning(_))),
-                "the persisted conversation drops every Reasoning item: {saved:?}"
-            );
-            assert_eq!(
-                saved
-                    .iter()
-                    .filter(|item| item.discovery().is_some())
-                    .count(),
-                2,
-                "the persisted discovery pair is kept: {saved:?}"
-            );
-
+            assert!(!persist_rx.drain().into_iter().any(|record| matches!(
+                record, xai_chat_state::PersistenceRecord::ReplaceHistoryForStrip(_)
+            )));
             let (response, _) = collected.result.expect("checked ok");
             actor
                 .record_response_items(response.items, response.usage.is_some())
@@ -605,14 +578,14 @@ async fn order_400_strip_persists_once() {
                 .chat_state_handle
                 .push_user_message(ConversationItem::user("what did you do"));
             let stored = actor.chat_state_handle.get_conversation().await;
-            let next = xai_grok_sampling_types::build_messages_request(
-                &xai_grok_sampling_types::ConversationRequest::from_items(stored)
-                    .with_model("test"),
-            );
+            let mut request = xai_grok_sampling_types::ConversationRequest::from_items(stored)
+                .with_model("test");
+            xai_grok_sampling_types::HistoryProjector::project(&mut request, &binding, &Default::default());
+            let next = xai_grok_sampling_types::build_messages_request(&request);
             let texts = thinking_texts(&next);
             assert!(
                 texts.iter().all(|text| text != "OLD_ORDER_THINKING"),
-                "the next request must not carry the wiped thinking: {texts:?}"
+                "the next request must not carry the rejected signature: {texts:?}"
             );
             assert!(
                 texts.iter().any(|text| text == "NEW_TURN_REASONING"),

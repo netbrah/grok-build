@@ -1,6 +1,4 @@
-//! Image-strip persistence policy (`acp_session_impl/image_strip.rs`).
-//! Covers which `ImagesStripped` events may rewrite stored history, the deferred persist that
-//! waits for the stripped retry to terminal (`Completed` or `Failed`), and the user notifications.
+//! Image rejection notifications and canonical history preservation.
 
 use std::sync::Arc;
 
@@ -175,9 +173,9 @@ async fn heuristic_images_stripped_does_not_rewrite_history() {
 }
 
 /// The durable path: a server-confirmed single-image strip is buffered on `ImagesStripped` (history untouched).
-/// It is persisted when the stripped retry's `Completed` proves it helped, and the user is told only then.
+/// The matching terminal drains the notice while retaining the original image.
 #[tokio::test(flavor = "current_thread")]
-async fn server_rejected_strip_persists_only_after_completed() {
+async fn server_rejected_strip_notifies_only_after_completed() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -221,20 +219,20 @@ async fn server_rejected_strip_persists_only_after_completed() {
             actor.handle_sampling_event(completed_event(&rid)).await;
             let conv = actor.chat_state_handle.get_conversation().await;
             assert!(
-                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
-                "Completed must persist the strip before the handler returns: {conv:?}"
+                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
+                "canonical image must survive: {conv:?}"
             );
             let sent = drain_gateway_debug(&mut gateway_rx);
             assert!(
-                sent.contains("removed from the conversation"),
-                "persisted strip must tell the user it is permanent, sent: {sent}"
+                sent.contains("left out of the retry"),
+                "expected a request-local notice, sent: {sent}"
             );
         })
         .await;
 }
 
 /// A drain timeout retains request-scoped strip state across turn boundaries.
-/// The late completion must still persist its own buffered strip without consuming or mutating the newer request's ownership.
+/// The late completion must still send its own notice without consuming or mutating the newer request's ownership.
 #[tokio::test(flavor = "current_thread")]
 async fn timed_out_strip_survives_new_turn_until_late_completed() {
     let local = tokio::task::LocalSet::new();
@@ -287,12 +285,12 @@ async fn timed_out_strip_survives_new_turn_until_late_completed() {
                 .await;
 
             let conv = wait_for_conversation(&actor, |conv| {
-                !conversation_has_image(conv, PERSIST_GATE_IMAGE_URI)
+                actor.pending_image_strip.lock().is_empty() && conversation_has_image(conv, PERSIST_GATE_IMAGE_URI)
             })
             .await;
             assert!(
-                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
-                "late Completed must persist the timed-out request's strip: {conv:?}"
+                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
+                "canonical image must survive: {conv:?}"
             );
             assert!(
                 actor.turn_stream_drained.lock().contains_key(&newer),
@@ -312,7 +310,7 @@ async fn timed_out_strip_survives_new_turn_until_late_completed() {
 }
 
 /// Deliver `Completed` the way the sampler drainer does: on its own local task, so the caller can hold
-/// the strip gate and observe the persist blocked on it without deadlocking the single-threaded runtime.
+/// the strip gate and observe the notice blocked on it without deadlocking the single-threaded runtime.
 fn deliver_completed(
     actor: &Arc<SessionActor>,
     request_id: &RequestId,
@@ -326,8 +324,8 @@ fn deliver_completed(
     })
 }
 
-/// Rewind can commit after `Completed` arrives but before its persist acquires the strip gate.
-/// The persist must acquire rewrite ownership before claiming URLs.
+/// Rewind can commit after `Completed` arrives but before its notice acquires the strip gate.
+/// The notice must acquire the barrier before claiming URLs.
 /// A waiting successful rewind then clears queued work while preserving the restored image and emitting no stale note.
 #[tokio::test(flavor = "current_thread")]
 async fn rewind_cancels_detached_image_strip_before_it_runs() {
@@ -397,7 +395,7 @@ async fn rewind_cancels_detached_image_strip_before_it_runs() {
                     .lock()
                     .get(&timed_out)
                     .is_some_and(|strip| !strip.applying && !strip.urls.is_empty()),
-                "Completed must not claim URLs before its persist owns the gate"
+                "Completed must not claim URLs before its notice owns the gate"
             );
 
             let rewind_actor = Arc::clone(&actor);
@@ -501,7 +499,7 @@ async fn rejected_rewind_preserves_queued_image_strip() {
 
             let conv = actor.chat_state_handle.get_conversation().await;
             assert!(
-                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
+                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
                 "strip must resume after rejected rewind: {conv:?}"
             );
             assert!(actor.pending_image_strip.lock().is_empty());
@@ -609,7 +607,7 @@ async fn failed_compaction_replay_preserves_queued_image_strip() {
             let conv = actor.chat_state_handle.get_conversation().await;
             let _ = std::fs::remove_dir_all(&session_dir);
             assert!(
-                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
+                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
                 "strip must resume after replay failure: {conv:?}"
             );
             assert!(actor.pending_image_strip.lock().is_empty());
@@ -685,8 +683,8 @@ async fn pending_strip_bound_preserves_detached_and_new_url_entries() {
 
             let conv = actor.chat_state_handle.get_conversation().await;
             assert!(
-                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
-                "retained write must finish after acquiring the gate: {conv:?}"
+                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
+                "delayed notice must preserve the image: {conv:?}"
             );
             assert!(!actor.pending_image_strip.lock().contains_key(&applying_id));
         })
@@ -755,11 +753,11 @@ async fn timed_out_strip_survives_when_images_stripped_is_still_queued() {
                 .await;
 
             let conv = wait_for_conversation(&actor, |conv| {
-                !conversation_has_image(conv, PERSIST_GATE_IMAGE_URI)
+                actor.pending_image_strip.lock().is_empty() && conversation_has_image(conv, PERSIST_GATE_IMAGE_URI)
             })
             .await;
             assert!(
-                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
+                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
                 "queued strip and completion must resolve timeout-owned work: {conv:?}"
             );
             assert!(actor.pending_image_strip.lock().is_empty());
@@ -807,7 +805,7 @@ async fn non_applied_strip_outcome_still_notifies_the_user() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn server_rejected_strip_persists_when_retry_fails() {
+async fn server_rejected_strip_notifies_when_retry_fails() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -835,28 +833,28 @@ async fn server_rejected_strip_persists_when_retry_fails() {
                 .await;
             let conv = actor.chat_state_handle.get_conversation().await;
             assert!(
-                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
-                "Failed after ServerRejected must persist the strip before the handler returns: {conv:?}"
+                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
+                "canonical image must survive: {conv:?}"
             );
             let sent = drain_gateway_debug(&mut gateway_rx);
             assert!(
-                sent.contains("removed from the conversation"),
-                "persisted Failed strip must tell the user it is permanent, sent: {sent}"
+                sent.contains("left out of the retry"),
+                "expected a request-local notice, sent: {sent}"
             );
 
             actor.handle_sampling_event(completed_event(&rid)).await;
             settle().await;
             let conv = actor.chat_state_handle.get_conversation().await;
             assert!(
-                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
-                "a later Completed must not restore the stripped image: {conv:?}"
+                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
+                "canonical image must survive: {conv:?}"
             );
         })
         .await;
 }
 
 /// Blame is judged on unique URLs: two DISTINCT stripped images are ambiguous and stay request-local.
-/// The same image stored twice is one suspect and persists (both occurrences).
+/// The same image stored twice is one suspect and triggers a single notice.
 #[tokio::test(flavor = "current_thread")]
 async fn multi_image_blame_is_judged_on_unique_urls() {
     let local = tokio::task::LocalSet::new();
@@ -890,7 +888,7 @@ async fn multi_image_blame_is_judged_on_unique_urls() {
                 "ambiguous blame must not delete stored images: {conv:?}"
             );
 
-            // The same URL twice (attached in two turns): one suspect, persists, removing both stored occurrences
+            // The same URL twice (attached in two turns): one suspect, one notice and both stored occurrences remain
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
             let rid = RequestId::from("req-duplicate");
             own_request(&actor, &rid);
@@ -903,12 +901,12 @@ async fn multi_image_blame_is_judged_on_unique_urls() {
                 .await;
             actor.handle_sampling_event(completed_event(&rid)).await;
             let conv = wait_for_conversation(&actor, |conv| {
-                !conversation_has_image(conv, PERSIST_GATE_IMAGE_URI)
+                actor.pending_image_strip.lock().is_empty() && conversation_has_image(conv, PERSIST_GATE_IMAGE_URI)
             })
             .await;
             assert!(
-                !conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
-                "a single unique URL is unambiguous blame: {conv:?}"
+                conversation_has_image(&conv, PERSIST_GATE_IMAGE_URI),
+                "repeated instances of the same image survive: {conv:?}"
             );
             assert!(
                 conversation_has_image(&conv, second_uri),

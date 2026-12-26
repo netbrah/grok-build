@@ -267,6 +267,7 @@ fn wedged_child_handle() -> (
         },
         max_turns: None,
         resolved_tool_overrides: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
+        replay_scopes: Default::default(),
         spawn_snapshot: crate::session::SpawnSnapshot {
             applied_tool_overrides: None,
             memory_mode: None,
@@ -315,6 +316,7 @@ fn wedged_child_handle() -> (
         agent_name: "grok-build".to_string(),
         managed_mcp_proxy_base_url: String::new(),
         session_default_agent_profile: None,
+        last_applied_switch_gen: 0,
         allowed_subagent_types: None,
         hook_registry: None,
         workspace_ops: xai_grok_workspace::WorkspaceOps::for_test(),
@@ -1545,6 +1547,7 @@ fn verbatim_fork_falls_back_to_summary_on_incomplete_tail() {
             ConversationItem::assistant("a1"),
             ConversationItem::user("q2"),
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: String::new().into(),
                 tool_calls: vec![ToolCall {
                     namespace: None,
@@ -1741,7 +1744,12 @@ async fn bootstrap_in_place_resume_reads_existing_transcript() {
             &child,
             &child_dir,
             "test-model",
-            "test-model",
+            &xai_grok_sampler::SamplerConfig {
+                model: "test-model".into(),
+                base_url: "https://example.test".into(),
+                user_id: Some("test-user".into()),
+                ..Default::default()
+            },
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -1773,7 +1781,12 @@ async fn bootstrap_no_fork_is_new() {
             &child,
             Path::new("/tmp"),
             "m",
-            "m",
+            &xai_grok_sampler::SamplerConfig {
+                model: "m".into(),
+                base_url: "https://example.test".into(),
+                user_id: Some("test-user".into()),
+                ..Default::default()
+            },
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -1806,7 +1819,12 @@ async fn bootstrap_fork_without_parent_fails_open() {
             &child,
             Path::new("/tmp"),
             "m",
-            "m",
+            &xai_grok_sampler::SamplerConfig {
+                model: "m".into(),
+                base_url: "https://example.test".into(),
+                user_id: Some("test-user".into()),
+                ..Default::default()
+            },
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -1850,7 +1868,12 @@ async fn bootstrap_fork_live_parent_chat_state_is_forked_with_marker() {
             &child,
             Path::new("/tmp"),
             "m",
-            "m",
+            &xai_grok_sampler::SamplerConfig {
+                model: "m".into(),
+                base_url: "https://example.test".into(),
+                user_id: Some("test-user".into()),
+                ..Default::default()
+            },
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -1934,6 +1957,7 @@ async fn bootstrap_fork_cross_model_child_gets_digest_not_raw_items() {
         ),
         ConversationItem::BackendToolCall(BackendToolCallItem {
             kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                source_affinity: None,
                 id: "raw-1".to_string(),
                 raw: serde_json::json!({
                     "type": "compaction",
@@ -1958,7 +1982,12 @@ async fn bootstrap_fork_cross_model_child_gets_digest_not_raw_items() {
             &child,
             Path::new("/tmp"),
             "model-b",
-            "model-b",
+            &xai_grok_sampler::SamplerConfig {
+                model: "model-b".into(),
+                base_url: "https://example.test".into(),
+                user_id: Some("test-user".into()),
+                ..Default::default()
+            },
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -2039,7 +2068,12 @@ async fn bootstrap_fork_same_model_child_gets_verbatim_mirror() {
             &child,
             Path::new("/tmp"),
             "model-x",
-            "model-x",
+            &xai_grok_sampler::SamplerConfig {
+                model: "model-x".into(),
+                base_url: "https://example.test".into(),
+                user_id: Some("test-user".into()),
+                ..Default::default()
+            },
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -3118,6 +3152,7 @@ async fn bootstrap_native_v2_cross_model_fork_gets_digest_not_raw_items() {
         ),
         ConversationItem::BackendToolCall(BackendToolCallItem {
             kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                source_affinity: None,
                 id: "raw-v2".to_string(),
                 raw: serde_json::json!({
                     "type": "compaction",
@@ -3142,7 +3177,12 @@ async fn bootstrap_native_v2_cross_model_fork_gets_digest_not_raw_items() {
             &child,
             Path::new("/tmp"),
             "model-b",
-            "model-b",
+            &xai_grok_sampler::SamplerConfig {
+                model: "model-b".into(),
+                base_url: "https://example.test".into(),
+                user_id: Some("test-user".into()),
+                ..Default::default()
+            },
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -3193,6 +3233,59 @@ async fn bootstrap_native_v2_cross_model_fork_gets_digest_not_raw_items() {
         BootstrapInitialContext::ResumeAbort(m) => panic!("unexpected abort: {m}"),
     }
 }
+async fn live_native_fork_config(
+    ctx: &mut SubagentSpawnContext,
+    chat: xai_chat_state::ChatStateHandle,
+    model: &str,
+) -> xai_grok_sampler::SamplerConfig {
+    let mut live = chat.capture_transport_binding().await.unwrap();
+    live.config.model = model.into();
+    live.credentials.auth_type = xai_chat_state::AuthType::ApiKey;
+    live.credentials.api_key = Some("fixture".into());
+    chat.install_transport_binding(live).await.unwrap();
+    ctx.parent_chat_state = Some(chat);
+    ctx.parent_session_info = None;
+    let (mut child_config, _) = read_parent_sampling_config(ctx).await;
+    child_config.inherit_replay_scopes(&ctx.sampling_config);
+    child_config
+}
+
+#[tokio::test]
+async fn review_2a_native_v2_fork_matches_live_parent_after_switch() {
+    use xai_grok_sampling_types::{ConversationItem, HistoryProjector};
+
+    let mut ctx = ctx_with_toggle(HashMap::new());
+    ctx.sampling_config.model = "boot".into();
+    let chat = spawn_test_parent_chat_state("boot");
+    let child_config = live_native_fork_config(&mut ctx, chat.clone(), "switched").await;
+    let binding = child_config.replay_affinity(&Default::default());
+    let mut history = vec![
+        ConversationItem::system("parent system"),
+        ConversationItem::user("task"),
+        ConversationItem::assistant_with_model("progress", "switched"),
+    ];
+    HistoryProjector::stamp(&mut history, &binding, 0, &Default::default());
+    chat.replace_conversation(history);
+    let child = SessionInfo {
+        id: acp::SessionId::new("child-v2-switched"),
+        cwd: "/tmp".into(),
+    };
+    let out = bootstrap_initial_context(
+        &native_v2_request(None),
+        None,
+        &ctx,
+        &child,
+        Path::new("/tmp"),
+        "switched",
+        &child_config,
+        super::resume_window::ResumeWindowPolicy {
+            context_window: 128_000,
+            auto_compact_threshold_percent: 85,
+        },
+    ).await;
+    assert!(matches!(out, BootstrapInitialContext::Ready(ic) if ic.verbatim_fork));
+}
+
 /// G6 (item 9, MA-2.4): v2 spawn, SAME-model child ⇒ Verbatim mirror — the
 /// byte-for-byte fork the v1 same-model path already does, now driven by
 /// `ForkDirective::resolve` on the v2 spawn input.
@@ -3201,6 +3294,12 @@ async fn bootstrap_native_v2_same_model_fork_gets_verbatim_mirror() {
     use xai_grok_sampling_types::conversation::ConversationItem;
     let req = native_v2_request(None);
     let mut ctx = ctx_with_toggle(HashMap::new());
+    ctx.sampling_config = xai_grok_sampler::SamplerConfig {
+        model: "model-a".into(),
+        base_url: "https://example.test".into(),
+        api_key: Some("fixture".into()),
+        ..Default::default()
+    };
     ctx.model_id = acp::ModelId::new("model-a");
     let chat = spawn_test_parent_chat_state("model-a");
     chat.replace_conversation(vec![
@@ -3208,8 +3307,7 @@ async fn bootstrap_native_v2_same_model_fork_gets_verbatim_mirror() {
         ConversationItem::user("implement multi-repo fix"),
         ConversationItem::assistant_with_model("noted the multi-repo work", "model-a"),
     ]);
-    ctx.parent_chat_state = Some(chat);
-    ctx.parent_session_info = None;
+    let child_config = live_native_fork_config(&mut ctx, chat, "model-a").await;
     let child = SessionInfo {
         id: acp::SessionId::new("child-v2-samemodel"),
         cwd: "/tmp".into(),
@@ -3221,7 +3319,7 @@ async fn bootstrap_native_v2_same_model_fork_gets_verbatim_mirror() {
             &child,
             Path::new("/tmp"),
             "model-a",
-            "model-a",
+            &child_config,
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -3253,6 +3351,12 @@ async fn bootstrap_native_v2_fork_turns_truncates_to_recent_user_turns() {
     use xai_grok_sampling_types::conversation::ConversationItem;
     let req = native_v2_request(Some(1));
     let mut ctx = ctx_with_toggle(HashMap::new());
+    ctx.sampling_config = xai_grok_sampler::SamplerConfig {
+        model: "model-a".into(),
+        base_url: "https://example.test".into(),
+        api_key: Some("fixture".into()),
+        ..Default::default()
+    };
     ctx.model_id = acp::ModelId::new("model-a");
     let chat = spawn_test_parent_chat_state("model-a");
     chat.replace_conversation(vec![
@@ -3262,8 +3366,7 @@ async fn bootstrap_native_v2_fork_turns_truncates_to_recent_user_turns() {
         ConversationItem::user("SECOND_TASK_MARKER now module B"),
         ConversationItem::assistant_with_model("module B checked", "model-a"),
     ]);
-    ctx.parent_chat_state = Some(chat);
-    ctx.parent_session_info = None;
+    let child_config = live_native_fork_config(&mut ctx, chat, "model-a").await;
     let child = SessionInfo {
         id: acp::SessionId::new("child-v2-truncated"),
         cwd: "/tmp".into(),
@@ -3275,7 +3378,7 @@ async fn bootstrap_native_v2_fork_turns_truncates_to_recent_user_turns() {
             &child,
             Path::new("/tmp"),
             "model-a",
-            "model-a",
+            &child_config,
             super::resume_window::ResumeWindowPolicy {
                 context_window: 128_000,
                 auto_compact_threshold_percent: 85,
@@ -3473,7 +3576,12 @@ async fn native_v2_digest_falls_back_to_metadata_summary_when_llm_compaction_fai
             &child,
             Path::new("/tmp"),
             "model-b",
-            "model-b",
+            &xai_grok_sampler::SamplerConfig {
+                model: "model-b".into(),
+                base_url: "https://example.test".into(),
+                user_id: Some("test-user".into()),
+                ..Default::default()
+            },
             super::resume_window::ResumeWindowPolicy {
                 context_window: 1,
                 auto_compact_threshold_percent: 85,

@@ -426,7 +426,7 @@ mod tests {
                         let outcome = result.expect("MDS_HTTP_DEADLINE").expect("MDS_STRICT_PARSER_SUCCESS");
                         let terminal: serde_json::Value = serde_json::from_str(&case.frames[4].0).unwrap();
                         assert_eq!(outcome, serde_json::json!({
-                            "text": MDS_ORDINARY,
+                            "text": "",
                             "stop_reason": "content_filter",
                             "usage": {
                                 "prompt_tokens": 43, "completion_tokens": 23, "total_tokens": 66,

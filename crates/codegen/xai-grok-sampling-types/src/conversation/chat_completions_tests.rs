@@ -82,6 +82,7 @@ fn test_chat_response_message_to_conversation_item() {
 
     // Simple text response
     let response_msg = ChatResponseMessage {
+        refusal: None,
         role: Role::Assistant,
         content: Some("Hello, world!".to_string()),
         reasoning_content: None,
@@ -96,6 +97,7 @@ fn test_chat_response_message_to_conversation_item() {
 
     // Response with reasoning
     let response_with_reasoning = ChatResponseMessage {
+        refusal: None,
         role: Role::Assistant,
         content: Some("The answer is 42.".to_string()),
         reasoning_content: Some("Let me think step by step...".to_string()),
@@ -113,6 +115,7 @@ fn test_chat_response_message_to_conversation_item() {
 
     // Response with tool calls
     let response_with_tools = ChatResponseMessage {
+        refusal: None,
         role: Role::Assistant,
         content: None,
         reasoning_content: None,
@@ -226,6 +229,7 @@ fn test_multiple_tool_calls_roundtrip() {
 fn test_assistant_with_content_and_tool_calls() {
     // Assistant can have both text content and tool calls
     let assistant = AssistantItem {
+        replay: None,
         content: "Let me help you with that.".into(),
         tool_calls: vec![ToolCall {
             namespace: None,

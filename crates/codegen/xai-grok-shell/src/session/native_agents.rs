@@ -28,6 +28,7 @@ pub(crate) fn message_item(
     if native_enabled && *backend == ApiBackend::Responses {
         return Ok(ConversationItem::BackendToolCall(BackendToolCallItem {
             kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                source_affinity: None,
                 id: message.message_id.clone(),
                 raw: message.native_wire_item().expect("native message"),
                 cross_provider_fallback: None,

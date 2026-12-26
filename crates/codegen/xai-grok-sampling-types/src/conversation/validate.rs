@@ -10,6 +10,8 @@ pub struct MessagesWirePolicy<'a> {
     pub model: &'a str,
     pub max_output_tokens: u32,
     pub streaming: bool,
+    /// Absent unless this attempt actually sends the context beta.
+    pub context_management: Option<crate::ContextManagementCapabilities>,
     pub demoted_betas: &'a [AnthropicBeta],
 }
 
@@ -23,8 +25,10 @@ pub(super) struct WireFacts {
     active_thinking: bool,
     has_temperature: bool,
     forced_tool_choice: bool,
+    hosted: Result<HostedSearch, &'static str>,
     deferred_tools: bool,
     effort: bool,
+    context_edits: Option<Box<[crate::messages::ContextEdit]>>,
 }
 
 impl From<&MessagesRequest> for WireFacts {
@@ -47,12 +51,95 @@ impl From<&MessagesRequest> for WireFacts {
             active_thinking: thinking_active(request.thinking()),
             has_temperature: request.temperature().is_some(),
             forced_tool_choice,
+            hosted: validate_shape(request),
             deferred_tools,
+            context_edits: request.context_management().map(|context| context.edits.clone().into_boxed_slice()),
             effort: request
                 .output_config()
                 .is_some_and(|config| !config.effort.is_absent()),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum HostedSearch {
+    Closed,
+    Pending,
+}
+
+impl EncodedMessagesRequest {
+    /// A pending server result may cross the wire only under a live native plan.
+    pub fn needs_live_search_proof(&self) -> bool {
+        matches!(self.facts.hosted, Ok(HostedSearch::Pending))
+    }
+}
+
+fn validate_shape(request: &MessagesRequest) -> Result<HostedSearch, &'static str> {
+    use crate::messages::{MessageRole, ThinkingConfig};
+
+    if matches!(
+        request.thinking(),
+        Some(ThinkingConfig::Enabled { budget_tokens: 0 })
+    ) {
+        return Err("thinking.budget_tokens");
+    }
+    let mut calls = std::collections::HashSet::new();
+    let mut hosted = std::collections::HashSet::new();
+    for message in request.messages() {
+        let MessageContent::Blocks(blocks) = &message.content else {
+            continue;
+        };
+        for block in blocks {
+            match block {
+                ContentBlock::ToolUse { id, .. } | ContentBlock::ServerToolUse { id, .. } => {
+                    if !matches!(message.role, MessageRole::Assistant)
+                        || id.is_empty()
+                        || !calls.insert(id.as_str())
+                    {
+                        return Err("tool_use.id");
+                    }
+                    if matches!(block, ContentBlock::ServerToolUse { .. }) {
+                        hosted.insert(id.as_str());
+                    }
+                }
+                ContentBlock::ToolSearchToolResult { tool_use_id, .. } => {
+                    if !matches!(message.role, MessageRole::Assistant)
+                        || !hosted.remove(tool_use_id.as_str())
+                    {
+                        return Err("tool_search_tool_result.tool_use_id");
+                    }
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    is_error,
+                    content,
+                    ..
+                } => {
+                    if !matches!(message.role, MessageRole::User)
+                        || tool_use_id.is_empty()
+                        || hosted.contains(tool_use_id.as_str())
+                    {
+                        return Err("tool_result.tool_use_id");
+                    }
+                    if *is_error
+                        && matches!(content, ToolResultContent::Blocks(parts)
+                        if parts.iter().any(|part| matches!(part, ContentBlock::Image { .. })))
+                    {
+                        return Err("tool_result.is_error");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(field) = crate::conversation::outbound_lint::messages_tool_violation(request) {
+        return Err(field);
+    }
+    Ok(if hosted.is_empty() {
+        HostedSearch::Closed
+    } else {
+        HostedSearch::Pending
+    })
 }
 
 fn has_tool_reference(blocks: &[ContentBlock]) -> bool {
@@ -103,9 +190,24 @@ pub fn validate_wire_request(
     for &beta in policy.demoted_betas {
         if (beta == AnthropicBeta::MidConversationToolChanges && facts.deferred_tools)
             || (beta == AnthropicBeta::Effort && facts.effort)
+            || (beta == AnthropicBeta::ContextManagement && facts.context_edits.is_some())
         {
             return Err(DemotedBetaRequired { beta });
         }
+    }
+    if let Some(edits) = facts.context_edits.as_deref() {
+        use crate::messages::ContextEdit::{ClearThinking, ClearToolUses};
+        let permitted = policy.context_management.unwrap_or_default();
+        let valid = matches!(edits, [ClearThinking] | [ClearToolUses] | [ClearThinking, ClearToolUses])
+            && (!edits.contains(&ClearThinking)
+                || (facts.active_thinking && permitted.clear_thinking_20251015))
+            && (!edits.contains(&ClearToolUses) || permitted.clear_tool_uses_20250919);
+        if !valid {
+            return Err(WirePolicyMismatch { field: "context_management" });
+        }
+    }
+    if let Err(field) = facts.hosted {
+        return Err(WirePolicyMismatch { field });
     }
     Ok(())
 }
@@ -123,6 +225,7 @@ mod tests {
         max_output_tokens: 8,
         streaming: false,
         demoted_betas: &[],
+        context_management: None,
     };
 
     fn request() -> MessagesRequestParts {
@@ -273,7 +376,9 @@ mod tests {
     }
 
     #[test]
-    fn demoting_a_beta_invalidates_only_cached_bodies_that_depend_on_it() {
+    fn cached_proofs_reject_zero_thinking_and_invalid_tool_shapes() {
+        let mut zero = request();
+        zero.thinking = Some(ThinkingConfig::Enabled { budget_tokens: 0 });
         let mut deferred = request();
         deferred.tools = Some(
             serde_json::from_value(json!([
@@ -281,7 +386,49 @@ mod tests {
             ]))
             .unwrap(),
         );
+        let mut reference = request();
+        reference.messages = serde_json::from_value(json!([
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"call","name":"search","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call",
+                "content":[{"type":"tool_reference","tool_name":"missing"}]}]}
+        ])).unwrap();
+        let mut error_media = reference.clone();
+        *error_media.messages.last_mut().unwrap() = serde_json::from_value(json!({
+            "role":"user","content":[{"type":"tool_result","tool_use_id":"call","is_error":true,
+                "content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}]
+        })).unwrap();
+        for (parts, field) in [
+            (zero, "thinking.budget_tokens"),
+            (deferred, "H-12"),
+            (reference, "H-11"),
+            (error_media, "tool_result.is_error"),
+        ] {
+            let proof = encode(parts);
+            assert_eq!(
+                validate_wire_request(&proof, POLICY),
+                Err(RequestValidationError::WirePolicyMismatch { field })
+            );
+        }
+    }
+
+    #[test]
+    fn demoting_a_beta_invalidates_only_cached_bodies_that_depend_on_it() {
+        let mut deferred = request();
+        deferred.tools = Some(
+            serde_json::from_value(json!([
+                {"name":"search","input_schema":{"type":"object"}},
+                {"name":"lookup","input_schema":{"type":"object"},"defer_loading":true}
+            ]))
+            .unwrap(),
+        );
         let mut references = request();
+        references.tools = Some(
+            serde_json::from_value(json!([
+                {"name":"lookup","input_schema":{"type":"object"}}
+            ]))
+            .unwrap(),
+        );
         references.messages = serde_json::from_value(json!([
             {"role":"user","content":"hi"},
             {"role":"assistant","content":[{"type":"tool_use","id":"call","name":"search","input":{}}]},

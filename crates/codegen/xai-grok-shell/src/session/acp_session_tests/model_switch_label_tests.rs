@@ -45,7 +45,7 @@ async fn model_switch_relabels_live_agent_and_system_head() {
                 .await
                 .expect("model switch succeeds");
 
-            let conv = actor.chat_state_handle.get_conversation().await;
+            let (_, conv) = actor.chat_state_handle.capture_turn_history().await.unwrap();
             let head = head_text(&conv);
             assert!(
                 head.contains(SWITCH_TARGET_LABEL),
@@ -63,29 +63,41 @@ async fn model_switch_relabels_live_agent_and_system_head() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn relabel_skipped_mid_turn_keeps_prefire_cache() {
+async fn relabel_staged_mid_turn_keeps_prefire_cache_until_publication() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let (actor, _gateway_rx) = build_actor().await;
             actor.compaction.prefire.store(AsyncCompactionCache {
                 note1: "NOTE1".to_owned(),
                 prefix_len: 1,
-                fingerprint: 42,
+                fingerprint: xai_chat_state::CompactionSnapshot::of(&[]),
                 model_slug: "switch-target".to_owned(),
                 pass1_latency_ms: 5,
             });
             actor.state.lock().await.running_task = Some(running_task_stub("running"));
 
-            actor
-                .relabel_agent_system_prompt(SWITCH_TARGET_LABEL.to_owned())
-                .await;
+            let mut switch = super::support::test_model_switch(xai_grok_sampler::SamplerConfig {
+                model: "switch-target".to_owned(),
+                context_window: 256_000,
+                ..Default::default()
+            });
+            switch.apply_prompt_override = true;
+            switch.system_prompt_label = SWITCH_TARGET_LABEL.to_owned();
+            actor.handle_set_session_model(switch).await.expect("stage switch");
 
             assert!(
                 actor.compaction.prefire.has_cache(),
-                "a skipped relabel must not drop a prefire built on the still-live prompt"
+                "a staged relabel must not drop a prefire built on the still-live prompt"
             );
             assert_eq!(
                 xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL,
+                actor.agent.borrow().prompt_context().system_prompt_label
+            );
+            actor.state.lock().await.running_task.take().unwrap().abort();
+            actor.publish_ready_switch().await.unwrap().unwrap();
+            assert!(!actor.compaction.prefire.has_cache());
+            assert_eq!(
+                SWITCH_TARGET_LABEL,
                 actor.agent.borrow().prompt_context().system_prompt_label
             );
         })
@@ -106,7 +118,7 @@ async fn zero_turn_rebuild_renders_switch_target_label() {
                 .await
                 .expect("zero-turn rebuild succeeds");
 
-            let conv = actor.chat_state_handle.get_conversation().await;
+            let (_, conv) = actor.chat_state_handle.capture_turn_history().await.unwrap();
             let head = head_text(&conv);
             assert!(
                 head.contains(SWITCH_TARGET_LABEL),

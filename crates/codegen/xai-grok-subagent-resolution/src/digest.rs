@@ -94,9 +94,12 @@ pub fn plan_forked_context_digest(items: &[ConversationItem], max_chars: usize) 
     let mut split = if turns.is_empty() { 0 } else { turns.len() };
     let mut earlier_items = 0usize;
     while split > 0 {
-        let candidate_start = if split == 1 { 0 } else { turns[split - 2] };
+        let candidate_start = split.checked_sub(2)
+            .and_then(|index| turns.get(index))
+            .copied()
+            .unwrap_or_default();
         let mut tail = String::new();
-        for item in &parent_items[candidate_start..] {
+        for item in parent_items.iter().skip(candidate_start) {
             render_item_to_digest(&mut tail, item);
         }
         if tail.len() > tail_budget && earlier_items != 0 {
@@ -126,7 +129,7 @@ pub fn digest_earlier_source_text(
     let parent_items = non_system_items(items);
     let end = earlier_items.min(parent_items.len());
     let mut out = String::new();
-    for item in &parent_items[..end] {
+    for item in parent_items.iter().take(end) {
         render_item_to_digest(&mut out, item);
     }
     if out.len() > cap_chars {
@@ -159,17 +162,17 @@ pub fn render_forked_context_digest(
             render_item_to_digest(&mut out, item);
         }
     } else {
-        let split = plan.earlier_items.min(parent_items.len());
+        let (earlier, recent) = parent_items.split_at(plan.earlier_items.min(parent_items.len()));
         out.push_str("=== Earlier context (summarized) ===\n");
         match earlier_summary {
             Some(summary) if !summary.trim().is_empty() => {
                 out.push_str(summary.trim());
                 out.push('\n');
             }
-            _ => render_summary(&mut out, &parent_items[..split]),
+            _ => render_summary(&mut out, earlier),
         }
         out.push_str("\n=== Recent turns (verbatim) ===\n");
-        for item in &parent_items[split..] {
+        for item in recent {
             render_item_to_digest(&mut out, item);
         }
     }
@@ -316,6 +319,7 @@ mod tests {
     fn codex_raw(fallback: Option<&str>) -> ConversationItem {
         ConversationItem::BackendToolCall(BackendToolCallItem {
             kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                source_affinity: None,
                 id: "raw-1".to_string(),
                 raw: json!({
                     "type": "compaction",

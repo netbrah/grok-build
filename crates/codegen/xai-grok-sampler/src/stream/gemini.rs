@@ -132,6 +132,7 @@ pub fn stream_generate_content<'a>(
             let chunk_result = match tokio::time::timeout(idle_timeout, stream.next()).await {
                 Ok(Some(chunk_result)) => chunk_result,
                 Ok(None) => break,
+                Err(_) if block_reason.is_some() || final_finish.as_ref().is_some_and(FinishReason::is_content_filter) => break,
                 Err(_elapsed) => {
                     let err = SamplingError::IdleTimeout {
                         elapsed_secs: idle_timeout.as_secs(),
@@ -146,6 +147,7 @@ pub fn stream_generate_content<'a>(
 
             let chunk = match chunk_result {
                 Ok(chunk) => chunk,
+                Err(_) if block_reason.is_some() || final_finish.as_ref().is_some_and(FinishReason::is_content_filter) => break,
                 Err(err) => {
                     yield SamplingEvent::Failed {
                         request_id: request_id.clone(),
@@ -173,6 +175,17 @@ pub fn stream_generate_content<'a>(
                 if pf.block_reason_message.is_some() {
                     block_message = pf.block_reason_message;
                 }
+            }
+
+            // A block is authoritative even if a later candidate reports STOP.
+            if let Some(blocked) = chunk.candidates.iter().find(|candidate|
+                candidate.finish_reason.as_ref().is_some_and(FinishReason::is_content_filter)
+            ) {
+                final_finish = blocked.finish_reason.clone();
+                final_finish_message = blocked.finish_message.clone();
+            }
+            if block_reason.is_some() || final_finish.as_ref().is_some_and(FinishReason::is_content_filter) {
+                continue;
             }
 
             // Only the first candidate is modelled (`candidateCount` is never
@@ -316,12 +329,13 @@ pub fn stream_generate_content<'a>(
         // A prompt-level block arrives with no candidates at all; it is the
         // refusal terminal, never a stream error.
         let raw_stop_reason: Option<String> = match (&final_finish, &block_reason) {
-            (Some(reason), _) => Some(reason.wire_str()),
-            (None, Some(block)) => Some(format!("BLOCKED_{block}")),
+            (_, Some(block)) => Some(format!("BLOCKED_{block}")),
+            (Some(reason), None) => Some(reason.wire_str()),
             (None, None) => None,
         };
 
         let mut stop_reason = match &final_finish {
+            _ if block_reason.is_some() => Some(StopReason::ContentFilter),
             Some(FinishReason::MaxTokens) => Some(StopReason::Length),
             Some(FinishReason::Continuation) => {
                 yield SamplingEvent::Failed {
@@ -351,22 +365,12 @@ pub fn stream_generate_content<'a>(
                 return;
             }
             Some(FinishReason::Stop) => Some(StopReason::Stop),
-            Some(FinishReason::Unknown(wire)) => {
-                tracing::warn!(finish_reason = %wire, "gemini-stream: unrecognized finishReason; completing as Stop");
-                Some(StopReason::Stop)
+            Some(FinishReason::Unknown(_)) => {
+                yield super::invalid_terminal(request_id, "unrecognized generateContent finishReason");
+                return;
             }
-            // Policy reasons (SAFETY, RECITATION, …) are the typed refusal;
-            // OTHER / NO_IMAGE complete for a reason the
-            // transform does not model — the raw value is carried for display
-            // and the turn completes as a plain stop.
-            Some(reason) if *reason != FinishReason::FinishReasonUnspecified => {
-                Some(if reason.is_content_filter() {
-                    StopReason::ContentFilter
-                } else {
-                    StopReason::Stop
-                })
-            }
-            _ if block_reason.is_some() => Some(StopReason::ContentFilter),
+            Some(reason) if reason.is_content_filter() => Some(StopReason::ContentFilter),
+            Some(reason) if *reason != FinishReason::FinishReasonUnspecified => Some(StopReason::Stop),
             _ => {
                 // A stream that ends without a terminal finishReason was cut
                 // mid-generation (the wire always closes a candidate).
@@ -383,6 +387,14 @@ pub fn stream_generate_content<'a>(
             }
         };
 
+        if stop_reason == Some(StopReason::ContentFilter) {
+            assistant_text.clear();
+            thought_text.clear();
+            assistant_tool_calls.clear();
+            native_code_id = None;
+            last_signature = None;
+            call_signature = None;
+        }
         if stop_reason == Some(StopReason::Stop) && !assistant_tool_calls.is_empty() {
             // Completed function calls win over a plain stop: the calls are
             // real model output the agent loop must resolve. Length keeps its
@@ -395,8 +407,7 @@ pub fn stream_generate_content<'a>(
         // valid JSON — the service asserted the call is complete.
         if !matches!(stop_reason, Some(StopReason::Length)) {
             for tc in &assistant_tool_calls {
-                if !tc.arguments.is_empty()
-                    && serde_json::from_str::<serde_json::Value>(&tc.arguments).is_err()
+                if !serde_json::from_str::<serde_json::Value>(&tc.arguments).is_ok_and(|v| v.is_object())
                 {
                     let message = format!("tool call `{}` arguments are not valid JSON", tc.name);
                     yield SamplingEvent::Failed {
@@ -486,6 +497,7 @@ pub fn stream_generate_content<'a>(
             }));
         }
         items.push(ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: std::sync::Arc::<str>::from(assistant_text),
             tool_calls: assistant_tool_calls,
             // Replay ownership follows the requested routing identity, not

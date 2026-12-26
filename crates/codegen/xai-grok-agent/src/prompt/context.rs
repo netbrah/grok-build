@@ -304,6 +304,11 @@ pub struct RenderedPrompt {
     system_prompt: String,
 }
 impl RenderedPrompt {
+    /// Inspect a prepared prompt without replacing the live agent.
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
     pub(crate) fn into_parts(self) -> (PromptContext, String) {
         (self.prompt_context, self.system_prompt)
     }

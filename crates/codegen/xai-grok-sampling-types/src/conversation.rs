@@ -10,6 +10,12 @@ pub mod local_tool_search_guard;
 pub mod native_search_history;
 pub mod outbound_lint;
 pub mod projection;
+mod replay;
+#[cfg(test)]
+mod replay_tests;
+pub use replay::*;
+mod prefix;
+pub use prefix::{PrefixPurpose, lineage_cache_key};
 mod responses;
 mod rules_generated;
 pub mod tool_name;
@@ -21,8 +27,9 @@ pub use gemini::{
     same_gemini_model, thinking_config,
 };
 pub use messages::{
-    build_messages_request, build_messages_request_for_session, has_non_raw_messages_discovery,
-    messages_server_discovery_raw_round_trips,
+    d2_answer_reference_names as discovery_reference_names,
+    build_messages_request, build_messages_request_for_route, build_messages_request_for_session, has_non_raw_messages_discovery,
+    messages_server_discovery_raw_round_trips, tool_search_d2_input_schema,
 };
 pub use responses::{
     DeclaredToolSurface, SearchAdmission, TOOL_SEARCH_DECLARATION_TYPE,
@@ -513,6 +520,9 @@ pub struct UserItem {
 /// Old sessions on disk may still carry a `reasoning` field; serde silently ignores it on read (no `deny_unknown_fields`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssistantItem {
+    /// Accepted response provenance. Absent on legacy and synthetic records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<Box<ReplayMetadata>>,
     /// Text content of the response
     pub content: Arc<str>,
     /// Tool calls made by the assistant (client must execute these locally)
@@ -707,6 +717,8 @@ impl BackendToolCallItem {
 /// it as visible assistant output.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodexRawInputItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_affinity: Option<Box<ReplayAffinity>>,
     /// Stable local identity used by replay/dedup helpers. The provider does
     /// not require an `id` on every compact item.
     pub id: String,
@@ -1218,6 +1230,9 @@ impl LengthPolicy {
 /// A complete conversation request that can be sent to either API.
 #[derive(Debug, Clone, Default)]
 pub struct ConversationRequest {
+    /// Clones of a compiled prefix share a generation until the prefix changes.
+    pub prefix_generation: Option<Arc<()>>,
+    pub prefix_purpose: Option<PrefixPurpose>,
     /// The conversation items (messages)
     pub items: Vec<ConversationItem>,
     /// Available tools (client-side, sent as Function definitions)
@@ -1645,6 +1660,7 @@ pub fn codex_compact_output_to_conversation_items(
             .unwrap_or_else(|| format!("codex_compact_{index}_{item_type}"));
         retained.push(ConversationItem::BackendToolCall(BackendToolCallItem {
             kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                source_affinity: None,
                 id: provider_id,
                 raw,
                 cross_provider_fallback: None,
@@ -1735,17 +1751,20 @@ pub fn drop_model_bound_items(items: &mut Vec<ConversationItem>) -> usize {
 /// forward hazard). Returns the count dropped; `0` on a clean request is
 /// the fail-closed no-op (byte-identical serialized input). Idempotent.
 pub fn drop_orphaned_tool_results(items: &mut Vec<ConversationItem>) -> usize {
-    // Owned ids: the set must not borrow `items` (the `retain` below
-    // mutably borrows the same vec).
-    let live_call_ids: std::collections::HashSet<String> = items
-        .iter()
-        .flat_map(|item| match item {
-            ConversationItem::Assistant(assistant) => assistant
-                .tool_calls
-                .iter()
-                .map(|call| call.id.to_string())
-                .collect::<Vec<_>>(),
-            ConversationItem::BackendToolCall(call) => vec![call.id().to_string()],
+    use replay::PairId;
+    let mut live_call_ids = std::collections::HashSet::new();
+    for item in items.iter() {
+        match item {
+            ConversationItem::Assistant(a) => {
+                for (ordinal, call) in a.tool_calls.iter().enumerate() {
+                    if let Some(id) = PairId::call(a, ordinal, &call.id) {
+                        live_call_ids.insert(id);
+                    }
+                }
+            }
+            ConversationItem::BackendToolCall(call) => {
+                live_call_ids.insert(PairId::Opaque(call.id()));
+            }
             // A discovery `call_id` is deliberately NOT a live-call owner: a client
             // `tool_search` is answered by a `tool_search_output`, never by a
             // `function_call_output`, so counting it here would keep a genuinely
@@ -1756,16 +1775,27 @@ pub fn drop_orphaned_tool_results(items: &mut Vec<ConversationItem>) -> usize {
             | ConversationItem::System(_)
             | ConversationItem::User(_)
             | ConversationItem::ToolResult(_)
-            | ConversationItem::Reasoning(_) => Vec::new(),
+            | ConversationItem::Reasoning(_) => {}
+        }
+    }
+    let orphans: std::collections::HashSet<_> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| match item {
+            ConversationItem::ToolResult(result)
+                if !PairId::result(&result.tool_call_id).any(|id| live_call_ids.contains(&id)) =>
+            {
+                Some(index)
+            }
+            _ => None,
         })
         .collect();
     let before = items.len();
-    items.retain(|item| {
-        !matches!(
-            item,
-            ConversationItem::ToolResult(result)
-                if !live_call_ids.contains(result.tool_call_id.as_str())
-        )
+    let mut index = 0;
+    items.retain(|_| {
+        let keep = !orphans.contains(&index);
+        index += 1;
+        keep
     });
     before.saturating_sub(items.len())
 }
@@ -2434,6 +2464,7 @@ impl ConversationItem {
     /// Create an assistant message
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::Assistant(AssistantItem {
+            replay: None,
             content: Arc::<str>::from(content.into()),
             tool_calls: Vec::new(),
             model_id: None,
@@ -2447,6 +2478,7 @@ impl ConversationItem {
     /// Callers should push that item to the conversation list separately.
     pub fn assistant_with_model(content: impl Into<String>, model_id: impl Into<String>) -> Self {
         Self::Assistant(AssistantItem {
+            replay: None,
             content: Arc::<str>::from(content.into()),
             tool_calls: Vec::new(),
             model_id: Some(model_id.into()),
@@ -2458,6 +2490,7 @@ impl ConversationItem {
     /// Create an assistant message that makes tool calls
     pub fn assistant_tool_calls(tool_calls: Vec<ToolCall>) -> Self {
         Self::Assistant(AssistantItem {
+            replay: None,
             content: Arc::<str>::from(""),
             tool_calls,
             model_id: None,
@@ -2962,7 +2995,7 @@ impl ConversationRequest {
     ) -> Vec<RawInputItemReplacement> {
         let mut replacements = Vec::new();
         let mut input_item_index = 0usize;
-        for item in &self.items {
+        for item in &HistoryProjector::wire_history(&self.items, ReplayWire::Responses, false).items {
             let value = match item {
                 ConversationItem::BackendToolCall(backend) => match (dialect, &backend.kind) {
                     (
@@ -4219,6 +4252,7 @@ mod tests {
         let mut items = vec![
             ConversationItem::user("question"),
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: std::sync::Arc::<str>::from("answer with a tool call"),
                 tool_calls: vec![ToolCall {
                     namespace: None,
@@ -4311,6 +4345,7 @@ mod tests {
             vec![
                 ConversationItem::user("question"),
                 ConversationItem::Assistant(AssistantItem {
+                    replay: None,
                     content: std::sync::Arc::<str>::from("answer with a tool call"),
                     tool_calls: vec![ToolCall {
                         namespace: None,
@@ -5114,6 +5149,7 @@ mod tests {
         let root = "/home/user/project";
 
         let mut items = vec![ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: format!("I'll read the file at {worktree}/src/main.rs").into(),
             tool_calls: vec![
                 ToolCall {
@@ -5210,6 +5246,7 @@ mod tests {
             ),
             // Assistant with tool calls for the fix
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: format!("I'll fix the bug in {worktree}/src/main.rs").into(),
                 tool_calls: vec![ToolCall {
                     namespace: None,
@@ -5299,6 +5336,7 @@ mod tests {
         let mut items = vec![
             ConversationItem::system(format!("Working in {root}.")),
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: format!("I previously edited {root}/src/main.rs").into(),
                 tool_calls: vec![ToolCall {
                     namespace: None,
@@ -7730,6 +7768,7 @@ mod tests {
         });
         let item = ConversationItem::BackendToolCall(BackendToolCallItem {
             kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                source_affinity: None,
                 id: "raw_message_0".to_string(),
                 raw: raw.clone(),
                 cross_provider_fallback: None,
@@ -7858,6 +7897,7 @@ mod tests {
         });
         let item = ConversationItem::BackendToolCall(BackendToolCallItem {
             kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                source_affinity: None,
                 id: "codex_compact_0_compaction".to_string(),
                 raw: raw.clone(),
                 cross_provider_fallback: Some("recent transcript".to_string()),
@@ -8011,6 +8051,7 @@ mod tests {
             }),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                    source_affinity: None,
                     id: "codex76".to_string(),
                     raw: codex_raw,
                     cross_provider_fallback: None,
@@ -8279,6 +8320,7 @@ mod enc_affinity_mf6_tests {
             reasoning_no_ciphertext(Some("East US 2")),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                    source_affinity: None,
                     id: "codex_compaction_0".to_string(),
                     raw: carrier_raw.clone(),
                     cross_provider_fallback: None,
@@ -8294,6 +8336,7 @@ mod enc_affinity_mf6_tests {
             reasoning_no_ciphertext(None),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                    source_affinity: None,
                     id: "codex_compaction_0".to_string(),
                     raw: carrier_raw.clone(),
                     cross_provider_fallback: None,
@@ -8335,6 +8378,7 @@ mod enc_affinity_mf6_tests {
             reasoning_with_ciphertext(None),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                    source_affinity: None,
                     id: "codex_compaction_0".to_string(),
                     raw: carrier_raw,
                     cross_provider_fallback: None,
@@ -8370,6 +8414,7 @@ mod enc_affinity_mf6_tests {
             reasoning_no_ciphertext(None),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                    source_affinity: None,
                     id: "codex_compaction_0".to_string(),
                     raw: carrier_raw,
                     cross_provider_fallback: None,

@@ -199,6 +199,7 @@ mod tests {
 
     fn make_assistant(text: &str) -> ConversationItem {
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: text.into(),
             tool_calls: vec![],
             model_id: None,

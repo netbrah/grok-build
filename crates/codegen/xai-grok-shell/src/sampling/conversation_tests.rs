@@ -49,6 +49,7 @@ fn fork_filter_consecutive_users_with_tool_calls() {
         ConversationItem::user("prefix"),
         ConversationItem::user("query"),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: String::new().into(),
             tool_calls: vec![ToolCall {
                 namespace: None,
@@ -77,6 +78,7 @@ fn fork_filter_preserves_complete_tool_turn() {
     let mut items = vec![
         ConversationItem::user("q"),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: String::new().into(),
             tool_calls: vec![ToolCall {
                 namespace: None,
@@ -102,6 +104,7 @@ fn fork_filter_strips_incomplete_tool_turn() {
         ConversationItem::assistant("a1"),
         ConversationItem::user("q2"),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: String::new().into(),
             tool_calls: vec![ToolCall {
                 namespace: None,
@@ -157,6 +160,7 @@ fn fork_filter_keeps_multi_tool_turn_with_reasoning_between_results() {
         ConversationItem::user("q"),
         ConversationItem::Reasoning(xai_grok_sampling_types::synthesized_reasoning_item("plan").into()),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: String::new().into(),
             tool_calls: vec![
                 ToolCall {

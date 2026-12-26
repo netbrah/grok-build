@@ -14,6 +14,7 @@
 pub mod actor;
 pub mod attribution;
 mod beta;
+pub mod cache_monitor;
 pub mod client;
 pub mod commands;
 pub mod config;
@@ -27,6 +28,7 @@ mod wire_order_replay;
 pub mod metrics;
 mod prewarm;
 pub mod provider;
+mod replay;
 mod request_compression;
 pub mod retry;
 pub mod sampling_log;

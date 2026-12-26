@@ -7,7 +7,6 @@
 
 use super::*;
 
-use super::side_call::AuxCall;
 use crate::session::helpers::{session_recap, session_summary};
 
 /// Upper bound on the title-refresh model call so a hung backend cannot hold the one-at-a-time refresh slot indefinitely.
@@ -86,7 +85,7 @@ impl SessionActor {
             return;
         }
 
-        let title = self.generate_refreshed_title(conversation).await;
+        let title = self.generate_refreshed_title().await;
 
         // No await past here, so an abort can only land before the commit.
         if self.title_refresh_generation.get() != generation {
@@ -109,12 +108,9 @@ impl SessionActor {
         }
     }
 
-    /// One tool-free model call producing a cleaned whole-conversation title, or `None` on any setup/model failure or empty output.
-    pub(crate) async fn generate_refreshed_title(
-        &self,
-        conversation: Vec<ConversationItem>,
-    ) -> Option<String> {
-        let setup = match self.prepare_side_call().await {
+    /// Reuse parent declarations and reject any tool output before saving a title.
+    pub(crate) async fn generate_refreshed_title(&self) -> Option<String> {
+        let mut setup = match self.prepare_side_call().await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(error = %e, "title refresh: failed to prepare sampling client");
@@ -123,31 +119,16 @@ impl SessionActor {
         };
         let instruction = session_summary::title_refresh_instruction(self.reminder_wrapper_tag());
         let items = session_recap::budget_instruction_items(
-            conversation,
+            std::mem::take(&mut setup.history),
             instruction,
             setup.strip_reasoning,
             setup.context_window,
         );
-        // Deliberately tool-free: unlike the turn summary, the request carries no tools
-        // The model then can't spend the call on a tool invocation that would leave empty text and burn the checkpoint
-        // (The conversation prefix still shares the parent prompt-cache key.)
-        let request = match self.parent_cached_request_with_history_entry(
-            AuxCall {
-                items,
-                tools: ToolSpecBundle::default(),
-                hosted_tools: Vec::new(),
-                model: setup.model.clone(),
-                supports_search_tool: setup.binding.config.supports_search_tool,
-                tool_search_variants: setup.binding.config.tool_search_variants.clone(),
-                reasoning_effort: setup.reasoning_effort,
-                ultra_wire_effort: setup.ultra_wire_effort,
-                backend: setup.client.api_backend(),
-                conv_id: format!("title-refresh-{}", uuid::Uuid::new_v4()),
-                req_id: format!("xai-title-refresh-{}", uuid::Uuid::new_v4()),
-                pending_switch: setup.pending_switch().cloned(),
-                responses_dialect: setup.binding.config.responses_dialect,
-            },
-            setup.history_entry(),
+        let mut request = match self.build_side_call_request(
+            &setup,
+            items,
+            format!("title-refresh-{}", uuid::Uuid::new_v4()),
+            format!("xai-title-refresh-{}", uuid::Uuid::new_v4()),
         ) {
             Ok(request) => request,
             Err(error) => {
@@ -156,6 +137,15 @@ impl SessionActor {
             }
         };
 
+        if !request.tools.is_empty()
+            || !request.hosted_tools.is_empty()
+            || request
+                .server_tools
+                .as_ref()
+                .is_some_and(|tools| !tools.is_empty())
+        {
+            request.tool_choice = Some(xai_grok_sampling_types::ConversationToolChoice::None);
+        }
         #[cfg(test)]
         super::side_call::tests::record_auxiliary_send("title", &request);
         let response = match tokio::time::timeout(

@@ -464,12 +464,13 @@ impl SessionActor {
             LAZINESS_CLASSIFIER_TIMEOUT_MS,
         ));
         tokio::pin!(timeout);
+        let request = super::side_call::utility_request(sampling_client.api_backend(), request);
         let sampler_future = sampling_client.conversation_collect(request);
         tokio::pin!(sampler_future);
         let response = loop {
             tokio::select! {
                 biased;
-                out = &mut sampler_future => match out {
+                out = &mut sampler_future => match out.and_then(super::side_call::require_text_response) {
                     Ok(response) => break response,
                     Err(err) => {
                         let detail = err.to_string();

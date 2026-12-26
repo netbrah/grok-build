@@ -52,6 +52,32 @@ struct AttemptReport {
         Option<xai_grok_sampling_types::conversation::native_search_history::NativeAttemptEvidence>,
 }
 
+/// Capture authenticated the ordinary Messages views before replay metadata
+/// existed. Only a complete match can transfer those links to the stamped rows.
+/// A mismatched observation keeps its original digests for the history guard.
+fn stamp_completed_views(
+    items: &mut [xai_grok_sampling_types::ConversationItem],
+    digests: Option<&mut [String]>,
+    stamp: impl FnOnce(&mut [xai_grok_sampling_types::ConversationItem]),
+) {
+    use crate::messages_continuation::native_view_digest;
+    let verified = digests.filter(|expected| {
+        !expected.is_empty()
+            && expected.len() == items.len()
+            && items.iter().zip(expected.iter()).all(|(item, digest)| {
+                native_view_digest(item).as_ref() == Some(digest)
+            })
+    });
+    stamp(items);
+    if let Some(verified) = verified {
+        for (item, digest) in items.iter().zip(verified) {
+            if let Some(stamped) = native_view_digest(item) {
+                *digest = stamped;
+            }
+        }
+    }
+}
+
 impl From<AttemptOutcome> for AttemptReport {
     fn from(outcome: AttemptOutcome) -> Self {
         Self {
@@ -294,6 +320,11 @@ pub(crate) async fn run_request_task_with_native_capture(
     }
 
     let mut request = request;
+    let binding = client.replay_affinity(&request);
+    let head = request.items.len() as u64;
+    let watermark = xai_grok_sampling_types::ReplayPlan::capture(&request.items).watermark();
+    let mut pending_replay = None;
+    let mut replay_attempted = false;
     let mut native_attempt = 0u64;
     let mut retry_count: u32 = 0;
     // Doom-loop recovery keeps its own resample budget, independent of the transport/empty budget above
@@ -342,8 +373,14 @@ pub(crate) async fn run_request_task_with_native_capture(
         // iteration. A pre-HTTP validation failure is terminal, same as a
         // classifier Fatal for an invalid request.
         if client.api_backend() == ApiBackend::Messages && request.encoded.is_none() {
-            match client.encode_conversation_messages(&request) {
-                Ok(carrier) => request.encoded = Some(carrier),
+            match client.finalize_conversation_messages(&request) {
+                Ok((projected, carrier)) => {
+                    // Keep the send copy paired with the bytes it produced.
+                    // Reapplying media projection to the original would discard
+                    // this valid carrier on every transport retry.
+                    request = projected;
+                    request.encoded = Some(carrier);
+                }
                 Err(err) => {
                     native_guard.init_failed(native_ordinal);
                     let terminal_event_queued = emit_failed(&event_tx, &request_id, &err);
@@ -355,7 +392,15 @@ pub(crate) async fn run_request_task_with_native_capture(
 
         // Once the resample budget is spent, the attempt runs with the abort disarmed so it can complete and be accepted as-is
         let doom_check = doom_policy.filter(|_| doom_retry_count < doom_max_retries);
-        let outcome = run_one_attempt(
+        let status = client.track_attempt_status();
+        let route = client.replay_affinity(&request);
+        let sample = crate::cache_monitor::PromptCacheBreakMonitor::capture(&request, &route);
+        let permit = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => None,
+            permit = crate::cache_monitor::PromptCacheFanout::join(&request, &route) => Some(permit),
+        };
+        let send = run_one_attempt(
             &client,
             request.clone(),
             request_id.clone(),
@@ -376,8 +421,11 @@ pub(crate) async fn run_request_task_with_native_capture(
                 .map(|value| value.as_str())
                 .filter(|value| !value.is_empty()),
         )
-        .instrument(sampling_span.clone())
-        .await;
+        .instrument(sampling_span.clone());
+        let outcome = match permit {
+            Some(permit) => crate::cache_monitor::FANOUT.scope(permit, send).await,
+            None => send.await,
+        };
 
         let effective_max_retries =
             if retry_policy.retry_only_before_output && output_observed.load(Ordering::Relaxed) {
@@ -386,15 +434,70 @@ pub(crate) async fn run_request_task_with_native_capture(
                 max_retries
             };
 
-        let AttemptReport { outcome, evidence } = outcome;
-        if let Some(evidence) = evidence {
+        let AttemptReport { outcome, mut evidence } = outcome;
+        // HTTP rejections and typed in-stream errors take the same terminal
+        // path as provider stop reasons, before auth or payload recovery.
+        let outcome = match outcome {
+            AttemptOutcome::InitFailed { error } | AttemptOutcome::Failed { error, .. }
+                if error.is_policy_refusal() =>
+            {
+                AttemptOutcome::Completed {
+                    response: Box::new(crate::stream::refusal_response(
+                        None, None, request.model.clone(), None,
+                    )),
+                    metrics: Default::default(),
+                }
+            }
+            other => other,
+        };
+        if !matches!(&outcome, AttemptOutcome::Completed { .. })
+            && let Some(evidence) = evidence.take()
+        {
             native_guard.emit(evidence);
+        }
+        // A corrected send owns exactly one terminal. A later transport retry
+        // must never authorize its suppression, even for the same request ID.
+        let pending = pending_replay.take();
+        if let AttemptOutcome::InitFailed { error } = &outcome
+            && !replay_attempted
+            && retry_count < effective_max_retries
+            && !cancel_token.is_cancelled()
+            && error.should_retry_header() != Some(false)
+            && let Some(next) = native_attempt.checked_add(1)
+            && client.replay_affinity(&request) == binding
+            && let Some(candidate) = crate::replay::begin(&mut request, error, &binding, next, head)
+        {
+            replay_attempted = true;
+            pending_replay = Some(candidate);
+            retry_count += 1;
+            emit_model_bound_stripped(&event_tx, &request_id, 1);
+            emit_retrying(&event_tx, &request_id, retry_count, effective_max_retries, error);
+            continue;
         }
         match outcome {
             AttemptOutcome::Completed {
                 mut response,
                 mut metrics,
             } => {
+                use xai_grok_sampling_types::{HistoryProjector, ReplayOverlay, RetryContext, RetryTerminal, StopReason};
+                let mut accepted = ReplayOverlay::default();
+                let actual = client.replay_affinity(&request);
+                if let Some(candidate) = pending
+                    && !cancel_token.is_cancelled()
+                    && matches!(response.stop_reason, Some(StopReason::Stop | StopReason::ToolCalls))
+                {
+                    let _ = candidate.finish(
+                        RetryContext { attempt_id: native_attempt, head: request.items.len() as u64, binding: &actual },
+                        status.load(Ordering::Relaxed),
+                        RetryTerminal::Completed,
+                        &mut accepted,
+                    );
+                }
+                if !cancel_token.is_cancelled()
+                    && matches!(response.stop_reason, Some(StopReason::Stop | StopReason::ToolCalls))
+                {
+                    crate::cache_monitor::PromptCacheBreakMonitor::completed(sample);
+                }
                 completion.merge_doom_loop_signals(
                     response
                         .doom_loop_signals
@@ -432,6 +535,17 @@ pub(crate) async fn run_request_task_with_native_capture(
                         .map(|value| value.as_str())
                         .filter(|value| !value.is_empty()),
                 );
+                stamp_completed_views(
+                    &mut response.items,
+                    evidence.as_mut().map(|attempt| attempt.view_digests.as_mut_slice()),
+                    |items| {
+                        HistoryProjector::stamp(items, &actual, watermark, &accepted);
+                        HistoryProjector::bind_calls(&request.items, items);
+                    },
+                );
+                if let Some(evidence) = evidence {
+                    native_guard.emit(evidence);
+                }
                 // Emit Completed only after the loop succeeds; the L2 stream's terminal event was suppressed by `run_one_attempt`
                 let terminal_event_queued = event_tx
                     .send(SamplingEvent::Completed {
@@ -464,7 +578,7 @@ pub(crate) async fn run_request_task_with_native_capture(
                     finish_reason = context.finish_reason_str(),
                     first_choice_seen = context.first_choice_seen,
                     model = %context.model,
-                    "empty response from model: {reason} (retrying)",
+                    "empty response from model: {reason}",
                     reason = context.reason,
                 );
                 let err = SamplingError::EmptyResponse { context };
@@ -612,28 +726,7 @@ async fn apply_retry_decision(
     let rate_limit_threshold = config
         .rate_limit_retry_threshold
         .unwrap_or(retry_policy.rate_limit_retry_threshold);
-    // AFFINITY-POLICY-1 (apex-ayl.75): the gateway's 401 tags-config
-    // fail-fast arrives as SamplingError::Auth (the client maps every 401 to
-    // Auth), which classify_error's leading auth gate would terminate before
-    // the model-bound arm is consulted. A message-keyed model-bound 401 is
-    // recoverable — strip + retry-once-then-terminate — even though the wire
-    // shape is auth-shaped, so the model-bound check runs first (mirror of
-    // the HY placement inside classify_error: model-bound before the fatal
-    // gates). For every non-model-bound error this is a no-op, and a genuine
-    // credential 401 never matches the needle — it keeps the auth-gate
-    // terminal path (key refresh).
-    // XW-ENC-AFFINITY-1 (apex-mf6): the surgical SIG-ENC-BOUNDARY check runs
-    // ABOVE the model-bound check (a strict subset of family 1): the
-    // request's own ciphertext is boundary-incompatible, so the payload is
-    // bulk-stripped (carriers excluded) with NO store write — the coarse
-    // model-bound arm (store-persisting) must never see this class.
-    let decision = if err.is_enc_boundary_error() {
-        RetryDecision::StripEncryptedAndRetry
-    } else if err.is_model_bound_history_error() {
-        RetryDecision::RetryWithModelBoundStateStrip
-    } else {
-        classify_error(err, *retry_count, max_retries, rate_limit_threshold)
-    };
+    let decision = classify_error(err, *retry_count, max_retries, rate_limit_threshold);
 
     // Connection-reset / broken-pipe on body upload often means nginx rejected an oversized payload before responding 413
     // Strip images proactively before any retry of those errors so we don't burn budget re-uploading the same large body
@@ -738,75 +831,11 @@ async fn apply_retry_decision(
             }
             true
         }
-        RetryDecision::RetryWithModelBoundStateStrip => {
-            // Provenance: hyper-grok-build@45e984f3 packages/ai/xai-grok-sampler/src/actor/request_task.rs:413-436 :: fail-closed single-retry arm (adapted — ledger §CROSSWIRE-1)
-            let stripped = request.strip_model_bound_state();
-            if stripped == 0 {
-                // The classifier matched but the request carries no removable
-                // continuation state. Re-sending the same payload cannot help:
-                // fail closed instead of burning a retry that would re-fail.
-                let terminal_event_queued = emit_failed(event_tx, request_id, err);
-                send_completion(completion, Err(clone_error(err)), terminal_event_queued);
-                return false;
-            }
-            // The request changed: the cached carrier is stale.
-            request.invalidate_encoded();
-            *retry_count += 1;
-            tracing::warn!(
-                stripped,
-                model = %config.model,
-                "model-bound history rejected; retrying with portable transcript"
-            );
-            // XSWITCH-1 (apex-ayl.58): the consumer persists this strip to stored
-            // history when the request terminals (house seam of ImagesStripped).
-            emit_model_bound_stripped(event_tx, request_id, stripped);
-            emit_retrying(
-                event_tx,
-                request_id,
-                *retry_count,
-                max_retries.max(*retry_count),
-                err,
-            );
-            true
-        }
-        RetryDecision::StripEncryptedAndRetry => {
-            // XW-ENC-AFFINITY-1 (apex-mf6, design §3.3): the request's OWN
-            // ciphertext is boundary-incompatible (SIG-ENC-BOUNDARY 503/400)
-            // — BULK-STRIP every reasoning item's encrypted_content
-            // (carriers EXCLUDED — a stripped carrier payload is an
-            // unrecoverable 400) and retry once. A mismatch means the
-            // REQUEST's routing is wrong, so per-item selective strip would
-            // just cascade. PAYLOAD-ONLY: no store write, NO
-            // ModelBoundStateStripped event (that event makes the consumer
-            // persist the strip to stored history — the store keeps
-            // ciphertext + mint_tag; re-pinning recovers continuity).
-            let stripped =
-                xai_grok_sampling_types::strip_reasoning_encrypted_content(&mut request.items);
-            if stripped == 0 {
-                // Fail closed (the no-loop guard): nothing left to strip;
-                // a second same-class rejection is unreachable by
-                // construction, but if observed the turn fails with the
-                // original error (never a retry that would re-fail).
-                let terminal_event_queued = emit_failed(event_tx, request_id, err);
-                send_completion(completion, Err(clone_error(err)), terminal_event_queued);
-                return false;
-            }
-            // The request changed: the cached carrier is stale.
-            request.invalidate_encoded();
-            *retry_count += 1;
-            tracing::warn!(
-                stripped,
-                model = %config.model,
-                "SIG-ENC-BOUNDARY: bulk-stripped reasoning ciphertext (payload-only); retrying"
-            );
-            emit_retrying(
-                event_tx,
-                request_id,
-                *retry_count,
-                max_retries.max(*retry_count),
-                err,
-            );
-            true
+        // Only the structured, attempt-bound recovery above can remove a sidecar.
+        RetryDecision::RetryWithModelBoundStateStrip | RetryDecision::StripEncryptedAndRetry => {
+            let terminal_event_queued = emit_failed(event_tx, request_id, err);
+            send_completion(completion, Err(clone_error(err)), terminal_event_queued);
+            false
         }
         RetryDecision::EmitToSession(emitted_err) => {
             let terminal_event_queued = emit_failed(event_tx, request_id, &emitted_err);
@@ -1020,6 +1049,11 @@ async fn run_one_attempt(
                     outcome
                 };
             let status = match &outcome {
+                AttemptOutcome::Completed { response, .. }
+                    if response.stop_reason == Some(xai_grok_sampling_types::StopReason::ContentFilter) =>
+                {
+                    NativeResponseStatus::PartialTerminal(NativeUnavailable::Failed)
+                }
                 AttemptOutcome::Completed { .. } => NativeResponseStatus::Accepted,
                 AttemptOutcome::Cancelled => {
                     NativeResponseStatus::PartialTerminal(NativeUnavailable::Cancelled)
@@ -1144,6 +1178,11 @@ async fn drive_l2(
                 Some(SamplingEvent::Completed { response, metrics, .. }) => {
                     output_observed.store(true, Ordering::Relaxed);
                     await_first_output_span.take();
+                    if response.stop_reason == Some(xai_grok_sampling_types::StopReason::ContentFilter) {
+                        let mut response = response;
+                        crate::stream::discard_refused_items(&mut response);
+                        return AttemptOutcome::Completed { response, metrics };
+                    }
                     let mut all_triggers = Vec::new();
                     merge_signal_labels(
                         &mut all_triggers,
@@ -1211,7 +1250,11 @@ async fn drive_l2(
                         .lock()
                         .ok()
                         .and_then(|mut g| g.take());
-                    let error = raw.unwrap_or_else(|| synthesize_from_info(&info));
+                    let error = if info.error_code.as_ref().is_some_and(ApiErrorCode::is_policy_refusal) {
+                        synthesize_from_info(&info)
+                    } else {
+                        raw.unwrap_or_else(|| synthesize_from_info(&info))
+                    };
                     let recovery_items = if matches!(error, SamplingError::DoomLoopDetected { .. }) {
                         failed_response.take_items()
                     } else {
@@ -1274,6 +1317,7 @@ async fn drive_l2(
                             | SamplingEvent::ToolSearchCompleted { .. }
                             | SamplingEvent::MessagesToolSearchDisplay { .. }
                     ) {
+                        crate::cache_monitor::PromptCacheFanout::release();
                         output_observed.store(true, Ordering::Relaxed);
                         await_first_output_span.take();
                     }
@@ -1303,7 +1347,7 @@ fn retag(event: SamplingEvent, _request_id: &RequestId) -> SamplingEvent {
 
 /// Reconstruct a [`SamplingError`] from a [`SamplingErrorInfo`] when there is no captured raw error in the cell.
 /// The L2 transform fires synthesised Failed events for idle timeouts, `ResponseFailed`, and server error events.
-fn synthesize_from_info(info: &SamplingErrorInfo) -> SamplingError {
+pub(crate) fn synthesize_from_info(info: &SamplingErrorInfo) -> SamplingError {
     match info.kind {
         SamplingErrorKind::IdleTimeout => SamplingError::IdleTimeout {
             elapsed_secs: info
@@ -1316,17 +1360,30 @@ fn synthesize_from_info(info: &SamplingErrorInfo) -> SamplingError {
             message: info.message.clone(),
             credential: info.credential,
         },
-        // Must stay Serialization: EventStreamError is retryable, and a response-parse failure is deterministic on retry
+        // A response-parse failure is deterministic on retry.
         // `info.message` is the variant's rendered Display, so rebuild via the constructor that owns the prefix-stripping
         SamplingErrorKind::Serialization => {
             SamplingError::serialization_from_rendered(&info.message)
         }
+        SamplingErrorKind::Http if info.is_retryable => SamplingError::StreamError {
+            error_type: "transient".to_owned(),
+            message: info.message.clone(),
+            code: None,
+        },
         SamplingErrorKind::Http => SamplingError::EventStreamError(info.message.clone()),
         SamplingErrorKind::Api | SamplingErrorKind::RateLimited => {
-            let status = info
+            let Some(status) = info
                 .status_code
                 .and_then(|c| reqwest::StatusCode::from_u16(c).ok())
-                .unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+            else {
+                // A protocol failure carries no HTTP status. Keep only the
+                // explicit transient classification made by the wire decoder.
+                return SamplingError::StreamError {
+                    error_type: if info.is_retryable { "transient" } else { "unknown" }.into(),
+                    message: info.message.clone(),
+                    code: info.error_code.clone(),
+                };
+            };
             SamplingError::Api {
                 status,
                 message: info.message.clone(),
@@ -2238,6 +2295,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum NativeFixtureEnd {
         Complete,
+        Overloaded,
+        Refusal,
         Failed,
         Disconnected,
         Pause,
@@ -2261,6 +2320,11 @@ mod tests {
                 frames.push(json!({"type":"message_stop"}));
             }
             NativeFixtureEnd::Failed => frames.push(json!({"type":"error","error":{"type":"invalid_request_error","message":"native fixture failure"}})),
+            NativeFixtureEnd::Overloaded => frames.push(json!({"type":"error","error":{"type":"overloaded_error","message":"temporarily unavailable"}})),
+            NativeFixtureEnd::Refusal => {
+                frames.push(json!({"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"input_tokens":10,"output_tokens":2}}));
+                frames.push(json!({"type":"message_stop"}));
+            }
             NativeFixtureEnd::Disconnected => {}
         }
         frames
@@ -2393,8 +2457,39 @@ mod tests {
         assert_eq!(attempt.usage["thinking_tokens"], 0);
         assert!(attempt.stream_complete && attempt.admitted);
         assert_eq!(attempt.blocks.len(), 2);
+        use sha2::Digest;
+        assert!(response.items.iter().any(|item| matches!(
+            item, xai_grok_sampling_types::ConversationItem::Assistant(a) if a.replay.is_some()
+        )));
+        assert_eq!(attempt.view_digests.len(), response.items.len());
+        for (item, digest) in response.items.iter().zip(&attempt.view_digests) {
+            let bytes = serde_json::to_vec(std::slice::from_ref(item)).unwrap();
+            assert_eq!(*digest, format!("{:x}", sha2::Sha256::digest(bytes)));
+        }
+        let evidence_index = events.iter().position(|event| matches!(
+            event, SamplingEvent::NativeAttemptEvidence { .. }
+        )).unwrap();
+        let completed_index = events.iter().position(|event| matches!(
+            event, SamplingEvent::Completed { .. }
+        )).unwrap();
+        assert!(evidence_index < completed_index);
         let raw: serde_json::Value = serde_json::from_str(&attempt.blocks[1].raw).unwrap();
         assert_eq!(raw["input"], serde_json::json!({"query":"account"}));
+    }
+
+    #[test]
+    fn native_history_capture_mismatch_cannot_authorize_new_digests() {
+        use xai_grok_sampling_types::ConversationItem;
+        let mut items = [ConversationItem::user("first"), ConversationItem::user("second")];
+        let original = items.each_ref().map(|item| {
+            crate::messages_continuation::native_view_digest(item).unwrap()
+        });
+        let mut digests = original.clone();
+        items[1] = ConversationItem::user("foreign");
+        super::stamp_completed_views(&mut items, Some(&mut digests), |views| {
+            views[0] = ConversationItem::user("changed");
+        });
+        assert_eq!(digests, original);
     }
 
     #[tokio::test]
@@ -2431,11 +2526,32 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn refusal_and_incomplete_native_attempts_never_resubmit() {
+        let _retry_env = xai_grok_test_support::EnvGuard::unset("GROK_MAX_RETRIES");
+        for end in [NativeFixtureEnd::Refusal, NativeFixtureEnd::Disconnected, NativeFixtureEnd::Failed] {
+            let (result, events, requests) = run_native_fixture(
+                vec![native_script(end), native_script(NativeFixtureEnd::Complete)], 3,
+            ).await;
+            assert_eq!(requests, 1);
+            assert_eq!(native_attempts(&events).len(), 1);
+            assert!(!events.iter().any(|event| matches!(event, SamplingEvent::Retrying { .. })));
+            if matches!(end, NativeFixtureEnd::Refusal) {
+                let (response, _) = result.result.unwrap();
+                assert_eq!(response.stop_reason, Some(xai_grok_sampling_types::StopReason::ContentFilter));
+                assert_eq!(response.usage.unwrap().completion_tokens, 2);
+            } else {
+                assert!(result.result.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn native_history_retry_preserves_distinct_attempts() {
         let _retry_env = xai_grok_test_support::EnvGuard::unset("GROK_MAX_RETRIES");
         for last in [NativeFixtureEnd::Complete, NativeFixtureEnd::Failed] {
             let (result, events, requests) = run_native_fixture(
-                vec![native_script(NativeFixtureEnd::Failed), native_script(last)],
+                vec![native_script(NativeFixtureEnd::Overloaded), native_script(last)],
                 2,
             )
             .await;
@@ -3272,9 +3388,7 @@ mod tests {
         );
     }
 
-    /// A StreamError-sourced info has `status_code: None`; synthesis falls back to a 500 Api error.
-    /// That fallback must stay inside the classifier's 400|500 gate.
-    /// Otherwise coded mid-stream image rejections silently stop stripping after the round trip.
+    /// A structured image rejection keeps its code even without an HTTP status.
     #[test]
     fn synthesize_stream_sourced_info_still_classifies_for_strip() {
         let original = SamplingError::StreamError {
@@ -3370,7 +3484,7 @@ mod tests {
             ..Default::default()
         };
         let mut client = SamplingClient::new(config.clone()).expect("test client");
-        let error = SamplingError::EventStreamError("retry me".into());
+        let error = SamplingError::EventStreamError("connection reset".into());
 
         let should_continue = apply_retry_decision(
             &error,
@@ -3442,12 +3556,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_decision_model_bound_strip_retries_once_then_terminates() {
-        // CROSSWIRE-1: the reactive strip is a fail-closed ONE retry.
-        // Attempt 1: the classifier matched and the request carries model-bound
-        // items -> strip (>0) -> exactly one retry with the portable transcript.
-        // Attempt 2: the same rejection on the now-stripped request -> strip == 0
-        // -> terminal (no second retry; the loop cannot continue).
+    async fn unqualified_400_preserves_model_bound_history() {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (completion_tx, completion_rx) = oneshot::channel();
         let mut completion = CompletionState::new(Some(completion_tx));
@@ -3471,7 +3580,7 @@ mod tests {
         let cancel_token = CancellationToken::new();
         let parent = tracing::Span::none();
 
-        // Attempt 1: strips the model-bound items and retries once.
+        let before = serde_json::to_value(&request.items).unwrap();
         let continue1 = apply_retry_decision(
             &err,
             &mut retry_count,
@@ -3487,54 +3596,9 @@ mod tests {
             &parent,
         )
         .await;
-        assert!(
-            continue1,
-            "first model-bound rejection with strippable state retries"
-        );
-        assert_eq!(retry_count, 1, "exactly one retry is debited");
-        assert!(
-            request.items.iter().all(|i| {
-                !matches!(
-                    i,
-                    xai_grok_sampling_types::ConversationItem::Reasoning(_)
-                        | xai_grok_sampling_types::ConversationItem::BackendToolCall(_)
-                )
-            }),
-            "the retry carries the portable (stripped) transcript"
-        );
-        assert!(
-            matches!(
-                event_rx.recv().await,
-                Some(SamplingEvent::ModelBoundStateStripped { stripped, .. }) if stripped == 2
-            ),
-            "XSWITCH-1: the strip event carries both model-bound items and precedes the retry"
-        );
-        assert!(
-            matches!(event_rx.recv().await, Some(SamplingEvent::Retrying { .. })),
-            "a retrying event is emitted for the recovery retry"
-        );
-
-        // Attempt 2: the same rejection on the stripped request -> terminal.
-        let continue2 = apply_retry_decision(
-            &err,
-            &mut retry_count,
-            5,
-            &RetryPolicy::default(),
-            &event_tx,
-            &request_id,
-            &mut request,
-            &mut client,
-            &config,
-            &cancel_token,
-            &mut completion,
-            &parent,
-        )
-        .await;
-        assert!(
-            !continue2,
-            "a second rejection with nothing left to strip is terminal (cannot loop)"
-        );
-        assert_eq!(retry_count, 1, "no second retry is debited");
+        assert!(!continue1);
+        assert_eq!(retry_count, 0);
+        assert_eq!(serde_json::to_value(&request.items).unwrap(), before);
         assert!(
             matches!(event_rx.recv().await, Some(SamplingEvent::Failed { .. })),
             "the terminal rejection emits a failed event"
@@ -3544,16 +3608,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_decision_auth_shaped_401_tags_config_strips_and_retries_once_then_terminates() {
-        // AFFINITY-POLICY-1 (apex-ayl.75): the gateway 401 tags-config
-        // fail-fast arrives as SamplingError::Auth (the client maps every
-        // 401 to Auth). The model-bound check must be consulted BEFORE the
-        // auth gate so this one recoverable shape gets the .58 contract:
-        // strip + retry-once-then-terminate.
-        // Attempt 1: classifier matched (message-keyed needle) + the request
-        // carries model-bound items -> strip (>0) -> exactly one retry.
-        // Attempt 2: same rejection on the stripped request -> strip == 0
-        // -> terminal (fail closed, no loop).
+    async fn unqualified_401_preserves_model_bound_history() {
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (completion_tx, completion_rx) = oneshot::channel();
         let mut completion = CompletionState::new(Some(completion_tx));
@@ -3584,8 +3639,7 @@ mod tests {
         let cancel_token = CancellationToken::new();
         let parent = tracing::Span::none();
 
-        // Attempt 1: the auth-SHAPED error must still take the model-bound
-        // strip arm (classified before the auth gate), not EmitToSession.
+        let before = serde_json::to_value(&request.items).unwrap();
         let continue1 = apply_retry_decision(
             &err,
             &mut retry_count,
@@ -3601,55 +3655,9 @@ mod tests {
             &parent,
         )
         .await;
-        assert!(
-            continue1,
-            "the 401 tags-config rejection with strippable state must retry once \
-             (classified model-bound, not a terminal auth error)"
-        );
-        assert_eq!(retry_count, 1, "exactly one retry is debited");
-        assert!(
-            request.items.iter().all(|i| {
-                !matches!(
-                    i,
-                    xai_grok_sampling_types::ConversationItem::Reasoning(_)
-                        | xai_grok_sampling_types::ConversationItem::BackendToolCall(_)
-                )
-            }),
-            "the retry carries the portable (stripped) transcript"
-        );
-        assert!(
-            matches!(
-                event_rx.recv().await,
-                Some(SamplingEvent::ModelBoundStateStripped { stripped, .. }) if stripped == 2
-            ),
-            "the strip event carries both model-bound items and precedes the retry"
-        );
-        assert!(
-            matches!(event_rx.recv().await, Some(SamplingEvent::Retrying { .. })),
-            "a retrying event is emitted for the recovery retry"
-        );
-
-        // Attempt 2: the same rejection on the stripped request -> terminal.
-        let continue2 = apply_retry_decision(
-            &err,
-            &mut retry_count,
-            5,
-            &RetryPolicy::default(),
-            &event_tx,
-            &request_id,
-            &mut request,
-            &mut client,
-            &config,
-            &cancel_token,
-            &mut completion,
-            &parent,
-        )
-        .await;
-        assert!(
-            !continue2,
-            "a second 401 with nothing left to strip is terminal (fail closed, cannot loop)"
-        );
-        assert_eq!(retry_count, 1, "no second retry is debited");
+        assert!(!continue1);
+        assert_eq!(retry_count, 0);
+        assert_eq!(serde_json::to_value(&request.items).unwrap(), before);
         assert!(
             matches!(event_rx.recv().await, Some(SamplingEvent::Failed { .. })),
             "the terminal rejection emits a failed event"
@@ -3733,6 +3741,7 @@ mod tests {
         let mut reasoning = t::synthesized_reasoning_item("OLD_ORDER_THINKING");
         reasoning.encrypted_content = Some("sig-order-400".to_string());
         let mut assistant = t::AssistantItem {
+            replay: None,
             content: "portable answer".into(),
             tool_calls: Vec::new(),
             // Unowned signed blocks are suppressed before the first send.
@@ -3761,7 +3770,11 @@ mod tests {
     fn order_400_refusal() -> xai_grok_test_support::ScriptedResponse {
         xai_grok_test_support::ScriptedResponse::json(
             400,
-            serde_json::from_str(ORDER_400_BODY).expect("order 400 capture is json"),
+            {
+                let mut body: serde_json::Value = serde_json::from_str(ORDER_400_BODY).unwrap();
+                body["error"]["code"] = "invalid_signature".into();
+                body
+            },
         )
     }
 
@@ -3838,7 +3851,14 @@ mod tests {
             Duration::from_secs(30),
             sampler.submit_and_collect_with_config(
                 RequestId::from("order-400"),
-                order_400_request(),
+                {
+                    let mut request = order_400_request();
+                    let binding = config.replay_affinity(&request);
+                    xai_grok_sampling_types::HistoryProjector::stamp(
+                        &mut request.items, &binding, 0, &Default::default(),
+                    );
+                    request
+                },
                 config,
             ),
         )
@@ -3926,13 +3946,25 @@ mod tests {
                 .filter(|event| matches!(event, SamplingEvent::ModelBoundStateStripped { .. }))
                 .count(),
             1,
-            "exactly one persisted strip event"
+            "exactly one request-local strip event"
         );
-        assert!(
-            run.result.result.is_ok(),
-            "the stripped retry succeeds: {:?}",
-            run.result.result.as_ref().err()
-        );
+        let (response, _) = run.result.result.as_ref().unwrap();
+        assert_eq!(xai_grok_sampling_types::ReplayPlan::capture(&response.items).overlay.committed().len(), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn order_400_retry_http_200_eof_and_error_never_commit() {
+        use xai_grok_test_support::{ScriptedResponse, SseEvent};
+        for events in [
+            vec![],
+            vec![SseEvent::data(r#"{"type":"error","error":{"type":"invalid_request_error","message":"failure"}}"#)],
+        ] {
+            let run = run_order_400(vec![order_400_refusal(), ScriptedResponse::sse(events)]).await;
+            assert_eq!(run.bodies.len(), 2);
+            assert!(run.result.result.is_err());
+            assert!(!run.events.iter().any(|ev| matches!(ev, SamplingEvent::Completed { .. })));
+        }
     }
 
     #[tokio::test]
@@ -3958,15 +3990,9 @@ mod tests {
             .result
             .as_ref()
             .expect_err("the turn fails with the original order 400");
-        let rendered = err.to_string();
-        assert!(
-            rendered.contains("redacted_thinking"),
-            "terminal error keeps the original message: {rendered}"
-        );
-        assert!(
-            rendered.contains("cannot be modified"),
-            "terminal error keeps the original message: {rendered}"
-        );
+        assert!(matches!(err, SamplingError::Api {
+            error_code: Some(xai_grok_sampling_types::ApiErrorCode::ReplayRejected { .. }), ..
+        }));
         assert!(
             run.events
                 .iter()
@@ -3982,31 +4008,25 @@ mod tests {
 
 #[cfg(test)]
 mod enc_boundary_mf6_tests {
-    //! apex-mf6 (XW-ENC-AFFINITY-1) RED U3 — the surgical
-    //! `StripEncryptedAndRetry` arm driven through the ACTUAL
-    //! `apply_retry_decision` seam. Pre-cut: compile-fails (the arm +
-    //! `ReasoningItemStore` wrapper are absent).
-
     use super::*;
-    use reqwest::StatusCode;
+    use xai_grok_sampling_types as t;
 
     fn sig_enc_request() -> ConversationRequest {
-        use xai_grok_sampling_types as t;
         let carrier_raw = serde_json::json!({
             "type": "compaction",
-            "encrypted_content": "litellm_enc:ZXlJbGVI;carrier-ciphertext",
+            "encrypted_content": "opaque;carrier-ciphertext",
         });
         ConversationRequest {
             items: vec![
                 t::ConversationItem::user("q1"),
                 t::ConversationItem::Reasoning(t::ReasoningItemStore {
                     item: t::rs::ReasoningItem {
-                        id: Some("encitem_sig_enc_1".to_string()),
+                        id: Some("rs_fixture_1".to_string()),
                         summary: vec![t::rs::SummaryPart::SummaryText(t::rs::SummaryTextContent {
                             text: "minted under EU2".to_string(),
                         })],
                         content: None,
-                        encrypted_content: Some("litellm_enc:ZXlJbGVI;first".to_string()),
+                        encrypted_content: Some("opaque;first".to_string()),
                         status: None,
                     },
                     mint_tag: Some("East US 2".to_string()),
@@ -4015,12 +4035,12 @@ mod enc_boundary_mf6_tests {
                 t::ConversationItem::assistant("a1"),
                 t::ConversationItem::Reasoning(t::ReasoningItemStore {
                     item: t::rs::ReasoningItem {
-                        id: Some("encitem_sig_enc_2".to_string()),
+                        id: Some("rs_fixture_2".to_string()),
                         summary: vec![t::rs::SummaryPart::SummaryText(t::rs::SummaryTextContent {
                             text: "untagged mint".to_string(),
                         })],
                         content: None,
-                        encrypted_content: Some("litellm_enc:ZXlJbGVI;second".to_string()),
+                        encrypted_content: Some("opaque;second".to_string()),
                         status: None,
                     },
                     mint_tag: None,
@@ -4028,193 +4048,110 @@ mod enc_boundary_mf6_tests {
                 }),
                 t::ConversationItem::BackendToolCall(t::BackendToolCallItem {
                     kind: t::BackendToolKind::CodexRawInput(t::CodexRawInputItem {
+                        source_affinity: None,
                         id: "codex_compaction_0".to_string(),
                         raw: carrier_raw,
                         cross_provider_fallback: None,
                         mint_tag: Some("East US 2".to_string()),
                     }),
                 }),
+                t::ConversationItem::assistant("a2"),
                 t::ConversationItem::user("q2"),
             ],
             ..Default::default()
         }
     }
 
+
     #[tokio::test]
-    async fn retry_decision_sig_enc_boundary_bulk_strips_payload_only_u3() {
-        // D3 contract, driven end-to-end through the dispatch seam:
-        // Attempt 1: SIG-ENC-BOUNDARY 503 + ciphertext present -> BULK strip
-        // of every reasoning item (carriers EXCLUDED) -> exactly one retry
-        // with the mutated IN-FLIGHT master. PAYLOAD-ONLY: no store write,
-        // NO ModelBoundStateStripped event (the store keeps ciphertext +
-        // mint_tag; re-pinning recovers continuity).
-        // Attempt 2: the same rejection on the stripped request ->
-        // stripped == 0 -> terminal (the no-loop guard; unreachable by
-        // construction, the guard makes it safe).
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-        let (completion_tx, completion_rx) = oneshot::channel();
-        let mut completion = CompletionState::new(Some(completion_tx));
-        let mut retry_count = 0;
-        let mut request = sig_enc_request();
+    #[serial_test::serial]
+    async fn replay_encrypted_401_retries_once_before_auth_and_accepts_overlay() {
+        use xai_grok_test_support::{MockInferenceServer, ScriptedResponse};
+        let _retry_env = xai_grok_test_support::EnvGuard::unset("GROK_MAX_RETRIES");
+        let server = MockInferenceServer::start().await.unwrap();
+        server.set_response("recovered");
+        server.enqueue_response(
+            "/v1/responses",
+            ScriptedResponse::json(401, serde_json::json!({
+                "error":{"code":"invalid_encrypted_content","item_id":"rs_fixture_1"}
+            })),
+        );
         let config = SamplerConfig {
-            base_url: "http://localhost".into(),
-            model: "gpt-5.6-terra".into(),
+            api_backend: ApiBackend::Responses,
+            model: "test".into(),
+            base_url: server.url(),
+            api_key: Some("fixture".into()),
+            max_retries: Some(1),
             ..Default::default()
         };
-        let mut client = SamplingClient::new(config.clone()).expect("test client");
-        let err = SamplingError::Api {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "litellm.ServiceUnavailableError: The deployment that produced this encrypted_content is currently unavailable (likely cooled down), and no deployment on the same encryption boundary is configured. Retry later or configure a deployment with the same (api_base, api_key).".into(),
-            model_metadata: None,
-            retry_after_secs: None,
-            should_retry: None,
-            error_code: None,
-        };
-        let request_id = RequestId::from("sig-enc");
-        let cancel_token = CancellationToken::new();
-        let parent = tracing::Span::none();
-
-        let continue1 = apply_retry_decision(
-            &err,
-            &mut retry_count,
-            5,
-            &RetryPolicy::default(),
-            &event_tx,
-            &request_id,
-            &mut request,
-            &mut client,
-            &config,
-            &cancel_token,
-            &mut completion,
-            &parent,
-        )
-        .await;
-        assert!(continue1, "SIG-ENC-BOUNDARY with strippable ciphertext retries");
-        assert_eq!(retry_count, 1, "exactly one retry is debited (bounded max-1)");
-
-        // bulk: BOTH reasoning ciphertexts gone, field-level (items survive)
-        let mut reasoning_seen = 0;
-        for item in &request.items {
-            if let xai_grok_sampling_types::ConversationItem::Reasoning(r) = item {
-                reasoning_seen += 1;
-                assert!(r.item.encrypted_content.is_none(), "bulk strip removed every reasoning ciphertext");
-                // payload-only: the mint provenance survives the strip
-                // (the store keeps ciphertext + mint_tag; re-pin recovers)
-                let _ = r.mint_tag;
+        let mut request = sig_enc_request();
+        request.items.retain(|item| !matches!(item, t::ConversationItem::BackendToolCall(_)));
+        for item in &mut request.items {
+            if let t::ConversationItem::Reasoning(r) = item {
+                r.mint_tag = None;
             }
         }
-        assert_eq!(reasoning_seen, 2, "reasoning items survive the FIELD-level bulk strip");
-        // carrier EXCLUDED: its ciphertext is intact (retain-only, D2)
-        let carrier_idx = request
-            .items
-            .iter()
-            .position(|i| matches!(i, xai_grok_sampling_types::ConversationItem::BackendToolCall(_)))
-            .expect("carrier present");
-        if let xai_grok_sampling_types::ConversationItem::BackendToolCall(b) = &request.items[carrier_idx] {
-            if let xai_grok_sampling_types::BackendToolKind::CodexRawInput(raw) = &b.kind {
-                assert!(
-                    raw.raw.get("encrypted_content").is_some(),
-                    "carriers are EXCLUDED from the bulk strip (retain-only)"
-                );
-            } else {
-                panic!("carrier kind changed");
-            }
-        } else {
-            panic!("carrier missing");
-        }
-
-        // PAYLOAD-ONLY: no ModelBoundStateStripped event (that event makes
-        // the consumer persist the strip to the STORE — D3 forbids it);
-        // the only events are the retry pair.
-        let ev1 = event_rx.recv().await.expect("first event");
-        assert!(
-            !matches!(ev1, SamplingEvent::ModelBoundStateStripped { .. }),
-            "D3: the surgical arm must NOT emit ModelBoundStateStripped (no store write)"
-        );
-        assert!(
-            matches!(ev1, SamplingEvent::Retrying { .. }),
-            "expected the retrying event first, got: {ev1:?}"
-        );
-        assert!(event_rx.try_recv().is_err(), "no further events (no strip event)");
-
-        // Attempt 2: nothing left to strip -> terminal, fail closed.
-        let continue2 = apply_retry_decision(
-            &err,
-            &mut retry_count,
-            5,
-            &RetryPolicy::default(),
-            &event_tx,
-            &request_id,
-            &mut request,
-            &mut client,
-            &config,
-            &cancel_token,
-            &mut completion,
-            &parent,
-        )
-        .await;
-        assert!(!continue2, "second same-class after bulk-strip is terminal (no-loop guard)");
-        assert_eq!(retry_count, 1, "no second retry is debited");
-        assert!(
-            matches!(event_rx.recv().await, Some(SamplingEvent::Failed { .. })),
-            "the terminal rejection emits a failed event"
-        );
-        let collected = completion_rx.await.expect("terminal completion sent");
-        assert!(collected.result.is_err(), "the turn fails with the original error");
+        let route = config.replay_affinity(&request);
+        t::HistoryProjector::stamp(&mut request.items, &route, 0, &Default::default());
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let sampler = crate::actor::SamplerActor::spawn(config.clone(), RetryPolicy::default(), events);
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            sampler.submit_and_collect_with_config(RequestId::from("encrypted-replay"), request.clone(), config),
+        ).await.unwrap();
+        let (response, _) = result.result.unwrap();
+        let bodies: Vec<_> = server.requests().into_iter()
+            .filter(|entry| entry.path == "/v1/responses")
+            .filter_map(|entry| entry.body.map(|value| value.to_string())).collect();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies.first().unwrap().contains(";first"));
+        assert!(!bodies.last().unwrap().contains(";first"));
+        assert!(bodies.iter().all(|body| body.contains(";second")));
+        assert!(serde_json::to_string(&request.items).unwrap().contains(";first"));
+        assert_eq!(t::ReplayPlan::capture(&response.items).overlay.committed().len(), 1);
     }
 
-    #[tokio::test]
-    async fn retry_decision_sig_enc_400_dispatches_same_arm_u3() {
-        // the 400 invalid_encrypted_content shape takes the same surgical
-        // arm (D3: both verbatim phrasings, one class).
-        let (event_tx, _event_rx) = mpsc::unbounded_channel();
-        let (completion_tx, _completion_rx) = oneshot::channel();
-        let mut completion = CompletionState::new(Some(completion_tx));
-        let mut retry_count = 0;
-        let mut request = sig_enc_request();
+    #[test]
+    fn replay_401_identifies_one_ciphertext_and_requires_matching_terminal() {
+        use t::{HistoryProjector, ReplayPlan, RetryContext, RetryTerminal};
+        let mut canonical = sig_enc_request();
         let config = SamplerConfig {
-            base_url: "http://localhost".into(),
-            model: "gpt-5.6-terra".into(),
+            api_backend: ApiBackend::Responses,
+            model: "test".into(),
+            base_url: "https://example.invalid".into(),
+            api_key: Some("fixture".into()),
             ..Default::default()
         };
-        let mut client = SamplingClient::new(config.clone()).expect("test client");
-        let err = SamplingError::Api {
-            status: StatusCode::BAD_REQUEST,
-            message: "The encrypted content SYNTH could not be verified. Reason: Encrypted content could not be decrypted or parsed.".into(),
-            model_metadata: None,
-            retry_after_secs: None,
-            should_retry: None,
-            error_code: Some(ApiErrorCode::Other("invalid_encrypted_content".to_string())),
-        };
-        let request_id = RequestId::from("sig-enc-400");
-        let cancel_token = CancellationToken::new();
-        let parent = tracing::Span::none();
-        let continued = apply_retry_decision(
-            &err,
-            &mut retry_count,
-            5,
-            &RetryPolicy::default(),
-            &event_tx,
-            &request_id,
-            &mut request,
-            &mut client,
-            &config,
-            &cancel_token,
-            &mut completion,
-            &parent,
-        )
-        .await;
-        assert!(continued, "SIG-ENC 400 bulk-strips and retries once");
-        assert_eq!(retry_count, 1);
-        assert!(
-            request.items.iter().all(|i| {
-                !matches!(
-                    i,
-                    xai_grok_sampling_types::ConversationItem::Reasoning(r)
-                        if r.item.encrypted_content.is_some()
-                )
-            }),
-            "all reasoning ciphertext stripped on the 400 arm"
-        );
+        let route = config.replay_affinity(&canonical);
+        HistoryProjector::stamp(&mut canonical.items, &route, 0, &Default::default());
+        let error = crate::replay::rejection(401,
+            br#"{"error":{"code":"invalid_encrypted_content","item_id":"rs_fixture_1"}}"#).unwrap();
+        let context = RetryContext { attempt_id: 2, head: 8, binding: &route };
+        for (terminal, attempt_id, head, status, accept) in [
+            (RetryTerminal::UnexpectedEof, 2, 8, 200, false),
+            (RetryTerminal::Failed, 2, 8, 200, false),
+            (RetryTerminal::Cancelled, 2, 8, 200, false),
+            (RetryTerminal::Completed, 1, 8, 200, false),
+            (RetryTerminal::Completed, 2, 9, 200, false),
+            (RetryTerminal::Completed, 2, 8, 401, false),
+            (RetryTerminal::Completed, 2, 8, 200, true),
+        ] {
+            let mut request = canonical.clone();
+            let pending = crate::replay::begin(&mut request, &error, &route, 2, 8).unwrap();
+            let body = serde_json::to_string(&request.items).unwrap();
+            assert!(!body.contains(";first"));
+            assert!(body.contains(";second") && body.contains("carrier-ciphertext"));
+            assert!(body.contains("minted under EU2"));
+            let mut overlay = t::ReplayOverlay::default();
+            let result = pending.finish(RetryContext { attempt_id, head, ..context }, status, terminal, &mut overlay);
+            assert_eq!(result.accepted, accept);
+            assert_eq!(overlay.committed().len(), usize::from(accept));
+        }
+        let ambiguous = crate::replay::rejection(401, br#"{"error":{"param":"encrypted_content"}}"#).unwrap();
+        assert!(crate::replay::begin(&mut canonical, &ambiguous, &route, 2, 8).is_none());
+        assert!(serde_json::to_string(&canonical.items).unwrap().contains(";first"));
+        assert!(ReplayPlan::capture(&canonical.items).overlay.committed().is_empty());
+        assert!(crate::replay::rejection(401, br#"{"error":{"message":"encrypted_content"}}"#).is_none());
+        assert!(crate::replay::rejection(503, br#"{"error":{"code":"encrypted_content"}}"#).is_none());
     }
 }

@@ -250,6 +250,7 @@ impl NativeHistorySession {
         sampling.max_retries = Some(max_attempts);
         actor.chat_state_handle.update_sampling_config(sampling);
         let mut credentials = actor.chat_state_handle.get_credentials().await;
+        credentials.auth_type = xai_chat_state::AuthType::ApiKey;
         credentials.api_key = Some("test-key".into());
         actor.chat_state_handle.update_credentials(credentials);
         let (sampler_tx, mut sampler_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1651,8 +1652,22 @@ fn native_history_parent_pause_frames() -> Vec<serde_json::Value> {
 }
 
 fn native_response_observation(response: &xai_grok_sampling_types::ConversationResponse) -> Value {
+    // Independent loopback servers allocate different ports and credential scopes.
+    let mut items = response.items.clone();
+    for item in &mut items {
+        if let ConversationItem::Assistant(assistant) = item
+            && let Some(binding) = assistant.replay.as_mut().and_then(|meta| meta.affinity.as_mut())
+        {
+            if binding.endpoint_origin.starts_with("http://127.0.0.1:") {
+                binding.endpoint_origin = "loopback".into();
+            }
+            if binding.account_scope.starts_with("local:") {
+                binding.account_scope = "local".into();
+            }
+        }
+    }
     json!({
-        "items": response.items,
+        "items": items,
         "usage": response.usage,
         "stop_reason": response.stop_reason,
         "stop_message": response.stop_message,
@@ -6047,7 +6062,7 @@ async fn r21a_grow_ledger(
 ) -> Arc<xai_chat_state::persistence::native::NativeCheckpoint> {
     let started = std::time::Instant::now();
     let checkpoint =
-        r21_guard_growth(started, r21a_grow_ledger_inner(session, server, boundary)).await;
+        r21_guard_growth(started, Box::pin(r21a_grow_ledger_inner(session, server, boundary))).await;
     eprintln!(
         "R21d growth witness=terminal elapsed_ms={} generations={} blocks_per_response={} boundary={boundary:?}",
         started.elapsed().as_millis(),
@@ -6174,7 +6189,7 @@ async fn r21_terminal_generation_boundary(usage_only: bool, boundary: NativeRetr
     let started = std::time::Instant::now();
     let server = MockInferenceServer::start().await.unwrap();
     let session = NativeHistorySession::with_retries(&server, 2).await;
-    let before = r21a_grow_ledger(&session, &server, boundary).await;
+    let before = Box::pin(r21a_grow_ledger(&session, &server, boundary)).await;
     let mut config = session
         .actor
         .chat_state_handle
@@ -6204,13 +6219,14 @@ async fn r21_terminal_generation_boundary(usage_only: bool, boundary: NativeRetr
             );
         }
     }
-    let first = r21a_partial_frames(1, 0);
+    let mut first = r21a_partial_frames(1, 0);
+    first.last_mut().unwrap()["error"]["type"] = json!("overloaded_error");
     let second = if usage_only {
         r21a_partial_frames(0, 0)
     } else {
         r21a_partial_frames(1, (copies / 8).min(NATIVE_BLOCK_BYTES / 2) as usize)
     };
-    let ordinary = r21h_unleased_retry(first.clone(), second.clone()).await;
+    let ordinary = Box::pin(r21h_unleased_retry(first.clone(), second.clone())).await;
     server.enqueue_response("/v1/messages", native_history_script(first));
     server.enqueue_response("/v1/messages", native_history_script(second));
     session
@@ -6419,8 +6435,8 @@ fn native_history_terminal_generation_copies_are_reserved() {
                 .build()
                 .unwrap();
             tokio::task::LocalSet::new().block_on(&runtime, async {
-                r21_terminal_generation_boundary(true, NativeRetryBoundary::Fit).await;
-                r21_terminal_generation_boundary(false, NativeRetryBoundary::Fit).await;
+                Box::pin(r21_terminal_generation_boundary(true, NativeRetryBoundary::Fit)).await;
+                Box::pin(r21_terminal_generation_boundary(false, NativeRetryBoundary::Fit)).await;
             });
         })
         .unwrap()
@@ -6440,8 +6456,8 @@ fn native_history_terminal_generation_copy_refusal_preserves_retry() {
                 .build()
                 .unwrap();
             tokio::task::LocalSet::new().block_on(&runtime, async {
-                r21_terminal_generation_boundary(true, NativeRetryBoundary::Refusal).await;
-                r21_terminal_generation_boundary(false, NativeRetryBoundary::Refusal).await;
+                Box::pin(r21_terminal_generation_boundary(true, NativeRetryBoundary::Refusal)).await;
+                Box::pin(r21_terminal_generation_boundary(false, NativeRetryBoundary::Refusal)).await;
             });
         })
         .unwrap()
@@ -9469,7 +9485,8 @@ pub(crate) async fn native_late_a_first_b_scenario(case: &str) -> Value {
             .await
             .unwrap()
             .model,
-        "messages-b"
+        "u5a",
+        "the opening binding remains active until the held source completes"
     );
     assert!(!running_a.is_finished());
     held_a.release();
@@ -9484,6 +9501,7 @@ pub(crate) async fn native_late_a_first_b_scenario(case: &str) -> Value {
         .unwrap()
         .unwrap();
     assert!(matches!(completed_a, TurnOutcome::Completed { .. }));
+    assert_eq!(session.actor.current_model_id().await, "messages-b");
     session
         .actor
         .session_turn_active
@@ -9695,7 +9713,8 @@ pub(crate) async fn native_late_a_first_b_scenario(case: &str) -> Value {
         assert_eq!(
             server_b.messages_request_count(),
             1,
-            "the first fresh B must send after genuine complete ACK/reconciliation"
+            "the first fresh B must send after genuine complete ACK/reconciliation: {:?}",
+            first_b.as_ref().err()
         );
         assert!(
             matches!(first_b, Ok(TurnOutcome::Completed { .. })),
@@ -10713,6 +10732,7 @@ async fn native_responses_finalization_matrix(
                 xai_grok_sampling_types::BackendToolCallItem {
                     kind: xai_grok_sampling_types::BackendToolKind::CodexRawInput(
                         xai_grok_sampling_types::CodexRawInputItem {
+                            source_affinity: None,
                             id: "cmp_shared".into(),
                             raw: raw_compaction.clone(),
                             cross_provider_fallback: Some("ordinary fallback".into()),
@@ -11361,6 +11381,9 @@ impl SessionActor {
             .actor
             .session_turn_active
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        let notice_count = session.native_notifications.lock().unwrap().len();
+        let write_count = session.projection_attempts.lock().unwrap().len();
+        while session.projection_acks.try_recv().is_ok() {}
         let result = super::switch_projection::HISTORY_S3_TEST_DOMAIN
             .scope(
                 domain,
@@ -11374,12 +11397,6 @@ impl SessionActor {
             .await
             .unwrap();
         assert_eq!(result, acp::ModelId::new(target));
-        if scenario == "ordinary-only" {
-            println!(
-                "{}",
-                json!({"empty_switch_diagnosis":true,"attempts":session.projection_attempts.lock().unwrap().iter().map(|write| json!({"commit":write.commit,"metadata":serde_json::from_slice::<Value>(&write.metadata_bytes).unwrap(),"checkpoint":serde_json::from_slice::<Value>(&write.checkpoint.bytes).unwrap()})).collect::<Vec<_>>(),"head":std::fs::read_to_string(session.directory.path().join("native_history/authority.json")).ok()})
-            );
-        }
         let full = adapter
             .load_session(&session.actor.session_info)
             .await
@@ -11392,93 +11409,53 @@ impl SessionActor {
             serde_json::to_value(&full.chat_history).unwrap(),
             serde_json::to_value(&light.chat_history).unwrap()
         );
-        let native = adapter
-            .read_native_history(&session.actor.session_info)
-            .await
-            .unwrap()
-            .checkpoint
-            .unwrap();
-        native.matches_history(&full.chat_history).unwrap();
-        if let Some(source) = source_before {
-            assert_eq!(native.source, source.source);
-            assert_eq!(native.identity, source.identity);
-        } else {
-            assert!(native.source.ordered_blocks.is_empty() && native.ledger.groups.is_empty());
-        }
-        if scenario == "ordinary-only" {
-            assert_eq!(
-                serde_json::to_value(&full.chat_history).unwrap(),
-                serde_json::to_value(&ordinary.items).unwrap(),
-                "no native groups cannot turn an ordinary change into NoMatch"
-            );
-        } else {
-            assert!(
-                !full
-                    .chat_history
-                    .iter()
-                    .any(|item| matches!(item, ConversationItem::Discovery { .. }))
-            );
-            for (index, item) in ordinary.items.iter().enumerate() {
-                if !matches!(item, ConversationItem::Discovery { .. }) {
-                    assert_eq!(
-                        serde_json::to_value(item).unwrap(),
-                        serde_json::to_value(&full.chat_history[index]).unwrap(),
-                        "ordinary survivor position remains exact"
-                    );
-                }
-            }
-        }
-        let mut acknowledgements = Vec::new();
-        while let Ok(ack) = session.projection_acks.try_recv() {
-            acknowledgements.push(ack);
-        }
         assert_eq!(
-            acknowledgements.len(),
-            1,
-            "one compound operation covers ordinary and native projection"
+            serde_json::to_value(&full.chat_history).unwrap(),
+            serde_json::to_value(&before).unwrap(),
+            "switching must not edit either native or ordinary history"
         );
-        let loaded = session
-            .actor
-            .chat_state_handle
-            .read_native_loaded_authority()
-            .await
-            .unwrap();
-        assert!(
-            loaded.definitions.is_empty()
-                && loaded.names.is_empty()
-                && loaded.promotion_names.is_empty()
+        let native = adapter.read_native_history(&session.actor.session_info)
+            .await.unwrap().checkpoint;
+        assert_eq!(
+            native.as_ref().map(|checkpoint| &checkpoint.bytes),
+            source_before.as_ref().map(|checkpoint| &checkpoint.bytes),
+            "an idle switch cannot replace the native source proof"
         );
-        let request = xai_grok_sampling_types::ConversationRequest {
+        assert_eq!(session.projection_attempts.lock().unwrap().len(), write_count);
+        assert!(session.projection_acks.try_recv().is_err());
+        let loaded = session.actor.chat_state_handle.read_native_loaded_authority().await.unwrap();
+        assert_eq!(loaded, Default::default());
+        let mut request = xai_grok_sampling_types::ConversationRequest {
             items: full.chat_history.clone(),
             ..Default::default()
         };
-        let discovery =
-            xai_grok_sampling_types::conversation::tool_search::discovery_items(&request.items);
-        assert!(
-            xai_grok_sampling_types::conversation::tool_search::loaded_tool_set(
-                discovery.iter().map(|(_, item)| *item)
-            )
-            .is_empty()
-        );
-        assert!(
-            request
-                .raw_responses_input_replacements(
-                    xai_grok_sampling_types::ResponsesReplayDialect::Codex
-                )
-                .is_empty()
-        );
-        let notifications = session.native_notifications.lock().unwrap().clone();
-        assert_eq!(notifications.len(), 1);
-        let observation = json!({"site":"switch_store","scenario":scenario,"generation":acknowledgements[0].generation(),
-            "notifications":notifications,"loaded_definitions":loaded.definitions.len(),"resolution_names":loaded.names,"promotion_names":loaded.promotion_names,
-            "native_groups":native.ledger.groups.len(),"raw_replacements":0,"ordinary_items":full.chat_history});
+        let sampler = session.actor.reconstruct_full_config().await;
+        let target = sampler.replay_affinity(&request);
+        let wire = &sampler.route.as_ref().expect("captured route").wire_capabilities;
+        xai_grok_sampling_types::HistoryProjector::project(&mut request, &target, wire);
+        assert!(!request.items.iter().any(|item| matches!(
+            item, ConversationItem::Reasoning(reasoning)
+                if reasoning.encrypted_content.as_deref() == Some("foreign-signature")
+        )));
+        assert!(before.iter().any(|item| matches!(
+            item, ConversationItem::Reasoning(reasoning)
+                if reasoning.encrypted_content.as_deref() == Some("foreign-signature")
+        )));
+        let notifications: Vec<_> = session.native_notifications.lock().unwrap()
+            .iter().skip(notice_count).cloned().collect();
+        assert!(notifications.is_empty());
+        let observation = json!({"site":"switch_view","scenario":scenario,
+            "notifications": notifications,"loaded_definitions":loaded.definitions.len(),
+            "resolution_names":loaded.names,"promotion_names":loaded.promotion_names,
+            "native_groups":native.as_ref().map_or(0, |checkpoint| checkpoint.ledger.groups.len()),
+            "ordinary_items":request.items});
         println!("{}", json!({"R11f_switch":observation}));
         observation
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn native_history_selected_switch_composes_ordinary_projection() {
+async fn native_history_selected_switch_projects_without_rewriting_ordinary_or_native_history() {
     tokio::task::LocalSet::new()
         .run_until(async {
             SessionActor::native_idle_switch_observation("captured").await;
@@ -15477,16 +15454,16 @@ async fn auxiliary_neutral_f_body() {
             items: vec![ConversationItem::user("aux"), discovery],
             tools: super::child_tool_projection::ToolSpecBundle::without_identity(Vec::new()),
             hosted_tools: Vec::new(),
-            model: "offline".into(),
-            supports_search_tool: false,
-            tool_search_variants: None,
-            reasoning_effort: None,
-            ultra_wire_effort: None,
-            backend: crate::sampling::ApiBackend::Messages,
+            config: xai_grok_sampling_types::SamplingConfig {
+                model: "offline".into(),
+                api_backend: crate::sampling::ApiBackend::Messages,
+                supports_search_tool: false,
+                responses_dialect: None,
+                ..Default::default()
+            },
+            latch: Default::default(),
             conv_id: "aux".into(),
             req_id: "aux-1".into(),
-            pending_switch: None,
-            responses_dialect: None,
         };
         let selected = xai_chat_state::NativeHistoryEntry::send_only(
             xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
@@ -17249,7 +17226,6 @@ fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
             );
 
             install_messages_row(&actor, "test-next", &server, true);
-            super::switch_projection::SWITCH_PROJECTION_ARM.with(|arm| arm.set(None));
             actor
                 .handle_set_session_model(crate::session::SessionModelSwitch {
                     sampling_config: sampler_row("test-next", &server),
@@ -17265,14 +17241,13 @@ fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
                 .await
                 .expect("switch onto a flagged Messages row");
             assert_eq!(
-                super::switch_projection::SWITCH_PROJECTION_ARM.with(|arm| arm.get()),
-                Some("native"),
-                "the switch passes the declared tools into the Selected projection arm"
+                actor.current_row_native_history().await,
+                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
+                "the next request must vote from the installed row and declarations"
             );
 
             actor.agent.replace(super::support::test_agent_with_tools(vec![]).await);
             install_messages_row(&actor, "test-empty", &server, true);
-            super::switch_projection::SWITCH_PROJECTION_ARM.with(|arm| arm.set(None));
             actor
                 .handle_set_session_model(crate::session::SessionModelSwitch {
                     sampling_config: sampler_row("test-empty", &server),
@@ -17288,9 +17263,9 @@ fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
                 .await
                 .expect("switch with an empty tool surface");
             assert_eq!(
-                super::switch_projection::SWITCH_PROJECTION_ARM.with(|arm| arm.get()),
-                Some("inactive"),
-                "Messages with the flag and no searchable tools does not enter the native switch arm"
+                actor.current_row_native_history().await,
+                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
+                "the next request must vote from the installed row and declarations"
             );
 
             eprintln!(
@@ -17878,11 +17853,11 @@ fn kpu3_t4_mid_turn_sst_flip_refuses_once_then_inactive() {
                 let err = format!("{error}");
                 assert_eq!(
                     crate::sampling::error::error_code_from_data(&error),
-                    Some("native_history_selected_unadmitted"),
+                    Some("native_history_build_refused"),
                     "{err}"
                 );
-                assert_eq!(kpu3_builds(), 1, "the flip does not retry");
-                assert_eq!(kpu3_defects(), 1, "one defect log, not one per retry");
+                assert_eq!(kpu3_builds(), 0, "generation mismatch refuses before building");
+                assert_eq!(kpu3_defects(), 0, "the changed binding never reaches admission");
                 kpu3_reset_counts();
                 let next = run_native_history_prompt(&actor, "kpu3 next", "kpu3-t4-next").await;
                 let next_err = next.as_ref().err().map(|error| format!("{error}")).unwrap_or_default();
@@ -18043,16 +18018,10 @@ fn kpn9_mode_parity(shape: Kpn9History) {
                     items: actor.chat_state_handle.get_conversation().await,
                     tools,
                     hosted_tools: Vec::new(),
-                    model: setup.binding.config.model.clone(),
-                    supports_search_tool: setup.binding.config.supports_search_tool,
-                    tool_search_variants: None,
-                    reasoning_effort: setup.binding.config.reasoning_effort,
-                    ultra_wire_effort: setup.binding.config.ultra_wire_effort,
-                    backend: setup.binding.config.api_backend.clone(),
+                    config: setup.binding.config.clone(),
+                    latch: *actor.native_form_latch.lock(),
                     conv_id: "kpn9-aux".into(),
                     req_id: "kpn9-aux-request".into(),
-                    pending_switch: None,
-                    responses_dialect: None,
                 });
                 let side_call = super::switch_projection::SITE3_MODE_PAIRS
                     .with(|pairs| pairs.borrow().last().map(|(stored, _)| *stored));
@@ -18065,8 +18034,7 @@ fn kpn9_mode_parity(shape: Kpn9History) {
 
                 // Idle model switch onto a second admitted Messages row.
                 install_messages_row(&actor, "kpn9-next", &server, true);
-                super::switch_projection::SWITCH_PROJECTION_ARM.with(|arm| arm.set(None));
-                let _ = actor
+                    let _ = actor
                     .handle_set_session_model(crate::session::SessionModelSwitch {
                         sampling_config: sampler_row("kpn9-next", &server),
                         use_concise: false,
@@ -18079,9 +18047,7 @@ fn kpn9_mode_parity(shape: Kpn9History) {
                         supported_context_windows: Vec::new(),
                     })
                     .await;
-                let model_switch = super::switch_projection::SWITCH_PROJECTION_ARM
-                    .with(|arm| arm.get())
-                    .map(|arm| if arm == "native" { Selected } else { Inactive });
+                let model_switch = Some(actor.current_row_native_history().await);
 
                 assert_eq!(
                     [primary, current_row, side_call, compaction, model_switch],
@@ -19410,6 +19376,7 @@ pub(crate) mod pull_latch_helpers {
             sampling.max_retries = Some(0);
             actor.chat_state_handle.update_sampling_config(sampling);
             let mut credentials = actor.chat_state_handle.get_credentials().await;
+            credentials.auth_type = xai_chat_state::AuthType::ApiKey;
             credentials.api_key = Some("test-key".into());
             actor.chat_state_handle.update_credentials(credentials);
 

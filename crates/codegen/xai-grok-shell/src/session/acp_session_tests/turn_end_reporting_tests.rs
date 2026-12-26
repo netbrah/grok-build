@@ -1818,10 +1818,15 @@ async fn parent_golden_fixture(
     }
     let (manager, home) = support::manager_with_entries();
     for model in ["r12-parent", "r12-live"] {
-        manager.insert_test_entry(
-            model,
-            support::entry_with_deferred_tools(model, true, &["z_builtin"]),
-        );
+        let mut entry = support::entry_with_deferred_tools(model, true, &["z_builtin"]);
+        entry.info.api_backend = backend.clone();
+        entry
+            .info
+            .wire_capabilities
+            .get_or_insert_with(Default::default)
+            .input_modalities
+            .insert(xai_grok_sampling_types::InputModality::Image);
+        manager.insert_test_entry(model, entry);
     }
     manager.set_current_model_id(agent_client_protocol::ModelId::new("r12-parent"));
     actor.models_manager = manager;
@@ -2247,14 +2252,14 @@ async fn a3_fork_surface(snapshot: &super::ToolSpecBundle, registration: &str, a
         serde_json::to_value(&fixture.binding.config).unwrap()
     );
     assert_eq!(binding.credentials, fixture.binding.credentials);
-    assert_eq!(original.search_admission.unwrap().admitted(), admitted);
+    let expected_tools = if snapshot.has_valid_identity() {
+        snapshot.specs.clone()
+    } else {
+        Vec::new()
+    };
+    let admission = xai_grok_sampling_types::SearchAdmission::for_row(admitted, &expected_tools);
+    assert_eq!(original.search_admission, Some(admission));
     assert!(original.native_bound_preparation.is_none());
-    let expected_tools: Vec<_> = snapshot
-        .specs
-        .iter()
-        .filter(|spec| snapshot.has_valid_identity() || spec.name == "send_message")
-        .cloned()
-        .collect();
     assert_eq!(
         serde_json::to_value(&original.tools).unwrap(),
         serde_json::to_value(&expected_tools).unwrap(),
@@ -2280,16 +2285,35 @@ async fn a3_fork_surface(snapshot: &super::ToolSpecBundle, registration: &str, a
         "A3 fork input remains unchanged"
     );
     if admitted && !snapshot.has_valid_identity() {
-        let Err(error) = outcome else {
-            panic!("A3 admitted fork refuses missing or invalid identity");
+        // Unknown coordinates grant no child declarations. A separate, known
+        // declaration can still admit discovery. In that case site 3 must
+        // reject the invalid fork identity before any provider call.
+        let projection = fixture
+            .actor
+            .bridge_projection_for_turn(
+                None,
+                Some(serde_json::json!({"type":"object"})),
+                super::child_tool_projection::ChildMessagingGrant::Ungranted,
+            )
+            .unwrap();
+        let tools = projection.candidates().select_for_row(&binding.config);
+        assert_eq!(tools.len(), 1);
+        let mut probe = xai_grok_sampling_types::ConversationRequest {
+            search_admission: Some(xai_grok_sampling_types::SearchAdmission::for_row(
+                true, &tools,
+            )),
+            tools,
+            ..Default::default()
         };
+        let count = fixture.wire.exchanges.borrow().len();
+        let error = fixture
+            .actor
+            .project_bound_bridge_declarations(&mut probe, binding, &projection)
+            .expect_err("a searchable fork requires a valid bridge identity");
         assert!(format!("{error:?}").contains("fork bridge identity is unavailable or mismatched"));
-        assert!(
-            fixture.wire.exchanges.borrow().is_empty(),
-            "A3 refusal precedes submission"
-        );
-        return;
+        assert_eq!(fixture.wire.exchanges.borrow().len(), count);
     }
+    let admitted = admission.admitted();
     assert!(
         outcome.is_ok(),
         "A3 actual fork failed: {:?}",
@@ -2337,8 +2361,8 @@ async fn a3_fork_surface(snapshot: &super::ToolSpecBundle, registration: &str, a
     assert_eq!(
         sent.parsed_body["tools"]
             .as_array()
-            .unwrap()
-            .iter()
+            .into_iter()
+            .flatten()
             .filter(|tool| tool["type"] == "tool_search")
             .count(),
         usize::from(admitted)
@@ -2383,8 +2407,9 @@ async fn responses_fork_override_bridge_cutover() {
                 .filter_for_subagent();
             assert!(snapshot.has_valid_identity());
             assert!(snapshot.native_inputs.is_none());
-            assert!(snapshot.specs.iter().any(|spec| spec.name == "send_message" && spec.exposure == xai_grok_sampling_types::ToolExposure::Deferred));
-            assert!(!snapshot.specs.iter().any(|spec| ["alpha__lookup", "policy__root_message", "ask_user_question", "workflow"].contains(&spec.name.as_str())));
+            assert!(snapshot.specs.iter().any(|spec| spec.name == "z_builtin" && spec.exposure == xai_grok_sampling_types::ToolExposure::Deferred));
+            // The child has no messaging grant, including for the conventional tool name.
+            assert!(!snapshot.specs.iter().any(|spec| ["alpha__lookup", "policy__root_message", "send_message", "ask_user_question", "workflow"].contains(&spec.name.as_str())));
             for name in ["bridge__discover", "bridge__invoke", "search_tool", "use_tool", "builtin__renamed"] {
                 assert!(snapshot.specs.iter().any(|spec| spec.name == name), "A3 parent snapshot anti-vacuity: {name}");
             }
@@ -2577,6 +2602,9 @@ async fn a4_fork_companion_scenarios(
             serde_json::to_value(&fixture.binding.config).unwrap()
         );
         assert_eq!(binding.credentials, fixture.binding.credentials);
+        let mut expected_selected = expected_selected;
+        // The admitted Messages bound build excludes the registry bridge.
+        expected_selected.retain(|tool| !matches!(tool.name.as_str(), "search_tool" | "use_tool"));
         assert_eq!(
             serde_json::to_value(&request.tools).unwrap(),
             serde_json::to_value(&expected_selected).unwrap()

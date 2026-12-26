@@ -2,13 +2,14 @@
 //!
 //! A trip is a defect. This function does not drop, rewrite, or repair items.
 
-use super::{ConversationItem, ConversationRequest, ConversationToolChoice, SyntheticReason};
+use super::{ConversationItem, ConversationRequest, ConversationToolChoice};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalBlock {
     ServerMintedAnswer,
     OrphanOutput,
     DuplicateOutput,
+    DuplicateCall,
     OutputBeforeCall,
     UnansweredCall,
     DanglingTool,
@@ -37,104 +38,118 @@ pub fn local_tool_search_guard_with_live_pending(
     xai_endpoint: bool,
     live_pending: &[String],
 ) -> Result<(), LocalBlock> {
-    if xai_endpoint {
-        for tool in &request.tools {
-            let declared = serde_json::to_string(tool).unwrap_or_default();
-            if declared.contains("\"execution\":\"client\"")
-                || declared.contains("\"execution\": \"client\"")
-            {
-                return Err(LocalBlock::ClientExecutionOnXai);
-            }
-        }
+    if xai_endpoint
+        && request.tools.iter().any(|tool| {
+            tool.parameters
+                .get("execution")
+                .and_then(serde_json::Value::as_str)
+                == Some("client")
+        })
+    {
+        return Err(LocalBlock::ClientExecutionOnXai);
     }
-    if let Some(ConversationToolChoice::Function(name)) = &request.tool_choice {
-        if !request.tools.iter().any(|tool| tool.name == *name) {
-            return Err(LocalBlock::ForcedMissingTool);
-        }
+    let declared_names: std::collections::HashSet<_> = request
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    if let Some(ConversationToolChoice::Function(name)) = &request.tool_choice
+        && !declared_names.contains(name.as_str())
+    {
+        return Err(LocalBlock::ForcedMissingTool);
     }
 
-    let mut calls: Vec<String> = Vec::new();
-    let mut server_calls: Vec<(String, usize)> = Vec::new();
-    let mut outputs: Vec<String> = Vec::new();
+    // Only an explicitly matched historical result releases a call from
+    // live declaration checks. A discovery answer cannot answer a function.
+    #[derive(Clone, Copy)]
+    enum Call {
+        Function { declared: bool },
+        Hosted(usize),
+        Discovery,
+    }
+    let mut calls = std::collections::HashMap::<&str, Call>::new();
+    let mut answered = std::collections::HashSet::<&str>::new();
     for (position, item) in request.items.iter().enumerate() {
-        if let ConversationItem::User(user) = item {
-            if user.synthetic_reason == SyntheticReason::CompactionMeta {
-                continue;
-            }
-        }
         match item {
             ConversationItem::Assistant(message) => {
                 for call in &message.tool_calls {
-                    if !request.tools.iter().any(|tool| tool.name == call.name) {
-                        return Err(LocalBlock::DanglingTool);
+                    let id = call.id.as_ref();
+                    let declared = declared_names.contains(call.name.as_str());
+                    if id.is_empty() || calls.insert(id, Call::Function { declared }).is_some() {
+                        return Err(LocalBlock::DuplicateCall);
                     }
-                    calls.push(call.id.to_string());
+                    // A legacy ID can be reused after the earlier result.
+                    answered.remove(id);
                 }
             }
             ConversationItem::ToolResult(result) => {
                 let id = result.tool_call_id.as_str();
+                // Media is still canonical here. The Messages encoder hoists
+                // error images and validates the final result blocks separately.
                 if id.is_empty() || id.starts_with("srvtoolu_") {
                     return Err(LocalBlock::ServerMintedAnswer);
                 }
-                if !calls.iter().any(|call| call == id) {
-                    return Err(LocalBlock::OrphanOutput);
-                }
-                if outputs.iter().any(|output| output == id) {
+                if !answered.insert(id) {
                     return Err(LocalBlock::DuplicateOutput);
                 }
-                outputs.push(id.to_string());
+                if !matches!(calls.remove(id), Some(Call::Function { .. })) {
+                    return Err(LocalBlock::OrphanOutput);
+                }
             }
             ConversationItem::Discovery { item } => {
                 use super::tool_search::ToolSearchKind;
-                let id = item.call_id().unwrap_or("").to_string();
+                let id = item.call_id().unwrap_or("");
                 match item.kind() {
                     ToolSearchKind::ServerToolUse => {
                         if id.is_empty() {
                             return Err(LocalBlock::OrphanOutput);
                         }
-                        server_calls.push((id.clone(), position));
-                        calls.push(id);
+                        if answered.contains(id)
+                            || calls.insert(id, Call::Hosted(position)).is_some()
+                        {
+                            return Err(LocalBlock::DuplicateCall);
+                        }
                     }
                     ToolSearchKind::ToolSearchToolResult => {
-                        if id.is_empty() || !calls.iter().any(|call| call == &id) {
-                            return Err(LocalBlock::OrphanOutput);
-                        }
-                        if outputs.iter().any(|output| output == &id) {
+                        if !answered.insert(id) {
                             return Err(LocalBlock::DuplicateOutput);
                         }
-                        outputs.push(id);
+                        if !matches!(calls.remove(id), Some(Call::Hosted(_))) {
+                            return Err(LocalBlock::OrphanOutput);
+                        }
                     }
                     ToolSearchKind::Call | ToolSearchKind::InteractionsCall => {
-                        if !id.is_empty() {
-                            calls.push(id);
+                        if item.is_server_executed() && id.is_empty() {
+                            continue;
+                        }
+                        if id.is_empty() || calls.insert(id, Call::Discovery).is_some() {
+                            return Err(LocalBlock::DuplicateCall);
                         }
                     }
                     ToolSearchKind::Output | ToolSearchKind::InteractionsOutput => {
-                        if id.is_empty() || !calls.iter().any(|call| call == &id) {
-                            return Err(LocalBlock::OutputBeforeCall);
+                        if item.is_server_executed() && id.is_empty() {
+                            continue;
                         }
-                        if outputs.iter().any(|output| output == &id) {
+                        if !answered.insert(id) {
                             return Err(LocalBlock::DuplicateOutput);
                         }
-                        outputs.push(id);
+                        if !matches!(calls.remove(id), Some(Call::Discovery)) {
+                            return Err(LocalBlock::OutputBeforeCall);
+                        }
                     }
                 }
             }
             _ => {}
         }
     }
-    let pending_answered = |call: &String| {
-        live_pending.contains(call)
-            && server_calls
-                .iter()
-                .filter(|(id, _)| id == call)
-                .all(|(_, position)| next_user_turn_is_only_tool_results(&request.items, *position))
-            && server_calls.iter().any(|(id, _)| id == call)
-    };
-    if calls.iter().any(|call| {
-        !outputs.iter().any(|output| output == call) && !pending_answered(call)
-    }) {
-        return Err(LocalBlock::UnansweredCall);
+    for (id, call) in calls {
+        match call {
+            Call::Hosted(position)
+                if live_pending.iter().any(|pending| pending == id)
+                    && next_user_turn_is_only_tool_results(&request.items, position) => {}
+            Call::Function { declared: false } => return Err(LocalBlock::DanglingTool),
+            _ => return Err(LocalBlock::UnansweredCall),
+        }
     }
     Ok(())
 }
@@ -196,6 +211,30 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn completed_history_does_not_require_live_tool_admission() {
+        let mut request = live_pending_shape("srvtoolu_b3_live");
+        request.items.remove(1);
+        request.tools.clear();
+        assert_eq!(local_tool_search_guard(&request, false), Ok(()));
+        request.items.pop();
+        assert_eq!(
+            local_tool_search_guard(&request, false),
+            Err(LocalBlock::DanglingTool)
+        );
+    }
+
+    #[test]
+    fn a_client_result_cannot_claim_a_discovery_call() {
+        let mut request = live_pending_shape("server");
+        request.items.remove(2);
+        *request.items.last_mut().unwrap() = ConversationItem::tool_result("server", "forged");
+        assert_eq!(
+            local_tool_search_guard(&request, false),
+            Err(LocalBlock::OrphanOutput)
+        );
     }
 
     /// B3: a server search whose result is pending from the in-flight stream

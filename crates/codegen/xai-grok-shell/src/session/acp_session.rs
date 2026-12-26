@@ -127,7 +127,6 @@ mod image_strip;
 mod model_bound_strip;
 #[path = "acp_session_impl/switch_projection.rs"]
 mod switch_projection;
-pub(crate) use switch_projection::{SwitchTarget, project_request_items};
 #[path = "acp_session_impl/interjection.rs"]
 mod interjection;
 #[path = "acp_session_impl/sampling_events.rs"]
@@ -751,6 +750,7 @@ impl StreamApplySpan {
     }
 }
 pub(crate) struct SessionActor {
+    pub(crate) switches: model_switch::SwitchCoordinator,
     /// Git/jj working-tree root for templated first-message prefixes, if any.
     pub(crate) vcs_root: Option<std::path::PathBuf>,
     pub(crate) session_info: SessionInfo,
@@ -760,14 +760,6 @@ pub(crate) struct SessionActor {
     /// Prompt-scoped on the actor: auto-recovery, stop-hook continuations, and the goal loop re-enter the turn loop within one prompt.
     /// A loop-local counter would reset the cap (exhaustion itself triggers auto-recovery).
     pub(crate) transient_retries_prompt_total: std::cell::Cell<u32>,
-    /// In-memory half of a mid-turn switch projection (h1). It dies with this
-    /// actor, so a later actor allocated at the same address does not inherit
-    /// it. The on-disk presence file is what a resumed session reads after a crash.
-    pub(crate) pending_switch_projection: std::cell::Cell<bool>,
-    /// h1 B1 (apex ruling 15 addendum 13): the last chat-state switch projection
-    /// came back `WriteFailed`. Memory is projected but the disk is not, so a
-    /// later `NoMatch` settles only through a disk-acked rewrite.
-    pub(crate) switch_projection_unacked: std::cell::Cell<bool>,
     /// Ruling 8/9/10/14 (kp-u4) session form latch (`d2_sent_since_cut` +
     /// positional thinking-cut index), shared with `SessionHandle` so subagent
     /// fork spawns snapshot it synchronously.
@@ -1241,6 +1233,9 @@ impl SessionActor {
     /// Reads from chat_state_handle so it always reflects the latest model override; no stale cached field.
     /// Returns "unknown" if no sampling config is set.
     async fn current_model_id(&self) -> String {
+        if let Some(turn) = self.switches.turn.borrow().as_ref() {
+            return turn.snapshot.binding.config.model.clone();
+        }
         self.chat_state_handle
             .get_sampling_config()
             .await

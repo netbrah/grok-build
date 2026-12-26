@@ -2012,8 +2012,7 @@ pub(crate) async fn spawn_session_actor(
                     .and_then(|r| r.turn_transient_retry),
             ),
         transient_retries_prompt_total: std::cell::Cell::new(0),
-        pending_switch_projection: std::cell::Cell::new(false),
-        switch_projection_unacked: std::cell::Cell::new(false),
+        switches: Default::default(),
         native_form_latch: native_form_latch.clone(),
         transient_episode_start: std::cell::Cell::new(None),
         auth_method_id,
@@ -2586,6 +2585,11 @@ pub(crate) async fn spawn_session_actor(
         max_turns,
         resolved_tool_overrides,
         spawn_snapshot,
+        replay_scopes: {
+            let mut fork = xai_grok_sampler::SamplerConfig::default();
+            fork.inherit_replay_scopes(&sampling_config);
+            fork.session_betas
+        },
         hunk_tracker_handle,
         chat_state_handle: chat_state_handle_for_handle,
         signals_handle,
@@ -2615,6 +2619,7 @@ pub(crate) async fn spawn_session_actor(
         agent_name: agent_name_for_handle,
         managed_mcp_proxy_base_url,
         session_default_agent_profile,
+        last_applied_switch_gen: 0,
         allowed_subagent_types: allowed_subagent_types_for_handle,
         hook_registry: hook_registry_for_handle,
         workspace_ops: workspace_ops_for_handle,

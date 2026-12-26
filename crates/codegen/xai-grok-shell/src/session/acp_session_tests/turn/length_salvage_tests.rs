@@ -139,6 +139,7 @@ pub(crate) async fn salvage_test_actor_on_backend(
     actor.chat_state_handle.update_sampling_config(cfg);
     let mut creds = actor.chat_state_handle.get_credentials().await;
     creds.api_key = Some("test-key".to_string());
+    creds.auth_type = xai_chat_state::AuthType::ApiKey;
     actor.chat_state_handle.update_credentials(creds);
     actor
         .workspace_ops

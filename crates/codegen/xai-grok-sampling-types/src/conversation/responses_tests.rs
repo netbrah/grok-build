@@ -1936,6 +1936,7 @@ fn test_encrypted_reasoning_included_in_responses_api_request() {
             .into(),
         ),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "The answer is 4.".into(),
             tool_calls: vec![],
             model_id: Some("grok-3".to_string()),
@@ -1991,6 +1992,7 @@ fn test_only_encrypted_reasoning_included_in_request() {
             .into(),
         ),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: "Hi!".into(),
             tool_calls: vec![],
             model_id: None,
@@ -2264,6 +2266,7 @@ fn test_transform_cwd_rewrites_reasoning_sibling() {
             .into(),
         ),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: format!("I edited {worktree}/src/main.rs").into(),
             tool_calls: vec![],
             model_id: Some("grok-3".to_string()),
@@ -2672,6 +2675,7 @@ fn empty_reason_reasoning_only() {
                 .into(),
             ),
             ConversationItem::Assistant(AssistantItem {
+                replay: None,
                 content: String::new().into(),
                 tool_calls: Vec::new(),
                 model_id: None,
@@ -3081,6 +3085,7 @@ fn empty_content_assistant_with_tool_calls_and_reasoning() {
         ConversationItem::user("u1"),
         reasoning_sibling("r1", "must call a tool", Some("enc_pre_tool")),
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: Arc::<str>::from(""),
             tool_calls: vec![ToolCall {
                 namespace: None,
@@ -4945,4 +4950,29 @@ fn server_route_deferred_tool_colliding_with_hosted_name_sends_no_declaration() 
         serde_json::to_string(&off_body).expect("off body"),
         "collision leaves the Server body identical to Off"
     );
+}
+
+#[test]
+fn empty_function_item_id_is_absent_at_capture_and_replay() {
+    let response: rs::Response = serde_json::from_value(serde_json::json!({
+        "id": "resp_empty", "created_at": 0, "model": "test",
+        "object": "response", "status": "completed", "output": [{
+            "type": "function_call", "id": "", "call_id": "call_1",
+            "name": "read", "arguments": "{}"
+        }]
+    }))
+    .unwrap();
+    let items = response_to_conversation_items(response).unwrap();
+    let Some(ConversationItem::Assistant(a)) = items.last() else {
+        unreachable!()
+    };
+    assert!(
+        a.replay
+            .as_ref()
+            .is_none_or(|meta| meta.item_ids.is_empty())
+    );
+    let req = ConversationRequest::from_items(items);
+    let input = serde_json::to_value(super::responses::build_responses_input(&req)).unwrap();
+    assert_eq!(input[0]["call_id"], "call_1");
+    assert!(input[0].get("id").is_none());
 }

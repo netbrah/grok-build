@@ -270,6 +270,12 @@ pub trait BearerResolver: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Stable, nonsecret identity of the authority that owns this bearer.
+    /// Unknown identity cannot establish compatibility for opaque history.
+    fn replay_account_scope(&self) -> Option<String> {
+        None
+    }
+
     fn current_bearer(&self) -> Option<String>;
 
     /// Awaited by the client right before it stamps a request; [`Self::current_bearer`] is read afterwards.

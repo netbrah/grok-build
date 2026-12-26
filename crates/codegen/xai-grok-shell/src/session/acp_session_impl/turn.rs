@@ -561,7 +561,10 @@ impl SessionActor {
         if let Some(ref tp) = request.traceparent {
             xai_grok_otel::link_span_to_meta(&span, &serde_json::json!({ "traceparent": tp }));
         }
-        self.handle_turn_input_inner(request).instrument(span).await
+        let pin = self.pin_turn().await?;
+        let result = Box::pin(self.handle_turn_input_inner(request)).instrument(span).await;
+        pin.finish().await;
+        result
     }
     async fn handle_turn_input_inner(
         self: &Arc<Self>,
@@ -590,7 +593,6 @@ impl SessionActor {
         let handle_prompt_start = std::time::Instant::now();
         self.chat_state_handle
             .record_turn_start(chrono::Utc::now().timestamp_millis());
-        self.apply_supported_context_window_selection().await;
         *self.active_skill.lock() = None;
         xai_grok_telemetry::unified_log::info(
             "shell.handle_prompt.start",
@@ -1166,12 +1168,7 @@ impl SessionActor {
                 .send(PersistenceMsg::ContentChunk(PersistenceContentChunk::new(
                     prompt_blocks.to_vec(),
                 )));
-            let model_id = self
-                .chat_state_handle
-                .get_sampling_config()
-                .await
-                .map(|c| c.model)
-                .unwrap_or_default();
+            let model_id = self.current_model_id().await;
             if policy.analytics.is_human_prompt()
                 && (self.telemetry_enabled || xai_grok_telemetry::external::is_active())
             {
@@ -2081,6 +2078,29 @@ impl SessionActor {
         salvage: &mut super::length_salvage::LengthSalvage,
         turn_sampling: &mut TurnSampling,
     ) -> Result<TurnOutcome, acp::Error> {
+        let pin = self.pin_turn().await?;
+        let result = Box::pin(self
+            .process_pinned_turn_with_recovery(
+                req_id,
+                trace_gcs_config,
+                artifact_tracker,
+                json_schema,
+                salvage,
+                turn_sampling,
+            )).await;
+        pin.finish().await;
+        result
+    }
+
+    async fn process_pinned_turn_with_recovery(
+        self: &Arc<Self>,
+        req_id: &str,
+        trace_gcs_config: Option<crate::session::repo_changes::TraceExportConfig>,
+        artifact_tracker: Option<crate::upload::manifest::ArtifactTracker>,
+        json_schema: Option<serde_json::Value>,
+        salvage: &mut super::length_salvage::LengthSalvage,
+        turn_sampling: &mut TurnSampling,
+    ) -> Result<TurnOutcome, acp::Error> {
         let _ = self.compaction.auto_compact_suppressed.compare_exchange(
             crate::session::compaction_config::SUPPRESS_TURN,
             crate::session::compaction_config::SUPPRESS_NONE,
@@ -2767,7 +2787,10 @@ impl SessionActor {
         salvage: &mut super::length_salvage::LengthSalvage,
         turn_sampling: &mut TurnSampling,
     ) -> Result<TurnOutcome, acp::Error> {
-        self.process_conversation_turn_inner_with_native_preparer(
+        let pin = self.pin_turn().await?;
+        // Keep compaction and streaming state out of the outer recovery future.
+        let result = Box::pin(self.process_conversation_turn_inner_with_native_preparer(
+            &pin.context,
             req_id,
             trace_gcs_config,
             artifact_tracker,
@@ -2775,8 +2798,9 @@ impl SessionActor {
             salvage,
             turn_sampling,
             None,
-        )
-        .await
+        )).await;
+        pin.finish().await;
+        result
     }
 
     #[cfg(test)]
@@ -2793,8 +2817,10 @@ impl SessionActor {
             &xai_chat_state::RequestTransportBinding,
         ) -> Result<(), acp::Error>,
     ) -> Result<TurnOutcome, acp::Error> {
-        let result = self
+        let pin = self.pin_turn().await?;
+        let result = Box::pin(self
             .process_conversation_turn_inner_with_native_preparer(
+                &pin.context,
                 req_id,
                 trace_gcs_config,
                 artifact_tracker,
@@ -2802,15 +2828,13 @@ impl SessionActor {
                 salvage,
                 turn_sampling,
                 Some(prepare),
-            )
-            .await;
+            )).await;
+        pin.finish().await;
         self.turn_phases.emit_pending_latency();
         result
     }
 
-    /// Project a deferred mid-turn switch, then build the bound request.
-    /// The consume and `build_request_with_binding` stay in this one production
-    /// function. Send-path tests call it; they do not project on their own.
+    #[cfg(test)]
     pub(super) async fn build_turn_request_with_binding(
         &self,
         tool_candidates: xai_chat_state::NativeToolCandidates,
@@ -2823,22 +2847,17 @@ impl SessionActor {
         xai_grok_sampling_types::ConversationRequest,
         xai_chat_state::RequestTransportBinding,
     )> {
-        // h1: project a mid-turn switch before this build reads history.
-        self.project_pending_switch_if_armed().await;
-        self.chat_state_handle
-            .build_request_with_binding(
-                tool_candidates,
-                memory_reminder,
-                persist_memory_reminder,
-                trace,
-                conv_id,
-                req_id,
-            )
-            .await
+        let pin = self.pin_turn().await.ok()?;
+        let (request, binding, _) = self.chat_state_handle.build_pinned_conversation(
+            &pin.context.snapshot, None, tool_candidates, memory_reminder, persist_memory_reminder,
+            trace, conv_id, req_id,
+        ).await?;
+        Some((request, binding))
     }
 
     async fn process_conversation_turn_inner_with_native_preparer(
         self: &Arc<Self>,
+        turn: &super::turn_task::TurnContext,
         req_id: &str,
         trace_gcs_config: Option<crate::session::repo_changes::TraceExportConfig>,
         artifact_tracker: Option<&crate::upload::manifest::ArtifactTracker>,
@@ -2860,7 +2879,7 @@ impl SessionActor {
         let conv_turn_clock = DualClock::now();
         let turn_phases = self.turn_phases.clone();
         turn_phases.start();
-        self.maybe_refresh_model_metadata_on_resume().await;
+        let mut retry_head = None;
         self.maybe_compact_on_model_switch().await?;
         self.chat_state_handle
             .record_turn_start(chrono::Utc::now().timestamp_millis());
@@ -2884,7 +2903,7 @@ impl SessionActor {
                 span.record("parent_agent_id", parent);
             }
         }
-        let sampling_config = self.chat_state_handle.get_sampling_config().await;
+        let sampling_config = Some(turn.snapshot.binding.config.clone());
         if let Some(cfg) = sampling_config.as_ref() {
             let span = tracing::Span::current();
             span.record("model_id", cfg.model.as_str());
@@ -2968,19 +2987,8 @@ impl SessionActor {
             jsonschema::validator_for(schema).map_err(|e| format!("invalid output schema: {e}"))
         });
         let schema_ok = matches!(structured_output_validator, Some(Ok(_)));
-        let native_backend = if json_schema.is_some() {
-            match self.chat_state_handle.get_sampling_config().await {
-                Some(c) => c.api_backend.supports_native_schema(),
-                None => {
-                    tracing::warn!(
-                        "structured output: no sampling config; using StructuredOutput tool"
-                    );
-                    false
-                }
-            }
-        } else {
-            false
-        };
+        let native_backend = json_schema.is_some()
+            && turn.snapshot.binding.config.api_backend.supports_native_schema();
         let structured_output_native = schema_ok && native_backend;
         let structured_output_tool = schema_ok && !native_backend;
         if structured_output_tool {
@@ -3032,7 +3040,10 @@ impl SessionActor {
                 .await;
                 return Ok(TurnOutcome::StationarityEnded);
             }
-            if identical_tool_calls.take_nudge() {
+            // A retry must rebuild against the exact head of the failed attempt.
+            // Keep new input queued until the next fresh sample.
+            let fresh_attempt = retry_head.is_none();
+            if fresh_attempt && identical_tool_calls.take_nudge() {
                 let run_len = identical_tool_calls.run_len;
                 let tool_name = identical_tool_calls.tool_name.clone();
                 let problematically_repeating = identical_tool_calls.is_problematically_repeating();
@@ -3076,12 +3087,12 @@ impl SessionActor {
                 )
                 .await?;
             }
-            if !salvage.awaiting_continuation() {
+            if fresh_attempt && !salvage.awaiting_continuation() {
                 self.drain_interjections_at_safe_point().await;
                 self.flush_skills_at_native_safe_point().await;
                 self.inject_pending_monitor_events().await;
             }
-            let native_inputs_held = self.native_inputs_held().await;
+            let native_inputs_held = !fresh_attempt || self.native_inputs_held().await;
             let memory_reminder = if native_inputs_held {
                 None
             } else {
@@ -3106,7 +3117,8 @@ impl SessionActor {
             } else {
                 TurnParkState::Fresh
             };
-            if self.tool_context.task_output_token_budget.is_none()
+            if fresh_attempt
+                && self.tool_context.task_output_token_budget.is_none()
                 && !turn_parked.is_parked()
                 && self.two_pass_active()
                 && !self.compaction.prefire.has_cache()
@@ -3126,15 +3138,18 @@ impl SessionActor {
             // projection that is still pending before the pre-sampling compaction and the top
             // budget gate, so they see the history registration would adopt and the turn is not
             // refused later by the refuse-only gate when one compaction would fit.
-            self.reconcile_pending_projection_before_compaction().await;
+            if fresh_attempt {
+                self.reconcile_pending_projection_before_compaction().await;
+            }
             let mut compaction_ran = false;
-            if self.tool_context.task_output_token_budget.is_none()
+            if fresh_attempt
+                && self.tool_context.task_output_token_budget.is_none()
                 && !turn_parked.is_parked()
                 && !salvage.awaiting_continuation()
                 && let Some(trigger_info) = self.check_auto_compact_needed().await
             {
                 compaction_ran = true;
-                if let Err(e) = self.run_compact_only(trigger_info, false).await {
+                if let Err(e) = Box::pin(self.run_compact_only(trigger_info, false)).await {
                     tracing::error!(error = %e, "Pre-sampling auto-compaction failed");
                     if Self::is_auth_compact_error(&e) {
                         return Err(self.surface_compact_auth_failure(e).await);
@@ -3144,13 +3159,16 @@ impl SessionActor {
             // kp-bud (c): the budget gate before every sample. The tool-loop preflight and every
             // re-sample `continue` back here, so no sample skips it.
             self.budget_gate_before_sample(
-                !compaction_ran
+                fresh_attempt
+                    && !compaction_ran
                     && self.tool_context.task_output_token_budget.is_none()
                     && !turn_parked.is_parked()
                     && !salvage.awaiting_continuation(),
             )
             .await?;
-            let due_reminder = {
+            let due_reminder = if !fresh_attempt {
+                None
+            } else {
                 let mut state = self.long_reasoning_turn_state.lock();
                 if salvage.awaiting_continuation() {
                     state.defer_due_reminder(self.long_reasoning_reminder);
@@ -3304,8 +3322,8 @@ impl SessionActor {
                         let target = match supplied {
                             Some(target) => target,
                             None => {
-                                let config = self.chat_state_handle.get_sampling_config().await.ok_or_else(|| crate::sampling::error::local_error("native_history_binding_unknown", "Selected history requires independently supplied nonsecret target facts"))?;
-                                super::switch_projection::production_native_replay_domain(&config).ok_or_else(|| crate::sampling::error::local_error("native_history_binding_unknown", "Selected history requires independently supplied nonsecret target facts"))?
+                                let config = &turn.snapshot.binding.config;
+                                super::switch_projection::production_native_replay_domain(config).ok_or_else(|| crate::sampling::error::local_error("native_history_binding_unknown", "Selected history requires independently supplied nonsecret target facts"))?
                             }
                         };
                         native_owner_guard = Some(self.chat_state_handle.register_native_history_owner(
@@ -3349,8 +3367,10 @@ impl SessionActor {
                     build_request_ms = tracing::field::Empty,
                     item_count = tracing::field::Empty,
                 ));
-            let (request, mut binding) = self
-                .build_turn_request_with_binding(
+            let (request, mut binding, attempt_head) = self.chat_state_handle
+                .build_pinned_conversation(
+                    &turn.snapshot,
+                    retry_head.take(),
                     effective_tools,
                     memory_reminder,
                     self.memory.is_enabled(),
@@ -3443,7 +3463,7 @@ impl SessionActor {
             if structured_output_native {
                 request.json_schema = json_schema.clone();
             }
-            request.hosted_tools = self.hosted_tools_for_turn();
+            request.hosted_tools.clone_from(&turn.hosted_tools);
             let selected_functions = request.tools.len();
             if let Some(projection) = &bridge_projection {
                 self.project_bound_bridge_declarations_stored(
@@ -3499,6 +3519,21 @@ impl SessionActor {
             #[cfg(test)]
             super::native_messages_replay_tests::k2_u5_observe_bound(&request, &binding);
             if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive {
+                use xai_grok_sampling_types::conversation::{
+                    projection::discovery_kind_belongs_on_target,
+                    tool_search::{ToolSearchKind, unpaired_discovery_indices},
+                };
+                // A foreign client search has no executor here. Preserve closed
+                // groups for normal lowering and leave live calls to the guard.
+                for index in unpaired_discovery_indices(&request.items) {
+                    if let Some(row) = request.items.get_mut(index)
+                        && let Some(item) = row.discovery()
+                        && matches!(item.kind(), ToolSearchKind::Call | ToolSearchKind::InteractionsCall)
+                        && !discovery_kind_belongs_on_target(item.kind(), &binding.config.api_backend)
+                    {
+                        *row = ConversationItem::assistant("[Historical tool search without a result]");
+                    }
+                }
                 self.publish_bound_projection(&request, &binding, selected_functions).await;
             }
             // ANTHROPIC-WIRE-2 (cut 4): once the escalation fired, every
@@ -3611,18 +3646,24 @@ impl SessionActor {
                 stale_history_durable_retries = 0;
                 self.publish_bound_projection(&request, &binding, selected_functions).await;
             }
-            // harness-lead ruling 3 on #36: the r2 guard runs on Selected sends only.
-            // An Inactive send must not be refused for a shape base accepts.
-            // Ruling B3: a server search whose result is still pending from
-            // the in-flight stream counts as answered.
-            if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
-            && let Err(block) = xai_grok_sampling_types::conversation::local_tool_search_guard::local_tool_search_guard_with_live_pending(
+            // The same guard covers every send. Read pending authority only
+            // when this request actually carries a hosted search.
+            let live_pending = if request.items.iter().any(|row| {
+                row.discovery().is_some_and(|item| {
+                    item.kind() == xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::ServerToolUse
+                })
+            }) {
+                self.live_pending_server_search_ids().await
+            } else {
+                Vec::new()
+            };
+            if let Err(block) = xai_grok_sampling_types::conversation::local_tool_search_guard::local_tool_search_guard_with_live_pending(
                 &request,
                 binding.credentials.route.as_ref().is_none_or(|route| {
                     !route.provider.quirks.accepts_client_tool_search
                         || route.wire_capabilities.tool_search != xai_grok_sampling_types::ToolSearchMode::Client
                 }),
-                &self.live_pending_server_search_ids().await,
+                &live_pending,
             ) {
                 return Err(crate::sampling::error::local_error(
                     "local_tool_search_refused",
@@ -3817,6 +3858,7 @@ impl SessionActor {
                     return Err(error);
                 }
                 Ok(SamplerTurnOutcome::RetryTransient { kind, status_code }) => {
+                    retry_head = Some(attempt_head);
                     if matches!(kind, xai_grok_sampler::SamplingErrorKind::Api) {
                         auth_retry_schedule.reset_incident_keeping_park();
                     }
@@ -3869,6 +3911,7 @@ impl SessionActor {
                     continue;
                 }
                 Ok(SamplerTurnOutcome::RefreshAuthAndResubmit { credential, store }) => {
+                    retry_head = Some(attempt_head);
                     if auth_retry_schedule.reset_if_incident_spans_suspend() {
                         tracing::info!("auth 401 retry: incident spanned a suspend; budget reset");
                         xai_grok_telemetry::unified_log::info(
@@ -4047,12 +4090,6 @@ impl SessionActor {
                     "tokens_per_sec": tokens_per_sec,
                 })),
             );
-            if let Some(usage) = response.usage.as_ref() {
-                self.chat_state_handle
-                    .record_token_usage(u64::from(usage.total_tokens));
-                self.send_available_commands_update(AdvertiseTrigger::UsageMeta)
-                    .await;
-            }
             turn_span_totals.record(&tracing::Span::current(), &response);
             let _ = self.compaction.auto_compact_suppressed.compare_exchange(
                 crate::session::compaction_config::SUPPRESS_UNTIL_SUCCESS,
@@ -4089,6 +4126,10 @@ impl SessionActor {
                 );
             }
             self.record_response_token_usage(&response, Some(model_duration_ms));
+            if response.usage.is_some() {
+                self.send_available_commands_update(AdvertiseTrigger::UsageMeta)
+                    .await;
+            }
             let response_completed = self.response_completed_update(&response);
             if let Some(mut pt) = prompt_timing.take() {
                 pt.record_stream_latency(latency.time_to_last_byte_ms);
@@ -4097,14 +4138,10 @@ impl SessionActor {
                     response.usage.as_ref().map(|u| u.completion_tokens),
                 );
                 let mcp_count = self.mcp_state.lock().await.configs.len() as u32;
-                let mcp_tools = self
-                    .agent
-                    .borrow()
-                    .tool_bridge()
+                let mcp_tools = turn
+                    .inventory
                     .tool_definitions()
-                    .await
-                    .iter()
-                    .filter(|t| t.function.name.contains("__"))
+                    .filter(|tool| tool.function.name.contains("__"))
                     .count() as u32;
                 let turn_index = self
                     .chat_state_handle
@@ -4119,6 +4156,77 @@ impl SessionActor {
                     self.mcp_strategy.get(),
                     self.current_model_id().await,
                 ));
+            }
+            // Policy stops also reject text-only and discovery-only responses.
+            // Resolve the receipt before any repair, resample or history write.
+            let stop_reason = response.stop_reason;
+            let turn_refused =
+                stop_reason == Some(xai_grok_sampling_types::StopReason::ContentFilter);
+            let turn_context_full =
+                stop_reason == Some(xai_grok_sampling_types::StopReason::ContextWindowExceeded);
+            if turn_refused || (turn_context_full && !response.tool_calls().is_empty()) {
+                metrics_drop_guard.record_model_response(0);
+                self.turn_phases.commit_first_token();
+                self.turn_phases.commit_first_meaningful();
+                self.resolve_primary_native(
+                    primary_receipt,
+                    xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await;
+                let notice = if turn_refused {
+                    let mut n = "The model provider refused to generate a response \
+                                 for this turn (content filter)."
+                        .to_string();
+                    if let Some(explanation) = response.stop_message.as_deref() {
+                        n.push_str("\n\nProvider explanation: ");
+                        n.push_str(explanation);
+                    }
+                    n
+                } else {
+                    "The model's context window was exceeded before the response \
+                     completed; the tool calls it returned were not executed."
+                        .to_string()
+                };
+                tracing::warn!(
+                    session_id = %self.session_info.id,
+                    refused = turn_refused,
+                    context_full = turn_context_full,
+                    tool_count = response.tool_calls().len(),
+                    "rejecting response before commit"
+                );
+                self.send_update(
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        acp::ContentBlock::Text(acp::TextContent::new(notice)),
+                    )),
+                    None,
+                )
+                .await;
+                if turn_refused {
+                    self.send_buffered_xai_update(response_completed).await;
+                }
+                self.finalize_turn_bookkeeping(
+                    req_id,
+                    std::mem::take(&mut turn_span_totals),
+                    turn_sampling,
+                )
+                .await;
+                if turn_context_full {
+                    // Spec L4286: context-window completion is never retried; the
+                    // next turn takes the normal pre-turn compaction path (K5:
+                    // the flag's second arming source)
+                    self.compaction
+                        .force_compact
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Ok(TurnOutcome::Completed {
+                    tools_called: turn_tools_called,
+                    structured_output: None,
+                    stop: if turn_refused {
+                        CompletedStop::Refusal(response.stop_message.unwrap_or_default())
+                    } else {
+                        CompletedStop::ContextWindowExceeded
+                    },
+                });
             }
             let mut tool_calls = response.tool_calls().to_vec();
             let over_cap = self.media_gen_over_cap(&tool_calls);
@@ -4184,13 +4292,6 @@ impl SessionActor {
                 self.signals_handle().record_model_fingerprint(fp);
             }
             let fallback_text = response.fallback_text();
-            let stop_reason = response.stop_reason;
-            let response_is_empty = response.is_empty();
-            let turn_refused =
-                stop_reason == Some(xai_grok_sampling_types::StopReason::ContentFilter);
-            let turn_context_full =
-                stop_reason == Some(xai_grok_sampling_types::StopReason::ContextWindowExceeded);
-            let refusal_explanation = response.stop_message.clone();
             let final_answer_text = json_schema.is_some().then(|| response.assistant_text());
             let inject_length_reminder = match length_salvage_streak.on_sample(
                 stop_reason == Some(xai_grok_sampling_types::StopReason::Length)
@@ -4213,72 +4314,6 @@ impl SessionActor {
                 LengthSalvageAction::Proceed { inject_reminder } => inject_reminder,
                 LengthSalvageAction::NotSalvage => false,
             };
-            // Spec L4278/L4284-85 (SDD G4, apex-ayl.49): a refused or context-full
-            // terminal carrying tool calls is REJECTED before commit — the
-            // provisional deltas may already have been shown, but no durable item
-            // or call is produced: record_response_items is skipped, the calls are
-            // never dispatched, and the turn completes with the typed terminal.
-            // Provenance: frozen-spec@2cbc222c §6.3 L4278/L4284-85.
-            if (turn_refused || turn_context_full) && !tool_calls.is_empty() {
-                self.resolve_primary_native(
-                    primary_receipt,
-                    xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
-                )
-                .await;
-                // Generalize the refusal notice (G5): refusal-with-tools is NOT
-                // `response_is_empty`, so the reject path has its own emission.
-                let notice = if turn_refused {
-                    let mut n = "The model provider refused to generate a response \
-                                 for this turn (content filter)."
-                        .to_string();
-                    if let Some(explanation) = refusal_explanation.as_deref() {
-                        n.push_str("\n\nProvider explanation: ");
-                        n.push_str(explanation);
-                    }
-                    n
-                } else {
-                    "The model's context window was exceeded before the response \
-                     completed; the tool calls it returned were not executed."
-                        .to_string()
-                };
-                tracing::warn!(
-                    session_id = %self.session_info.id,
-                    refused = turn_refused,
-                    context_full = turn_context_full,
-                    tool_count = tool_calls.len(),
-                    "typed terminal carried tool calls — rejecting before commit (no durable item or call)"
-                );
-                self.send_update(
-                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                        acp::ContentBlock::Text(acp::TextContent::new(notice)),
-                    )),
-                    None,
-                )
-                .await;
-                self.finalize_turn_bookkeeping(
-                    req_id,
-                    std::mem::take(&mut turn_span_totals),
-                    turn_sampling,
-                )
-                .await;
-                if turn_context_full {
-                    // Spec L4286: context-window completion is never retried; the
-                    // next turn takes the normal pre-turn compaction path (K5:
-                    // the flag's second arming source)
-                    self.compaction
-                        .force_compact
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                return Ok(TurnOutcome::Completed {
-                    tools_called: turn_tools_called,
-                    structured_output: None,
-                    stop: if turn_refused {
-                        CompletedStop::Refusal(refusal_explanation.clone().unwrap_or_default())
-                    } else {
-                        CompletedStop::ContextWindowExceeded
-                    },
-                });
-            }
             let usage_reported = response.usage.is_some();
             let response_item_count = response.items.len() as i64;
             // Capture before response.items moves; seed the guard only after commitment.
@@ -4319,8 +4354,9 @@ impl SessionActor {
             let record_response_span = xai_grok_telemetry::region::Region::from_span(
                 tracing::info_span!("turn.record_response", item_count = response_item_count),
             );
-            self.record_response_items(response.items, usage_reported)
-                .await;
+            self.record_attempt_response(
+                response.items, usage_reported, turn.epoch, attempt_head,
+            ).await?;
             self.resolve_primary_native(
                 primary_receipt,
                 xai_chat_state::persistence::native::NativePrimaryDecision::Committed,
@@ -4468,26 +4504,6 @@ impl SessionActor {
                 )
                 .await;
             }
-            if turn_refused && response_is_empty {
-                let mut notice = "The model provider refused to generate a response \
-                     for this turn (content filter)."
-                    .to_string();
-                if let Some(explanation) = refusal_explanation.as_deref() {
-                    notice.push_str("\n\nProvider explanation: ");
-                    notice.push_str(explanation);
-                }
-                tracing::warn!(
-                    has_explanation = refusal_explanation.is_some(),
-                    "model response was a provider refusal — emitting notice chunk"
-                );
-                self.send_update(
-                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                        acp::ContentBlock::Text(acp::TextContent::new(notice)),
-                    )),
-                    None,
-                )
-                .await;
-            }
             self.send_buffered_xai_update(response_completed).await;
             let schema_complete_at_cap = if stop_reason
                 == Some(xai_grok_sampling_types::StopReason::Length)
@@ -4587,7 +4603,6 @@ impl SessionActor {
                     stopped_on_discovery_exhaustion = true;
                 }
                 if !schema_ok
-                    && !turn_refused
                     && !salvage.is_truncated()
                     && let Some(gate_cfg) = self.todo_gate_policy()
                 {
@@ -4700,12 +4715,7 @@ impl SessionActor {
                 return Ok(TurnOutcome::Completed {
                     tools_called: turn_tools_called,
                     structured_output,
-                    stop: if turn_refused {
-                        CompletedStop::Refusal(refusal_explanation.clone().unwrap_or_default())
-                    } else if turn_context_full {
-                        // Ordered AFTER `turn_refused`, BEFORE `salvage.is_truncated()`
-                        // (context-full never sets `truncated`, so order vs MaxTokens
-                        // is inert — pin SH1)
+                    stop: if turn_context_full {
                         CompletedStop::ContextWindowExceeded
                     } else if salvage.is_truncated() {
                         CompletedStop::MaxTokens
@@ -4864,7 +4874,7 @@ impl SessionActor {
             if self.tool_context.task_output_token_budget.is_none()
                 && let Some(trigger_info) = self.check_preflight_overflow().await
             {
-                if let Err(e) = self.run_compact_only(trigger_info, false).await {
+                if let Err(e) = Box::pin(self.run_compact_only(trigger_info, false)).await {
                     tracing::error!(error = %e, "Preflight overflow compaction failed");
                     if Self::is_auth_compact_error(&e) {
                         return Err(self.surface_compact_auth_failure(e).await);

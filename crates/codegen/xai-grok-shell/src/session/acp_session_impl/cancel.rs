@@ -209,7 +209,7 @@ impl SessionActor {
 
     /// Trim the rewound turn from in-memory history and resolve it as `Rewound`.
     /// `target_prompt_index` is the cut captured when the rewind was claimed; `None` uses a fresh snapshot (the legacy path with no prompt id).
-    async fn finish_rewound_cancel(
+    pub(super) async fn finish_rewound_cancel(
         &self,
         input: InputItem,
         target_prompt_index: Option<usize>,
@@ -226,7 +226,7 @@ impl SessionActor {
                 &mut snapshot.conversation,
                 target_prompt_index,
             );
-            self.chat_state_handle.restore_snapshot(snapshot);
+            self.chat_state_handle.restore_rewound_history(snapshot);
             self.file_state_tracker
                 .truncate_from(target_prompt_index)
                 .await;
@@ -240,6 +240,9 @@ impl SessionActor {
             usage: None,
             tool_overrides: self.effective_tool_overrides(),
         }));
+        // The restore precedes the CAS capture in the same chat-state mailbox.
+        self.switches.turn.take();
+        let _ = self.publish_ready_switch().await;
         // The rewind cleared the barrier when it claimed/popped; wakes flow.
         CancelOutcome {
             barrier: WakeBarrier::Clear,

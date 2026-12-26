@@ -256,6 +256,14 @@ fn is_byte_size_overflow_error_code(code: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApiErrorCode {
+    /// A structured diagnostic identifying a rejected native sidecar.
+    ReplayRejected {
+        /// Derived locally from the signed wire block at a provider coordinate.
+        block_hash: Option<String>,
+        code: String,
+        item_id: Option<String>,
+        param: Option<String>,
+    },
     /// The server rejected an image ([`INVALID_IMAGE_ERROR_CODE`]).
     InvalidImage,
     /// A size-overflow code ([`is_size_overflow_error_code`]).
@@ -277,8 +285,15 @@ impl ApiErrorCode {
     pub fn as_str(&self) -> &str {
         match self {
             Self::InvalidImage => INVALID_IMAGE_ERROR_CODE,
-            Self::ContextOverflow(code) | Self::Other(code) => code,
+            Self::ReplayRejected { code, .. } | Self::ContextOverflow(code) | Self::Other(code) => {
+                code
+            }
         }
+    }
+
+    /// Only provider fields carry policy evidence. Never inspect generated or quoted text.
+    pub fn is_policy_refusal(&self) -> bool {
+        is_policy_code(self.as_str())
     }
 
     /// `true` for size-overflow codes; see [`is_size_overflow_error_code`].
@@ -317,6 +332,59 @@ impl<'de> Deserialize<'de> for ApiErrorCode {
 pub fn is_deterministic_in_stream_message(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
     m.contains("response api in-stream error") || m.contains("over capacity")
+}
+
+fn is_policy_code(code: &str) -> bool {
+    matches!(
+        code.to_ascii_lowercase().as_str(),
+        "content_filter"
+            | "content_filtered"
+            | "content_filter_error"
+            | "content_policy_violation"
+            | "content_policy_error"
+            | "policy_violation"
+            | "refusal"
+            | "safety"
+            | "safety_error"
+            | "safety_violation"
+            | "safety_filter"
+            | "content_blocked"
+            | "blocked_prompt"
+            | "safety_blocked"
+            | "blocked_by_safety"
+            | "prohibited_content"
+            | "blocklist"
+            | "recitation"
+            | "image_safety"
+            | "image_prohibited_content"
+            | "responsibleaipolicyviolation"
+    )
+}
+
+fn transient_stream_code(code: &str) -> bool {
+    matches!(
+        code.to_ascii_lowercase().as_str(),
+        "overloaded_error"
+            | "service_unavailable_error"
+            | "unavailable"
+            | "server_error"
+            | "internal_server_error"
+            | "internal_error"
+            | "internal"
+            | "rate_limit_exceeded"
+            | "rate_limit_error"
+            | "resource_exhausted"
+            | "deadline_exceeded"
+            | "timeout"
+            | "request_timeout"
+            | "transient"
+            | "429"
+            | "500"
+            | "502"
+            | "503"
+            | "504"
+            | "529"
+    )
 }
 
 impl SamplingError {
@@ -380,6 +448,17 @@ impl SamplingError {
     }
 
     pub fn is_auth_error(&self) -> bool {
+        if self.is_policy_refusal()
+            || matches!(
+                self,
+                Self::Api {
+                    error_code: Some(ApiErrorCode::ReplayRejected { .. }),
+                    ..
+                }
+            )
+        {
+            return false;
+        }
         // Only 401 Unauthorized means the credentials themselves were rejected and warrant a token refresh / re-auth 403
         // Forbidden means the request was authenticated but the action is not permitted. That covers content-safety blocks,
         // ZDR-blocked operations, and other policy denials unrelated to credentials.
@@ -507,8 +586,8 @@ impl SamplingError {
     ///    be modified ``. Double-keyed (`redacted_thinking` + `cannot be
     ///    modified`) so "thinking" alone and a generic "cannot be modified"
     ///    never classify. Both needles sit inside the 280 cap even with a
-    ///    ≤140-char wrapper and a long `messages.N.content.M` index. The arm
-    ///    reuses the family-2 full wipe (`RetryWithModelBoundStateStrip`).
+    ///    ≤140-char wrapper and a long messages.N.content.M index. The
+    ///    classifier alone never authorizes a history rewrite.
     ///
     /// Pipeline note (CROSSWIRE-1 GREEN-run defect): the classifier sees the
     /// message built by [`user_facing_api_error_message`], which caps the text
@@ -629,24 +708,9 @@ impl SamplingError {
             || compaction_trigger_rejection
     }
 
-    /// XW-ENC-AFFINITY-1 (apex-mf6): the MORE-SPECIFIC SIG-ENC-BOUNDARY
-    /// class — a strict subset of family 1 of
-    /// [`Self::is_model_bound_history_error`], dispatched ABOVE it (in
-    /// `classify_error` and the request-task fast path) onto the surgical
-    /// bulk-strip arm instead of the coarse model-bound strip (D3
-    /// classifier composition). [`Self::is_model_bound_history_error`] and
-    /// its pinned tests stay byte-untouched (R-2): this predicate is
-    /// additive and never rewrites the family routes.
-    ///
-    /// 503 arm: litellm's EncryptedContentAffinityCheck boundary phrasing
-    /// (design §3.3, the verbatim live shape; both needles survive the
-    /// 280-char cap). 400 arm: Azure-direct / older-litellm
-    /// `invalid_encrypted_content` — the code is the primary needle, the
-    /// full verbatim phrasing the cap-surviving OR. P4 degradation: when a
-    /// long item id pushes the phrasing past the cap AND the code is
-    /// capped away, neither needle is present — this predicate is false
-    /// and the shape keeps the coarse family-1 catch-all (same strip
-    /// route, coarser dispatch).
+    /// An encryption boundary rejection is deterministic even when the
+    /// gateway wraps it as 503. Retry authorization requires a separate
+    /// structured diagnostic identifying a single emitted sidecar.
     pub fn is_enc_boundary_error(&self) -> bool {
         let SamplingError::Api {
             status,
@@ -733,7 +797,25 @@ impl SamplingError {
         }
     }
 
+    pub fn is_policy_refusal(&self) -> bool {
+        match self {
+            Self::Api { error_code, .. } => error_code
+                .as_ref()
+                .is_some_and(ApiErrorCode::is_policy_refusal),
+            Self::StreamError {
+                error_type, code, ..
+            } => {
+                is_policy_code(error_type)
+                    || code.as_ref().is_some_and(ApiErrorCode::is_policy_refusal)
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_retryable(&self) -> bool {
+        if self.is_retry_vetoed() || self.is_deterministic_in_stream_error() {
+            return false;
+        }
         match self {
             SamplingError::Auth { .. } => false,
             SamplingError::InvalidConfiguration(_) => false,
@@ -741,12 +823,27 @@ impl SamplingError {
             SamplingError::Http(err) => is_retryable_reqwest(err),
             SamplingError::Serialization(_) => false,
             SamplingError::Api { status, .. } => is_retryable_api_status(*status),
-            SamplingError::EventStreamError(_) => true,
-            SamplingError::StreamError { .. } => true,
+            SamplingError::EventStreamError(message) => matches!(
+                message.to_ascii_lowercase().as_str(),
+                "connection reset"
+                    | "conn reset"
+                    | "connection reset by peer"
+                    | "connection timed out"
+                    | "connection closed before message completed"
+                    | "broken pipe"
+            ),
+            SamplingError::StreamError {
+                error_type, code, ..
+            } => {
+                transient_stream_code(error_type)
+                    || code
+                        .as_ref()
+                        .is_some_and(|code| transient_stream_code(code.as_str()))
+            }
             SamplingError::IdleTimeout { .. } => false,
-            SamplingError::EmptyResponse { .. } => true,
+            SamplingError::EmptyResponse { .. } => false,
             SamplingError::MaxTokensTruncation => false,
-            SamplingError::DoomLoopDetected { .. } => true,
+            SamplingError::DoomLoopDetected { .. } => false,
             // Local pre-HTTP cap violation: deterministic, never retry.
             SamplingError::RequestValidation(_) => false,
             // Unsupported stop control (pause_turn): a deterministic typed terminal, never retry.
@@ -876,8 +973,11 @@ impl SamplingError {
     /// `x-should-retry: false`: the server says the request content caused the failure, not something transient;
     /// Context-length overflow: deterministic; re-sending the same payload always fails.
     pub fn is_retry_vetoed(&self) -> bool {
-        matches!(self, Self::IncompleteTurn { .. })
+        self.is_policy_refusal()
+            || matches!(self, Self::IncompleteTurn { .. })
             || self.should_retry_header() == Some(false)
+            || self.is_model_bound_history_error()
+            || self.is_enc_boundary_error()
             || self.is_context_length_error()
     }
 
@@ -1000,10 +1100,10 @@ fn try_parse_error(data: &str) -> Option<ParsedError> {
             .code
             .as_deref()
             .map(ApiErrorCode::parse)
-            .filter(|c| !matches!(c, ApiErrorCode::Other(_)));
+            .filter(|c| !matches!(c, ApiErrorCode::Other(_)) || c.is_policy_refusal());
         return Some(ParsedError {
             code,
-            error_type: flat.code.unwrap_or_else(|| "server_error".to_string()),
+            error_type: flat.code.unwrap_or_else(|| "unknown".to_string()),
             message: flat.error,
         });
     }
@@ -1013,10 +1113,11 @@ fn try_parse_error(data: &str) -> Option<ParsedError> {
 /// Semantic `error.code` from a raw error body. Nested envelopes yield their code verbatim.
 /// The flat envelope overloads its `code` slot with gRPC kebab codes and type slots, so only exact semantic values surface from it.
 pub fn parse_error_code(bytes: &[u8]) -> Option<ApiErrorCode> {
-    std::str::from_utf8(bytes)
-        .ok()
-        .and_then(try_parse_error)?
-        .code
+    let parsed = try_parse_error(std::str::from_utf8(bytes).ok()?)?;
+    if is_policy_code(&parsed.error_type) {
+        return Some(ApiErrorCode::parse(&parsed.error_type));
+    }
+    parsed.code
 }
 
 /// Server-advised retry delay (whole seconds, capped like `Retry-After`) from a Google RPC error envelope:
@@ -1160,10 +1261,24 @@ pub fn is_retryable_reqwest(err: &reqwest::Error) -> bool {
         return err.status().is_some_and(is_retryable_api_status);
     }
 
-    if err.is_request() || err.is_body() {
-        return true;
+    // Framing, encoding and other request/body errors are deterministic or
+    // unclassified. Require an actual transport cause before replaying.
+    use std::error::Error;
+    use std::io::ErrorKind;
+    let mut cause = err.source();
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                ErrorKind::TimedOut
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::Interrupted
+            );
+        }
+        cause = error.source();
     }
-
     false
 }
 

@@ -107,6 +107,36 @@ impl TestHarness {
 // ============================================================================
 
 #[tokio::test]
+async fn sampled_compaction_rejects_new_tail_new_binding_and_cancel_without_publishing() {
+    let mut h = TestHarness::with_conversation(vec![ConversationItem::user("source")]);
+    let replacement = || vec![ConversationItem::assistant("stale summary")];
+    let (opening, items) = h.handle.capture_turn_history().await.unwrap();
+    let snapshot = crate::CompactionSnapshot::of(&items);
+    h.handle.push_user_message(ConversationItem::user("interjection"));
+    let token = tokio_util::sync::CancellationToken::new();
+    assert_eq!(h.handle.install_compaction_at(
+        replacement(), snapshot, opening.head, token.clone()
+    ).await, crate::CompactionInstall::PrefixChanged);
+
+    let (next, items) = h.handle.capture_turn_history().await.unwrap();
+    let snapshot = crate::CompactionSnapshot::of(&items);
+    h.handle.update_sampling_config(next.binding.config);
+    assert_eq!(h.handle.install_compaction_at(
+        replacement(), snapshot.clone(), next.head, token.clone()
+    ).await, crate::CompactionInstall::OwnerChanged);
+    let current = h.handle.capture_turn_snapshot().await.unwrap();
+    token.cancel();
+    assert_eq!(h.handle.install_compaction_at(
+        replacement(), snapshot, current.head, token
+    ).await, crate::CompactionInstall::NotAcked);
+    assert_eq!(
+        serde_json::to_value(h.handle.get_conversation().await).unwrap(),
+        serde_json::to_value(items).unwrap()
+    );
+    assert_eq!(h.drain_persistence().len(), 1);
+}
+
+#[tokio::test]
 async fn push_user_message_appends_and_persists() {
     let mut h = TestHarness::new();
     h.handle.push_user_message(ConversationItem::user("hello"));
@@ -1330,6 +1360,61 @@ async fn get_conversation_returns_current_state() {
 }
 
 #[tokio::test]
+async fn review_2a_prompt_rewrites_outpace_history_and_skip_noops() {
+    use xai_grok_sampling_types::{HistoryProjector, ReplayPlan};
+
+    let mut items = vec![
+        ConversationItem::system("old"),
+        ConversationItem::user("hi"),
+        ConversationItem::assistant("answer"),
+    ];
+    HistoryProjector::prefix_rewritten(&mut items, 7);
+    let h = TestHarness::with_conversation(items);
+    assert_eq!(h.handle.replace_system_head("new").await, Some(true));
+    let (_, history) = h.handle.capture_turn_history().await.unwrap();
+    assert_eq!(ReplayPlan::capture(&history).watermark(), 8);
+
+    assert_eq!(h.handle.replace_system_head_guarded("new\n").await, Some(false));
+    let (_, history) = h.handle.capture_turn_history().await.unwrap();
+    assert_eq!(ReplayPlan::capture(&history).watermark(), 8);
+    assert_eq!(h.handle.replace_system_head_guarded("other").await, Some(true));
+    let (_, history) = h.handle.capture_turn_history().await.unwrap();
+    assert_eq!(ReplayPlan::capture(&history).watermark(), 9);
+
+    for _ in 0..2 {
+        let request = h.handle.build_request(
+            vec![],
+            Some("<memory-context>remember</memory-context>".into()),
+            true,
+            None,
+            "c".into(),
+            "r".into(),
+        ).await.unwrap();
+        assert_eq!(ReplayPlan::capture(&request.items).watermark(), 10);
+        let (_, history) = h.handle.capture_turn_history().await.unwrap();
+        assert_eq!(ReplayPlan::capture(&history).watermark(), 10);
+    }
+}
+
+#[tokio::test]
+async fn review_2a_clearing_a_switch_override_changes_the_effective_prompt() {
+    let h = TestHarness::with_conversation(vec![
+        ConversationItem::system("canonical"),
+        ConversationItem::assistant("answer"),
+    ]);
+    let snapshot = h.handle.capture_turn_snapshot().await.unwrap();
+    let binding = snapshot.binding.clone();
+    assert!(matches!(
+        h.handle.publish_turn_binding(snapshot, 1, binding, Some("override".into())).await,
+        Some(crate::SwitchInstall::Installed)
+    ));
+    assert_eq!(h.handle.replace_system_head_guarded("canonical").await, Some(false));
+    let (snapshot, history) = h.handle.capture_turn_history().await.unwrap();
+    assert_eq!(snapshot.system_prompt.as_deref(), Some("canonical"));
+    assert_eq!(xai_grok_sampling_types::ReplayPlan::capture(&history).watermark(), 2);
+}
+
+#[tokio::test]
 async fn replace_system_head_swaps_head_and_preserves_turns() {
     let h = TestHarness::with_conversation(vec![
         ConversationItem::system("old"),
@@ -2080,6 +2165,7 @@ async fn parallel_tool_calls_accept_first_reject_second_skip_third() {
     // In production this is built from the stream and pushed via `push_assistant_response`.
     let assistant_with_tools =
         ConversationItem::Assistant(xai_grok_sampling_types::AssistantItem {
+            replay: None,
             content: "I'll read the file, fix it, and run tests.".into(),
             tool_calls: vec![
                 ToolCall {
@@ -2372,6 +2458,7 @@ async fn dangling_tool_calls_after_crash_are_repaired_on_load() {
         ConversationItem::system("You are a helpful assistant."),
         ConversationItem::user("Read, edit, and test"),
         ConversationItem::Assistant(xai_grok_sampling_types::AssistantItem {
+            replay: None,
             content: std::sync::Arc::<str>::from(""),
             tool_calls: vec![
                 ToolCall {
@@ -4601,6 +4688,7 @@ async fn get_last_model_metadata_returns_both_fields() {
         ConversationItem::system("sys"),
         ConversationItem::user("hi"),
         ConversationItem::Assistant(xai_grok_sampling_types::AssistantItem {
+            replay: None,
             content: "hello".into(),
             tool_calls: vec![],
             model_id: Some("grok-4.5".into()),
@@ -4646,6 +4734,7 @@ async fn sampling_config_survives_compaction_replacement() {
             ConversationItem::system("You are a helpful assistant."),
             ConversationItem::user("fix the bug"),
             ConversationItem::Assistant(xai_grok_sampling_types::AssistantItem {
+                replay: None,
                 content: "I'll fix it.".into(),
                 tool_calls: vec![],
                 model_id: Some("grok-4.5".into()),
@@ -4726,6 +4815,7 @@ async fn model_metadata_lost_after_compaction_then_recovered_on_next_turn() {
             ConversationItem::system("sys"),
             ConversationItem::user("task"),
             ConversationItem::Assistant(xai_grok_sampling_types::AssistantItem {
+                replay: None,
                 content: "done".into(),
                 tool_calls: vec![],
                 model_id: Some("grok-4.5".into()),
@@ -4761,6 +4851,7 @@ async fn model_metadata_lost_after_compaction_then_recovered_on_next_turn() {
     h.handle
         .push_assistant_response(ConversationItem::Assistant(
             xai_grok_sampling_types::AssistantItem {
+                replay: None,
                 content: "working on it".into(),
                 tool_calls: vec![],
                 model_id: Some("grok-4.5".into()),
@@ -5997,15 +6088,12 @@ async fn project_switch_history_reports_no_change_for_a_discovery_pair_only_hist
         discovery_output_item(),
         ConversationItem::assistant("a"),
     ]);
-    let outcome = h
-        .handle
-        .project_switch_history("gpt-5.5", None, &az_strict_responses_route())
-        .await;
-    assert_eq!(
-        outcome,
-        crate::StripOutcome::NoMatch,
-        "AzStrict projection has no rule for a discovery pair; touching one is A-26"
+    let before = h.handle.get_conversation().await;
+    let route = az_strict_responses_route();
+    let projected = xai_grok_sampling_types::conversation::projection::project_switch_history(
+        &before, "gpt-5.5", route.boundary(), None, &route,
     );
+    assert_eq!(discovery_half_count(&projected.items), 2);
     let conv = h.handle.get_conversation().await;
     assert_eq!(discovery_half_count(&conv), 2, "both halves ride the switch verbatim");
     let raws: Vec<&serde_json::Value> = conv
@@ -6034,6 +6122,79 @@ fn az_strict_responses_route() -> TargetRoute {
             has_searchable_tools: false,
         },
     )
+}
+
+#[tokio::test]
+async fn switch_projection_watermark_advances_only_for_changed_prompts_and_survives_append() {
+    use xai_grok_sampling_types::{HistoryProjector, ReplayPlan};
+    let mut canonical = vec![
+        ConversationItem::system("first"),
+        ConversationItem::user("question"),
+        ConversationItem::assistant("answer"),
+    ];
+    HistoryProjector::prefix_rewritten(&mut canonical, 9);
+    let harness = TestHarness::with_conversation(canonical.clone());
+    let handle = &harness.handle;
+    for (generation, prompt, sequence) in [(1, "second", 10), (2, "second", 10), (3, "first", 11)] {
+        let expected = handle.capture_turn_snapshot().await.unwrap();
+        let binding = expected.binding.clone();
+        assert_eq!(
+            handle.publish_turn_binding(expected, generation, binding, Some(prompt.into())).await,
+            Some(crate::SwitchInstall::Installed)
+        );
+        let (_, projected) = handle.capture_turn_history().await.unwrap();
+        assert_eq!(ReplayPlan::capture(&projected).watermark(), sequence);
+        assert_eq!(
+            serde_json::to_vec(&canonical).unwrap(),
+            serde_json::to_vec(&handle.get_conversation().await).unwrap(),
+        );
+    }
+    let head = handle.capture_turn_snapshot().await.unwrap().head;
+    handle.push_attempt_response(
+        vec![ConversationItem::assistant("new answer")], true, head,
+        tokio_util::sync::CancellationToken::new(),
+    ).await.unwrap();
+    let persisted = handle.get_conversation().await;
+    assert_eq!(ReplayPlan::capture(&persisted).watermark(), 11);
+    assert_eq!(ReplayPlan::capture(persisted.get(..canonical.len()).unwrap()).watermark(), 9);
+}
+
+#[tokio::test]
+async fn switch_projection_overlay_acceptance_checks_head_and_stop_once_per_response() {
+    use xai_grok_sampling_types::{ReplayPlan, ReplayWire};
+    for (changed, stopped) in [(true, false), (false, true), (false, false)] {
+        let harness = TestHarness::with_conversation(vec![ConversationItem::user("question")]);
+        let handle = &harness.handle;
+        let head = handle.capture_turn_snapshot().await.unwrap().head;
+        let stop = tokio_util::sync::CancellationToken::new();
+        if changed {
+            handle.push_model_output(ConversationItem::assistant("different head"));
+        }
+        if stopped {
+            stop.cancel();
+        }
+        let mut answer = ConversationItem::assistant("accepted");
+        let ConversationItem::Assistant(assistant) = &mut answer else { unreachable!() };
+        assistant.replay = Some(serde_json::from_value(serde_json::json!({
+            "overlay": {"committed": [{
+                "block_hash": "digest",
+                "target_affinity": {
+                    "provider_id": "provider", "wire": ReplayWire::Messages,
+                    "endpoint_origin": "https://api.example.com", "wire_model_id": "model",
+                    "account_scope": "scope", "enc_affinity_pin": "unset",
+                    "responses_framing": "default", "thinking_enabled": true,
+                    "replay_affecting_betas": []
+                }
+            }]}
+        })).unwrap());
+        handle.push_attempt_response(
+            vec![ConversationItem::assistant("same response"), answer], true, head, stop,
+        ).await.unwrap();
+        let history = handle.get_conversation().await;
+        let plan = ReplayPlan::capture(&history);
+        assert_eq!(plan.overlay.committed().len(), usize::from(!changed && !stopped));
+        assert_eq!(history.len(), head.item_count + usize::from(changed) + 2);
+    }
 }
 
 /// apex-waj.35 (SPEC-W2 T-1, with T-3 folded in): the switch projection takes the ROUTE,
@@ -6086,15 +6247,11 @@ async fn route_tuple_reaches_the_projector_from_the_actor() {
         "the tuple carries the boundary it was built with"
     );
 
-    let outcome = h
-        .handle
-        .project_switch_history("glm-5.2", None, &route)
-        .await;
-    assert!(
-        matches!(outcome, crate::StripOutcome::Applied { .. }),
-        "a Vertex ROUTE must drive the Vertex arms even though the slug class is VL-lenient: {outcome:?}"
-    );
-    let conv = h.handle.get_conversation().await;
+    let (_, history) = h.handle.capture_turn_history().await.unwrap();
+    let conv = xai_grok_sampling_types::conversation::projection::project_switch_history(
+        &history, "glm-5.2", route.boundary(), None, &route,
+    ).items;
+    assert_eq!(h.handle.get_conversation().await.len(), 3);
     assert!(
         !conv
             .iter()
@@ -6811,9 +6968,10 @@ async fn a_switch_projection_cannot_re_admit_a_row_the_installed_config_declines
             has_searchable_tools: true,
         },
     );
-    h.handle
-        .project_switch_history(DECLINING_ROW, None, &route)
-        .await;
+    let (_, history) = h.handle.capture_turn_history().await.unwrap();
+    let _ = xai_grok_sampling_types::conversation::projection::project_switch_history(
+        &history, DECLINING_ROW, route.boundary(), None, &route,
+    );
 
     let mut request = build_turn_request(&h).await;
     with_hosted_tools(&mut request);
@@ -6890,6 +7048,7 @@ fn binding_fixture(
     crate::RequestTransportBinding {
         config,
         credentials: crate::Credentials {
+            route: None,
             api_key: Some(key.into()),
             auth_type: crate::AuthType::ApiKey,
             alpha_test_key: Some("alpha-sentinel".into()),
@@ -10081,6 +10240,9 @@ async fn native_history_lost_reply_reclaims_in_actor_step() {
     let (events, _received_events) = mpsc::unbounded_channel();
     let (persistence, _records) = MockChatPersistence::new();
     let mut actor = ChatStateActor {
+        switch_gen: 0,
+        switch_prompt: None,
+        prompt_rewrite: 0,
         state: crate::actor::state::ChatState::new(vec![], test_config()),
         pruning_config: crate::types::PruningConfig::default(),
         persistence: Box::new(persistence),
@@ -11849,6 +12011,9 @@ async fn native_history_actor_missing_entry_refuses_before_integrity_effects() {
     let (_tx, rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     let mut actor = ChatStateActor {
+        switch_gen: 0,
+        switch_prompt: None,
+        prompt_rewrite: 0,
         state: super::state::ChatState::new(Vec::new(), test_config()),
         pruning_config: Default::default(),
         persistence: Box::new(mock),
@@ -14057,6 +14222,9 @@ async fn kpb_actor_with(
     let (_tx, rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     let mut actor = ChatStateActor {
+        switch_gen: 0,
+        switch_prompt: None,
+        prompt_rewrite: 0,
         state: super::state::ChatState::new(conversation, config),
         pruning_config: Default::default(),
         persistence: Box::new(KpbPersistence(disk.clone())),
@@ -14084,6 +14252,9 @@ async fn kpb_actor_held(
     let (_tx, rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     let mut actor = ChatStateActor {
+        switch_gen: 0,
+        switch_prompt: None,
+        prompt_rewrite: 0,
         state: super::state::ChatState::new(conversation, config),
         pruning_config: Default::default(),
         persistence: Box::new(KpbPersistence(disk.clone())),
@@ -17044,24 +17215,21 @@ async fn kpw6_image_strip_commits_the_first_compound_over_an_anchored_head() {
 }
 
 #[tokio::test]
-async fn kpw6_switch_projection_commits_the_first_compound_over_an_anchored_head() {
-    let (disk, mut actor, head) = kpw6_session(vec![kpw6_web_search(), ConversationItem::assistant("kpw6 a")]).await;
+async fn kpw6_switch_projection_leaves_the_anchored_head_unchanged() {
+    let (disk, actor, head) = kpw6_session(vec![kpw6_web_search(), ConversationItem::assistant("kpw6 a")]).await;
     let route = TargetRoute::new(
         xai_grok_sampling_types::ApiBackend::Responses,
         Boundary::Vertex,
         xai_grok_sampling_types::SearchAdmission { supports_search_tool: true, has_searchable_tools: true },
     );
-    let (reply, outcome) = tokio::sync::oneshot::channel();
-    actor
-        .handle_command(crate::commands::ChatStateCommand::ProjectSwitchHistory {
-            target_model: "glm-5.2".into(),
-            target_pin: None,
-            route,
-            reply,
-        })
-        .await;
-    let outcome = outcome.await.unwrap();
-    kpw6_assert_first_compound(&disk, &actor, &head, outcome, "SwitchProjection");
+    let history = &actor.state.conversation;
+    let view = xai_grok_sampling_types::conversation::projection::project_switch_history(
+        history, "glm-5.2", route.boundary(), None, &route,
+    );
+    assert!(view.items.len() < history.len());
+    assert_eq!(disk.authority.lock().unwrap().as_ref(), Some(&head));
+    assert_eq!(n15w_jsonl(history), n15w_jsonl(&disk.history.lock().unwrap()));
+    assert!(disk.log.lock().unwrap().is_empty());
 }
 
 /// RewriteHistoryAcked (switch_projection.rs:337): the acked rewrite of memory's history goes
@@ -17100,6 +17268,9 @@ fn kp_bud_bare_actor(conversation: Vec<ConversationItem>) -> ChatStateActor {
     let (_tx, rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     ChatStateActor {
+        switch_gen: 0,
+        switch_prompt: None,
+        prompt_rewrite: 0,
         state: super::state::ChatState::new(conversation, test_config()),
         pruning_config: Default::default(),
         persistence: Box::new(mock),
@@ -17782,6 +17953,9 @@ async fn kpih_bootstrap_read_stall_marks_indeterminate_and_logs() {
     let (_tx, rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     let mut actor = ChatStateActor {
+        switch_gen: 0,
+        switch_prompt: None,
+        prompt_rewrite: 0,
         state: super::state::ChatState::new(Vec::new(), test_config()),
         pruning_config: Default::default(),
         persistence: Box::new(KpbPersistence(disk.clone())),
@@ -18590,6 +18764,7 @@ async fn kp_race_replace(
         .handle_command(crate::commands::ChatStateCommand::ReplaceConversationForCompactionAcked {
             items: image,
             snapshot,
+            expected: None,
             reply,
         })
         .await;
@@ -19736,6 +19911,9 @@ async fn n17p_q2_item6_flagged_actor(disk: &KpbDisk, request: &str) -> ChatState
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     let history = disk.history.lock().unwrap().clone();
     let mut actor = ChatStateActor {
+        switch_gen: 0,
+        switch_prompt: None,
+        prompt_rewrite: 0,
         state: super::state::ChatState::new(history, test_config()),
         pruning_config: Default::default(),
         persistence: Box::new(KpbPersistence(disk.clone())),

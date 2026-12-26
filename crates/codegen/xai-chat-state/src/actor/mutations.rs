@@ -76,36 +76,6 @@ pub(super) enum HistoryRewrite {
     /// transient overestimate, corrected on the next response). Backup-gated,
     /// disk-acked persist, same seam as `ImageStrip`.
     ModelBoundStrip,
-    /// Switch-time projection (XW-PROJECT-1, apex-ayl.71): the stored history is
-    /// re-projected for the new model's wire boundary (`project_switch_history`,
-    /// xai-grok-sampling-types) — foreign reasoning re-keyed/stripped, backend
-    /// calls co-projected or dropped with their results. Item count can shrink
-    /// ahead of the active capture's boundary → snapshot + rebase. Token totals
-    /// are not reseeded: the first response on the new model re-anchors them with
-    /// provider-reported usage (a stale-high estimate can only trigger compaction
-    /// early). Backup-gated, disk-acked persist, same seam as `ModelBoundStrip`.
-    SwitchProjection,
-}
-
-/// Parsed-equivalence diff count between a stored and a projected history
-/// (`ConversationItem` has no `PartialEq`; the JSON round-trip is the
-/// corpus's own verification standard). A length mismatch counts the larger
-/// size as changed.
-fn projection_changed_count(
-    stored: &[ConversationItem],
-    projected: &[ConversationItem],
-) -> usize {
-    if stored.len() != projected.len() {
-        return stored.len().max(projected.len());
-    }
-    stored
-        .iter()
-        .zip(projected.iter())
-        .filter(|(a, b)| {
-            serde_json::to_value(a).unwrap_or(serde_json::Value::Null)
-                != serde_json::to_value(b).unwrap_or(serde_json::Value::Null)
-        })
-        .count()
 }
 
 // Test-only: fails the step that installs an acknowledged capture write (kp-fu-a, n17) with this
@@ -138,7 +108,6 @@ impl ChatStateActor {
             kind,
             HistoryRewrite::IntegrityRepair
                 | HistoryRewrite::ModelBoundStrip
-                | HistoryRewrite::SwitchProjection
         );
         if matches!(
             kind,
@@ -156,7 +125,6 @@ impl ChatStateActor {
             kind,
             HistoryRewrite::ImageStrip
                 | HistoryRewrite::ModelBoundStrip
-                | HistoryRewrite::SwitchProjection
         ) && self.rewrites_settle()
         {
             let changed = self.queue_strip_rewrite(kind, mutate);
@@ -175,8 +143,7 @@ impl ChatStateActor {
                     self.persistence.replace_history(&self.state.conversation);
                 }
                 HistoryRewrite::ImageStrip
-                | HistoryRewrite::ModelBoundStrip
-                | HistoryRewrite::SwitchProjection => {
+                | HistoryRewrite::ModelBoundStrip => {
                     disk_ack = Some(StripAck::Disk(
                         self.persistence
                             .replace_history_for_strip_and_ack(&self.state.conversation),
@@ -245,7 +212,7 @@ impl ChatStateActor {
     /// The window is taken in conversation order. A tool result is kept only when its call is
     /// present, either in the image or carried earlier in the window, and the call has no result
     /// there yet; a result whose call the image holds goes right after that call's group (see
-    /// [`Self::end_of_call_group`]), and one whose call came from the window follows it the same
+    /// the end of the retained call group), and one whose call came from the window follows it the same
     /// way. A result for a call the compaction summarised has nothing to answer and is left out.
     /// Every other item goes at the end of the image, in order: it happened after everything the
     /// image holds.
@@ -263,48 +230,8 @@ impl ChatStateActor {
             return false;
         }
         let window = &self.state.conversation[snapshot.len..];
-        for item in window {
-            let ConversationItem::ToolResult(result) = item else {
-                image.push(item.clone());
-                continue;
-            };
-            let id = result.tool_call_id.as_str();
-            let call_in_image = image.iter().any(|kept| {
-                matches!(kept, ConversationItem::Assistant(assistant)
-                    if assistant.tool_calls.iter().any(|call| call.id.as_ref() == id))
-            });
-            if call_in_image && !xai_grok_sampling_types::tool_call_has_result(image, id) {
-                let at = Self::end_of_call_group(image, id);
-                image.insert(at, item.clone());
-            }
-        }
+        crate::CompactionSnapshot::append_window(image, window);
         true
-    }
-
-    /// The index just after the group that holds `call_id`: the Assistant item with the call,
-    /// plus the tool results that follow it and answer one of its calls. A carried result goes
-    /// there, so it sits with its call instead of after a summary or reminder that follows the
-    /// group in the compacted image. `image.len()` when the image has no such Assistant item.
-    fn end_of_call_group(image: &[ConversationItem], call_id: &str) -> usize {
-        let is_call_owner = |item: &ConversationItem| {
-            matches!(item, ConversationItem::Assistant(assistant)
-                if assistant.tool_calls.iter().any(|call| call.id.as_ref() == call_id))
-        };
-        let Some(owner) = image.iter().position(is_call_owner) else {
-            return image.len();
-        };
-        let ConversationItem::Assistant(assistant) = &image[owner] else {
-            return image.len();
-        };
-        let sibling_ids: Vec<&str> = assistant.tool_calls.iter().map(|call| call.id.as_ref()).collect();
-        let mut end = owner + 1;
-        while let Some(ConversationItem::ToolResult(result)) = image.get(end) {
-            if !sibling_ids.contains(&result.tool_call_id.as_str()) {
-                break;
-            }
-            end += 1;
-        }
-        end
     }
 
     /// A full replace outside compaction (formal's N1: the system-head swap, goal pruning, model
@@ -1693,67 +1620,6 @@ impl ChatStateActor {
         disk_ack.map(|ack| (stripped, ack))
     }
 
-    /// Persist the switch-time projection (XW-PROJECT-1, apex-ayl.71): re-project
-    /// the live stored conversation for the new model's boundary and replace it
-    /// through the single backup-gated, disk-acked flavor, as
-    /// [`HistoryRewrite::SwitchProjection`]. Computed in-actor so the projection
-    /// serializes with turn pushes (no read-then-write window across a new
-    /// prompt). `None` when nothing changed, else changed count + disk ack.
-    ///
-    /// `target_pin` (XW-ENC-AFFINITY-1, apex-mf6): the target row's
-    /// `x-litellm-tags` pin (`None` = untagged) — feeds the switch-time gate
-    /// on the AZ->AZ row (the store keeps the ciphertext only when the item
-    /// mint tag is compatible with the target pin).
-    ///
-    /// `route` (apex-waj.35, SPEC-W2 PA-5): the target row's route tuple, built by the
-    /// shell from the row the switch lands on. The boundary below comes out of the ROUTE
-    /// and the slug-derived construction that used to sit here is gone: `model_boundary_class`
-    /// answers from a different vocabulary than the row's own `ApiBackend`, so keeping it
-    /// would put the two axes of the same switch back into disagreement by default. Neither
-    /// value is ever derived from `target_model` here — PA-5 forbids it and the
-    /// `route_tuple_reaches_the_projector_from_the_actor` test kills a mutant that tries it.
-    pub(super) fn project_switch_history(
-        &mut self,
-        target_model: &str,
-        target_pin: Option<&str>,
-        route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
-    ) -> Option<(usize, StripAck)> {
-        let boundary = route.boundary();
-        // apex-waj.35 (ruling `map/RULINGS-o1o5.md` §"O3, run 5"): this pass deliberately does
-        // NOT persist `route.admission()`. The row's `supports_search_tool` flag belongs to the
-        // `SamplingConfig` the switch installs a few statements earlier, and
-        // `build_conversation_request` reads it from there; a second writer here would be a
-        // second, independent answer to "which row is this session on" — the thing the ruling
-        // removed the separate publication command to eliminate. The route's admission half has
-        // no production reader yet: `projection.rs::discovery_tier` (`projection.rs:980`,
-        // `#[allow(dead_code)]` there) is its only consumer and all of its call sites are in
-        // that file's test module (`projection.rs:1008` onward) — those projector arms are
-        // apex-waj.2.
-        let (changed, disk_ack) =
-            self.rewrite_history(HistoryRewrite::SwitchProjection, |conversation| {
-                let projected =
-                    xai_grok_sampling_types::conversation::projection::project_switch_history(
-                        conversation,
-                        target_model,
-                        boundary,
-                        target_pin,
-                        route,
-                    )
-                    .items;
-                let changed = projection_changed_count(conversation, &projected);
-                if changed > 0 {
-                    *conversation = projected;
-                    tracing::info!(
-                        target_model,
-                        changed,
-                        "switch-time projection applied to stored conversation"
-                    );
-                }
-                changed
-            });
-        disk_ack.map(|ack| (changed, ack))
-    }
-
     /// Make memory match the disk-authoritative switch for one generation.
     pub(super) fn converge_working_directory_switch(
         &mut self,
@@ -2221,19 +2087,20 @@ impl ChatStateActor {
 
     /// Restore all state fields from a snapshot.
     pub(super) fn restore_snapshot(&mut self, snap: ChatStateSnapshot) {
+        self.state.native.install_generation =
+            self.state.native.install_generation.saturating_add(1);
+        self.state.sampling_config = snap.sampling_config.clone();
+        self.state.credentials = snap.credentials.clone();
+        self.restore_history(snap);
+    }
+
+    pub(super) fn restore_history(&mut self, snap: ChatStateSnapshot) {
         self.snapshot_turn_slice();
         // Harness trace buffers are transient (not part of the snapshot) and
         // intentionally survive a restore — see `replace_conversation`.
         self.state.conversation = snap.conversation;
         self.note_native_history_change();
-        self.state.native.install_generation =
-            self.state.native.install_generation.saturating_add(1);
         self.rebase_turn_capture_offset();
-        self.state.sampling_config = snap.sampling_config;
-        // The snapshot's config carries its row's `supports_search_tool` flag and
-        // `build_conversation_request` reads the flag off the installed config, so replacing the
-        // config IS the refresh — a rewind to a pre-switch snapshot cannot leave the old row's
-        // flag behind (apex-waj.35, ruling `map/RULINGS-o1o5.md` §"O3, run 5").
         self.state.prompt_index = snap.prompt_index;
         self.state.total_tokens = snap.total_tokens;
         self.state.estimated_tokens_since_model = 0;
@@ -2247,7 +2114,6 @@ impl ChatStateActor {
         self.state.stream_start_ms = snap.stream_start_ms;
         self.state.turn_start_ms = snap.turn_start_ms;
         self.state.last_compaction_prompt_index = snap.last_compaction_prompt_index;
-        self.state.credentials = snap.credentials;
         // Drop abandoned prompt billing; session ledger is lifetime.
         self.state.prompt_usage = None;
     }

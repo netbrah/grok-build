@@ -651,6 +651,14 @@ pub(crate) fn decode_generate_content_json_body(
     vec![parse_generate_content_chunk(text)]
 }
 
+/// Keep the HTTP transport cause distinct from UTF-8 and SSE framing errors.
+fn sse_error(error: eventsource_stream::EventStreamError<reqwest::Error>) -> SamplingError {
+    match error {
+        eventsource_stream::EventStreamError::Transport(error) => SamplingError::Http(error),
+        other => SamplingError::EventStreamError(other.to_string()),
+    }
+}
+
 /// Parse one Gemini `/v1beta/interactions` SSE `data:` payload.
 ///
 /// Deserializes `InteractionsSseEvent` before falling back to generic `try_parse_stream_error`
@@ -662,6 +670,7 @@ pub(crate) fn parse_interactions_event(
 ) -> Result<InteractionsSseEvent> {
     match serde_json::from_str::<InteractionsSseEvent>(data) {
         Ok(mut parsed) => {
+            retain_interactions_policy(&mut parsed, data);
             if parsed.event_type.is_empty() && !event_name.is_empty() {
                 parsed.event_type = event_name.to_owned();
             }
@@ -682,8 +691,8 @@ pub(crate) fn parse_interactions_event(
             Ok(parsed)
         }
         Err(e) => {
-            if let Some(stream_error) = try_parse_stream_error(data) {
-                return Err(stream_error);
+            if let Some(error) = policy_error(data).or_else(|| try_parse_stream_error(data)) {
+                return Err(error);
             }
             tracing::error!(
                 error = %e,
@@ -693,6 +702,44 @@ pub(crate) fn parse_interactions_event(
             Err(SamplingError::Serialization(e))
         }
     }
+}
+
+/// The Interactions DTO retains code and message only. A provider may also
+/// classify an error in type or status, including under the unary wrapper.
+fn retain_interactions_policy(event: &mut InteractionsSseEvent, data: &str) {
+    if (event.error.is_some()
+        || event.interaction.as_ref().is_some_and(|i| i.error.is_some()))
+        && let Some(SamplingError::StreamError { error_type, .. }) = policy_error(data)
+    {
+        event.error.get_or_insert_with(Default::default).code = Some(error_type);
+    }
+}
+
+fn chat_policy_error(bytes: &[u8]) -> Option<SamplingError> {
+    let value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let refused = value.get("choices")?.as_array()?.iter().any(|choice| {
+        choice.pointer("/delta/refusal").is_some_and(serde_json::Value::is_string)
+            || choice.pointer("/message/refusal").is_some_and(serde_json::Value::is_string)
+            || matches!(
+                choice.get("finish_reason").and_then(serde_json::Value::as_str),
+                Some("refusal" | "content_filter")
+            )
+    });
+    refused.then(|| SamplingError::StreamError {
+        error_type: "content_filter".into(),
+        message: "Provider policy refusal".into(),
+        code: None,
+    })
+}
+
+fn policy_error(data: &str) -> Option<SamplingError> {
+    let value = serde_json::from_str::<serde_json::Value>(data).ok()?;
+    let code = structured_policy_code(&value)?;
+    Some(SamplingError::StreamError {
+        error_type: code.as_str().to_owned(),
+        message: "Provider policy refusal".into(),
+        code: Some(code),
+    })
 }
 
 /// Decode a 2xx Interactions body that arrived as unary JSON rather than SSE
@@ -706,6 +753,18 @@ pub(crate) fn decode_interactions_json_body(bytes: &[u8]) -> Vec<Result<Interact
             )))];
         }
     };
+    if let Ok(mut wrapped) = serde_json::from_str::<InteractionsSseEvent>(text)
+        && wrapped.interaction.is_some()
+    {
+        retain_interactions_policy(&mut wrapped, text);
+        if wrapped.event_type.is_empty() {
+            wrapped.event_type = "interaction.completed".to_owned();
+        }
+        return vec![Ok(wrapped)];
+    }
+    if text.contains("\"error\"") && let Some(error) = policy_error(text) {
+        return vec![Err(error)];
+    }
     if let Ok(err_body) =
         serde_json::from_str::<xai_grok_sampling_types::interactions::InteractionErrorBody>(text)
         && (err_body.error.code.is_some() || err_body.error.message.is_some())
@@ -1197,6 +1256,9 @@ fn deserialize_response_event_for_dialect(
         .get("type")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
+    if let Some(error) = responses_policy_error(event_type.as_deref().unwrap_or_default(), &value) {
+        return Err(error);
+    }
     if let Some(event_type) = event_type.as_deref()
         && !RESPONSES_KNOWN_EVENT_TYPES.contains(&event_type)
         && dialect == ResponsesWireDialect::Codex
@@ -2017,6 +2079,8 @@ fn apply_env_http_headers(
 /// Carries an `Arc`-backed `reqwest::Client` and the default headers/request-defaults computed from a [`SamplerConfig`] at construction time.
 #[derive(Clone)]
 pub struct SamplingClient {
+    // Only set on the private client owned by a single sampler request task.
+    attempt_status: Option<Arc<std::sync::atomic::AtomicU16>>,
     betas: crate::beta::RouteBetas,
     provider: xai_grok_shell_base::provider::ProviderConfig,
     wire: xai_grok_sampling_types::WireCapabilities,
@@ -2244,6 +2308,39 @@ struct SentRequest {
     sent_bearer: Option<String>,
 }
 
+/// Read structured provider evidence before assigning an authentication failure.
+fn classify_rejection(
+    backend: ApiBackend,
+    status: reqwest::StatusCode,
+    should_retry: Option<bool>,
+    bytes: &[u8],
+) -> Option<SamplingError> {
+    let code = parse_error_code(bytes)
+        .filter(|c| c.is_policy_refusal())
+        .or_else(|| structured_policy_code(&serde_json::from_slice(bytes).ok()?));
+    if code.is_some() {
+        return Some(SamplingError::Api {
+            status,
+            message: "Provider policy refusal".to_owned(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: Some(false),
+            error_code: code,
+        });
+    }
+    match (backend, status.as_u16()) {
+        (ApiBackend::Responses, 400 | 401)
+        | (ApiBackend::Messages | ApiBackend::GenerateContent | ApiBackend::Interactions, 400) => {
+            let mut error = crate::replay::rejection(status.as_u16(), bytes)?;
+            if let SamplingError::Api { should_retry: hint, .. } = &mut error {
+                *hint = should_retry;
+            }
+            Some(error)
+        }
+        _ => None,
+    }
+}
+
 /// The one way a 401 becomes a `SamplingError::Auth` with a wire-derived credential classification: from the fragment its [`SentRequest`] captured.
 fn auth_rejected(message: String, sent_bearer: Option<&str>) -> SamplingError {
     SamplingError::Auth {
@@ -2263,6 +2360,42 @@ pub struct CodexRemoteCompactionV2Result {
     pub compaction_item: xai_grok_sampling_types::ConversationItem,
     pub response_id: String,
     pub usage: Option<rs::ResponseUsage>,
+}
+
+fn structured_policy_code(value: &serde_json::Value) -> Option<xai_grok_sampling_types::ApiErrorCode> {
+    [
+        "/error/code", "/error/type", "/error/status", "/code",
+        "/response/error/code", "/response/error/type", "/response/incomplete_details/reason",
+        "/interaction/error/code", "/interaction/error/type", "/interaction/error/status",
+        "/promptFeedback/blockReason",
+    ]
+    .into_iter()
+    .filter_map(|path| value.pointer(path)?.as_str())
+    .map(xai_grok_sampling_types::ApiErrorCode::parse)
+    .find(|code| code.is_policy_refusal())
+}
+
+/// The compact wire and malformed Responses envelopes can contain policy
+/// evidence even when the rest of the provider item cannot be decoded.
+fn responses_policy_error(event_type: &str, value: &serde_json::Value) -> Option<SamplingError> {
+    let has_refusal_part = |item: &serde_json::Value| {
+        item.get("type").and_then(|v| v.as_str()) == Some("message")
+            && item.get("content").and_then(|v| v.as_array()).is_some_and(|parts| {
+                parts.iter().any(|part| part.get("type").and_then(|v| v.as_str()) == Some("refusal"))
+            })
+    };
+    let policy_code = structured_policy_code(value);
+    let refused = policy_code.is_some()
+        || matches!(event_type, "response.refusal.delta" | "response.refusal.done")
+        || value.pointer("/part/type").and_then(|v| v.as_str()) == Some("refusal")
+        || value.get("item").is_some_and(has_refusal_part)
+        || value.pointer("/response/output").and_then(|v| v.as_array())
+            .is_some_and(|items| items.iter().any(has_refusal_part));
+    refused.then(|| SamplingError::StreamError {
+        error_type: "content_filter".into(),
+        message: "Provider policy refusal".into(),
+        code: policy_code,
+    })
 }
 
 #[derive(Default)]
@@ -2285,6 +2418,21 @@ impl CodexRemoteCompactionV2Collector {
             .get("type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or(event_name);
+        if let Some(error) = responses_policy_error(event_type, &value) {
+            return Err(error);
+        }
+        if matches!(event_type, "error" | "response.failed" | "response.incomplete" | "response.cancelled")
+            || (event_type == "response.completed"
+                && (value.pointer("/response/status").and_then(|v| v.as_str()).is_some_and(|s| s != "completed")
+                    || value.pointer("/response/error").is_some_and(|v| !v.is_null())))
+        {
+            return Err(SamplingError::StreamError {
+                error_type: event_type.to_owned(),
+                message: "Remote compaction did not complete".to_owned(),
+                code: value.pointer("/response/error/code").or_else(|| value.get("code"))
+                    .and_then(|v| v.as_str()).map(xai_grok_sampling_types::ApiErrorCode::parse),
+            });
+        }
         match event_type {
             "response.output_item.done" => {
                 self.output_item_count = self.output_item_count.saturating_add(1);
@@ -2638,6 +2786,7 @@ impl SamplingClient {
         let endpoint = EndpointTemplate::new(&config.base_url, &config.query_params);
 
         Ok(Self {
+            attempt_status: None,
             provider,
             betas,
             wire,
@@ -2852,52 +3001,55 @@ impl SamplingClient {
         }
     }
 
-    /// A2 (FMTL-HARDEN-1, apex-ayl.126.8.2, D-1): observe-only
-    /// pre-send hard-invariant gate (HARDENING-SPEC §3.2/§3.3). Runs
-    /// AFTER the final projection, on the exact serialized body value
-    /// + the final built headers, pre-send. Debug builds panic at the
-    /// send seam (fail fast); release builds emit ONE
-    /// `sampling_log`-targeted event and NEVER block or mutate the
-    /// request. The event name IS the
-    /// format string, so the sampling.jsonl `name` field is exact
-    /// (`shell.request.outbound_lint_violations`), matching the
-    /// sibling `shell.request.*` events; `xai-grok-sampler` cannot
-    /// depend on `xai-grok-telemetry` (cycle via span_timing), so the
-    /// event rides the crate-local `sampling_log` target.
-    fn outbound_lint_gate(model_id: &str, body: &serde_json::Value, headers: &HeaderMap) {
-        use xai_grok_sampling_types::conversation::outbound_lint;
-        use xai_grok_sampling_types::conversation::projection::model_boundary_class;
+    fn output_ceiling(&self) -> u32 {
+        self.wire.max_output_tokens.map_or(u32::MAX, std::num::NonZeroU32::get)
+    }
 
-        let boundary = model_boundary_class(model_id);
-        let mut violations = outbound_lint::lint_outbound_request(boundary, body);
-        let header_pairs: Vec<(&str, &str)> = headers
-            .iter()
-            .filter_map(|(name, value)| value.to_str().ok().map(|v| (name.as_str(), v)))
-            .collect();
-        violations.extend(outbound_lint::lint_outbound_headers(&header_pairs));
-        if violations.is_empty() {
-            return;
+    fn validate_output_budget(&self, max_tokens: u32) -> Result<()> {
+        let max_output_tokens = self.output_ceiling();
+        if !(1..=max_output_tokens).contains(&max_tokens) {
+            return Err(RequestValidationError::MaxTokensOutOfRange {
+                max_tokens,
+                max_output_tokens,
+            }.into());
         }
-        let rules: Vec<&str> = violations.iter().map(|v| v.rule).collect();
-        let table = violations
-            .iter()
-            .map(|v| format!("{} @ {} observed={}", v.rule, v.path, v.observed))
-            .collect::<Vec<_>>()
-            .join("; ");
-        if cfg!(debug_assertions) {
-            panic!(
-                "outbound lint violation(s) on model {model_id} ({} violations): {table}",
-                violations.len()
-            );
+        Ok(())
+    }
+
+    /// Check exactly the value about to be encoded, after all raw replacements.
+    fn outbound_lint_gate(
+        &self,
+        model_id: &str,
+        body: &serde_json::Value,
+        streaming: bool,
+    ) -> Result<()> {
+        use xai_grok_sampling_types::conversation::{outbound_lint, projection::model_boundary_class};
+        let max = body.get("max_output_tokens").and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(RequestValidationError::MissingRequiredField { field: "max_output_tokens" })?;
+        self.validate_output_budget(max)?;
+        if body.get("stream").and_then(serde_json::Value::as_bool).unwrap_or(false) != streaming {
+            return Err(RequestValidationError::WirePolicyMismatch { field: "stream" }.into());
         }
+        let violations = outbound_lint::lint_outbound_request(model_boundary_class(model_id), body);
+        Self::reject_violations(violations)
+    }
+
+    fn reject_violations(
+        violations: Vec<xai_grok_sampling_types::conversation::outbound_lint::LintViolation>,
+    ) -> Result<()> {
+        let Some(first) = violations.first() else {
+            return Ok(());
+        };
+        // Observed values can contain provider data. Emit rule IDs only.
+        let rules: Vec<_> = violations.iter().map(|v| v.rule).collect();
         tracing::warn!(
             target: crate::sampling_log::TARGET,
             rules = %rules.join(","),
             n = rules.len(),
-            model_id = model_id,
-            violations = %table,
             "shell.request.outbound_lint_violations"
         );
+        Err(RequestValidationError::WirePolicyMismatch { field: first.rule }.into())
     }
 
     fn endpoint(&self, path: &str) -> String {
@@ -2909,9 +3061,14 @@ impl SamplingClient {
             request.model = Some(self.defaults.model.clone());
         }
 
-        if request.max_tokens.is_none() {
-            request.max_tokens = self.defaults.max_completion_tokens;
-        }
+        let max = request.max_tokens.get_or_insert_with(|| {
+            self.defaults.max_completion_tokens.unwrap_or_else(|| {
+                xai_grok_sampling_types::responses_budget_fallback(
+                    request.model.as_deref().unwrap_or_default(),
+                ).min(self.output_ceiling())
+            })
+        });
+        self.validate_output_budget(*max)?;
 
         if request.temperature.is_none() {
             request.temperature = self.defaults.temperature;
@@ -2937,6 +3094,9 @@ impl SamplingClient {
         let bytes = response.bytes().await?;
 
         if !status.is_success() {
+            if let Some(error) = classify_rejection(ApiBackend::ChatCompletions, status, should_retry, &bytes) {
+                return Err(error);
+            }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 self.record_401_attribution(
                     crate::attribution::SamplingConsumer::ChatCompletions,
@@ -2959,7 +3119,10 @@ impl SamplingClient {
             });
         }
 
-        let completion = serde_json::from_slice::<ChatCompletionResponse>(&bytes).map_err(|e| {
+        let mut completion = serde_json::from_slice::<ChatCompletionResponse>(&bytes).map_err(|e| {
+            if let Some(refusal) = chat_policy_error(&bytes) {
+                return refusal;
+            }
             let raw_body = String::from_utf8_lossy(&bytes);
             tracing::error!(
                 error = %e,
@@ -2968,6 +3131,24 @@ impl SamplingClient {
             );
             SamplingError::Serialization(e)
         })?;
+        if completion.choices.is_empty()
+            || completion.choices.iter().any(|choice| choice.finish_reason.is_none())
+        {
+            return Err(chat_policy_error(&bytes).unwrap_or_else(|| {
+                SamplingError::serialization_message("Missing Chat finish_reason")
+            }));
+        }
+        if completion.choices.iter().any(|choice| {
+            choice.message.refusal.is_some()
+                || choice.finish_reason == Some(xai_grok_sampling_types::FinishReason::ContentFilter)
+        }) {
+            for choice in &mut completion.choices {
+                choice.finish_reason = Some(xai_grok_sampling_types::FinishReason::ContentFilter);
+                choice.message.tool_calls.clear();
+                choice.message.content = None;
+                choice.message.reasoning_content = None;
+            }
+        }
         Ok(completion)
     }
 
@@ -3097,7 +3278,12 @@ impl SamplingClient {
             ));
         }
         Self::filter_headers(&self.provider, url.as_str(), request.headers_mut());
-        Ok(())
+        let headers: Vec<_> = request.headers().iter()
+            .map(|(name, value)| (name.as_str(), value.to_str().unwrap_or_default()))
+            .collect();
+        Self::reject_violations(
+            xai_grok_sampling_types::conversation::outbound_lint::lint_outbound_headers(&headers),
+        )
     }
 
     fn finalize_messages_headers(
@@ -3242,6 +3428,9 @@ impl SamplingClient {
             .await?;
 
         let status = response.status();
+        if let Some(received) = &self.attempt_status {
+            received.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
+        }
         span_timing
             .span()
             .record(STATUS_CODE, status.as_u16() as i64);
@@ -3250,6 +3439,10 @@ impl SamplingClient {
         let retry_after_secs = extract_retry_after(response.headers());
         let should_retry = extract_should_retry(response.headers());
         if !status.is_success() {
+            let bytes = response.bytes().await?;
+            if let Some(error) = classify_rejection(ApiBackend::ChatCompletions, status, should_retry, &bytes) {
+                return Err(error);
+            }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 span_timing.span().record(ERROR, "unauthorized (401)");
                 self.record_401_attribution(
@@ -3257,15 +3450,12 @@ impl SamplingClient {
                     sent_bearer.as_deref(),
                 );
                 let endpoint = self.endpoint("chat/completions");
-                let body = response.bytes().await.unwrap_or_default();
-                let server_message = user_facing_api_error_message(status, body.as_ref());
+                let server_message = user_facing_api_error_message(status, bytes.as_ref());
                 return Err(auth_rejected(
                     format!("Unauthorized (401) from {endpoint}: {server_message}"),
                     sent_bearer.as_deref(),
                 ));
             }
-
-            let bytes = response.bytes().await?;
             let message = user_facing_api_error_message(status, bytes.as_ref());
             span_timing.span().record(ERROR, message.as_str());
             tracing::error!(
@@ -3329,6 +3519,9 @@ impl SamplingClient {
                         } else {
                             Some(
                                 serde_json::from_str::<ChatCompletionChunk>(data).map_err(|e| {
+                                    if let Some(refusal) = chat_policy_error(data.as_bytes()) {
+                                        return refusal;
+                                    }
                                     tracing::error!(
                                         error = %e,
                                         raw_data = %data,
@@ -3341,7 +3534,7 @@ impl SamplingClient {
                     }
                     Err(e) => {
                         *had_transport_error = true;
-                        Some(Err(SamplingError::EventStreamError(e.to_string())))
+                        Some(Err(sse_error(e)))
                     }
                 };
                 std::future::ready(item)
@@ -3436,7 +3629,7 @@ impl SamplingClient {
         if request.inner.max_output_tokens.is_none() {
             let model = request.inner.model.as_deref().unwrap_or_default();
             request.inner.max_output_tokens =
-                Some(xai_grok_sampling_types::responses_budget_fallback(model));
+                Some(xai_grok_sampling_types::responses_budget_fallback(model).min(self.output_ceiling()));
         }
 
         if self.provider.quirks.requires_prompt_cache_key
@@ -3561,6 +3754,7 @@ impl SamplingClient {
             self.defaults.strict_responses_input,
         );
         self.guard_native_responses(&mut request.native_history, &request_body)?;
+        self.outbound_lint_gate(&model_id, &request_body, false)?;
         self.prepare_bearer().await;
         let SentRequest {
             builder,
@@ -3569,10 +3763,6 @@ impl SamplingClient {
         let built_request = self
             .build_json_request(grok_headers.apply(builder), &request_body)
             .await?;
-        // merge: lint the compressed request; observe-only, does not change the send
-        // A2 (FMTL-HARDEN-1, T6, D-1): observe-only pre-send hard-invariant
-        // gate — after the final projection, never blocks or mutates.
-        Self::outbound_lint_gate(&model_id, &request_body, built_request.headers());
         let response = self.send(built_request).await?;
 
         let status = response.status();
@@ -3586,6 +3776,9 @@ impl SamplingClient {
         let bytes = response.bytes().await?;
 
         if !status.is_success() {
+            if let Some(error) = classify_rejection(ApiBackend::Responses, status, should_retry, &bytes) {
+                return Err(crate::replay::with_responses_coordinate(error, &request_body));
+            }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 self.record_401_attribution(
                     crate::attribution::SamplingConsumer::Responses,
@@ -3618,6 +3811,11 @@ impl SamplingClient {
         }
 
         let response_obj = serde_json::from_slice::<rs::Response>(&bytes).map_err(|e| {
+            if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(policy) = responses_policy_error("", &serde_json::json!({"response": raw}))
+            {
+                return policy;
+            }
             let raw_body = String::from_utf8_lossy(&bytes);
             tracing::error!(
                 error = %e,
@@ -3626,6 +3824,7 @@ impl SamplingClient {
             );
             SamplingError::Serialization(e)
         })?;
+        crate::stream::responses::validate_unary_terminal(&response_obj)?;
         Ok(response_obj)
     }
 
@@ -3745,6 +3944,7 @@ impl SamplingClient {
             self.defaults.strict_responses_input,
         );
         self.guard_native_responses(&mut request.native_history, &request_body)?;
+        self.outbound_lint_gate(&model_id, &request_body, true)?;
         // Fresh per attempt so signals never leak across retries; `None` (check disabled) sends no header and does no peek work per event
         let doom_loop = self
             .defaults
@@ -3767,10 +3967,6 @@ impl SamplingClient {
                 );
         }
         let built_request = self.build_json_request(http_request, &request_body).await?;
-        // merge: lint the compressed request; observe-only, does not change the send
-        // A2 (FMTL-HARDEN-1, T6, D-1): observe-only pre-send hard-invariant
-        // gate — after the final projection, never blocks or mutates.
-        Self::outbound_lint_gate(&model_id, &request_body, built_request.headers());
 
         tracing::debug!(
             url = %built_request.url(),
@@ -3783,11 +3979,21 @@ impl SamplingClient {
             .await?;
 
         let status = response.status();
+        if let Some(received) = &self.attempt_status {
+            received.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
+        }
         span_timing
             .span()
             .record(STATUS_CODE, status.as_u16() as i64);
         span_timing.span().record(SUCCESS, status.is_success());
         if !status.is_success() {
+            let model_metadata = extract_model_metadata(response.headers());
+            let retry_after_secs = extract_retry_after(response.headers());
+            let should_retry = extract_should_retry(response.headers());
+            let bytes = response.bytes().await?;
+            if let Some(error) = classify_rejection(ApiBackend::Responses, status, should_retry, &bytes) {
+                return Err(crate::replay::with_responses_coordinate(error, &request_body));
+            }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 span_timing.span().record(ERROR, "unauthorized (401)");
                 self.record_401_attribution(
@@ -3795,17 +4001,12 @@ impl SamplingClient {
                     sent_bearer.as_deref(),
                 );
                 let endpoint = self.endpoint("responses");
-                let body = response.bytes().await.unwrap_or_default();
-                let server_message = user_facing_api_error_message(status, body.as_ref());
+                let server_message = user_facing_api_error_message(status, bytes.as_ref());
                 return Err(auth_rejected(
                     format!("Unauthorized (401) from {endpoint}: {server_message}"),
                     sent_bearer.as_deref(),
                 ));
             }
-            let model_metadata = extract_model_metadata(response.headers());
-            let retry_after_secs = extract_retry_after(response.headers());
-            let should_retry = extract_should_retry(response.headers());
-            let bytes = response.bytes().await?;
             let message = user_facing_api_error_message(status, bytes.as_ref());
             span_timing.span().record(ERROR, message.as_str());
             tracing::error!(
@@ -3891,7 +4092,7 @@ impl SamplingClient {
                     }
                     Err(e) => {
                         *had_transport_error = true;
-                        Some(Err(SamplingError::EventStreamError(e.to_string())))
+                        Some(Err(sse_error(e)))
                     }
                 };
                 std::future::ready(item)
@@ -4145,6 +4346,7 @@ impl SamplingClient {
             user_id: request.x_grok_user_id.as_deref(),
         };
         let model_id = request.model.as_deref().unwrap_or_default();
+        self.outbound_lint_gate(model_id, &request_body, true)?;
         self.prepare_bearer().await;
         let SentRequest {
             builder,
@@ -4159,9 +4361,6 @@ impl SamplingClient {
             ))
             .json(&request_body);
         let built_request = http_request.build().map_err(SamplingError::Http)?;
-        // A2 (FMTL-HARDEN-1, T6, D-1): observe-only pre-send hard-invariant
-        // gate — after the final projection, never blocks or mutates.
-        Self::outbound_lint_gate(model_id, &request_body, built_request.headers());
         let response = self.send(built_request).await?;
 
         let status = response.status();
@@ -4170,6 +4369,9 @@ impl SamplingClient {
         let should_retry = extract_should_retry(response.headers());
         if !status.is_success() {
             let bytes = response.bytes().await.map_err(SamplingError::Http)?;
+            if let Some(error) = classify_rejection(ApiBackend::Responses, status, should_retry, &bytes) {
+                return Err(crate::replay::with_responses_coordinate(error, &request_body));
+            }
             let server_message = user_facing_api_error_message(status, bytes.as_ref());
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 self.record_401_attribution(
@@ -4208,8 +4410,12 @@ impl SamplingClient {
         let mut event_stream = byte_stream.eventsource();
         let mut collector = CodexRemoteCompactionV2Collector::default();
         while let Some(event) = event_stream.next().await {
-            let event =
-                event.map_err(|error| SamplingError::EventStreamError(error.to_string()))?;
+            let event = event.map_err(|error| match sse_error(error) {
+                SamplingError::Http(error) if error.is_timeout() => SamplingError::IdleTimeout {
+                    elapsed_secs: CODEX_REMOTE_COMPACTION_V2_TIMEOUT_SECS,
+                },
+                other => other,
+            })?;
             if event.data == "[DONE]" {
                 break;
             }
@@ -4395,6 +4601,11 @@ impl SamplingClient {
             if native.context().requirement() == NativeHistoryRequirement::Inactive
                 && native.plan().is_none()
             {
+                if expected.needs_live_search_proof() {
+                    return Err(RequestValidationError::NativeHistory {
+                        reason: NativePlanRefusal::MissingPlan,
+                    }.into());
+                }
                 return Ok(());
             }
             self.validate_native_messages_transport(native.context(), built)?;
@@ -4454,7 +4665,12 @@ impl SamplingClient {
     fn project_messages(&self, request: &ConversationRequest) -> messages::MessagesRequest {
         let model = request.model.as_deref().unwrap_or(&self.defaults.model);
         let attempt = self.betas.snapshot(model, &self.wire.anthropic_betas);
-        xai_grok_sampling_types::build_messages_request_for_session(request, &attempt.demoted)
+        xai_grok_sampling_types::build_messages_request_for_route(
+            request,
+            &attempt.demoted,
+            &attempt.sent,
+            self.wire.context_management,
+        )
     }
 
     fn validate_messages(
@@ -4474,6 +4690,9 @@ impl SamplingClient {
             max_output_tokens: self.messages_output_ceiling(model),
             streaming,
             demoted_betas: &attempt.demoted,
+            context_management: attempt.sent
+                .contains(&xai_grok_sampling_types::AnthropicBeta::ContextManagement)
+                .then_some(self.wire.context_management),
         };
         validate_wire_request(encoded, policy)?;
         if let Some(candidate) = candidate {
@@ -4624,9 +4843,10 @@ impl SamplingClient {
         let retry_after_secs = extract_retry_after(response.headers());
         let should_retry = extract_should_retry(response.headers());
         let bytes = response.bytes().await?;
-        self.betas.observe(&attempt, status, &bytes);
-
         if !status.is_success() {
+            if let Some(error) = classify_rejection(ApiBackend::Messages, status, should_retry, &bytes) {
+                return Err(crate::replay::with_messages_coordinate(error, encoded.as_bytes()));
+            }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 self.record_401_attribution(
                     crate::attribution::SamplingConsumer::Messages,
@@ -4640,6 +4860,7 @@ impl SamplingClient {
                 ));
             }
 
+            self.betas.observe(&attempt, status, &bytes);
             let message = user_facing_api_error_message(status, bytes.as_ref());
             tracing::warn!(
                 status = %status,
@@ -4658,7 +4879,7 @@ impl SamplingClient {
             });
         }
 
-        let response_obj =
+        let mut response_obj =
             serde_json::from_slice::<messages::MessagesResponse>(&bytes).map_err(|e| {
                 if tracing::enabled!(tracing::Level::ERROR) {
                     let diagnostic = message_diagnostic(&bytes);
@@ -4672,6 +4893,13 @@ impl SamplingClient {
                 }
                 SamplingError::Serialization(e)
             })?;
+        match response_obj.stop_reason.as_ref() {
+            Some(messages::StopReason::Refusal) => response_obj.content.clear(),
+            None | Some(messages::StopReason::Unknown(_)) => {
+                return Err(SamplingError::serialization_message("Missing or unknown Messages stop_reason"));
+            }
+            _ => {}
+        }
         Ok(response_obj)
     }
 
@@ -4857,11 +5085,21 @@ impl SamplingClient {
             .await?;
 
         let status = response.status();
+        if let Some(received) = &self.attempt_status {
+            received.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
+        }
         span_timing
             .span()
             .record(STATUS_CODE, status.as_u16() as i64);
         span_timing.span().record(SUCCESS, status.is_success());
         if !status.is_success() {
+            let model_metadata = extract_model_metadata(response.headers());
+            let retry_after_secs = extract_retry_after(response.headers());
+            let should_retry = extract_should_retry(response.headers());
+            let bytes = response.bytes().await?;
+            if let Some(error) = classify_rejection(ApiBackend::Messages, status, should_retry, &bytes) {
+                return Err(crate::replay::with_messages_coordinate(error, encoded.as_bytes()));
+            }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 span_timing.span().record(ERROR, "unauthorized (401)");
                 self.record_401_attribution(
@@ -4869,17 +5107,12 @@ impl SamplingClient {
                     sent_bearer.as_deref(),
                 );
                 let endpoint = self.endpoint("messages");
-                let body = response.bytes().await.unwrap_or_default();
-                let server_message = user_facing_api_error_message(status, body.as_ref());
+                let server_message = user_facing_api_error_message(status, bytes.as_ref());
                 return Err(auth_rejected(
                     format!("Unauthorized (401) from {endpoint}: {server_message}"),
                     sent_bearer.as_deref(),
                 ));
             }
-            let model_metadata = extract_model_metadata(response.headers());
-            let retry_after_secs = extract_retry_after(response.headers());
-            let should_retry = extract_should_retry(response.headers());
-            let bytes = response.bytes().await?;
             self.betas.observe(&attempt, status, &bytes);
             let message = user_facing_api_error_message(status, bytes.as_ref());
             span_timing.span().record(ERROR, message.as_str());
@@ -4954,7 +5187,7 @@ impl SamplingClient {
                     }
                     Err(e) => {
                         *had_transport_error = true;
-                        Some(Err(SamplingError::EventStreamError(e.to_string())))
+                        Some(Err(sse_error(e)))
                     }
                 };
                 std::future::ready(item)
@@ -4971,12 +5204,39 @@ impl SamplingClient {
     // Unified Conversation API
     // =========================================================================
 
+    pub(crate) fn track_attempt_status(&mut self) -> Arc<std::sync::atomic::AtomicU16> {
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        self.attempt_status = Some(status.clone());
+        status
+    }
+
+    pub fn replay_affinity(&self, request: &ConversationRequest) -> xai_grok_sampling_types::ReplayAffinity {
+        crate::replay::affinity(
+            &self.betas,
+            &self.provider,
+            &self.wire,
+            &self.defaults.api_backend,
+            request.model.as_deref().filter(|s| !s.is_empty()).unwrap_or(&self.defaults.model),
+            self.defaults.enc_affinity_pin.as_deref(),
+            request.reasoning_effort.or(self.defaults.reasoning_effort),
+        )
+    }
+
+    pub fn retry_replay(&self, request: &mut ConversationRequest, error: &SamplingError) -> bool {
+        let binding = self.replay_affinity(request);
+        let head = request.items.len() as u64;
+        crate::replay::begin(request, error, &binding, 1, head).is_some()
+    }
+
     fn apply_conversation_defaults(&self, request: &mut ConversationRequest) -> Result<()> {
         self.apply_defaults_for(request, &self.defaults.api_backend);
         Ok(())
     }
 
     fn apply_defaults_for(&self, request: &mut ConversationRequest, backend: &ApiBackend) {
+        let mut target = self.replay_affinity(request);
+        target.wire = backend.into();
+        xai_grok_sampling_types::HistoryProjector::project(request, &target, &self.wire);
         if request.model.is_none() {
             request.model = Some(self.defaults.model.clone());
         }
@@ -5012,7 +5272,7 @@ impl SamplingClient {
             request.max_output_tokens = Some(if messages {
                 fallback.min(self.messages_output_ceiling(model))
             } else {
-                fallback
+                fallback.min(self.output_ceiling())
             });
         }
     }
@@ -5300,9 +5560,8 @@ impl SamplingClient {
         self.apply_defaults_for(&mut request, &ApiBackend::Messages);
         self.check_native_conversation(&mut request, &mut native)?;
 
-        // REQVALID-1 47b (D-5): a carrier cached by the retry loop (the
-        // encode owner, SP-2) rides the request in — the wrapper rebuild
-        // below only feeds headers/debug, never the wire body.
+        // A cached inactive body already carries its wire facts. Selected
+        // history still requires a fresh candidate for the byte comparison.
         let carrier = request.encoded.take();
 
         let trace = request.trace.take();
@@ -5313,7 +5572,15 @@ impl SamplingClient {
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
 
-        let messages_request = self.project_messages(&request);
+        let messages_request = if carrier.is_some()
+            && native.context().requirement() == NativeHistoryRequirement::Inactive
+        {
+            let mut headers = messages::MessagesRequest::default();
+            headers.fill_model(request.model.clone().unwrap_or_else(|| self.defaults.model.clone()));
+            headers
+        } else {
+            self.project_messages(&request)
+        };
 
         let mut wrapper = MessagesRequestWrapper::new(messages_request);
         wrapper.x_grok_conv_id = x_grok_conv_id;
@@ -5441,6 +5708,12 @@ impl SamplingClient {
         Option<ResponseModelMetadata>,
     )> {
         request.trace.take();
+        if let Some(limit) = self.defaults.max_completion_tokens
+            .or_else(|| self.wire.max_output_tokens.map(std::num::NonZeroU32::get))
+        {
+            request.inner.generation_config.get_or_insert_with(Default::default)
+                .max_output_tokens.get_or_insert(limit);
+        }
         let (first_stream, metadata) = self.create_generate_content_stream_hop(&request).await?;
         let client = self.clone();
         let events = async_stream::try_stream! {
@@ -5460,6 +5733,9 @@ impl SamplingClient {
                     let mut chunk = chunk?;
                     blocked |= chunk.prompt_feedback.as_ref().is_some_and(|feedback| {
                         feedback.block_reason.as_ref().is_some_and(|reason| !reason.is_empty())
+                    });
+                    blocked |= chunk.candidates.iter().any(|candidate| {
+                        candidate.finish_reason.as_ref().is_some_and(FinishReason::is_content_filter)
                     });
                     if let Some(candidate) = chunk.candidates.first_mut() {
                         match candidate.finish_reason.as_ref() {
@@ -5570,6 +5846,9 @@ impl SamplingClient {
 
         // The model rides the URL path; `GenerateContentRequest::model` is
         // `serde(skip)` so the body never carries it.
+        if let Some(limit) = request.inner.generation_config.as_ref().and_then(|c| c.max_output_tokens) {
+            self.validate_output_budget(limit)?;
+        }
         let body = serde_json::to_vec(&request.inner)?;
 
         tracing::debug!(
@@ -5615,28 +5894,33 @@ impl SamplingClient {
             .await?;
 
         let status = response.status();
+        if let Some(received) = &self.attempt_status {
+            received.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
+        }
         span_timing
             .span()
             .record(STATUS_CODE, status.as_u16() as i64);
         span_timing.span().record(SUCCESS, status.is_success());
         if !status.is_success() {
+            let model_metadata = extract_model_metadata(response.headers());
+            let should_retry = extract_should_retry(response.headers());
+            let header_retry_after = extract_retry_after(response.headers());
+            let bytes = response.bytes().await?;
+            if let Some(error) = classify_rejection(ApiBackend::GenerateContent, status, should_retry, &bytes) {
+                return Err(error);
+            }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 span_timing.span().record(ERROR, "unauthorized (401)");
                 self.record_401_attribution(
                     crate::attribution::SamplingConsumer::GenerateContentStream,
                     sent_bearer.as_deref(),
                 );
-                let body = response.bytes().await.unwrap_or_default();
-                let server_message = user_facing_api_error_message(status, body.as_ref());
+                let server_message = user_facing_api_error_message(status, bytes.as_ref());
                 return Err(auth_rejected(
                     format!("Unauthorized (401) from {url}: {server_message}"),
                     sent_bearer.as_deref(),
                 ));
             }
-            let model_metadata = extract_model_metadata(response.headers());
-            let should_retry = extract_should_retry(response.headers());
-            let header_retry_after = extract_retry_after(response.headers());
-            let bytes = response.bytes().await?;
             // The Gemini 429 advises its delay inside the envelope
             // (`google.rpc.RetryInfo`), not always in `Retry-After`.
             let retry_after_secs =
@@ -5738,7 +6022,7 @@ impl SamplingClient {
                     }
                     Err(e) => {
                         *had_transport_error = true;
-                        Some(Err(SamplingError::EventStreamError(e.to_string())))
+                        Some(Err(sse_error(e)))
                     }
                 };
                 std::future::ready(Some(item))
@@ -5803,6 +6087,12 @@ impl SamplingClient {
         request.inner.model = model.clone();
         request.inner.store = false;
         request.inner.stream = true;
+        if let Some(limit) = self.defaults.max_completion_tokens
+            .or_else(|| self.wire.max_output_tokens.map(std::num::NonZeroU32::get))
+        {
+            request.inner.generation_config.get_or_insert_with(Default::default)
+                .max_output_tokens.get_or_insert(limit);
+        }
         let url = self.interactions_url();
         let region = crate::span_timing::Region::from_span(tracing::info_span!(
             "sampling.interactions_stream",
@@ -5833,6 +6123,9 @@ impl SamplingClient {
         Option<ResponseModelMetadata>,
     )> {
         let mut span_timing = StreamSpanTiming::start(region);
+        if let Some(limit) = request.inner.generation_config.as_ref().and_then(|c| c.max_output_tokens) {
+            self.validate_output_budget(limit)?;
+        }
         let body = serde_json::to_vec(&request.inner)?;
 
         tracing::debug!(
@@ -5874,28 +6167,33 @@ impl SamplingClient {
             .await?;
 
         let status = response.status();
+        if let Some(received) = &self.attempt_status {
+            received.store(status.as_u16(), std::sync::atomic::Ordering::Relaxed);
+        }
         span_timing
             .span()
             .record(STATUS_CODE, status.as_u16() as i64);
         span_timing.span().record(SUCCESS, status.is_success());
         if !status.is_success() {
+            let model_metadata = extract_model_metadata(response.headers());
+            let should_retry = extract_should_retry(response.headers());
+            let header_retry_after = extract_retry_after(response.headers());
+            let bytes = response.bytes().await?;
+            if let Some(error) = classify_rejection(ApiBackend::Interactions, status, should_retry, &bytes) {
+                return Err(error);
+            }
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 span_timing.span().record(ERROR, "unauthorized (401)");
                 self.record_401_attribution(
                     crate::attribution::SamplingConsumer::InteractionsStream,
                     sent_bearer.as_deref(),
                 );
-                let body = response.bytes().await.unwrap_or_default();
-                let server_message = user_facing_api_error_message(status, body.as_ref());
+                let server_message = user_facing_api_error_message(status, bytes.as_ref());
                 return Err(auth_rejected(
                     format!("Unauthorized (401) from {url}: {server_message}"),
                     sent_bearer.as_deref(),
                 ));
             }
-            let model_metadata = extract_model_metadata(response.headers());
-            let should_retry = extract_should_retry(response.headers());
-            let header_retry_after = extract_retry_after(response.headers());
-            let bytes = response.bytes().await?;
             let retry_after_secs =
                 header_retry_after.or_else(|| parse_error_retry_delay(bytes.as_ref()));
             let message = user_facing_api_error_message(status, bytes.as_ref());
@@ -5987,7 +6285,7 @@ impl SamplingClient {
                     }
                     Err(e) => {
                         *had_transport_error = true;
-                        Some(Err(SamplingError::EventStreamError(e.to_string())))
+                        Some(Err(sse_error(e)))
                     }
                 };
                 std::future::ready(Some(item))
@@ -6018,17 +6316,37 @@ impl SamplingClient {
         request: ConversationRequest,
         idle_timeout: std::time::Duration,
     ) -> Result<ConversationResponse> {
-        let native = self.native_history_for_conversation(&request);
-        self.conversation_collect_with_idle_timeout_and_history(request, idle_timeout, native)
+        self.conversation_collect_with_metrics(request, idle_timeout)
             .await
+            .map(|(response, _)| response)
     }
 
-    async fn conversation_collect_with_idle_timeout_and_history(
+    /// Collect through the same terminal checks as the actor, retaining timing for compact calls.
+    pub async fn conversation_collect_with_metrics(
+        &self,
+        request: ConversationRequest,
+        idle_timeout: std::time::Duration,
+    ) -> Result<(ConversationResponse, crate::InferenceLatencyStats)> {
+        use crate::cache_monitor::{FANOUT, PromptCacheBreakMonitor, PromptCacheFanout};
+        use xai_grok_sampling_types::StopReason;
+        let route = self.replay_affinity(&request);
+        let sample = PromptCacheBreakMonitor::capture(&request, &route);
+        let permit = PromptCacheFanout::join(&request, &route).await;
+        let result = FANOUT.scope(permit, self.collect_attempt(request, idle_timeout)).await;
+        if let Ok((response, _)) = &result
+            && matches!(response.stop_reason, Some(StopReason::Stop | StopReason::ToolCalls))
+        {
+            PromptCacheBreakMonitor::completed(sample);
+        }
+        result
+    }
+
+    async fn collect_attempt(
         &self,
         mut request: ConversationRequest,
         idle_timeout: std::time::Duration,
-        native: NativeHistoryRequest,
-    ) -> Result<ConversationResponse> {
+    ) -> Result<(ConversationResponse, crate::InferenceLatencyStats)> {
+        let native = self.native_history_for_conversation(&request);
         if native.context().requirement() == NativeHistoryRequirement::Selected
             && self.api_backend() != ApiBackend::Messages
         {
@@ -6096,10 +6414,8 @@ impl SamplingClient {
                 crate::stream::collect_response(events).await
             }
         };
-        let response = result
-            .map(|(response, _metrics)| response)
-            .map_err(stream_collect_error)?;
-        apply_length_policy(length_policy, response)
+        let (response, metrics) = result.map_err(stream_collect_error)?;
+        Ok((apply_length_policy(length_policy, response)?, metrics))
     }
 }
 
@@ -6136,19 +6452,8 @@ pub(crate) fn apply_length_policy(
     }
 }
 
-/// Rebuild `Api` from stream-collected info, preserving status, `Retry-After`, and `x-should-retry` (kind is lost on this path).
 fn stream_collect_error(info: SamplingErrorInfo) -> SamplingError {
-    SamplingError::Api {
-        status: info
-            .status_code
-            .and_then(|c| reqwest::StatusCode::from_u16(c).ok())
-            .unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
-        message: info.message,
-        model_metadata: info.model_metadata,
-        retry_after_secs: info.retry_after_secs,
-        should_retry: info.should_retry,
-        error_code: info.error_code,
-    }
+    crate::actor::request_task::synthesize_from_info(&info)
 }
 
 #[cfg(test)]
@@ -10729,6 +11034,59 @@ mod tests {
     }
 
     #[test]
+    fn remote_compaction_rejects_refusal_after_partial_output_and_anonymous_failures() {
+        for terminal in [
+            r#"{"type":"response.refusal.delta","delta":"declined"}"#,
+            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#,
+            r#"{"type":"response.completed","response":{"id":"r","output":[{"type":"message","content":[{"type":"refusal","refusal":"declined"}]}]}}"#,
+        ] {
+            let mut collector = CodexRemoteCompactionV2Collector::default();
+            collector.absorb("", r#"{"type":"response.output_item.done","item":{"type":"compaction"}}"#).unwrap();
+            let error = collector.absorb("", terminal).unwrap_err();
+            assert!(error.is_policy_refusal());
+            assert!(!error.is_retryable());
+        }
+        let mut collector = CodexRemoteCompactionV2Collector::default();
+        let error = collector.absorb("", r#"{"type":"response.failed","response":{}}"#).unwrap_err();
+        assert!(!error.is_retryable());
+        assert!(!error.is_policy_refusal());
+    }
+
+    #[test]
+    fn malformed_chat_tools_cannot_hide_policy_evidence() {
+        for body in [
+            r#"{"choices":[{"delta":{"refusal":"declined","tool_calls":42}}]}"#,
+            r#"{"choices":[{"message":{"refusal":"declined","tool_calls":42}}]}"#,
+            r#"{"choices":[{"finish_reason":"content_filter","delta":{"tool_calls":42}}]}"#,
+        ] {
+            assert!(chat_policy_error(body.as_bytes()).unwrap().is_policy_refusal());
+        }
+        assert!(chat_policy_error(br#"{"choices":[{"message":{"content":"refusal","refusal":null}}]}"#).is_none());
+    }
+
+    #[test]
+    fn interaction_status_policy_precedes_transient_error_code() {
+        let body = r#"{"interaction":{"status":"failed","error":{"status":"SAFETY","code":"unavailable"}}}"#;
+        let event = parse_interactions_event("interaction.completed", body).unwrap();
+        assert_eq!(event.error.unwrap().code.as_deref(), Some("SAFETY"));
+        let unary = decode_interactions_json_body(body.as_bytes()).pop().unwrap().unwrap();
+        assert_eq!(unary.error.unwrap().code.as_deref(), Some("SAFETY"));
+    }
+
+    #[test]
+    fn structured_policy_precedes_authentication_and_retry() {
+        let error = classify_rejection(
+            ApiBackend::Responses,
+            reqwest::StatusCode::UNAUTHORIZED,
+            Some(true),
+            br#"{"error":{"type":"content_filter","message":"encrypted_content"}}"#,
+        ).unwrap();
+        assert!(error.is_policy_refusal());
+        assert!(!error.is_retryable());
+        assert!(!stream_collect_error(SamplingErrorInfo::from(&error)).is_retryable());
+    }
+
+    #[test]
     fn stream_collect_error_preserves_should_retry() {
         let info = SamplingErrorInfo {
             kind: crate::events::SamplingErrorKind::Api,
@@ -10965,193 +11323,74 @@ mod tests {
         }
     }
 
-    /// A2 (FMTL-HARDEN-1, T6): debug builds must PANIC at the send
-    /// seam on a violating body — fail fast before the bytes move.
-    #[cfg(debug_assertions)]
-    #[serial]
     #[tokio::test]
-    async fn t6_debug_gate_panics_on_violating_response_body() {
-        let app = Router::new().route(
-            "/v1/responses",
-            post(|_body: Bytes| async {
-                axum::response::Response::builder()
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(r#"{"id":"resp","object":"response","created_at":0,"model":"test-model","status":"completed","output":[],"usage":{"input_tokens":0,"input_tokens_details":{"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":0}}"#))
-                    .unwrap()
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+    async fn t6_invalid_body_is_a_typed_failure_before_dispatch_in_every_build() {
         let client = SamplingClient::new(SamplerConfig {
-            base_url: format!("http://{addr}/v1"),
             api_backend: ApiBackend::Responses,
             ..minimal_config()
-        })
-        .unwrap();
-
-        // Guarded global panic hook: capture ONLY the lint panic
-        // (marker match), forward every other panic to the previous
-        // hook. `#[serial]` keeps this the only hook-touching test.
-        let (hook_tx, hook_rx) = oneshot::channel::<String>();
-        let prev_hook = std::sync::Arc::new(std::panic::take_hook());
-        let prev_for_hook = prev_hook.clone();
-        let hook_tx = std::sync::Mutex::new(Some(hook_tx));
-        std::panic::set_hook(Box::new(move |info| {
-            let msg = info
-                .payload()
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| info.payload().downcast_ref::<&str>().map(|s| s.to_string()));
-            let is_lint = msg
-                .as_deref()
-                .is_some_and(|m| m.contains("outbound lint violation"));
-            if is_lint {
-                if let Some(tx) = hook_tx.lock().unwrap().take() {
-                    let _ = tx.send(msg.unwrap());
-                }
-            } else {
-                prev_for_hook(info);
-            }
-        }));
-
-        let request = t6_violating_request();
-        let handle = tokio::spawn(async move {
-            client
-                .create_response(
-                    CreateResponseWrapper::new(request),
-                    &mut DAnchorState::default(),
-                )
-                .await
-        });
-        let join = handle.await;
-        // Detach the guarded hook, then restore the previous one.
-        std::panic::set_hook(Box::new(|_info| {}));
-        let prev_hook = std::sync::Arc::try_unwrap(prev_hook)
-            .map_err(|_| ())
-            .expect("guarded hook must be detached");
-        std::panic::set_hook(prev_hook);
-        server.abort();
-        let err = join.err().unwrap_or_else(|| {
-            panic!("send must panic on the lint violation (task completed cleanly)");
-        });
-        assert!(err.is_panic(), "send must panic on the lint violation");
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(60), hook_rx)
-            .await
-            .expect("hook must have fired")
-            .expect("hook channel closed");
-        assert!(msg.contains("outbound lint violation"), "msg: {msg}");
-        assert!(msg.contains("H-1"), "msg: {msg}");
+        }).unwrap();
+        let error = client.create_response(
+            CreateResponseWrapper::new(t6_violating_request()),
+            &mut DAnchorState::default(),
+        ).await.unwrap_err();
+        assert!(!error.is_retryable());
+        assert!(matches!(
+            error,
+            SamplingError::RequestValidation(
+                RequestValidationError::WirePolicyMismatch { field: "H-1" }
+            )
+        ));
     }
 
-    /// A2 (FMTL-HARDEN-1, T6): release builds must emit exactly ONE
-    /// `sampling_log`-targeted event and NEVER block the send (D-1
-    /// observe-only).
-    #[cfg(not(debug_assertions))]
-    #[serial]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn t6_release_gate_emits_sampling_log_event_and_does_not_block() {
-        struct Capture {
-            events: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
-        }
-
-        #[derive(Default)]
-        struct FieldVisitor {
-            out: String,
-        }
-
-        impl tracing::field::Visit for FieldVisitor {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.out.push_str(&format!("{}={:?} ", field.name(), value));
-            }
-            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                self.out.push_str(&format!("{}={} ", field.name(), value));
-            }
-        }
-
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _ctx: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                let mut visitor = FieldVisitor::default();
-                event.record(&mut visitor);
-                self.events
-                    .lock()
-                    .unwrap()
-                    .push((event.metadata().target().to_string(), visitor.out));
-            }
-        }
-
-        use tracing_subscriber::layer::SubscriberExt;
-        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let app = Router::new().route(
-            "/v1/responses",
-            post(|_body: Bytes| async {
-                axum::response::Response::builder()
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(r#"{"id":"resp","object":"response","created_at":0,"model":"test-model","status":"completed","output":[],"usage":{"input_tokens":0,"input_tokens_details":{"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":0}}"#))
-                    .unwrap()
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+    #[test]
+    fn pending_hosted_search_requires_a_native_history_plan_before_http() {
         let client = SamplingClient::new(SamplerConfig {
-            base_url: format!("http://{addr}/v1"),
-            api_backend: ApiBackend::Responses,
+            api_backend: ApiBackend::Messages,
             ..minimal_config()
-        })
-        .unwrap();
-
-        let request = t6_violating_request();
-        let registry = tracing_subscriber::registry().with(Capture {
-            events: captured.clone(),
-        });
-        // Drive the future INSIDE the with_default scope: the default
-        // subscriber is thread-local and only set while the closure runs,
-        // so the send must be polled before the scope ends (block_in_place
-        // lets the current-thread runtime keep the server task alive).
-        let result = tracing::subscriber::with_default(registry, || {
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    client
-                        .create_response(
-                            CreateResponseWrapper::new(request),
-                            &mut DAnchorState::default(),
-                        )
-                        .await
-                })
+        }).unwrap();
+        let pending: messages::MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model":"test-model", "max_tokens":64,
+            "messages":[
+                {"role":"user","content":"lookup"},
+                {"role":"assistant","content":[{
+                    "type":"server_tool_use","id":"srvtoolu_pending",
+                    "name":"tool_search_tool_regex","input":{}
+                }]}
+            ]
+        })).unwrap();
+        let encoded = xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
+            &pending,
+        ).unwrap();
+        let built = client.http.post(client.endpoint("messages"))
+            .body(encoded.as_bytes().to_vec()).build().unwrap();
+        let error = client.validate_native_messages_http(
+            &mut client.inactive_native_history(), &built, &encoded,
+        ).unwrap_err();
+        assert!(matches!(
+            error,
+            SamplingError::RequestValidation(RequestValidationError::NativeHistory {
+                reason: NativePlanRefusal::MissingPlan
             })
-        });
-        server.abort();
+        ));
+    }
 
-        assert!(
-            result.is_ok(),
-            "D-1: the release gate must never block the send"
-        );
-        let events = captured.lock().unwrap();
-        let lint_events: Vec<&(String, String)> = events
-            .iter()
-            .filter(|(target, fields)| {
-                target == "sampling_log" && fields.contains("outbound_lint_violations")
-            })
-            .collect();
-        if lint_events.len() != 1 {
-            let snapshot: Vec<(String, String)> = events.iter().cloned().collect();
-            panic!(
-                "expected exactly one lint event, got {} events: {snapshot:?}",
-                lint_events.len()
-            );
+    #[test]
+    fn final_response_lint_checks_the_route_budget_and_stream_mode() {
+        let mut client = SamplingClient::new(minimal_config()).unwrap();
+        client.wire.max_output_tokens = std::num::NonZeroU32::new(64);
+        for limit in [0, 65] {
+            let body = serde_json::json!({"max_output_tokens": limit, "stream": true, "store": false});
+            assert!(matches!(
+                client.outbound_lint_gate("test", &body, true),
+                Err(SamplingError::RequestValidation(RequestValidationError::MaxTokensOutOfRange { .. }))
+            ));
         }
-        let fields = &lint_events[0].1;
-        assert!(fields.contains("H-1"), "fields: {fields}");
-        assert!(fields.contains("n=1"), "fields: {fields}");
+        let body = serde_json::json!({"max_output_tokens": 64, "stream": true, "store": false});
+        assert!(client.outbound_lint_gate("test", &body, true).is_ok());
+        assert!(matches!(
+            client.outbound_lint_gate("test", &body, false),
+            Err(SamplingError::RequestValidation(RequestValidationError::WirePolicyMismatch { field: "stream" }))
+        ));
     }
 
     #[tokio::test]
@@ -11179,7 +11418,7 @@ mod tests {
     }
 
     const EMPTY_CHAT_COMPLETION_JSON: &str =
-        r#"{"id":"chat","object":"chat.completion","created":0,"model":"test-model","choices":[]}"#;
+        r#"{"id":"chat","object":"chat.completion","created":0,"model":"test-model","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}"#;
     const EMPTY_MESSAGE_JSON: &str = r#"{"id":"msg","type":"message","role":"assistant","content":[],"model":"test-model","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#;
 
     /// One conversation request through `backend` (unary or SSE) against a mock
@@ -15261,6 +15500,7 @@ mod tests {
 
     fn mds_success_observations(dispatch: &tracing::Dispatch) -> Vec<MdsObservation> {
         tracing::dispatcher::with_default(dispatch, || {
+            tracing::callsite::rebuild_interest_cache();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -15298,7 +15538,7 @@ mod tests {
                         let outcome = result.expect("MDS_HTTP_DEADLINE").expect("MDS_STRICT_PARSER_SUCCESS");
                         let terminal: serde_json::Value = serde_json::from_str(&case.frames[4].0).unwrap();
                         assert_eq!(outcome, serde_json::json!({
-                            "text": MDS_ORDINARY,
+                            "text": "",
                             "stop_reason": "content_filter",
                             "usage": {
                                 "prompt_tokens": 43, "completion_tokens": 23, "total_tokens": 66,
@@ -15395,6 +15635,7 @@ mod tests {
         );
     }
 
+    #[serial]
     #[test]
     fn mss_u4_stop_extension_not_in_success_sse_logs() {
         let (output, observations) = mds_ordinary_success();
@@ -15544,6 +15785,7 @@ mod tests {
 
     fn mds_stream_error_observations(dispatch: &tracing::Dispatch) -> Vec<MdsObservation> {
         tracing::dispatcher::with_default(dispatch, || {
+            tracing::callsite::rebuild_interest_cache();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -15743,6 +15985,7 @@ mod tests {
         println!("MDS_STREAM_ERROR_ASSERTIONS_PASSED cases={}", cases.len());
     }
 
+    #[serial]
     #[test]
     fn mss_diag_stream_parse_error_is_safe() {
         let (output, observations) = mds_ordinary_stream_errors();
@@ -16053,6 +16296,7 @@ mod tests {
 
     fn mds_body_error_observations(dispatch: &tracing::Dispatch) -> Vec<MdsObservation> {
         tracing::dispatcher::with_default(dispatch, || {
+            tracing::callsite::rebuild_interest_cache();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -16218,12 +16462,14 @@ mod tests {
         println!("MDS_BODY_ERROR_ASSERTIONS_PASSED cases={}", cases.len());
     }
 
+    #[serial]
     #[test]
     fn mss_diag_nonstream_parse_error_is_safe() {
         let (output, observations) = mds_ordinary_body_errors();
         mds_assert_body_errors(&output, &observations);
     }
 
+    #[serial]
     #[test]
     fn mss_u4_stop_extension_not_in_parse_error_logs() {
         let (stream, stream_observations) = mds_ordinary_stream_errors();

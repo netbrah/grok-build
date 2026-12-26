@@ -39,8 +39,8 @@ impl SamplerActor {
         event_tx: mpsc::UnboundedSender<SamplingEvent>,
     ) -> SamplerHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let handle = SamplerHandle::new(cmd_tx);
-        config.session_betas = handle.session_betas();
+        config.session_betas = config.session_betas.fresh_session();
+        let handle = SamplerHandle::new(cmd_tx).with_session_betas(config.session_betas.clone());
         let actor = Self {
             cmd_rx,
             event_tx,

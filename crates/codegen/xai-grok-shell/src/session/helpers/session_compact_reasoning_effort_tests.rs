@@ -32,11 +32,19 @@ fn chat_completions_stream() -> Vec<Event> {
     ]
 }
 
-fn responses_stream() -> Vec<Event> {
+pub(super) fn responses_stream() -> Vec<Event> {
     let response = |status: &str| {
+        let output = if status == "completed" {
+            json!([{
+                "type": "message", "id": "msg_test", "status": "completed", "role": "assistant",
+                "content": [{"type": "output_text", "text": SUMMARY, "annotations": []}]
+            }])
+        } else {
+            json!([])
+        };
         json!({
             "id": "resp_test", "object": "response", "created_at": 1234567890,
-            "model": "test-model", "status": status, "output": []
+            "model": "test-model", "status": status, "output": output
         })
     };
     [
@@ -175,15 +183,14 @@ async fn compaction_request_body(
         CompactionToolSurface::default(),
         client,
         acp::SessionId::new("reasoning-effort-test"),
-        &config,
+        &compact_test_row(&config),
         std::time::Duration::from_secs(30),
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
-        None,
     )
     .await
-    .unwrap_or_else(|_| panic!("{backend:?} compaction must succeed"));
+    .unwrap_or_else(|e| panic!("{backend:?} compaction must succeed: {e:?}"));
     assert_eq!(output.content, SUMMARY);
 
     let body = captured
@@ -239,7 +246,7 @@ async fn request_validation_messages_compaction_omits_temperature_while_thinking
     assert!(absent(&body, "/temperature"));
     assert!(absent(&body, "/top_p"));
     let disabled = compaction_request_body(ApiBackend::Messages, None).await;
-    assert_eq!(disabled.pointer("/temperature"), Some(&json!(1.0)));
+    assert_eq!(disabled.pointer("/temperature"), Some(&json!(0.7)));
 }
 
 #[tokio::test]

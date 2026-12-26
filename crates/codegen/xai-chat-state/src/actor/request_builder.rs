@@ -26,6 +26,8 @@ impl ChatStateActor {
     /// Do not re-run dangling/dedup repair on the clone — those would be O(n) no-ops.
     pub(super) fn build_conversation_request(
         &mut self,
+        config: &xai_grok_sampling_types::SamplingConfig,
+        pinned_prompt: Option<&str>,
         tool_definitions: Vec<ToolSpec>,
         memory_reminder: Option<String>,
         persist_memory_reminder: bool,
@@ -37,20 +39,23 @@ impl ChatStateActor {
         let capturing = matches!(native_capture, NativeBuildCapture::Selected);
         let needs_prune = should_prune(
             self.state.total_tokens,
-            self.state.sampling_config.context_window,
+            config.context_window,
         );
         let mut memory_reminder = memory_reminder;
-        if let Some(reminder) = memory_reminder.as_deref()
-            && persist_memory_reminder
+        if persist_memory_reminder
+            && let Some(reminder) = memory_reminder.take()
+            && let Some(sequence) = self.next_prompt_rewrite()
         {
             // A live in-place inject can prepend a `System` item, shifting indices
             // under an active capture; snapshot + rebase like the other mutators.
             self.snapshot_turn_slice();
-            let injected = inject_memory_reminder(&mut self.state.conversation, reminder);
+            let injected = inject_memory_reminder(&mut self.state.conversation, &reminder);
             if injected {
+                self.prompt_rewrite = sequence;
                 self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
                 self.persistence.replace_history(&self.state.conversation);
-                memory_reminder = None;
+            } else {
+                memory_reminder = Some(reminder);
             }
             self.rebase_turn_capture_offset();
         }
@@ -64,7 +69,7 @@ impl ChatStateActor {
             .then(|| NativeMappingLedger::new(&self.state.conversation))
             .flatten();
         let (trigger_bytes, reclaim_target_bytes) =
-            image_budget_limits(self.state.sampling_config.max_request_bytes);
+            image_budget_limits(config.max_request_bytes);
         let budgeted = apply_image_budget_with_limits(
             self.state.conversation.clone(),
             trigger_bytes,
@@ -92,8 +97,39 @@ impl ChatStateActor {
                 body_bytes_after,
             });
         }
+        if let Some(prompt) = pinned_prompt
+            && !matches!(items.first(), Some(ConversationItem::System(_)))
+        {
+            items.insert(0, ConversationItem::system(prompt));
+            if let Some(ledger) = ledger.as_mut() {
+                ledger.insert_prompt(&items);
+            }
+        }
+        if let Some(prompt) = pinned_prompt
+            && let Some(ConversationItem::System(system)) = items.first_mut()
+        {
+            // A first-turn memory reminder may have landed after opening capture.
+            let memory = system.content.find(MEMORY_CONTEXT_OPEN_TAG)
+                .and_then(|at| system.content.get(at..));
+            if system.content.as_ref() != prompt {
+                system.content = match memory {
+                    Some(block) if !prompt.contains(MEMORY_CONTEXT_OPEN_TAG) =>
+                        format!("{}\n\n{block}", prompt.trim_end_matches('\n')).into(),
+                    _ => prompt.into(),
+                };
+                if let Some(ledger) = ledger.as_mut() {
+                    ledger.apply_in_place(NativeHistoryTransform::SystemPromptOverride, None, &items);
+                }
+            }
+        }
+        if self.prompt_rewrite != 0 {
+            self.mark_prompt_rewrite(&mut items);
+            if let Some(ledger) = ledger.as_mut() {
+                ledger.apply_in_place(NativeHistoryTransform::SystemPromptWatermark, None, &items);
+            }
+        }
         if needs_prune {
-            items = self.prune_items_for_turn_request(items);
+            prune_conversation(&mut items, &self.pruning_config);
             if let Some(ledger) = ledger.as_mut() {
                 ledger.apply_in_place(
                     NativeHistoryTransform::PrunedSoftTrim,
@@ -117,79 +153,19 @@ impl ChatStateActor {
             );
         }
 
-        // Step 4: Assemble request
-        // apex-waj.35 requirement 4: the admission rides the REQUEST. The row half is
-        // `sampling_config.supports_search_tool` — the flag of the config that names this request's
-        // row, read off that config instead of a copy of it, because the config is what boot, resume
-        // and switch all move in one message (ruling `map/RULINGS-o1o5.md` §"O3, run 5"): a session
-        // that BOOTS on a flagged row is therefore admitted on its very first request, with no
-        // `SetSessionModel` and no second, racy admission message behind it. The surface half is
-        // computed here over the tools this request actually declares, because a tool-bridge
-        // snapshot taken at any earlier point goes stale against an MCP connect/disconnect or
-        // a preset change. That is also what makes a tool-less auxiliary request un-admitted
-        // on its own: the producer, not a hand-set literal, closes the surface half. Rebuilding
-        // through `for_row` keeps `has_searchable_tools` the single producer ruling D1 requires.
-        let search_admission = Some(xai_grok_sampling_types::SearchAdmission::for_row(
-            self.state.sampling_config.supports_search_tool,
-            &tool_definitions,
-        ));
-        let request = ConversationRequest {
-            items,
-            tools: tool_definitions,
-            hosted_tools: vec![],
-            search_admission,
-            tool_search: self.state.sampling_config.tool_search,
-            tool_search_variants: self.state.sampling_config.tool_search_variants.clone(),
-            native_eligible_inputs: None,
-            tool_choice: None,
-            // MGW F5 (apex-ayl.114): row-resolved tool control threads onto
-            // the request; the producer nests dptu into tool_choice and
-            // places the per-tool cache breakpoint.
-            disable_parallel_tool_use: self.state.sampling_config.disable_parallel_tool_use,
-            tool_cache_breakpoint: self.state.sampling_config.tool_cache_breakpoint,
-            // MGW F1 (apex-ayl.115): config-selected server-tool surface
-            // threads onto the request (the producer emits the members
-            // after the client tools).
-            server_tools: self.state.sampling_config.server_tools.clone(),
-            mcp_servers: self.state.sampling_config.mcp_servers.clone(),
-            mcp_toolset_server: self.state.sampling_config.mcp_toolset_server.clone(),
-            model: Some(self.state.sampling_config.model.clone()),
-            temperature: self.state.sampling_config.temperature,
-            max_output_tokens: self.state.sampling_config.max_completion_tokens,
-            cache_ttl: self.state.sampling_config.cache_ttl.clone(),
-            thinking_replay: self.state.sampling_config.thinking_replay.clone(),
-            thinking_cut_after_item: None,
-            thinking_cut_before_item: None,
-            top_p: self.state.sampling_config.top_p,
-            // MGW F2 (apex-ayl.113): row-resolved sampling knobs thread onto
-            // the wire; user_id is the process-global OS-user hash (FIX-PASS 4).
-            top_k: self.state.sampling_config.top_k,
-            stop_sequences: self.state.sampling_config.stop_sequences.clone(),
-            user_id: msgw_user_id_hash(),
-            x_grok_conv_id: Some(conv_id),
-            x_grok_req_id: Some(req_id),
-            x_grok_session_id: None,
-            x_grok_turn_idx: None,
-            x_grok_transient_retry: None,
-            x_grok_agent_id: None,
-            x_grok_deployment_id: None,
-            x_grok_user_id: None,
-            trace,
-            traceparent: None,
-            prompt_cache_key: None,
-            reasoning_effort: self.state.sampling_config.reasoning_effort,
-            ultra_wire_effort: self.state.sampling_config.ultra_wire_effort,
-            json_schema: None,
-            // Execute completed tool calls on a Length-truncated turn instead
-            // of failing it; text-only salvage stays behind `CompletePartial`.
-            length_policy: xai_grok_sampling_types::LengthPolicy::CompleteToolCalls,
-            // The retry actor (sampler) owns the cached messages-wire carrier
-            // (REQVALID-1 47b D-5); chat-state always starts a request fresh.
-            encoded: None,
-            native_history: None,
-            native_bound_preparation: None,
-            responses_dialect: self.state.sampling_config.responses_dialect,
-        };
+        let request = xai_grok_sampling_types::HistoryProjector::compile_prefix(
+            config,
+            ConversationRequest {
+                items,
+                tools: tool_definitions,
+                user_id: msgw_user_id_hash(),
+                x_grok_conv_id: Some(conv_id),
+                x_grok_req_id: Some(req_id),
+                trace,
+                ..Default::default()
+            },
+            xai_grok_sampling_types::PrefixPurpose::Main,
+        );
         // The relation is only trustworthy if what the seams predicted is what
         // the builder actually emitted, so the finished request is the check.
         let mapping = match (ledger, durable.clone()) {
@@ -206,11 +182,9 @@ impl ChatStateActor {
     pub(super) fn prune_items_for_turn_request(
         &self,
         mut items: Vec<ConversationItem>,
+        window: std::num::NonZeroU64,
     ) -> Vec<ConversationItem> {
-        if should_prune(
-            self.state.total_tokens,
-            self.state.sampling_config.context_window,
-        ) {
+        if should_prune(self.state.total_tokens, window) {
             prune_conversation(&mut items, &self.pruning_config);
         }
         items
@@ -474,7 +448,7 @@ impl NativeMappingSlot {
 /// Every request-only step below is index-preserving: the image budget evicts
 /// image parts in place, pruning rewrites `ToolResult.content` in place, and
 /// `ModelRequestHistory::from_raw` is a length-preserving repair. Only the
-/// request-only memory reminder may insert one item at the front. Any other
+/// request-only system prompt or memory reminder may insert one item at the front. Any other
 /// shape is a relation this code cannot derive, so the ledger marks itself
 /// ambiguous and [`Self::finish`] refuses instead of guessing a mapping.
 struct NativeMappingLedger {
@@ -499,6 +473,20 @@ impl NativeMappingLedger {
             slots,
             ambiguous: false,
         })
+    }
+
+    fn insert_prompt(&mut self, items: &[ConversationItem]) {
+        let Some(digest) = items.first().and_then(native_item_digest) else {
+            self.ambiguous = true;
+            return;
+        };
+        self.slots.insert(0, NativeMappingSlot {
+            durable_index: None,
+            before_digest: digest.clone(),
+            digest,
+            transforms: vec![NativeHistoryTransform::SystemPromptOverride],
+            reminder_input: None,
+        });
     }
 
     /// Records an index-preserving transform stage. `hard_clear_marker` names

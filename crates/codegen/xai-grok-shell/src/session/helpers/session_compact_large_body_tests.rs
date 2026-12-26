@@ -1,11 +1,11 @@
 use super::*;
-use crate::sampling::{Client, ContentPart, ConversationItem, SamplerConfig, ToolCall, ToolExposure, rs};
+use crate::sampling::{Client, ContentPart, ConversationItem, ToolCall, ToolExposure, rs};
 use crate::session::helpers::prepared_compaction_history::build_compaction_chat_history;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::DefaultBodyLimit;
 use axum::response::IntoResponse;
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{KeepAlive, Sse};
 use axum::routing::post;
 use futures_util::stream;
 use serde_json::json;
@@ -38,54 +38,6 @@ impl Write for ByteCounter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-}
-
-fn responses_summary_stream() -> Vec<Event> {
-    vec![
-        Event::default().data(
-            json!({
-                "type": "response.created",
-                "sequence_number": 0,
-                "response": {
-                    "id": "resp_test", "object": "response", "created_at": 1234567890,
-                    "model": "test-model", "status": "in_progress", "output": []
-                }
-            })
-            .to_string(),
-        ),
-        Event::default().data(
-            json!({
-                "type": "response.output_text.delta", "sequence_number": 1,
-                "item_id": "msg_test", "output_index": 0, "content_index": 0,
-                "delta": "<summary>ok</summary>"
-            })
-            .to_string(),
-        ),
-        Event::default().data(
-            json!({
-                "type":"response.completed",
-                "sequence_number":2,
-                "response": {
-                    "id": "resp_test", "object": "response", "created_at": 1234567890,
-                    "model": "test-model", "status": "completed", "output": []
-                }
-            })
-            .to_string(),
-        ),
-    ]
-}
-
-fn test_config(base_url: &str) -> SamplerConfig {
-    SamplerConfig {
-        api_key: Some("test-api-key".into()),
-        base_url: base_url.into(),
-        model: "test-model".into(),
-        max_completion_tokens: Some(1000),
-        temperature: Some(0.7),
-        api_backend: ApiBackend::Responses,
-        context_window: 256_000,
-        ..Default::default()
     }
 }
 
@@ -175,7 +127,7 @@ async fn responses_large_tool_result_images_fit_transport_limit() {
                 let parsed = serde_json::from_slice(&body).unwrap();
                 *cap.lock().unwrap() = Some((body_len, parsed));
                 let stream = stream::iter(
-                    responses_summary_stream()
+                    super::reasoning_effort_tests::responses_stream()
                         .into_iter()
                         .map(Ok::<_, std::convert::Infallible>),
                 );
@@ -199,7 +151,10 @@ async fn responses_large_tool_result_images_fit_transport_limit() {
     });
 
     let base_url = format!("http://{addr}/v1");
-    let config = test_config(&base_url);
+    let config = super::reasoning_compaction_regression_tests::image_config(
+        &base_url,
+        ApiBackend::Responses,
+    );
     let client = Client::new(config.clone()).unwrap();
     let output = generate_session_compact(
         prepared,
@@ -210,12 +165,11 @@ async fn responses_large_tool_result_images_fit_transport_limit() {
         },
         client,
         acp::SessionId::new("large-body-test"),
-        &config,
+        &compact_test_row(&config),
         std::time::Duration::from_secs(30),
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
-        None,
     )
     .await
     .unwrap_or_else(|_| panic!("budgeted compaction request must succeed"));

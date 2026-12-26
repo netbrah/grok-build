@@ -56,16 +56,22 @@ impl SessionActor {
         use crate::session::helpers::turn_summary;
 
         let settings = crate::util::config::resolve_turn_summary_settings_from_disk();
+        let Some((mut snapshot, history)) = self.capture_turn_history().await else {
+            return;
+        };
         let Some((user_text, reply)) = turn_summary::last_turn(
-            &self.chat_state_handle.get_conversation().await,
+            &history,
             settings.user_message_max_chars,
             settings.agent_reply_max_chars,
         ) else {
             return;
         };
 
-        self.refresh_token_if_expired().await;
-        let session_config = self.reconstruct_full_config().await;
+        self.refresh_token_if_expired_from_binding(&mut snapshot.binding)
+            .await;
+        let session_config = self
+            .reconstruct_full_config_from_binding(&snapshot.binding)
+            .await;
         #[cfg(test)]
         side_call::tests::after_auxiliary_capture(self).await;
         // Resolve the helper's own endpoint and credentials; the session endpoint may not serve it.
@@ -120,13 +126,16 @@ impl SessionActor {
             length_policy: xai_grok_sampling_types::LengthPolicy::Fail,
             ..Default::default()
         };
+        let request = side_call::utility_request(client.api_backend(), request);
         #[cfg(test)]
         side_call::tests::record_auxiliary_send("turn-summary", &request);
 
-        let response = match tokio::time::timeout(
-            settings.timeout,
-            client.conversation_collect(request),
-        )
+        let response = match tokio::time::timeout(settings.timeout, async {
+            client
+                .conversation_collect(request)
+                .await
+                .and_then(side_call::require_text_response)
+        })
         .await
         {
             Ok(Ok(r)) => r,

@@ -194,8 +194,7 @@ async fn generate_content_stalled_json_respects_idle_timeout() {
     server.abort();
     assert!(result.is_ok(), "JSON body read bypassed the idle timeout");
     let error = result.unwrap().unwrap_err();
-    let expected_message = SamplingError::IdleTimeout { elapsed_secs: 0 }.to_string();
-    assert!(matches!(error, SamplingError::Api { message, .. } if message == expected_message));
+    assert!(matches!(error, SamplingError::IdleTimeout { elapsed_secs: 0 }));
 }
 
 #[tokio::test]
@@ -329,8 +328,8 @@ async fn generate_content_stream_routes_authenticates_projects_and_parses() {
     );
     assert_eq!(model_parts[0]["functionCall"]["name"], "lookup");
     assert_eq!(
-        model_parts[0]["thoughtSignature"], "SIG_OLD",
-        "the stored thoughtSignature rides the functionCall it was issued on"
+        model_parts[0]["thoughtSignature"], xai_grok_sampling_types::SKIP_THOUGHT_SIGNATURE_VALIDATOR,
+        "an unproven legacy signature cannot be replayed"
     );
     assert_eq!(contents[2]["role"], "user");
     let user_parts = contents[2]["parts"].as_array().unwrap();
@@ -883,18 +882,11 @@ async fn generate_content_collect_preserves_requested_alias_and_native_call_id()
         );
         let call = &replay.contents[1].parts[0];
         assert_eq!(call.thought_signature.as_deref(), Some("SIG_ALIAS"));
+        let alias = call.function_call.as_ref().unwrap().id.as_deref().unwrap();
+        assert!(!alias.contains('/') && alias.len() <= 64);
         assert_eq!(
-            call.function_call.as_ref().unwrap().id.as_deref(),
-            Some("native/a")
-        );
-        assert_eq!(
-            replay.contents[2].parts[0]
-                .function_response
-                .as_ref()
-                .unwrap()
-                .id
-                .as_deref(),
-            Some("native/a")
+            replay.contents[2].parts[0].function_response.as_ref().unwrap().id.as_deref(),
+            Some(alias)
         );
     }
 }

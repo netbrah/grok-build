@@ -5415,7 +5415,7 @@ async fn k2lg_selector_prelude() -> bool {
         return true;
     }
     if std::env::var_os("K2LG_PENDING_CHILD").is_some() {
-        tokio::task::LocalSet::new().run_until(k2lg_v_cases()).await;
+        tokio::task::LocalSet::new().run_until(Box::pin(k2lg_v_cases())).await;
         return true;
     }
     false
@@ -5608,12 +5608,15 @@ async fn k2lg_v_drive(case: &'static str) -> K2U5Handoff {
             .push_front(user_item("K2LG-live-pending", "K2LG"));
     }
     *session.actor.current_prompt_id.lock().unwrap() = Some("K2LG-live-pending".into());
-    assert_eq!(
-        tokio::time::timeout(K0_TIMEOUT, session.source_acks.recv())
-            .await
-            .unwrap(),
-        Some(NativeResponseStatus::Accepted)
-    );
+    let ack = tokio::select! {
+        biased;
+        ack = tokio::time::timeout(K0_TIMEOUT, session.source_acks.recv()) => ack.unwrap(),
+        result = &mut running => {
+            let error = result.expect("pending producer task").err();
+            panic!("pending producer ended before source ack: {error:?}");
+        }
+    };
+    assert_eq!(ack, Some(NativeResponseStatus::Accepted));
     let mut entered = Vec::new();
     for _ in 0..2 {
         entered.push(
@@ -6212,11 +6215,11 @@ async fn k2lg_v_arm(label: &str, arm: impl std::future::Future<Output = ()>) -> 
 
 async fn k2lg_v_cases() {
     println!("K2LG_BUILD {}", k2lg_compiled_sources());
-    let valid = k2lg_v_drive("valid").await;
+    let valid = Box::pin(k2lg_v_drive("valid")).await;
     k2_u5_assert_continuation(&valid);
     let mut failures = Vec::new();
     if !k2lg_v_arm("V3-V4/live-binding", async {
-        k2lg_v_drive("live-defensive").await;
+        Box::pin(k2lg_v_drive("live-defensive")).await;
     })
     .await
     {
@@ -6238,7 +6241,7 @@ async fn k2lg_v_cases() {
     ] {
         let label = format!("V1/{case}");
         if !k2lg_v_arm(&label, async {
-            let handoff = k2lg_v_drive(case).await;
+            let handoff = Box::pin(k2lg_v_drive(case)).await;
             if case == "W3" {
                 assert!(
                     handoff.outcome.is_err(),

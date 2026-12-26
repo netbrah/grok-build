@@ -1536,9 +1536,10 @@ async fn bootstrap_initial_context(
     child_session_info: &SessionInfo,
     child_session_dir: &std::path::Path,
     effective_model_id: &str,
-    child_wire_model: &str,
+    child_config: &xai_grok_sampler::SamplerConfig,
     window: resume_window::ResumeWindowPolicy,
 ) -> BootstrapInitialContext {
+    let child = child_config.replay_affinity(&Default::default());
     if request.fork_context && request.resume_from.is_some() {
         tracing::info!(
             subagent_id = %request.id,
@@ -1657,11 +1658,15 @@ async fn bootstrap_initial_context(
     // model gets the plaintext digest (raw items never cross). The v1
     // `fork_context` path below is untouched.
     if let Some(native) = request.runtime_overrides.native_agent.as_ref() {
+        let (mut parent, _) = read_parent_sampling_config(ctx).await;
+        // This comparison represents the active parent, including its negotiated
+        // betas and local account scopes. The child negotiates independently.
+        parent.inherit_session_betas(&ctx.sampling_config);
         let directive = xai_grok_subagent_resolution::fork::ForkDirective::resolve(
             request.context,
             None,
-            effective_model_id,
-            &ctx.model_id.0,
+            &child,
+            &parent.replay_affinity(&Default::default()),
         );
         if matches!(
             directive,
@@ -1712,7 +1717,9 @@ async fn bootstrap_initial_context(
             },
         };
         let items = select_native_fork_turns(items, native.fork_turns);
-        if directive == xai_grok_subagent_resolution::fork::ForkDirective::Digest {
+        if directive == xai_grok_subagent_resolution::fork::ForkDirective::Digest
+            || xai_grok_subagent_resolution::fork::fork_crosses_model(&items, &child)
+        {
             let ctx_out = digest_fork_initial_context(
                 request,
                 ctx,
@@ -1787,8 +1794,7 @@ async fn bootstrap_initial_context(
     if let Some(items) = live_items {
         let directive = xai_grok_subagent_resolution::fork::fork_directive_for_items(
             &items,
-            effective_model_id,
-            child_wire_model,
+            &child,
         );
         let ctx_out = match directive {
             xai_grok_subagent_resolution::fork::ForkDirective::Digest => {
@@ -1875,8 +1881,7 @@ async fn bootstrap_initial_context(
                     });
                 let directive = xai_grok_subagent_resolution::fork::fork_directive_for_items(
                     &items,
-                    effective_model_id,
-                    child_wire_model,
+                    &child,
                 );
                 let ctx_out = match directive {
                     xai_grok_subagent_resolution::fork::ForkDirective::Digest => {

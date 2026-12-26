@@ -101,7 +101,7 @@ use crate::gemini::{
     GenerationConfig, Part, SKIP_THOUGHT_SIGNATURE_VALIDATOR, ThinkingConfig, ThinkingLevel, Tool,
     ToolConfig,
 };
-use std::collections::{HashMap, HashSet};
+
 
 /// Sentinel user text appended when the history closes on a model content
 /// that still awaits a function response.
@@ -125,7 +125,8 @@ struct WirePolicy {
 /// Build the Gemini `generateContent` body for a conversation request.
 /// `model` is copied onto the result for the URL path (never serialized).
 pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateContentRequest {
-    let items = super::messages::clean_orphaned_items(&req.items);
+    let history = super::HistoryProjector::wire_history(&req.items, super::ReplayWire::GenerateContent, true);
+    let items = history.items;
     let model_slug = req.model.as_deref().unwrap_or_default();
     let r8_active = !model_slug.is_empty();
     let level_model = is_thinking_level_model(model_slug);
@@ -133,16 +134,6 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
         echo_call_ids: level_model,
         unsigned_call_sentinel: !is_vertex_resource(model_slug),
     };
-    let call_ids = if policy.echo_call_ids {
-        wire_call_ids(&items, model_slug)
-    } else {
-        HashMap::new()
-    };
-
-    // Forward-owner lookup: per index, the model_id of the nearest FORWARD
-    // Assistant (`None` = none, or one without a model_id). Consumed by a
-    // Reasoning item that opens a model buffer (sits BEFORE its assistant —
-    // the decoder's emission order).
     let forward_model: Vec<Option<&str>> = {
         let mut lookup = vec![None; items.len()];
         let mut next: Option<&str> = None;
@@ -193,7 +184,7 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
                         &t.content
                     };
                 pending_user.push(Part::function_response(FunctionResponse {
-                    id: call_ids.get(t.tool_call_id.as_str()).cloned(),
+                    id: policy.echo_call_ids.then(|| t.tool_call_id.clone()),
                     name,
                     response: function_response_payload(content, t.is_error),
                     parts: media,
@@ -207,18 +198,52 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
                 flush_user(&mut pending_user, &mut contents);
                 model_buffer.owner_model = Some(a.model_id.as_deref());
                 if let Some(parts) = model_buffer.native_parts.as_mut() {
+                    // Match against the unfiltered assistant. Older Gemini calls
+                    // omit IDs, so an orphan removal must not shift a later
+                    // same-name call onto the wrong signed part.
+                    let owner = history
+                        .source
+                        .get(idx)
+                        .and_then(|&index| req.items.get(index));
+                    let retained: std::collections::BTreeMap<_, _> = a
+                        .tool_calls
+                        .iter()
+                        .filter_map(|call| {
+                            let instance = history.ids.call_instance(&call.id)?;
+                            let &(_, ordinal) = history.calls.get(&instance)?;
+                            Some((ordinal, call))
+                        })
+                        .collect();
+                    let mut used = std::collections::BTreeSet::new();
                     parts.retain_mut(|part| {
                         let Some(call) = part.function_call.as_mut() else {
                             return true;
                         };
-                        let Some(stored) = a
-                            .tool_calls
-                            .iter()
-                            .find(|stored| Some(stored.id.as_ref()) == call.id.as_deref())
-                        else {
+                        let Some(ConversationItem::Assistant(owner)) = owner else {
                             return false;
                         };
-                        call.id = call_ids.get(stored.id.as_ref()).cloned();
+                        let ordinal =
+                            owner
+                                .tool_calls
+                                .iter()
+                                .enumerate()
+                                .find_map(|(ordinal, original)| {
+                                    let original_id = owner
+                                        .replay
+                                        .as_ref()
+                                        .and_then(|meta| meta.calls.get(&ordinal))
+                                        .map_or(original.id.as_ref(), |binding| {
+                                            binding.provider_id.as_str()
+                                        });
+                                    (original.name == call.name
+                                        && call.id.as_deref().is_none_or(|id| id == original_id)
+                                        && used.insert(ordinal))
+                                    .then_some(ordinal)
+                                });
+                        let Some(stored) = ordinal.and_then(|index| retained.get(&index)) else {
+                            return false;
+                        };
+                        call.id = policy.echo_call_ids.then(|| stored.id.to_string());
                         call.args = Some(tool_call_args(&stored.arguments, &stored.name));
                         true
                     });
@@ -230,7 +255,7 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
                 }
                 for tc in &a.tool_calls {
                     model_buffer.calls.push(Part::function_call(FunctionCall {
-                        id: call_ids.get(tc.id.as_ref()).cloned(),
+                        id: policy.echo_call_ids.then(|| tc.id.to_string()),
                         name: tc.name.clone(),
                         args: Some(tool_call_args(&tc.arguments, &tc.name)),
                     }));
@@ -254,7 +279,10 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
                 }
                 // Thought summaries are deliberately not replayed (module
                 // docs, step 3): the signature is the whole reasoning state.
-                if let Some(sig) = r.encrypted_content.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(sig) = r.encrypted_content.as_deref().filter(|s| {
+                    !s.is_empty()
+                        && (policy.unsigned_call_sentinel || *s != SKIP_THOUGHT_SIGNATURE_VALIDATOR)
+                }) {
                     // This storage carrier is per step, not per SSE chunk.
                     model_buffer.signature = Some(sig.to_owned());
                 }
@@ -419,11 +447,15 @@ impl ModelBuffer<'_> {
 
     fn flush(&mut self, contents: &mut Vec<Content>, policy: WirePolicy) {
         if let Some(mut parts) = self.native_parts.take() {
-            if policy.unsigned_call_sentinel {
-                for part in &mut parts {
+            for part in &mut parts {
+                if policy.unsigned_call_sentinel {
                     if part.function_call.is_some() && part.thought_signature.is_none() {
                         part.thought_signature = Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR.to_owned());
                     }
+                } else if part.thought_signature.as_deref()
+                    == Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR)
+                {
+                    part.thought_signature = None;
                 }
             }
             if !parts.is_empty() {
@@ -591,78 +623,7 @@ fn function_response_payload(content: &str, is_error: bool) -> serde_json::Value
     }
 }
 
-/// Preserve native ids and assign portable, distinct ids to foreign calls.
-/// Reserving unchanged ids first prevents a normalized id from stealing one.
-fn wire_call_ids<'a>(items: &'a [ConversationItem], model_slug: &str) -> HashMap<&'a str, String> {
-    let calls: Vec<(&str, bool)> = items
-        .iter()
-        .filter_map(|item| match item {
-            ConversationItem::Assistant(a) => Some(a),
-            _ => None,
-        })
-        .flat_map(|a| {
-            let native = a
-                .model_id
-                .as_deref()
-                .is_some_and(|owner| same_gemini_model(owner, model_slug));
-            a.tool_calls
-                .iter()
-                .map(move |call| (call.id.as_ref(), native))
-        })
-        .collect();
-    let mut ids = HashMap::new();
-    let mut used = HashSet::new();
-    for &(id, native) in &calls {
-        if !id.is_empty() && (native || wire_call_id(id).as_deref() == Some(id)) {
-            ids.insert(id, id.to_owned());
-            used.insert(id.to_owned());
-        }
-    }
-    for (id, _) in calls {
-        if ids.contains_key(id) {
-            continue;
-        }
-        let Some(base) = wire_call_id(id) else {
-            continue;
-        };
-        let mut candidate = base.clone();
-        let mut suffix = 1usize;
-        while used.contains(&candidate) {
-            let tail = format!("_{suffix}");
-            candidate = format!("{}{}", &base[..base.len().min(64 - tail.len())], tail);
-            suffix += 1;
-        }
-        used.insert(candidate.clone());
-        ids.insert(id, candidate);
-    }
-    ids
-}
-
-/// Portable form for ids inherited from another model. Native ids need not
-/// satisfy these cross-provider compatibility constraints.
-fn wire_call_id(id: &str) -> Option<String> {
-    let normalised: String = id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
-    (!normalised.is_empty()).then_some(normalised)
-}
-
-/// Whether the slug is a Vertex AI resource path rather than a public-API
-/// model name (`gemini-3-pro`, `models/gemini-3-pro`). The client appends a
-/// slug containing `/` to the base URL verbatim, so a Vertex row configures
-/// `projects/P/locations/L/publishers/google/models/M`,
-/// `publishers/google/models/M` or `endpoints/E`. A Vertex base URL paired
-/// with a bare slug is not recognised: configure the resource path (the
-/// documented Vertex shape) for the Vertex-specific wire rules to apply.
-fn is_vertex_resource(model: &str) -> bool {
+pub(super) fn is_vertex_resource(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     ["projects/", "publishers/", "endpoints/"]
         .iter()

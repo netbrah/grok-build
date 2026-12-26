@@ -1542,6 +1542,7 @@ async fn side_question_trims_reasoning_orphaned_by_mid_turn_truncation() {
                         .into(),
                 ),
                 ConversationItem::Assistant(AssistantItem {
+                    replay: None,
                     content: String::new().into(),
                     tool_calls: vec![ToolCall {
                         namespace: None,
@@ -1594,16 +1595,16 @@ async fn parent_cached_request_pins_fail_length_policy() {
         items: Vec::new(),
         tools: super::ToolSpecBundle::default(),
         hosted_tools: Vec::new(),
-        model: "test-model".to_string(),
-        supports_search_tool: false,
-        tool_search_variants: None,
-        reasoning_effort: None,
-        ultra_wire_effort: None,
-        backend: crate::sampling::ApiBackend::Messages,
+        config: xai_grok_sampling_types::SamplingConfig {
+            model: "test-model".to_string(),
+            api_backend: crate::sampling::ApiBackend::Messages,
+            supports_search_tool: false,
+            responses_dialect: None,
+            ..Default::default()
+        },
+        latch: Default::default(),
         conv_id: "conv".to_string(),
         req_id: "req".to_string(),
-        pending_switch: None,
-        responses_dialect: None,
     });
     assert_eq!(
         request.length_policy,

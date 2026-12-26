@@ -483,6 +483,7 @@ pub enum FinishReason {
     Stop,
     Length,
     ToolCalls,
+    #[serde(alias = "refusal")]
     ContentFilter,
     FunctionCall,
 }
@@ -492,6 +493,8 @@ pub struct ChatResponseMessage {
     pub role: Role,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -632,6 +635,8 @@ pub struct ChatChunkDelta {
     pub role: Option<Role>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
     pub reasoning_content: Option<String>,
     /// A JSON `null` deserializes as an empty vec.
     #[serde(

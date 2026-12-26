@@ -156,6 +156,31 @@ pub struct ConversationCounts {
     pub discovery: usize,
 }
 
+/// Actor identity disambiguates two branches with the same length and revision.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct TurnHead {
+    pub branch: u64,
+    pub history_revision: u64,
+    pub item_count: usize,
+    pub install_generation: u64,
+    pub switch_gen: u64,
+}
+
+/// Captured by one mailbox operation. Transport credentials stay opaque.
+#[derive(Clone)]
+pub struct TurnSnapshot {
+    pub binding: RequestTransportBinding,
+    pub head: TurnHead,
+    pub system_prompt: Option<std::sync::Arc<str>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchInstall {
+    Installed,
+    Stale,
+    Exhausted,
+}
+
 #[derive(Clone)]
 pub struct RequestTransportBinding {
     pub config: SamplingConfig,

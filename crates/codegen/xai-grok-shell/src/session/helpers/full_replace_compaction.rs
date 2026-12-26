@@ -16,8 +16,8 @@ use xai_grok_compaction::{
     CompactionPrompt, CompactionSampleError, CompactionSampler, FullReplaceAttemptOutcome,
     FullReplaceObserver, LlmCompactionOutput,
 };
-use xai_grok_sampler::SamplerConfig as SamplingConfig;
 use xai_grok_sampling_types::ConversationItem;
+use xai_grok_sampling_types::SamplingConfig;
 use xai_grok_telemetry::events::{CompactionRetryDegraded, CompactionTrigger};
 
 use xai_chat_state::compaction_utils::{
@@ -36,6 +36,7 @@ use crate::session::helpers::session_compact::{
 
 #[derive(Default)]
 struct SamplerState {
+    refused: bool,
     last_success: Option<CompactOutput>,
     last_attempted_items: Option<Vec<ConversationItem>>,
 }
@@ -64,7 +65,6 @@ pub(crate) struct ShellCompactionSampler {
     wall_clock_budget_secs: u64,
     tool_choice: crate::util::config::CompactionToolChoice,
     cancel: tokio_util::sync::CancellationToken,
-    pending_switch: Option<crate::session::acp_session::SwitchTarget>,
     state: Mutex<SamplerState>,
 }
 
@@ -82,7 +82,6 @@ impl ShellCompactionSampler {
         wall_clock_budget_secs: u64,
         tool_choice: crate::util::config::CompactionToolChoice,
         cancel: tokio_util::sync::CancellationToken,
-        pending_switch: Option<crate::session::acp_session::SwitchTarget>,
     ) -> Self {
         Self {
             use_short_prompt,
@@ -96,9 +95,31 @@ impl ShellCompactionSampler {
             wall_clock_budget_secs,
             tool_choice,
             cancel,
-            pending_switch,
             state: Mutex::new(SamplerState::default()),
         }
+    }
+
+    pub(crate) async fn sample_prepared(
+        &self,
+        history: impl Into<crate::session::helpers::prepared_compaction_history::CompactionHistoryInput>,
+    ) -> Result<CompactOutput, CompactFailure> {
+        generate_session_compact(
+            history,
+            self.compaction_tool_tokens,
+            self.tool_surface.clone(),
+            self.client.clone(),
+            self.session_id.clone(),
+            &self.sampling_config,
+            self.idle_timeout,
+            self.wall_clock_budget_secs,
+            self.tool_choice,
+            &self.cancel,
+        )
+        .await
+    }
+
+    pub(crate) fn refused(&self) -> bool {
+        self.state.lock().unwrap().refused
     }
 
     pub(crate) fn take_last_success(&self) -> Option<CompactOutput> {
@@ -132,21 +153,7 @@ impl CompactionSampler for ShellCompactionSampler {
         );
         self.state.lock().unwrap().record_attempt(&chat_history);
 
-        match generate_session_compact(
-            chat_history,
-            self.compaction_tool_tokens,
-            self.tool_surface.clone(),
-            self.client.clone(),
-            self.session_id.clone(),
-            &self.sampling_config,
-            self.idle_timeout,
-            self.wall_clock_budget_secs,
-            self.tool_choice,
-            &self.cancel,
-            self.pending_switch.as_ref(),
-        )
-        .await
-        {
+        match self.sample_prepared(chat_history).await {
             Ok(output) => {
                 let response = output.content.clone();
                 self.state.lock().unwrap().last_success = Some(output);
@@ -155,24 +162,27 @@ impl CompactionSampler for ShellCompactionSampler {
                     thinking: String::new(),
                 })
             }
-            Err(failure) => Err(compact_failure_to_sample_error(failure)),
+            Err(failure) => {
+                if matches!(failure, CompactFailure::Refusal) {
+                    self.state.lock().unwrap().refused = true;
+                }
+                Err(compact_failure_to_sample_error(failure))
+            }
         }
     }
 }
 
 /// Map grok-build's [`CompactFailure`] onto the shared engine's [`CompactionSampleError`].
-/// `Overflow` → [`CompactionSampleError::ContextOverflow`] — sets the.
-/// `false`), so the engine retries it.
+/// Policy refusal stops the engine while the host retains the typed cause.
 fn compact_failure_to_sample_error(failure: CompactFailure) -> CompactionSampleError {
     match failure {
+        CompactFailure::Refusal => {
+            CompactionSampleError::Build(acp_error_message(&CompactFailure::refusal_error()))
+        }
         CompactFailure::Overflow(err) => {
             CompactionSampleError::ContextOverflow(acp_error_message(&err))
         }
         CompactFailure::ModelBound(err) => {
-            // COMPACT-BOUNDARM-1 (apex-ayl.82): structured model-bound signal —
-            // deterministic (the engine short-circuits the same-payload retry)
-            // but carrying the flag the host's compact loop uses to strip the
-            // model-bound state once and re-issue this pass.
             CompactionSampleError::ModelBoundHistory(acp_error_message(&err))
         }
         CompactFailure::Deterministic(err) => CompactionSampleError::Build(acp_error_message(&err)),

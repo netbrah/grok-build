@@ -145,6 +145,12 @@ pub struct ChatStateActor {
     hosted_mcp_drop_ledger: crate::HostedMcpDropLedger,
     /// Per-actor-instance nonce, minted once at spawn.
     actor_nonce: u64,
+    switch_gen: u64,
+    /// Presentation for this binding. The canonical system item stays in history.
+    switch_prompt: Option<std::sync::Arc<str>>,
+    /// An installed prompt precedes every existing thinking block. On the
+    /// first accepted answer, persist its watermark beside the new response.
+    prompt_rewrite: u64,
     /// Limits on native-history persistence waits. Test builds only: production reads
     /// `NativeTimeouts::PRODUCTION` through `Self::native_timeouts()`.
     #[cfg(test)]
@@ -152,6 +158,91 @@ pub struct ChatStateActor {
 }
 
 impl ChatStateActor {
+    fn turn_head(&self) -> crate::TurnHead {
+        crate::TurnHead {
+            branch: self.actor_nonce,
+            history_revision: self.state.native.history_revision,
+            item_count: self.state.conversation.len(),
+            install_generation: self.state.native.install_generation,
+            switch_gen: self.switch_gen,
+        }
+    }
+
+    fn turn_snapshot(&self) -> crate::TurnSnapshot {
+        let system_prompt = self.active_system_prompt();
+        crate::TurnSnapshot {
+            head: self.turn_head(),
+            binding: crate::RequestTransportBinding {
+                config: self.state.sampling_config.clone(),
+                credentials: self.state.credentials.clone(),
+            },
+            system_prompt,
+        }
+    }
+
+    fn active_system_prompt(&self) -> Option<std::sync::Arc<str>> {
+        let canonical = match self.state.conversation.first() {
+            Some(xai_grok_sampling_types::ConversationItem::System(system)) => &system.content,
+            _ => return self.switch_prompt.clone(),
+        };
+        let Some(prompt) = &self.switch_prompt else { return Some(canonical.clone()) };
+        if !prompt.contains(crate::MEMORY_CONTEXT_OPEN_TAG)
+            && let Some(start) = canonical.find(crate::MEMORY_CONTEXT_OPEN_TAG)
+            && let Some(block) = canonical.get(start..)
+        {
+            return Some(format!("{}\n\n{block}", prompt.trim_end_matches('\n')).into());
+        }
+        Some(prompt.clone())
+    }
+
+    fn turn_history(&self) -> Vec<xai_grok_sampling_types::ConversationItem> {
+        let mut history = self.state.conversation.clone();
+        if let Some(prompt) = self.active_system_prompt().as_deref() {
+            let _ = crate::conversation_util::replace_or_insert_system_head(&mut history, prompt);
+        }
+        self.mark_prompt_rewrite(&mut history);
+        history
+    }
+
+    fn next_prompt_rewrite(&self) -> Option<u64> {
+        if !self.state.conversation.iter().any(|item| matches!(
+            item, xai_grok_sampling_types::ConversationItem::Assistant(_)
+        )) {
+            return Some(self.prompt_rewrite);
+        }
+        let plan = xai_grok_sampling_types::ReplayPlan::capture(&self.state.conversation);
+        self.prompt_rewrite.max(plan.watermark()).checked_add(1)
+    }
+
+    async fn replace_active_system_head(&mut self, prompt: &str, guarded: bool) -> bool {
+        let Some(sequence) = self.next_prompt_rewrite() else {
+            return false;
+        };
+        let previous = self.active_system_prompt();
+        self.switch_prompt = None;
+        let changed = if guarded {
+            let changed = self.replace_system_head_guarded(prompt);
+            if self.state.native.pending_rewrite.is_some() {
+                self.settle_native_rewrite().await;
+            }
+            changed
+        } else {
+            self.replace_system_head(prompt)
+        };
+        // Clearing a switch override can change the wire prompt even when the
+        // canonical head was already equal. A guarded replacement can also fail.
+        if self.active_system_prompt() != previous {
+            self.prompt_rewrite = sequence;
+        }
+        changed
+    }
+
+    fn mark_prompt_rewrite(&self, items: &mut [xai_grok_sampling_types::ConversationItem]) {
+        if self.prompt_rewrite != 0 {
+            xai_grok_sampling_types::HistoryProjector::prefix_rewritten(items, self.prompt_rewrite);
+        }
+    }
+
     /// One bound build: check the captured entry, then select and build exactly
     /// once. `None` means the request was refused before any side effect.
     ///
@@ -160,6 +251,7 @@ impl ChatStateActor {
     /// are actor-local issuance evidence rather than durable readiness (waj2-U9).
     fn bound_build(
         &mut self,
+        pinned: Option<crate::TurnSnapshot>,
         tool_candidates: crate::NativeToolCandidates,
         memory_reminder: Option<String>,
         persist_memory_reminder: bool,
@@ -197,10 +289,8 @@ impl ChatStateActor {
         } else {
             None
         };
-        let binding = crate::RequestTransportBinding {
-            config: self.state.sampling_config.clone(),
-            credentials: self.state.credentials.clone(),
-        };
+        let snapshot = pinned.unwrap_or_else(|| self.turn_snapshot());
+        let binding = snapshot.binding;
         let (specs, native_eligible_inputs, entry, generation, drops) = tool_candidates
             .select_for_bound_build(&binding.config)
             .ok()?;
@@ -221,6 +311,8 @@ impl ChatStateActor {
         // effects, so nothing about the retained history is frozen before
         // `build_conversation_request` has run.
         let built = self.build_conversation_request(
+            &binding.config,
+            snapshot.system_prompt.as_deref(),
             specs,
             memory_reminder,
             persist_memory_reminder,
@@ -448,6 +540,9 @@ impl ChatStateActor {
             event_tx,
             cancellation_token,
             native_build_sequence: 0,
+            switch_gen: 0,
+            switch_prompt: None,
+            prompt_rewrite: 0,
             hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
             actor_nonce,
             #[cfg(test)]
@@ -822,6 +917,31 @@ impl ChatStateActor {
             ChatStateCommand::PushUserMessageWithRepairReason { item, reason } => {
                 self.push_user_message_with_repair_reason(item, reason);
             }
+            ChatStateCommand::PushAttemptResponse { mut items, usage_reported, head, stop, reply } => {
+                use xai_grok_sampling_types::ConversationItem;
+                // Check before the first append. Reasoning and assistant parts
+                // in this response must not stale one another.
+                if stop.is_cancelled() || self.turn_head() != head {
+                    for item in &mut items {
+                        if let ConversationItem::Assistant(assistant) = item
+                            && let Some(metadata) = assistant.replay.as_mut()
+                        {
+                            metadata.overlay = Default::default();
+                        }
+                    }
+                } else {
+                    self.mark_prompt_rewrite(&mut items);
+                }
+                for item in items {
+                    match (&item, usage_reported) {
+                        (ConversationItem::Assistant(_), true) => self.push_message(item),
+                        (ConversationItem::Assistant(_), false) => self.push_unreported_model_output(item),
+                        (_, true) => self.push_model_output(item),
+                        (_, false) => self.push_tool_result(item),
+                    }
+                }
+                let _ = reply.send(());
+            }
             ChatStateCommand::PushAssistantResponse { item } => {
                 self.push_message(item);
             }
@@ -874,6 +994,72 @@ impl ChatStateActor {
                     self.state.native.install_generation.saturating_add(1);
                 self.state.credentials = binding.credentials;
                 let _ = reply.send(());
+            }
+            ChatStateCommand::CaptureTurnSnapshot { reply } => {
+                let _ = reply.send(self.turn_snapshot());
+            }
+            ChatStateCommand::CaptureTurnHistory { reply } => {
+                let _ = reply.send((self.turn_snapshot(), self.turn_history()));
+            }
+            ChatStateCommand::PublishTurnBinding {
+                expected, switch_gen, binding, system_prompt, reply,
+            } => {
+                if reply.is_closed() {
+                    return;
+                }
+                let result = if self.turn_head() != expected.head
+                    || self.state.credentials != expected.binding.credentials
+                    || self.switch_gen >= switch_gen
+                {
+                    crate::SwitchInstall::Stale
+                } else if let Some(next) = self.state.native.install_generation.checked_add(1) {
+                    if system_prompt.is_some() && system_prompt != self.active_system_prompt() {
+                        let Some(sequence) = self.next_prompt_rewrite() else {
+                            let _ = reply.send(crate::SwitchInstall::Exhausted);
+                            return;
+                        };
+                        self.prompt_rewrite = sequence;
+                    }
+                    self.state.native.install_generation = next;
+                    self.switch_gen = switch_gen;
+                    // Loaded declarations grant authority only for their producing row.
+                    // The next Selected request will re-prove them against its inventory.
+                    self.state.native.loaded = Default::default();
+                    self.state.sampling_config = binding.config;
+                    self.state.credentials = binding.credentials;
+                    if system_prompt.is_some() {
+                        self.switch_prompt = system_prompt;
+                    }
+                    crate::SwitchInstall::Installed
+                } else {
+                    crate::SwitchInstall::Exhausted
+                };
+                let _ = reply.send(result);
+            }
+            ChatStateCommand::BuildPinnedConversation {
+                mut snapshot, expected, tool_candidates, memory_reminder,
+                persist_memory_reminder, trace, conv_id, req_id, reply,
+            } => {
+                let head = self.turn_head();
+                if head.branch != snapshot.head.branch || head.switch_gen != snapshot.head.switch_gen
+                    || head.install_generation != snapshot.head.install_generation
+                    || expected.is_some_and(|retry| retry != head)
+                    || snapshot.binding.config.model != self.state.sampling_config.model
+                    || snapshot.binding.config.base_url != self.state.sampling_config.base_url
+                    || snapshot.binding.config.api_backend != self.state.sampling_config.api_backend
+                    || snapshot.binding.credentials.route != self.state.credentials.route
+                    || snapshot.binding.credentials.auth_type != self.state.credentials.auth_type
+                {
+                    return;
+                }
+                // A successful refresh may change token bytes but never the authority.
+                snapshot.binding.credentials.api_key.clone_from(&self.state.credentials.api_key);
+                if let Some((request, binding)) = self.bound_build(
+                    Some(*snapshot), tool_candidates, memory_reminder, persist_memory_reminder,
+                    trace, conv_id, req_id,
+                ) {
+                    let _ = reply.send((request, binding, self.turn_head()));
+                }
             }
             ChatStateCommand::CaptureTransportBinding { reply } => {
                 let _ = reply.send(crate::RequestTransportBinding {
@@ -1007,12 +1193,32 @@ impl ChatStateActor {
             ChatStateCommand::ReplaceConversationForCompactionAcked {
                 mut items,
                 snapshot,
+                expected,
                 reply,
             } => {
-                // kp-compact-race: the replace's base is the conversation at this command, so
-                // anything processed since the retention read is inside the base. Carry that
-                // window into the image here, for the settling and the plain path alike.
-                if !self.carry_window_after_snapshot(&mut items, &snapshot) {
+                let current = if let Some((head, cancel)) = expected {
+                    if reply.is_closed() || cancel.is_cancelled() {
+                        let _ = reply.send(crate::CompactionInstall::NotAcked);
+                        return;
+                    }
+                    let live = self.turn_head();
+                    if head.branch != live.branch || head.install_generation != live.install_generation
+                        || head.switch_gen != live.switch_gen
+                    {
+                        let _ = reply.send(crate::CompactionInstall::OwnerChanged);
+                        return;
+                    }
+                    // Compare the same prompt view the summarizer read. A new tail
+                    // requires a fresh summary, even if the prefix is unchanged.
+                    head == live && {
+                        let history = self.turn_history();
+                        history.len() == snapshot.len && snapshot.is_prefix_of(&history)
+                            && !cancel.is_cancelled()
+                    }
+                } else {
+                    self.carry_window_after_snapshot(&mut items, &snapshot)
+                };
+                if !current {
                     let _ = reply.send(crate::CompactionInstall::PrefixChanged);
                     return;
                 }
@@ -1058,16 +1264,6 @@ impl ChatStateActor {
                 let strip = self.strip_model_bound_history();
                 self.reply_strip(strip, reply).await;
             }
-            ChatStateCommand::ProjectSwitchHistory {
-                target_model,
-                target_pin,
-                route,
-                reply,
-            } => {
-                let strip =
-                    self.project_switch_history(&target_model, target_pin.as_deref(), &route);
-                self.reply_strip(strip, reply).await;
-            }
             ChatStateCommand::RewriteHistoryAcked { reply } => {
                 if self.rewrites_settle() {
                     let outcome = if self.settle_history_rewrite_acked().await {
@@ -1086,15 +1282,10 @@ impl ChatStateActor {
                 }
             }
             ChatStateCommand::ReplaceSystemHead { prompt, reply } => {
-                let changed = self.replace_system_head(&prompt);
-                let _ = reply.send(changed);
+                let _ = reply.send(self.replace_active_system_head(&prompt, false).await);
             }
             ChatStateCommand::ReplaceSystemHeadGuarded { prompt, reply } => {
-                let changed = self.replace_system_head_guarded(&prompt);
-                if self.state.native.pending_rewrite.is_some() {
-                    self.settle_native_rewrite().await;
-                }
-                let _ = reply.send(changed);
+                let _ = reply.send(self.replace_active_system_head(&prompt, true).await);
             }
             ChatStateCommand::CachePromptText { text } => {
                 self.state.prompt_texts.push(text);
@@ -1110,6 +1301,9 @@ impl ChatStateActor {
             }
             ChatStateCommand::RestoreSnapshot(snapshot) => {
                 self.restore_snapshot(*snapshot);
+            }
+            ChatStateCommand::RestoreRewoundHistory(snapshot) => {
+                self.restore_history(*snapshot);
             }
             ChatStateCommand::BeginTurnCapture => {
                 self.state.turn_capture = Some(state::TurnCaptureState {
@@ -1144,8 +1338,11 @@ impl ChatStateActor {
                 reply,
             } => {
                 self.ensure_conversation_integrity();
+                let snapshot = self.turn_snapshot();
                 let request = self
                     .build_conversation_request(
+                        &snapshot.binding.config,
+                        snapshot.system_prompt.as_deref(),
                         tool_definitions,
                         memory_reminder,
                         persist_memory_reminder,
@@ -1167,6 +1364,7 @@ impl ChatStateActor {
                 reply,
             } => {
                 let built = self.bound_build(
+                    None,
                     tool_candidates,
                     memory_reminder,
                     persist_memory_reminder,
@@ -1216,8 +1414,9 @@ impl ChatStateActor {
             ChatStateCommand::GetSamplingConfig { reply } => {
                 let _ = reply.send(self.state.sampling_config.clone());
             }
-            ChatStateCommand::ApplyTurnRequestPruning { items, reply } => {
-                let _ = reply.send(self.prune_items_for_turn_request(items));
+            ChatStateCommand::ApplyTurnRequestPruning { items, window, reply } => {
+                let window = window.unwrap_or(self.state.sampling_config.context_window);
+                let _ = reply.send(self.prune_items_for_turn_request(items, window));
             }
             ChatStateCommand::GetAgentEditedPaths { reply } => {
                 let _ = reply.send(self.state.agent_edited_paths.clone());
@@ -2140,7 +2339,6 @@ impl ChatStateActor {
             target_pin,
             &route,
         ))?;
-        self.state.native.issued = Some(preparation.clone());
         let request = xai_grok_sampling_types::ConversationRequest {
             items: self.state.conversation.clone(),
             tools,
@@ -2153,23 +2351,9 @@ impl ChatStateActor {
             native_bound_preparation: Some(preparation.clone()),
             ..Default::default()
         };
-        let stage = checkpoint.prepare_projection(&preparation, &request, &route)?;
-        if let Some(previous) = &checkpoint.compound_proof {
-            let metadata: NativeProjectionMetadata =
-                serde_json::from_slice(&stage.write.metadata_bytes)
-                    .map_err(|_| NativeUnavailable::InvalidReference)?;
-            if previous.metadata() == &metadata
-                && stage.write.commit.before.boundary
-                    == stage.write.checkpoint.record.history_boundary
-                && checkpoint.active.dispositions == stage.write.checkpoint.active.dispositions
-                && checkpoint.active.loaded_invalidations
-                    == stage.write.checkpoint.active.loaded_invalidations
-            {
-                return Ok(None);
-            }
-        }
-        self.commit_native_prepared_projection(preparation, stage)
-            .await
-            .map(Some)
+        // Preserve Selected's validation and exact source mapping. Switching
+        // is a view operation and grants no authority to rewrite the branch.
+        let _ = checkpoint.prepare_projection(&preparation, &request, &route)?;
+        Ok(None)
     }
 }

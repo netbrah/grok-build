@@ -44,6 +44,11 @@ impl SamplerHandle {
         }
     }
 
+    pub(crate) fn with_session_betas(mut self, session: crate::config::SessionBetas) -> Self {
+        self.session_betas = session;
+        self
+    }
+
     pub fn session_betas(&self) -> crate::config::SessionBetas {
         self.session_betas.clone()
     }

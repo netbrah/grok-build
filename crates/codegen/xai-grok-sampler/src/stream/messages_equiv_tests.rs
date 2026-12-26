@@ -193,7 +193,7 @@ fn take_failed(dir: &str, events: &[SamplingEvent], error_type: &str, phrase: &s
         .unwrap_or_else(|| panic!("{dir}: no terminal event"))
     {
         SamplingEvent::Failed { error, .. } => {
-            assert!(error.is_retryable, "{dir}: stream errors stay retryable");
+            assert!(!error.is_retryable, "{dir}: protocol failures are terminal");
             assert!(
                 error
                     .message

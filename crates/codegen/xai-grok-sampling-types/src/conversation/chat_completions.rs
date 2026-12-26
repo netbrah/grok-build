@@ -46,6 +46,7 @@ impl From<ChatRequestMessage> for ConversationItem {
                     .collect();
 
                 ConversationItem::Assistant(AssistantItem {
+                    replay: None,
                     content: Arc::<str>::from(content),
                     tool_calls,
                     model_id,
@@ -210,6 +211,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
 /// The canonical conversion: each run of `Reasoning` siblings folds into the `reasoning_content` of the following `Assistant`.
 /// A `BackendToolCall` or a `Discovery` item in between does not break the fold, any other item clears it, and reasoning with no following assistant is dropped.
 pub fn conversation_to_chat_messages(items: Vec<ConversationItem>) -> Vec<ChatRequestMessage> {
+    let items = super::HistoryProjector::wire_history(&items, super::ReplayWire::Chat, false).items;
     let mut out: Vec<ChatRequestMessage> = Vec::with_capacity(items.len());
     let mut pending_reasoning: Vec<String> = Vec::new();
 
@@ -270,6 +272,7 @@ impl From<ChatResponseMessage> for ConversationItem {
             .collect();
 
         ConversationItem::Assistant(AssistantItem {
+            replay: None,
             content: Arc::<str>::from(content),
             tool_calls,
             model_id: None,

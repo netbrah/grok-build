@@ -64,6 +64,8 @@ pub struct SessionHandle {
     pub resolved_tool_overrides:
         std::sync::Arc<arc_swap::ArcSwapOption<xai_grok_sampling_types::ToolOverrides>>,
     pub spawn_snapshot: SpawnSnapshot,
+    /// Route-scoped replay identities shared with forks of this session.
+    pub(crate) replay_scopes: xai_grok_sampler::config::SessionBetas,
     pub hunk_tracker_handle: HunkTrackerHandle,
     pub chat_state_handle: xai_chat_state::ChatStateHandle,
     /// Handle to session signals (used for completion tracking)
@@ -146,6 +148,8 @@ pub struct SessionHandle {
     pub agent_name: String,
     pub managed_mcp_proxy_base_url: String,
     pub session_default_agent_profile: Option<String>,
+    /// Last model or effort publication mirrored by the ACP handlers.
+    pub(crate) last_applied_switch_gen: u64,
     /// Subagent types this agent can spawn (from Agent(t1, t2) in tools).
     pub allowed_subagent_types: Option<Vec<String>>,
     /// Hook registry for this session (snapshot from spawn time).

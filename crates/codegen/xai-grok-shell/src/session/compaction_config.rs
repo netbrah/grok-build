@@ -41,7 +41,7 @@ pub(crate) struct AsyncCompactionCache {
     pub prefix_len: usize,
     /// Fingerprint of `conversation[..prefix_len]` at pass-1 time.
     /// Pass-2 only applies NOTE₁ when the current conversation still has this exact prefix.
-    pub fingerprint: u64,
+    pub fingerprint: xai_chat_state::CompactionSnapshot,
     /// Model slug pass-1 ran under; invalidated on model switch.
     pub model_slug: String,
     /// Wall time pass-1 took (ms): latency that ran off the critical path when prefire finished before compact.
@@ -105,6 +105,9 @@ pub(crate) struct PrefireState {
     /// Set while a background pass-1 sample is running, so the per-turn trigger never spawns a second concurrent job.
     in_flight: AtomicBool,
     cache: RefCell<Option<AsyncCompactionCache>>,
+    /// A rejected background pass must never start the foreground fallback.
+    pub(crate) refused: Cell<Option<xai_chat_state::TurnHead>>,
+    pub(crate) source: Cell<Option<xai_chat_state::TurnHead>>,
     /// Pass-2 awaits this when compaction fires before prefire finished, so a still-running pass-1 is used rather than discarded for a single-pass.
     handle: RefCell<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -147,6 +150,8 @@ impl PrefireState {
 
     /// Drop any cached async pass-1 result (invalidation: model switch, rewind, apply, edits).
     pub(crate) fn clear(&self) {
+        self.refused.take();
+        self.source.take();
         self.cache.replace(None);
     }
 
@@ -201,7 +206,7 @@ mod prefire_state_tests {
         AsyncCompactionCache {
             note1: "NOTE1".to_string(),
             prefix_len: 3,
-            fingerprint: 42,
+            fingerprint: xai_chat_state::CompactionSnapshot::of(&[]),
             model_slug: "grok".to_string(),
             pass1_latency_ms: 5,
         }

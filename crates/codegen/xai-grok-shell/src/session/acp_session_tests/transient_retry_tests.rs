@@ -14,7 +14,7 @@ fn error_of_kind(
         kind,
         message: "test sampling failure".to_string(),
         status_code,
-        is_retryable: false,
+        is_retryable: status_code.is_some_and(|status| (500..600).contains(&status)),
         retry_after_secs: None,
         should_retry: None,
         error_code: None,
@@ -42,7 +42,10 @@ fn transient_retry_eligibility_truth_table() {
         K::IdleTimeout,
         None
     )));
-    assert!(transient_retry_eligible(&error_of_kind(K::Http, None)));
+    let mut transport = error_of_kind(K::Http, None);
+    assert!(!transient_retry_eligible(&transport));
+    transport.is_retryable = true;
+    assert!(transient_retry_eligible(&transport));
     for status in [500, 502, 503, 504, 520, 530] {
         assert!(
             transient_retry_eligible(&error_of_kind(K::Api, Some(status))),
@@ -95,6 +98,9 @@ fn retry_vetoes_mirror_sampler_classifier() {
             "{kind:?} with should_retry=false must stay terminal"
         );
     }
+    let mut deterministic = error_of_kind(K::Api, Some(503));
+    deterministic.is_retryable = false;
+    assert!(!transient_retry_eligible(&deterministic));
     let mut vetoed = error_of_kind(K::Api, Some(503));
     vetoed.should_retry = Some(false);
     assert!(!transient_retry_eligible(&vetoed));

@@ -3516,6 +3516,7 @@ pub(crate) mod tests {
         use crate::session::export::ExportedMetadata;
 
         let mock = MockBackendServer::start().await;
+        let _backend_guard = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
         let auth_dir = tempfile::tempdir().unwrap();
         let client = crate::remote::BackendClient::with_base_url(mock.url())
             .with_auth_manager(pull_latch_helpers::writeback_test_auth_manager(auth_dir.path()));

@@ -3,7 +3,9 @@
 //! Shared cache-aligned request setup lives in [`super::side_call`].
 //! Per-turn dashboard summary lifecycle lives in [`super::turn_summary`].
 
-use super::side_call::{AuxCall, log_prompt_cache_usage};
+use super::side_call::{
+    dispatch_auxiliary_collect, log_prompt_cache_usage, require_text_response, utility_request,
+};
 use super::*;
 
 use agent_client_protocol as acp;
@@ -52,7 +54,9 @@ fn suggest_temperature(
     effort: Option<xai_grok_sampling_types::ReasoningEffort>,
     temperature: f32,
 ) -> Option<f32> {
-    use xai_grok_sampling_types::{ApiBackend, messages_thinking_config, request_validation::thinking_active};
+    use xai_grok_sampling_types::{
+        ApiBackend, messages_thinking_config, request_validation::thinking_active,
+    };
     let thinking = config.api_backend == ApiBackend::Messages
         && thinking_active(messages_thinking_config(&config.model, effort).as_ref());
     (!thinking).then_some(temperature)
@@ -132,17 +136,13 @@ impl SessionActor {
         let parent_session_id = self.session_info.id.to_string();
         let asked_at = chrono::Utc::now();
 
-        let setup = self
+        let mut setup = self
             .prepare_side_call()
             .await
             .map_err(|e| SideQuestionError::PrepareClient(e.to_string()))?;
         let sampling_client = &setup.client;
 
-        // Full conversation snapshot including system prompt, reasoning, tool calls, and results.
-        let mut items = self.chat_state_handle.get_conversation().await;
-
-        let reasoning_effort = setup.reasoning_effort;
-        let ultra_wire_effort = setup.ultra_wire_effort;
+        let mut items = std::mem::take(&mut setup.history);
         if setup.strip_reasoning {
             items = xai_chat_state::compaction_utils::strip_reasoning_blocks(items);
         }
@@ -150,12 +150,7 @@ impl SessionActor {
         // /btw fires mid-turn, so the snapshot may end with an assistant message whose tool_calls have no matching ToolResult yet.
         crate::session::helpers::session_recap::pop_trailing_tool_run(&mut items);
 
-        let (instruction, tool_specs, hosted_tools) = self
-            .side_question_prompt_and_tools(question, &setup.binding, images)
-            .await;
-        items.push(instruction);
-
-        let supports_search_tool = setup.binding.config.supports_search_tool;
+        items.push(self.side_question_prompt(question, images).await);
         let model = setup.model.clone();
 
         let persist = |answer: String, success: bool, error: Option<String>, attempts: u32| {
@@ -175,24 +170,11 @@ impl SessionActor {
         };
 
         // Built once; each attempt clones it and stamps a fresh req_id, and retries are rare so the success path pays one clone.
-        let base_request = match self.parent_cached_request_with_history_entry(
-            AuxCall {
-                items,
-                tools: tool_specs,
-                hosted_tools,
-                model: model.clone(),
-                supports_search_tool,
-                tool_search_variants: setup.binding.config.tool_search_variants.clone(),
-                reasoning_effort,
-                // apex-ayl.86 (SDD §3.6 fill directive, review-fix m-1): same config read as the effort above.
-                ultra_wire_effort,
-                backend: sampling_client.api_backend(),
-                conv_id: btw_session_id.clone(),
-                req_id: format!("xai-btw-{}", uuid::Uuid::new_v4()),
-                pending_switch: setup.pending_switch().cloned(),
-                responses_dialect: setup.binding.config.responses_dialect,
-            },
-            setup.history_entry(),
+        let base_request = match self.build_side_call_request(
+            &setup,
+            items,
+            btw_session_id.clone(),
+            format!("xai-btw-{}", uuid::Uuid::new_v4()),
         ) {
             Ok(request) => request,
             Err(error) => return Err(SideQuestionError::PrepareClient(error.to_string())),
@@ -204,19 +186,24 @@ impl SessionActor {
         let attempts = std::cell::Cell::new(1u32);
         #[cfg(test)]
         super::side_call::tests::record_auxiliary_send("btw", &base_request);
-        let result =
-            (|| sampling_client.conversation_collect(build_side_question_attempt(&base_request)))
-                .retry(side_question_retry_policy())
-                .when(should_retry_side_question)
-                .notify(|e: &SamplingError, backoff: std::time::Duration| {
-                    attempts.set(attempts.get() + 1);
-                    tracing::warn!(
-                        backoff_ms = backoff.as_millis() as u64,
-                        error = %e,
-                        "side question transient failure; retrying"
-                    );
-                })
-                .await;
+        let result = (|| {
+            dispatch_auxiliary_collect(
+                sampling_client,
+                setup.history_entry(),
+                build_side_question_attempt(&base_request),
+            )
+        })
+        .retry(side_question_retry_policy())
+        .when(should_retry_side_question)
+        .notify(|e: &SamplingError, backoff: std::time::Duration| {
+            attempts.set(attempts.get() + 1);
+            tracing::warn!(
+                backoff_ms = backoff.as_millis() as u64,
+                error = %e,
+                "side question transient failure; retrying"
+            );
+        })
+        .await;
 
         match result {
             Ok(response) => {
@@ -282,17 +269,12 @@ impl SessionActor {
         norm.images
     }
 
-    /// The `/btw` instruction and tools. Tools ship unchanged so the cached prefix matches; only the prompt keeps the model from calling them.
-    async fn side_question_prompt_and_tools(
+    /// Only the suffix varies. Tool declarations are pinned by the setup.
+    async fn side_question_prompt(
         &self,
         question: &str,
-        binding: &xai_chat_state::RequestTransportBinding,
         images: Vec<acp::ImageContent>,
-    ) -> (
-        ConversationItem,
-        ToolSpecBundle,
-        Vec<xai_grok_sampling_types::HostedTool>,
-    ) {
+    ) -> ConversationItem {
         let tag = self.reminder_wrapper_tag();
         let mut body = side_question_instruction(tag, question);
         // In-memory only. Do not use the interjection pipeline: its cursor path
@@ -300,10 +282,7 @@ impl SessionActor {
         let images = self
             .prepare_side_question_images(&mut body, images, self.is_cursor_harness())
             .await;
-        let instruction = side_question_item(body, &images);
-        // Same tools as the main turn: they serialize into the cached prefix, and a side question must not search past the active cutoff.
-        let tool_specs = self.prepare_side_call_tool_specs(binding).await;
-        (instruction, tool_specs, self.hosted_tools_for_turn())
+        side_question_item(body, &images)
     }
 
     /// Sends a compact transcript of recent user messages and agent replies in one small tool-free model call.
@@ -316,7 +295,12 @@ impl SessionActor {
         // A prompt accepted while we await the conversation then bumps the epoch after this capture and cancels the recap
         let recap_epoch = self.recap_epoch.get();
 
-        let conversation = self.chat_state_handle.get_conversation().await;
+        let Some((snapshot, conversation)) = self.capture_turn_history().await else {
+            if !auto {
+                self.emit_recap_unavailable().await;
+            }
+            return;
+        };
         let main_turns = session_recap::main_turn_count(&conversation);
 
         let stored = self.last_recap_main_turn.get();
@@ -378,7 +362,10 @@ impl SessionActor {
             }
             return;
         };
-        let (client, model, reasoning_effort) = match self.recap_sampling_client(&settings).await {
+        let (client, model, reasoning_effort) = match self
+            .recap_sampling_client(&settings, snapshot.binding)
+            .await
+        {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, "recap: failed to prepare sampling client");
@@ -407,15 +394,18 @@ impl SessionActor {
             length_policy: xai_grok_sampling_types::LengthPolicy::Fail,
             ..Default::default()
         };
+        let request = utility_request(client.api_backend(), request);
         // The artifact records the exact model-facing items after trust projection; the canonical conversation state remains raw
         let chat_history_for_artifact = request.items.clone();
 
         #[cfg(test)]
         super::side_call::tests::record_auxiliary_send("recap", &request);
-        let response = match tokio::time::timeout(
-            settings.timeout,
-            client.conversation_collect(request),
-        )
+        let response = match tokio::time::timeout(settings.timeout, async {
+            client
+                .conversation_collect(request)
+                .await
+                .and_then(require_text_response)
+        })
         .await
         {
             Ok(Ok(r)) => Ok(r),
@@ -556,6 +546,7 @@ impl SessionActor {
     async fn recap_sampling_client(
         &self,
         settings: &crate::util::config::SessionRecapSettings,
+        mut binding: xai_chat_state::RequestTransportBinding,
     ) -> Result<
         (
             xai_grok_sampler::SamplingClient,
@@ -564,8 +555,9 @@ impl SessionActor {
         ),
         acp::Error,
     > {
-        self.refresh_token_if_expired().await;
-        let mut config = self.reconstruct_full_config().await;
+        self.refresh_token_if_expired_from_binding(&mut binding)
+            .await;
+        let mut config = self.reconstruct_full_config_from_binding(&binding).await;
         #[cfg(test)]
         super::side_call::tests::after_auxiliary_capture(self).await;
         if self
@@ -687,7 +679,7 @@ impl SessionActor {
         cwd: &str,
         model_override: Option<&str>,
     ) -> Option<String> {
-        let mut binding = self.capture_transport_binding_or_default().await;
+        let mut binding = self.capture_turn_history().await?.0.binding;
         #[cfg(test)]
         super::side_call::tests::after_auxiliary_capture(self).await;
         let sampling_client = self
@@ -720,12 +712,14 @@ impl SessionActor {
             ..Default::default()
         };
 
+        let request = utility_request(sampling_client.api_backend(), request);
         // Collect via the client so the LengthPolicy gate applies: a suggestion truncated at the 50-token cap must not become ghost text
         #[cfg(test)]
         super::side_call::tests::record_auxiliary_send("ai-suggest", &request);
         match sampling_client
             .conversation_collect_with_idle_timeout(request, std::time::Duration::from_secs(5))
             .await
+            .and_then(require_text_response)
         {
             Ok(response) => {
                 let text = response.assistant_text();
@@ -760,7 +754,8 @@ impl SessionActor {
         let reasoning_is_off =
             crate::util::config::prompt_suggest_reasoning_is_off(configured_reasoning_effort);
 
-        let mut binding = self.capture_transport_binding_or_default().await;
+        let (snapshot, conversation) = self.capture_turn_history().await?;
+        let mut binding = snapshot.binding;
         #[cfg(test)]
         super::side_call::tests::after_auxiliary_capture(self).await;
         let session_model = Some(binding.config.model.as_str());
@@ -791,7 +786,6 @@ impl SessionActor {
             return None;
         };
 
-        let conversation = self.chat_state_handle.get_conversation().await;
         let Some(transcript) = prompt_suggest::build_transcript(&conversation) else {
             tracing::debug!(
                 items = conversation.len(),
@@ -895,9 +889,14 @@ impl SessionActor {
             });
         };
 
+        let request = utility_request(sampling_client.api_backend(), request);
         #[cfg(test)]
         super::side_call::tests::record_auxiliary_send("prompt-suggest", &request);
-        let response = match sampling_client.conversation_collect(request).await {
+        let response = match sampling_client
+            .conversation_collect(request)
+            .await
+            .and_then(require_text_response)
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::debug!(error = %e, "prompt suggest inference failed");

@@ -1226,20 +1226,22 @@ pub(crate) async fn run_shell_child(
             }
         }
     }
-    if effective_sampling_config.conversation_group_id.is_none() {
-        let inherited_group_id = if let Some(parent_chat_state) = ctx.parent_chat_state.as_ref() {
-            parent_chat_state
-                .get_sampling_config()
-                .await
-                .and_then(|config| config.conversation_group_id)
-        } else {
-            ctx.sampling_config.conversation_group_id.clone()
-        };
-        effective_sampling_config.conversation_group_id =
-            Some(inherited_group_id.unwrap_or_else(|| {
-                crate::sampling::derive_conversation_group_id(&ctx.parent_session_id)
-            }));
-    }
+    effective_sampling_config.inherit_replay_scopes(&ctx.sampling_config);
+    // Explicit-model children still share the captured parent's opaque lineage.
+    let inherited_group = if let Some(parent) = &ctx.parent_chat_state {
+        parent
+            .capture_turn_snapshot()
+            .await
+            .and_then(|snapshot| snapshot.binding.config.conversation_group_id)
+    } else {
+        None
+    };
+    let group = inherited_group
+        .or_else(|| ctx.sampling_config.conversation_group_id.clone())
+        .or_else(|| effective_sampling_config.conversation_group_id.take())
+        .unwrap_or_else(|| crate::sampling::derive_conversation_group_id(&ctx.parent_session_id));
+    effective_sampling_config.conversation_group_id =
+        Some(xai_grok_sampling_types::lineage_cache_key(group.as_ref()).into());
     let subagent_model_id = effective_sampling_config.model.clone();
     let auto_compact_threshold_percent =
         ctx.resolve_auto_compact_threshold_percent(&subagent_model_id);
@@ -1292,7 +1294,7 @@ pub(crate) async fn run_shell_child(
         &child_session_info,
         &child_session_dir,
         effective_model_id.0.as_ref(),
-        &subagent_model_id,
+        &effective_sampling_config,
         super::resume_window::ResumeWindowPolicy {
             context_window: effective_sampling_config.context_window,
             auto_compact_threshold_percent,

@@ -308,17 +308,14 @@ async fn empty_stream_fails_truncated_without_done() {
                 error.message
             );
             assert!(error.message.contains("without done"));
-            assert!(
-                error.is_retryable,
-                "stream errors keep the actor retry path"
-            );
+            assert!(!error.is_retryable, "protocol failures must not retry");
         }
         other => panic!("expected Failed(stream_truncated), got {other:?}"),
     }
 }
 
 #[tokio::test]
-async fn empty_stream_yields_started_then_retryable_failure() {
+async fn empty_stream_yields_started_then_terminal_failure() {
     let raw = stream::iter(Vec::<Result<MessageStreamEvent, SamplingError>>::new()).boxed();
     let events = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
     assert_eq!(events.len(), 2);
@@ -329,7 +326,7 @@ async fn empty_stream_yields_started_then_retryable_failure() {
     let SamplingEvent::Failed { error, .. } = nth(&events, 1) else {
         panic!("empty stream must not report successful completion");
     };
-    assert!(error.is_retryable);
+    assert!(!error.is_retryable);
     assert!(error.message.contains("stream_truncated"));
     assert!(error.message.contains("without done"));
 }
@@ -926,6 +923,34 @@ async fn model_context_window_exceeded_maps_to_typed_terminal() {
     }
 }
 
+#[tokio::test]
+async fn refusal_survives_invalid_json_and_an_unclosed_tool_block() {
+    for closed in [false, true] {
+        let mut events = vec![
+            Ok(message_start()),
+            Ok(tool_use_start(0, "bad", "search")),
+            Ok(input_delta(0, "{")),
+        ];
+        if closed {
+            events.push(Ok(block_stop(0)));
+        }
+        events.push(Ok(message_delta_refusal_with_explanation("declined")));
+        events.push(Ok(MessageStreamEvent::MessageStop));
+        let events = collect(stream_messages(
+            stream::iter(events).boxed(),
+            None,
+            rid(),
+            Duration::from_secs(1),
+        ))
+        .await;
+        assert!(
+            matches!(events.last(), Some(SamplingEvent::Completed { response, .. })
+            if response.stop_reason == Some(StopReason::ContentFilter)
+                && response.stop_message.as_deref() == Some("declined"))
+        );
+    }
+}
+
 /// SM5 (= Q3 inverted, apex-ayl.49 item 3): a refusal terminal carrying completed tool_use blocks
 /// KEEPS `ContentFilter` — the tool-use-wins override is removed for refusals. The tools stay on the item
 /// (native fields preserved, spec L4271) so the shell reject-before-commit gate can act on them.
@@ -1171,7 +1196,7 @@ async fn carve_out_rejects_overlapping_open_blocks() {
 
 /// Provenance: xli@3d4a08271e + audited-ledger xli@6d3784158c — codex-rs/provider-anthropic/tests/stream_invariants.rs :: error_event_propagates_typed (re-expressed; grok surfaces the in-stream `error` event as a `Failed` terminal — already satisfied pre-MW-3, so this is the pinning re-expression, HI-C5-006)
 #[tokio::test]
-async fn server_error_event_yields_failed_500() {
+async fn server_error_event_preserves_overload_without_inventing_status() {
     let err_event = MessageStreamEvent::Error {
         error: StreamError {
             r#type: "overloaded_error".into(),
@@ -1184,7 +1209,8 @@ async fn server_error_event_yields_failed_500() {
     match evs.last().unwrap() {
         SamplingEvent::Failed { error, .. } => {
             assert_eq!(error.kind, crate::events::SamplingErrorKind::Api);
-            assert_eq!(error.status_code, Some(500));
+            assert_eq!(error.status_code, None);
+            assert!(error.is_retryable);
             assert!(error.message.contains("overloaded_error"));
             // Messages error events have no code slot; a code appearing here would make typed events eligible for a destructive image strip
             assert_eq!(error.error_code, None);
@@ -1209,6 +1235,20 @@ async fn mid_stream_transport_error_yields_failed() {
         !evs.iter()
             .any(|e| matches!(e, SamplingEvent::Completed { .. }))
     );
+}
+
+#[tokio::test]
+async fn review_2a_ping_after_refusal_keeps_terminal_content_filter() {
+    let raw = stream::iter([
+        Ok(message_start()),
+        Ok(message_delta_refusal_with_explanation("declined")),
+        Ok(MessageStreamEvent::Ping),
+        Ok(MessageStreamEvent::MessageStop),
+    ])
+    .boxed();
+    let events = collect(stream_messages(raw, None, rid(), Duration::ZERO)).await;
+    assert!(matches!(events.last(), Some(SamplingEvent::Failed { error, .. })
+        if !error.is_retryable && error.error_code.as_ref().is_some_and(|code| code.is_policy_refusal())));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1594,10 +1634,7 @@ fn assert_failed_stream_error(evs: &[SamplingEvent], error_type: &str, phrase: &
                 "stream errors surface as the Api kind, got {}",
                 error.message
             );
-            assert!(
-                error.is_retryable,
-                "stream errors keep the actor retry path"
-            );
+            assert!(!error.is_retryable, "protocol failures must not retry");
             assert!(
                 error
                     .message

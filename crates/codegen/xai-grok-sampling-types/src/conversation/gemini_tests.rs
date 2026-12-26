@@ -341,7 +341,7 @@ fn vertex_resource_slug_leaves_unsigned_calls_without_the_bypass_sentinel() {
 }
 
 #[test]
-fn native_call_ids_are_preserved_on_gemini_3_plus_and_omitted_before() {
+fn native_call_ids_are_bounded_on_gemini_3_plus_and_omitted_before() {
     let odd_id = "toolu_01AB:cd/ef";
     let long_id = "x".repeat(80);
     let items = |model: &str| {
@@ -355,10 +355,12 @@ fn native_call_ids_are_preserved_on_gemini_3_plus_and_omitted_before() {
     let b = body(&ConversationRequest::from_items(items(MODEL)).with_model(MODEL));
     let calls = parts(&b, 1);
     let results = parts(&b, 2);
-    assert_eq!(calls[0]["functionCall"]["id"], odd_id);
-    assert_eq!(results[0]["functionResponse"]["id"], odd_id);
-    assert_eq!(calls[1]["functionCall"]["id"], long_id);
-    assert_eq!(results[1]["functionResponse"]["id"], long_id);
+    for (call, result) in calls.iter().zip(results) {
+        let id = call["functionCall"]["id"].as_str().unwrap();
+        assert!(id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert_eq!(result["functionResponse"]["id"], id);
+    }
+    assert_ne!(calls[0]["functionCall"]["id"], calls[1]["functionCall"]["id"]);
 
     let older = "gemini-2.5-pro";
     let b = body(&ConversationRequest::from_items(items(older)).with_model(older));
@@ -420,8 +422,9 @@ fn native_ids_cannot_be_taken_by_normalised_foreign_ids() {
         ConversationItem::tool_result("call_a", "native"),
     ]);
     let b = body(&req);
-    assert_eq!(parts(&b, 1)[0]["functionCall"]["id"], "call_a_1");
-    assert_eq!(parts(&b, 2)[0]["functionResponse"]["id"], "call_a_1");
+    let alias = &parts(&b, 1)[0]["functionCall"]["id"];
+    assert_ne!(alias, "call_a");
+    assert_eq!(parts(&b, 2)[0]["functionResponse"]["id"], *alias);
     assert_eq!(parts(&b, 3)[0]["functionCall"]["id"], "call_a");
     assert_eq!(parts(&b, 4)[0]["functionResponse"]["id"], "call_a");
 }
@@ -1164,4 +1167,90 @@ fn request_body_round_trips_through_serde() {
         Some("S")
     );
     assert!(back.model.is_empty(), "model is skipped on the wire");
+}
+
+#[test]
+fn native_parts_keep_parallel_idless_calls_in_original_order_after_orphan_removal() {
+    let model = "gemini-2.5-pro";
+    let mut assistant = assistant_calls_with_model(
+        &[("lost", "read"), ("a", "read"), ("b", "read")],
+        Some(model),
+    );
+    let ConversationItem::Assistant(a) = &mut assistant else {
+        unreachable!()
+    };
+    for call in &mut a.tool_calls {
+        call.arguments = serde_json::json!({ "path": call.id.as_ref() })
+            .to_string()
+            .into();
+    }
+    let native = ConversationItem::BackendToolCall(BackendToolCallItem {
+        kind: BackendToolKind::GeminiCodeExecution(GeminiCodeExecutionItem {
+            id: "native".into(),
+            model_id: model.into(),
+            parts: ["lost-sig", "A", "B"]
+                .into_iter()
+                .map(|sig| {
+                    let mut part =
+                        crate::gemini::Part::function_call(crate::gemini::FunctionCall {
+                            id: None,
+                            name: "read".into(),
+                            args: None,
+                        });
+                    part.thought_signature = Some(sig.into());
+                    part
+                })
+                .collect(),
+        }),
+    });
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("go"),
+        native,
+        assistant,
+        ConversationItem::tool_result("a", "first"),
+        ConversationItem::tool_result("b", "second"),
+    ])
+    .with_model(model);
+    let b = body(&req);
+    let calls = parts(&b, 1);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(parts(&b, 2).len(), 2);
+    for (call, (arg, sig)) in calls.iter().zip([("a", "A"), ("b", "B")]) {
+        assert_eq!(call["functionCall"]["args"]["path"], arg);
+        assert!(call["functionCall"].get("id").is_none());
+        assert_eq!(call["thoughtSignature"], sig);
+    }
+}
+
+#[test]
+fn vertex_drops_stored_skip_sentinel_on_native_and_ordinary_calls() {
+    let model = "projects/p/locations/l/publishers/google/models/gemini-3-pro-preview";
+    let mut part = crate::gemini::Part::function_call(crate::gemini::FunctionCall {
+        id: Some("a".into()),
+        name: "read".into(),
+        args: None,
+    });
+    part.thought_signature = Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR.into());
+    let native = ConversationItem::BackendToolCall(BackendToolCallItem {
+        kind: BackendToolKind::GeminiCodeExecution(GeminiCodeExecutionItem {
+            id: "native".into(),
+            model_id: model.into(),
+            parts: vec![part],
+        }),
+    });
+    for carrier in [
+        native,
+        reasoning_sibling("", "", Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR)),
+    ] {
+        let req = ConversationRequest::from_items(vec![
+            ConversationItem::user("go"),
+            carrier,
+            assistant_calls_with_model(&[("a", "read")], Some(model)),
+            ConversationItem::tool_result("a", "ok"),
+        ])
+        .with_model(model);
+        let b = body(&req);
+        assert!(!b.to_string().contains(SKIP_THOUGHT_SIGNATURE_VALIDATOR));
+        assert_eq!(parts(&b, 1)[0]["functionCall"]["id"], "a");
+    }
 }

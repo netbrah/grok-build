@@ -700,7 +700,7 @@ fn n15_local<F: std::future::Future<Output = ()>>(test: F) {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(tokio::task::LocalSet::new().run_until(test));
+        .block_on(tokio::task::LocalSet::new().run_until(Box::pin(test)));
 }
 
 /// c30: never landed, the next prompt is persisted, and the next Selected registration clears
@@ -3405,13 +3405,18 @@ fn kp_compact_retry_remote_v2_native_response_captured_during_the_compaction_app
             json!({"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","encrypted_content":"kp-v2-native-opaque-compaction"}}),
             json!({"type":"response.completed","response":{"id":"resp_kp_v2_native","usage":{"input_tokens":10,"output_tokens":5}}}),
         ];
-        fixture.server.enqueue_response(
-            "/v1/responses",
-            ScriptedResponse::sse(events.into_iter().map(|e| SseEvent::data(e.to_string())).collect()),
-        );
+        // The first summary was sampled before the captured response
+        // advanced the head. Only the retry can publish a checkpoint.
+        for _ in 0..2 {
+            fixture.server.enqueue_response(
+                "/v1/responses",
+                ScriptedResponse::sse(events.iter().map(|e| SseEvent::data(e.to_string())).collect()),
+            );
+        }
         let compacted = actor.run_compact().await;
         fixture.fifo_flush().await;
         assert!(compacted.is_ok(), "the remote v2 compaction failed: {compacted:?}");
+        assert_eq!(fixture.server.requests().iter().filter(|req| req.path == "/v1/responses").count(), 2);
         let mem = n15_memory(&fixture).await;
         assert!(
             serde_json::to_string(&mem).unwrap().contains("kp-v2-native-opaque-compaction"),

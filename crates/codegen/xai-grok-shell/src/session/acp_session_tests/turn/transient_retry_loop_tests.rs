@@ -109,6 +109,59 @@ async fn run_turn_attached(
 }
 
 #[test]
+fn review_2a_retry_keeps_new_interjection_out_of_the_pinned_request() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            server.enqueue_response("/v1/responses", overloaded_503());
+            let (actor, retries) =
+                actor_under_test(&server, SessionKind::Main, sampler_surfaces_5xx(), true).await;
+            let inject = async {
+                while retrying_events(&retries).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                actor
+                    .pending_interjections
+                    .push(xai_interjection_core::PendingInterjection {
+                        text: "interjection-during-backoff".to_owned(),
+                        attachments: Vec::new(),
+                    });
+            };
+            let run = async {
+                actor
+                    .process_conversation_turn_with_recovery(
+                        "req-review-retry",
+                        None,
+                        None,
+                        None,
+                        &mut length_salvage::LengthSalvage::new(None),
+                        &mut Default::default(),
+                    )
+                    .await
+            };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(300), async {
+                tokio::join!(run, inject)
+            })
+            .await
+            .expect("retry must finish");
+            assert!(outcome.is_ok(), "retry refused: {:?}", outcome.err());
+            let requests = server.requests();
+            assert!(requests.len() >= 2);
+            assert!(
+                !requests[1]
+                    .body
+                    .as_ref()
+                    .unwrap()
+                    .to_string()
+                    .contains("interjection-during-backoff")
+            );
+        });
+    });
+}
+
+#[test]
 fn transient_5xx_resubmits_until_success() {
     on_session_stack(|| {
         run_paused(|| async {

@@ -73,6 +73,51 @@ impl CompactionSnapshot {
         }
     }
 
+    /// Preserve the accepted tail once, keeping tool results with their calls.
+    pub fn append_window(image: &mut Vec<ConversationItem>, window: &[ConversationItem]) {
+        for item in window {
+            let ConversationItem::ToolResult(result) = item else {
+                image.push(item.clone());
+                continue;
+            };
+            let id = result.tool_call_id.as_str();
+            let call_in_image = image.iter().any(|kept| {
+                matches!(kept, ConversationItem::Assistant(assistant)
+                    if assistant.tool_calls.iter().any(|call| call.id.as_ref() == id))
+            });
+            if call_in_image && !xai_grok_sampling_types::tool_call_has_result(image, id) {
+                let at = Self::end_of_call_group(image, id);
+                image.insert(at, item.clone());
+            }
+        }
+    }
+
+    /// The index just after the group that holds `call_id`: the Assistant item with the call,
+    /// plus the tool results that follow it and answer one of its calls. A carried result goes
+    /// there, so it sits with its call instead of after a summary or reminder that follows the
+    /// group in the compacted image. `image.len()` when the image has no such Assistant item.
+    fn end_of_call_group(image: &[ConversationItem], call_id: &str) -> usize {
+        let is_call_owner = |item: &ConversationItem| {
+            matches!(item, ConversationItem::Assistant(assistant)
+                if assistant.tool_calls.iter().any(|call| call.id.as_ref() == call_id))
+        };
+        let Some(owner) = image.iter().position(is_call_owner) else {
+            return image.len();
+        };
+        let ConversationItem::Assistant(assistant) = &image[owner] else {
+            return image.len();
+        };
+        let sibling_ids: Vec<&str> = assistant.tool_calls.iter().map(|call| call.id.as_ref()).collect();
+        let mut end = owner + 1;
+        while let Some(ConversationItem::ToolResult(result)) = image.get(end) {
+            if !sibling_ids.contains(&result.tool_call_id.as_str()) {
+                break;
+            }
+            end += 1;
+        }
+        end
+    }
+
     /// Whether `conversation` still starts with exactly the snapshot's items.
     pub fn is_prefix_of(&self, conversation: &[ConversationItem]) -> bool {
         let Some(prefix) = conversation.get(..self.len) else {
@@ -95,6 +140,8 @@ pub enum CompactionInstall {
     /// Memory no longer starts with the snapshot's items, so the window cannot be told from the
     /// summarised prefix; memory is unchanged. A fresh read and summary can succeed.
     PrefixChanged,
+    /// The sampled branch or binding is no longer current. Never reissue on its replacement.
+    OwnerChanged,
     /// The storage did not acknowledge the image (or the actor is gone); memory is unchanged.
     NotAcked,
 }
@@ -153,6 +200,30 @@ pub enum ChatStateCommand {
         binding: Box<crate::RequestTransportBinding>,
         reply: oneshot::Sender<()>,
     },
+    CaptureTurnSnapshot {
+        reply: oneshot::Sender<crate::TurnSnapshot>,
+    },
+    CaptureTurnHistory {
+        reply: oneshot::Sender<(crate::TurnSnapshot, Vec<ConversationItem>)>,
+    },
+    PublishTurnBinding {
+        expected: Box<crate::TurnSnapshot>,
+        switch_gen: u64,
+        binding: Box<crate::RequestTransportBinding>,
+        system_prompt: Option<std::sync::Arc<str>>,
+        reply: oneshot::Sender<crate::SwitchInstall>,
+    },
+    BuildPinnedConversation {
+        snapshot: Box<crate::TurnSnapshot>,
+        expected: Option<crate::TurnHead>,
+        tool_candidates: crate::NativeToolCandidates,
+        memory_reminder: Option<String>,
+        persist_memory_reminder: bool,
+        trace: Option<Box<dyn TraceContext>>,
+        conv_id: String,
+        req_id: String,
+        reply: oneshot::Sender<(ConversationRequest, crate::RequestTransportBinding, crate::TurnHead)>,
+    },
     CaptureTransportBinding {
         reply: oneshot::Sender<crate::RequestTransportBinding>,
     },
@@ -188,6 +259,15 @@ pub enum ChatStateCommand {
     PushUserMessageWithRepairReason {
         item: ConversationItem,
         reason: DanglingToolCallReason,
+    },
+
+    /// Check the attempt at the append point, once for the entire response.
+    PushAttemptResponse {
+        items: Vec<ConversationItem>,
+        usage_reported: bool,
+        head: crate::TurnHead,
+        stop: tokio_util::sync::CancellationToken,
+        reply: oneshot::Sender<()>,
     },
 
     /// Record the assistant's response (text + tool calls).
@@ -285,6 +365,8 @@ pub enum ChatStateCommand {
     ReplaceConversationForCompactionAcked {
         items: Vec<ConversationItem>,
         snapshot: CompactionSnapshot,
+        /// Sampling jobs must still own this exact history, binding and stop generation.
+        expected: Option<(crate::TurnHead, tokio_util::sync::CancellationToken)>,
         reply: oneshot::Sender<CompactionInstall>,
     },
 
@@ -313,36 +395,7 @@ pub enum ChatStateCommand {
         reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
     },
 
-    /// Persist the switch-time projection (XW-PROJECT-1, apex-ayl.71): the actor
-    /// re-projects its live stored conversation for `target_model` and replaces
-    /// it through the backup-gated, disk-acked seam (in-actor so it serializes
-    /// with turn pushes). Replies with [`crate::StripOutcome`] after the disk ack:
-    /// `Applied` means backup and rewrite both landed (`stripped` = changed-item
-    /// count); `NoMatch` means the projection changed nothing.
-    ///
-    /// `target_pin` (XW-ENC-AFFINITY-1, apex-mf6): the target row's
-    /// `x-litellm-tags` pin (`None` = untagged) — feeds the switch-time gate
-    /// on the AZ->AZ row (the ciphertext is retained in the store only when
-    /// the mint tag is compatible with the target pin).
-    ///
-    /// `route` (apex-waj.35): the target row's route tuple — its API backend, its
-    /// boundary regime, and its search admission. The actor projects off
-    /// `route.boundary()` and does NOT re-derive a boundary from `target_model`: the
-    /// slug cannot answer this (SPEC-W2 §3.1 — `model_boundary_class` and
-    /// `infer_api_backend` disagree about the same Anthropic slug), and the whole point of
-    /// the tuple is that backend and boundary reach the projector from one row. The caller
-    /// builds it at the shell's switch site via `TargetRoute::new`.
-    ProjectSwitchHistory {
-        target_model: String,
-        target_pin: Option<String>,
-        route: TargetRoute,
-        reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
-    },
-
-    /// Rewrite the stored history from the in-memory conversation and reply after
-    /// the disk ack (h1 B1, apex ruling 15 addendum 13). The shell sends this only
-    /// after a `ProjectSwitchHistory` came back `WriteFailed`: memory is already
-    /// projected, so a retried projection is `NoMatch` and writes nothing.
+    /// Rewrite the stored history from memory and wait for the disk ack.
     /// `Applied { stripped: 0 }` once the write lands, `WriteFailed { stripped: 0 }`
     /// otherwise.
     RewriteHistoryAcked {
@@ -378,6 +431,8 @@ pub enum ChatStateCommand {
 
     /// Restore from a snapshot.
     RestoreSnapshot(Box<ChatStateSnapshot>),
+    /// Rewind a cancelled turn without replacing the installed transport.
+    RestoreRewoundHistory(Box<ChatStateSnapshot>),
 
     /// Start capturing turn messages. Clears any previous buffer.
     BeginTurnCapture,
@@ -470,6 +525,7 @@ pub enum ChatStateCommand {
 
     /// Soft-trim / hard-clear old tool results the same way a turn request does.
     ApplyTurnRequestPruning {
+        window: Option<std::num::NonZeroU64>,
         items: Vec<ConversationItem>,
         reply: oneshot::Sender<Vec<ConversationItem>>,
     },
@@ -792,6 +848,7 @@ mod tests {
 
         let (tx, _rx) = oneshot::channel();
         let _ = ChatStateCommand::ApplyTurnRequestPruning {
+            window: None,
             items: vec![],
             reply: tx,
         };

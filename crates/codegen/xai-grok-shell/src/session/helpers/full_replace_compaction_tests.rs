@@ -5,6 +5,10 @@ use crate::session::helpers::prepared_compaction_history::build_compaction_chat_
 fn compact_failure_maps_onto_engine_error_classes() {
     let err = |msg: &str| acp::Error::internal_error().data(msg.to_string());
 
+    let refused = compact_failure_to_sample_error(CompactFailure::Refusal);
+    assert!(matches!(refused, CompactionSampleError::Build(_)));
+    assert!(refused.is_deterministic());
+
     // Overflow → ContextOverflow with the message preserved, so the flag
     // doesn't depend on message text.
     let mapped = compact_failure_to_sample_error(CompactFailure::Overflow(err(
