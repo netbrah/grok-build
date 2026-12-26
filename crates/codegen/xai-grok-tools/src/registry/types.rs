@@ -523,6 +523,9 @@ pub struct ValidatedToolCall {
     arguments: serde_json::Value,
     requires_prompt: bool,
     declared_access: Option<xai_grok_permission_rules::types::AccessKind>,
+    patch: Option<Arc<codex::apply_patch::ParsedPatch>>,
+    patch_plan: Option<Arc<codex::apply_patch::PatchPlan>>,
+    patch_policy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl ValidatedToolCall {
@@ -534,7 +537,42 @@ impl ValidatedToolCall {
         self.declared_access.clone()
     }
 
+    pub fn patch(&self) -> Option<&codex::apply_patch::ParsedPatch> {
+        self.patch.as_deref()
+    }
+
+    pub fn patch_plan(&self) -> Option<&codex::apply_patch::PatchPlan> {
+        self.patch_plan.as_deref()
+    }
+
+    pub async fn prepare_patch(
+        &mut self,
+        resources: &SharedResources,
+        cwd: &std::path::Path,
+        memory_read_only: bool,
+        policy: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Option<Arc<codex::apply_patch::PatchPlan>>, xai_tool_runtime::ToolError> {
+        let Some(parsed) = &self.patch else {
+            return Ok(None);
+        };
+        let plan = codex::apply_patch::PatchPlan::prepare(
+            resources,
+            cwd,
+            parsed.clone(),
+            memory_read_only,
+        )
+        .await
+        .map_err(xai_tool_runtime::ToolError::invalid_arguments)?;
+        let plan = Arc::new(plan);
+        self.patch_plan = Some(plan.clone());
+        self.patch_policy = Some(Arc::new(policy));
+        Ok(Some(plan))
+    }
+
     pub fn approve(self, user_prompted: bool) -> Result<ToolApproval, xai_tool_runtime::ToolError> {
+        if self.patch.is_some() && self.patch_plan.is_none() {
+            return Err(stale_approval());
+        }
         if self.requires_prompt && !user_prompted {
             return Err(prompt_required());
         }
@@ -544,6 +582,12 @@ impl ValidatedToolCall {
 
 #[derive(Clone)]
 pub struct ToolApproval(Arc<ValidatedToolCall>);
+
+impl ToolApproval {
+    pub fn patch_plan(&self) -> Option<&codex::apply_patch::PatchPlan> {
+        self.0.patch_plan()
+    }
+}
 
 impl std::fmt::Debug for ToolApproval {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -666,6 +710,15 @@ impl ToolInventory {
             entry.metadata.kind(),
             &input,
         );
+        let patch = if let ToolInput::ApplyPatch(input) = &input {
+            Some(Arc::new(
+                codex::apply_patch::parse_patch(&input.patch).map_err(|error| {
+                    xai_tool_runtime::ToolError::invalid_arguments(error.to_string())
+                })?,
+            ))
+        } else {
+            None
+        };
         Ok(ValidatedToolCall {
             inventory: self.clone(),
             name: name.to_owned(),
@@ -674,6 +727,9 @@ impl ToolInventory {
                 || matches!(input, ToolInput::MCPTool(_) | ToolInput::UseTool(_))
                 || (matches!(input, ToolInput::Dynamic(_)) && declared_access.is_none()),
             declared_access,
+            patch,
+            patch_plan: None,
+            patch_policy: None,
         })
     }
 
@@ -2221,8 +2277,21 @@ impl FinalizedToolset {
         } else {
             None
         };
-        if entry.contract.requires_prompt() && approval.is_none() {
+        if approval.is_none()
+            && (entry.contract.requires_prompt()
+                || (entry.metadata.tool_namespace() == ToolNamespace::Codex
+                    && entry.metadata.kind() == ToolKind::Edit
+                    && ctx.get::<WorkspaceDispatch>().is_some()))
+        {
             return Err(prompt_required());
+        }
+        if let Some(approved) = &approval {
+            if let Some(plan) = &approved.0.patch_plan {
+                ctx.extensions.insert_arc(plan.clone());
+            }
+            if let Some(policy) = &approved.0.patch_policy {
+                ctx.insert(codex::apply_patch::tool::PatchPolicy(policy.clone()));
+            }
         }
         ctx.extensions.insert(self.resources.clone());
         ctx.extensions.insert_arc(Arc::clone(&self.renderer));

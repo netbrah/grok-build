@@ -53,6 +53,8 @@ fn resolved_model(switch: crate::session::SessionModelSwitch) -> SwitchIntent {
 /// across the boundary. A superseded callback can never reopen a reservation.
 #[derive(Default)]
 pub(crate) struct SwitchCoordinator {
+    #[cfg(test)]
+    pub(super) mock_session_server: Option<String>,
     highest: std::cell::Cell<u64>,
     active: std::cell::Cell<u64>,
     pending: std::cell::Cell<bool>,
@@ -108,6 +110,7 @@ struct PreparedSwitch {
         crate::agent::remote_config::task_model_policy::TaskModelPresentation,
     )>,
     inventory: Arc<xai_grok_tools::contract::ToolInventory>,
+    edit_only: bool,
     effort: bool,
     override_model: bool,
 }
@@ -115,6 +118,25 @@ struct PreparedSwitch {
 pub(super) struct SwitchCompletion {
     generation: u64,
     result: Result<PreparedSwitch, acp::Error>,
+}
+
+/// Exactly one stock edit tool must be callable on each side of the swap.
+fn live_edit_slot(inventory: &xai_grok_tools::contract::ToolInventory) -> Option<&'static str> {
+    use xai_grok_tools::types::tool::{ToolKind, ToolNamespace};
+    let mut live = None;
+    for (name, namespace) in [
+        ("apply_patch", ToolNamespace::Codex),
+        ("search_replace", ToolNamespace::GrokBuild),
+        ("hashline_edit", ToolNamespace::GrokBuildHashline),
+    ] {
+        if let Some(identity) = inventory.tool_identity(name) {
+            if live.is_some() || identity != (ToolKind::Edit, namespace) {
+                return None;
+            }
+            live = Some(name);
+        }
+    }
+    live
 }
 
 impl SessionActor {
@@ -197,6 +219,19 @@ impl SessionActor {
         });
     }
 
+    fn edit_switch_restricted(&self) -> bool {
+        self.startup_hints.preserve_inherited_system
+            || self
+                .startup_hints
+                .permission_ceiling
+                .is_some_and(|p| !p.allow_mutations)
+            || self
+                .rebuild_spec
+                .permission_ceiling
+                .is_some_and(|p| !p.allow_mutations)
+            || self.plan_mode.lock().is_active()
+    }
+
     async fn prepare_switch(&self, intent: SwitchIntent) -> Result<PreparedSwitch, acp::Error> {
         let source = self
             .chat_state_handle
@@ -211,6 +246,7 @@ impl SessionActor {
             prompt: None,
             rendered: None,
             rebuilt: None,
+            edit_only: false,
             effort: false,
             override_model: false,
         };
@@ -275,6 +311,36 @@ impl SessionActor {
                         alpha_test_key: existing.alpha_test_key.clone(),
                         client_version: sampler.client_version.clone(),
                     },
+                };
+                let definition = if let Some(profile) = switch.file_edit_profile {
+                    let mut live = self.agent.borrow().definition().clone();
+                    if definition.is_some() {
+                        return Err(
+                            acp::Error::invalid_params().data("incompatible file edit profile")
+                        );
+                    }
+                    if live
+                        .select_file_edit_profile(profile)
+                        .map_err(|reason| acp::Error::invalid_params().data(reason))?
+                    {
+                        if !live.supports_file_edit_switch()
+                            || !switch.apply_prompt_override
+                            || self.edit_switch_restricted()
+                            || live_edit_slot(&candidate.inventory).is_none_or(|name| {
+                                (name == "apply_patch") == profile.uses_apply_patch()
+                            })
+                        {
+                            return Err(
+                                acp::Error::invalid_params().data("file edit switch is restricted")
+                            );
+                        }
+                        candidate.edit_only = true;
+                        Some(live)
+                    } else {
+                        None
+                    }
+                } else {
+                    definition
                 };
                 if let Some(definition) = definition {
                     rebuild = Some((definition, switch.system_prompt_label.clone()));
@@ -379,6 +445,20 @@ impl SessionActor {
                 .await
                 .map_err(|_| acp::Error::internal_error().data("model agent rebuild failed"))?;
             self.prepare_rebuilt_bridge(&agent).await;
+            if candidate.edit_only {
+                let profile = candidate
+                    .model
+                    .as_ref()
+                    .and_then(|(switch, _)| switch.file_edit_profile)
+                    .ok_or_else(unavailable)?;
+                if live_edit_slot(&agent.tool_bridge().inventory())
+                    .is_none_or(|name| (name == "apply_patch") != profile.uses_apply_patch())
+                {
+                    return Err(
+                        acp::Error::invalid_params().data("target file edit tool is unavailable")
+                    );
+                }
+            }
             candidate.prompt = Some(agent.system_prompt().to_owned());
             candidate.rebuilt = Some((agent, presentation));
         }
@@ -453,23 +533,8 @@ impl SessionActor {
     async fn publish_switch(&self, generation: u64, mut candidate: PreparedSwitch) -> SwitchResult {
         let source = &candidate.source;
         let target = &candidate.binding.config;
-        let old_family = self
-            .models_manager
-            .model_family(&source.binding.config.model);
-        let new_family = self.models_manager.model_family(&target.model);
-        let family_changed = candidate
-            .model
-            .as_ref()
-            .is_some_and(|(m, _)| m.is_family_switch)
-            || matches!((old_family, new_family), (Some(a), Some(b)) if a != b);
-        if family_changed
-            && family_switch_compact_required(target.api_backend.clone())
-            && self.history_has_model_minted_items().await
-        {
-            return Err(acp::Error::invalid_params()
-                .data("model switch requires lossy compaction; start a new session"));
-        }
         if candidate.rebuilt.is_some()
+            && !candidate.edit_only
             && candidate.model.is_some()
             && self
                 .signals_handle()
@@ -508,6 +573,7 @@ impl SessionActor {
         if latest.head.branch != source.head.branch
             || latest.head.switch_gen != self.switches.active.get()
             || !same_row
+            || (candidate.edit_only && self.edit_switch_restricted())
             || (latest.head.install_generation != source.head.install_generation
                 && !same_row_patch
                 && !same_route_patch)
@@ -810,34 +876,6 @@ impl SessionActor {
         }
     }
 
-    /// Whether the conversation has anything a family switch must compact away.
-    async fn history_has_model_minted_items(&self) -> bool {
-        self.chat_state_handle
-            .get_conversation()
-            .await
-            .iter()
-            .any(|item| {
-                matches!(
-                    item,
-                    xai_grok_sampling_types::ConversationItem::Assistant(_)
-                        | xai_grok_sampling_types::ConversationItem::Reasoning(_)
-                        | xai_grok_sampling_types::ConversationItem::BackendToolCall(_)
-                        // A discovery row is NOT model-minted state in this predicate's
-                        // sense (the client authors the `tool_search_output` in the
-                        // client-executed quadrant, and the cut's F-12 adjudication says so
-                        // — the two readings must not diverge, cut review WAJ21R2-07). It is
-                        // named here because it never travels alone: a history carrying a
-                        // pair always carries the Assistant turn that called the search, so
-                        // this arm cannot change a real decision either way. What it does
-                        // buy is visibility — left out, it would ride a `matches!` that E0004
-                        // cannot see, and the next reader would have to re-derive the answer.
-                        // Declared UN-PINNED: the predicate is an async read off the chat-state
-                        // handle inside a live session, so pinning the family-switch decision
-                        // for a discovery-only history needs a session fixture, not a unit test.
-                        | xai_grok_sampling_types::ConversationItem::Discovery { .. }
-                )
-            })
-    }
     /// Abort and join an in-flight prefire pass-1 and drop its NOTE1 cache.
     pub(super) async fn abort_and_clear_prefire(&self) {
         if let Some(handle) = self.compaction.prefire.take_handle() {
@@ -847,27 +885,6 @@ impl SessionActor {
         }
         self.compaction.prefire.clear();
     }
-}
-
-/// XW-XREPLAY-1 (apex-ayl.123): the family-switch compact must clear away
-/// foreign model-minted state ONLY when the TARGET wire cannot portably
-/// carry foreign reasoning items.
-/// - `Messages` (/v1/messages, Vertex rows): signed thinking blocks — reasoning
-///   text must be stripped for the summarizer (compaction.rs:1412-1415) and the
-///   /messages build has no portable foreign-reasoning site; the monorepo
-///   compact stands (pre-cut behavior preserved — GUARD-1 pin).
-/// - `ChatCompletions`: fail-closed — monorepo behavior stands (no portability
-///   evidence on that wire for foreign reasoning).
-/// - `Responses` (/v1/responses): foreign reasoning IS portable — the .71
-///   switch-time projection (T1 xw_ re-key + encrypted_content strip +
-///   summary/content kept, projection.rs:165-215) + the send-time strict/lenient
-///   projectors (strict: content+id stripped, summary rides — REPLAY-1
-///   wire-proven, provider.rs:419-434; lenient: verbatim — M1 wire-proven) +
-///   the mf6 affinity gate (ciphertext) + the 78a236f reactive net (400
-///   fallback) own the whole seam. The preemptive compact would replace the
-///   history BEFORE the projection runs and destroy the .62 R-1 replay — skip.
-fn family_switch_compact_required(api_backend: xai_grok_sampling_types::ApiBackend) -> bool {
-    !matches!(api_backend, xai_grok_sampling_types::ApiBackend::Responses)
 }
 
 /// The route tuple a switch hands the projector (apex-waj.35, bead `apex-waj.35`; SPEC-W2 §3.1):
@@ -921,6 +938,220 @@ mod tests {
     };
     use xai_grok_sampling_types::{ReasoningEffort, ReasoningEffortOption};
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn file_edit_profile_grok_codex_grok_round_trip() {
+        tokio::task::LocalSet::new()
+            .run_until(file_edit_round_trip(false))
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn file_edit_profile_codex_grok_codex_round_trip() {
+        tokio::task::LocalSet::new()
+            .run_until(file_edit_round_trip(true))
+            .await;
+    }
+
+    async fn file_edit_round_trip(start_codex: bool) {
+        use xai_grok_sampling_types::{
+            ApiBackend, FileEditToolProfile, HistoryProjector, PrefixPurpose, ReplayWire, ToolCall,
+        };
+        let (actor, _updates) = super::super::support::build_actor().await;
+        let definition = if start_codex {
+            xai_grok_agent::AgentDefinition::codex()
+        } else {
+            xai_grok_agent::AgentDefinition::default_grok_build()
+        };
+        let identity = definition.name.clone();
+        actor
+            .handle_rebuild_agent_for_definition(definition, "Original".into())
+            .await
+            .unwrap();
+        let surface = |codex| {
+            if codex {
+                "apply_patch"
+            } else {
+                "search_replace"
+            }
+        };
+        let row = |codex| {
+            if codex {
+                row_config("patch-row", ApiBackend::Responses)
+            } else {
+                row_config("stock-row", ApiBackend::Messages)
+            }
+        };
+        for (id, family) in [
+            ("patch-row", xai_grok_sampling_types::ModelFamily::Codex),
+            ("stock-row", xai_grok_sampling_types::ModelFamily::Anthropic),
+        ] {
+            let mut entry = entry_with_search_flag(id, false);
+            entry.info.model_family = Some(family);
+            actor.models_manager.insert_test_entry(id, entry);
+        }
+        actor
+            .handle_set_session_model(test_model_switch(row(start_codex)))
+            .await
+            .unwrap();
+        actor.signals_handle().increment_turn();
+        assert!(actor.signals_handle().snapshot().await.unwrap().turn_count > 0);
+        let arguments = |codex| {
+            if codex {
+                serde_json::json!({"patch":"*** Begin Patch\n*** Add File: a\n+text\n*** End Patch"})
+            } else {
+                serde_json::json!({"file_path":"a","old_string":"text","new_string":"done"})
+            }
+        };
+        let edit_call = |codex| {
+            ConversationItem::assistant_tool_calls(vec![ToolCall {
+                id: "reused".into(),
+                namespace: None,
+                name: surface(codex).into(),
+                arguments: arguments(codex).to_string().into(),
+            }])
+        };
+        let original = actor.turn_inventory();
+        let names = |inventory: &xai_grok_tools::contract::ToolInventory| {
+            inventory
+                .tool_definitions()
+                .map(|t| t.function.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut history = vec![
+            ConversationItem::system("original"),
+            ConversationItem::user("first"),
+            edit_call(!start_codex),
+            ConversationItem::tool_result("reused", "foreign result"),
+            ConversationItem::user("second"),
+            edit_call(start_codex),
+            ConversationItem::tool_result("reused", "local result"),
+            ConversationItem::user("third"),
+            edit_call(start_codex),
+        ];
+        actor
+            .chat_state_handle
+            .replace_conversation(history.clone());
+        let pin = actor.pin_turn().await.unwrap();
+        let intent = |codex| {
+            let sampler = row(codex);
+            let target = if codex { "codex" } else { "grok-build" };
+            let profile = FileEditToolProfile::for_model(target, sampler.effective_patch_mode());
+            let mut switch = test_model_switch(sampler);
+            switch.file_edit_profile = Some(profile);
+            switch.apply_prompt_override = true;
+            resolved_model(switch)
+        };
+        actor.switch_direct(intent(!start_codex)).await.unwrap();
+        assert_eq!(actor.current_model_id().await, row(start_codex).model);
+        assert!(Arc::ptr_eq(&original, &actor.turn_inventory()));
+        assert!(
+            original
+                .validate_call(surface(start_codex), &arguments(start_codex))
+                .is_ok()
+        );
+        assert!(original.tool_identity(surface(!start_codex)).is_none());
+        // The original turn still owns the pending edit and closes it once.
+        let interrupted = ConversationItem::tool_result_error("reused", "interrupted");
+        actor
+            .chat_state_handle
+            .push_tool_result(interrupted.clone());
+        history.push(interrupted);
+        let canonical = serde_json::to_vec(&history).unwrap();
+        pin.finish().await;
+        actor
+            .chat_state_handle
+            .push_tool_result(ConversationItem::tool_result(
+                "reused",
+                "late response to interrupted edit",
+            ));
+        for codex in [!start_codex, start_codex] {
+            if codex == start_codex {
+                actor.switch_direct(intent(codex)).await.unwrap();
+            }
+            assert_eq!(actor.current_model_id().await, row(codex).model);
+            assert_eq!(actor.agent.borrow().definition().name, identity);
+            let inventory = actor.turn_inventory();
+            assert!(
+                inventory
+                    .validate_call(surface(codex), &arguments(codex))
+                    .is_ok()
+            );
+            assert!(inventory.tool_identity(surface(!codex)).is_none());
+            if codex {
+                assert!(inventory.tool_identity("write").is_none());
+            }
+            if codex == start_codex {
+                assert_eq!(names(&inventory), names(&original));
+            }
+            let stored = actor.chat_state_handle.get_conversation().await;
+            assert_eq!(serde_json::to_vec(&stored).unwrap(), canonical);
+            assert_eq!(
+                actor
+                    .compaction
+                    .count
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            let defs = inventory.tool_definitions().cloned().collect::<Vec<_>>();
+            let tools = actor.turn_base_tool_specs(&defs);
+            let request = super::super::support::turn_request_over(&actor, tools).await;
+            let config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            let request = HistoryProjector::compile_prefix(&config, request, PrefixPurpose::Main);
+            let request = HistoryProjector::compile_prefix(&config, request, PrefixPurpose::Main);
+            let Some(ConversationItem::System(head)) = request.items.first() else {
+                panic!("missing system head")
+            };
+            assert_eq!(
+                head.content
+                    .matches("File editing tools have changed.")
+                    .count(),
+                usize::from(codex != start_codex)
+            );
+            let wire = if codex {
+                ReplayWire::Responses
+            } else {
+                ReplayWire::Messages
+            };
+            let projected = HistoryProjector::wire_history(&request.items, wire, !codex);
+            let calls: Vec<_> = projected
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    ConversationItem::Assistant(a) => a.tool_calls.first(),
+                    _ => None,
+                })
+                .collect();
+            let results: Vec<_> = projected
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    ConversationItem::ToolResult(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                [
+                    surface(!start_codex),
+                    surface(start_codex),
+                    surface(start_codex)
+                ]
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .map(|c| &c.id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                3
+            );
+            assert_eq!(results.len(), 3);
+            for (call, result) in calls.into_iter().zip(results) {
+                assert_eq!(call.id.as_ref(), result.tool_call_id);
+            }
+        }
+    }
+
     fn row_intent(name: &str, label: &str, limit: u8) -> SwitchIntent {
         let mut sampler = row_config(name, xai_grok_sampling_types::ApiBackend::Responses);
         sampler.base_url = format!("https://{name}.example/v1");
@@ -930,6 +1161,274 @@ mod tests {
         switch.system_prompt_label = label.to_owned();
         switch.auto_compact_threshold_percent = limit;
         resolved_model(switch)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn file_edit_profile_model_switch_handler_round_trips_both_roles() {
+        use crate::agent::handlers::model_switch::{
+            ConfigNotice, SwitchContextWindow, SwitchEffort, apply,
+        };
+        use crate::agent::mvp_agent::{build_minimal_agent_for_tests, make_live_session_handle};
+        use xai_grok_sampling_types::{ApiBackend, ModelFamily};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for start_codex in [false, true] {
+                    let agent = build_minimal_agent_for_tests();
+                    let (actor, _updates) = super::super::support::build_actor().await;
+                    let row = |codex| if codex { "patch-row" } else { "stock-row" };
+                    for (id, role, family, backend) in [
+                        (
+                            "patch-row",
+                            "codex",
+                            ModelFamily::Codex,
+                            ApiBackend::Responses,
+                        ),
+                        (
+                            "stock-row",
+                            "grok-build",
+                            ModelFamily::Anthropic,
+                            ApiBackend::Messages,
+                        ),
+                    ] {
+                        let mut entry = entry_with_search_flag(id, false);
+                        entry.info.model_family = Some(family);
+                        entry.info.agent_type = role.to_owned();
+                        entry.info.api_backend = backend;
+                        entry.api_key = Some("switch-test-key".to_owned());
+                        actor.models_manager.insert_test_entry(id, entry.clone());
+                        agent.models_manager.insert_test_entry(id, entry);
+                    }
+                    let definition = if start_codex {
+                        xai_grok_agent::AgentDefinition::codex()
+                    } else {
+                        xai_grok_agent::AgentDefinition::default_grok_build()
+                    };
+                    let role = definition.name.clone();
+                    actor
+                        .handle_rebuild_agent_for_definition(definition, "Original".into())
+                        .await
+                        .unwrap();
+                    let original = row(start_codex);
+                    actor
+                        .handle_set_session_model(test_model_switch(row_config(
+                            original,
+                            if start_codex {
+                                ApiBackend::Responses
+                            } else {
+                                ApiBackend::Messages
+                            },
+                        )))
+                        .await
+                        .unwrap();
+                    actor.signals_handle().increment_turn();
+                    let sid = acp::SessionId::new("profile-round-trip");
+                    let (mut handle, _tx, mut commands) = make_live_session_handle(&sid, None);
+                    handle.model_id = acp::ModelId::new(original);
+                    handle.agent_name = role.clone();
+                    handle.chat_state_handle = actor.chat_state_handle.clone();
+                    handle.signals_handle = actor.signals_handle().clone();
+                    agent.insert_resident(&sid, handle);
+                    for codex in [!start_codex, start_codex] {
+                        let response = apply(
+                            &agent,
+                            acp::SetSessionModelRequest::new(
+                                sid.clone(),
+                                acp::ModelId::new(row(codex)),
+                            ),
+                            SwitchEffort::Preserve,
+                            SwitchContextWindow::Preserve,
+                            ConfigNotice::Skip,
+                        );
+                        let publish = async {
+                            let Some(crate::session::SessionCommand::SetSessionModel {
+                                active_agent,
+                                switch,
+                                responds_to,
+                            }) = commands.recv().await
+                            else {
+                                panic!("expected model switch")
+                            };
+                            let (completed, mut rx) = mpsc::unbounded_channel();
+                            actor.begin_switch(
+                                SwitchIntent::Model(switch),
+                                Some(responds_to),
+                                &completed,
+                            );
+                            let _ = active_agent.send(actor.active_agent_type.lock().clone());
+                            actor.complete_switch(rx.recv().await.unwrap()).await
+                        };
+                        let (response, published) = tokio::join!(response, publish);
+                        response.unwrap();
+                        assert_eq!(published.unwrap().0.as_ref(), row(codex));
+                        let resident = agent.resident_handle(&sid).unwrap();
+                        assert_eq!(resident.model_id.0.as_ref(), row(codex));
+                        assert_eq!(resident.agent_name, role);
+                        assert_eq!(
+                            resident.last_applied_switch_gen,
+                            actor.switches.active.get()
+                        );
+                        assert_eq!(
+                            live_edit_slot(&actor.turn_inventory()),
+                            Some(if codex {
+                                "apply_patch"
+                            } else {
+                                "search_replace"
+                            })
+                        );
+                    }
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_2b_file_edit_profile_shadow_keeps_its_tools_on_same_family_switch() {
+        use xai_grok_agent::AgentDefinition;
+        use xai_grok_sampling_types::{ApiBackend, FileEditToolProfile};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _updates) = super::super::support::build_actor().await;
+                let mut shadow = AgentDefinition::builtin_defaults("grok-build", "shadow");
+                shadow.session_tools_allowlist = Some(vec!["read_file".into()]);
+                actor
+                    .handle_rebuild_agent_for_definition(shadow, "Original".into())
+                    .await
+                    .unwrap();
+                let inventory = actor.turn_inventory();
+                assert!(live_edit_slot(&inventory).is_none());
+                actor.plan_mode.lock().arm_active();
+                let mut same = test_model_switch(row_config("stock-next", ApiBackend::Messages));
+                same.file_edit_profile = Some(FileEditToolProfile::StockEdit);
+                same.apply_prompt_override = true;
+                actor.handle_set_session_model(same).await.unwrap();
+                assert_eq!(actor.current_model_id().await, "stock-next");
+                let mut cross = test_model_switch(row_config("patch-next", ApiBackend::Responses));
+                cross.file_edit_profile = Some(FileEditToolProfile::ApplyPatchJson);
+                cross.apply_prompt_override = true;
+                assert!(actor.handle_set_session_model(cross).await.is_err());
+                assert_eq!(actor.current_model_id().await, "stock-next");
+                assert!(Arc::ptr_eq(&inventory, &actor.turn_inventory()));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_2b_file_edit_profile_return_checks_the_swapped_slot_in_plan_mode() {
+        use xai_grok_sampling_types::{ApiBackend, FileEditToolProfile};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _updates) = super::super::support::build_actor().await;
+                actor
+                    .handle_rebuild_agent_for_definition(
+                        xai_grok_agent::AgentDefinition::default_grok_build(),
+                        "Original".into(),
+                    )
+                    .await
+                    .unwrap();
+                let patch = |name| {
+                    let mut target = test_model_switch(row_config(name, ApiBackend::Responses));
+                    target.apply_prompt_override = true;
+                    target.file_edit_profile = Some(FileEditToolProfile::ApplyPatchJson);
+                    target
+                };
+                actor
+                    .handle_set_session_model(patch("patch-first"))
+                    .await
+                    .unwrap();
+                let inventory = actor.turn_inventory();
+                assert_eq!(live_edit_slot(&inventory), Some("apply_patch"));
+                actor.plan_mode.lock().arm_active();
+                actor
+                    .handle_set_session_model(patch("patch-next"))
+                    .await
+                    .unwrap();
+                let mut stock = test_model_switch(row_config("stock-return", ApiBackend::Messages));
+                stock.apply_prompt_override = true;
+                stock.file_edit_profile = Some(FileEditToolProfile::StockEdit);
+                assert!(actor.handle_set_session_model(stock).await.is_err());
+                assert_eq!(actor.current_model_id().await, "patch-next");
+                assert!(Arc::ptr_eq(&inventory, &actor.turn_inventory()));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn file_edit_profile_plan_mode_entered_during_pending_edit_blocks_publication() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _updates) = super::super::support::build_actor().await;
+                actor
+                    .handle_rebuild_agent_for_definition(
+                        xai_grok_agent::AgentDefinition::default_grok_build(),
+                        "Original".into(),
+                    )
+                    .await
+                    .unwrap();
+                let inventory = actor.turn_inventory();
+                let pin = actor.pin_turn().await.unwrap();
+                let head = pin.context.snapshot.head;
+                let mut target = test_model_switch(row_config(
+                    "patch-row",
+                    xai_grok_sampling_types::ApiBackend::Responses,
+                ));
+                target.apply_prompt_override = true;
+                target.file_edit_profile =
+                    Some(xai_grok_sampling_types::FileEditToolProfile::ApplyPatchJson);
+                actor.handle_set_session_model(target).await.unwrap();
+                assert!(actor.switches.pending());
+                actor.plan_mode.lock().arm_active();
+                pin.finish().await;
+                let current = actor
+                    .chat_state_handle
+                    .capture_turn_snapshot()
+                    .await
+                    .unwrap();
+                assert_eq!(current.head, head);
+                assert!(Arc::ptr_eq(&inventory, &actor.turn_inventory()));
+                assert!(!actor.switches.pending());
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn file_edit_profile_failed_target_keeps_the_entire_original_binding() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, _updates) = super::super::support::build_actor().await;
+                let mut definition = xai_grok_agent::AgentDefinition::default_grok_build();
+                definition.session_tools_denylist = Some(vec!["apply_patch".into()]);
+                actor
+                    .handle_rebuild_agent_for_definition(definition, "Original".into())
+                    .await
+                    .unwrap();
+                actor.signals_handle().increment_turn();
+                let original = actor
+                    .chat_state_handle
+                    .capture_turn_snapshot()
+                    .await
+                    .unwrap();
+                let inventory = actor.turn_inventory();
+                assert_eq!(live_edit_slot(&inventory), Some("search_replace"));
+                let mut target = test_model_switch(row_config(
+                    "forbidden-row",
+                    xai_grok_sampling_types::ApiBackend::Responses,
+                ));
+                target.file_edit_profile =
+                    Some(xai_grok_sampling_types::FileEditToolProfile::ApplyPatchJson);
+                target.apply_prompt_override = true;
+                assert!(actor.handle_set_session_model(target).await.is_err());
+                let current = actor
+                    .chat_state_handle
+                    .capture_turn_snapshot()
+                    .await
+                    .unwrap();
+                assert_eq!(current.head, original.head);
+                assert_eq!(current.binding.config.model, original.binding.config.model);
+                assert_eq!(current.system_prompt, original.system_prompt);
+                assert!(Arc::ptr_eq(&inventory, &actor.turn_inventory()));
+                assert!(!actor.switches.pending());
+            })
+            .await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1435,30 +1934,6 @@ mod tests {
                 }
             })
             .await;
-    }
-
-    /// XW-XREPLAY-1 (apex-ayl.123): the family-switch compact gate requires
-    /// the compact only when the TARGET wire cannot portably carry foreign
-    /// reasoning — skipped on /v1/responses (the .71 switch-time projection
-    /// plus the send-time strict/lenient projectors own that seam), kept on
-    /// /v1/messages (signed-thinking invariant, compaction.rs:1412-1415) and
-    /// /v1/chat/completions (fail-closed: no portability evidence on that
-    /// wire for foreign reasoning).
-    #[test]
-    fn family_switch_compact_required_by_backend() {
-        use xai_grok_sampling_types::ApiBackend;
-        assert!(
-            !family_switch_compact_required(ApiBackend::Responses),
-            "Responses targets are skipped — the .71 projection owns the seam"
-        );
-        assert!(
-            family_switch_compact_required(ApiBackend::Messages),
-            "Messages targets keep the compact (signed-thinking invariant)"
-        );
-        assert!(
-            family_switch_compact_required(ApiBackend::ChatCompletions),
-            "ChatCompletions targets keep the compact (fail-closed)"
-        );
     }
 
     /// One declared tool, as the switch site hands it to [`target_route_from_row`] — the session's

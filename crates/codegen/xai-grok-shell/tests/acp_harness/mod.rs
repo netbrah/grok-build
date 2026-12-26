@@ -631,6 +631,33 @@ fn shared_live_grok_home() -> &'static std::path::Path {
         .path()
 }
 
+#[allow(dead_code)]
+pub fn load_headless_config() -> AgentConfig {
+    // The production headless startup path (pager headless.rs): effective
+    // config layers from $GROK_HOME (the temp dir written above), parsed
+    // into an AgentConfig with runtime fields resolved.
+    let raw_config = xai_grok_shell::config::load_effective_config()
+        .expect("load effective config from tempdir GROK_HOME");
+    let mut agent_config =
+        AgentConfig::new_from_toml_cfg(&raw_config).expect("parse effective config");
+    agent_config.resolve_runtime_fields(
+        &xai_grok_shell::agent::config::RuntimeResolutionContext {
+            raw_config: &raw_config,
+            remote_settings: None,
+            is_headless: true,
+            cli_subagents: None,
+            cli_web_search_model: None,
+            cli_session_summary_model: None,
+            memory_enabled_override: None,
+            disable_web_search: false,
+            todo_gate: false,
+            laziness_debug_log: None,
+            storage_mode: None,
+        },
+    );
+    agent_config
+}
+
 /// Live-proxy sibling of [`run_agent_test_with_models`]: spawns NO mock server.
 /// `GROK_HOME` is the process-shared temp dir (see [`shared_live_grok_home`]) carrying the P1 `[endpoints]` block (mirrored from the live
 /// `~/.grok`; the key is referenced by name only — the credential is env-only) plus the
@@ -699,28 +726,7 @@ where
         .expect("agent runtime");
     let local = tokio::task::LocalSet::new();
     agent_rt.block_on(local.run_until(async {
-        // The production headless startup path (pager headless.rs): effective
-        // config layers from $GROK_HOME (the temp dir written above), parsed
-        // into an AgentConfig with runtime fields resolved.
-        let raw_config = xai_grok_shell::config::load_effective_config()
-            .expect("load effective config from tempdir GROK_HOME");
-        let mut agent_config =
-            AgentConfig::new_from_toml_cfg(&raw_config).expect("parse effective config");
-        agent_config.resolve_runtime_fields(
-            &xai_grok_shell::agent::config::RuntimeResolutionContext {
-                raw_config: &raw_config,
-                remote_settings: None,
-                is_headless: true,
-                cli_subagents: None,
-                cli_web_search_model: None,
-                cli_session_summary_model: None,
-                memory_enabled_override: None,
-                disable_web_search: false,
-                todo_gate: false,
-                laziness_debug_log: None,
-                storage_mode: None,
-            },
-        );
+        let agent_config = load_headless_config();
         body(workdir.path().to_path_buf(), agent_config).await
     }));
     // The shared home (and the agent's `unified_log` under it) lives in the process

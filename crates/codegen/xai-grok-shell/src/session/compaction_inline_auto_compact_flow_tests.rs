@@ -917,16 +917,7 @@ fn assistant_with_model(content: &str, model: &str) -> ConversationItem {
     }
     item
 }
-/// XW-XREPLAY-1 (apex-ayl.123), cf D1/FIX-PASS 2 — inversion of the pre-cut
-/// `family_switch_compacts_lossy_with_new_model` (whose name asserted the
-/// preemptive compact fires on this exact Responses-target setup and would
-/// now lie). A family switch to a /v1/responses target must NOT compact:
-/// foreign reasoning is portable on that wire (the .71 switch-time projection
-/// plus the send-time strict/lenient projectors own the seam), and a
-/// preemptive compact would replace the history before the projection runs
-/// and destroy the .62 R-1 replay. GUARD-1 (below) pins the retained compact
-/// on Messages targets; the .86 unified-item pin moves with the removed
-/// compact (its byte-exact home is the .86 lane's sampler tests).
+/// A switch preserves foreign reasoning and tool history without sampling a summary.
 #[tokio::test(flavor = "current_thread")]
 async fn family_switch_responses_target_skips_compact_and_preserves_history() {
     let local = tokio::task::LocalSet::new();
@@ -969,7 +960,6 @@ async fn family_switch_responses_target_skips_compact_and_preserves_history() {
                 .expect("mock inference server");
             actor
                 .handle_set_session_model(crate::session::SessionModelSwitch {
-                    is_family_switch: true,
                     skip_prompt_rewrite: true,
                     ..test_model_switch(switch_target_config("new-model", server.url()))
                 })
@@ -994,15 +984,7 @@ async fn family_switch_responses_target_skips_compact_and_preserves_history() {
         })
         .await;
 }
-/// XW-XREPLAY-1 (apex-ayl.123): a qwen -> sol family switch on the
-/// /v1/responses target must skip the preemptive compact and hand the INTACT
-/// history to the .71 switch-time projection — the T1 xw_ re-key for the
-/// VLLenient-owner items (encrypted_content None, summary/content/mint_tag
-/// kept). (a) pins the skip: no compaction sample, both reasoning items
-/// survive, no continuation summary, no AutoCompactStarted notification.
-/// (b) pins the projected store form against the same pub ST oracle the
-/// actor itself calls (cf M3): `project_switch_history` with the target's
-/// `model_boundary_class`.
+/// The Responses projection can re-key foreign reasoning while the stored branch keeps its IDs.
 #[tokio::test(flavor = "current_thread")]
 async fn family_switch_responses_target_preserves_reasoning_for_projection() {
     use xai_grok_sampling_types::conversation::projection::{
@@ -1070,7 +1052,6 @@ async fn family_switch_responses_target_preserves_reasoning_for_projection() {
                 .expect("mock inference server");
             actor
                 .handle_set_session_model(crate::session::SessionModelSwitch {
-                    is_family_switch: true,
                     skip_prompt_rewrite: true,
                     ..test_model_switch(switch_target_config("gpt-5.6-sol", server.url()))
                 })
@@ -1162,9 +1143,9 @@ async fn family_switch_responses_target_preserves_reasoning_for_projection() {
         })
         .await;
 }
-/// A family switch requiring lossy compaction must preserve the original binding and branch.
+/// Changing wires retains the original branch for lossless replay.
 #[tokio::test(flavor = "current_thread")]
-async fn family_switch_refuses_lossy_messages_guard() {
+async fn family_switch_messages_preserves_canonical_history() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1200,23 +1181,24 @@ async fn family_switch_refuses_lossy_messages_guard() {
             let original = actor.chat_state_handle.capture_turn_snapshot().await.unwrap();
             actor
                 .handle_set_session_model(crate::session::SessionModelSwitch {
-                    is_family_switch: true,
                     skip_prompt_rewrite: true,
                     ..test_model_switch(target)
                 })
                 .await
-                .expect_err("unsupported family switch must be rejected");
+                .expect("the target wire projects foreign history at send time");
             assert!(server.requests().is_empty());
             let current = actor.chat_state_handle.capture_turn_snapshot().await.unwrap();
-            assert_eq!(original.head, current.head);
-            assert_eq!(original.binding.config.model, current.binding.config.model);
+            assert_eq!(original.head.branch, current.head.branch);
+            assert_eq!(original.head.history_revision, current.head.history_revision);
+            assert!(current.head.switch_gen > original.head.switch_gen);
+            assert_ne!(original.binding.config.model, current.binding.config.model);
             assert_eq!(before, serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap());
         })
         .await;
 }
 /// A foreign tool pair must stay available for a return to its originating model.
 #[tokio::test(flavor = "current_thread")]
-async fn family_switch_refuses_lossy_chat_with_tool_history() {
+async fn family_switch_chat_preserves_canonical_tool_history() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1264,7 +1246,7 @@ async fn family_switch_refuses_lossy_chat_with_tool_history() {
                         ..switch_target_config("new-model", server.url())
                     },
                     use_concise: false,
-                    is_family_switch: true,
+                    file_edit_profile: None,
                     apply_prompt_override: false,
                     skip_prompt_rewrite: true,
                     auto_compact_threshold_percent: 85,
@@ -1273,11 +1255,13 @@ async fn family_switch_refuses_lossy_chat_with_tool_history() {
                     supported_context_windows: Vec::new(),
                 })
                 .await
-                .expect_err("unsupported family switch must be rejected");
+                .expect("the target wire projects foreign history at send time");
             assert!(server.requests().is_empty());
             let current = actor.chat_state_handle.capture_turn_snapshot().await.unwrap();
-            assert_eq!(original.head, current.head);
-            assert_eq!(original.binding.config.model, current.binding.config.model);
+            assert_eq!(original.head.branch, current.head.branch);
+            assert_eq!(original.head.history_revision, current.head.history_revision);
+            assert!(current.head.switch_gen > original.head.switch_gen);
+            assert_ne!(original.binding.config.model, current.binding.config.model);
             assert_eq!(before, serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap());
         })
         .await;

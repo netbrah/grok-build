@@ -546,7 +546,7 @@ def capability_problems(entry):
             legacy = "client"
     mode = caps.get("tool_search")
     if (mode != entry.get("tool_search", legacy)
-            or (mode == "client" and backend not in ("responses", "interactions"))
+            or (mode == "client" and backend not in ("responses", "interactions", "messages"))
             or (mode == "server" and backend not in ("responses", "messages"))):
         problems.append("tool_search conflicts with the effective search mode or backend")
     hosted = caps.get("hosted_tools")

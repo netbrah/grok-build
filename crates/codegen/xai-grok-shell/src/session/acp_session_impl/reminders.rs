@@ -522,7 +522,7 @@ impl SessionActor {
             return;
         };
         self.last_announced_local_date.set(today);
-        self.push_system_reminder(&reminder);
+        self.push_harness_reminder(&reminder);
         tracing::debug!(
             previous = %last,
             today = %today,
@@ -544,6 +544,11 @@ impl SessionActor {
             return user_message;
         }
         frame_user_turn(INTERRUPT_NOTE, &user_message)
+    }
+    pub(super) fn push_harness_reminder(&self, content: &str) {
+        self.chat_state_handle.push_user_message(ConversationItem::harness_reminder(
+            reminder_text(content, "system-reminder"),
+        ));
     }
     pub(super) fn push_system_reminder(&self, content: &str) {
         self.push_system_reminder_with_tag(content, "system-reminder");

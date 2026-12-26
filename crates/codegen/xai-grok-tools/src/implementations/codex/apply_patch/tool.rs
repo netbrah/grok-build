@@ -3,8 +3,9 @@
 //! Wires the pure-library patch engine (parser + apply) through `AsyncFileSystem`
 //! for all I/O and emits `FileWritten` notifications.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::computer::types::AsyncFileSystem;
@@ -16,9 +17,10 @@ use crate::types::requirements::Expr;
 use crate::types::resources::{Cwd, FileSystem, NotificationHandle, SharedResources};
 use crate::types::tool::{ToolKind, ToolNamespace};
 
-use super::errors::ParseError;
-use super::parser::{self, Hunk};
-use super::{apply, errors::ApplyPatchError};
+use super::apply;
+use super::parser::{self, Hunk, ParsedPatch};
+use crate::types::memory_v2::{preflight_memory_v2_write, validate_memory_v2_read};
+use xai_grok_permission_rules::policy::resolve_following_symlinks;
 
 // ─── Description ─────────────────────────────────────────────────────
 
@@ -63,17 +65,10 @@ For instructions on [context_before] and [context_after]:
 + [new_code]
 [3 lines of post-context]
 
-The full grammar definition is below:
-Patch := Begin { FileOp } End
-Begin := "*** Begin Patch" NEWLINE
-End := "*** End Patch" NEWLINE
-FileOp := AddFile | DeleteFile | UpdateFile
-AddFile := "*** Add File: " path NEWLINE { "+" line NEWLINE }
-DeleteFile := "*** Delete File: " path NEWLINE
-UpdateFile := "*** Update File: " path NEWLINE [ MoveTo ] { Hunk }
-MoveTo := "*** Move to: " newPath NEWLINE
-Hunk := "@@" [ header ] NEWLINE { HunkLine } [ "*** End of File" NEWLINE ]
-HunkLine := (" " | "-" | "+") text NEWLINE
+Each update block must include a + or - line. Prefix blank lines too.
+Use *** End of File only after the final block of an update to anchor it at the end.
+Use LF line separators. Supply only the patch, without shell commands or heredoc markers.
+Use Add File and Move to only for new paths.
 
 A full patch can combine several operations:
 
@@ -97,12 +92,7 @@ It is important to remember:
 
 // ─── Input ───────────────────────────────────────────────────────────
 
-/// Input for the `apply_patch` tool.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
-pub struct ApplyPatchInput {
-    /// The patch text in codex patch format.
-    pub patch: String,
-}
+pub use xai_grok_sampling_types::patch_parser::ApplyPatchInput;
 
 // ─── Tool ────────────────────────────────────────────────────────────
 
@@ -110,158 +100,272 @@ pub struct ApplyPatchInput {
 #[derive(Debug, Default)]
 pub struct ApplyPatchTool;
 
-// ─── Internal types ──────────────────────────────────────────────────
-
-/// A computed file change — all content determined in-memory, ready to write.
-enum FileChange {
-    Add {
-        path: PathBuf,
-        content: String,
-    },
-    Delete {
-        path: PathBuf,
-        original_content: String,
-    },
-    Update {
-        path: PathBuf,
-        original_content: String,
-        new_content: String,
-    },
-    Move {
-        source_path: PathBuf,
-        dest_path: PathBuf,
-        original_content: String,
-        new_content: String,
-    },
+/// The approval snapshot stays in the local invocation context. The caller
+/// cannot provide a snapshot as part of the model-facing JSON.
+#[derive(PartialEq)]
+pub struct PatchPlan {
+    parsed: Arc<ParsedPatch>,
+    root: PathBuf,
+    changes: Vec<Change>,
+    versions: BTreeMap<PathBuf, Option<FileVersion>>,
 }
 
-// ─── Helpers ─────────────────────────────────────────────────────────
+#[derive(PartialEq)]
+struct FileVersion {
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
 
-/// Create parent directories for a file path if they don't exist.
-async fn ensure_parent_dirs(path: &std::path::Path) -> Result<(), xai_tool_runtime::ToolError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| {
-            xai_tool_runtime::ToolError::execution(
-                xai_tool_protocol::ToolId::new("apply_patch").expect("valid"),
-                e.to_string(),
-            )
-        })?;
+#[derive(PartialEq)]
+struct Change {
+    path: PathBuf,
+    before: Option<String>,
+    after: Option<String>,
+    move_to: Option<PathBuf>,
+    memory: bool,
+}
+
+/// One actual write or deletion. A move creates the destination, then
+/// removes the source. Both steps must be previewed and authorized.
+#[derive(Clone, Copy)]
+pub struct PatchEdit<'a> {
+    pub path: &'a Path,
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
+    memory: bool,
+}
+
+impl Change {
+    fn edits(&self) -> impl Iterator<Item = PatchEdit<'_>> {
+        let destination = self.move_to.as_deref().map(|path| PatchEdit {
+            path,
+            before: None,
+            after: self.after.as_deref(),
+            memory: false,
+        });
+        destination.into_iter().chain(std::iter::once(PatchEdit {
+            path: &self.path,
+            before: self.before.as_deref(),
+            after: if self.move_to.is_some() {
+                None
+            } else {
+                self.after.as_deref()
+            },
+            memory: self.memory,
+        }))
     }
-    Ok(())
-}
 
-/// Compute all file changes in memory without writing anything.
-/// Returns an error string if any hunk can't be applied.
-async fn compute_all_changes(
-    cwd: &std::path::Path,
-    fs: &Arc<dyn AsyncFileSystem>,
-    hunks: &[Hunk],
-) -> Result<Vec<FileChange>, String> {
-    let mut changes = Vec::new();
-
-    for hunk in hunks {
-        match hunk {
-            Hunk::AddFile { path, contents } => {
-                let resolved = cwd.join(path);
-                changes.push(FileChange::Add {
-                    path: resolved,
-                    content: contents.clone(),
-                });
-            }
-            Hunk::DeleteFile { path } => {
-                let resolved = cwd.join(path);
-                let original_content = read_file_as_string(fs, &resolved)
-                    .await
-                    .map_err(|e| format!("Failed to read file: {}, {e}", resolved.display()))?;
-                changes.push(FileChange::Delete {
-                    path: resolved,
-                    original_content,
-                });
-            }
-            Hunk::UpdateFile {
-                path,
-                move_path,
-                chunks,
-            } => {
-                let resolved = cwd.join(path);
-                let original_content = read_file_as_string(fs, &resolved).await.map_err(|e| {
-                    format!("Failed to read file to update: {}, {e}", resolved.display())
-                })?;
-
-                let new_content = apply::derive_new_contents(&original_content, &resolved, chunks)
-                    .map_err(|e| match e {
-                        ApplyPatchError::ComputeReplacements(msg) => msg,
-                        other => other.to_string(),
-                    })?;
-
-                if let Some(dest) = move_path {
-                    let resolved_dest = cwd.join(dest);
-                    changes.push(FileChange::Move {
-                        source_path: resolved,
-                        dest_path: resolved_dest,
-                        original_content,
-                        new_content,
-                    });
-                } else {
-                    changes.push(FileChange::Update {
-                        path: resolved,
-                        original_content,
-                        new_content,
-                    });
-                }
-            }
+    fn result(&self) -> ApplyPatchFileResult {
+        let action = if self.move_to.is_some() {
+            "moved"
+        } else if self.before.is_none() {
+            "added"
+        } else if self.after.is_none() {
+            "deleted"
+        } else {
+            "modified"
+        };
+        ApplyPatchFileResult {
+            path: self.path.clone(),
+            action: action.into(),
+            old_text: self.before.clone(),
+            new_text: self.after.clone().unwrap_or_default(),
+            move_to: self.move_to.clone(),
         }
     }
-
-    Ok(changes)
 }
 
-/// Validate every memory v2 operation before any change is applied.
-///
-/// Create/replace checks are non-mutating and cover deterministic policy
-/// failures such as protected/nested paths and missing/stale read snapshots.
-/// The policy does not expose removal, so deletes and moves inside memory roots
-/// fail closed (including when classification itself fails).
-async fn preflight_memory_v2_changes(
+async fn resolve_target(
     resources: &SharedResources,
-    changes: &[FileChange],
-) -> Result<(), String> {
-    for change in changes {
-        match change {
-            FileChange::Add { path, content } => {
-                crate::types::memory_v2::preflight_memory_v2_write(
-                    resources,
-                    path,
-                    content.as_bytes(),
-                )
-                .await?;
-            }
-            FileChange::Update {
-                path, new_content, ..
-            } => {
-                crate::types::memory_v2::preflight_memory_v2_write(
-                    resources,
-                    path,
-                    new_content.as_bytes(),
-                )
-                .await?;
-            }
-            FileChange::Delete { path, .. } => {
-                reject_memory_v2_destructive_path(resources, path).await?;
-            }
-            FileChange::Move {
-                source_path,
-                dest_path,
-                ..
-            } => {
-                reject_memory_v2_destructive_path(resources, source_path).await?;
-                reject_memory_v2_destructive_path(resources, dest_path).await?;
-            }
+    cwd: &Path,
+    root: &Path,
+    name: &Path,
+) -> Result<PathBuf, String> {
+    let authored = cwd.join(name);
+    let resolved = resolve_following_symlinks(&authored)
+        .ok_or_else(|| format!("Cannot resolve patch path {}", authored.display()))?;
+    // Preserve the workspace spelling of the root (e.g. platform temp directory aliases).
+    let path = match resolved.strip_prefix(root) {
+        Ok(relative) if !relative.as_os_str().is_empty() => cwd.join(relative),
+        _ if validate_memory_v2_read(resources, &resolved).await? => resolved,
+        _ => {
+            return Err(format!(
+                "Patch path escapes the workspace: {}",
+                authored.display()
+            ));
         }
+    };
+    if tokio::fs::symlink_metadata(&authored)
+        .await
+        .is_ok_and(|m| m.is_symlink())
+    {
+        return Err(format!(
+            "Patch target is a symbolic link: {}",
+            authored.display()
+        ));
     }
-    Ok(())
+    Ok(path)
+}
+
+async fn version(path: &Path) -> Result<Option<FileVersion>, String> {
+    let metadata = match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Err(format!("Expected a regular file: {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot inspect {}: {error}", path.display())),
+    };
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    Ok(Some(FileVersion {
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        identity,
+    }))
+}
+
+pub(crate) struct PatchPolicy(pub Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl PatchPlan {
+    pub async fn prepare(
+        resources: &SharedResources,
+        cwd: &Path,
+        parsed: Arc<ParsedPatch>,
+        memory_read_only: bool,
+    ) -> Result<Self, String> {
+        let plan = Self::stage(resources, cwd, parsed).await?;
+        if memory_read_only && plan.changes.iter().any(|change| change.memory) {
+            return Err("Memory is read-only in this session".into());
+        }
+        Ok(plan)
+    }
+
+    pub fn edits(&self) -> impl Iterator<Item = PatchEdit<'_>> {
+        self.changes.iter().flat_map(Change::edits)
+    }
+
+    async fn stage(
+        resources: &SharedResources,
+        cwd: &Path,
+        parsed: Arc<ParsedPatch>,
+    ) -> Result<Self, String> {
+        let fs = resources
+            .lock()
+            .await
+            .require::<FileSystem>()
+            .map_err(|e| e.to_string())?
+            .0
+            .clone();
+        let root = resolve_following_symlinks(cwd).ok_or("Cannot resolve workspace root")?;
+        let mut changes = Vec::new();
+        let mut versions = BTreeMap::new();
+        let mut staged: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+        for hunk in &parsed.hunks {
+            let name = match hunk {
+                Hunk::AddFile { path, .. }
+                | Hunk::DeleteFile { path }
+                | Hunk::UpdateFile { path, .. } => path,
+            };
+            let path = resolve_target(resources, cwd, &root, name).await?;
+            let (before, after, move_to, memory) = match hunk {
+                Hunk::AddFile { contents, .. } => {
+                    let memory =
+                        preflight_memory_v2_write(resources, &path, contents.as_bytes()).await?;
+                    (None, Some(contents.clone()), None, memory)
+                }
+                Hunk::DeleteFile { .. } => {
+                    reject_memory_v2_destructive_path(resources, &path).await?;
+                    let old = current(&fs, &staged, &path).await?;
+                    (Some(old), None, None, false)
+                }
+                Hunk::UpdateFile {
+                    move_path, chunks, ..
+                } => {
+                    validate_memory_v2_read(resources, &path).await?;
+                    let old = current(&fs, &staged, &path).await?;
+                    let new = apply::derive_new_contents(&old, &path, chunks)
+                        .map_err(|err| err.to_string())?;
+                    let (move_to, memory) = if let Some(dest) = move_path {
+                        let dest = resolve_target(resources, cwd, &root, dest).await?;
+                        reject_memory_v2_destructive_path(resources, &path).await?;
+                        reject_memory_v2_destructive_path(resources, &dest).await?;
+                        (Some(dest), false)
+                    } else {
+                        (
+                            None,
+                            preflight_memory_v2_write(resources, &path, new.as_bytes()).await?,
+                        )
+                    };
+                    (Some(old), Some(new), move_to, memory)
+                }
+            };
+            let change = Change {
+                path,
+                before,
+                after,
+                move_to,
+                memory,
+            };
+            for edit in change.edits() {
+                if !versions.contains_key(edit.path) {
+                    versions.insert(edit.path.to_owned(), version(edit.path).await?);
+                }
+                if edit.before.is_none() {
+                    let exists = match staged.get(edit.path) {
+                        Some(previous) => previous.is_some(),
+                        None => fs
+                            .file_exists(edit.path)
+                            .await
+                            .map_err(|err| err.to_string())?,
+                    };
+                    if exists {
+                        return Err(format!(
+                            "Destination already exists: {}",
+                            edit.path.display()
+                        ));
+                    }
+                    if staged.iter().any(|(name, contents)| {
+                        contents.is_some()
+                            && (name.starts_with(edit.path) || edit.path.starts_with(name))
+                    }) {
+                        return Err(format!(
+                            "Conflicting patch paths at {}",
+                            edit.path.display()
+                        ));
+                    }
+                }
+                staged.insert(edit.path.to_owned(), edit.after.map(str::to_owned));
+            }
+            changes.push(change);
+        }
+        Ok(Self {
+            parsed,
+            root,
+            changes,
+            versions,
+        })
+    }
+}
+
+async fn current(
+    fs: &Arc<dyn AsyncFileSystem>,
+    staged: &BTreeMap<PathBuf, Option<String>>,
+    path: &Path,
+) -> Result<String, String> {
+    if let Some(contents) = staged.get(path) {
+        return contents
+            .clone()
+            .ok_or_else(|| format!("File was removed: {}", path.display()));
+    }
+    version(path).await?;
+    let bytes = fs
+        .read_file(path)
+        .await
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    String::from_utf8(bytes).map_err(|_| format!("Expected a UTF-8 text file: {}", path.display()))
 }
 
 async fn reject_memory_v2_destructive_path(
@@ -292,13 +396,25 @@ async fn write_via_memory_v2(
     }
 }
 
-/// Read a file via AsyncFileSystem and convert to String.
-async fn read_file_as_string(
+async fn apply_edit(
+    resources: &SharedResources,
     fs: &Arc<dyn AsyncFileSystem>,
-    path: &std::path::Path,
-) -> Result<String, String> {
-    let bytes = fs.read_file(path).await.map_err(|e| format!("{e}"))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    edit: PatchEdit<'_>,
+) -> Result<(), String> {
+    if let Some(contents) = edit.after {
+        if edit.memory {
+            if !write_via_memory_v2(resources, edit.path, contents.as_bytes()).await? {
+                return Err("Memory policy changed".into());
+            }
+        } else {
+            fs.write_file(edit.path, contents.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    } else {
+        fs.delete_file(edit.path).await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Build the codex-style summary string.
@@ -394,190 +510,79 @@ impl xai_tool_runtime::Tool for ApplyPatchTool {
         }
         let tool_call_id = ctx.call_id.as_str().to_owned();
 
-        // ── Phase 1: Parse ───────────────────────────────────────
-        let parsed = match parser::parse_patch(&input.patch) {
-            Ok(p) => p,
-            Err(e) => {
-                let msg = match &e {
-                    ParseError::InvalidPatchError(m) => format!("Invalid patch: {m}"),
-                    ParseError::InvalidHunkError {
-                        message,
-                        line_number,
-                    } => format!("Invalid patch hunk on line {line_number}: {message}"),
+        // The dispatcher holds the workspace writer here. Recompute against
+        // the approved syntax tree, including memory policy and both move paths.
+        let plan = match ctx.get::<PatchPlan>() {
+            Some(approved) => {
+                let stale = || {
+                    xai_tool_runtime::ToolError::custom(
+                        "stale_approval",
+                        "Patch inputs or policy changed. Replan and request new approval.",
+                    )
                 };
-                return Ok(ApplyPatchOutput::ParseError(msg));
+                if input.patch != approved.parsed.patch {
+                    return Err(stale());
+                }
+                let fresh = PatchPlan::stage(&resources, &cwd, approved.parsed.clone())
+                    .await
+                    .map_err(|_| stale())?;
+                if fresh != *approved
+                    || ctx.get::<PatchPolicy>().is_some_and(|policy| !(policy.0)())
+                {
+                    return Err(stale());
+                }
+                approved
+            }
+            None => {
+                let parsed = match parser::parse_patch(&input.patch) {
+                    Ok(parsed) => Arc::new(parsed),
+                    Err(err) => return Ok(ApplyPatchOutput::ParseError(err.to_string())),
+                };
+                match PatchPlan::stage(&resources, &cwd, parsed).await {
+                    Ok(plan) => Arc::new(plan),
+                    Err(message) => return Ok(ApplyPatchOutput::ApplicationError(message)),
+                }
             }
         };
-
-        if parsed.hunks.is_empty() {
-            return Ok(ApplyPatchOutput::EmptyPatch(
-                "No files were modified.".to_string(),
+        let cancellation = ctx.get::<xai_tool_runtime::Cancellation>();
+        let mut completed = Vec::new();
+        for edit in plan.edits() {
+            let error = if cancellation
+                .as_ref()
+                .is_some_and(|token| token.0.is_cancelled())
+            {
+                if completed.is_empty() {
+                    return Err(crate::contract::cancelled());
+                }
+                Some("cancelled".to_string())
+            } else {
+                apply_edit(&resources, &fs, edit).await.err()
+            };
+            if let Some(error) = error {
+                return Ok(ApplyPatchOutput::ApplicationError(format!(
+                    "Patch stopped at {}: {error}. Completed writes: [{}]. Inspect disk before retrying.",
+                    edit.path.display(),
+                    completed.join(", "),
+                )));
+            }
+            completed.push(format!(
+                "{} {}",
+                if edit.after.is_some() {
+                    "wrote"
+                } else {
+                    "deleted"
+                },
+                edit.path.display()
             ));
+            notification_handle.send_file_written(FileWritten {
+                tool_call_id: tool_call_id.clone(),
+                absolute_path: edit.path.to_owned(),
+                content: edit.after.unwrap_or_default().to_owned(),
+                previous_content: edit.before.map(str::to_owned),
+                is_new_file: edit.before.is_none(),
+            });
         }
-
-        // ── Phase 2: Compute all changes in memory (no writes yet) ───
-        let changes = match compute_all_changes(&cwd, &fs, &parsed.hunks).await {
-            Ok(c) => c,
-            Err(msg) => return Ok(ApplyPatchOutput::ApplicationError(msg)),
-        };
-        if let Err(msg) = preflight_memory_v2_changes(&resources, &changes).await {
-            return Ok(ApplyPatchOutput::ApplicationError(msg));
-        }
-
-        // ── Phase 3: Apply all changes (write to filesystem) ─────
-        let mut file_results = Vec::new();
-
-        for change in &changes {
-            match change {
-                FileChange::Add { path, content } => {
-                    let is_memory_write =
-                        match write_via_memory_v2(&resources, path, content.as_bytes()).await {
-                            Ok(is_memory_write) => is_memory_write,
-                            Err(msg) => return Ok(ApplyPatchOutput::ApplicationError(msg)),
-                        };
-                    if !is_memory_write {
-                        // Create parent directories if needed.
-                        ensure_parent_dirs(path).await?;
-                        fs.write_file(path, content.as_bytes()).await.map_err(|e| {
-                            xai_tool_runtime::ToolError::execution(
-                                xai_tool_protocol::ToolId::new("apply_patch").expect("valid"),
-                                e.to_string(),
-                            )
-                        })?;
-                    }
-
-                    notification_handle.send_file_written(FileWritten {
-                        tool_call_id: tool_call_id.clone(),
-                        absolute_path: path.clone(),
-                        content: content.clone(),
-                        previous_content: None,
-                        is_new_file: true,
-                    });
-
-                    file_results.push(ApplyPatchFileResult {
-                        path: path.clone(),
-                        action: "added".to_string(),
-                        old_text: None,
-                        new_text: content.clone(),
-                        move_to: None,
-                    });
-                }
-                FileChange::Delete {
-                    path,
-                    original_content,
-                } => {
-                    fs.delete_file(path).await.map_err(|e| {
-                        xai_tool_runtime::ToolError::execution(
-                            xai_tool_protocol::ToolId::new("apply_patch").expect("valid"),
-                            e.to_string(),
-                        )
-                    })?;
-
-                    notification_handle.send_file_written(FileWritten {
-                        tool_call_id: tool_call_id.clone(),
-                        absolute_path: path.clone(),
-                        content: String::new(),
-                        previous_content: Some(original_content.clone()),
-                        is_new_file: false,
-                    });
-
-                    file_results.push(ApplyPatchFileResult {
-                        path: path.clone(),
-                        action: "deleted".to_string(),
-                        old_text: Some(original_content.clone()),
-                        new_text: String::new(),
-                        move_to: None,
-                    });
-                }
-                FileChange::Update {
-                    path,
-                    original_content,
-                    new_content,
-                } => {
-                    let is_memory_write =
-                        match write_via_memory_v2(&resources, path, new_content.as_bytes()).await {
-                            Ok(is_memory_write) => is_memory_write,
-                            Err(msg) => return Ok(ApplyPatchOutput::ApplicationError(msg)),
-                        };
-                    if !is_memory_write {
-                        fs.write_file(path, new_content.as_bytes())
-                            .await
-                            .map_err(|e| {
-                                xai_tool_runtime::ToolError::execution(
-                                    xai_tool_protocol::ToolId::new("apply_patch").expect("valid"),
-                                    e.to_string(),
-                                )
-                            })?;
-                    }
-
-                    notification_handle.send_file_written(FileWritten {
-                        tool_call_id: tool_call_id.clone(),
-                        absolute_path: path.clone(),
-                        content: new_content.clone(),
-                        previous_content: Some(original_content.clone()),
-                        is_new_file: false,
-                    });
-
-                    file_results.push(ApplyPatchFileResult {
-                        path: path.clone(),
-                        action: "modified".to_string(),
-                        old_text: Some(original_content.clone()),
-                        new_text: new_content.clone(),
-                        move_to: None,
-                    });
-                }
-                FileChange::Move {
-                    source_path,
-                    dest_path,
-                    original_content,
-                    new_content,
-                } => {
-                    // Create parent dirs for destination.
-                    ensure_parent_dirs(dest_path).await?;
-                    fs.write_file(dest_path, new_content.as_bytes())
-                        .await
-                        .map_err(|e| {
-                            xai_tool_runtime::ToolError::execution(
-                                xai_tool_protocol::ToolId::new("apply_patch").expect("valid"),
-                                e.to_string(),
-                            )
-                        })?;
-                    fs.delete_file(source_path).await.map_err(|e| {
-                        xai_tool_runtime::ToolError::execution(
-                            xai_tool_protocol::ToolId::new("apply_patch").expect("valid"),
-                            e.to_string(),
-                        )
-                    })?;
-
-                    // Notify destination (new file at new location).
-                    notification_handle.send_file_written(FileWritten {
-                        tool_call_id: tool_call_id.clone(),
-                        absolute_path: dest_path.clone(),
-                        content: new_content.clone(),
-                        previous_content: None,
-                        is_new_file: true,
-                    });
-                    // Notify source (deleted).
-                    notification_handle.send_file_written(FileWritten {
-                        tool_call_id: tool_call_id.clone(),
-                        absolute_path: source_path.clone(),
-                        content: String::new(),
-                        previous_content: Some(original_content.clone()),
-                        is_new_file: false,
-                    });
-
-                    file_results.push(ApplyPatchFileResult {
-                        path: source_path.clone(),
-                        action: "moved".to_string(),
-                        old_text: Some(original_content.clone()),
-                        new_text: new_content.clone(),
-                        move_to: Some(dest_path.clone()),
-                    });
-                }
-            }
-        }
-
-        // ── Phase 4: Build summary ───────────────────────────────
+        let file_results: Vec<_> = plan.changes.iter().map(Change::result).collect();
         let tool_output_for_prompt = build_summary(&file_results);
 
         Ok(ApplyPatchOutput::Success {
@@ -614,6 +619,253 @@ mod tests {
 
     fn wrap_patch(body: &str) -> String {
         format!("*** Begin Patch\n{body}\n*** End Patch")
+    }
+
+    #[tokio::test]
+    async fn apply_patch_stages_repeated_paths_and_both_sides_of_moves() {
+        let tmp = TempDir::new().unwrap();
+        let shared = test_resources(tmp.path()).into_shared();
+        let input = make_input(&wrap_patch(
+            "*** Add File: draft\n+one\n\
+             *** Update File: ./draft\n*** Move to: final\n@@\n-one\n+two\n\
+             *** Update File: final\n@@\n-two\n+three\n\
+             *** Update File: final\n@@\n-three\n+four",
+        ));
+        let plan = PatchPlan::prepare(
+            &shared,
+            tmp.path(),
+            Arc::new(parser::parse_patch(&input.patch).unwrap()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!tmp.path().join("draft").exists());
+        let edits: Vec<_> = plan
+            .edits()
+            .map(|e| {
+                (
+                    e.path.file_name().unwrap().to_str().unwrap(),
+                    e.before,
+                    e.after,
+                )
+            })
+            .collect();
+        assert_eq!(
+            edits,
+            [
+                ("draft", None, Some("one\n")),
+                ("final", None, Some("two\n")),
+                ("draft", Some("one\n"), None),
+                ("final", Some("two\n"), Some("three\n")),
+                ("final", Some("three\n"), Some("four\n")),
+            ]
+        );
+        let mut ctx = test_ctx(shared);
+        ctx.insert(plan);
+        let output = xai_tool_runtime::Tool::run(&ApplyPatchTool, ctx, input)
+            .await
+            .unwrap();
+        assert!(
+            matches!(output, ApplyPatchOutput::Success { .. }),
+            "{output:?}"
+        );
+        assert!(!tmp.path().join("draft").exists());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("final")).unwrap(),
+            "four\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_patch_rejects_invalid_final_operation_before_any_write() {
+        let tmp = TempDir::new().unwrap();
+        let shared = test_resources(tmp.path()).into_shared();
+        std::fs::write(tmp.path().join("file"), "original\n").unwrap();
+        for tail in [
+            "*** Update File: file\n@@\n-no match\n+replacement",
+            "*** Update File: file\n*** Move to: ../escape\n@@\n-original\n+replacement",
+            "*** Update File: file\n*** Move to: new\n@@\n-original\n+replacement",
+            "*** Add File: new/child\n+child",
+            "*** Delete File: new\n*** Update File: new\n@@\n-ok\n+after",
+        ] {
+            let input = make_input(&wrap_patch(&format!("*** Add File: new\n+ok\n{tail}")));
+            let output =
+                xai_tool_runtime::Tool::run(&ApplyPatchTool, test_ctx(shared.clone()), input)
+                    .await
+                    .unwrap();
+            assert!(
+                matches!(output, ApplyPatchOutput::ApplicationError(_)),
+                "{tail}: {output:?}"
+            );
+            assert!(!tmp.path().join("new").exists());
+            assert_eq!(
+                std::fs::read_to_string(tmp.path().join("file")).unwrap(),
+                "original\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_patch_rejects_changed_approved_source_and_cancellation() {
+        let tmp = TempDir::new().unwrap();
+        let shared = test_resources(tmp.path()).into_shared();
+        let path = tmp.path().join("file");
+        std::fs::write(&path, "initial\n").unwrap();
+        let input = make_input(&wrap_patch("*** Update File: file\n@@\n+appended"));
+        let mut ctx = test_ctx(shared.clone());
+        ctx.insert(
+            PatchPlan::prepare(
+                &shared,
+                tmp.path(),
+                Arc::new(parser::parse_patch(&input.patch).unwrap()),
+                false,
+            )
+            .await
+            .unwrap(),
+        );
+        std::fs::write(&path, "changed\n").unwrap();
+        let err = xai_tool_runtime::Tool::run(&ApplyPatchTool, ctx, input.clone())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("new approval"), "{err}");
+        let mut ctx = test_ctx(shared);
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        cancellation.cancel();
+        ctx.insert(xai_tool_runtime::Cancellation(cancellation));
+        assert!(
+            xai_tool_runtime::Tool::run(&ApplyPatchTool, ctx, input)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "changed\n");
+    }
+
+    #[tokio::test]
+    async fn apply_patch_rechecks_renamed_files_before_writing_any_part() {
+        let tmp = TempDir::new().unwrap();
+        let shared = test_resources(tmp.path()).into_shared();
+        let source = tmp.path().join("source file");
+        let destination = tmp.path().join("new file");
+        std::fs::write(&source, "old\n").unwrap();
+        let input = make_input(&wrap_patch(
+            "*** Add File: first\n+pending\n\
+             *** Update File: source file\n*** Move to: new file\n-old\n+new\n\
+             *** Update File: ./new file\n-new\n+edited",
+        ));
+        let mut ctx = test_ctx(shared.clone());
+        let parsed = Arc::new(parser::parse_patch(&input.patch).unwrap());
+        let plan = PatchPlan::prepare(&shared, tmp.path(), parsed, false)
+            .await
+            .unwrap();
+        assert_eq!(plan.edits().last().unwrap().before, Some("new\n"));
+        ctx.insert(plan);
+        std::fs::write(&destination, "created while waiting\n").unwrap();
+        let error = xai_tool_runtime::Tool::run(&ApplyPatchTool, ctx, input)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("new approval"), "{error}");
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "old\n");
+        assert_eq!(
+            std::fs::read_to_string(destination).unwrap(),
+            "created while waiting\n"
+        );
+        assert!(!tmp.path().join("first").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_patch_rechecks_approved_destination_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let shared = test_resources(tmp.path()).into_shared();
+        let link = tmp.path().join("link");
+        for dir in ["before", "after"] {
+            std::fs::create_dir(tmp.path().join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink("before", &link).unwrap();
+        let input = make_input(&wrap_patch("*** Add File: link/new\n+new"));
+        let mut ctx = test_ctx(shared.clone());
+        ctx.insert(
+            PatchPlan::prepare(
+                &shared,
+                tmp.path(),
+                Arc::new(parser::parse_patch(&input.patch).unwrap()),
+                false,
+            )
+            .await
+            .unwrap(),
+        );
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("after", &link).unwrap();
+        let err = xai_tool_runtime::Tool::run(&ApplyPatchTool, ctx, input)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("new approval"), "{err}");
+        for dir in ["before", "after"] {
+            assert!(!tmp.path().join(dir).join("new").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_patch_read_only_memory_is_denied_during_approval() {
+        let tmp = TempDir::new().unwrap();
+        let (resources, access) = memory_resources(tmp.path());
+        let input = make_input(&wrap_patch(
+            "*** Add File: ordinary\n+one\n*** Add File: memory/topics/new.md\n+topic",
+        ));
+        let result = PatchPlan::prepare(
+            &resources.into_shared(),
+            tmp.path(),
+            Arc::new(parser::parse_patch(&input.patch).unwrap()),
+            true,
+        )
+        .await;
+        assert!(matches!(result, Err(message) if message.contains("read-only")));
+        assert!(access.policy_writes().is_empty());
+        assert!(!tmp.path().join("ordinary").exists());
+    }
+
+    #[tokio::test]
+    async fn apply_patch_reports_completed_destination_on_move_io_failure() {
+        use crate::computer::types::ComputerError;
+        struct NoDelete;
+        #[async_trait::async_trait]
+        impl AsyncFileSystem for NoDelete {
+            async fn read_file(&self, path: &Path) -> Result<Vec<u8>, ComputerError> {
+                LocalFs.read_file(path).await
+            }
+            async fn write_file(&self, path: &Path, data: &[u8]) -> Result<(), ComputerError> {
+                LocalFs.write_file(path, data).await
+            }
+            async fn file_exists(&self, path: &Path) -> Result<bool, ComputerError> {
+                LocalFs.file_exists(path).await
+            }
+            async fn delete_file(&self, _path: &Path) -> Result<(), ComputerError> {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+            }
+        }
+        let tmp = TempDir::new().unwrap();
+        let mut resources = test_resources(tmp.path());
+        resources.insert(FileSystem(Arc::new(NoDelete)));
+        std::fs::write(tmp.path().join("source"), "one\n").unwrap();
+        let input = make_input(&wrap_patch(
+            "*** Update File: source\n*** Move to: destination\n-one\n+two\n*** Add File: later\n+x",
+        ));
+        let output =
+            xai_tool_runtime::Tool::run(&ApplyPatchTool, test_ctx(resources.into_shared()), input)
+                .await
+                .unwrap();
+        assert!(
+            matches!(output, ApplyPatchOutput::ApplicationError(message) if message.contains("Completed writes: [wrote") && message.contains("destination") && message.contains("source"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("source")).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("destination")).unwrap(),
+            "two\n"
+        );
+        assert!(!tmp.path().join("later").exists());
     }
 
     // ── Add file ─────────────────────────────────────────────────
@@ -1015,7 +1267,7 @@ mod tests {
     // ── Empty patch ──────────────────────────────────────────────
 
     #[tokio::test]
-    async fn empty_patch_returns_empty_patch_output() {
+    async fn empty_patch_returns_parse_error() {
         let tmp = TempDir::new().unwrap();
         let tool = ApplyPatchTool;
         let resources = test_resources(tmp.path());
@@ -1028,10 +1280,10 @@ mod tests {
                 .unwrap();
 
         match result {
-            ApplyPatchOutput::EmptyPatch(msg) => {
-                assert!(msg.contains("No files were modified"));
+            ApplyPatchOutput::ParseError(msg) => {
+                assert!(msg.contains("at least one file operation"));
             }
-            other => panic!("Expected EmptyPatch, got: {other:?}"),
+            other => panic!("Expected ParseError, got: {other:?}"),
         }
     }
 }

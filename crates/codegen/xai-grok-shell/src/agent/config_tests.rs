@@ -12340,7 +12340,7 @@ fn row_swap_q36i_all_replacements_resolve() {
     for row in &rows {
         let key = row.id.as_deref().unwrap_or(&row.model);
         let (expected, mode) = match key {
-            "claude-opus-5.5" | "claude-sonnet-5.5" => (true, ToolSearchMode::Server),
+            "claude-opus-5.5" | "claude-sonnet-5.5" => (true, ToolSearchMode::Client),
             "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.1-terra" => (true, ToolSearchMode::Client),
             "grok-4.7" => (false, ToolSearchMode::Off),
             _ => unreachable!("unexpected catalog key {key}"),
@@ -13525,9 +13525,9 @@ fn toml_grok_4_7_stays_tool_search_off() {
 }
 
 /// `supports_search_tool = true` maps per wire on the TOML path, and an
-/// explicit enum replaces the flag. Messages `client` is a load error.
+/// explicit enum replaces the flag. Messages client search is negotiated at send time.
 #[test]
-fn toml_tool_search_maps_and_rejects_messages_client() {
+fn toml_tool_search_maps_and_accepts_messages_client() {
     let messages_server: toml::Value = toml::from_str(
         r#"
             [model."claude-opus-5.5"]
@@ -13585,10 +13585,10 @@ fn toml_tool_search_maps_and_rejects_messages_client() {
         "#,
     )
     .unwrap();
-    let err = Config::new_from_toml_cfg(&messages_client).expect_err("messages client is rejected");
-    assert!(err.contains("claude-opus-5.5"), "{err}");
-    assert!(err.contains("\"client\""), "{err}");
-    assert!(err.contains("Messages"), "{err}");
+    let cfg = Config::new_from_toml_cfg(&messages_client).unwrap();
+    let resolved = resolve_model_list(&cfg, None);
+    assert_eq!(resolved["claude-opus-5.5"].info.tool_search, ToolSearchMode::Client);
+    assert!(resolved["claude-opus-5.5"].info.supports_search_tool);
 
     let explicit_messages_client: toml::Value = toml::from_str(
         r#"
@@ -13598,10 +13598,7 @@ fn toml_tool_search_maps_and_rejects_messages_client() {
         "#,
     )
     .unwrap();
-    let err = Config::new_from_toml_cfg(&explicit_messages_client)
-        .expect_err("explicit messages client is rejected");
-    assert!(err.contains("custom-messages"), "{err}");
-    assert!(err.contains("Messages"), "{err}");
+    Config::new_from_toml_cfg(&explicit_messages_client).unwrap();
 
     let chat_server: toml::Value = toml::from_str(
         r#"
@@ -14047,4 +14044,42 @@ async fn auth_provider_only_mints_for_a_verified_global_binding() {
     std::fs::create_dir(home.path().join(".git")).unwrap();
     assert_blocked(load().get("chat").unwrap()).await;
     assert_eq!(std::fs::read_to_string(counter).unwrap(), "named\ninline\n");
+}
+
+#[test]
+fn responses_lite_override_cannot_grant_trust_and_aliases_select_developer() {
+    use xai_grok_sampling_types::{ModelFamily, PromptProfile, ResponsesFraming, WireCapabilities};
+
+    for (catalog_id, model, developer) in [
+        ("gpt-6.2", "deployment", true),
+        ("alias", "gpt-6.10-snapshot", true),
+        ("alias", "gpt-7", true),
+        ("alias", "gpt-6.1", false),
+        ("alias", "other-gpt-6.2", false),
+    ] {
+        let mut info = ModelInfo::fallback(model);
+        info.id = Some(catalog_id.to_owned());
+        info.model_family = Some(ModelFamily::OpenAi);
+        info.api_backend = ApiBackend::Responses;
+        info.wire_capabilities = Some(WireCapabilities {
+            responses_framing: ResponsesFraming::Lite,
+            ..Default::default()
+        });
+        for (url, auth, openai) in [
+            (crate::env::PROD_CLI_CHAT_PROXY_BASE_URL, ProviderAuth::SessionToken, true),
+            ("https://api.openai.com/v1", ProviderAuth::ApiKey, true),
+            ("https://example.openai.azure.com/v1", ProviderAuth::ApiKey, false),
+            ("https://example.org/v1", ProviderAuth::ApiKey, false),
+        ] {
+            let route = info.bind(url, auth);
+            let wire = &route.wire_capabilities;
+            assert_eq!(wire.responses_framing, ResponsesFraming::Standard);
+            assert!(!route.provider.quirks.sends_internal_lite_header);
+            assert_eq!(
+                wire.prompt_profile == PromptProfile::Developer,
+                openai && developer,
+                "{catalog_id} -> {model} on {url}",
+            );
+        }
+    }
 }

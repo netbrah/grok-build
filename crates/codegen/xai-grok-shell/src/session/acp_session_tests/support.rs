@@ -1393,7 +1393,7 @@ pub(crate) fn test_model_switch(
     crate::session::SessionModelSwitch {
         sampling_config,
         use_concise: false,
-        is_family_switch: false,
+        file_edit_profile: None,
         apply_prompt_override: false,
         skip_prompt_rewrite: false,
         auto_compact_threshold_percent: 85,

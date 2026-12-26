@@ -125,6 +125,8 @@ struct WirePolicy {
 /// Build the Gemini `generateContent` body for a conversation request.
 /// `model` is copied onto the result for the URL path (never serialized).
 pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateContentRequest {
+    let projected = req.fallback_projection(&crate::ApiBackend::GenerateContent);
+    let req = projected.as_ref().unwrap_or(req);
     let history = super::HistoryProjector::wire_history(&req.items, super::ReplayWire::GenerateContent, true);
     let items = history.items;
     let model_slug = req.model.as_deref().unwrap_or_default();

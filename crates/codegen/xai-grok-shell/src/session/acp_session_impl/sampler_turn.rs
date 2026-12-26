@@ -540,25 +540,6 @@ impl BridgeDeclarationProjection {
         }
     }
 
-    /// Qualified MCP tools for an admitted Responses send.
-    ///
-    /// The candidate selector keeps MCP off non-Messages rows. Client-executed
-    /// `tool_search` can only call a tool that this request already declares,
-    /// so the send path puts those tools back with deferred exposure after the
-    /// bridge identity check.
-    pub(super) fn responses_deferred_mcp_specs(&self) -> Vec<ToolSpec> {
-        self.bundle
-            .specs
-            .iter()
-            .filter(|spec| self.mcp_membership.contains(&spec.name))
-            .cloned()
-            .map(|mut spec| {
-                spec.exposure = xai_grok_sampling_types::ToolExposure::Deferred;
-                spec
-            })
-            .collect()
-    }
-
     #[must_use]
     pub(super) fn with_catalog_generation(mut self, generation: u64) -> Self {
         self.catalog_generation = generation;
@@ -772,6 +753,11 @@ impl SessionActor {
         stored: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
     ) -> Result<(), crate::sampling::error::SamplingError> {
         self.project_auxiliary_site3_only(request, backend, stored)?;
+        if request.tool_search != xai_grok_sampling_types::ToolSearchMode::Server {
+            // The send projection chooses native vs ordinary search. Preserve
+            // its client carrier, including after a rejected Messages beta.
+            return Ok(());
+        }
         let admitted = request
             .search_admission
             .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted);
@@ -1193,7 +1179,6 @@ impl SessionActor {
     /// The exact tool specs a turn sends before its structured-output append.
     /// Shared with `SnapshotToolDefinitions` so verbatim mirrors preserve the parent schema.
     pub(crate) fn turn_base_tool_specs(&self, defs: &[ToolDefinition]) -> Vec<ToolSpec> {
-        let backend_search_active = self.backend_search_active();
         // apex-waj.86: the operator's per-row withheld names, resolved off the
         // current row. Route-neutral by construction: the admitted-route
         // lowering (responses.rs) is the only consumer of `exposure`, so an
@@ -1204,7 +1189,6 @@ impl SessionActor {
             .unwrap_or_else(|| self.models_manager.current_model_id().0.to_string());
         let deferred = self.models_manager.model_deferred_tools(&model);
         defs.iter()
-            .filter(|td| !backend_search_active || td.function.name != "web_search")
             .map(|td| {
                 let mut spec = ToolSpec::from(td.clone());
                 if deferred.contains(&td.function.name) {
@@ -1773,6 +1757,12 @@ impl SessionActor {
         let request_compression = crate::util::config::resolve_compression(&route, &cfg.base_url);
         let sampler_config = SamplingConfig {
             session_betas: self.sampler_handle.session_betas(),
+            codex_child: self.startup_hints.parent_session_id.as_ref()
+                .filter(|_| self.tool_context.subagent_depth > 0)
+                .map(|parent| xai_grok_sampler::config::CodexChild {
+                    parent_thread_id: parent.clone(),
+                    window_id: self.session_info.id.0.to_string(),
+                }),
             route: Some(route),
             api_key,
             base_url: cfg.base_url,
@@ -1850,6 +1840,11 @@ impl SessionActor {
             model_family,
             strict_responses_input,
             normalize_content_types,
+        };
+        #[cfg(test)]
+        let sampler_config = match &self.switches.mock_session_server {
+            Some(server) => super::auth_retry_budget_tests::loopback_config(server, sampler_config),
+            None => sampler_config,
         };
         #[cfg(test)]
         tests::record_binding_config("assembled", &sampler_config);
@@ -3601,8 +3596,15 @@ impl SessionActor {
             }
         };
         let messages = items.iter().filter(|item| matches!(item, ConversationItem::Assistant(_))).count();
-        self.chat_state_handle.push_attempt_response(items, usage_reported, head, stop)
+        let accepted = self.chat_state_handle
+            .push_attempt_response_status(items, usage_reported, head, stop)
             .await.ok_or_else(|| acp::Error::internal_error().data("response owner unavailable"))?;
+        if !accepted {
+            return Err(crate::sampling::error::local_error(
+                "stale_search_response",
+                "The turn was cancelled or its history changed before tool search finished.",
+            ));
+        }
         for _ in 0..messages {
             self.signals_handle().record_assistant_message();
         }

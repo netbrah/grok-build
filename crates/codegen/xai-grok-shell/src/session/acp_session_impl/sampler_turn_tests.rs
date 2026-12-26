@@ -2341,13 +2341,7 @@ async fn assert_native_membership(
     let mut other_row = admitted_row.clone();
     other_row.api_backend = ApiBackend::Responses;
     let admitted = candidates.clone().select_for_row(&admitted_row);
-    let excluded = candidates.select_for_row(&other_row);
-    let other_names: BTreeSet<_> = excluded.iter().map(|s| s.name.clone()).collect();
-    let dropped: BTreeSet<_> = admitted
-        .iter()
-        .map(|s| s.name.clone())
-        .filter(|name| !other_names.contains(name))
-        .collect();
+    let other = candidates.select_for_row(&other_row);
     let operator_deferred: BTreeSet<_> = builtins
         .iter()
         .filter(|s| s.exposure == ToolExposure::Deferred)
@@ -2360,17 +2354,14 @@ async fn assert_native_membership(
         .filter(|name| !operator_deferred.contains(name))
         .collect();
     assert_eq!(
-        dropped, expected_members,
-        "U3 membership must equal the qualified typed subset of the captured snapshot"
-    );
-    assert_eq!(
         deferred, expected_members,
         "U3 Deferred proxy must equal the same qualified typed subset"
     );
+    let expected_other: Vec<_> = full.into_iter().chain(native_selected_mcp(&mcp)).collect();
     assert_native_specs(
-        &excluded,
-        &full,
-        "U3 non-Messages builtin prefix must remain complete",
+        &other,
+        &expected_other,
+        "Both wires must retain the same permission-filtered registry before projection",
     );
     let expected: Vec<_> = builtins
         .into_iter()
@@ -2519,69 +2510,37 @@ async fn typed_mcp_registration_reaches_messages_deferred_declarations() {
                 }
                 assert_eq!(budgets, [(1, 0)], "U3 integrated candidate build must invoke the image-budget builder exactly once");
             }
-            let eligible = backend == ApiBackend::Messages && flag;
-            let body = native_lowered_body(&request, &backend);
-            let control_body = native_lowered_body(&baseline, &backend);
-            assert_eq!(request.search_admission, baseline.search_admission);
-            if eligible {
-                assert!(request.search_admission.unwrap().admitted());
-                assert!(baseline.search_admission.unwrap().admitted());
-                let bm25 = serde_json::json!({"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"});
-                let mut placeholders = Vec::new();
-                for (wire, client_count) in [(&body, request.tools.len()), (&control_body, baseline.tools.len())] {
-                    let tools = wire["tools"].as_array().unwrap();
-                    assert_eq!(tools.last(), Some(&bm25), "the search definition alone must not stand in for qualified MCP declarations");
-                    let found: Vec<_> = tools.iter().enumerate().filter(|(_, tool)| tool["name"] == "DeferredToolPlaceholder").collect();
-                    assert_eq!(found.len(), 1);
-                    assert_eq!(found[0].0, client_count);
-                    assert_eq!(found[0].1["defer_loading"], true);
-                    assert_eq!(tools.len(), client_count + 2, "fresh D2 region is empty before checking MCP declarations");
-                    placeholders.push(found[0].1);
-                }
-                assert_eq!(placeholders[0], placeholders[1], "unchanged placeholder is an anti-vacuity control, not an MCP member");
-            }
-            let expected: Vec<_> = builtins.iter().cloned().chain(if eligible { native_selected_mcp(&mcp) } else { Vec::new() }).collect();
-            assert_native_specs(&request.tools, &expected, "U3 real registration must reach exact qualified deferred declarations");
-            assert_eq!(request.search_admission, baseline.search_admission);
+            let mut expected = builtins;
+            expected.extend(native_selected_mcp(&mcp));
             let mut expected_request = baseline.clone();
             expected_request.tools = expected;
-            assert_eq!(format!("{request:?}"), format!("{expected_request:?}"), "U3 additive build changes only selected tools from the isolated legacy baseline");
-            if !eligible {
-                assert_eq!(body, control_body, "U3 non-admitting MCP rows must equal the full isolated legacy body");
-                continue;
-            }
-            assert!(baseline.search_admission.unwrap().admitted(), "builtin-only admission is an anti-vacuity control");
-            assert!(request.items.iter().all(|item| matches!(item, ConversationItem::System(_) | ConversationItem::User(_))), "fresh conversation has no D2 materialisations");
+            assert_native_specs(&request.tools, &expected_request.tools, "all rows retain the qualified registry");
+            assert_eq!(request.items.len(), baseline.items.len());
+            assert!(request.items.iter().all(|item| matches!(item,
+                ConversationItem::System(_) | ConversationItem::User(_))));
+            let messages_client = backend == ApiBackend::Messages && flag;
+            let responses_client = backend == ApiBackend::Responses && flag;
+            let mut projected = request.clone();
+            projected.tool_search = xai_grok_sampling_types::ToolSearchMode::Client;
+            projected.project_deferred_tools(&backend, responses_client, messages_client, false);
+            let body = native_lowered_body(&projected, &backend);
             let tools = body["tools"].as_array().unwrap();
-            let control_tools = control_body["tools"].as_array().unwrap();
-            let placeholder = "DeferredToolPlaceholder";
-            let clients: Vec<_> = tools.iter().filter(|tool| tool.get("input_schema").is_some() && tool["name"] != placeholder).cloned().collect();
-            let control_clients: Vec<_> = control_tools.iter().filter(|tool| tool.get("input_schema").is_some() && tool["name"] != placeholder).cloned().collect();
-            let mut expected_clients = control_clients.clone();
-            expected_clients.extend(mcp.iter().map(|spec| serde_json::json!({
-                "name": spec.name, "description": spec.description,
-                "input_schema": spec.parameters, "defer_loading": true,
-            })));
-            assert_eq!(clients, expected_clients, "U3 parsed Messages client region must preserve exact builtin objects and qualified schemas/order");
-            let deferred_names: Vec<_> = clients.iter().filter(|tool| tool.get("defer_loading").is_some()).map(|tool| {
-                assert_eq!(tool["defer_loading"], true);
-                tool["name"].as_str().unwrap()
-            }).collect();
-            assert_eq!(deferred_names, ["alpha__lookup", "zeta__fetch"], "only qualified MCP clients are deferred in the client region");
-            assert!(control_clients.iter().all(|tool| tool.get("defer_loading").is_none()));
-            let placeholders: Vec<_> = tools.iter().enumerate().filter(|(_, tool)| tool["name"] == placeholder).collect();
-            let control_placeholders: Vec<_> = control_tools.iter().enumerate().filter(|(_, tool)| tool["name"] == placeholder).collect();
-            assert_eq!(placeholders.len(), 1);
-            assert_eq!(control_placeholders.len(), 1);
-            assert_eq!(placeholders[0].0, clients.len());
-            assert_eq!(control_placeholders[0].0, control_clients.len());
-            assert_eq!(placeholders[0].1, control_placeholders[0].1, "inherited placeholder must remain byte-equivalent to the builtin control");
-            assert_eq!(placeholders[0].1["defer_loading"], true);
-            let search = serde_json::json!({"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"});
-            assert_eq!(tools.last(), Some(&search));
-            assert_eq!(control_tools.last(), Some(&search));
-            assert_eq!(tools.len(), clients.len() + 2, "D2 region is empty and BM25 follows the single placeholder");
-            assert_eq!(control_tools.len(), control_clients.len() + 2);
+            for tool in &mcp {
+                assert!(!tools.iter().any(|t| t["name"] == tool.name || t["function"]["name"] == tool.name));
+            }
+            assert!(tools.iter().all(|tool| tool["type"] != "tool_search_tool_bm25_20251119"));
+            let placeholders: Vec<_> = tools.iter().filter(|tool| tool["name"] == "DeferredToolPlaceholder").collect();
+            assert_eq!(placeholders.len(), usize::from(messages_client));
+            if let Some(placeholder) = placeholders.first() {
+                assert_eq!(placeholder["defer_loading"], true);
+                assert!(placeholder.get("eager_input_streaming").is_none());
+                assert_eq!(tools.last(), Some(*placeholder));
+            }
+            if responses_client {
+                assert_eq!(projected.responses_tool_entries(), [serde_json::json!({"type":"tool_search","execution":"client"})]);
+            } else {
+                assert_eq!(tools.iter().filter(|t| t["name"] == "search_tool" || t["function"]["name"] == "search_tool").count(), 1);
+            }
         }
     }).await;
 }
@@ -2683,9 +2642,7 @@ async fn actor_row_changes_both_directions_preserve_operator_snapshot() {
             let (request, binding) = native_bound_request(&fixture.actor, candidates).await;
             assert_binding_eq(&binding, &current);
             assert_eq!(request.model.as_deref(), Some(current.config.model.as_str()));
-            let expected: Vec<_> = builtins.into_iter().chain(if built_backend == ApiBackend::Messages && built_flag {
-                native_selected_mcp(&mcp)
-            } else { Vec::new() }).collect();
+            let expected: Vec<_> = builtins.into_iter().chain(native_selected_mcp(&mcp)).collect();
             let legacy = native_legacy_request(&control.actor, expected.clone()).await;
             let context = format!("{prepared_backend:?}/{prepared_flag} -> {built_backend:?}/{built_flag}");
             actual_cases.push(serde_json::json!({"case":context,"tools":request.tools,"body":native_lowered_body(&request, &built_backend)}));
@@ -2707,7 +2664,7 @@ async fn actor_row_changes_both_directions_preserve_operator_snapshot() {
         non_messages.api_backend = ApiBackend::Responses;
         let builtin_snapshot = candidates.clone().select_for_row(&non_messages);
         assert!(builtin_snapshot.iter().any(|s| s.name == "z_builtin" && s.exposure == ToolExposure::Deferred));
-        assert!(builtin_snapshot.iter().all(|s| s.name != "web_search"));
+        assert!(builtin_snapshot.iter().any(|s| s.name == "web_search"));
         let mut current = fixture.actor.chat_state_handle.capture_transport_binding().await.unwrap();
         current.config.model = "native-build-row".into();
         current.config.api_backend = ApiBackend::Responses;
@@ -2741,8 +2698,9 @@ async fn actor_row_changes_both_directions_preserve_operator_snapshot() {
         fixture.actor.chat_state_handle.install_transport_binding(current.clone()).await.unwrap();
         let (request, binding) = native_bound_request(&fixture.actor, candidates).await;
         assert_binding_eq(&binding, &current);
-        assert!(request.tools.is_empty());
-        assert!(!request.search_admission.unwrap().admitted(), "U3 admission must use the selected empty surface, not the candidate inventory");
+        assert_eq!(request.tools.len(), 2);
+        assert!(request.tools.iter().all(|spec| spec.exposure == ToolExposure::Deferred));
+        assert!(request.search_admission.unwrap().admitted(), "A registry made entirely of MCP tools is searchable");
     }).await;
 }
 
@@ -2878,7 +2836,6 @@ async fn normal_turn_retries_with_pinned_non_mcp_tools_after_model_switch() {
                 assert_binding_eq(binding, expected_binding);
                 assert!(request.search_admission.unwrap().admitted());
                 let expected_tools: Vec<_> = builtins.iter()
-                    .filter(|spec| !backend_search || spec.name != "web_search")
                     .cloned().map(|mut spec| {
                         spec.exposure = if spec.name == deferred { ToolExposure::Deferred } else { ToolExposure::Immediate };
                         spec
@@ -2892,6 +2849,7 @@ async fn normal_turn_retries_with_pinned_non_mcp_tools_after_model_switch() {
                 let mut expected_request = request.clone();
                 expected_request.tools = expected_tools;
                 expected_request.hosted_tools = expected_hosted;
+                expected_request.project_deferred_tools(&ApiBackend::Messages, false, false, false);
                 let expected_body = native_lowered_body(&expected_request, &ApiBackend::Messages);
                 let sent = server.requests().into_iter().filter(|sent| sent.path == "/v1/messages").nth(index).unwrap();
                 assert_eq!(sent.authorization, Some(format!("Bearer {}-fixture-key", expected_binding.config.model)));
@@ -2901,7 +2859,7 @@ async fn normal_turn_retries_with_pinned_non_mcp_tools_after_model_switch() {
                 let clients = body["tools"].as_array().unwrap();
                 for spec in &mcp {
                     let declared: Vec<_> = clients.iter().filter(|tool| tool["name"] == spec.name).collect();
-                    assert_eq!(declared, vec![&serde_json::json!({"name":spec.name,"description":spec.description,"input_schema":spec.parameters,"defer_loading":true})]);
+                    assert!(declared.is_empty(), "a retry must not promote an unloaded schema");
                 }
             }
             assert_eq!(observed_native_snapshots().len(), 1, "the registry snapshot stays once per turn across a row switch");

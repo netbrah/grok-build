@@ -1188,6 +1188,8 @@ impl SessionActor {
             });
         }
         let model_id = self.current_model_id().await;
+        #[cfg(test)]
+        super::native_messages_replay_tests::u6_preparation_boundary().await;
         self.flush_native_agent_messages().await;
         let (respond_to, persisted) = oneshot::channel();
         if self

@@ -857,6 +857,7 @@ async fn read_parent_sampling_config(
             );
             let inherited = xai_grok_sampler::SamplerConfig {
                 session_betas: Default::default(),
+                codex_child: None,
                 route: Some(route.clone()),
                 api_key: creds.api_key.filter(|_| {
                     creds.auth_type != xai_chat_state::AuthType::SessionToken || session_allowed

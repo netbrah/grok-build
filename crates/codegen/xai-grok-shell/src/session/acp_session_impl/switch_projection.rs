@@ -131,13 +131,8 @@ pub(crate) fn demote_selected_for_client_discovery(
     }
 }
 
-/// The post-strip vote on a declared tool surface, before the history demote
-/// (n9, harness-lead ruling commitcomment-213908647). Every production site that
-/// derives the native mode goes through [`vote_native_history`] and then
-/// [`NativeModeVote::settle`], so the Messages bridge strip (ruling 1) and the
-/// client-kind discovery demote (ruling 4) cannot drift between the primary
-/// turn, `current_row_native_history`, the side call, compaction, and the idle
-/// model switch.
+/// Legacy proof fixtures can still exercise a selected history. Production
+/// discovery is always derived from accepted neutral records on the branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use = "a Selected vote must be settled against the history"]
 pub(crate) struct NativeModeVote {
@@ -164,9 +159,23 @@ impl NativeModeVote {
     }
 }
 
+#[cfg(not(test))]
+pub(crate) fn vote_native_history<T>(
+    _: &xai_grok_sampling_types::ApiBackend,
+    _: bool,
+    _: &[T],
+    _: impl Fn(&T) -> &str,
+) -> NativeModeVote {
+    NativeModeVote {
+        requirement: NativeHistoryRequirement::Inactive,
+        needs_history: false,
+    }
+}
+
 /// Vote the native mode over the post-strip surface of `declared`. A
 /// `HISTORY_S3_TEST_REQUIREMENT` force is returned as forced and is never
 /// demoted, as on the primary turn.
+#[cfg(test)]
 pub(crate) fn vote_native_history<T>(
     backend: &xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
@@ -292,6 +301,7 @@ pub(crate) fn log_native_history_defect(message: &str) {
 /// declared tool surface; every other row is `Inactive`. The xAI capability
 /// field is not on the row, so this does not consult a base URL. Do not key
 /// this decision off the model name.
+#[cfg(test)]
 pub(crate) fn row_native_history_eligible(
     backend: xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
@@ -365,23 +375,12 @@ pub(crate) fn row_selector_opt_in_carry(
     }
 }
 
-/// True only inside a test that opted into the per-row selector.
+#[cfg(test)]
 fn row_selector_opted_in() -> bool {
-    #[cfg(test)]
-    {
-        ROW_SELECTOR_OPT_IN_DEPTH.with(|depth| depth.get() > 0)
-    }
-    #[cfg(not(test))]
-    {
-        false
-    }
+    ROW_SELECTOR_OPT_IN_DEPTH.with(|depth| depth.get() > 0)
 }
 
-/// Production native-history decision. Pinned to `Inactive` on every row
-/// until the cutover (harness-lead ruling 2 on #36: production must resolve
-/// Inactive and match base behaviour). The per-row predicate is wired but
-/// only answers when a test opts in with `ROW_SELECTOR_OPT_IN`;
-/// `HISTORY_S3_TEST_REQUIREMENT`, when set, still wins.
+/// Legacy selectors exist only for migration and replay proof fixtures.
 pub(crate) fn select_native_history(
     backend: xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
@@ -391,6 +390,7 @@ pub(crate) fn select_native_history(
     if let Ok(requirement) = HISTORY_S3_TEST_REQUIREMENT.try_with(|requirement| *requirement) {
         return requirement;
     }
+    #[cfg(test)]
     if row_selector_opted_in() {
         return row_native_history_eligible(backend, supports_search_tool, has_searchable_tools);
     }
@@ -414,12 +414,13 @@ pub(crate) fn history_s3_forced() -> bool {
 }
 
 impl SessionActor {
+    #[cfg(not(test))]
     pub(super) async fn current_row_native_history(&self) -> NativeHistoryRequirement {
-        // Production is pinned Inactive (harness-lead ruling 2 on #36), so it
-        // does not read the row or the bridge here: no await is added on the
-        // parent-message, interjection, tool-call, compaction or setup paths
-        // that base ran without one. A test override still answers, and a test
-        // that opts into the row selector reads the row below.
+        NativeHistoryRequirement::Inactive
+    }
+
+    #[cfg(test)]
+    pub(super) async fn current_row_native_history(&self) -> NativeHistoryRequirement {
         if !row_selector_opted_in() {
             return select_native_history(
                 xai_grok_sampling_types::ApiBackend::ChatCompletions,

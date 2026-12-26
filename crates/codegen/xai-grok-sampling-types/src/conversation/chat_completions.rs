@@ -122,8 +122,9 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
             let tool_calls: Vec<ToolCallRequest> = a
                 .tool_calls
                 .into_iter()
-                .map(|tc| {
-                    let arguments = sanitize_tool_arguments(&tc.id, &tc.name, tc.arguments.clone());
+                .enumerate()
+                .map(|(ordinal, tc)| {
+                    let arguments = tc.function_arguments(a.replay.as_deref(), ordinal);
                     ToolCallRequest::function(
                         crate::project_stored_tool_call_name(tc.namespace.as_deref(), &tc.name),
                         arguments.as_ref().to_owned(),
@@ -283,7 +284,8 @@ impl From<ChatResponseMessage> for ConversationItem {
 }
 
 impl From<ConversationRequest> for ChatCompletionRequest {
-    fn from(req: ConversationRequest) -> Self {
+    fn from(mut req: ConversationRequest) -> Self {
+        req.project_deferred_tools(&crate::ApiBackend::ChatCompletions, false, false, false);
         let messages: Vec<ChatRequestMessage> = conversation_to_chat_messages(req.items);
 
         let tools_is_empty = req.tools.is_empty();

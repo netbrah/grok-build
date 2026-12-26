@@ -19,6 +19,7 @@ async-openai = { workspace = true }
 xai-tty-utils = { workspace = true }
 xai-grok-auth = { workspace = true }
 xai-grok-config = { path = "../xai-grok-config" }
+xai-grok-sampling-types = { path = "../xai-grok-sampling-types" }
 xai-grok-permission-rules = { workspace = true }
 xai-grok-extra-ca = { workspace = true }
 xai-grok-feedback = { workspace = true }

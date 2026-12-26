@@ -33,6 +33,13 @@ pub(super) const PROVIDER_NATIVE_SEARCH_REPLAY_SUMMARY: &str =
 pub fn response_to_conversation_items(
     response: rs::Response,
 ) -> std::result::Result<Vec<ConversationItem>, crate::SamplingError> {
+    if response.output.iter().any(|item| matches!(item, rs::OutputItem::Message(m)
+        if m.content.iter().any(|part| matches!(part, rs::OutputMessageContent::Refusal(_)))))
+    {
+        return Err(crate::SamplingError::StreamError {
+            error_type: "refusal".into(), message: "Provider policy refusal".into(), code: None,
+        });
+    }
     let model_id = response.model.clone();
     let model_fingerprint = response
         .metadata
@@ -55,6 +62,7 @@ pub fn response_to_conversation_items(
     for item in response.output {
         match item {
             rs::OutputItem::Message(msg) => {
+                let start = content.len();
                 for content_part in msg.content {
                     if let rs::OutputMessageContent::OutputText(text_content) = content_part {
                         if !content.is_empty() {
@@ -63,6 +71,26 @@ pub fn response_to_conversation_items(
                         content.push_str(&text_content.text);
                     }
                 }
+                if content.len() > start {
+                    replay.message_phases.push((content.len(), msg.phase));
+                }
+            }
+            rs::OutputItem::CustomToolCall(ct) if ct.name == "apply_patch" => {
+                if !matches!(response.status, rs::Status::Completed)
+                    || ct.namespace.as_deref().is_some_and(|ns| ns != "functions")
+                    || ct.call_id.is_empty()
+                {
+                    return Err(crate::SamplingError::serialization_message("invalid custom patch call"));
+                }
+                crate::patch_parser::parse_patch(&ct.input).map_err(crate::SamplingError::serialization_message)?;
+                replay.custom_calls.insert(tool_calls.len());
+                replay.item_ids.insert(tool_calls.len(), ct.id);
+                tool_calls.push(ToolCall {
+                    namespace: None,
+                    id: ct.call_id.into(),
+                    name: ct.name,
+                    arguments: serde_json::json!({"patch": ct.input}).to_string().into(),
+                });
             }
             rs::OutputItem::FunctionCall(fc) => {
                 if let Some(id) = fc.id.filter(|id| !id.is_empty()) {
@@ -189,7 +217,8 @@ pub fn response_to_conversation_items(
 
     tracing::info!(model_id = %model_id, ?model_fingerprint, ?reasoning_effort, "response_to_conversation_items setting model metadata on AssistantItem");
     items.push(ConversationItem::Assistant(AssistantItem {
-        replay: (!replay.item_ids.is_empty()).then(|| Box::new(replay)),
+        replay: (!replay.item_ids.is_empty() || replay.message_phases.iter().any(|(_, phase)| phase.is_some()))
+            .then(|| Box::new(replay)),
         content: Arc::<str>::from(content),
         tool_calls,
         model_id: Some(model_id),
@@ -485,8 +514,11 @@ impl From<&ConversationRequest> for rs::CreateResponse {
                         strict: Some(true),
                     },
                 ),
-                verbosity: None,
-            });
+                verbosity: req.verbosity.clone(),
+            }).or_else(|| req.verbosity.clone().map(|verbosity| rs::ResponseTextParam {
+                format: rs::TextResponseFormatConfiguration::Text,
+                verbosity: Some(verbosity),
+            }));
 
         rs::CreateResponse {
             background: None,
@@ -505,7 +537,8 @@ impl From<&ConversationRequest> for rs::CreateResponse {
                 .prompt_cache_key
                 .clone()
                 .or_else(|| req.x_grok_conv_id.clone()),
-            prompt_cache_retention: None,
+            #[allow(deprecated, reason = "CL-304 gates the legacy retention field at final send")]
+            prompt_cache_retention: req.prompt_cache_retention,
             reasoning: Some(rs::Reasoning {
                 effort: req.reasoning_effort.map(|e| e.to_responses_api()),
                 // merge: one summary. Local default is Concise; None omits the field.
@@ -514,7 +547,7 @@ impl From<&ConversationRequest> for rs::CreateResponse {
                 context: None,
             }),
             safety_identifier: None,
-            service_tier: None,
+            service_tier: req.service_tier.clone(),
             store: None,
             stream: None,
             stream_options: None,
@@ -645,16 +678,31 @@ pub(super) fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<r
             let mut items = Vec::new();
 
             if !a.content.is_empty() {
-                items.push(rs::InputItem::EasyMessage(rs::EasyInputMessage {
+                let message = |text: &str, phase| rs::InputItem::EasyMessage(rs::EasyInputMessage {
                     r#type: rs::MessageType::Message,
                     role: rs::Role::Assistant,
-                    content: rs::EasyInputContent::Text(a.content.as_ref().to_owned()),
-                    phase: None,
-                }));
+                    content: rs::EasyInputContent::Text(text.to_owned()),
+                    phase,
+                });
+                let mut start = 0;
+                if let Some(replay) = &a.replay {
+                    for &(end, phase) in &replay.message_phases {
+                        let Some(text) = a.content.get(start..end) else { break };
+                        items.push(message(text, phase));
+                        start = end;
+                        if a.content.get(start..).is_some_and(|tail| tail.starts_with('\n')) {
+                            start += 1;
+                        }
+                    }
+                }
+                if start != a.content.len() {
+                    items.clear();
+                    items.push(message(&a.content, None));
+                }
             }
 
             for (ordinal, tc) in a.tool_calls.iter().enumerate() {
-                let arguments = sanitize_tool_arguments(&tc.id, &tc.name, tc.arguments.clone());
+                let arguments = tc.function_arguments(a.replay.as_deref(), ordinal);
                 items.push(rs::InputItem::Item(rs::Item::FunctionCall(
                     rs::FunctionToolCall {
                         call_id: tc.id.as_ref().to_owned(),
@@ -895,6 +943,10 @@ fn flat_function_tool(spec: &ToolSpec, lowers_defer: bool) -> rs::Tool {
 /// Namespaced specs are not judged by bare name. A catalog-key collision is a
 /// guard: selection already kept the member inside its namespace.
 fn hosted_name_collision(spec: &ToolSpec, hosted_tools: &[HostedTool]) -> bool {
+    // The final Responses encoder aliases reserved client names before dispatch.
+    if spec.name == "web_search" && spec.exposure == ToolExposure::Immediate {
+        return false;
+    }
     let catalog_collision = hosted_tools.iter().any(|hosted| hosted.wire_name() == spec.name);
     if spec.namespace.is_some() {
         debug_assert!(
@@ -1141,13 +1193,7 @@ pub(super) fn hosted_tool_search_declaration() -> serde_json::Value {
 pub(super) fn responses_route_body(req: &ConversationRequest) -> serde_json::Value {
     let mut body = serde_json::to_value(rs::CreateResponse::from(req))
         .expect("CreateResponse serializes");
-    let extras =
-        extra_tool_entries_for_route(
-            &req.hosted_tools,
-            req.search_admission,
-            req.tool_search,
-            &req.tools,
-        );
+    let extras = req.responses_tool_entries();
     splice_responses_extra_tools(&mut body, extras);
     body
 }

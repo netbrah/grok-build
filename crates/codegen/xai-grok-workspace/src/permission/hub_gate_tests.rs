@@ -143,7 +143,11 @@ fn daemon_tool_table() -> Vec<(&'static str, Value, Class)> {
 async fn daemon_session(
     handle: &crate::handle::WorkspaceHandle,
 ) -> Arc<crate::session::WorkspaceSession> {
-    daemon_session_at(handle, "gate", None).await
+    let session = daemon_session_at(handle, "gate", None).await;
+    // Permission stores are keyed by repository root. A TMPDIR inside a
+    // checkout would let the other gate tests' persisted grants leak in.
+    git2::Repository::init(session.cwd()).expect("isolated permission store");
+    session
 }
 /// A daemon-toolset session bound at `cwd`, or at the served root when `None`.
 async fn daemon_session_at(
@@ -198,6 +202,7 @@ async fn settle_at_cwd_with(
         transport,
         gate,
         StateFileAccess::Plain,
+        None,
     )
     .await
 }
@@ -272,6 +277,80 @@ impl PermissionHookTransport for StubTransport {
         Ok(self.reply.clone())
     }
 }
+#[tokio::test]
+async fn apply_patch_hub_previews_ordered_writes_and_rechecks_policy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use xai_grok_tools::registry::types::{ToolConfig, ToolServerConfig};
+
+    let handle = make_handle();
+    let session = handle
+        .create_session_with_config(
+            "patch",
+            None,
+            Some(ToolServerConfig {
+                tools: vec![ToolConfig::from_id("Codex:apply_patch")],
+                behavior_preset: None,
+            }),
+            CapabilityMode::All,
+            None,
+            false,
+        )
+        .unwrap();
+    git2::Repository::init(session.cwd()).expect("isolated permission store");
+    let toolset = session.toolset();
+    let inventory = toolset.inventory();
+    let args = json!({
+        "patch": "*** Begin Patch\n*** Add File: src.txt\n+old\n*** Update File: src.txt\n*** Move to: dst.txt\n-old\n+new\n*** End Patch"
+    });
+    let validate = || inventory.validate_call("apply_patch", &args).unwrap();
+    assert!(
+        validate().approve(true).is_err(),
+        "approval needs a staged plan"
+    );
+    let permitted = Arc::new(AtomicBool::new(true));
+    let policy = permitted.clone();
+    let mut request = validate();
+    request
+        .prepare_patch(&toolset.resources, session.cwd(), false, move || {
+            policy.load(Ordering::SeqCst)
+        })
+        .await
+        .unwrap();
+    let transport = StubTransport::new(json!({"outcome":"approve"}));
+    settle(
+        &session,
+        session.cwd(),
+        "apply_patch",
+        "edit",
+        &args,
+        Some(&transport),
+        PromptGate::PreRun,
+        StateFileAccess::Plain,
+        request.patch_plan(),
+    )
+    .await
+    .unwrap();
+    let src = session.cwd().join("src.txt");
+    let dst = session.cwd().join("dst.txt");
+    let payload = transport.seen.lock()[0].clone();
+    assert_eq!(payload["edit_file_paths"], json!([src, dst, src]));
+    assert_eq!(payload["locations"].as_array().unwrap().len(), 3);
+    let diffs = payload["content"].as_array().unwrap();
+    assert_eq!(diffs.len(), 3);
+    assert_eq!(diffs[0]["newText"], "old\n");
+    assert_eq!(diffs[1]["newText"], "new\n");
+    assert_eq!(diffs[2]["oldText"], "old\n");
+    assert!(!src.exists() && !dst.exists());
+
+    let mut ctx = xai_tool_runtime::ToolCallContext::default();
+    ctx.insert(request.approve(true).unwrap());
+    handle.bind_tool_dispatch(session.session_id(), &toolset, &mut ctx);
+    permitted.store(false, Ordering::SeqCst);
+    let call = toolset.call_with_context("apply_patch", args, ctx).await;
+    assert!(matches!(call, Err(error) if error.to_string().contains("new approval")));
+    assert!(!src.exists() && !dst.exists());
+}
+
 #[tokio::test]
 async fn reads_run_unasked_and_undecodable_calls_return_the_toolset_error() {
     let handle = make_handle();
@@ -743,7 +822,6 @@ async fn the_protected_target_floor_prompts_whatever_the_grants_say() {
 async fn the_ambient_git_scan_runs_on_the_hub_path() {
     let handle = make_handle();
     let session = daemon_session(&handle).await;
-    git2::Repository::init(session.cwd()).expect("checkout");
     let status = json!({"command": "git status", "description": "status"});
     settle_at_cwd(&session, "run_terminal_command", "c1", &status, None)
         .await
@@ -942,6 +1020,7 @@ async fn an_always_answer_under_the_served_root_holds_for_sibling_conversations(
         Some(&always),
         PromptGate::PreRun,
         StateFileAccess::Plain,
+        None,
     )
     .await
     .expect("approved");
@@ -964,6 +1043,7 @@ async fn an_always_answer_under_the_served_root_holds_for_sibling_conversations(
         Some(&never),
         PromptGate::PreRun,
         StateFileAccess::Plain,
+        None,
     )
     .await
     .expect("the sibling conversation inherits the grant without asking");
@@ -978,6 +1058,7 @@ async fn an_always_answer_under_the_served_root_holds_for_sibling_conversations(
         Some(&always_in_repo),
         PromptGate::PreRun,
         StateFileAccess::Plain,
+        None,
     )
     .await
     .expect("approved");
@@ -1003,6 +1084,7 @@ async fn an_always_answer_under_the_served_root_holds_for_sibling_conversations(
         Some(&always_bash),
         PromptGate::PreRun,
         StateFileAccess::Plain,
+        None,
     )
     .await
     .expect("approved");

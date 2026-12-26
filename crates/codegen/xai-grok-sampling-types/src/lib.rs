@@ -17,6 +17,11 @@ pub mod catalog_wire;
 pub mod conversation;
 pub mod doom_loop;
 pub mod error;
+mod file_edit;
+pub use file_edit::FileEditToolProfile;
+pub mod patch_parser;
+pub use xai_grok_session_kernel::pairing::{PatchMode, ToolCallKind};
+pub use xai_grok_session_kernel::pairing::FileEditToolProfile as KernelEditProfile;
 pub mod gemini;
 pub mod interactions;
 pub mod messages;
@@ -31,7 +36,7 @@ pub mod types;
 
 pub use self::capabilities::*;
 pub use self::catalog_wire::{
-    CatalogFamily, catalog_family, infer_api_backend, infer_reasoning_efforts, resolve_api_backend,
+    CatalogFamily, catalog_family, gpt_at_least, infer_api_backend, infer_reasoning_efforts, resolve_api_backend,
     resolve_family, resolve_reasoning_efforts,
 };
 pub use self::conversation::*;

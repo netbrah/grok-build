@@ -79,6 +79,7 @@
 
 use super::*;
 
+#[cfg(test)]
 pub(crate) fn clean_orphaned_items(items: &[ConversationItem]) -> Vec<ConversationItem> {
     super::HistoryProjector::wire_history(items, super::ReplayWire::Messages, true).items
 }
@@ -928,13 +929,23 @@ pub(super) fn generated_messages_declarations(
         emitted
     };
     let admitted = req.search_admission.is_some_and(SearchAdmission::admitted);
-    let placeholder = admitted.then(|| ToolParam::Custom(crate::messages::ToolCustom {
+    let placeholder_needed = match &req.deferred_projection {
+        Some(deferred::DeferredProjection::Messages { placeholder, .. }) => *placeholder,
+        Some(_) => false,
+        None => admitted,
+    };
+    if req.deferred_projection.is_some() {
+        configured.retain(|tool| !matches!(tool, ToolParam::Server(
+            ToolServer::ToolSearchToolBm2520251119 { .. } | ToolServer::ToolSearchToolRegex20251119 { .. }
+        )));
+    }
+    let placeholder = placeholder_needed.then(|| ToolParam::Custom(crate::messages::ToolCustom {
         name: "DeferredToolPlaceholder".to_owned(),
         description: Some("Reserved placeholder that keeps deferred tool loading active; never call this tool.".to_owned()),
         input_schema: serde_json::json!({"type":"object","properties":{}}),
         cache_control: None, defer_loading: Some(true),
     }));
-    let fallbacks = if admitted {
+    let fallbacks = if admitted && req.deferred_projection.is_none() {
         if let Some(variants) = &req.tool_search_variants {
             // An explicit list owns the native search subset, not other server tools.
             configured.retain(|tool| {
@@ -1025,10 +1036,30 @@ pub fn messages_server_discovery_raw_round_trips(item: &tool_search::ToolSearchI
 pub fn has_non_raw_messages_discovery(items: &[ConversationItem]) -> bool {
     let mut native_calls = std::collections::BTreeSet::new();
     let mut native_answers = std::collections::BTreeSet::new();
+    let mut pending_references = std::collections::BTreeSet::new();
     for retained in items {
         let ConversationItem::Discovery { item } = retained else {
             continue;
         };
+        // A reloaded legacy server pair has neutral records. Its original
+        // blocks are still verified against the legacy ledger before use.
+        if item.record_source == Some(super::deferred::SearchSource::Reference) {
+            let Some(id) = item.call_id() else {
+                return true;
+            };
+            if !item.is_completed() || item.search_instance() != 0 {
+                return true;
+            }
+            match item.kind() {
+                tool_search::ToolSearchKind::Call if native_calls.insert(id.to_owned()) => {
+                    pending_references.insert(id);
+                }
+                tool_search::ToolSearchKind::Output
+                    if pending_references.remove(id) && native_answers.insert(id.to_owned()) => {}
+                _ => return true,
+            }
+            continue;
+        }
         match item.kind() {
             tool_search::ToolSearchKind::Call
             | tool_search::ToolSearchKind::Output
@@ -1062,7 +1093,7 @@ pub fn has_non_raw_messages_discovery(items: &[ConversationItem]) -> bool {
             }
         }
     }
-    false
+    !pending_references.is_empty()
 }
 
 pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::MessagesRequest {
@@ -1073,6 +1104,14 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
 pub fn build_messages_request_for_session(
     req: &ConversationRequest,
     demoted: &[crate::AnthropicBeta],
+) -> crate::messages::MessagesRequest {
+    build_messages_request_inner(req, demoted, false)
+}
+
+pub(super) fn build_messages_request_inner(
+    req: &ConversationRequest,
+    demoted: &[crate::AnthropicBeta],
+    marked_continuation: bool,
 ) -> crate::messages::MessagesRequest {
     use crate::messages::{
         ContentBlock, Message, MessageContent, MessageRole, MessagesRequest, MessagesRequestParts,
@@ -1137,16 +1176,13 @@ pub fn build_messages_request_for_session(
         }
     }
 
-    let native_live_pending =
-        native_messages_selected && native_calls.iter().any(|id| !native_answers.contains(id));
+    let native_live_pending = native_messages_selected
+        && (marked_continuation || native_calls.iter().any(|id| !native_answers.contains(id)));
     // A live handoff must retain every original client obligation for the encoder.
     // Use the local `items` (already F3-dropped when Selected) so a now-unpending
     // history still gets adjacency cleanup.
-    let items = if native_live_pending {
-        super::HistoryProjector::wire_history(&items, super::ReplayWire::Messages, false).items
-    } else {
-        clean_orphaned_items(&items)
-    };
+    let history = HistoryProjector::wire_history(&items, ReplayWire::Messages, !native_live_pending);
+    let items = history.items;
 
     // D2 Materialise (apex-waj.36 cut 1; SPEC-W2 R-0/R-1/R-5): the /messages
     // wire has no typed discovery item, so the loaded set is replayed as a
@@ -1166,7 +1202,7 @@ pub fn build_messages_request_for_session(
     //
     // Preserve selected native history for its proof. If it still requires
     // a rejected feature, final wire validation will refuse the carrier.
-    let disable_discovery = !native_messages_selected
+    let disable_discovery = req.deferred_projection.is_none() && !native_messages_selected
         && demoted.contains(&crate::AnthropicBeta::MidConversationToolChanges);
     let generated = generated_messages_declarations(req);
     let emitted_server_tools = generated.configured;
@@ -1437,7 +1473,16 @@ pub fn build_messages_request_for_session(
                 if t.is_error {
                     pending_user.extend(content_parts_to_anthropic_blocks(&t.images));
                 }
-                let content = if t.is_error || t.images.is_empty() {
+                let references = match &req.deferred_projection {
+                    Some(deferred::DeferredProjection::Messages { references, .. }) =>
+                        history.source.get(item_idx).and_then(|index| references.get(index)),
+                    _ => None,
+                };
+                let content = if let Some(names) = references {
+                    ToolResultContent::Blocks(names.iter().map(|tool_name|
+                        ContentBlock::ToolReference { tool_name: tool_name.clone() }
+                    ).collect())
+                } else if t.is_error || t.images.is_empty() {
                     ToolResultContent::Text(t.content.as_ref().to_owned())
                 } else {
                     let mut blocks = vec![ContentBlock::Text {
@@ -1913,7 +1958,10 @@ pub fn build_messages_request_for_session(
         // tools[].
         if req.tool_cache_breakpoint == Some(ToolCacheBreakpoint::Last)
             && let Some(ToolParam::Custom(crate::messages::ToolCustom { cache_control, .. })) =
-                mapped.last_mut()
+                mapped.iter_mut().rev().find(|entry| {
+                    req.deferred_projection.is_none()
+                        || !matches!(entry, ToolParam::Custom(tool) if tool.defer_loading == Some(true))
+                })
         {
             *cache_control = Some(crate::messages::CacheControl::ephemeral());
         }
@@ -2145,6 +2193,19 @@ pub fn build_messages_request_for_route(
     sent: &[crate::AnthropicBeta],
     capabilities: crate::ContextManagementCapabilities,
 ) -> crate::messages::MessagesRequest {
+    let projected;
+    let req = if req.tool_search == crate::ToolSearchMode::Server
+        || req.deferred_projection.is_some()
+    {
+        req
+    } else {
+        let mut copy = req.clone();
+        let tier2 = sent.contains(&crate::AnthropicBeta::MidConversationToolChanges)
+            && !demoted.contains(&crate::AnthropicBeta::MidConversationToolChanges);
+        copy.project_deferred_tools(&crate::ApiBackend::Messages, false, tier2, false);
+        projected = copy;
+        &projected
+    };
     let mut request = build_messages_request_for_session(req, demoted);
     if req.prefix_purpose != Some(crate::PrefixPurpose::Utility)
         && sent.contains(&crate::AnthropicBeta::ContextManagement)

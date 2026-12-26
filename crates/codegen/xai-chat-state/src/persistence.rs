@@ -286,6 +286,8 @@ pub mod native {
 
     #[derive(Debug, Clone)]
     pub struct NativeProjectionCompletion {
+        /// Same actor operation as the committed projection used for this send.
+        pub head: crate::TurnHead,
         pub preparation: NativeBoundPreparation,
         pub certificate: NativeHistoryCommitCertificate,
         pub send_record: NativeSearchHistoryV1,
@@ -1249,7 +1251,7 @@ pub mod native {
                                     .ok_or(NativeUnavailable::InvalidReference)?,
                             )
                             .map_err(|_| NativeUnavailable::Fidelity)?;
-                            if !matches!(post.get(index as usize), Some(ConversationItem::Discovery { item }) if item.raw() == &raw)
+                            if !matches!(post.get(index as usize), Some(ConversationItem::Discovery { item }) if item.matches_discovery_evidence(&raw))
                             {
                                 return Err(NativeUnavailable::Fidelity);
                             }

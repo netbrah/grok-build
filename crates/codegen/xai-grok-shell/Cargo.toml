@@ -340,6 +340,10 @@ name = "subagent_bootstrap_regression"
 required-features = ["test-support"]
 
 [[test]]
+name = "test_responses_tools"
+required-features = ["test-support"]
+
+[[test]]
 name = "test_image_strip_recovery"
 required-features = ["test-support"]
 

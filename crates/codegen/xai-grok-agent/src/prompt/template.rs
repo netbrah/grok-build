@@ -431,6 +431,84 @@ mod tests {
     // ── Apply-patch template rendering ───────────────────────────────────
 
     #[test]
+    fn apply_patch_examples_match_the_selected_wire_and_parse() {
+        use crate::prompt::context::{PromptContext, TemplateOverride};
+        use xai_grok_sampling_types::{
+            PatchMode,
+            patch_parser::{FREEFORM_PATCH_EXAMPLE, JSON_PATCH_EXAMPLE},
+        };
+        use xai_grok_tools::implementations::codex::apply_patch::{ApplyPatchInput, parse_patch};
+
+        let ctx = PromptContext {
+            system_prompt: TemplateOverride::Codex,
+            ..Default::default()
+        };
+        for (mode, example, fence) in [
+            (PatchMode::Json, JSON_PATCH_EXAMPLE, "```json\n"),
+            (PatchMode::Freeform, FREEFORM_PATCH_EXAMPLE, "```text\n"),
+        ] {
+            let prompt = ctx
+                .render_with_patch_mode(&default_renderer(), mode)
+                .unwrap();
+            assert_eq!(prompt.matches(example).count(), 1);
+            assert!(!prompt.contains(r#"{"command":"#));
+            let body = prompt
+                .split_once(fence)
+                .unwrap()
+                .1
+                .split_once("\n```")
+                .unwrap()
+                .0;
+            let patch = match mode {
+                PatchMode::Json => serde_json::from_str::<ApplyPatchInput>(body).unwrap().patch,
+                PatchMode::Freeform => body.to_owned(),
+            };
+            let parsed = parse_patch(&patch).unwrap();
+            assert_eq!(
+                parsed.patch,
+                "*** Begin Patch\n*** Add File: note.txt\n+ok\n*** End Patch"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_patch_memory_matches_enabled_policy_and_child_audience() {
+        use crate::prompt::context::{PromptAudience, PromptContext, TemplateOverride};
+        let mut ctx = PromptContext {
+            system_prompt: TemplateOverride::Codex,
+            memory_workspace_path: Some("/memory/project".into()),
+            memory_global_path: Some("/memory/global".into()),
+            ..Default::default()
+        };
+        let renderer = default_renderer();
+        assert!(
+            !ctx.render_with_renderer(&renderer)
+                .unwrap()
+                .contains("<memory>")
+        );
+        ctx.memory_v2_enabled = true;
+        let prompt = ctx.render_with_renderer(&renderer).unwrap();
+        assert!(prompt.contains("<memory>"));
+        assert!(prompt.contains("/memory/project"));
+        assert!(prompt.contains("/memory/global"));
+        assert!(prompt.contains("Read existing files successfully"));
+        ctx.audience = PromptAudience::Subagent;
+        ctx.role_instructions = Some("Review the release.".into());
+        ctx.persona_instructions = Some("Keep feedback concise.".into());
+        let prompt = ctx.render_with_renderer(&renderer).unwrap();
+        assert!(prompt.contains("<role-instructions>\nReview the release.\n</role-instructions>"));
+        assert!(prompt.contains("<persona>\nKeep feedback concise.\n</persona>"));
+        assert!(prompt.contains("Memory is read-only"));
+        assert!(!prompt.contains("Read existing files successfully"));
+        ctx.memory_v2_enabled = false;
+        assert!(
+            !ctx.render_with_renderer(&renderer)
+                .unwrap()
+                .contains("<memory>")
+        );
+    }
+
+    #[test]
     fn test_apply_patch_template_contains_resolved_tool_names() {
         let prompt = render_apply_patch(&default_renderer(), &default_placeholders());
         assert!(prompt.contains("todo_write"), "Should contain 'todo_write'");

@@ -44,7 +44,7 @@ impl NativeHistorySession {
         tokio::sync::mpsc::UnboundedReceiver<xai_chat_state::ChatStateEvent>,
     ) {
         let (session, rx) =
-            Self::open_with_events(server, 0, NativeAckPolicy::Pass, None, true).await;
+            Self::open_with_events(server, 0, NativeAckPolicy::Pass, None, true, None).await;
         (session, rx.expect("chat event receiver requested"))
     }
     async fn with_retries(server: &MockInferenceServer, max_attempts: u32) -> Self {
@@ -62,7 +62,13 @@ impl NativeHistorySession {
     }
     /// Reopen the session `previous` wrote the way a resumed session does: a `Wake` open of the
     /// same directory and a chat state rebuilt from the history loaded from disk.
-    async fn resume(server: &MockInferenceServer, mut previous: NativeHistorySession) -> Self {
+    async fn resume(server: &MockInferenceServer, previous: NativeHistorySession) -> Self {
+        let state = Self::take_resume_state(previous).await;
+        Self::open(server, 0, NativeAckPolicy::Pass, Some(state)).await
+    }
+    async fn take_resume_state(
+        mut previous: NativeHistorySession,
+    ) -> (tempfile::TempDir, crate::session::info::Info) {
         let info = previous.actor.session_info.clone();
         let directory = std::mem::replace(&mut previous.directory, tempfile::tempdir().unwrap());
         for task in previous.tasks.drain(..) {
@@ -71,7 +77,7 @@ impl NativeHistorySession {
         }
         drop(previous);
         tokio::task::yield_now().await;
-        Self::open(server, 0, NativeAckPolicy::Pass, Some((directory, info))).await
+        (directory, info)
     }
     async fn open(
         server: &MockInferenceServer,
@@ -79,7 +85,7 @@ impl NativeHistorySession {
         policy: NativeAckPolicy,
         resume: Option<(tempfile::TempDir, crate::session::info::Info)>,
     ) -> Self {
-        Self::open_with_events(server, max_attempts, policy, resume, false)
+        Self::open_with_events(server, max_attempts, policy, resume, false, None)
             .await
             .0
     }
@@ -89,6 +95,7 @@ impl NativeHistorySession {
         policy: NativeAckPolicy,
         resume: Option<(tempfile::TempDir, crate::session::info::Info)>,
         capture_chat_events: bool,
+        configure: Option<fn(&mut SessionActor)>,
     ) -> (
         Self,
         Option<tokio::sync::mpsc::UnboundedReceiver<xai_chat_state::ChatStateEvent>>,
@@ -224,6 +231,9 @@ impl NativeHistorySession {
             None
         };
         actor.session_info = info;
+        if let Some(configure) = configure {
+            configure(&mut actor);
+        }
         *actor.native_form_latch.lock() = resumed_latch;
         if resumed_prefix_len.is_some() {
             actor.startup_hints.inherited_prefix_len = resumed_prefix_len;
@@ -7677,6 +7687,7 @@ impl U5aPrimarySession {
         let (manager, models) = manager_with_entries();
         let mut entry = entry_with_search_flag("u5a", true);
         entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+        entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
         entry.api_base_url = Some(server.url());
         entry.api_key = Some("u5a-loopback".into());
         manager.insert_test_entry("u5a", entry);
@@ -7691,6 +7702,7 @@ impl U5aPrimarySession {
         binding.config.model = "u5a".into();
         binding.config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
         binding.config.supports_search_tool = true;
+        binding.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
         binding.config.max_completion_tokens = Some(4096);
         binding.config.max_retries = Some(0);
         binding.credentials.api_key = Some("u5a-loopback".into());
@@ -15846,13 +15858,11 @@ fn messages_admitted_first_turn_sends_search_declaration() {
 }
 
 #[test]
-fn responses_admitted_first_turn_declares_deferred_mcp() {
-    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
-    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+fn responses_unverified_first_turn_withholds_deferred_mcp() {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
-        NativeHistoryRequirement::Selected
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Responses, true, true),
+        NativeHistoryRequirement::Inactive
     );
     super::length_salvage_tests::block_on_session(|| {
         super::length_salvage_tests::current_thread_local(async {
@@ -15954,33 +15964,18 @@ fn responses_admitted_first_turn_declares_deferred_mcp() {
                 body.contains("responses admitted first turn"),
                 "missing primary responses body: {err}"
             );
-            assert!(
-                body.contains("\"type\":\"tool_search\"") || body.contains("\"type\": \"tool_search\""),
-                "responses body does not declare tool_search: {body}"
-            );
-            assert!(
-                body.contains("speedread__outline"),
-                "responses body dropped the deferred mcp tool: {body}"
-            );
-            assert!(
-                body.contains("defer_loading"),
-                "responses body does not defer a tool: {body}"
-            );
-            assert!(
-                body.contains("\"store\":false") || body.contains("\"store\": false"),
-                "responses body does not set store false: {body}"
-            );
-            assert!(
-                !body.contains("\"name\":\"search_tool\"")
-                    && !body.contains("\"name\": \"search_tool\""),
-                "responses body still carries the old search_tool bridge"
-            );
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let tools = body["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|t| t["name"] == "warehouse_lookup"));
+            assert!(tools.iter().all(|t| t["type"] != "tool_search"
+                && t["name"] != "speedread__outline" && t.get("defer_loading").is_none()));
+            assert_eq!(tools.iter().filter(|t| t["name"] == "search_tool").count(), 1);
+            assert_eq!(body["store"], false);
             actor
                 .session_turn_active
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         });
     });
-    })
 }
 
 fn messages_discovery_pair_sse(text: &str) -> ScriptedResponse {
@@ -17230,7 +17225,7 @@ fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
                 .handle_set_session_model(crate::session::SessionModelSwitch {
                     sampling_config: sampler_row("test-next", &server),
                     use_concise: false,
-                    is_family_switch: false,
+                    file_edit_profile: None,
                     apply_prompt_override: false,
                     skip_prompt_rewrite: false,
                     auto_compact_threshold_percent: 85,
@@ -17252,7 +17247,7 @@ fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
                 .handle_set_session_model(crate::session::SessionModelSwitch {
                     sampling_config: sampler_row("test-empty", &server),
                     use_concise: false,
-                    is_family_switch: false,
+                    file_edit_profile: None,
                     apply_prompt_override: false,
                     skip_prompt_rewrite: false,
                     auto_compact_threshold_percent: 85,
@@ -18038,7 +18033,7 @@ fn kpn9_mode_parity(shape: Kpn9History) {
                     .handle_set_session_model(crate::session::SessionModelSwitch {
                         sampling_config: sampler_row("kpn9-next", &server),
                         use_concise: false,
-                        is_family_switch: false,
+                        file_edit_profile: None,
                         apply_prompt_override: false,
                         skip_prompt_rewrite: false,
                         auto_compact_threshold_percent: 85,

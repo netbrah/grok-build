@@ -68,6 +68,19 @@ pub fn catalog_family(model_id: &str) -> CatalogFamily {
     }
 }
 
+/// Compare the numeric GPT release in a resolved catalog slug, before
+/// optional variant and snapshot suffixes. A name never grants route trust.
+pub fn gpt_at_least(model: &str, major: u32, minor: u32) -> bool {
+    let model = model.to_ascii_lowercase();
+    let Some(version) = model.rsplit('/').next().and_then(|s| s.strip_prefix("gpt-")) else {
+        return false;
+    };
+    let release = version.split('-').next().unwrap_or_default();
+    let (major_str, minor_str) = release.split_once('.').unwrap_or((release, "0"));
+    matches!((major_str.parse::<u32>(), minor_str.parse::<u32>()),
+        (Ok(a), Ok(b)) if (a, b) >= (major, minor))
+}
+
 /// OpenAI o-series reasoning slugs (`o1-preview`, `o3`, `o4-mini`, ...):
 /// an `o` immediately followed by a digit.
 fn is_openai_o_series_slug(id: &str) -> bool {

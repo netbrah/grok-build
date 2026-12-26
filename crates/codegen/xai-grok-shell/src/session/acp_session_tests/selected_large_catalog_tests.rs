@@ -126,16 +126,28 @@ async fn catalog_session_reopening(
 ) -> (NativeHistorySession, Arc<std::sync::atomic::AtomicUsize>) {
     assert!(tool_count >= 1);
     crate::session::persistence::set_next_native_projection_probe(probe);
-    let session = match previous {
-        Some(previous) => NativeHistorySession::resume(server, previous).await,
-        None => NativeHistorySession::new(server).await,
+    let resume = match previous {
+        Some(previous) => Some(NativeHistorySession::take_resume_state(previous).await),
+        None => None,
     };
+    // The registered dynamic tools require explicit approval before dispatch.
+    let (session, _) = NativeHistorySession::open_with_events(
+        server,
+        0,
+        NativeAckPolicy::Pass,
+        resume,
+        false,
+        Some(approve_permission_prompts),
+    )
+    .await;
     let actor = session.actor.clone();
     let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
     sampling.supports_search_tool = true;
+    sampling.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     actor.chat_state_handle.update_sampling_config(sampling);
     let mut entry = super::support::entry_with_search_flag("test", true);
     entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     entry.api_base_url = Some(server.url());
     entry.api_key = Some("test-key".into());
     actor.models_manager.insert_test_entry("test", entry);

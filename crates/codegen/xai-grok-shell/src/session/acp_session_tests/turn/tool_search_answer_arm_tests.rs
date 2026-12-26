@@ -1,9 +1,5 @@
-//! Coverage of the H2 answer arm (apex-waj.57, D17): the turn loop answers the
-//! client-executed `tool_search_call` the provider minted and stopped on.
-//! R7b — the loop re-enters the model (a second request is issued) — and the
-//! production e2e — that second request carries the answered pair on the
-//! Codex-dialect wire bytes. Plus the R17-a per-turn budget and the R17-b
-//! per-`call_id` idempotence, both observed on the wire rather than on state.
+//! Exercise bounded search, acceptance, replay, and progress through the real
+//! turn loop. Loopback Responses and Interactions use the portable carrier.
 
 use super::rate_limit_backoff_tests::{SessionKind, actor_under_test, pump_local_tasks};
 use super::support::test_grok_build_agent_with_todo;
@@ -70,9 +66,7 @@ fn discovery_only_response(items: &[serde_json::Value]) -> ScriptedResponse {
     ScriptedResponse::sse(events)
 }
 
-/// Seed the catalog so the per-turn config reconstruction resolves the live
-/// model to the Codex family (`sampler_turn.rs:682`), which is what makes the
-/// per-request client splice discovery items raw into the input (R5).
+/// A Codex family hint alone does not authorize native Responses search.
 async fn seed_codex_family(actor: &Arc<SessionActor>) {
     let mut entry = crate::agent::config::ModelEntry::fallback(
         "test",
@@ -142,23 +136,75 @@ fn shipping_tool_definition() -> serde_json::Value {
     })
 }
 
+#[derive(Debug, Clone)]
+struct SearchableTool {
+    name: String,
+    description: String,
+}
+
+impl xai_grok_tools::types::tool_metadata::ToolMetadata for SearchableTool {
+    xai_grok_tools::tool_contract! {
+        input_schema: Self,
+        llm_input_schema: Remote,
+        side_effects: Unknown,
+        replay_policy: Never,
+        turn_scope: Owned,
+        concurrency: WriteExclusive,
+        surface_policy: Dynamic,
+    }
+    fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
+        xai_grok_tools::types::tool::ToolKind::Other
+    }
+    fn tool_namespace(&self) -> xai_grok_tools::types::tool::ToolNamespace {
+        xai_grok_tools::types::tool::ToolNamespace::MCP
+    }
+    fn description_template(&self) -> &str {
+        &self.description
+    }
+}
+
+impl xai_tool_runtime::Tool for SearchableTool {
+    type Args = serde_json::Value;
+    type Output = xai_grok_tools::types::output::ToolOutput;
+    fn id(&self) -> xai_tool_protocol::ToolId {
+        xai_tool_protocol::ToolId::new(self.name.as_str()).unwrap()
+    }
+    fn description(
+        &self,
+        _ctx: &xai_tool_runtime::ListToolsContext,
+    ) -> xai_tool_types::ToolDescription {
+        xai_tool_types::ToolDescription::new(&self.name, &self.description)
+    }
+    async fn run(
+        &self,
+        _ctx: xai_tool_runtime::ToolCallContext,
+        _args: serde_json::Value,
+    ) -> Result<Self::Output, xai_tool_runtime::ToolError> {
+        panic!("a search must never invoke the discovered tool")
+    }
+}
+
+// Only registered, permission-filtered tools belong to the pinned registry.
+// A metadata snapshot on its own cannot grant the model access to a tool.
+fn register_searchable_tool(actor: &SessionActor, definition: &serde_json::Value) {
+    let name = definition["name"].as_str().unwrap().to_owned();
+    actor
+        .agent
+        .borrow()
+        .tool_bridge()
+        .register_mcp_tools(
+            name.clone(),
+            SearchableTool {
+                name,
+                description: definition["description"].as_str().unwrap().to_owned(),
+            },
+            Some(definition["parameters"].clone()),
+        )
+        .expect("register typed search fixture");
+}
+
 fn seed_searchable_mcp(actor: &SessionActor) {
-    use crate::session::tool_index::{ServerMetadata, ToolMetadata};
-    let definition = shipping_tool_definition();
-    let mut snapshot = actor.tool_metadata_snapshot.lock().unwrap();
-    snapshot.tools = vec![ToolMetadata {
-        qualified_name: "shipping__lookup_eta".to_string(),
-        server_name: "shipping".to_string(),
-        tool_name: "lookup_eta".to_string(),
-        description: definition["description"].as_str().unwrap().to_string(),
-        parameters: vec!["order_id".to_string()],
-        input_schema: definition["parameters"].clone(),
-    }];
-    snapshot.servers = vec![ServerMetadata {
-        name: "shipping".to_string(),
-        description: Some("Shipping ETA lookup".to_string()),
-    }];
-    snapshot.mcp_initialized = true;
+    register_searchable_tool(actor, &shipping_tool_definition());
 }
 
 async fn install_ordinary_tool(actor: &SessionActor) {
@@ -249,11 +295,43 @@ async fn transcript_discovery_items(actor: &SessionActor) -> Vec<serde_json::Val
         .collect()
 }
 
-fn assert_native_pair(input: &[serde_json::Value], call_id: &str, tools: Vec<serde_json::Value>) {
+fn assert_portable_pair(input: &[serde_json::Value], call_id: &str, tools: &[serde_json::Value]) {
+    let matching = |item: &&serde_json::Value| item["call_id"] == call_id;
+    let pair: Vec<_> = input.iter().filter(matching).collect();
+    assert_eq!(pair.len(), 2, "exactly one accepted pair for {call_id}");
+    assert_eq!(pair[0]["type"], "function_call");
+    assert_eq!(pair[0]["name"], "search_tool");
+    assert_eq!(pair[1]["type"], "function_call_output");
+    let text = pair[1]["output"].as_str().expect("portable text result");
+    if tools.is_empty() {
+        assert_eq!(text, "No matching tools.");
+    } else {
+        let lines: Vec<_> = tools
+            .iter()
+            .map(|tool| {
+                format!(
+                    "{} {}",
+                    tool["name"].as_str().unwrap(),
+                    tool["description"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(text, lines.join("\n"));
+    }
+}
+
+fn assert_search_pair(input: &[serde_json::Value], call_id: &str, tools: Vec<serde_json::Value>) {
+    if input
+        .iter()
+        .any(|row| row["type"] == "function_call" && row["call_id"] == call_id)
+    {
+        assert_portable_pair(input, call_id, &tools);
+        return;
+    }
     let call_at = input
         .iter()
         .position(|item| item["type"] == "tool_search_call" && item["call_id"] == call_id)
-        .expect("the accepted call must survive");
+        .expect("the committed search call must survive");
     assert_eq!(input[call_at]["execution"], "client");
     let outputs: Vec<_> = input
         .iter()
@@ -315,12 +393,9 @@ fn assert_ordinary_result(input: &[serde_json::Value], call_id: &str) {
     );
 }
 
-/// R7b (D17): drive the real turn loop over a canned discovery-only response.
-/// The call is invisible to `tool_calls()`, so without the answer arm the
-/// loop would end the turn after one request; the arm must re-enter the
-/// model — the second request is the continuation itself.
+/// An unadvertised search cannot manufacture access to a tool.
 #[test]
-fn the_turn_loop_reenters_the_model_to_answer_a_client_call() {
+fn an_empty_registry_cannot_accept_an_unsolicited_client_search() {
     on_session_stack(|| {
         run_paused(|| async {
             let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
@@ -330,8 +405,6 @@ fn the_turn_loop_reenters_the_model_to_answer_a_client_call() {
                 "/v1/responses",
                 discovery_only_response(&[lone_client_call_item("call_KGrhHQ8F7MeagVDbKnGlq6vv")]),
             );
-            // Once the queue drains, the mock serves its default completed text
-            // response: the arm's re-entry ends the turn.
             let (actor, _retries) =
                 actor_under_test(&server, SessionKind::Main, sampler_no_retries(), false).await;
             let outcome = run_discovery_turn(&server, &actor, "req-waj57-r7b").await;
@@ -343,21 +416,26 @@ fn the_turn_loop_reenters_the_model_to_answer_a_client_call() {
             );
             assert_eq!(
                 server.request_count_for("/v1/responses"),
-                2,
-                "the call is invisible to tool_calls(), so only the answer arm issues \
-                 the second request"
+                1,
+                "no executor or follow-up for a search without a registry"
+            );
+            assert!(transcript_discovery_items(&actor).await.is_empty());
+            let bodies = server.request_bodies();
+            assert!(
+                !bodies[0]["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|tool| tool["type"] == "tool_search" || tool["name"] == "search_tool")
             );
         });
     });
 }
 
-/// The production e2e (D16's offline proof): real decode of a canned stream,
-/// the real turn loop, the real H2 answer, and the answered pair on the wire —
-/// the second request's Codex-dialect input carries the provider's call AND
-/// the harness's answer, joined on the call's own `call_id` (R6), with no
-/// invented id on the answer (policy 3).
+/// Loopback is untrusted. Replay the accepted pair as an ordinary function
+/// and expose only the definition that search loaded for the next request.
 #[test]
-fn the_answered_pair_rides_the_codex_wire_on_the_second_request() {
+fn an_untrusted_responses_route_replays_the_accepted_pair_as_a_function() {
     on_session_stack(|| {
         run_paused(|| async {
             let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
@@ -370,6 +448,7 @@ fn the_answered_pair_rides_the_codex_wire_on_the_second_request() {
             let (actor, _retries) =
                 actor_under_test(&server, SessionKind::Main, sampler_no_retries(), false).await;
             seed_codex_family(&actor).await;
+            seed_searchable_mcp(&actor);
             let outcome = run_discovery_turn(&server, &actor, "req-waj57-e2e").await;
             pump_local_tasks().await;
             assert!(
@@ -379,47 +458,26 @@ fn the_answered_pair_rides_the_codex_wire_on_the_second_request() {
             );
 
             let input = second_request_input(&server);
-            let call = input
-                .iter()
-                .find(|item| item["type"] == serde_json::json!("tool_search_call"))
-                .expect("the provider-minted call rides the second request's input");
-            assert_eq!(
-                call["call_id"],
-                serde_json::json!("call_KGrhHQ8F7MeagVDbKnGlq6vv"),
-                "the splice replays the banked call's own bytes"
+            assert_portable_pair(
+                &input,
+                "call_KGrhHQ8F7MeagVDbKnGlq6vv",
+                &[shipping_tool_definition()],
             );
-            assert_eq!(call["execution"], serde_json::json!("client"));
-            let answer = input
-                .iter()
-                .position(|item| item["type"] == serde_json::json!("tool_search_output"))
-                .and_then(|index| input.get(index))
-                .expect("the harness's answer rides the second request's input");
-            assert!(
-                input
-                    .iter()
-                    .position(|item| item["type"] == serde_json::json!("tool_search_call"))
-                    .unwrap()
-                    < input
-                        .iter()
-                        .position(|item| item["type"] == serde_json::json!("tool_search_output"))
-                        .unwrap(),
-                "the call precedes its answer in the wire order"
-            );
-            assert_eq!(
-                answer["call_id"],
-                serde_json::json!("call_KGrhHQ8F7MeagVDbKnGlq6vv"),
-                "the answer echoes the call's call_id verbatim (R6)"
-            );
-            assert_eq!(answer["execution"], serde_json::json!("client"));
-            assert_eq!(answer["status"], serde_json::json!("completed"));
-            assert!(
-                answer.get("id").is_none(),
-                "the client-authored answer carries no invented id (policy 3): {answer}"
-            );
-            assert!(
-                answer["tools"].is_array(),
-                "the answer carries a tools array — empty is the honest zero for a \
-                 session with no MCP snapshot: {answer}"
+            let bodies = server.request_bodies();
+            for (i, body) in bodies.iter().enumerate() {
+                let tools = body["tools"].as_array().unwrap();
+                assert!(!tools.iter().any(|t| t["type"] == "tool_search"));
+                assert!(tools.iter().any(|t| t["name"] == "search_tool"));
+                assert_eq!(
+                    tools.iter().any(|t| t["name"] == "shipping__lookup_eta"),
+                    i == 1
+                );
+            }
+            let committed = transcript_discovery_items(&actor).await;
+            assert_search_pair(
+                &committed,
+                "call_KGrhHQ8F7MeagVDbKnGlq6vv",
+                vec![shipping_tool_definition()],
             );
         });
     });
@@ -451,11 +509,11 @@ fn the_answer_arm_caps_searches_but_pairs_all_five_calls() {
             let input = second_request_input(&server);
             let calls_on_wire = input
                 .iter()
-                .filter(|item| item["type"] == serde_json::json!("tool_search_call"))
+                .filter(|item| item["type"] == "function_call" && item["name"] == "search_tool")
                 .count();
             let answers_on_wire = input
                 .iter()
-                .filter(|item| item["type"] == serde_json::json!("tool_search_output"))
+                .filter(|item| item["type"] == "function_call_output")
                 .count();
             assert_eq!(
                 calls_on_wire, 5,
@@ -471,11 +529,11 @@ fn the_answer_arm_caps_searches_but_pairs_all_five_calls() {
                 } else {
                     vec![]
                 };
-                assert_native_pair(&input, &format!("call_WAJ57BUDGET{index}"), tools);
+                assert_search_pair(&input, &format!("call_WAJ57BUDGET{index}"), tools);
             }
             let output_ids: Vec<_> = input
                 .iter()
-                .filter(|item| item["type"] == "tool_search_output")
+                .filter(|item| item["type"] == "function_call_output")
                 .map(|item| item["call_id"].clone())
                 .collect();
             assert_eq!(
@@ -488,11 +546,8 @@ fn the_answer_arm_caps_searches_but_pairs_all_five_calls() {
     });
 }
 
-/// R17-b (D18(b)): the in-arm `call_id` guard is the ONLY release-build
-/// defence against a duplicate answer — `group_is_closed` is existential and
-/// `outbound_lint_gate` panics only under debug. A frame that re-mints an
-/// already-answered `call_id` (distinct item id, same key) therefore appends
-/// exactly ONE output, observed on the second request's wire bytes.
+/// Two concurrent calls with the same key are ambiguous. Neither can
+/// authorize a load or leave an orphaned output in the session.
 #[test]
 fn a_re_delivered_call_id_appends_no_second_output() {
     on_session_stack(|| {
@@ -510,6 +565,7 @@ fn a_re_delivered_call_id_appends_no_second_output() {
             let (actor, _retries) =
                 actor_under_test(&server, SessionKind::Main, sampler_no_retries(), false).await;
             seed_codex_family(&actor).await;
+            seed_searchable_mcp(&actor);
             let outcome = run_discovery_turn(&server, &actor, "req-waj57-redelivered").await;
             pump_local_tasks().await;
             assert!(
@@ -517,27 +573,8 @@ fn a_re_delivered_call_id_appends_no_second_output() {
                 "a re-delivered call_id must not wedge the turn: {:?}",
                 outcome.as_ref().err()
             );
-            let input = second_request_input(&server);
-            let calls_on_wire = input
-                .iter()
-                .filter(|item| item["type"] == serde_json::json!("tool_search_call"))
-                .count();
-            let answers: Vec<&serde_json::Value> = input
-                .iter()
-                .filter(|item| item["type"] == serde_json::json!("tool_search_output"))
-                .collect();
-            assert_eq!(
-                calls_on_wire, 2,
-                "both minted calls ride the wire (the duplicate is the provider's \
-                 shape, not ours to drop): {input:?}"
-            );
-            assert_eq!(
-                answers.len(),
-                1,
-                "one call_id answers once per turn — the in-arm guard is the only \
-                 release-build duplicate defence: {input:?}"
-            );
-            assert_eq!(answers[0]["call_id"], serde_json::json!("call_WAJ57REDIV"));
+            assert_eq!(server.request_count_for("/v1/responses"), 1);
+            assert!(transcript_discovery_items(&actor).await.is_empty());
         });
     });
 }
@@ -559,8 +596,8 @@ fn mixed_response_pairs_search_and_dispatches_the_ordinary_tool() {
             let (actor, _retries) =
                 actor_under_test(&server, SessionKind::Main, sampler_no_retries(), false).await;
             seed_codex_family(&actor).await;
-            seed_searchable_mcp(&actor);
             install_ordinary_tool(&actor).await;
+            seed_searchable_mcp(&actor);
             let outcome = run_discovery_turn(&server, &actor, "req-j086-mixed").await;
             pump_local_tasks().await;
             assert!(
@@ -569,7 +606,7 @@ fn mixed_response_pairs_search_and_dispatches_the_ordinary_tool() {
             );
             let input = second_request_input(&server);
             assert_ordinary_result(&input, "ordinary_J086MIXED");
-            assert_native_pair(&input, "call_J086MIXED", vec![shipping_tool_definition()]);
+            assert_search_pair(&input, "call_J086MIXED", vec![shipping_tool_definition()]);
         });
     });
 }
@@ -596,8 +633,8 @@ fn refusal_blocks_discovery_and_ordinary_calls_before_commit() {
                 let (actor, _retries) =
                     actor_under_test(&server, SessionKind::Main, sampler_no_retries(), true).await;
                 seed_codex_family(&actor).await;
-                seed_searchable_mcp(&actor);
                 install_ordinary_tool(&actor).await;
+                seed_searchable_mcp(&actor);
 
                 let outcome = run_discovery_turn(&server, &actor, "refused-discovery").await;
                 pump_local_tasks().await;
@@ -668,13 +705,13 @@ fn length_retry_carries_the_accepted_search_pair() {
                     .any(|item| item.to_string().contains("exceeded the output token limit")),
                 "the actual salvage reminder must ride the retry"
             );
-            assert_native_pair(&input, "call_J086LENGTH", vec![shipping_tool_definition()]);
+            assert_search_pair(&input, "call_J086LENGTH", vec![shipping_tool_definition()]);
         });
     });
 }
 
 #[test]
-fn a_committed_provider_pair_seeds_cross_response_idempotence_without_spending_budgets() {
+fn a_local_answer_ignores_provider_output_and_redelivery_without_spending_budgets() {
     on_session_stack(|| {
         run_paused(|| async {
             let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
@@ -704,8 +741,8 @@ fn a_committed_provider_pair_seeds_cross_response_idempotence_without_spending_b
             let (actor, _retries) =
                 actor_under_test(&server, SessionKind::Main, sampler_no_retries(), false).await;
             seed_codex_family(&actor).await;
-            seed_searchable_mcp(&actor);
             install_ordinary_tool(&actor).await;
+            seed_searchable_mcp(&actor);
             let outcome = run_discovery_turn(&server, &actor, "req-j086-provider-pair").await;
             pump_local_tasks().await;
             assert!(
@@ -720,42 +757,25 @@ fn a_committed_provider_pair_seeds_cross_response_idempotence_without_spending_b
             );
             let inputs = request_inputs(&server);
             for input in &inputs[1..] {
-                let answers: Vec<_> = input
-                    .iter()
-                    .filter(|item| {
-                        item["type"] == "tool_search_output" && item["call_id"] == "call_J086PAIRED"
-                    })
-                    .cloned()
-                    .collect();
-                assert_eq!(
-                    answers,
-                    vec![original_answer.clone()],
-                    "the committed provider pair survives without an extra harness answer"
-                );
+                assert_portable_pair(input, "call_J086PAIRED", &[shipping_tool_definition()]);
             }
             let third = &inputs[2];
             assert_ordinary_result(third, "ordinary_J086PAIRED1");
             assert_ordinary_result(third, "ordinary_J086PAIRED2");
             for index in 0..4 {
-                assert_native_pair(
+                assert_search_pair(
                     third,
                     &format!("call_J086FRESH{index}"),
                     vec![shipping_tool_definition()],
                 );
             }
             let final_items = transcript_discovery_items(&actor).await;
-            let answers: Vec<_> = final_items
-                .iter()
-                .filter(|item| {
-                    item["type"] == "tool_search_output" && item["call_id"] == "call_J086PAIRED"
-                })
-                .cloned()
-                .collect();
-            assert_eq!(
-                answers,
-                vec![original_answer],
-                "later redelivery cannot append a second output to the final transcript"
+            assert_search_pair(
+                &final_items,
+                "call_J086PAIRED",
+                vec![shipping_tool_definition()],
             );
+            assert!(!final_items.contains(&original_answer));
         });
     });
 }
@@ -792,8 +812,8 @@ fn five_client_searches_with_tool_progress_deliver_results_and_final_answer() {
             );
             let mut fixture = native_answer_actor(&server).await;
             seed_codex_family(&fixture.actor).await;
-            seed_searchable_mcp(&fixture.actor);
             install_ordinary_tool(&fixture.actor).await;
+            seed_searchable_mcp(&fixture.actor);
             let outcome = run_discovery_turn(&server, &fixture.actor, "req-search-progress").await;
             pump_local_tasks().await;
             assert!(matches!(outcome, Ok(TurnOutcome::Completed {
@@ -802,7 +822,7 @@ fn five_client_searches_with_tool_progress_deliver_results_and_final_answer() {
             assert_eq!(server.request_count_for("/v1/responses"), 10);
             let inputs = request_inputs(&server);
             for index in 0..5 {
-                assert_native_pair(
+                assert_search_pair(
                     &inputs[index * 2 + 1],
                     &format!("call_PROGRESS{index}"),
                     vec![shipping_tool_definition()],
@@ -861,7 +881,7 @@ fn search_only_turn_delivers_pause_reminder_then_stops_with_visible_notice() {
                 6,
                 "deliver the paused fifth answer before stopping"
             );
-            assert_native_pair(&inputs[5], "call_PAUSE4", vec![]);
+            assert_search_pair(&inputs[5], "call_PAUSE4", vec![]);
             let reminder = "Tool search is paused after 4 searches without using a tool; use the tools already loaded or answer.";
             assert!(
                 inputs[5]
@@ -884,7 +904,7 @@ fn search_only_turn_delivers_pause_reminder_then_stops_with_visible_notice() {
             );
             let items = transcript_discovery_items(&fixture.actor).await;
             for index in 0..6 {
-                assert_native_pair(
+                assert_search_pair(
                     &items,
                     &format!("call_PAUSE{index}"),
                     if index < 4 {
@@ -930,13 +950,13 @@ fn bounded_discovery_delivers_the_fifth_empty_pair_and_persists_the_sixth() {
                 assert_eq!(
                     input
                         .iter()
-                        .filter(|item| item["type"] == "tool_search_output")
+                        .filter(|item| item["type"] == "function_call_output")
                         .count(),
                     request_index,
                     "each follow-up carries every earlier paired output"
                 );
                 for call_index in 0..request_index {
-                    assert_native_pair(
+                    assert_search_pair(
                         input,
                         &format!("call_J086FOLLOWUP{call_index}"),
                         if call_index < 4 {
@@ -969,7 +989,7 @@ fn bounded_discovery_delivers_the_fifth_empty_pair_and_persists_the_sixth() {
                 } else {
                     vec![]
                 };
-                assert_native_pair(&final_items, &format!("call_J086FOLLOWUP{index}"), tools);
+                assert_search_pair(&final_items, &format!("call_J086FOLLOWUP{index}"), tools);
             }
         });
     });
@@ -1000,8 +1020,8 @@ fn a_mixed_fifth_response_resets_discovery_budgets_and_dispatches_the_tool() {
             let (actor, _retries) =
                 actor_under_test(&server, SessionKind::Main, sampler_no_retries(), false).await;
             seed_codex_family(&actor).await;
-            seed_searchable_mcp(&actor);
             install_ordinary_tool(&actor).await;
+            seed_searchable_mcp(&actor);
             let outcome = run_discovery_turn(&server, &actor, "req-j086-exhausted-mixed").await;
             pump_local_tasks().await;
             assert!(
@@ -1016,7 +1036,7 @@ fn a_mixed_fifth_response_resets_discovery_budgets_and_dispatches_the_tool() {
             let inputs = request_inputs(&server);
             for (request_index, input) in inputs.iter().enumerate().take(5).skip(1) {
                 for call_index in 0..request_index {
-                    assert_native_pair(
+                    assert_search_pair(
                         input,
                         &format!("call_J086EXHAUST{call_index}"),
                         vec![shipping_tool_definition()],
@@ -1026,7 +1046,7 @@ fn a_mixed_fifth_response_resets_discovery_budgets_and_dispatches_the_tool() {
             let final_input = &inputs[5];
             assert_ordinary_result(final_input, "ordinary_J086EXHAUST");
             for index in 0..5 {
-                assert_native_pair(
+                assert_search_pair(
                     final_input,
                     &format!("call_J086EXHAUST{index}"),
                     vec![shipping_tool_definition()],
@@ -1200,32 +1220,9 @@ fn recorded_pty_definitions() -> Vec<serde_json::Value> {
 }
 
 fn seed_native_pty_tools(actor: &SessionActor, definitions: &[serde_json::Value]) {
-    use crate::session::tool_index::{ServerMetadata, ToolMetadata};
-    let mut snapshot = actor.tool_metadata_snapshot.lock().unwrap();
-    snapshot.tools = definitions
-        .iter()
-        .map(|definition| {
-            let name = definition["name"].as_str().unwrap();
-            ToolMetadata {
-                qualified_name: name.to_string(),
-                server_name: "pty".to_string(),
-                tool_name: name.strip_prefix("pty__").unwrap().to_string(),
-                description: definition["description"].as_str().unwrap().to_string(),
-                parameters: definition["parameters"]["properties"]
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .cloned()
-                    .collect(),
-                input_schema: definition["parameters"].clone(),
-            }
-        })
-        .collect();
-    snapshot.servers = vec![ServerMetadata {
-        name: "pty".to_string(),
-        description: None,
-    }];
-    snapshot.mcp_initialized = true;
+    for definition in definitions {
+        register_searchable_tool(actor, definition);
+    }
 }
 
 async fn exercise_native_answer_cards(
@@ -1252,7 +1249,17 @@ async fn exercise_native_answer_cards(
         outcome.as_ref().err()
     );
     let cards = captured_native_answer_cards(&mut fixture);
-    (second_request_input(&server), cards)
+    let wire = second_request_input(&server);
+    let committed = transcript_discovery_items(&fixture.actor).await;
+    for call in items {
+        let answer = committed_native_answer(&committed, call);
+        assert_portable_pair(
+            &wire,
+            call["call_id"].as_str().unwrap(),
+            answer["tools"].as_array().unwrap(),
+        );
+    }
+    (committed, cards)
 }
 
 fn committed_native_answer<'a>(
@@ -1263,7 +1270,7 @@ fn committed_native_answer<'a>(
     let call_at = input
         .iter()
         .position(|item| item["type"] == "tool_search_call" && item["call_id"] == call_id)
-        .expect("the real second request carries the accepted call");
+        .expect("the transcript carries the accepted call");
     assert_eq!(&input[call_at], call);
     let outputs: Vec<_> = input
         .iter()
@@ -1573,28 +1580,19 @@ fn native_answer_card_empty_budget_and_provider_answer_preserve_semantics() {
             }
             assert_eq!(cards.len(), 10, "redelivery cannot emit a second close");
 
-            for (case, seed, query) in [
-                (
-                    "empty",
-                    Vec::new(),
-                    "+pty pty_spawn pty_write pty_read pty_list pty_kill pty_wait",
-                ),
-                ("no-match", definitions.clone(), "zzzxxyyqqnonexistent"),
-            ] {
-                let mut call = recorded_pty_call();
-                call["arguments"]["query"] = serde_json::json!(query);
-                let (input, cards) = exercise_native_answer_cards(
-                    std::slice::from_ref(&call),
-                    &seed,
-                    None,
-                    &format!("req-va0p-{case}-card"),
-                )
-                .await;
-                let answer = committed_native_answer(&input, &call);
-                assert_eq!(answer["tools"], serde_json::json!([]));
-                assert_committed_native_card(&cards, &call, answer, &seed, 0);
-                assert_eq!(cards.len(), 2, "empty answers still open and close once");
-            }
+            let mut call = recorded_pty_call();
+            call["arguments"]["query"] = serde_json::json!("zzzxxyyqqnonexistent");
+            let (input, cards) = exercise_native_answer_cards(
+                std::slice::from_ref(&call),
+                &definitions,
+                None,
+                "req-va0p-no-match-card",
+            )
+            .await;
+            let answer = committed_native_answer(&input, &call);
+            assert_eq!(answer["tools"], serde_json::json!([]));
+            assert_committed_native_card(&cards, &call, answer, &definitions, 0);
+            assert_eq!(cards.len(), 2, "empty answers still open and close once");
 
             let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
                 .await
@@ -1615,37 +1613,30 @@ fn native_answer_card_empty_budget_and_provider_answer_preserve_semantics() {
             let cards = captured_native_answer_cards(&mut fixture);
             assert_eq!(
                 server.request_count_for("/v1/responses"),
-                1,
-                "provider answer needs no harness continuation"
+                2,
+                "the harness must calculate its own answer"
             );
             let items = transcript_discovery_items(&fixture.actor).await;
-            let outputs: Vec<_> = items
-                .iter()
-                .filter(|item| item["type"] == "tool_search_output")
-                .cloned()
-                .collect();
-            assert_eq!(
-                outputs,
-                vec![provider_answer],
-                "provider answer remains verbatim without a harness answer"
+            let answer = committed_native_answer(&items, &call);
+            assert_ne!(answer, &provider_answer);
+            assert!(
+                answer["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|tool| tool["name"].as_str().unwrap().starts_with("pty__"))
             );
-            assert_eq!(cards.len(), 2, "provider path gets no new display event");
-            let acp::SessionUpdate::ToolCall(opening) = &cards[0] else {
-                panic!("provider call opens native card");
+            let acp::SessionUpdate::ToolCallUpdate(close) = cards.last().unwrap() else {
+                panic!("the local answer closes the card");
             };
-            assert_eq!(opening.tool_call_id.0.as_ref(), "call_va0p_provider_answer");
-            assert_eq!(opening.raw_input.as_ref(), Some(&call["arguments"]));
-            assert_eq!(opening.status, acp::ToolCallStatus::InProgress);
-            let acp::SessionUpdate::ToolCallUpdate(close) = &cards[1] else {
-                panic!("provider answer closes native card");
-            };
-            assert_eq!(close.tool_call_id, opening.tool_call_id);
+            assert_eq!(close.tool_call_id.0.as_ref(), "call_va0p_provider_answer");
             assert_eq!(close.fields.status, Some(acp::ToolCallStatus::Completed));
+            let raw = close.fields.raw_output.as_ref().unwrap();
             assert_eq!(
-                close.fields.raw_output,
-                Some(serde_json::json!({"result_count": 1, "status": "completed"})),
-                "provider-delivered client answers remain count-only"
+                raw["result_count"],
+                answer["tools"].as_array().unwrap().len()
             );
+            assert!(raw["results"].is_array());
         });
     });
 }
@@ -1668,8 +1659,8 @@ fn mixed_paused_response_preserves_ordinary_tool_result_without_cancellation() {
 
             let fixture = native_answer_actor(&server).await;
             seed_codex_family(&fixture.actor).await;
-            seed_searchable_mcp(&fixture.actor);
             install_ordinary_tool(&fixture.actor).await;
+            seed_searchable_mcp(&fixture.actor);
 
             let outcome = run_discovery_turn(&server, &fixture.actor, "req-t1-mixed-pause").await;
             pump_local_tasks().await;
@@ -1705,7 +1696,7 @@ fn mixed_paused_response_preserves_ordinary_tool_result_without_cancellation() {
                 } else {
                     vec![]
                 };
-                assert_native_pair(&input, &format!("call_T1_{index}"), tools);
+                assert_search_pair(&input, &format!("call_T1_{index}"), tools);
             }
 
             let reminder = "Tool search is paused after 4 searches without using a tool; use the tools already loaded or answer.";
@@ -1823,10 +1814,13 @@ fn stop_notice_waits_for_post_exhaustion_continuation_and_fires_at_most_once() {
                     .expect("t2a turn must finish within timeout")
                 });
 
-                blocked.wait_blocked().await;
+                tokio::time::timeout(Duration::from_secs(300), blocked.wait_blocked())
+                    .await
+                    .expect("sixth request must arrive before timeout");
                 let mut chunks = Vec::new();
                 while let Ok(event) = fixture.event_rx.try_recv() {
-                    if let SessionEvent::Notification(SessionNotification::Acp(notification)) = event
+                    if let SessionEvent::Notification(SessionNotification::Acp(notification)) =
+                        event
                         && let acp::SessionUpdate::AgentMessageChunk(chunk) = notification.update
                     {
                         chunks.push(serde_json::to_value(chunk).unwrap());
@@ -1841,10 +1835,13 @@ fn stop_notice_waits_for_post_exhaustion_continuation_and_fires_at_most_once() {
                     "no stop notice before post-exhaustion continuation"
                 );
 
-                fixture.actor.pending_interjections.push(PendingInterjection {
-                    text: "Please check once more before stopping.".to_string(),
-                    attachments: vec![],
-                });
+                fixture
+                    .actor
+                    .pending_interjections
+                    .push(PendingInterjection {
+                        text: "Please check once more before stopping.".to_string(),
+                        attachments: vec![],
+                    });
                 blocked.release();
 
                 let outcome = turn_handle.await.expect("t2a turn task panicked");
@@ -1863,14 +1860,15 @@ fn stop_notice_waits_for_post_exhaustion_continuation_and_fires_at_most_once() {
                 assert_eq!(server.request_count_for("/v1/responses"), 7);
                 let inputs = request_inputs(&server);
                 assert!(
-                    inputs[6]
-                        .iter()
-                        .any(|item| item.to_string().contains("Please check once more before stopping.")),
+                    inputs[6].iter().any(|item| item
+                        .to_string()
+                        .contains("Please check once more before stopping.")),
                     "seventh request must carry the drained interjection"
                 );
 
                 while let Ok(event) = fixture.event_rx.try_recv() {
-                    if let SessionEvent::Notification(SessionNotification::Acp(notification)) = event
+                    if let SessionEvent::Notification(SessionNotification::Acp(notification)) =
+                        event
                         && let acp::SessionUpdate::AgentMessageChunk(chunk) = notification.update
                     {
                         chunks.push(serde_json::to_value(chunk).unwrap());
@@ -1925,8 +1923,8 @@ fn stop_notice_waits_for_post_exhaustion_continuation_and_fires_at_most_once() {
 
                 let mut fixture = native_answer_actor(&server).await;
                 seed_codex_family(&fixture.actor).await;
-                seed_searchable_mcp(&fixture.actor);
                 install_ordinary_tool(&fixture.actor).await;
+                seed_searchable_mcp(&fixture.actor);
 
                 let actor_for_turn = fixture.actor.clone();
                 let turn_handle = tokio::task::spawn_local(async move {
@@ -1945,10 +1943,13 @@ fn stop_notice_waits_for_post_exhaustion_continuation_and_fires_at_most_once() {
                     .expect("t2b turn must finish within timeout")
                 });
 
-                blocked.wait_blocked().await;
+                tokio::time::timeout(Duration::from_secs(300), blocked.wait_blocked())
+                    .await
+                    .expect("sixth request must arrive before timeout");
                 let mut chunks = Vec::new();
                 while let Ok(event) = fixture.event_rx.try_recv() {
-                    if let SessionEvent::Notification(SessionNotification::Acp(notification)) = event
+                    if let SessionEvent::Notification(SessionNotification::Acp(notification)) =
+                        event
                         && let acp::SessionUpdate::AgentMessageChunk(chunk) = notification.update
                     {
                         chunks.push(serde_json::to_value(chunk).unwrap());
@@ -1963,10 +1964,13 @@ fn stop_notice_waits_for_post_exhaustion_continuation_and_fires_at_most_once() {
                     "no stop notice before ordinary-tool continuation"
                 );
 
-                fixture.actor.pending_interjections.push(PendingInterjection {
-                    text: "Use the tool you already found.".to_string(),
-                    attachments: vec![],
-                });
+                fixture
+                    .actor
+                    .pending_interjections
+                    .push(PendingInterjection {
+                        text: "Use the tool you already found.".to_string(),
+                        attachments: vec![],
+                    });
                 blocked.release();
 
                 let outcome = turn_handle.await.expect("t2b turn task panicked");
@@ -1986,7 +1990,8 @@ fn stop_notice_waits_for_post_exhaustion_continuation_and_fires_at_most_once() {
                 assert_eq!(server.request_count_for("/v1/responses"), 8);
 
                 while let Ok(event) = fixture.event_rx.try_recv() {
-                    if let SessionEvent::Notification(SessionNotification::Acp(notification)) = event
+                    if let SessionEvent::Notification(SessionNotification::Acp(notification)) =
+                        event
                         && let acp::SessionUpdate::AgentMessageChunk(chunk) = notification.update
                     {
                         chunks.push(serde_json::to_value(chunk).unwrap());
@@ -2065,7 +2070,9 @@ fn pause_reminder_appears_once_per_pause_episode_and_not_after_stopping_response
                     .iter()
                     .enumerate()
                     .filter_map(|(pos, item)| match item {
-                        ConversationItem::User(_) if item.text_content().contains(PAUSE_REMINDER) => {
+                        ConversationItem::User(_)
+                            if item.text_content().contains(PAUSE_REMINDER) =>
+                        {
                             Some(pos)
                         }
                         _ => None,
@@ -2181,16 +2188,13 @@ fn second_pause_episode_after_ordinary_tool_progress_gets_its_own_reminder() {
 
     on_session_stack(|| {
         run_paused(|| async {
-            let server =
-                MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
-                    .await
-                    .expect("mock inference server");
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
             for index in 0..5 {
                 server.enqueue_response(
                     "/v1/responses",
-                    discovery_only_response(&[lone_client_call_item(&format!(
-                        "call_E1_{index}"
-                    ))]),
+                    discovery_only_response(&[lone_client_call_item(&format!("call_E1_{index}"))]),
                 );
             }
             server.enqueue_response(
@@ -2200,9 +2204,7 @@ fn second_pause_episode_after_ordinary_tool_progress_gets_its_own_reminder() {
             for index in 0..5 {
                 server.enqueue_response(
                     "/v1/responses",
-                    discovery_only_response(&[lone_client_call_item(&format!(
-                        "call_E2_{index}"
-                    ))]),
+                    discovery_only_response(&[lone_client_call_item(&format!("call_E2_{index}"))]),
                 );
             }
             server.enqueue_response(
@@ -2218,8 +2220,8 @@ fn second_pause_episode_after_ordinary_tool_progress_gets_its_own_reminder() {
 
             let fixture = native_answer_actor(&server).await;
             seed_codex_family(&fixture.actor).await;
-            seed_searchable_mcp(&fixture.actor);
             install_ordinary_tool(&fixture.actor).await;
+            seed_searchable_mcp(&fixture.actor);
 
             let outcome = run_discovery_turn(&server, &fixture.actor, "req-second-episode").await;
             pump_local_tasks().await;
@@ -2260,16 +2262,13 @@ fn search_only_loop_ending_on_text_answer_keeps_a_single_pause_reminder() {
 
     on_session_stack(|| {
         run_paused(|| async {
-            let server =
-                MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
-                    .await
-                    .expect("mock inference server");
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
             for index in 0..6 {
                 server.enqueue_response(
                     "/v1/responses",
-                    discovery_only_response(&[lone_client_call_item(&format!(
-                        "call_M8_{index}"
-                    ))]),
+                    discovery_only_response(&[lone_client_call_item(&format!("call_M8_{index}"))]),
                 );
             }
             server.enqueue_response(
@@ -2334,16 +2333,13 @@ fn stop_notice_waits_for_late_interjection_admitted_during_bookkeeping() {
         run_paused(|| async {
             use xai_grok_test_support::{InferenceEndpoint, InferenceRequestMatcher};
 
-            let server =
-                MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
-                    .await
-                    .expect("mock inference server");
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
             for index in 0..5 {
                 server.enqueue_response(
                     "/v1/responses",
-                    discovery_only_response(&[lone_client_call_item(&format!(
-                        "call_LB_{index}"
-                    ))]),
+                    discovery_only_response(&[lone_client_call_item(&format!("call_LB_{index}"))]),
                 );
             }
             let mut blocked = server.expect_response_blocked(
@@ -2386,32 +2382,33 @@ fn stop_notice_waits_for_late_interjection_admitted_during_bookkeeping() {
                 .expect("late-interjection turn must finish within timeout")
             });
 
-            blocked.wait_blocked().await;
+            tokio::time::timeout(Duration::from_secs(300), blocked.wait_blocked())
+                .await
+                .expect("sixth request must arrive before timeout");
             // Hold the tool-bridge resources lock: turn-end bookkeeping awaits it
             // (emit_turn_end_plan_cleanup), after the pre-bookkeeping interjection drain.
-            let resources = fixture
-                .actor
-                .tool_bridge_handle()
-                .shared_resources()
-                .await;
+            let resources = fixture.actor.tool_bridge_handle().shared_resources().await;
             let resources_guard = resources.lock().await;
             blocked.release();
 
             // Wait until the released sixth response has been delivered, then give
             // the turn time to reach the bookkeeping await on the resources lock.
-            while server.request_count_for("/v1/responses") < 6 {
-                tokio::task::yield_now().await;
-            }
+            assert!(server.request_count_for("/v1/responses") >= 6);
             for _ in 0..2000 {
                 tokio::task::yield_now().await;
             }
-            fixture.actor.pending_interjections.push(PendingInterjection {
-                text: "Late note admitted during bookkeeping.".to_string(),
-                attachments: vec![],
-            });
+            fixture
+                .actor
+                .pending_interjections
+                .push(PendingInterjection {
+                    text: "Late note admitted during bookkeeping.".to_string(),
+                    attachments: vec![],
+                });
             drop(resources_guard);
 
-            let outcome = turn_handle.await.expect("late-interjection turn task panicked");
+            let outcome = turn_handle
+                .await
+                .expect("late-interjection turn task panicked");
             pump_local_tasks().await;
             assert!(
                 matches!(
@@ -2427,9 +2424,9 @@ fn stop_notice_waits_for_late_interjection_admitted_during_bookkeeping() {
             assert_eq!(server.request_count_for("/v1/responses"), 7);
             let inputs = request_inputs(&server);
             assert!(
-                inputs[6]
-                    .iter()
-                    .any(|item| item.to_string().contains("Late note admitted during bookkeeping.")),
+                inputs[6].iter().any(|item| item
+                    .to_string()
+                    .contains("Late note admitted during bookkeeping.")),
                 "seventh request must carry the late interjection"
             );
 
@@ -2453,13 +2450,10 @@ fn stop_notice_waits_for_late_interjection_admitted_during_bookkeeping() {
     });
 }
 
-/// Wave 3 PR-B e2e (`turn.rs` + `stream/interactions.rs` + `conversation/interactions.rs` + `P5`/`P6`/NIT-4):
-/// Drives a full Interactions `ToolSearchMode::Client` turn:
-/// - Request 1 advertises `{"type":"tool_search","execution":"client","name":"tool_search",...}` and withholds bridge tools (`P6`).
-/// - Turn 1 returns a `Step::FunctionCall { name: "tool_search" }` over SSE; `turn.rs` executes `tool_search_results` and appends Shape B `InteractionsOutput`.
-/// - Request 2 replays `Step::Thought` -> `Step::FunctionCall` -> `Step::FunctionResult` whose `result` is an UNWRAPPED JSON array `[{"type":"function",...}]` (NIT-4), and latches `native_form_latch.d2_sent_since_cut = true` (`P5`).
+/// Interactions runs search as an ordinary function with a portable result.
+/// The genuine thought signature and accepted pair survive re-entry.
 #[test]
-fn pr_b_interactions_turn_loop_answers_client_search_emits_unwrapped_array_and_latches_p5() {
+fn interactions_turn_loop_replays_client_search_as_an_ordinary_function() {
     on_session_stack(|| {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2477,7 +2471,7 @@ fn pr_b_interactions_turn_loop_answers_client_search_emits_unwrapped_array_and_l
                 "event: step.stop\n",
                 "data: {\"event_type\":\"step.stop\",\"index\":0}\n\n",
                 "event: step.start\n",
-                "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"call_inter_ts_1\",\"name\":\"tool_search\",\"arguments\":{}}}\n\n",
+                "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"call_inter_ts_1\",\"name\":\"search_tool\",\"arguments\":{}}}\n\n",
                 "event: step.delta\n",
                 "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"query\\\":\\\"shipping ETA\\\",\\\"limit\\\":4}\"}}\n\n",
                 "event: step.stop\n",
@@ -2577,17 +2571,23 @@ fn pr_b_interactions_turn_loop_answers_client_search_emits_unwrapped_array_and_l
                 .models_manager
                 .set_current_model_id(acp::ModelId::new("gemini-helium"));
 
-            let mut cfg = actor
+            // The turn is rebuilt from the captured transport. Bind its test
+            // credential so thought replay has a stable account scope.
+            let mut binding = actor
                 .chat_state_handle
-                .get_sampling_config()
+                .capture_transport_binding()
                 .await
-                .expect("sampling config");
+                .expect("sampling transport");
+            binding.credentials.api_key = Some("test-key".into());
+            binding.credentials.auth_type = xai_chat_state::AuthType::ApiKey;
+            binding.credentials.route = None;
+            let cfg = &mut binding.config;
             cfg.base_url = base_url;
             cfg.api_backend = xai_grok_sampling_types::ApiBackend::Interactions;
             cfg.model = "gemini-helium".to_string();
             cfg.supports_search_tool = true;
             cfg.tool_search = xai_grok_sampling_types::ToolSearchMode::Client;
-            actor.chat_state_handle.update_sampling_config(cfg);
+            actor.chat_state_handle.install_transport_binding(binding).await.unwrap();
             seed_searchable_mcp(&actor);
             actor
                 .chat_state_handle
@@ -2626,30 +2626,15 @@ fn pr_b_interactions_turn_loop_answers_client_search_emits_unwrapped_array_and_l
             let bodies = captured.lock().unwrap().clone();
             assert_eq!(bodies.len(), 2, "must execute Turn 1 + Turn 2 re-entry");
 
-            // Request 1: stateless, client tool_search declared (limit: integer), bridge withheld (P6)
             assert_eq!(bodies[0]["store"], serde_json::json!(false));
-            let tools0 = bodies[0]["tools"].as_array().expect("tools array");
-            let ts_decl = tools0
-                .iter()
-                .find(|t| {
-                    t["type"] == "tool_search"
-                        && t["execution"] == "client"
-                        && t["name"] == "tool_search"
-                })
-                .expect("Request 1 must declare client tool_search");
-            assert_eq!(
-                ts_decl["parameters"]["properties"]["limit"]["type"],
-                serde_json::json!("integer"),
-                "NIT-3: client tool_search limit schema type must be integer"
-            );
-            assert!(
-                !tools0
-                    .iter()
-                    .any(|t| t["name"] == "search_tool" || t["name"] == "use_tool"),
-                "P6: Request 1 must withhold search_tool/use_tool bridge: {tools0:?}"
-            );
+            for (index, body) in bodies.iter().enumerate() {
+                let tools = body["tools"].as_array().expect("tools array");
+                assert!(tools.iter().any(|tool|
+                    tool["type"] == "function" && tool["name"] == "search_tool"));
+                assert!(!tools.iter().any(|tool| tool["type"] == "tool_search"));
+                assert_eq!(tools.iter().any(|tool| tool["name"] == "shipping__lookup_eta"), index == 1);
+            }
 
-            // Request 2: replays Thought("SIG_INTER_T1", B1) -> FunctionCall(tool_search) -> FunctionResult(unwrapped array, NIT-4)
             let input1 = bodies[1]["input"].as_array().expect("input steps array");
             let thought_step = input1
                 .iter()
@@ -2664,18 +2649,11 @@ fn pr_b_interactions_turn_loop_answers_client_search_emits_unwrapped_array_and_l
                 .iter()
                 .find(|s| s["type"] == "function_result" && s["call_id"] == "call_inter_ts_1")
                 .expect("Turn 2 must replay function_result for call_inter_ts_1");
-            let result_arr = fr["result"]
-                .as_array()
-                .expect("NIT-4: function_result.result MUST be an unwrapped JSON array");
-            assert_eq!(result_arr.len(), 1);
-            assert_eq!(result_arr[0]["type"], "function");
-            assert_eq!(result_arr[0]["name"], "shipping__lookup_eta");
-
-            // Transcript holds Shape B InteractionsCall + InteractionsOutput
+            assert!(fr["result"].to_string().contains("shipping__lookup_eta"));
+            assert!(!fr["result"].to_string().contains("properties"));
             let disc = transcript_discovery_items(&actor).await;
             assert_eq!(disc.len(), 2);
-            assert_eq!(disc[0]["type"], "interactions_tool_search_call");
-            assert_eq!(disc[1]["type"], "interactions_tool_search_output");
+            assert_search_pair(&disc, "call_inter_ts_1", vec![shipping_tool_definition()]);
 
             // P5: Inactive Interactions primary turn sending Discovery latched d2_sent_since_cut
             assert!(
@@ -2684,4 +2662,112 @@ fn pr_b_interactions_turn_loop_answers_client_search_emits_unwrapped_array_and_l
             );
         }));
     });
+}
+
+#[test]
+fn interrupted_hosted_search_is_inert_only_in_a_later_messages_turn() {
+    use super::turn::project_interrupted_search;
+    use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
+
+    let call = ConversationItem::Discovery {
+        item: ToolSearchItem::from_wire(serde_json::json!({
+            "type": "server_tool_use", "name": "tool_search_tool_regex",
+            "id": "srvtoolu_old", "input": {"query":"abc"}
+        }))
+        .unwrap(),
+    };
+    let answer = ConversationItem::Discovery {
+        item: ToolSearchItem::from_wire(serde_json::json!({
+            "type": "tool_search_tool_result", "tool_use_id":"srvtoolu_old",
+            "content":{"type":"tool_search_tool_search_result", "tool_references":[]}
+        }))
+        .unwrap(),
+    };
+    let user = ConversationItem::user("new prompt");
+    let history = [call.clone(), user.clone()];
+    let mut sent = history.clone();
+    project_interrupted_search(&mut sent, 1);
+    assert!(matches!(sent[0], ConversationItem::Assistant(_)));
+    assert!(history[0].discovery().is_some());
+    assert_eq!(sent[1].text_content(), user.text_content());
+
+    for (mut items, prior) in [
+        (history.to_vec(), 0),
+        (
+            vec![call.clone(), ConversationItem::tool_result("client", "ok")],
+            2,
+        ),
+        (vec![call.clone(), call.clone(), user.clone()], 2),
+        (vec![answer.clone(), user.clone()], 1),
+        (vec![call, answer, user], 2),
+    ] {
+        let original = serde_json::to_vec(&items).unwrap();
+        project_interrupted_search(&mut items, prior);
+        assert_eq!(serde_json::to_vec(&items).unwrap(), original);
+    }
+}
+
+#[test]
+fn responses_server_guard_lowers_only_interrupted_searches_before_a_new_prompt() {
+    use super::turn::project_interrupted_search;
+    use xai_grok_sampling_types::conversation::{
+        ConversationRequest, ToolCall,
+        local_tool_search_guard::{LocalBlock, local_tool_search_guard_with_live_pending},
+        tool_search::ToolSearchItem,
+    };
+
+    let mut server = lone_client_call_item("server");
+    server["execution"] = serde_json::json!("server");
+    let hosted = serde_json::json!({
+        "type": "server_tool_use", "name": "tool_search_tool_regex",
+        "id": "srvtoolu_pending", "input": {"query":"abc"}
+    });
+    let guard = |request: &ConversationRequest, pending: &[String]| {
+        local_tool_search_guard_with_live_pending(&request.deferred_guard_view(), false, pending)
+    };
+    for raw in [hosted.clone(), lone_client_call_item("client"), server] {
+        let call = ConversationItem::Discovery {
+            item: ToolSearchItem::from_wire(raw).unwrap(),
+        };
+        let mut request = ConversationRequest::from_items(vec![
+            ConversationItem::user("find a tool"),
+            call.clone(),
+        ]);
+        request.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+        project_interrupted_search(&mut request.items, 2);
+        assert_eq!(guard(&request, &[]), Err(LocalBlock::UnansweredCall));
+        request.items.push(ConversationItem::user_meta("continue"));
+        project_interrupted_search(&mut request.items, 2);
+        assert_eq!(guard(&request, &[]), Err(LocalBlock::UnansweredCall));
+
+        request.items.push(ConversationItem::user("new prompt"));
+        let mut send = request.clone();
+        project_interrupted_search(&mut send.items, 2);
+        assert_eq!(guard(&send, &[]), Ok(()));
+        assert!(request.items[1].discovery().is_some());
+        assert!(send.items[1].discovery().is_none());
+        assert!(send.visible_deferred_tools().is_empty());
+
+        send.items.push(call);
+        project_interrupted_search(&mut send.items, 2);
+        assert_eq!(guard(&send, &[]), Err(LocalBlock::UnansweredCall));
+    }
+
+    let mut pending = ConversationRequest::from_items(vec![
+        ConversationItem::user("still running"),
+        ConversationItem::Discovery {
+            item: ToolSearchItem::from_wire(hosted).unwrap(),
+        },
+        ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "read".into(),
+            name: "read_file".into(),
+            namespace: None,
+            arguments: "{}".into(),
+        }]),
+        ConversationItem::tool_result("read", "ok"),
+    ]);
+    pending.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+    project_interrupted_search(&mut pending.items, 4);
+    assert_eq!(guard(&pending, &[]), Err(LocalBlock::UnansweredCall));
+    assert_eq!(guard(&pending, &["srvtoolu_pending".into()]), Ok(()));
 }

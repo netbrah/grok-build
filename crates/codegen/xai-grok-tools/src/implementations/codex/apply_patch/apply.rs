@@ -18,23 +18,20 @@ pub fn derive_new_contents(
     path: &Path,
     chunks: &[UpdateFileChunk],
 ) -> Result<String, ApplyPatchError> {
-    let mut original_lines: Vec<String> = original_content.split('\n').map(String::from).collect();
-
-    // Drop the trailing empty element that results from the final newline so
-    // that line counts match the behaviour of standard `diff`.
-    if original_lines.last().is_some_and(String::is_empty) {
-        original_lines.pop();
-    }
-
+    let crlf = original_content.contains("\r\n")
+        && original_content.matches('\n').count() == original_content.matches("\r\n").count();
+    let separator = if crlf { "\r\n" } else { "\n" };
+    let original_lines: Vec<String> = original_content
+        .split_terminator(separator)
+        .map(String::from)
+        .collect();
     let replacements = compute_replacements(&original_lines, path, chunks)?;
-    let mut new_lines = apply_replacements(original_lines, &replacements);
-
-    // Ensure the file ends with a trailing newline.
-    if !new_lines.last().is_some_and(String::is_empty) {
-        new_lines.push(String::new());
+    let new_lines = apply_replacements(original_lines, &replacements);
+    let mut contents = new_lines.join(separator);
+    if !new_lines.is_empty() && (original_content.is_empty() || original_content.ends_with('\n')) {
+        contents.push_str(separator);
     }
-
-    Ok(new_lines.join("\n"))
+    Ok(contents)
 }
 
 /// Compute a list of replacements needed to transform `original_lines` into the
@@ -51,7 +48,7 @@ pub fn compute_replacements(
     for chunk in chunks {
         // If a chunk has a `change_context`, use seek_sequence to find it,
         // then adjust our `line_index` to continue from there.
-        if let Some(ctx_line) = &chunk.change_context {
+        for ctx_line in &chunk.contexts {
             if let Some(idx) = seek_sequence(
                 original_lines,
                 std::slice::from_ref(ctx_line),
@@ -69,39 +66,32 @@ pub fn compute_replacements(
         }
 
         if chunk.old_lines.is_empty() {
-            // Pure addition (no old lines). Add at the end or just before the
-            // final empty line if one exists.
-            let insertion_idx = if original_lines.last().is_some_and(String::is_empty) {
-                original_lines.len() - 1
-            } else {
+            let position = if chunk.contexts.is_empty() || chunk.is_end_of_file {
                 original_lines.len()
+            } else {
+                line_index
             };
-            replacements.push((insertion_idx, 0, chunk.new_lines.clone()));
+            replacements.push((position, 0, chunk.new_lines.clone()));
             continue;
         }
-
-        // Try to match the existing lines in the file with the old lines from
-        // the chunk. If the pattern ends with a trailing empty string (final
-        // newline), retry without it.
-        let mut pattern: &[String] = &chunk.old_lines;
-        let mut found = seek_sequence(original_lines, pattern, line_index, chunk.is_end_of_file);
-
-        let mut new_slice: &[String] = &chunk.new_lines;
-
-        if found.is_none() && pattern.last().is_some_and(String::is_empty) {
-            if let Some((_, rest)) = pattern.split_last() {
-                pattern = rest;
+        let pattern = &chunk.old_lines;
+        if let Some(start_idx) =
+            seek_sequence(original_lines, pattern, line_index, chunk.is_end_of_file)
+                .filter(|&idx| idx >= line_index)
+        {
+            let mut new_lines = chunk.new_lines.clone();
+            for &(old, new) in &chunk.unchanged {
+                let (Some(dst), Some(src)) = (
+                    new_lines.get_mut(new),
+                    original_lines.get(start_idx.saturating_add(old)),
+                ) else {
+                    return Err(ApplyPatchError::ComputeReplacements(
+                        "Invalid context range".into(),
+                    ));
+                };
+                dst.clone_from(src);
             }
-            if new_slice.last().is_some_and(String::is_empty)
-                && let Some((_, rest)) = new_slice.split_last()
-            {
-                new_slice = rest;
-            }
-            found = seek_sequence(original_lines, pattern, line_index, chunk.is_end_of_file);
-        }
-
-        if let Some(start_idx) = found {
-            replacements.push((start_idx, pattern.len(), new_slice.to_vec()));
+            replacements.push((start_idx, pattern.len(), new_lines));
             line_index = start_idx + pattern.len();
         } else {
             return Err(ApplyPatchError::ComputeReplacements(format!(
@@ -128,17 +118,7 @@ pub fn apply_replacements(
         let start_idx = *start_idx;
         let old_len = *old_len;
 
-        // Remove old lines.
-        for _ in 0..old_len {
-            if start_idx < lines.len() {
-                lines.remove(start_idx);
-            }
-        }
-
-        // Insert new lines.
-        for (offset, new_line) in new_segment.iter().enumerate() {
-            lines.insert(start_idx + offset, new_line.clone());
-        }
+        lines.splice(start_idx..start_idx + old_len, new_segment.iter().cloned());
     }
 
     lines
@@ -315,5 +295,34 @@ mod tests {
         };
         let result = derive_new_contents(original, &path, chunks).unwrap();
         assert_eq!(result, "foo\nbar\nbaz\nquux\n");
+    }
+
+    #[test]
+    fn patch_preserves_line_endings_context_bytes_and_blank_lines() {
+        let parsed =
+            parse_patch(&wrap_patch("*** Update File: a\n@@\n keep\n-old\n+new ")).unwrap();
+        let Some(Hunk::UpdateFile { chunks, path, .. }) = parsed.hunks.first() else {
+            panic!()
+        };
+        for (before, after) in [
+            ("  keep  \nold", "  keep  \nnew "),
+            ("keep\nold\n", "keep\nnew \n"),
+            ("keep\nold\n\n", "keep\nnew \n\n"),
+            ("keep\r\nold\r\n", "keep\r\nnew \r\n"),
+        ] {
+            assert_eq!(derive_new_contents(before, path, chunks).unwrap(), after);
+        }
+    }
+
+    #[test]
+    fn patch_eof_must_not_overlap_an_earlier_replacement() {
+        let parsed = parse_patch(&wrap_patch(
+            "*** Update File: a\n@@\n-end\n+new\n@@\n-end\n+another\n*** End of File",
+        ))
+        .unwrap();
+        let Some(Hunk::UpdateFile { chunks, path, .. }) = parsed.hunks.first() else {
+            panic!()
+        };
+        assert!(derive_new_contents("end\n", path, chunks).is_err());
     }
 }

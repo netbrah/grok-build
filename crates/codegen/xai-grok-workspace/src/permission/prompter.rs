@@ -766,16 +766,26 @@ impl AcpPrompter {
         let outcome = match &self.hub_permission {
             // Route the prompt to chat over the server (see `ToolServerPermissionTransport` for the await/release contract)
             Some(transport) => {
-                crate::permission::hub_permission::request_permission_via_hub(
-                    transport.as_ref(),
+                use crate::permission::hub_permission::{
+                    attach_patch_preview, build_permission_payload, request_permission_with_payload,
+                };
+                let mut payload = build_permission_payload(
                     access,
                     tool_call_update.tool_call_id.0.as_ref(),
                     hook_ask,
                     subagent,
                     // The manager records "always" answers in its own store.
                     xai_tool_runtime::ToolApprovalPolicy::GrantsAllowed,
-                )
-                .await
+                );
+                if matches!(access, AccessKind::Tool(name) if name == "apply_patch")
+                    && let (Some(locations), Some(content)) = (
+                        &tool_call_update.fields.locations,
+                        &tool_call_update.fields.content,
+                    )
+                {
+                    attach_patch_preview(&mut payload, locations, content);
+                }
+                request_permission_with_payload(transport.as_ref(), access, payload).await
             }
             None => {
                 let permission_options = self.build_options(access);

@@ -4248,8 +4248,16 @@ impl NativeFinalizationEvidence {
         if replacements.len() != kept.len() {
             return Err(NativePlanRefusal::InvalidHistory);
         }
-        let mut expected = serde_json::to_value(super::messages::build_messages_request(&marked))
-            .map_err(|_| NativePlanRefusal::InvalidHistory)?;
+        // Replacing discovery with markers hides a live handoff from the encoder.
+        // Reconstruct the same pending path so parallel results retain completion
+        // order. The carrier comparison below still checks that order exactly.
+        let continuing = core.decision.members.iter().any(|member| {
+            member.action == NativeHistoryAction::ContinueOriginal && member.raw.is_some()
+        });
+        let mut expected = serde_json::to_value(super::messages::build_messages_request_inner(
+            &marked, &[], continuing,
+        ))
+        .map_err(|_| NativePlanRefusal::InvalidHistory)?;
         let mut seen = std::collections::BTreeSet::new();
         for message in expected
             .get_mut("messages")
@@ -4786,7 +4794,7 @@ impl NativeHistoryPlan {
             );
             let native = match original {
                 ConversationItem::Discovery { item } => {
-                    member.raw.as_ref().is_none_or(|raw| item.raw() == raw)
+                    member.raw.as_ref().is_none_or(|raw| item.matches_discovery_evidence(raw))
                 }
                 ConversationItem::Assistant(assistant) => {
                     link.role == "ProjectedText"
@@ -8294,6 +8302,19 @@ mod tests {
         });
         let mut base_items: Vec<ConversationItem> =
             serde_json::from_slice(plan.post_history_bytes()).unwrap();
+        // A neutral record is not a provider replay credential. Exercise the
+        // legacy native proof with the original verified wire members.
+        let mut raw = plan.core().decision.members.iter().filter_map(|m| m.raw.as_ref());
+        for row in &mut base_items {
+            if let ConversationItem::Discovery { item } = row {
+                let original = super::super::tool_search::ToolSearchItem::from_wire(
+                    raw.next().unwrap().clone(),
+                ).unwrap();
+                assert_eq!(item.encode_record().unwrap(), original.encode_record().unwrap());
+                *item = original;
+            }
+        }
+        assert!(raw.next().is_none());
         base_items.push(ConversationItem::Discovery {
             item: super::super::tool_search::ToolSearchItem::from_wire(continuation.clone())
                 .unwrap(),
@@ -8353,6 +8374,36 @@ mod tests {
             "q1 carrier must hold srvtoolu_continue raw exactly once"
         );
         assert_eq!(matching_blocks[0], &continuation);
+
+        // Parallel clients can finish in reverse order during a live handoff.
+        let mut parallel = q1_request.clone();
+        let first = parallel.items.pop().unwrap();
+        let Some(ConversationItem::Assistant(batch)) = parallel.items.last_mut() else {
+            panic!("expected the client call batch");
+        };
+        batch.tool_calls.push(crate::ToolCall {
+            namespace: None,
+            id: "toolu_q1_second".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        });
+        parallel.items.push(ConversationItem::tool_result("toolu_q1_second", "second"));
+        parallel.items.push(first);
+        let mut body = passive_lower(&parallel, crate::ApiBackend::Messages);
+        let carrier = |body: &Value| {
+            NativeFinalCarrier::capture(serde_json::to_vec(body).unwrap().into()).unwrap()
+        };
+        NativeFinalizationEvidence::checked_native_messages(&parallel, &core, carrier(&body))
+            .expect("pending verification preserves completion order");
+        let results = body["messages"].as_array_mut().unwrap().last_mut().unwrap()["content"]
+            .as_array_mut().unwrap();
+        assert_eq!(results[0]["tool_use_id"], "toolu_q1_second");
+        assert_eq!(results[1]["tool_use_id"], "toolu_q1_client");
+        results.swap(0, 1);
+        assert_eq!(
+            NativeFinalizationEvidence::checked_native_messages(&parallel, &core, carrier(&body)),
+            Err(NativePlanRefusal::FinalCarrierChanged)
+        );
 
         // Build the original trailing-lone shape (`base_items` with nothing after
         // `ContinueOriginal`) for cases (b), (c), and (d).

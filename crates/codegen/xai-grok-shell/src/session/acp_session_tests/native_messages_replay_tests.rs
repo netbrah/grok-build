@@ -2222,6 +2222,8 @@ fn k1_prepare(
     use xai_grok_sampling_types::ConversationItem as Item;
     use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
 
+    // This proof exercises the legacy server-issued Messages carrier.
+    request.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     let mut blobs = BTreeMap::<String, Arc<[u8]>>::new();
     let mut put = |kind: &str, value: Value| {
         let bytes = serde_json::to_vec(&value).unwrap();
@@ -3578,6 +3580,7 @@ impl K2ReplaySession {
         let (manager, models) = manager_with_entries();
         let mut entry = entry_with_search_flag(model, true);
         entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+        entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
         entry.api_base_url = Some(server.url());
         entry.api_key = Some("nonsecret-k2-key".into());
         manager.insert_test_entry(model, entry);
@@ -3592,6 +3595,7 @@ impl K2ReplaySession {
         binding.config.model = model.into();
         binding.config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
         binding.config.supports_search_tool = true;
+        binding.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
         binding.config.max_completion_tokens = Some(4096);
         binding.config.max_retries = Some(0);
         binding.credentials.api_key = Some("nonsecret-k2-key".into());
@@ -6627,6 +6631,7 @@ async fn k2lg_n_session(
     let (manager, models) = manager_with_entries();
     let mut entry = entry_with_search_flag("k2-replay", true);
     entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     entry.api_base_url = Some(server.url());
     entry.api_key = Some("nonsecret-k2-key".into());
     manager.insert_test_entry("k2-replay", entry);
@@ -6641,6 +6646,7 @@ async fn k2lg_n_session(
     binding.config.model = "k2-replay".into();
     binding.config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
     binding.config.supports_search_tool = true;
+    binding.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     binding.config.max_completion_tokens = Some(4096);
     binding.config.max_retries = Some(options.retries);
     binding.credentials.api_key = Some("nonsecret-k2-key".into());
@@ -6748,6 +6754,7 @@ async fn k2lg_n_root(
     }
     let mut row = entry_with_search_flag("k2lg-root-row", true);
     row.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    row.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     row.info.multi_agent_v2 = Some(true);
     row.api_base_url = Some(server.url());
     row.api_key = Some("nonsecret-k2lg-root-key".into());
@@ -8495,6 +8502,7 @@ struct U6PersistenceControl {
     cleanup_count: Arc<std::sync::atomic::AtomicUsize>,
     bookkeeping_feedback: bool,
     media_resample: bool,
+    wait_tool: bool,
     barriers: Arc<std::sync::atomic::AtomicUsize>,
     hold_barriers: Arc<std::sync::atomic::AtomicBool>,
     held_barriers: Arc<std::sync::Mutex<Vec<PersistenceMsg>>>,
@@ -8540,7 +8548,7 @@ async fn u6_install_running(
         let actor = fx.session.actor.clone();
         fx.session.tasks.push(tokio::task::spawn_local(async move {
             let _keep = (chat_tx, event_tx);
-            super::run_session(
+            let session = super::run_session(
                 actor,
                 command_rx,
                 chat_rx,
@@ -8551,8 +8559,10 @@ async fn u6_install_running(
                 )),
                 std::env::temp_dir(),
                 crate::session::fs_watch::FsWatchCapabilities::none(),
-            )
-            .await;
+            );
+            // Own the loop's detached local watchers. Cancelling the loop
+            // must also release their references to this test's supervisor.
+            tokio::task::LocalSet::new().run_until(session).await;
         }));
     }
     (epoch, identity)
@@ -8804,6 +8814,18 @@ async fn u6_session(
     actor.session_info = info;
     approve_permission_prompts(&mut actor);
     actor.attach_non_interactive.set(true);
+    if control.wait_tool {
+        // Install the real process-control contract. Dynamic MCP tools must
+        // queue behind a writer, including the fetch held by this fixture.
+        use xai_grok_tools::implementations::grok_build::{KillTaskTool, TaskOutputTool, TaskTool};
+        use xai_grok_tools::registry::types::ToolConfig;
+        *actor.agent.borrow_mut() = super::support::test_agent_with_tools(vec![
+            ToolConfig::for_tool::<TaskTool>(),
+            ToolConfig::for_tool::<TaskOutputTool>(),
+            ToolConfig::for_tool::<KillTaskTool>(),
+        ])
+        .await;
+    }
     if control.media_resample {
         *actor.agent.borrow_mut() = super::support::test_agent_with_tools(vec![
             xai_grok_tools::registry::types::ToolConfig::for_tool::<
@@ -8857,6 +8879,14 @@ async fn u6_session(
     let (manager, models) = manager_with_entries();
     let mut entry = entry_with_search_flag("k2-replay", true);
     entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+    // A released follow-up includes the real PNG extracted from the tool result.
+    entry
+        .info
+        .wire_capabilities
+        .get_or_insert_with(Default::default)
+        .input_modalities
+        .insert(xai_grok_sampling_types::InputModality::Image);
     entry.api_base_url = Some(server.url());
     entry.api_key = Some("nonsecret-k2-key".into());
     manager.insert_test_entry("k2-replay", entry);
@@ -8871,10 +8901,12 @@ async fn u6_session(
     binding.config.model = "k2-replay".into();
     binding.config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
     binding.config.supports_search_tool = true;
+    binding.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     binding.config.max_completion_tokens = Some(4096);
     binding.config.max_retries = Some(options.retries);
     binding.credentials.api_key = Some("nonsecret-k2-key".into());
     binding.credentials.auth_type = xai_chat_state::AuthType::ApiKey;
+    binding.credentials.route = None;
     actor
         .chat_state_handle
         .install_transport_binding(binding)
@@ -10823,22 +10855,16 @@ async fn u6_l2_late_bookkeeping() -> Value {
 
 async fn u6_wait_fixture() -> U6Fixture {
     use xai_grok_tools::implementations::grok_build::task::backend::SubagentBackendResource;
-    let fixture = u6_fixture(None, K2lgNOptions::default()).await;
-    let bridge = fixture
-        .fx
-        .session
-        .actor
-        .agent
-        .borrow()
-        .tool_bridge()
-        .clone();
-    bridge
-        .register_mcp_tools(
-            "get_task_output".into(),
-            xai_grok_tools::implementations::grok_build::task_output::TaskOutputTool,
-            None,
-        )
-        .unwrap();
+    let fixture = u6_fixture_controlled(
+        None,
+        K2lgNOptions::default(),
+        U6PersistenceControl {
+            wait_tool: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let bridge = fixture.fx.session.actor.agent.borrow().tool_bridge().clone();
     let backend = fixture
         .fx
         .root
@@ -11193,6 +11219,19 @@ impl U6TurnStepper {
     }
 }
 
+tokio::task_local! {
+    static U6_PAUSED_POLL: bool;
+}
+
+/// The pinned model makes `current_model_id()` ready in the same poll. Give the
+/// paused stepper a cancellation point while preparation still owns the drained
+/// inputs, before the persistence barrier is submitted.
+pub(super) async fn u6_preparation_boundary() {
+    if U6_PAUSED_POLL.try_with(|paused| *paused).unwrap_or(false) {
+        tokio::task::yield_now().await;
+    }
+}
+
 struct U6SteppedTurn<F> {
     future: std::pin::Pin<Box<F>>,
     stepper: Option<U6TurnStepper>,
@@ -11225,7 +11264,9 @@ impl<F: std::future::Future> std::future::Future for U6SteppedTurn<F> {
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             let waker = std::task::Waker::from(stepper.0.wake.clone());
             let mut inner = std::task::Context::from_waker(&waker);
-            self.future.as_mut().poll(&mut inner)
+            U6_PAUSED_POLL.sync_scope(stepper.0.paused.get(), || {
+                self.future.as_mut().poll(&mut inner)
+            })
         } else {
             self.future.as_mut().poll(cx)
         };
@@ -12431,6 +12472,8 @@ async fn u6_l14b_persistence_recovery() -> Value {
 
 async fn u6_l14b_command_cancel() -> Value {
     let mut mixed = u6_l14b_fixture().await;
+    let original_chat = mixed.fixture.fx.session.actor.chat_state_handle.clone();
+    let binding = original_chat.capture_transport_binding().await.unwrap();
     let _stop = K0Abort(mixed.turn.running.abort_handle());
     k2lg_n_close_mailbox(&mixed.fixture.fx).await;
     u6_forward_held_barrier(&mixed.fixture);
@@ -12563,6 +12606,60 @@ async fn u6_l14b_command_cancel() -> Value {
     {
         u6_forward_held_barrier(&mixed.fixture);
     }
+    // Queue admission now snapshots the model from a live chat actor. Retain
+    // the supervisor, queue, gateway and persistence proxy across CtrlC, and
+    // replace only the closed mailbox after its turn and listeners have exited.
+    let fx = &mut mixed.fixture.fx;
+    assert!(original_chat.capture_turn_snapshot().await.is_none());
+    // CtrlC removes the running task before its finalization lease is released.
+    // Fence the command loop before stopping it so the next prompt can start.
+    let (responds_to, settled) = tokio::sync::oneshot::channel();
+    fx.loop_tx
+        .send(SessionCommand::GetCurrentPromptMode { responds_to })
+        .unwrap();
+    tokio::time::timeout(K0_TIMEOUT, settled)
+        .await
+        .expect("H6_L14B_CANCEL_COMMAND_BARRIER")
+        .unwrap();
+    tokio::time::timeout(K0_TIMEOUT, async {
+        while fx.session.actor.state.lock().await.finalization_gate.is_active() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("H6_L14B_CANCEL_FINALIZATION_SETTLED");
+    // Stop the loop before the coordinator. Otherwise coordinator teardown
+    // starts a second Shutdown cancellation on this same supervisor.
+    for task in fx.session.tasks.drain(2..).rev() {
+        task.abort();
+        let _ = task.await;
+    }
+    {
+        let state = fx.session.actor.state.lock().await;
+        assert!(!state.finalization_gate.is_active(), "H6_L14B_TEARDOWN_IDLE");
+        assert!(state.pending_inputs.is_empty(), "H6_L14B_OLD_QUEUE_DRAINED");
+    }
+    // The status emitter retains a Weak, so take ownership of the supervisor
+    // instead of assuming its allocation is exclusively borrowed.
+    let (placeholder, _updates) = super::support::build_actor().await;
+    let supervisor = std::mem::replace(&mut fx.session.actor, placeholder);
+    let mut actor = Arc::try_unwrap(supervisor)
+        .unwrap_or_else(|_| panic!("H6_L14B_SUPERVISOR_QUIESCENT"));
+    fx.chat_token = tokio_util::sync::CancellationToken::new();
+    let (events, _events) = tokio::sync::mpsc::unbounded_channel();
+    actor.chat_state_handle = xai_chat_state::ChatStateActor::spawn(
+        Vec::new(),
+        binding.config.clone(),
+        Box::new(xai_chat_state::NullChatPersistence),
+        events,
+        fx.chat_token.clone(),
+    );
+    actor
+        .chat_state_handle
+        .install_transport_binding(binding)
+        .await
+        .unwrap();
+    fx.session.actor = Arc::new(actor);
     let (respond_to, _response) = tokio::sync::oneshot::channel();
     let (ready, ready_rx) = tokio::sync::oneshot::channel();
     let mut request = super::prompt_queue::QueueInputRequest::from_input_origin(
@@ -12580,6 +12677,11 @@ async fn u6_l14b_command_cancel() -> Value {
         !mixed.fixture.fx.session.actor.queue_input(request).await,
         "H6_L14B_NEW_TURN_REAL_QUEUE_ADMISSION"
     );
+    {
+        let state = mixed.fixture.fx.session.actor.state.lock().await;
+        assert_eq!(state.pending_inputs.front().map(|row| row.prompt_id.as_str()),
+            Some("u6-l14b-new-owner"), "H6_L14B_NEW_PROMPT_QUEUED");
+    }
     let (completion, _completion_rx) = tokio::sync::mpsc::unbounded_channel();
     mixed
         .fixture
@@ -12589,6 +12691,11 @@ async fn u6_l14b_command_cancel() -> Value {
         .clone()
         .maybe_start_running_task(completion)
         .await;
+    {
+        let state = mixed.fixture.fx.session.actor.state.lock().await;
+        assert_eq!(state.pending_inputs.front().map(|row| row.prompt_id.as_str()),
+            Some("u6-l14b-new-owner"), "H6_L14B_NEW_PROMPT_PROMOTED");
+    }
     let _publication_release = tokio::time::timeout(K0_TIMEOUT, ready_rx)
         .await
         .expect("H6_L14B_NEW_TURN_REAL_READINESS_BARRIER")
@@ -12606,6 +12713,18 @@ async fn u6_l14b_command_cancel() -> Value {
         task.handle.clone()
     };
     let _new_turn = K0Abort(new_handle);
+    // Reproduce the same failure for the new owner before its first delivery.
+    k2lg_n_close_mailbox(&mixed.fixture.fx).await;
+    assert!(original_chat.capture_turn_snapshot().await.is_none());
+    assert!(mixed
+        .fixture
+        .fx
+        .session
+        .actor
+        .chat_state_handle
+        .capture_turn_snapshot()
+        .await
+        .is_none());
     let _new_parent = u6_admit_steer(
         &mixed.fixture.fx.session.actor,
         "U6 L14b new-owner parent",
@@ -16972,6 +17091,7 @@ async fn u6b_l15_session(
     let (manager, models) = manager_with_entries();
     let mut entry = entry_with_search_flag("k2-replay", true);
     entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     entry.api_base_url = Some(server.url());
     entry.api_key = Some("nonsecret-k2-key".into());
     manager.insert_test_entry("k2-replay", entry);
@@ -16986,6 +17106,7 @@ async fn u6b_l15_session(
     binding.config.model = "k2-replay".into();
     binding.config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
     binding.config.supports_search_tool = true;
+    binding.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     binding.config.max_completion_tokens = Some(4096);
     binding.config.max_retries = Some(options.retries);
     binding.credentials.api_key = Some("nonsecret-k2-key".into());

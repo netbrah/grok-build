@@ -882,6 +882,7 @@ pub(super) async fn run_session(
                                     };
                                 let item = match crate::session::native_agents::message_item(
                                     &message, &backend, native_enabled,
+                                    crate::session::native_agents::Delivery::Peer,
                                 ) {
                                     Ok(item) => item,
                                     Err(error) => {

@@ -339,8 +339,12 @@ impl NativeToolCandidates {
             self = *variant;
         }
         let eligible = config.mcp_namespace_defer_eligible();
-        let include_mcp =
-            (config.api_backend == ApiBackend::Messages && config.supports_search_tool) || eligible;
+        // Retain the permission-filtered registry on the request copy for
+        // every client wire. The send projection controls which schemas are
+        // actually declared. Hosted rows retain their namespace admission.
+        let include_mcp = config.tool_search != xai_grok_sampling_types::ToolSearchMode::Server
+            || config.api_backend == ApiBackend::Messages
+            || eligible;
         let dropped_servers = if eligible {
             colliding_namespace_servers(&self.specs, &self.mcp_membership)
         } else {
@@ -545,10 +549,8 @@ mod tests {
         }
         config.supports_search_tool = false;
         let (selected, identity) = candidates.select_with_identity(&config);
-        assert_eq!(
-            serde_json::to_value(&selected).unwrap(),
-            serde_json::to_value(&builtins).unwrap()
-        );
+        assert_eq!(selected.len(), specs.len());
+        assert!(selected.iter().skip(builtins.len()).all(|t| t.exposure == ToolExposure::Deferred));
         assert!(identity.unwrap().matches_specs(&selected));
         let empty = inputs.select(&[], &[]).unwrap();
         assert!(empty.entries().is_empty());
@@ -630,16 +632,16 @@ mod tests {
     fn assert_selection_matrix(
         candidates: &NativeToolCandidates,
         admitted: &[ToolSpec],
-        excluded: &[ToolSpec],
+        _excluded: &[ToolSpec],
         context: &str,
     ) {
         for (api_backend, supports_search_tool, expected) in [
             (ApiBackend::Messages, true, admitted),
-            (ApiBackend::Messages, false, excluded),
-            (ApiBackend::Responses, true, excluded),
-            (ApiBackend::Responses, false, excluded),
-            (ApiBackend::ChatCompletions, true, excluded),
-            (ApiBackend::ChatCompletions, false, excluded),
+            (ApiBackend::Messages, false, admitted),
+            (ApiBackend::Responses, true, admitted),
+            (ApiBackend::Responses, false, admitted),
+            (ApiBackend::ChatCompletions, true, admitted),
+            (ApiBackend::ChatCompletions, false, admitted),
         ] {
             let config = SamplingConfig {
                 api_backend,
@@ -686,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_candidates_select_only_mcp_for_flagged_messages() {
+    fn typed_candidates_keep_deferred_registry_for_every_client_wire() {
         let (builtins, mcp) = prepared_specs();
         let candidates = candidates(&builtins, &mcp);
         let mut admitted = builtins.clone();
@@ -840,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn ineligible_rows_leave_mcp_out_and_keep_the_bridge() {
+    fn only_ineligible_hosted_rows_omit_the_registry() {
         let mut specs = bridge_specs();
         specs.push(mcp_spec("crm__list"));
         let cases = [
@@ -855,7 +857,10 @@ mod tests {
             let (selected, drops) = select_named(specs.clone(), &["crm__list"], &config);
             assert!(drops.is_empty());
             assert!(selected.iter().all(|spec| spec.namespace.is_none()));
-            assert!(selected.iter().all(|spec| spec.name != "crm__list"));
+            assert_eq!(
+                selected.iter().any(|spec| spec.name == "crm__list" && spec.exposure == ToolExposure::Deferred),
+                config.tool_search != xai_grok_sampling_types::ToolSearchMode::Server,
+            );
             assert!(selected.iter().any(|spec| spec.name == "search_tool"));
             assert!(selected.iter().any(|spec| spec.name == "use_tool"));
         }

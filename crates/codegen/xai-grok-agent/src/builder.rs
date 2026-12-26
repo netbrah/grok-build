@@ -854,7 +854,7 @@ impl AgentBuilder {
             let has_edit_tool = tool_config
                 .tools
                 .iter()
-                .any(|tc| tc.kind == Some(ToolKind::Edit));
+                .any(|tc| tc.kind == Some(ToolKind::Edit) && tc.id != "Codex:apply_patch");
             if self.write_file_enabled && !has_write_tool && has_edit_tool {
                 tool_config
                     .tools

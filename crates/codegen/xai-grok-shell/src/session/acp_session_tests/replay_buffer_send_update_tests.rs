@@ -630,7 +630,7 @@ async fn preserve_switch_applies_the_live_selection_while_supported() {
                             ..xai_grok_sampler::SamplerConfig::default()
                         },
                         use_concise: false,
-                        is_family_switch: false,
+                        file_edit_profile: None,
                         apply_prompt_override: false,
                         skip_prompt_rewrite: true,
                         auto_compact_threshold_percent: 85,

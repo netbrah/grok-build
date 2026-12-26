@@ -3980,7 +3980,11 @@ impl MvpAgent {
             .is_some_and(|s| !s.trim().is_empty());
         let config_agent_explicitly_set = agent_config.name.is_some();
         let model_requires_strict_harness = model_agent_type
-            .is_some_and(xai_grok_agent::config::is_strict_harness_agent_type);
+            .is_some_and(xai_grok_agent::config::is_strict_harness_agent_type)
+            && !(model_agent_type == Some("codex")
+                && (acp_agent_profile.is_some()
+                    || agent_profile_path.is_some()
+                    || agent_config.definition.is_some()));
         if !grok_agent_env_set && !config_agent_explicitly_set
             && model_requires_strict_harness && let Some(required) = model_agent_type
             && let Some(def) = xai_grok_agent::discovery::by_name_in_cwd(required, cwd)
@@ -4097,6 +4101,21 @@ impl MvpAgent {
         }
         resolved
     }
+    pub(super) fn restore_editable_agent(
+        &self,
+        name: &str,
+        cwd: &std::path::Path,
+    ) -> Option<xai_grok_agent::AgentDefinition> {
+        if !matches!(name, "grok-build" | "codex") {
+            return None;
+        }
+        xai_grok_agent::discovery::by_name_in_cwd_with_plugins(
+            name,
+            cwd,
+            self.plugin_registry_handle.snapshot().as_deref(),
+        )
+    }
+
     /// Whether the requesting client will draw a status row.
     /// Session `_meta` first, for the same reason as [`Self::resolve_client_io_caps`].
     /// `init` holds whichever client started the process, and a leader multiplexes many.
@@ -4636,6 +4655,21 @@ impl MvpAgent {
                     })?;
                 agent_definition.override_file_tools(file_tools);
             }
+        }
+        // Restore the saved agent identity independently of the current
+        // model's live edit tool. Re-apply the session clamps before any swap.
+        if agent_definition.supports_file_edit_switch()
+            && let Some(model) = config::find_model_by_id(
+                &self.models_manager.models(), session_model_id.0.as_ref(),
+            )
+            && matches!(model.info.agent_type.as_str(), "grok-build" | "codex")
+            && model.info.agent_type != agent_definition.name
+        {
+            let profile = xai_grok_sampling_types::FileEditToolProfile::for_model(
+                &model.info.agent_type, sampling_config.effective_patch_mode(),
+            );
+            agent_definition.select_file_edit_profile(profile)
+                .map_err(|error| acp::Error::invalid_params().data(error))?;
         }
         let lsp_tools_enabled = self
             .cfg

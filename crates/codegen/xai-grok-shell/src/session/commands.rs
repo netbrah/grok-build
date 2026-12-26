@@ -363,8 +363,8 @@ pub struct PublishedModelSwitch {
 pub struct SessionModelSwitch {
     pub sampling_config: xai_grok_sampler::SamplerConfig,
     pub use_concise: bool,
-    /// The two models declare differing families. Refuse a switch requiring lossy compaction.
-    pub is_family_switch: bool,
+    /// The actor resolves this against its live, permission-filtered edit slot.
+    pub file_edit_profile: Option<xai_grok_sampling_types::FileEditToolProfile>,
     /// When `false`, skip the system prompt rewrite (concise/default swap).
     /// Set to `false` for forked sessions so mid-session model switches cannot contaminate the inherited prompt configuration.
     pub apply_prompt_override: bool,

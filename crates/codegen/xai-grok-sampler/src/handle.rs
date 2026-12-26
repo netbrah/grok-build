@@ -280,6 +280,7 @@ mod tests {
 
     fn explicit_config() -> SamplerConfig {
         SamplerConfig {
+            codex_child: None,
             api_key: Some("u2-row-a-key".into()),
             base_url: "https://row-a.invalid/v1".into(),
             mtls_cert_dir: Some("u2-row-a-identity".into()),

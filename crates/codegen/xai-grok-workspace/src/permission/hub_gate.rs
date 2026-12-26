@@ -20,8 +20,9 @@ use crate::permission::grants::{
     evaluate_bash_with_ambient, protected_target, record_prompt_outcome, session_grant_pre_decision,
 };
 use crate::permission::hub_permission::{
-    PermissionHookTransport, ToolServerPermissionTransport, hitl_permission_live_enabled,
-    prompt_outcome_allows, request_permission_via_hub,
+    PermissionHookTransport, ToolServerPermissionTransport, attach_patch_preview,
+    build_permission_payload, hitl_permission_live_enabled, prompt_outcome_allows,
+    request_permission_with_payload,
 };
 use crate::permission::prompter::PromptOutcome;
 use crate::permission::state::{CachedStateStore, PermissionState, StateFileAccess};
@@ -290,6 +291,7 @@ pub(crate) async fn approve_hub_call(
             .map(|t| t as &dyn PermissionHookTransport),
         gate,
         grant_store_access(workspace),
+        request.patch_plan(),
     )
     .await?;
     request.approve(gate == PromptGate::Explicit)
@@ -316,13 +318,14 @@ async fn settle(
     transport: Option<&dyn PermissionHookTransport>,
     gate: PromptGate,
     store_access: StateFileAccess,
+    patch: Option<&xai_grok_tools::implementations::codex::apply_patch::PatchPlan>,
 ) -> Result<(), ToolError> {
     let policy = session.approval.policy();
     // A client's auto-approve is unattended mode; only a tenant that allows unattended hosts may grant it.
-    if gate != PromptGate::Explicit
+    let unattended = gate != PromptGate::Explicit
         && policy == ToolApprovalPolicy::UnattendedAllowed
-        && session.yolo_mode()
-    {
+        && session.yolo_mode();
+    if unattended && patch.is_none() {
         return Ok(());
     }
     let input = session
@@ -358,6 +361,18 @@ async fn settle(
         }
     };
     if let Some(folder) = &mut folder {
+        if let Some(plan) = patch {
+            for edit in plan.permission_accesses() {
+                if let Some(Err(reason)) = folder.pre_decision(&edit, policy).await {
+                    count("grant_deny");
+                    return Err(permission_denied(reason));
+                }
+            }
+            if folder.state.edit_policy == crate::permission::types::EditPolicy::Reject {
+                count("grant_deny");
+                return Err(permission_denied("edits prohibited"));
+            }
+        }
         match folder.pre_decision(&access, policy).await {
             Some(Ok(())) if gate == PromptGate::Explicit => {}
             Some(Ok(())) => {
@@ -374,6 +389,9 @@ async fn settle(
     // SECURITY: only the prompt is the sandbox card's; a deny row above refused the call already,
     // and `always_prompt` keeps the pre-run prompt (its ceiling records no answer the card could
     // stand in for)
+    if unattended {
+        return Ok(());
+    }
     if gate == PromptGate::SandboxCard && policy != ToolApprovalPolicy::AlwaysPrompt {
         count("sandbox_card");
         return Ok(());
@@ -387,7 +405,15 @@ async fn settle(
             "tool permission unavailable (no hub transport)",
         ));
     };
-    let outcome = request_permission_via_hub(transport, &access, call_id, None, None, policy).await;
+    let mut payload = build_permission_payload(&access, call_id, None, None, policy);
+    if let Some(plan) = patch {
+        let (locations, content) = crate::permission::types::patch_preview(plan);
+        attach_patch_preview(&mut payload, &locations, &content);
+        if let Some(virt) = session.path_virtualization() {
+            payload = virt.rewrite_json_outbound(payload);
+        }
+    }
+    let outcome = request_permission_with_payload(transport, &access, payload).await;
     if let Some(folder) = &mut folder {
         folder.record(&access, &outcome).await;
     }

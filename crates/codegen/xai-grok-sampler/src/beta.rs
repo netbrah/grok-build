@@ -1,5 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use xai_grok_sampling_types::{ApiBackend, CustomTools, PatchMode, ReplayWire, KernelEditProfile};
 
 use reqwest::StatusCode;
 use xai_grok_sampling_types::AnthropicBeta;
@@ -33,6 +35,7 @@ type Demotions = HashMap<Scope, BTreeSet<AnthropicBeta>>;
 #[derive(Clone, Default)]
 pub struct SessionBetas {
     demotions: Arc<Mutex<Demotions>>,
+    patch_json: Arc<AtomicBool>,
     // Local credentials have no durable account identifier. An opaque nonce
     // allows exact reuse within this session without persisting key material.
     local_scopes: Arc<Mutex<HashMap<Arc<RouteScope>, uuid::Uuid>>>,
@@ -40,6 +43,17 @@ pub struct SessionBetas {
 }
 
 impl SamplerConfig {
+    pub fn effective_patch_mode(&self) -> PatchMode {
+        if self.api_backend == ApiBackend::Responses && self.route.as_ref().is_some_and(|route| {
+            route.provider.admits_openai(&self.base_url)
+                && route.wire_capabilities.custom_tools == CustomTools::ResponsesCustomGrammar
+        }) {
+            self.session_betas.patch_mode()
+        } else {
+            PatchMode::Json
+        }
+    }
+
     fn beta_account(&self) -> Option<Arc<Account>> {
         let inherited = self.session_betas.account.as_ref();
         let authority = self.bearer_resolver.as_ref()
@@ -68,6 +82,7 @@ impl SamplerConfig {
     pub fn inherit_session_betas(&mut self, active: &Self) {
         self.session_betas = SessionBetas {
             demotions: active.session_betas.demotions.clone(),
+            patch_json: active.session_betas.patch_json.clone(),
             local_scopes: active.session_betas.local_scopes.clone(),
             account: active.beta_account(),
         };
@@ -75,6 +90,14 @@ impl SamplerConfig {
 }
 
 impl SessionBetas {
+    pub fn patch_mode(&self) -> PatchMode {
+        if self.patch_json.load(Ordering::Acquire) {
+            PatchMode::Json
+        } else {
+            PatchMode::Freeform
+        }
+    }
+
     /// Each actor negotiates independently. Its config and handle still refer
     /// to the same authenticated route for replay.
     pub(crate) fn fresh_session(&self) -> Self {
@@ -104,6 +127,19 @@ pub(crate) struct BetaAttempt {
 }
 
 impl RouteBetas {
+    pub(crate) fn patch_mode(&self) -> PatchMode {
+        self.session.patch_mode()
+    }
+
+    pub(crate) fn reject_grammar(&self, sent: PatchMode, status: StatusCode) -> bool {
+        let next = sent.after_response(ReplayWire::Responses, KernelEditProfile::ApplyPatch, status.as_u16());
+        if next == sent {
+            return false;
+        }
+        self.session.patch_json.store(true, Ordering::Release);
+        true
+    }
+
     pub fn new(config: &SamplerConfig, provider: &ProviderConfig) -> Self {
         let origin = reqwest::Url::parse(&config.base_url)
             .map(|url| url.origin().ascii_serialization())
@@ -182,7 +218,7 @@ impl RouteBetas {
         }
     }
 
-    pub fn observe(&self, attempt: &BetaAttempt, status: StatusCode, body: &[u8]) {
+    pub fn observe(&self, attempt: &BetaAttempt, status: StatusCode, body: &[u8]) -> Option<AnthropicBeta> {
         if status == StatusCode::BAD_REQUEST
             && !attempt.sent.is_empty()
             && let Some(beta) = unsupported_beta(body)
@@ -195,7 +231,9 @@ impl RouteBetas {
                 .entry(attempt.scope.clone())
                 .or_default()
                 .insert(beta);
+            return Some(beta);
         }
+        None
     }
 }
 

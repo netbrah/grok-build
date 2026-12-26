@@ -106,13 +106,18 @@ async fn make_actor_with_auth_manager(
 async fn make_actor_parts_with_auth_manager(
     auth_manager: Option<Arc<AuthManager>>,
 ) -> (SessionActor, mpsc::UnboundedReceiver<PersistenceMsg>) {
-    make_actor_parts_with_method_and_credentials(
+    let (actor, rx) = make_actor_parts_with_method_and_credentials(
         auth_manager,
         "cached_token",
         xai_chat_state::AuthType::SessionToken,
         "initial-test-key".to_string(),
     )
-    .await
+    .await;
+    // These simulated failures use a no-op sampler and an eligible session origin.
+    let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    cfg.base_url = super::auth_retry_budget_tests::mock_session_origin();
+    actor.chat_state_handle.update_sampling_config(cfg);
+    (actor, rx)
 }
 
 /// Variant that pins the credential `auth_type`; the `auth_method_id` is derived from it.
@@ -1816,7 +1821,7 @@ fn config_only_model_switch(
     crate::session::SessionModelSwitch {
         sampling_config,
         use_concise: false,
-        is_family_switch: false,
+        file_edit_profile: None,
         apply_prompt_override: false,
         skip_prompt_rewrite: true,
         auto_compact_threshold_percent: 85,

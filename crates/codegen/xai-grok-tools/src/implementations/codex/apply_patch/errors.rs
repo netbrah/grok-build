@@ -4,14 +4,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-/// Errors encountered while parsing a patch.
-#[derive(Debug, PartialEq, Clone, Error)]
-pub enum ParseError {
-    #[error("invalid patch: {0}")]
-    InvalidPatchError(String),
-    #[error("invalid hunk at line {line_number}, {message}")]
-    InvalidHunkError { message: String, line_number: usize },
-}
+pub use xai_grok_sampling_types::patch_parser::ParseError;
 
 /// Errors encountered while applying a parsed patch to file contents.
 #[derive(Debug, Error)]

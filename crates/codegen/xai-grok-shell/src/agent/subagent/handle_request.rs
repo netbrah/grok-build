@@ -430,7 +430,7 @@ pub(crate) async fn run_shell_child(
         queued_for,
         session_running,
         agent_address,
-        spawner_session_id: _,
+        spawner_session_id,
     } = run;
     let is_wake = wake_origin.is_some();
     let (wake_message_source, wake_message_id) = match wake_origin {
@@ -1075,6 +1075,9 @@ pub(crate) async fn run_shell_child(
     }
     definition.permission_mode = agent_permission_mode;
     definition.permission_capabilities_ceiling = Some(effective_permission_caps);
+    if !effective_permission_caps.allow_mutations {
+        definition.remove_file_edit_tools();
+    }
 
     let ceiling = SubagentInheritedCeiling {
         capability_mode: effective_runtime.capability_mode,
@@ -1154,21 +1157,28 @@ pub(crate) async fn run_shell_child(
         )
         .into_iter(),
     );
-    // v2 native spawn: fail fast when the spawn message cannot be routed to
-    // the child's conversation (source parity, open-grok@240c99c9
-    // handle_request.rs:679). WT adaptation: the source's provider /
-    // native-protocol dimensions collapse to the WT's constant v0 transport
-    // gate (F3/Q3) — `native_enabled` is false under the WT proxy.
-    if let Some(native) = &request.runtime_overrides.native_agent
+    // Only a fresh coordinator launch carries an initial assignment. A wake
+    // or resume gets follow-ups through the peer mailbox, never this seed.
+    let assignment = if !is_wake && request.resume_from.is_none()
+        && let Some(native) = &request.runtime_overrides.native_agent
         && let Some(message) = &native.message
-        && let Err(error) = crate::session::native_agents::message_item(
+    {
+        match crate::session::native_agents::message_item(
             message,
             &effective_sampling_config.api_backend,
             false,
-        )
-    {
-        return child_run_output(failure_result(&request, &error), completion_data, None);
-    }
+            crate::session::native_agents::Delivery::Launch {
+                team: &request.parent_session_id,
+                spawner: spawner_session_id.as_deref().unwrap_or(&request.parent_session_id),
+                child: &request.id,
+            },
+        ) {
+            Ok(item) => Some(item),
+            Err(error) => return child_run_output(failure_result(&request, &error), completion_data, None),
+        }
+    } else {
+        None
+    };
     if let Some(ref source) = resume_source
         && let Some(ref source_model) = source.model_id
         && effective_model_id.0.as_ref() != source_model.as_str()
@@ -1190,6 +1200,20 @@ pub(crate) async fn run_shell_child(
             );
             return child_run_output(failure_result(&request, &msg), completion_data, None);
         }
+    }
+    if effective_permission_caps.allow_mutations
+        && request.runtime_overrides.harness_agent_type.is_none()
+        && let Some(model) = crate::agent::config::find_model_by_id(
+            &ctx.available_models,
+            effective_model_id.0.as_ref(),
+        )
+        && matches!(model.info.agent_type.as_str(), "grok-build" | "codex")
+    {
+        let profile = xai_grok_sampling_types::FileEditToolProfile::for_model(
+            &model.info.agent_type,
+            effective_sampling_config.effective_patch_mode(),
+        );
+        let _ = definition.select_file_edit_profile(profile);
     }
     if let Some(raw) = effective_runtime.reasoning_effort.as_deref() {
         // ANTHROPIC-WIRE-2 (cut 7): value-level gate — the parsed effort must
@@ -1343,22 +1367,7 @@ pub(crate) async fn run_shell_child(
             .and_then(|summary| summary.native_form_latch),
         InitialContextSource::New => Some(crate::session::persistence::NativeFormLatch::default()),
     };
-    // v2 native spawn: the first agent message is seeded into the child's
-    // initial conversation as the untrusted-marker item (source parity,
-    // open-grok@240c99c9 handle_request.rs:839; WT route dimensions as
-    // above — the pre-validation call cannot fail here).
-    if let Some(message) = request
-        .runtime_overrides
-        .native_agent
-        .as_ref()
-        .and_then(|native| native.message.as_ref())
-    {
-        let item = crate::session::native_agents::message_item(
-            message,
-            &effective_sampling_config.api_backend,
-            false,
-        )
-        .expect("native message route validated");
+    if let Some(item) = assignment {
         forked_conversation.push(item);
     }
     if context_source != InitialContextSource::Resumed
