@@ -490,7 +490,8 @@ impl ToolServerHandler for SessionRoutedToolHandler {
             },
             None => (None, None),
         };
-        let inventory = session.toolset().inventory();
+        let toolset = session.toolset();
+        let inventory = toolset.inventory();
         let virt = session.path_virtualization().cloned();
         let dispatch_args = match &virt {
             Some(v) => v.rewrite_json_inbound(args.clone()),
@@ -584,7 +585,11 @@ impl ToolServerHandler for SessionRoutedToolHandler {
         let name = self.name().to_owned();
         let session_label = session_id.to_owned();
         let guard = CallCompletedGuard::new(tracker, call_id.clone(), Some(session_label.clone()));
-        let dispatch_session = session.clone();
+        self.workspace
+            .bind_tool_dispatch(session_id, &toolset, &mut dispatch_ctx);
+        if let Some(cancellation) = ctx.get::<xai_tool_runtime::Cancellation>() {
+            dispatch_ctx.extensions.insert_arc(cancellation);
+        }
         let dispatch_name = name.clone();
         let inner = if path.follows_result_path() {
             let command = args
@@ -598,7 +603,7 @@ impl ToolServerHandler for SessionRoutedToolHandler {
                 command,
                 path == crate::permission::SandboxPath::Gated,
                 move || {
-                    dispatch_session.toolset().call_streaming_with_context(
+                    toolset.call_streaming_with_context(
                         &dispatch_name,
                         args.clone(),
                         dispatch_ctx.clone(),
@@ -606,11 +611,7 @@ impl ToolServerHandler for SessionRoutedToolHandler {
                 },
             )
         } else {
-            dispatch_session.toolset().call_streaming_with_context(
-                &dispatch_name,
-                args,
-                dispatch_ctx,
-            )
+            toolset.call_streaming_with_context(&dispatch_name, args, dispatch_ctx)
         };
         Box::pin(async_stream::stream! {
             use futures::StreamExt;

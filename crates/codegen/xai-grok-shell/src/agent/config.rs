@@ -7180,6 +7180,7 @@ pub(crate) fn stamp_session_local_sampler_fields(
     max_retries: Option<u32>,
 ) {
     cfg.client_identifier = client_identifier;
+    cfg.inherit_session_betas(active_session_config);
     cfg.conversation_group_id = active_session_config.conversation_group_id.clone();
     cfg.attribution_callback = active_session_config.attribution_callback.clone();
     cfg.bearer_resolver = match (&cfg.route, &active_session_config.route) {
@@ -7615,6 +7616,7 @@ pub(crate) fn sampling_config_for_model(
     let session = credentials.auth_type == xai_chat_state::AuthType::SessionToken;
     let allowed = route.provider.allows_session(&credentials.base_url);
     SamplerConfig {
+        session_betas: Default::default(),
         route: Some(route),
         api_key: credentials.api_key.filter(|_| !session || allowed),
         model: model_name,

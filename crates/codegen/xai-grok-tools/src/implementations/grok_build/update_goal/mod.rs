@@ -272,6 +272,7 @@ impl xai_tool_runtime::Tool for UpdateGoalTool {
                 .0
                 .clone()
         };
+        crate::contract::WorkspacePermit::release_for_wait(&ctx);
         sender.send((input, ack_tx)).map_err(|_| {
             xai_tool_runtime::ToolError::custom(
                 "goal_channel_closed",

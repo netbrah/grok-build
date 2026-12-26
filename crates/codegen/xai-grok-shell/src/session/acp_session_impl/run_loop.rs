@@ -1953,15 +1953,18 @@ pub(super) async fn run_session(
                                 let _ = respond_to.send(snapshot);
                             });
                         }
-                        SessionCommand::CallMcpTool { server_name, server_url, tool_name, arguments, respond_to } => {
+                        SessionCommand::CallMcpTool { server_name, server_url, tool_name, arguments, mut respond_to } => {
                             let mcp_state = session.mcp_state.clone();
+                            let workspace_ops = session.workspace_ops.clone();
                             tokio::task::spawn_local(async move {
                                 let result = crate::extensions::mcp::call_mcp_tool(
                                     &mcp_state,
+                                    &workspace_ops,
                                     &server_name,
                                     server_url.as_deref(),
                                     &tool_name,
                                     arguments,
+                                    respond_to.closed(),
                                 ).await;
                                 let _ = respond_to.send(result);
                             });

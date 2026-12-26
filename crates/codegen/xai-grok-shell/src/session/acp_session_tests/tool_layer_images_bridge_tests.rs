@@ -195,7 +195,6 @@ fn prepared_post_tool_use_call(id: &str, tool_name: &str) -> PreparedToolCall {
         concatenated_json_count: 0,
         coercion_note: None,
         dispatch_target_name: None,
-        is_read_only: false,
         rewriting_hook: None,
         additional_context: Vec::new(),
     }

@@ -625,6 +625,7 @@ impl WorkspaceHandle {
         let producer_tasks = tokio_util::task::TaskTracker::new();
         activity_tracker.set_producer_tasks(producer_tasks.clone());
         let shared = WorkspaceShared {
+            tool_dispatch_lock: Arc::default(),
             default_tool_config: config.default_tool_config,
             require_explicit_toolset: config.require_explicit_toolset,
             confine_fs_to_workspace_root: config.confine_fs_to_workspace_root,
@@ -688,6 +689,30 @@ impl WorkspaceHandle {
     pub fn shared(&self) -> &Arc<WorkspaceShared> {
         &self.shared
     }
+    /// Shared by all sessions, including children with a different working directory.
+    pub fn tool_dispatch_lock(&self) -> Arc<tokio::sync::RwLock<()>> {
+        self.shared.tool_dispatch_lock.clone()
+    }
+
+    pub(crate) fn bind_tool_dispatch(
+        &self,
+        session_id: &str,
+        toolset: &Arc<xai_grok_tools::registry::types::FinalizedToolset>,
+        ctx: &mut xai_tool_runtime::ToolCallContext,
+    ) {
+        let workspace = self.clone();
+        let session_id = session_id.to_owned();
+        let bound = toolset.clone();
+        ctx.insert(xai_grok_tools::contract::WorkspaceDispatch {
+            lock: self.tool_dispatch_lock(),
+            still_bound: Box::new(move || {
+                workspace
+                    .session(&session_id)
+                    .is_some_and(|session| Arc::ptr_eq(&session.toolset(), &bound))
+            }),
+        });
+    }
+
     pub fn activity_tracker(&self) -> &std::sync::Arc<crate::activity::ActivityTracker> {
         &self.shared.activity_tracker
     }
@@ -5044,6 +5069,9 @@ impl xai_tool_runtime::ToolDyn for SessionToolHandle {
             Some(v) => v.rewrite_json_inbound(args),
             None => args,
         };
+        let mut ctx = ctx;
+        self.workspace
+            .bind_tool_dispatch(&self.session_id, &toolset, &mut ctx);
         let inner = toolset.call_streaming_with_context(self.name(), args, ctx);
         Box::pin(async_stream::stream! {
             use futures::StreamExt;

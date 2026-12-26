@@ -395,6 +395,7 @@ impl xai_tool_runtime::Tool for BashTool {
 
         // --- Foreground execution ---
         let request = TerminalRunRequest {
+            workspace_permit: ctx.get::<crate::contract::WorkspacePermit>(),
             command: input.command.clone(),
             working_directory: cwd.clone(),
             env,

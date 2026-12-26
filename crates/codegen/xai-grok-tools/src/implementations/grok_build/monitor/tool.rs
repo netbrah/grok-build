@@ -124,6 +124,7 @@ impl xai_tool_runtime::Tool for MonitorTool {
             .join(format!("monitor-{}.log", ctx.call_id.as_str()));
         let bg_handle = terminal
             .run_background(crate::computer::types::TerminalRunRequest {
+                workspace_permit: ctx.get::<crate::contract::WorkspacePermit>(),
                 command: input.command.clone(),
                 working_directory: cwd.clone(),
                 env: std::collections::HashMap::from([(
@@ -428,6 +429,7 @@ mod tests {
         // Start a persistent monitor: a process that effectively never exits.
         let handle = backend
             .run_background(TerminalRunRequest {
+                workspace_permit: None,
                 command: "while true; do echo tick; sleep 0.1; done".to_string(),
                 working_directory: tmp.path().to_path_buf(),
                 env: std::collections::HashMap::new(),
@@ -504,6 +506,7 @@ mod tests {
 
         let handle = backend
             .run_background(TerminalRunRequest {
+                workspace_permit: None,
                 command: "echo done".to_string(),
                 working_directory: tmp.path().to_path_buf(),
                 env: std::collections::HashMap::new(),
@@ -573,6 +576,7 @@ mod tests {
         // Monitor owned by the (soon-dead) child session, emitting over time.
         let handle = backend
             .run_background(TerminalRunRequest {
+                workspace_permit: None,
                 command: "for i in $(seq 1 50); do echo tick $i; sleep 0.1; done".to_string(),
                 working_directory: tmp.path().to_path_buf(),
                 env: std::collections::HashMap::new(),

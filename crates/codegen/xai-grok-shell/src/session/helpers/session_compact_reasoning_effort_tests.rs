@@ -233,6 +233,16 @@ async fn responses_compaction_omits_unset_reasoning_effort() {
 }
 
 #[tokio::test]
+async fn request_validation_messages_compaction_omits_temperature_while_thinking() {
+    let body = compaction_request_body(ApiBackend::Messages, Some(ReasoningEffort::Medium)).await;
+    assert_eq!(body.pointer("/thinking/type"), Some(&json!("adaptive")));
+    assert!(absent(&body, "/temperature"));
+    assert!(absent(&body, "/top_p"));
+    let disabled = compaction_request_body(ApiBackend::Messages, None).await;
+    assert_eq!(disabled.pointer("/temperature"), Some(&json!(1.0)));
+}
+
+#[tokio::test]
 async fn messages_compaction_sends_session_reasoning_effort() {
     let body = compaction_request_body(ApiBackend::Messages, Some(ReasoningEffort::Xhigh)).await;
     assert_eq!(

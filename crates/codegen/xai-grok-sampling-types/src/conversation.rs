@@ -21,7 +21,7 @@ pub use gemini::{
     same_gemini_model, thinking_config,
 };
 pub use messages::{
-    build_messages_request, has_non_raw_messages_discovery,
+    build_messages_request, build_messages_request_for_session, has_non_raw_messages_discovery,
     messages_server_discovery_raw_round_trips,
 };
 pub use responses::{

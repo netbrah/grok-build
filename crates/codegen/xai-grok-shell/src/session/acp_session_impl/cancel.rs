@@ -400,9 +400,14 @@ impl SessionActor {
         let mut finalization = if rewind_requested {
             CancelFinalization::Rewind
         } else {
-            let Some(lease) = self.state.lock().await.claim_cancel_finalization() else {
+            let mut state = self.state.lock().await;
+            let Some(lease) = state.claim_cancel_finalization() else {
                 return CancelOutcome::noop();
             };
+            // Terminal teardown can release a writer before the turn task itself is aborted.
+            if let Some(task) = state.running_task.as_ref() {
+                task.cancellation.cancel();
+            }
             CancelFinalization::Keep(lease)
         };
         let claimed_turn_epoch = match &finalization {

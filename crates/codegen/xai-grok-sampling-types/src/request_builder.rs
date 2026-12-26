@@ -643,6 +643,13 @@ fn check_block_list(
     Ok(())
 }
 
+pub fn thinking_active(thinking: Option<&ThinkingConfig>) -> bool {
+    match thinking {
+        Some(ThinkingConfig::Enabled { .. } | ThinkingConfig::Adaptive { .. }) => true,
+        Some(ThinkingConfig::Disabled) | None => false,
+    }
+}
+
 /// The V1 invariant gate over the closed parameter set (B4; D-7).
 /// GREEN: the D-7 checks in the documented gate order — model non-empty →
 /// first-role/empty → tool pairing → mutual exclusion → thinking budget →
@@ -744,51 +751,28 @@ pub(crate) fn validate_messages_request_invariants(
 
     // Gate 4 (mutual exclusion) + gate 5 (STRICT budget): the closed
     // thinking set — the pair checks fire before the budget check.
-    if let Some(thinking) = request.thinking() {
-        match thinking {
-            ThinkingConfig::Enabled { budget_tokens } => {
-                if obligations.thinking_excludes_sampling_knobs {
-                    if request.top_k().is_some() {
-                        return Err(RequestValidationError::MutuallyExclusiveFields {
-                            a: "thinking",
-                            b: "top_k",
-                        });
-                    }
-                    if request.top_p().is_some() {
-                        return Err(RequestValidationError::MutuallyExclusiveFields {
-                            a: "thinking",
-                            b: "top_p",
-                        });
-                    }
-                }
-                if obligations.strict_budget_below_max_tokens
-                    && !(*budget_tokens < request.max_tokens())
-                {
-                    return Err(RequestValidationError::ThinkingBudgetExceedsMaxTokens {
-                        budget: *budget_tokens,
-                        max_tokens: request.max_tokens(),
-                    });
-                }
-            }
-            ThinkingConfig::Adaptive { display } => {
-                let _ = display;
-                if obligations.thinking_excludes_sampling_knobs {
-                    if request.top_k().is_some() {
-                        return Err(RequestValidationError::MutuallyExclusiveFields {
-                            a: "thinking",
-                            b: "top_k",
-                        });
-                    }
-                    if request.top_p().is_some() {
-                        return Err(RequestValidationError::MutuallyExclusiveFields {
-                            a: "thinking",
-                            b: "top_p",
-                        });
-                    }
-                }
-            }
-            ThinkingConfig::Disabled => {}
+    if obligations.thinking_excludes_sampling_knobs && thinking_active(request.thinking()) {
+        if request.top_k().is_some() {
+            return Err(RequestValidationError::MutuallyExclusiveFields {
+                a: "thinking",
+                b: "top_k",
+            });
         }
+        if request.top_p().is_some() {
+            return Err(RequestValidationError::MutuallyExclusiveFields {
+                a: "thinking",
+                b: "top_p",
+            });
+        }
+    }
+    if let Some(ThinkingConfig::Enabled { budget_tokens }) = request.thinking()
+        && obligations.strict_budget_below_max_tokens
+        && *budget_tokens >= request.max_tokens()
+    {
+        return Err(RequestValidationError::ThinkingBudgetExceedsMaxTokens {
+            budget: *budget_tokens,
+            max_tokens: request.max_tokens(),
+        });
     }
 
     // Gate 6: ≤ 4 cache_control markers (closed-set threshold).

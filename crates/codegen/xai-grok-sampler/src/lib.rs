@@ -13,6 +13,7 @@
 
 pub mod actor;
 pub mod attribution;
+mod beta;
 pub mod client;
 pub mod commands;
 pub mod config;

@@ -34,11 +34,13 @@ impl SamplerActor {
     /// Spawn the actor on the current tokio runtime and return a handle.
     /// The actor stops when the returned handle (and all its clones) are dropped.
     pub fn spawn(
-        config: SamplerConfig,
+        mut config: SamplerConfig,
         retry_policy: RetryPolicy,
         event_tx: mpsc::UnboundedSender<SamplingEvent>,
     ) -> SamplerHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let handle = SamplerHandle::new(cmd_tx);
+        config.session_betas = handle.session_betas();
         let actor = Self {
             cmd_rx,
             event_tx,
@@ -46,7 +48,7 @@ impl SamplerActor {
             tasks: JoinSet::new(),
         };
         tokio::spawn(actor.run());
-        SamplerHandle::new(cmd_tx)
+        handle
     }
 
     async fn run(mut self) {
@@ -106,9 +108,13 @@ impl SamplerActor {
             // Caller submitted a duplicate id; cancel the previous one so we don't leak its task
             prev.cancel_token.cancel();
         }
-        let effective_config = config
-            .map(|b| *b)
-            .unwrap_or_else(|| self.state.config.clone());
+        let effective_config = match config {
+            Some(mut config) => {
+                config.inherit_session_betas(&self.state.config);
+                *config
+            }
+            None => self.state.config.clone(),
+        };
         // STABLE-REMINDER-1 (apex-ayl.110): the task owns a clone of the
         // per-session `<multi_agent_mode>` anchor; its write-back on join is
         // authoritative (in-memory only, never persisted).
@@ -166,7 +172,8 @@ impl SamplerActor {
             SamplerCommand::Cancel { request_id } => {
                 self.state.cancel(&request_id);
             }
-            SamplerCommand::UpdateConfig { config } => {
+            SamplerCommand::UpdateConfig { mut config } => {
+                config.session_betas = self.state.config.session_betas.clone();
                 self.state.update_config(*config);
             }
             SamplerCommand::IsActive { request_id, reply } => {

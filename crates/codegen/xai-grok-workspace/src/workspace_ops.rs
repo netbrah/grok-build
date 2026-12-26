@@ -1788,7 +1788,10 @@ impl WorkspaceOps {
                         ),
                     )
                 })?;
-                session.toolset().call_with_context(name, args, ctx).await
+                let toolset = session.toolset();
+                let mut ctx = ctx;
+                handle.bind_tool_dispatch(session_id, &toolset, &mut ctx);
+                toolset.call_with_context(name, args, ctx).await
             }
             Self::Proxy { client } => {
                 if !client.is_connected() {
@@ -1803,15 +1806,28 @@ impl WorkspaceOps {
                         format!("invalid tool name: {e}"),
                     )
                 })?;
-                let proxy_ctx = xai_tool_runtime::ToolCallContext::new(ctx.call_id.clone());
-                let mut stream = client.harness().call(tool_id, args, proxy_ctx).await;
-                let typed = crate::hub_channel::consume_stream_terminal(&mut stream)
-                    .await
-                    .inspect_err(|e| {
-                        if is_transport_fatal(e) {
-                            client.mark_disconnected();
-                        }
-                    })?;
+                let mut proxy_ctx = xai_tool_runtime::ToolCallContext::new(ctx.call_id.clone());
+                proxy_ctx.insert(xai_computer_hub_sdk::CancelOnDrop(true));
+                let cancellation = ctx.get::<xai_tool_runtime::Cancellation>();
+                let call = async {
+                    let mut stream = client.harness().call(tool_id, args, proxy_ctx).await;
+                    crate::hub_channel::consume_stream_terminal(&mut stream).await
+                };
+                let typed = match cancellation {
+                    Some(token) => tokio::select! {
+                        biased;
+                        _ = token.0.cancelled() => return Err(xai_tool_runtime::ToolError::new(
+                            xai_tool_runtime::ToolErrorKind::Cancelled, "Tool dispatch cancelled",
+                        )),
+                        result = call => result,
+                    },
+                    None => call.await,
+                }
+                .inspect_err(|e| {
+                    if is_transport_fatal(e) {
+                        client.mark_disconnected();
+                    }
+                })?;
                 serde_json::from_value::<ToolRunResult>(typed.value).map_err(|e| {
                     xai_tool_runtime::ToolError::custom(
                         "tool_result_deserialize",

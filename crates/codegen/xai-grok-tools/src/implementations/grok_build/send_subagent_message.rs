@@ -270,6 +270,7 @@ impl xai_tool_runtime::Tool for SendSubagentMessageTool {
                 res.get::<AgentMessageSenderResource>().cloned(),
             )
         };
+        crate::contract::WorkspacePermit::release_for_wait(&ctx);
         let operation = input.operation();
         let outcome = if let Some(sender) = sender {
             let target = if input.subagent_id == "parent" {

@@ -77,6 +77,8 @@ struct ShellModHost {
     start_artifacts: Arc<Mutex<StartArtifactPublication>>,
     completion_data: ShellCompletionData,
     mcp_pool: Option<crate::session::mcp_servers::SharedMcpPool>,
+    workspace_ops: xai_grok_workspace::WorkspaceOps,
+    cancellation: tokio_util::sync::CancellationToken,
 }
 
 struct StartedChildTemplate {
@@ -178,10 +180,16 @@ impl ModHost for ShellModHost {
                 .and_then(|p| p.get_client(server))
                 .cloned()
                 .ok_or_else(|| format!("MCP server '{server}' not available"))?;
+            let permit = crate::extensions::mcp::direct_mcp_permit(
+                &self.workspace_ops,
+                Some(&self.cancellation),
+            )
+            .await?;
             let out = client
                 .call_tool(tool, args, None)
                 .await
                 .map_err(|e| e.to_string())?;
+            drop(permit);
             serde_json::to_value(out).map_err(|e| e.to_string())
         })
     }
@@ -499,6 +507,8 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
         start_artifacts: Arc::clone(&start_artifacts),
         completion_data: d.completion_data.clone(),
         mcp_pool: pool,
+        workspace_ops: d.ctx.workspace_ops.clone(),
+        cancellation: d.cancel_token.clone(),
     });
     let outcome = xai_grok_mods::run_mod_child(
         ModRunInput {

@@ -47,9 +47,35 @@ fn side_question_item(body: String, images: &[acp::ImageContent]) -> Conversatio
     item
 }
 
+fn suggest_temperature(
+    config: &xai_grok_sampler::SamplerConfig,
+    effort: Option<xai_grok_sampling_types::ReasoningEffort>,
+    temperature: f32,
+) -> Option<f32> {
+    use xai_grok_sampling_types::{ApiBackend, messages_thinking_config, request_validation::thinking_active};
+    let thinking = config.api_backend == ApiBackend::Messages
+        && thinking_active(messages_thinking_config(&config.model, effort).as_ref());
+    (!thinking).then_some(temperature)
+}
+
 #[cfg(test)]
 mod side_question_item_tests {
     use super::*;
+
+    #[test]
+    fn suggest_prompt_omits_temperature_only_for_active_messages_thinking() {
+        use xai_grok_sampling_types::{ApiBackend, ReasoningEffort};
+        let mut config = xai_grok_sampler::SamplerConfig {
+            api_backend: ApiBackend::Messages,
+            model: "claude-opus-5.5".into(),
+            ..Default::default()
+        };
+        let low = Some(ReasoningEffort::Low);
+        assert_eq!(suggest_temperature(&config, low, 0.2), None);
+        assert_eq!(suggest_temperature(&config, None, 0.2), Some(0.2));
+        config.api_backend = ApiBackend::Responses;
+        assert_eq!(suggest_temperature(&config, low, 0.2), Some(0.2));
+    }
 
     #[test]
     fn attached_images_are_inlined_on_the_side_question_item() {
@@ -806,6 +832,7 @@ impl SessionActor {
             suggest_reasoning.reserve_budget,
         );
         let reasoning_effort = suggest_reasoning.effort;
+        let temperature = suggest_temperature(&sampling_config, reasoning_effort, temperature);
         let request_model = sampling_config.model.clone();
         let ultra_wire_effort = sampling_config.ultra_wire_effort;
         #[cfg(test)]
@@ -843,7 +870,7 @@ impl SessionActor {
             items,
             tools: vec![],
             model: Some(request_model.clone()),
-            temperature: Some(temperature),
+            temperature,
             max_output_tokens: Some(max_output_tokens),
             reasoning_effort,
             // apex-ayl.86 (SDD §3.6 fill directive, review-fix m-1): post-seed config carries the resolved wire tier.

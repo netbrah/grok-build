@@ -608,6 +608,7 @@ impl WorkspaceSession {
 pub type ClientExtSink = std::sync::Arc<dyn Fn(String, serde_json::Value) + Send + Sync>;
 /// Workspace-wide shared state.
 pub struct WorkspaceShared {
+    pub(crate) tool_dispatch_lock: Arc<tokio::sync::RwLock<()>>,
     pub(crate) default_tool_config: ToolServerConfig,
     /// Require an explicit toolset on every `session.bind`; see [`crate::config::WorkspaceConfig::require_explicit_toolset`].
     pub(crate) require_explicit_toolset: bool,

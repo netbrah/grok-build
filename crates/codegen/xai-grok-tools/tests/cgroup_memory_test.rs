@@ -53,6 +53,7 @@ fn make_request(command: &str, timeout_secs: u64) -> TerminalRunRequest {
     ));
 
     TerminalRunRequest {
+        workspace_permit: None,
         command: command.to_string(),
         working_directory: PathBuf::from("/tmp"),
         env: HashMap::new(),

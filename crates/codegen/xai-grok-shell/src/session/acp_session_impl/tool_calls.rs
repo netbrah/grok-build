@@ -800,52 +800,12 @@ impl SessionActor {
         if mcp_surface_requested {
             self.retry_unreachable_servers().await;
         }
-        let dispatch_cwd = self.tool_context.cwd.to_path_buf();
-        let lock_args: Vec<_> = {
-            let toolset = self.agent.borrow().tool_bridge().toolset();
-            approved
-                .iter()
-                .map(|prepared| {
-                    toolset.remap_params(&prepared.tool_name, prepared.authored_arguments().clone())
-                })
-                .collect()
-        };
-        let lock_cwd = dispatch_cwd.clone();
-        let lock_paths = tokio::task::spawn_blocking(move || {
-            lock_args
-                .iter()
-                .map(|args| lock_path_for_args(args, &lock_cwd))
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "file-lock path resolution failed");
-            vec![None; approved.len()]
-        });
-        let write_paths: std::collections::HashSet<_> = approved
-            .iter()
-            .zip(&lock_paths)
-            .filter(|(prepared, _)| !prepared.is_read_only)
-            .filter_map(|(_, path)| path.clone())
-            .collect();
-        let file_locks = {
-            let mut map: std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>> =
-                std::collections::HashMap::new();
-            for path in lock_paths.iter().flatten() {
-                if write_paths.contains(path) {
-                    map.entry(path.clone())
-                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
-                }
-            }
-            map
-        };
         let shared_recovery = Arc::new(tokio::sync::OnceCell::<bool>::const_new());
         let workspace_ops = self.workspace_ops.clone();
         let workflow_smoke_check_cwd = self.tool_context.cwd.to_path_buf();
         let workflow_smoke_check_display_cwd = self.display_cwd.get().map(std::path::PathBuf::from);
         let workflow_smoke_check_session_dir =
             crate::session::persistence::session_dir(&self.session_info);
-        let workflow_smoke_check_enabled = self.background_workflows_enabled;
         let (
             workflow_template_param_names,
             workflow_tool_name,
@@ -863,35 +823,34 @@ impl SessionActor {
                 workflow_write_smoke_check::workflow_param_name("validate_only", &param_names),
             )
         };
-        let workflow_smoke_check_indices = workflow_write_smoke_check::last_smoke_check_indices(
-            approved.iter().enumerate().map(|(idx, prepared)| {
-                let kind = self
-                    .agent
-                    .borrow()
-                    .tool_bridge()
-                    .tool_kind(&prepared.tool_name);
-                let path_param_names = kind
-                    .map(|kind| {
-                        workflow_write_smoke_check::path_param_names_for_kind(
-                            kind,
-                            &workflow_template_param_names,
-                        )
-                    })
-                    .unwrap_or_default();
-                let path = workflow_write_smoke_check::authored_workflow_arg_path(
-                    kind,
-                    prepared.authored_arguments(),
-                    &path_param_names,
-                )
-                .map(|input| {
-                    lock_paths
-                        .get(idx)
-                        .and_then(|path| path.clone())
-                        .unwrap_or_else(|| input.to_owned())
-                });
-                (idx, path)
-            }),
-        );
+        let workflow_smoke_check_indices = if self.background_workflows_enabled {
+            let targets = approved
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, prepared)| {
+                    let kind = inventory.tool_kind(&prepared.tool_name)?;
+                    let names = workflow_write_smoke_check::path_param_names_for_kind(
+                        kind,
+                        &workflow_template_param_names,
+                    );
+                    let input = workflow_write_smoke_check::authored_workflow_arg_path(
+                        Some(kind),
+                        prepared.authored_arguments(),
+                        &names,
+                    )?;
+                    let path = xai_grok_tools::types::resources::resolve_model_path(
+                        &workflow_smoke_check_cwd,
+                        workflow_smoke_check_display_cwd.as_deref(),
+                        input,
+                    );
+                    Some((idx, path))
+                })
+                .collect();
+            workflow_write_smoke_check::last_smoke_check_indices(targets, &workflow_smoke_check_cwd)
+                .await
+        } else {
+            Default::default()
+        };
         let workflow_smoke_check_permits = Arc::new(tokio::sync::Semaphore::new(
             workflow_write_smoke_check::MAX_CONCURRENT_CHECKS,
         ));
@@ -905,11 +864,16 @@ impl SessionActor {
             self.promote_queued_as_interjections().await;
         }
         let pending_interjections = self.pending_interjections.clone();
-        let (parent_interject, running_turn) = {
+        let (parent_interject, running_turn, cancellation) = {
             let state = self.state.lock().await;
             (
                 state.message_delivery.interject_signal(),
                 state.running_task.as_ref().map(|task| task.epoch),
+                state
+                    .running_task
+                    .as_ref()
+                    .map(|task| task.cancellation.clone())
+                    .unwrap_or_default(),
             )
         };
         let session_id: Arc<str> = Arc::from(&*self.session_info.id.0);
@@ -957,28 +921,16 @@ impl SessionActor {
                     }
                     Arc::new(dispatch_prepared)
                 };
-                let authored_tool_kind = self
-                    .agent
-                    .borrow()
-                    .tool_bridge()
-                    .tool_kind(&prepared.tool_name);
+                let authored_tool_kind = inventory.tool_kind(&prepared.tool_name);
                 let authored_path_param_names = authored_tool_kind
                     .map(|kind| {
                         workflow_write_smoke_check::path_param_names_for_kind(
                             kind,
-                            &self
-                                .agent
-                                .borrow()
-                                .tool_bridge()
-                                .toolset()
-                                .template_param_names(),
+                            &workflow_template_param_names,
                         )
                     })
                     .unwrap_or_default();
-                let lock = lock_paths
-                    .get(idx)
-                    .and_then(|p| p.as_ref())
-                    .and_then(|path| file_locks.get(path).cloned());
+                let cancellation = cancellation.clone();
                 let tools_execute_span = tracing::Span::current();
                 async move {
                     let exec_start = std::time::Instant::now();
@@ -1007,7 +959,7 @@ impl SessionActor {
                         let prepared = Arc::clone(&prepared);
                         let workspace_ops = workspace_ops.clone();
                         let session_id = session_id.clone();
-                        let lock = lock.clone();
+                        let cancellation = cancellation.clone();
                         let workflow_smoke_check_cwd = workflow_smoke_check_cwd.clone();
                         let workflow_smoke_check_display_cwd =
                             workflow_smoke_check_display_cwd.clone();
@@ -1025,36 +977,28 @@ impl SessionActor {
                             let slot =
                                 xai_grok_tools::types::source_summary::SourceSummarySlot::new();
                             *latest_slot.lock() = slot.clone();
-                            let result = {
-                                let _guard = if let Some(ref l) = lock {
-                                    Some(l.lock().await)
-                                } else {
-                                    None
-                                };
-                                dispatch_observed(
-                                    &workspace_ops,
-                                    &prepared,
-                                    &session_id,
-                                    origin,
-                                    slot,
+                            let mut result = dispatch_observed(
+                                &workspace_ops,
+                                &prepared,
+                                &session_id,
+                                origin,
+                                slot,
+                                cancellation,
+                            )
+                            .await;
+                            let snapshot = if workflow_smoke_check_this_call && result.is_ok() {
+                                workflow_write_smoke_check::snapshot_authored_workflow(
+                                    authored_tool_kind,
+                                    prepared.authored_arguments(),
+                                    &authored_path_param_names,
+                                    &workflow_smoke_check_cwd,
+                                    workflow_smoke_check_display_cwd.as_deref(),
+                                    &workflow_smoke_check_session_dir,
                                 )
                                 .await
+                            } else {
+                                None
                             };
-                            let mut result = result;
-                            let snapshot =
-                                if workflow_smoke_check_enabled && workflow_smoke_check_this_call {
-                                    workflow_write_smoke_check::snapshot_authored_workflow(
-                                        authored_tool_kind,
-                                        prepared.authored_arguments(),
-                                        &authored_path_param_names,
-                                        &workflow_smoke_check_cwd,
-                                        workflow_smoke_check_display_cwd.as_deref(),
-                                        &workflow_smoke_check_session_dir,
-                                    )
-                                    .await
-                                } else {
-                                    None
-                                };
                             let failure = match snapshot {
                                 Some(Ok(snapshot)) => {
                                     workflow_write_smoke_check::check_snapshot(
@@ -1329,6 +1273,18 @@ impl SessionActor {
                     }
                     ToolLoop::Continue
                 }
+                Err(err)
+                    if err.kind == xai_tool_runtime::ToolErrorKind::Cancelled
+                        && cancellation.is_cancelled() =>
+                {
+                    self.handle_tool_not_executed(
+                        &prepared.call_id,
+                        &prepared.tool_call_id,
+                        err.detail,
+                    )
+                    .await?;
+                    ToolLoop::Cancelled
+                }
                 Err(err) => {
                     let err: anyhow::Error = err.into();
                     let err_followups = self
@@ -1397,12 +1353,12 @@ impl SessionActor {
             }
             self.events.tool_finished();
             let tool_outcome = match &tool_loop {
+                ToolLoop::Cancelled => crate::session::events::ToolOutcome::PermissionCancelled,
                 _ if tool_failed => crate::session::events::ToolOutcome::Error,
                 ToolLoop::Continue => crate::session::events::ToolOutcome::Success,
                 ToolLoop::PermissionReject { .. } => {
                     crate::session::events::ToolOutcome::PermissionRejected
                 }
-                ToolLoop::Cancelled => crate::session::events::ToolOutcome::PermissionCancelled,
                 ToolLoop::FollowupMessage(_) => crate::session::events::ToolOutcome::Followup,
                 ToolLoop::HookDenied { .. } => crate::session::events::ToolOutcome::HookDenied,
                 ToolLoop::NonExistingTool | ToolLoop::ToolParsingError => {
@@ -2098,21 +2054,20 @@ impl SessionActor {
                 && manager_event
                     .as_ref()
                     .is_some_and(|event| event.user_prompted && !event.auto_approved);
-            let decision = if require_prompt
-                && !user_approved
-                && matches!(resolution.decision, Decision::Allow | Decision::Ask)
-            {
-                Decision::PolicyDeny("Explicit user approval is required".to_owned())
-            } else {
-                resolution.decision
+            let decision = match resolution.decision {
+                Decision::Ask => {
+                    Decision::PolicyDeny("Permission was not resolved to Allow".to_owned())
+                }
+                Decision::Allow if require_prompt && !user_approved => {
+                    Decision::PolicyDeny("Explicit user approval is required".to_owned())
+                }
+                decision => decision,
             };
             self.events.permission_resolved(
                 &call.function.name,
                 match &decision {
-                    Decision::Allow | Decision::Ask => {
-                        xai_grok_session_events::types::PermissionDecision::Allow
-                    }
-                    Decision::Reject(_) | Decision::PolicyDeny(_) => {
+                    Decision::Allow => xai_grok_session_events::types::PermissionDecision::Allow,
+                    Decision::Ask | Decision::Reject(_) | Decision::PolicyDeny(_) => {
                         xai_grok_session_events::types::PermissionDecision::Deny
                     }
                     Decision::Cancelled => {
@@ -2216,16 +2171,8 @@ impl SessionActor {
                         .await?;
                     return Ok(Err(ToolLoop::FollowupMessage(followup_message)));
                 }
-                Decision::Ask if mcp_preparation.requires_resolved_permission() => {
-                    self.handle_tool_not_executed(
-                        &call.id,
-                        &tool_call_id,
-                        "MCP permission was not resolved to Allow".to_owned(),
-                    )
-                    .await?;
-                    return Ok(Err(ToolLoop::Continue));
-                }
-                Decision::Allow | Decision::Ask => {}
+                Decision::Ask => unreachable!("unresolved permission is denied above"),
+                Decision::Allow => {}
             }
         }
         let is_exit_plan_mode = matches!(&tool_input, ToolInput::ExitPlanMode(_));
@@ -2346,27 +2293,6 @@ impl SessionActor {
                 "[exit_plan_mode] cursor SwitchMode(agent) with empty plan — skipping intercept"
             );
         }
-        let is_read_only = inventory
-            .tool_kind(&call.function.name)
-            .map(|k| {
-                use xai_grok_tools::types::tool::ToolKind;
-                matches!(
-                    k,
-                    ToolKind::Read
-                        | ToolKind::Search
-                        | ToolKind::Lsp
-                        | ToolKind::ListDir
-                        | ToolKind::List
-                        | ToolKind::MemorySearch
-                        | ToolKind::MemoryGet
-                        | ToolKind::WebSearch
-                        | ToolKind::WebFetch
-                        | ToolKind::EnterPlan
-                        | ToolKind::ExitPlan
-                        | ToolKind::AskUser
-                )
-            })
-            .unwrap_or(false);
         let arguments = match mcp_preparation.finish(raw_input, raw_arguments).await {
             Ok(arguments) => arguments,
             Err(error) => {
@@ -2398,7 +2324,6 @@ impl SessionActor {
             concatenated_json_count,
             coercion_note,
             dispatch_target_name,
-            is_read_only,
             rewriting_hook,
             additional_context: hook_additional_context,
         };

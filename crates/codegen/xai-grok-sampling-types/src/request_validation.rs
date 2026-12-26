@@ -11,8 +11,8 @@
 //!   buffer), then `try_reserve_exact(count)` + capped second pass whose
 //!   length must equal the count; typed failures distinguish counter
 //!   overflow, cap exceeded, allocation failure, and pass-length mismatch.
-//! - N4 max_tokens range (L1860-1862): the full `u32` range (incl. 0) is
-//!   accepted; the validator carries no profile/policy parameter.
+//! - N4 max_tokens range (L1860-1862): standalone encoding accepts the full
+//!   `u32` range. [`validate_wire_request`] applies the route bounds at send time.
 //!
 //! `validate_and_encode_messages_request` runs the gate-ordered checks
 //! (N1 count → N2 two-pass body) and returns the encoded
@@ -22,7 +22,11 @@ use std::fmt;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::messages::{ContentBlock, MessageContent, MessageRole, MessagesRequest};
+use crate::messages::{MessageRole, MessagesRequest};
+
+#[path = "conversation/validate.rs"]
+mod validate;
+pub use validate::{MessagesWirePolicy, thinking_active, validate_wire_request};
 
 /// N1 (spec L1863): "The request `messages` array contains at most 100,000
 /// entries."
@@ -54,11 +58,7 @@ impl fmt::Display for ItemRef {
     }
 }
 
-/// Local pre-HTTP validation failure for the Messages wire request's hard
-/// caps. Every variant is non-retryable by construction: these are
-/// client-side, deterministic violations (N1/N2) — re-encoding the same
-/// request cannot change the outcome. Display phrasings are verified (T14)
-/// to match no retryable classifier family (CROSSWIRE-1).
+/// A local, non-retryable Messages validation failure before HTTP dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestValidationError {
     /// N1: the `messages` array exceeds MAX_MESSAGES_REQUEST_ITEMS.
@@ -101,9 +101,8 @@ pub enum RequestValidationError {
     UnpairedToolResult { id: String },
     /// V1: a final assistant tool_use block with no following tool_result.
     UnansweredToolUse { id: String },
-    /// V1: mutually exclusive fields (closed set, pinned protocol — no
-    /// slug guessing): thinking (Enabled|Adaptive) × top_k;
-    /// thinking (Enabled|Adaptive) × top_p.
+    /// Active thinking conflicts with top_k and top_p at encode time, and
+    /// temperature and forced tool_choice at send time.
     MutuallyExclusiveFields { a: &'static str, b: &'static str },
     /// V1: STRICT `budget < max_tokens` (thinking Enabled only — the
     /// budget field exists only there; pin messages.ts:1830). Rejects
@@ -120,7 +119,18 @@ pub enum RequestValidationError {
     /// V1: `stream` must be omitted or `true` (PIPE L3937-3938: transport
     /// always requests streaming output; OQ-2 default ruling).
     StreamFieldInvalid { value: bool },
-    NativeHistory { reason: crate::conversation::native_search_history::NativePlanRefusal },
+    NativeHistory {
+        reason: crate::conversation::native_search_history::NativePlanRefusal,
+    },
+    /// The final output budget falls outside the route's inclusive bounds.
+    MaxTokensOutOfRange {
+        max_tokens: u32,
+        max_output_tokens: u32,
+    },
+    /// A cached body targets a different model or lacks streaming output.
+    WirePolicyMismatch { field: &'static str },
+    /// The body uses a feature the session has disabled on this route.
+    DemotedBetaRequired { beta: crate::AnthropicBeta },
 }
 
 impl fmt::Display for RequestValidationError {
@@ -203,6 +213,22 @@ impl fmt::Display for RequestValidationError {
             RequestValidationError::StreamFieldInvalid { value } => write!(
                 f,
                 "stream must be omitted or true; got {value} (non-retryable, local)"
+            ),
+            RequestValidationError::MaxTokensOutOfRange {
+                max_tokens,
+                max_output_tokens,
+            } => write!(
+                f,
+                "max_tokens {max_tokens} must be at least 1 and at most the route limit {max_output_tokens} (non-retryable, local)"
+            ),
+            RequestValidationError::WirePolicyMismatch { field } => write!(
+                f,
+                "encoded '{field}' does not match the selected Messages route (non-retryable, local)"
+            ),
+            RequestValidationError::DemotedBetaRequired { beta } => write!(
+                f,
+                "encoded request requires the disabled beta '{}' (non-retryable, local)",
+                beta.as_str()
             ),
         }
     }
@@ -321,25 +347,28 @@ pub fn validate_native_messages_send(
 /// `ConversationRequest` (the T25 Debug pin is unchanged — the clone is a
 /// byte copy, the Debug render stays length-only).
 #[derive(Clone)]
-pub struct EncodedMessagesRequest(Vec<u8>);
+pub struct EncodedMessagesRequest {
+    bytes: Vec<u8>,
+    facts: validate::WireFacts,
+}
 
 impl EncodedMessagesRequest {
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.bytes.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.bytes.is_empty()
     }
 }
 
 impl fmt::Debug for EncodedMessagesRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "EncodedMessagesRequest {{ bytes: {} }}", self.0.len())
+        write!(f, "EncodedMessagesRequest {{ bytes: {} }}", self.len())
     }
 }
 
@@ -512,7 +541,10 @@ pub(crate) fn encode_caps(request: &MessagesRequest) -> Result<EncodedMessagesRe
         },
         MAX_ENCODED_MESSAGES_REQUEST_BYTES,
     )?;
-    Ok(EncodedMessagesRequest(bytes))
+    Ok(EncodedMessagesRequest {
+        bytes,
+        facts: request.into(),
+    })
 }
 
 /// Message-count and encoded-body limits for the validate-before-install guard.
@@ -887,6 +919,14 @@ mod tests {
             RequestValidationError::CacheMarkerCountExceeded { count: 5 },
             RequestValidationError::CacheMarkerMisplaced { at: 0 },
             RequestValidationError::StreamFieldInvalid { value: false },
+            RequestValidationError::MaxTokensOutOfRange {
+                max_tokens: 4097,
+                max_output_tokens: 4096,
+            },
+            RequestValidationError::WirePolicyMismatch { field: "model" },
+            RequestValidationError::DemotedBetaRequired {
+                beta: crate::AnthropicBeta::MidConversationToolChanges,
+            },
         ]
     }
 

@@ -417,6 +417,7 @@ impl xai_tool_runtime::Tool for WorkflowTool {
             )
         })?;
 
+        crate::contract::WorkspacePermit::release_for_wait(&ctx);
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<WorkflowLaunchAck>();
         sender
             .send((WorkflowLaunchRequest { input }, ack_tx))
