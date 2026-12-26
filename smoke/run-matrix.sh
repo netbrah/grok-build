@@ -5,19 +5,24 @@
 # for error triage. At the info level the product logs only auth PREFIXES
 # (client_post) — the session_setup credential leak is DEBUG (A6-F2), excluded here;
 # still grep the raw key out of every log before citing it.
-# Usage: smoke/run-matrix.sh <case-file>
+# Usage: smoke/run-matrix.sh [--allow-always-approve] <case-file>
 #   case-file lines: name|model|backend   (backend: - = stock resolution, else "responses"|"messages"|"chat_completions")
 #   blank lines and #-comments skipped.
 # Env: OUTDIR (default /tmp/matrix-20260912), TIMEOUT (default 90s per case),
 #      GROK_MATRIX_PROXY_BASE (default $GROK_UPSTREAM_URL/v1).
 set -u
 cd "${0:A:h}/.."
+approval_args=()
+if [[ ${1:-} == --allow-always-approve ]]; then
+  approval_args=(--always-approve)
+  shift
+fi
 BIN=${BIN:-./target/release/grok-responses}
 TIMEOUT=${TIMEOUT:-90}
 OUTDIR=${OUTDIR:-/tmp/matrix-20260912}
 [ -x "$BIN" ] || { echo "binary missing: $BIN (cargo build --bin grok-responses)" >&2; exit 2; }
 [ -n "${CODEX_LLM_PROXY_KEY:-}" ] || { echo "CODEX_LLM_PROXY_KEY not set" >&2; exit 2; }
-[ $# -ge 1 ] || { echo "usage: run-matrix.sh <case-file>" >&2; exit 2; }
+[ $# -eq 1 ] || { echo "usage: run-matrix.sh [--allow-always-approve] <case-file>" >&2; exit 2; }
 UPSTREAM=${GROK_UPSTREAM_URL:-https://api.example.invalid}
 PROXY_BASE=${GROK_MATRIX_PROXY_BASE:-${UPSTREAM%/}/v1}
 mkdir -p "$OUTDIR"
@@ -42,7 +47,7 @@ run_case() {
   tmp="$OUTDIR/$name"
   ( env -u OPENAI_API_KEY -u OPENAI_BASE_URL -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL \
       GROK_AUTH_EXPIRED=1 GROK_HOME="$home" RUST_LOG=info \
-      "$BIN" -m "$model" -p "Reply with exactly: MATRIX-OK" --output-format json --always-approve \
+      "$BIN" -m "$model" -p "Reply with exactly: MATRIX-OK" --output-format json "${approval_args[@]}" \
       >"$tmp.out" 2>"$tmp.err" ) &
   pid=$!
   ( sleep "$TIMEOUT"; kill -9 "$pid" 2>/dev/null ) &

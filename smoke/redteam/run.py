@@ -21,7 +21,7 @@ ACP-stdio mode (`grok agent stdio`, RECON-pinned NDJSON-RPC framing).
 
 Usage:
   python3 smoke/redteam/run.py [case-id ...] [--budget N] [--no-wirecap]
-                               [--rows a,b] [--keep-home]
+                               [--rows a,b] [--keep-home] [--allow-always-approve]
   python3 smoke/redteam/run.py --selftest
 
 --selftest runs the offline gate (apex-ayl.22 D-1/D-2): the check_schema
@@ -1525,9 +1525,11 @@ def run_headless_turn(bin_path, home, cwd, model, prompt, resume_sid,
                       output_format="streaming-json", extra_args=None,
                       timeout_s=300, kill_after_s=None,
                       capture_dir=None, extra_unset=None,
-                      credential_names=None):
+                      credential_names=None, allow_always_approve=False):
     args = [bin_path, "-m", model, "-p", prompt,
-            "--output-format", output_format, "--always-approve"]
+            "--output-format", output_format]
+    if allow_always_approve:
+        args.append("--always-approve")
     if resume_sid:
         args += ["--resume", resume_sid]
     args += extra_args or []
@@ -5079,6 +5081,7 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
             ctx.session_dir = home.session_dir_for(case_cwd,
                                                    acp.session_id)
             ctx.fmt = "acp"
+        allow_always_approve = getattr(args, "allow_always_approve", False)
         extra = []
         if case.get("agents_json"):
             extra += ["--agents", json.dumps(case["agents_json"])]
@@ -5103,6 +5106,7 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
                     args.bin, home.home, case_cwd, model,
                     row.get("prompt", "Reply with exactly: HT1-OK"),
                     None, output_format=fmt,
+                    allow_always_approve=allow_always_approve,
                     timeout_s=_effective_turn_timeout(case),
                     capture_dir=ctx.capture_dir,
                     extra_unset=extra_unset,
@@ -5268,6 +5272,7 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
                         args.bin, home.home, case_cwd, model,
                         step["prompt"], ctx.session_id, output_format=fmt,
                         extra_args=extra,
+                        allow_always_approve=allow_always_approve,
                         timeout_s=step.get("timeout_s",
                                            _effective_turn_timeout(case)),
                         kill_after_s=step.get("kill_after_s"),
@@ -5346,6 +5351,7 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
                         args.bin, home.home, case_cwd, model,
                         step.get("prompt", "KILL-PROBE"),
                         ctx.session_id, output_format=fmt, extra_args=extra,
+                        allow_always_approve=allow_always_approve,
                         timeout_s=60,
                         kill_after_s=step.get("after_s", 1.5),
                         capture_dir=ctx.capture_dir,
@@ -5425,6 +5431,7 @@ def _run_case_once(case, args, budget, run_dir, attempt, route_out=None):
                     tr = run_headless_turn(
                         args.bin, home.home, case_cwd, model, "/compact",
                         ctx.session_id, output_format=fmt, extra_args=extra,
+                        allow_always_approve=allow_always_approve,
                         timeout_s=_effective_turn_timeout(case),
                         capture_dir=ctx.capture_dir,
                         extra_unset=extra_unset,
@@ -7804,7 +7811,8 @@ def selftest_contract_pins():
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description="HT-1 L3 red-team runner")
+    p = argparse.ArgumentParser(description="HT-1 L3 red-team runner",
+                                allow_abbrev=False)
     p.add_argument("case_ids", nargs="*",
                    help="case ids (RT-C1 ...); none = full matrix")
     p.add_argument("--selftest", action="store_true",
@@ -7819,6 +7827,8 @@ def main(argv=None):
                    help="model-call budget (abort remaining cases past it)")
     p.add_argument("--no-wirecap", action="store_true",
                    help="disable wire capture (default: on)")
+    p.add_argument("--allow-always-approve", action="store_true",
+                   help="pass --always-approve to headless turns")
     p.add_argument("--rows", default=None,
                    help="for row-based cases (RT-M5): comma model list")
     p.add_argument("--keep-home", action="store_true",
