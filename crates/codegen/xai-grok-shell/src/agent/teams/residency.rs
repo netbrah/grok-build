@@ -125,6 +125,11 @@ impl V2Residency {
             self.order.push_back(worker_id);
             return Ok(None);
         }
+        if self.order.len() > self.max_resident {
+            return Err(ResidencyError::NoEvictableIdleWorker {
+                cap: self.max_resident,
+            });
+        }
         let Some(evict_pos) = self
             .order
             .iter()
@@ -136,6 +141,44 @@ impl V2Residency {
         };
         let evicted = self.order.remove(evict_pos);
         self.order.push_back(worker_id);
+        Ok(evicted)
+    }
+
+    /// Evict least-recently-used idle workers until `self.order.len() <= target_len`.
+    /// Atomically leaves `self.order` unchanged if fewer idle workers than needed are evictable.
+    pub fn evict_to_cap<F>(
+        &mut self,
+        target_len: usize,
+        mut eligibility: F,
+    ) -> Result<Vec<String>, ResidencyError>
+    where
+        F: FnMut(&str) -> WorkerEvictionEligibility,
+    {
+        if self.order.len() <= target_len {
+            return Ok(Vec::new());
+        }
+        let needed = self.order.len() - target_len;
+        let mut evict_indices = Vec::with_capacity(needed);
+        for (idx, candidate) in self.order.iter().enumerate() {
+            if eligibility(candidate).is_evictable() {
+                evict_indices.push(idx);
+                if evict_indices.len() == needed {
+                    break;
+                }
+            }
+        }
+        if evict_indices.len() < needed {
+            return Err(ResidencyError::NoEvictableIdleWorker {
+                cap: self.max_resident,
+            });
+        }
+        let mut evicted = Vec::with_capacity(needed);
+        for idx in evict_indices.into_iter().rev() {
+            if let Some(id) = self.order.remove(idx) {
+                evicted.push(id);
+            }
+        }
+        evicted.reverse();
         Ok(evicted)
     }
 
@@ -224,5 +267,52 @@ mod tests {
             Err(ResidencyError::NoEvictableIdleWorker { cap: 4 })
         );
         assert_eq!(residency.resident_count(), 4);
+    }
+
+    #[test]
+    fn residency_cap_shrink_enforces_bound_via_evict_to_cap_and_rejects_over_cap_admit() {
+        let mut residency = V2Residency::new(4);
+        for id in ["w1", "w2", "w3", "w4"] {
+            residency.admit_or_evict(id, |_| idle()).unwrap();
+        }
+        residency.set_max_resident(2);
+
+        // Direct admit_or_evict without draining excess must not admit while resident_count > cap.
+        assert_eq!(
+            residency.admit_or_evict("w5", |_| idle()),
+            Err(ResidencyError::NoEvictableIdleWorker { cap: 2 })
+        );
+        assert_eq!(residency.resident_count(), 4);
+
+        // Atomic rollback when too few idle workers exist to satisfy target_len.
+        let busy_three = |id: &str| {
+            if matches!(id, "w2" | "w3" | "w4") {
+                WorkerEvictionEligibility {
+                    active_turns: 1,
+                    ..idle()
+                }
+            } else {
+                idle()
+            }
+        };
+        assert_eq!(
+            residency.evict_to_cap(2, busy_three),
+            Err(ResidencyError::NoEvictableIdleWorker { cap: 2 })
+        );
+        assert_eq!(
+            residency.resident_ids().collect::<Vec<_>>(),
+            vec!["w1", "w2", "w3", "w4"]
+        );
+
+        // When enough idle workers exist, evict_to_cap drains LRU excess and admit stays <= 2.
+        let excess = residency.evict_to_cap(2, |_| idle()).unwrap();
+        assert_eq!(excess, vec!["w1", "w2"]);
+        let evicted = residency.admit_or_evict("w5", |_| idle()).unwrap();
+        assert_eq!(evicted.as_deref(), Some("w3"));
+        assert_eq!(residency.resident_count(), 2);
+        assert_eq!(
+            residency.resident_ids().collect::<Vec<_>>(),
+            vec!["w4", "w5"]
+        );
     }
 }

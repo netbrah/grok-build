@@ -118,6 +118,7 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         &mut self,
         request: &mut SubagentRequest,
         spawner_child_id: Option<&str>,
+        admit_residency: bool,
     ) -> Result<(), String> {
         if request.runtime_overrides.native_agent.is_none() {
             return Ok(());
@@ -172,30 +173,41 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
         {
             return Err("Named agent limit reached for this team".to_owned());
         }
-        let active_native_ids: HashSet<String> = self
-            .active
-            .iter()
-            .filter(|(_, child)| {
-                child.request.parent_session_id == request.parent_session_id
-                    && child.request.runtime_overrides.native_agent.is_some()
-            })
-            .map(|(id, _)| id.clone())
-            .chain(
-                self.pending
-                    .iter()
-                    .filter(|(_, child)| {
-                        child.request.parent_session_id == request.parent_session_id
-                            && child.request.runtime_overrides.native_agent.is_some()
-                    })
-                    .map(|(id, _)| id.clone()),
-            )
-            .collect();
-        self.runner.admit_team_worker_residency(
-            &request.parent_session_id,
-            &request.id,
-            request.resume_from.as_deref(),
-            &active_native_ids,
-        )?;
+        if admit_residency {
+            let active_native_ids: HashSet<String> = self
+                .active
+                .iter()
+                .filter(|(_, child)| {
+                    child.request.parent_session_id == request.parent_session_id
+                        && child.request.runtime_overrides.native_agent.is_some()
+                })
+                .map(|(id, _)| id.clone())
+                .chain(
+                    self.pending
+                        .iter()
+                        .filter(|(_, child)| {
+                            child.request.parent_session_id == request.parent_session_id
+                                && child.request.runtime_overrides.native_agent.is_some()
+                        })
+                        .map(|(id, _)| id.clone()),
+                )
+                .chain(
+                    self.queued
+                        .iter()
+                        .filter(|queued| {
+                            queued.request.parent_session_id == request.parent_session_id
+                                && queued.request.runtime_overrides.native_agent.is_some()
+                        })
+                        .map(|queued| queued.request.id.clone()),
+                )
+                .collect();
+            self.runner.admit_team_worker_residency(
+                &request.parent_session_id,
+                &request.id,
+                request.resume_from.as_deref(),
+                &active_native_ids,
+            )?;
+        }
         let Some(options) = request.runtime_overrides.native_agent.as_mut() else {
             return Ok(());
         };
@@ -627,6 +639,15 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                 );
             }
             if self
+                .mailboxes
+                .get(&pre_key)
+                .is_some_and(|mailbox| mailbox.len() >= MAX_TEAM_MAILBOX_DEPTH)
+            {
+                return Err(format!(
+                    "Recipient mailbox is full (maximum {MAX_TEAM_MAILBOX_DEPTH} messages)"
+                ));
+            }
+            if self
                 .spawn_blocked_sessions
                 .contains(&identity.team_scope_id)
             {
@@ -889,10 +910,28 @@ impl<R: ChildRunner> SubagentCoordinator<R> {
                     team_scope_id,
                     agent_id: message.from_agent_id.clone(),
                 };
+                let message_backup = message.clone();
                 if let Err(error) =
                     self.send_native_message_at(&identity, &request.id, message, Some(index))
                 {
                     tracing::warn!("Could not resume agent for queued follow-up: {error}");
+                    // Preserve NoSilentMailboxLoss: unless triage already reported an explicit
+                    // rejection, restore the popped follow-up to its exact FIFO index (or emit
+                    // an explicit Rejected disposition if re-enqueue fails).
+                    if !error.starts_with("Message explicitly rejected:")
+                        && self
+                            .enqueue_agent_message_at(
+                                key.clone(),
+                                message_backup.clone(),
+                                Some(index),
+                            )
+                            .is_err()
+                    {
+                        self.runner.on_agent_message(
+                            &message_backup,
+                            AgentMessageDeliveryStatus::Rejected,
+                        );
+                    }
                 }
             } else if has_any_followup {
                 tracing::warn!(

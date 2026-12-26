@@ -646,6 +646,9 @@ pub(in crate::implementations::grok_build::task::coordinator) struct Harness {
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub(in crate::implementations::grok_build::task::coordinator) registry:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<NativeAgentRecord>>>>,
+    pub(in crate::implementations::grok_build::task::coordinator) residencies: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<String>>>,
+    >,
     pub(in crate::implementations::grok_build::task::coordinator) actor: tokio::task::JoinHandle<()>,
 }
 
@@ -698,6 +701,7 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
     let refuse_live_followups = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let interruptions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let registry = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let residencies = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let actor = tokio::spawn(
         SubagentCoordinator::from_channel(
             command_rx,
@@ -722,7 +726,7 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
                 refuse_live_followups: refuse_live_followups.clone(),
                 interruptions: interruptions.clone(),
                 registry: registry.clone(),
-                residencies: std::sync::Arc::default(),
+                residencies: residencies.clone(),
             },
             config,
         )
@@ -751,6 +755,7 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
         refuse_live_followups,
         interruptions,
         registry,
+        residencies,
         actor,
     }
 }
@@ -784,6 +789,7 @@ fn harness_with_admission_gate(
     let refuse_live_followups = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let interruptions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let registry = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let residencies = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let (entered_tx, admission_entered) = mpsc::unbounded_channel();
     let (admission_release, _) = tokio::sync::broadcast::channel(4);
     let gate = AdmissionGate {
@@ -817,7 +823,7 @@ fn harness_with_admission_gate(
                 refuse_live_followups: refuse_live_followups.clone(),
                 interruptions: interruptions.clone(),
                 registry: registry.clone(),
-                residencies: std::sync::Arc::default(),
+                residencies: residencies.clone(),
             },
             config,
         )
@@ -844,6 +850,7 @@ fn harness_with_admission_gate(
             refuse_live_followups,
             interruptions,
             registry,
+            residencies,
             actor,
         },
         admission_entered,

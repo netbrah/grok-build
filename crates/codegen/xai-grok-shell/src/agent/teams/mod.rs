@@ -617,7 +617,7 @@ impl TeamCoordinator {
         }))
     }
 
-    /// Persist current team state as `StateDocUpdated("team:<team_id>")` when attached to Layer 4A.
+    /// Persist current team state as `StateDocUpdated("team-state:<team_id>")` when attached to Layer 4A.
     pub async fn persist_state_doc(&self) -> Result<Option<u64>, TeamError> {
         let Some(host) = &self.replay_host else {
             return Ok(None);
@@ -966,7 +966,7 @@ impl TeamCoordinator {
     /// - Stamps authenticated canonical `author_path` (`AuthorIntegrity`).
     /// - Evaluates deterministic zero-LLM Ambient wake/defer triage.
     /// - Wraps in `xai_message_delivery_core::envelope::DeliveryEnvelope<AgentSource, ...>`.
-    /// - Persists via Layer 4A `SignalDelivered` + `StateDocUpdated("team:<team_id>")`.
+    /// - Persists via Layer 4A `SignalDelivered` + `StateDocUpdated("team-state:<team_id>")`.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_message(
         &mut self,
@@ -1341,7 +1341,7 @@ impl TeamCoordinator {
     /// - Transitions every undelivered mailbox item (`PendingDelivery` or `Delivered`) to
     ///   `TeamMailStatus::ExplicitlyRejected` (`NoSilentMailboxLoss`).
     /// - Releases all `reserved_names` (`BoundedLifetimeAndTeardown`).
-    /// - Commits `StepSettled(Cancelled)` bottom-up and persists `StateDocUpdated("team:<team_id>")`.
+    /// - Commits `StepSettled(Cancelled)` bottom-up and persists `StateDocUpdated("team-state:<team_id>")`.
     pub async fn teardown_leaf_first(&mut self) -> Result<TeamTeardownReport, TeamError> {
         self.root_draining = true;
         let mut order: Vec<(u32, String)> = self
@@ -2406,5 +2406,142 @@ mod tests {
         let decoded: Vec<NativeAgentRecord> = serde_json::from_slice(&raw_registry).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].task_name, "/root/worker");
+    }
+
+    #[tokio::test]
+    async fn eviction_persists_parked_state_when_subsequent_intend_or_resume_fails() {
+        use crate::session::persistence::{PersistenceMsg, store_actor::StepStoreOp};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_home, handle, _chat, _dir) = test_store().await;
+        let fail_next_intend = Arc::new(AtomicBool::new(false));
+        let fail_next_resume = Arc::new(AtomicBool::new(false));
+        let intend_flag = Arc::clone(&fail_next_intend);
+        let resume_flag = Arc::clone(&fail_next_resume);
+        let upstream = handle.tx.clone();
+        let (proxy_tx, mut proxy_rx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+        tokio::spawn(async move {
+            while let Some(msg) = proxy_rx.recv().await {
+                match msg {
+                    PersistenceMsg::StepStore(op) => match *op {
+                        StepStoreOp::AppendFrame {
+                            entry,
+                            reply,
+                            class,
+                            max_crash_restarts,
+                        } => {
+                            if matches!(
+                                *entry,
+                                xai_grok_session_kernel::frame::JournalEntryKind::StepIntended { .. }
+                            ) && intend_flag.swap(false, Ordering::AcqRel)
+                            {
+                                let _ = reply.send(Err(std::io::Error::other(
+                                    "injected intend_and_start failure",
+                                )));
+                                continue;
+                            }
+                            if matches!(
+                                *entry,
+                                xai_grok_session_kernel::frame::JournalEntryKind::StepResumed { .. }
+                            ) && resume_flag.swap(false, Ordering::AcqRel)
+                            {
+                                let _ = reply.send(Err(std::io::Error::other(
+                                    "injected resume_step failure",
+                                )));
+                                continue;
+                            }
+                            let _ = upstream.send(PersistenceMsg::StepStore(Box::new(
+                                StepStoreOp::AppendFrame {
+                                    class,
+                                    entry,
+                                    max_crash_restarts,
+                                    reply,
+                                },
+                            )));
+                        }
+                        other => {
+                            let _ = upstream.send(PersistenceMsg::StepStore(Box::new(other)));
+                        }
+                    },
+                    other => {
+                        let _ = upstream.send(other);
+                    }
+                }
+            }
+        });
+        let host = SessionScriptReplayHost::new(proxy_tx);
+        let team_id = TeamId::new("team-evict-persist-sync").unwrap();
+        let mut coord = TeamCoordinator::new(
+            team_id.clone(),
+            "root-session",
+            TopologyMode::HubAndSpoke,
+            2,
+            Some(host.clone()),
+        );
+        for id in ["w1", "w2"] {
+            coord
+                .spawn_member(SpawnTeamMemberRequest {
+                    member_id: id.into(),
+                    task_name: id.into(),
+                    parent_id: "root-session".into(),
+                    role: "worker".into(),
+                    capability_mode: SubagentCapabilityMode::ReadWrite,
+                })
+                .await
+                .unwrap();
+            coord.finish_member_turn(id).unwrap();
+        }
+
+        // Case 1: spawn_member parks w1 cleanly, then intend_and_start for w3 fails.
+        fail_next_intend.store(true, Ordering::Release);
+        let err = coord
+            .spawn_member(SpawnTeamMemberRequest {
+                member_id: "w3".into(),
+                task_name: "w3".into(),
+                parent_id: "root-session".into(),
+                role: "worker".into(),
+                capability_mode: SubagentCapabilityMode::ReadWrite,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TeamError::Journal(_)));
+
+        // Reload from Layer 4A journal: w1 must be persisted as IdleParked, w3 absent, only w2 resident.
+        let mut reloaded = TeamCoordinator::load_from_journal(team_id.clone(), host.clone())
+            .await
+            .unwrap()
+            .expect("reloaded after failed intend");
+        assert_eq!(reloaded.member("w1").unwrap().state, TeamMemberState::IdleParked);
+        assert!(!reloaded.member("w1").unwrap().resident);
+        assert!(reloaded.member("w3").is_none());
+        assert_eq!(reloaded.residency.resident_ids().collect::<Vec<_>>(), vec!["w2"]);
+
+        // Fill cap=2 again with w3 (no eviction needed since only w2 is resident), finish w3 turn.
+        reloaded
+            .spawn_member(SpawnTeamMemberRequest {
+                member_id: "w3".into(),
+                task_name: "w3".into(),
+                parent_id: "root-session".into(),
+                role: "worker".into(),
+                capability_mode: SubagentCapabilityMode::ReadWrite,
+            })
+            .await
+            .unwrap();
+        reloaded.finish_member_turn("w3").unwrap();
+
+        // Case 2: reload_parked_member("w1") parks w2 cleanly, then resume_step for w1 fails.
+        fail_next_resume.store(true, Ordering::Release);
+        let err = reloaded.reload_parked_member("w1", None).await.unwrap_err();
+        assert!(matches!(err, TeamError::Journal(_)));
+
+        let reloaded2 = TeamCoordinator::load_from_journal(team_id, host)
+            .await
+            .unwrap()
+            .expect("reloaded after failed resume");
+        assert_eq!(reloaded2.member("w2").unwrap().state, TeamMemberState::IdleParked);
+        assert!(!reloaded2.member("w2").unwrap().resident);
+        assert_eq!(reloaded2.member("w1").unwrap().state, TeamMemberState::IdleParked);
+        assert_eq!(reloaded2.residency.resident_ids().collect::<Vec<_>>(), vec!["w3"]);
     }
 }

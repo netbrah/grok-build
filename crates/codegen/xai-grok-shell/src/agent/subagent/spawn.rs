@@ -618,8 +618,8 @@ impl coordinator::ChildRunner for ShellChildRunner {
         if let Some(old_id) = replacing_worker_id {
             residency.remove(old_id);
         }
-        let evicted = match residency.admit_or_evict(worker_id.to_owned(), |candidate| {
-            let mut eligibility = crate::agent::teams::WorkerEvictionEligibility {
+        let mut eligibility = |candidate: &str| {
+            let mut e = crate::agent::teams::WorkerEvictionEligibility {
                 active_turns: u32::from(active_worker_ids.contains(candidate)),
                 has_pending_approval: false,
                 has_running_hook: false,
@@ -631,7 +631,7 @@ impl coordinator::ChildRunner for ShellChildRunner {
                     .map(|g| g.is_some())
                     .unwrap_or(true)
                 {
-                    eligibility.active_turns = eligibility.active_turns.max(1);
+                    e.active_turns = e.active_turns.max(1);
                 }
                 if handle
                     .pending_interactions
@@ -639,22 +639,33 @@ impl coordinator::ChildRunner for ShellChildRunner {
                     .map(|g| !g.is_empty())
                     .unwrap_or(true)
                 {
-                    eligibility.has_pending_approval = true;
+                    e.has_pending_approval = true;
                 }
             }
-            eligibility
-        }) {
+            e
+        };
+        let mut evicted_ids = match residency.evict_to_cap(cap, &mut eligibility) {
+            Ok(ids) => ids,
+            Err(err) => {
+                *residency = previous;
+                return Err(err.to_string());
+            }
+        };
+        let primary_evicted = match residency.admit_or_evict(worker_id.to_owned(), eligibility) {
             Ok(evicted) => evicted,
             Err(err) => {
                 *residency = previous;
                 return Err(err.to_string());
             }
         };
+        if let Some(evicted_id) = primary_evicted {
+            evicted_ids.push(evicted_id);
+        }
         drop(residencies);
-        if let Some(evicted_id) = &evicted {
+        for evicted_id in &evicted_ids {
             agent.request_session_shutdown(&acp::SessionId::new(evicted_id.as_str()));
         }
-        Ok(evicted)
+        Ok(evicted_ids.into_iter().next())
     }
 
     fn touch_team_worker_residency(&self, team: &str, worker_id: &str) {
@@ -1182,6 +1193,34 @@ mod address_tests {
                 .admit_team_worker_residency("team-1", "w3", None, &active)
                 .unwrap(),
             Some("w2".to_owned())
+        );
+
+        // Live cap shrink from 2 -> 1 drains excess idle workers so resident_count <= 1.
+        agent.cfg.borrow_mut().agent_teams.max_resident_workers = Some(1);
+        assert_eq!(
+            runner
+                .admit_team_worker_residency("team-1", "w4", None, &active)
+                .unwrap(),
+            Some("w1".to_owned())
+        );
+        assert_eq!(
+            runner
+                .team_residencies
+                .borrow()
+                .get("team-1")
+                .unwrap()
+                .resident_count(),
+            1
+        );
+        assert_eq!(
+            runner
+                .team_residencies
+                .borrow()
+                .get("team-1")
+                .unwrap()
+                .resident_ids()
+                .collect::<Vec<_>>(),
+            vec!["w4"]
         );
 
         // Ambient triage delegates to triage_inbound_event.
