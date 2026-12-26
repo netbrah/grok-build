@@ -126,6 +126,17 @@ mod platform {
         regular(&dir, name, OFlags::RDONLY)
     }
 
+    /// Append diagnostics or history without ever truncating the target.
+    /// The regular-file check rejects links before permissions or content change.
+    pub fn open_append(path: &Path) -> io::Result<File> {
+        let (dir, name) = parent(path)?;
+        let file = regular(&dir, name, OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND)?;
+        if file.metadata()?.mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(file)
+    }
+
     pub fn create_exclusive(path: &Path) -> io::Result<File> {
         let (dir, name) = parent(path)?;
         regular(
@@ -143,6 +154,16 @@ mod platform {
     }
 
     pub fn publish(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
+        publish_with(path, bytes, replace, File::sync_all, File::sync_all)
+    }
+
+    fn publish_with(
+        path: &Path,
+        bytes: &[u8],
+        replace: bool,
+        sync_file: impl FnOnce(&File) -> io::Result<()>,
+        sync_parent: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let (dir, name) = parent(path)?;
         match fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -168,22 +189,194 @@ mod platform {
                 result => break (tmp, result?),
             }
         };
-        let mut publish = || -> io::Result<()> {
+        let publish = || -> io::Result<()> {
             file.write_all(bytes)?;
-            file.sync_all()?;
+            sync_file(&file)?;
             if replace {
                 fs::renameat(&dir, tmp.as_str(), &dir, name)?;
             } else {
                 fs::linkat(&dir, tmp.as_str(), &dir, name, AtFlags::empty())?;
                 fs::unlinkat(&dir, tmp.as_str(), AtFlags::empty())?;
             }
-            dir.sync_all()
+            sync_parent(&dir)
         };
         let result = publish();
         if result.is_err() {
             let _ = fs::unlinkat(&dir, tmp.as_str(), AtFlags::empty());
         }
         result
+    }
+    #[cfg(test)]
+    mod barriers {
+        use super::*;
+
+        fn write_bytes_atomic_with(
+            path: &Path,
+            bytes: &[u8],
+            sync_file: impl FnOnce(&File) -> io::Result<()>,
+            sync_parent: impl FnOnce() -> io::Result<()>,
+        ) -> io::Result<()> {
+            publish_with(path, bytes, true, sync_file, |_| sync_parent())
+        }
+        #[test]
+        fn atomic_write_runs_file_sync_barrier_before_rename_replaces_target() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("summary.json");
+            std::fs::write(&target, b"old").unwrap();
+
+            let target_bytes_at_sync = std::cell::RefCell::new(Vec::new());
+            write_bytes_atomic_with(
+                &target,
+                b"new",
+                |_| {
+                    *target_bytes_at_sync.borrow_mut() = std::fs::read(&target).unwrap();
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap();
+
+            assert_eq!(
+                target_bytes_at_sync.borrow().as_slice(),
+                b"old",
+                "the sync barrier must run on the temp file before the rename commits"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        }
+
+        #[test]
+        fn atomic_write_syncs_parent_directory_after_the_rename_commits_a_create() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("summary.json");
+
+            let events = std::cell::RefCell::new(Vec::new());
+            write_bytes_atomic_with(
+                &target,
+                b"new",
+                |_| {
+                    events.borrow_mut().push("sync_file");
+                    Ok(())
+                },
+                || {
+                    events.borrow_mut().push(
+                        if std::fs::read(&target).is_ok_and(|bytes| bytes == b"new") {
+                            "sync_parent_after_rename"
+                        } else {
+                            "sync_parent_before_rename"
+                        },
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                events.borrow().as_slice(),
+                ["sync_file", "sync_parent_after_rename"],
+                "the parent-directory sync must run after the rename commits the new entry"
+            );
+        }
+
+        #[test]
+        fn atomic_write_syncs_parent_directory_after_rename_even_when_replacing() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("summary.json");
+            std::fs::write(&target, b"old").unwrap();
+
+            let parent_syncs = std::cell::Cell::new(0);
+            write_bytes_atomic_with(
+                &target,
+                b"new",
+                |_| Ok(()),
+                || {
+                    parent_syncs.set(parent_syncs.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert_eq!(
+                parent_syncs.get(),
+                1,
+                "a retry after a failed create-barrier would otherwise skip the parent sync"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        }
+
+        #[test]
+        fn atomic_write_retries_parent_sync_after_a_failed_create_barrier() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("summary.json");
+
+            let first = write_bytes_atomic_with(
+                &target,
+                b"new",
+                |_| Ok(()),
+                || Err(io::Error::other("directory barrier failed")),
+            );
+            assert_eq!(first.unwrap_err().to_string(), "directory barrier failed");
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+
+            let parent_syncs = std::cell::Cell::new(0);
+            write_bytes_atomic_with(
+                &target,
+                b"newer",
+                |_| Ok(()),
+                || {
+                    parent_syncs.set(parent_syncs.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+            assert_eq!(parent_syncs.get(), 1);
+            assert_eq!(std::fs::read(&target).unwrap(), b"newer");
+        }
+
+        #[test]
+        fn atomic_write_parent_sync_error_propagates_and_keeps_the_committed_rename() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("summary.json");
+
+            let error = write_bytes_atomic_with(
+                &target,
+                b"new",
+                |_| Ok(()),
+                || Err(io::Error::other("directory barrier failed")),
+            )
+            .unwrap_err();
+
+            assert_eq!(error.to_string(), "directory barrier failed");
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                b"new",
+                "a failed directory barrier reports the error but never unwinds the committed rename"
+            );
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn atomic_write_sync_barrier_error_propagates_keeps_target_and_leaves_no_temp() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("summary.json");
+            std::fs::write(&target, b"old").unwrap();
+
+            let error = write_bytes_atomic_with(
+                &target,
+                b"new",
+                |_| Err(io::Error::other("file barrier failed")),
+                || Ok(()),
+            )
+            .unwrap_err();
+
+            assert_eq!(error.to_string(), "file barrier failed");
+            assert_eq!(std::fs::read(&target).unwrap(), b"old");
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                1,
+                "a failed sync must remove its temp file"
+            );
+        }
     }
 }
 
@@ -208,6 +401,9 @@ mod platform {
     pub fn open(_: &Path) -> io::Result<File> {
         unsupported()
     }
+    pub fn open_append(_: &Path) -> io::Result<File> {
+        unsupported()
+    }
     pub fn create_exclusive(_: &Path) -> io::Result<File> {
         unsupported()
     }
@@ -219,7 +415,9 @@ mod platform {
     }
 }
 
-pub use platform::{create_exclusive, ensure_dir, list, open, publish, remove, sync_dir};
+pub use platform::{
+    create_exclusive, ensure_dir, list, open, open_append, publish, remove, sync_dir,
+};
 
 pub fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let file = open(path)?;
@@ -238,6 +436,25 @@ pub fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    #[test]
+    fn append_is_private_and_rejects_symlinks_and_hardlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("data");
+        open_append(&path).unwrap().write_all(b"first").unwrap();
+        open_append(&path).unwrap().write_all(b"second").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let alias = root.path().join("alias");
+        symlink(&path, &alias).unwrap();
+        assert!(open_append(&alias).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(open_append(&alias).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"firstsecond");
+    }
+
     #[test]
     fn private_publication_rejects_aliases_and_special_files() {
         let t = tempfile::tempdir().unwrap();

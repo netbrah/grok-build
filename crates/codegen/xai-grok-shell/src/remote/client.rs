@@ -458,28 +458,17 @@ impl BackendClient {
         session: &ExportedSession,
         agent_id: &str,
     ) -> Result<String, BackendError> {
-        self.share_session_with_metadata(session, serde_json::to_value(&session.metadata).ok(), agent_id)
-            .await
-    }
-
-    /// [`Self::share_session`] with the metadata body supplied by the caller (a dormant share passes the body from
-    /// `remote::latch_carry`, so the remote latch is not replaced by the local copy).
-    pub(crate) async fn share_session_with_metadata(
-        &self,
-        session: &ExportedSession,
-        metadata_body: Option<serde_json::Value>,
-        agent_id: &str,
-    ) -> Result<String, BackendError> {
+        let metadata_body = serde_json::to_value(&session.metadata)?;
         self.upsert_session_value(
             &session.session_id,
             &session.metadata,
-            metadata_body.clone(),
+            Some(metadata_body.clone()),
             agent_id,
         )
         .await?;
 
         match self
-            .save_session_data_value(&session.session_id, &session.messages, metadata_body)
+            .save_session_data_value(&session.session_id, &session.messages, Some(metadata_body))
             .await
         {
             Ok(()) => {}
@@ -592,7 +581,7 @@ impl BackendClient {
             .await
     }
 
-    /// Like [`Self::upsert_session`] with the metadata body already serialized (e.g. carrying a raw remote latch);
+    /// Pre-serialized metadata can be omitted when a writer has been superseded.
     /// `metadata` still supplies the row title and cwd.
     pub(crate) async fn upsert_session_value(
         &self,
@@ -638,7 +627,7 @@ impl BackendClient {
         .await
     }
 
-    /// Like [`Self::save_session_data`] with metadata already serialized (e.g. carrying a raw remote latch).
+    /// Sends an already serialized metadata body.
     pub(crate) async fn save_session_data_value(
         &self,
         session_id: &str,

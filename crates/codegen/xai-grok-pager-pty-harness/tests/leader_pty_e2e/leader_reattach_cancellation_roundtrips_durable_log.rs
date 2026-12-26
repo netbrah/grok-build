@@ -42,7 +42,7 @@ async fn leader_reattach_cancellation_roundtrips_durable_log() {
     // The cancel must have persisted a durable terminal carrying the cancelled stop reason
     let rec = cluster
         .wait_for_turn_completed(STREAM_TIMEOUT)
-        .expect("turn_completed persisted to updates.jsonl");
+        .expect("turn_completed persisted to the journal");
     assert_eq!(
         rec["stop_reason"], "cancelled",
         "cancelled turn must record stop_reason=cancelled, got {rec}"

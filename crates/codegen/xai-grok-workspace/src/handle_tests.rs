@@ -2012,7 +2012,11 @@ async fn events_jsonl_captures_turn_tool_toggle_and_mcp_variants() {
             },
         )
         .await;
-    let path = home.path().join("sessions").join(sid).join("events.jsonl");
+    let path = home
+        .path()
+        .join("session-data")
+        .join(sid)
+        .join("events.jsonl");
     let text = std::fs::read_to_string(&path).expect("events.jsonl must exist");
     let events: Vec<serde_json::Value> = text
         .trim()
@@ -2194,7 +2198,11 @@ async fn before_turn_yolo_transition_emits_yolo_toggled_event() {
             )
             .await;
     }
-    let path = home.path().join("sessions").join(sid).join("events.jsonl");
+    let path = home
+        .path()
+        .join("session-data")
+        .join(sid)
+        .join("events.jsonl");
     let text = std::fs::read_to_string(&path).expect("events.jsonl must exist");
     let toggles: Vec<bool> = text
         .trim()
@@ -2232,7 +2240,7 @@ async fn before_turn_yolo_transition_emits_yolo_toggled_event() {
     );
 }
 /// Flag-off preservation: `WorkspaceHandle::new` resolves `events_enabled` from the (unset) env var, so the whole emission path must stay a noop.
-/// It caches no session writers and creates no `sessions/` dir.
+/// It caches no session writers and creates no `session-data/` dir.
 #[tokio::test]
 async fn events_disabled_keeps_noop_and_writes_nothing() {
     use xai_grok_session_events::ToolOutcome;
@@ -2280,7 +2288,7 @@ async fn events_disabled_keeps_noop_and_writes_nothing() {
         handle.shared().session_event_writers.is_empty(),
         "flag-off must not cache any session writer (EventWriter::noop preserved)"
     );
-    let sessions_dir = handle.shared().workspace_home().join("sessions");
+    let sessions_dir = handle.shared().workspace_home().join("session-data");
     assert!(
         !sessions_dir.exists(),
         "flag-off must not create the sessions dir or any events.jsonl"
@@ -2310,7 +2318,11 @@ async fn session_end_evicts_event_writer_without_data_loss() {
         handle.shared().session_event_writers.contains_key(sid),
         "writer must be cached after the turn opens it"
     );
-    let path = home.path().join("sessions").join(sid).join("events.jsonl");
+    let path = home
+        .path()
+        .join("session-data")
+        .join(sid)
+        .join("events.jsonl");
     let before = std::fs::read_to_string(&path).unwrap();
     assert!(
         before.contains("turn_started"),
@@ -8372,7 +8384,11 @@ async fn after_turn_decodes_cancellation_fields_into_events_jsonl() {
             },
         )
         .await;
-    let path = home.path().join("sessions").join(sid).join("events.jsonl");
+    let path = home
+        .path()
+        .join("session-data")
+        .join(sid)
+        .join("events.jsonl");
     let text = std::fs::read_to_string(&path).expect("events.jsonl must exist");
     let ended = text
         .lines()

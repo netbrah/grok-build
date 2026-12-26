@@ -872,9 +872,9 @@ async fn delivered_message_is_durable_in_updates_and_chat_history_before_shutdow
             .expect("shutdown barrier reply")
             .expect("shutdown barrier");
 
+        let view = crate::session::SessionTranscriptReader::open(session_dir.path()).unwrap();
         for file in ["updates.jsonl", "chat_history.jsonl"] {
-            let contents = std::fs::read_to_string(session_dir.path().join(file))
-                .unwrap_or_else(|error| panic!("read {file}: {error}"));
+            let contents = std::str::from_utf8(view.bytes(file).expect("committed data")).unwrap();
             assert!(
                 contents.contains("parent update"),
                 "missing delivery in {file}"

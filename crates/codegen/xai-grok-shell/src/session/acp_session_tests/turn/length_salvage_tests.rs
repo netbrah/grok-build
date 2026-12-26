@@ -14,7 +14,7 @@ const REMINDER_MARKER: &str = "exceeded the output token limit";
 pub(crate) fn block_on_session(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
-        .spawn(crate::session::acp_session::switch_projection::row_selector_opt_in_carry(f))
+        .spawn(f)
         .expect("spawn large-stack test thread")
         .join()
         .expect("test thread");
@@ -100,6 +100,26 @@ pub(crate) async fn salvage_test_actor_on_backend(
     backend: xai_grok_sampling_types::ApiBackend,
     is_subagent: bool,
 ) -> Arc<SessionActor> {
+    let (persistence_tx, persistence_rx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+    drain_persistence(persistence_rx);
+    test_actor_with_persistence(
+        server,
+        total_tokens,
+        context_window,
+        backend,
+        is_subagent,
+        persistence_tx,
+    )
+    .await
+}
+pub(super) async fn test_actor_with_persistence(
+    server: &MockInferenceServer,
+    total_tokens: u64,
+    context_window: u64,
+    backend: xai_grok_sampling_types::ApiBackend,
+    is_subagent: bool,
+    persistence_tx: tokio::sync::mpsc::UnboundedSender<PersistenceMsg>,
+) -> Arc<SessionActor> {
     let sampling_cfg = xai_grok_sampler::SamplerConfig {
         api_key: Some("test-key".to_string()),
         base_url: server.url(),
@@ -123,8 +143,6 @@ pub(crate) async fn salvage_test_actor_on_backend(
     let (gateway_tx, gateway_rx) =
         tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
     drain_gateway(gateway_rx);
-    let (persistence_tx, persistence_rx) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
-    drain_persistence(persistence_rx);
     let mut actor =
         create_test_actor(total_tokens, context_window, 85, gateway_tx, persistence_tx).await;
     actor.sampler_handle = sampler_handle;

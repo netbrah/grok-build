@@ -223,7 +223,7 @@ impl SessionUsageFile {
     pub fn load_for_session(session_id: &str) -> std::io::Result<UsageLoad> {
         load_for_session_in_root(
             session_id,
-            &crate::util::grok_home::grok_home().join("sessions"),
+            &crate::util::grok_home::grok_home().join("sessions-v2"),
         )
     }
 
@@ -350,15 +350,14 @@ fn load_for_session_in_root(
     else {
         return Ok(UsageLoad::SessionNotFound);
     };
-    let path = dir.join(crate::session::storage::USAGE_FILE);
-    if !path.is_file() {
+    let snapshot = crate::session::SessionTranscriptReader::open(&dir)?;
+    let Some(data) = snapshot.bytes(crate::session::storage::USAGE_FILE) else {
         return Ok(UsageLoad::NoUsage);
-    }
-    let data = std::fs::read(&path)?;
+    };
     if data.iter().all(u8::is_ascii_whitespace) {
         return Ok(UsageLoad::NoUsage);
     }
-    match serde_json::from_slice(&data) {
+    match serde_json::from_slice(data) {
         Ok(file) => Ok(UsageLoad::Ready(Box::new(file))),
         Err(e) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
     }

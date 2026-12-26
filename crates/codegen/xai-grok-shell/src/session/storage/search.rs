@@ -1,4 +1,4 @@
-//! Binds the `xai-grok-session-search` index to this crate's JSONL session store.
+//! Binds the `xai-grok-session-search` index to this crate's session journals.
 //! A process that keeps no index holds no manager, so these entry points take the handle rather than reach for a global.
 
 use std::io;
@@ -22,9 +22,9 @@ pub use xai_grok_session_search::{
 fn start_search_index() -> SearchIndexManager {
     SearchIndexManager::start(
         |root| -> Box<dyn SessionSource> {
-            Box::new(JsonlSessionSource(JsonlStorageAdapter::with_root(root)))
+            Box::new(TranscriptSource(JsonlStorageAdapter::with_root(root)))
         },
-        super::search_content::collect_all_indexable_content_single_pass,
+        extract_session_content,
     )
 }
 
@@ -135,23 +135,55 @@ pub fn start_if_enabled(cfg: &crate::agent::config::Config) -> SearchIndex {
     SearchIndex::Started(start_search_index())
 }
 
-/// Projects the JSONL store's `Summary` down to the handful of fields the index reads, so the index never sees the full session record.
-struct JsonlSessionSource(JsonlStorageAdapter);
+/// Projects the session store's `Summary` down to the handful of fields the index reads, so the index never sees the full session record.
+struct TranscriptSource(JsonlStorageAdapter);
 
-impl JsonlSessionSource {
+impl TranscriptSource {
     fn to_indexable(&self, summary: &Summary) -> IndexableSession {
         IndexableSession {
             session_id: summary.info.id.to_string(),
             cwd: summary.info.cwd.clone(),
             updated_at_unix: summary.updated_at.timestamp(),
             title: summary.display_title().to_owned(),
-            updates_path: self.0.updates_file_path(&summary.info),
+            session_dir: self
+                .0
+                .updates_file_path(&summary.info)
+                .and_then(|path| path.parent().map(Path::to_owned)),
         }
     }
 }
 
+/// The enumeration may predate a rename or rewind. Read the title and text
+/// together and let SQLite revalidate this exact cut before writing the row.
+pub(crate) fn extract_session_content(
+    dir: &Path,
+    limit: u64,
+) -> io::Result<xai_grok_session_search::SessionContent> {
+    let reader = crate::session::SessionTranscriptReader::open(dir)?;
+    let summary = reader.summary()?;
+    let bytes = reader.bytes("updates.jsonl").unwrap_or_default();
+    let logical_bytes = bytes.len() as u64;
+    let text = if logical_bytes <= limit {
+        super::search_content::extract_content(bytes)?
+    } else {
+        String::new()
+    };
+    Ok(xai_grok_session_search::SessionContent {
+        session: IndexableSession {
+            session_id: summary.info.id.to_string(),
+            cwd: summary.info.cwd.clone(),
+            updated_at_unix: summary.updated_at.timestamp(),
+            title: summary.display_title().to_owned(),
+            session_dir: Some(dir.to_owned()),
+        },
+        text,
+        logical_bytes,
+        is_current: Box::new(move || reader.is_current().unwrap_or(false)),
+    })
+}
+
 #[async_trait::async_trait]
-impl SessionSource for JsonlSessionSource {
+impl SessionSource for TranscriptSource {
     async fn list_sessions(&self) -> io::Result<Vec<IndexableSession>> {
         let summaries = self.0.list_sessions(None).await?;
         Ok(summaries.iter().map(|s| self.to_indexable(s)).collect())
@@ -210,7 +242,7 @@ mod tests {
     use crate::session::storage::search_content::test_summary;
 
     fn indexable_of(summary: &Summary) -> IndexableSession {
-        JsonlSessionSource(JsonlStorageAdapter::with_root(PathBuf::from(
+        TranscriptSource(JsonlStorageAdapter::with_root(PathBuf::from(
             "/nonexistent",
         )))
         .to_indexable(summary)
@@ -225,6 +257,49 @@ mod tests {
 
         summary.generated_title = Some(String::new());
         assert_eq!(indexable_of(&summary).title, "session summary");
+    }
+
+    #[tokio::test]
+    async fn search_revalidates_equal_sized_edits_at_the_journal_cut() {
+        let home = tempfile::tempdir().unwrap();
+        let source = TranscriptSource(JsonlStorageAdapter::with_root(home.path().to_owned()));
+        let info = test_summary("edit-session", "/workspace", "a title").info;
+        let summary = source
+            .0
+            .init_session(&info, crate::session::persistence::default_model_id())
+            .await
+            .unwrap();
+        let dir = source.to_indexable(&summary).session_dir.unwrap();
+        let source = source.0;
+        let prompt = |text: &str| {
+            crate::session::storage::SessionUpdate::Acp(Box::new(acp::SessionNotification::new(
+                info.id.clone(),
+                acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new(text.to_string())),
+                )),
+            )))
+        };
+        source.append_update(&info, &prompt("first")).await.unwrap();
+        let pin = source.sync_and_pin(&info).await.unwrap();
+        let stale = extract_session_content(&dir, u64::MAX).unwrap();
+        assert!((stale.is_current)());
+        assert!(stale.text.contains("first"));
+        let expected = xai_chat_state::CompactionSnapshot::of(&pin.chat_history().unwrap());
+        source
+            .checked_replace(&info, expected, Vec::new(), Some(0))
+            .await
+            .unwrap();
+        source.append_update(&info, &prompt("other")).await.unwrap();
+        source.sync_and_pin(&info).await.unwrap();
+        let current = extract_session_content(&dir, stale.logical_bytes).unwrap();
+        assert!(!(stale.is_current)());
+        assert!((current.is_current)());
+        assert_eq!(stale.logical_bytes, current.logical_bytes);
+        assert!(!current.text.contains("first"));
+        assert!(current.text.contains("other"));
+        let oversized = extract_session_content(&dir, current.logical_bytes - 1).unwrap();
+        assert_eq!(oversized.logical_bytes, current.logical_bytes);
+        assert!(oversized.text.is_empty());
     }
 
     #[test]

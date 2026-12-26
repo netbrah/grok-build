@@ -143,7 +143,7 @@ fn completed(item: &ToolSearchItem) -> bool {
 }
 
 impl ToolSearchItem {
-    fn source(&self) -> SearchSource {
+    pub(super) fn source(&self) -> SearchSource {
         self.record_source.unwrap_or_else(|| match self.kind() {
             ToolSearchKind::Call | ToolSearchKind::Output if self.is_client_executed() => {
                 SearchSource::Client
@@ -189,18 +189,10 @@ impl ToolSearchItem {
         .expect("typed search call")
     }
 
-    /// A legacy proof still authenticates the original block and its final
-    /// carrier. Compare a decoded branch record with the exact projection
-    /// of that block. Live blocks and old raw rows must match verbatim.
-    pub fn matches_discovery_evidence(&self, raw: &Value) -> bool {
-        if self.record_source.is_none() {
-            return self.raw() == raw;
-        }
-        let Ok(expected) = Self::from_wire(raw.clone()) else {
-            return false;
-        };
-        matches!((self.encode_record(), expected.encode_record()),
-            (Ok(actual), Ok(original)) if actual == original)
+    /// Identify a Messages search both on its live wire and after decoding
+    /// the provider-neutral journal row.
+    pub fn is_messages_search_call(&self) -> bool {
+        is_call(self) && self.source() == SearchSource::Reference
     }
 
     /// The session codec excludes provider JSON, signatures and input schemas.
@@ -269,7 +261,6 @@ impl ToolSearchItem {
         item.record_source = Some(record.source);
         if let Some(fields) = item.raw.as_object_mut() {
             // Keep execution provenance when reading the neutral representation.
-            // The original provider blocks live only in authenticated legacy evidence.
             match record.source {
                 SearchSource::Hosted | SearchSource::Reference => {
                     fields.insert("execution".into(), "server".into());
@@ -921,8 +912,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_evidence_checks_the_record_without_recreating_provider_bytes() {
-        use crate::conversation::has_non_raw_messages_discovery;
+    fn neutral_messages_calls_remain_pairable_after_recovery() {
         let mut rows = Vec::new();
         for raw in [
             json!({"type":"server_tool_use","id":"srvtoolu_1","name":"tool_search_tool_bm25",
@@ -933,26 +923,24 @@ mod tests {
         ] {
             let live = ToolSearchItem::from_wire(raw.clone()).unwrap();
             let row = ToolSearchItem::decode_record(&live.encode_record().unwrap()).unwrap();
-            assert!(live.matches_discovery_evidence(&raw));
-            assert!(row.matches_discovery_evidence(&raw));
-            let mut wrong = raw.clone();
-            if wrong["type"] == "server_tool_use" {
-                wrong["input"]["query"] = "changed".into();
-            } else {
-                wrong["content"]["tool_references"][0]["tool_name"] = "other".into();
-            }
-            assert!(!live.matches_discovery_evidence(&wrong));
-            assert!(!row.matches_discovery_evidence(&wrong));
+            assert_eq!(
+                live.is_messages_search_call(),
+                row.is_messages_search_call()
+            );
+            assert_eq!(row.call_id(), Some("srvtoolu_1"));
             assert!(row.is_server_executed());
             assert!(!row.is_client_executed());
             assert_eq!(row.encode_record().unwrap(), live.encode_record().unwrap());
             rows.push(Item::Discovery { item: row });
         }
-        assert!(!has_non_raw_messages_discovery(&rows));
-        assert!(has_non_raw_messages_discovery(&rows[..1]));
-        assert!(has_non_raw_messages_discovery(&rows[1..]));
-        rows.push(rows[1].clone());
-        assert!(has_non_raw_messages_discovery(&rows));
+        use super::super::tool_search::pending_discovery_indices;
+        assert!(pending_discovery_indices(&rows).is_empty());
+        assert_eq!(pending_discovery_indices(&rows[..1]), vec![0]);
+        assert!(pending_discovery_indices(&rows[1..]).is_empty());
+        assert_eq!(
+            accepted_pairs(super::super::tool_search::discovery_items(&rows)).len(),
+            1
+        );
     }
 
     #[test]

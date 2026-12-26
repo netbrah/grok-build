@@ -59,8 +59,6 @@ mod tests {
             fork_context_source: None,
             subagent_depth: None,
             title_is_manual: None,
-            native_form_latch_raw: None,
-            native_form_latch: None,
         };
 
         let sync = RemoteSync::new(
@@ -107,8 +105,9 @@ mod tests {
 
         // Verify local storage loads
         let local_dir = crate::session::persistence::session_dir(&pulled);
-        assert!(local_dir.join("summary.json").exists());
-        assert!(local_dir.join("updates.jsonl").exists());
+        let view = crate::session::SessionTranscriptReader::open(&local_dir).unwrap();
+        assert!(view.active_segment().is_some());
+        assert!(!view.updates().unwrap().is_empty());
 
         let storage = JsonlStorageAdapter::default();
         let data = storage
@@ -117,9 +116,7 @@ mod tests {
             .expect("storage load failed");
         assert_eq!(data.summary.session_summary, test_title);
 
-        // Verify chat_history has both turns
-        let chat =
-            std::fs::read_to_string(local_dir.join("chat_history.jsonl")).unwrap_or_default();
+        let chat = serde_json::to_string(&view.chat_history().unwrap()).unwrap();
         assert!(chat.contains("user"), "chat_history missing user turn");
         assert!(chat.contains("agent"), "chat_history missing agent turn");
 

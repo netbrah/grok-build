@@ -17,6 +17,12 @@ fn worktree_cwd_under(home: &std::path::Path) -> String {
     cwd.to_string_lossy().into_owned()
 }
 
+fn legacy_session(home: &std::path::Path, info: &Info) -> std::path::PathBuf {
+    home.join("sessions")
+        .join(xai_grok_config::encode_cwd_dirname(&info.cwd))
+        .join(info.id.0.as_ref())
+}
+
 fn write_untagged_summary(session_dir: &std::path::Path, info: &Info) {
     std::fs::create_dir_all(session_dir).unwrap();
     let mut untagged = Summary::new(info, default_model_id()).unwrap();
@@ -55,7 +61,7 @@ fn mark_summary_used(session_dir: &std::path::Path) {
 
 #[tokio::test]
 #[serial]
-async fn list_sessions_repairs_untagged_worktree_summary_in_rows_and_on_disk() {
+async fn list_sessions_derives_worktree_identity_without_rewriting_legacy() {
     let home = TempDir::new().unwrap();
     let _env = EnvGuard::set("GROK_HOME", home.path());
     let info = Info {
@@ -63,7 +69,7 @@ async fn list_sessions_repairs_untagged_worktree_summary_in_rows_and_on_disk() {
         cwd: worktree_cwd_under(home.path()),
     };
     let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
-    let session_dir = adapter.session_dir(&info);
+    let session_dir = legacy_session(home.path(), &info);
     write_untagged_summary(&session_dir, &info);
 
     let listed = adapter.list_sessions(None).await.unwrap();
@@ -87,8 +93,8 @@ async fn list_sessions_repairs_untagged_worktree_summary_in_rows_and_on_disk() {
         Some("fix-bug")
     );
     let on_disk = read_summary_from(&session_dir);
-    assert_eq!(on_disk.session_kind.as_deref(), Some("worktree"));
-    assert_eq!(on_disk.worktree_label.as_deref(), Some("fix-bug"));
+    assert!(on_disk.session_kind.is_none());
+    assert!(on_disk.worktree_label.is_none());
     assert!(on_disk.source_workspace_dir.is_none());
 }
 
@@ -102,7 +108,7 @@ async fn list_sessions_fills_missing_label_on_kinded_fork_without_changing_kind(
         cwd: worktree_cwd_under(home.path()),
     };
     let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
-    let session_dir = adapter.session_dir(&info);
+    let session_dir = legacy_session(home.path(), &info);
     std::fs::create_dir_all(&session_dir).unwrap();
     let mut kinded = Summary::new(&info, default_model_id()).unwrap();
     kinded.session_kind = Some("fork".to_owned());
@@ -142,7 +148,7 @@ async fn list_sessions_fills_missing_label_on_kinded_fork_without_changing_kind(
     );
     let on_disk = read_summary_from(&session_dir);
     assert_eq!(on_disk.session_kind.as_deref(), Some("fork"));
-    assert_eq!(on_disk.worktree_label.as_deref(), Some("fix-bug"));
+    assert!(on_disk.worktree_label.is_none());
     assert_eq!(
         on_disk.source_workspace_dir.as_deref(),
         Some("/home/user/repo")
@@ -159,7 +165,7 @@ async fn list_sessions_leaves_kinded_labeled_worktree_summary_untouched() {
         cwd: worktree_cwd_under(home.path()),
     };
     let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
-    let session_dir = adapter.session_dir(&info);
+    let session_dir = legacy_session(home.path(), &info);
     std::fs::create_dir_all(&session_dir).unwrap();
     let mut kinded = Summary::new(&info, default_model_id()).unwrap();
     kinded.session_kind = Some("fork".to_owned());
@@ -201,7 +207,7 @@ async fn list_sessions_leaves_untagged_summary_outside_worktrees_untouched() {
         cwd: plain_cwd.to_string_lossy().into_owned(),
     };
     let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
-    let session_dir = adapter.session_dir(&info);
+    let session_dir = legacy_session(home.path(), &info);
     write_untagged_summary(&session_dir, &info);
     let bytes_before = std::fs::read(session_dir.join("summary.json")).unwrap();
 
@@ -218,56 +224,29 @@ async fn list_sessions_leaves_untagged_summary_outside_worktrees_untouched() {
 
 #[tokio::test]
 #[serial]
-async fn repair_keeps_summary_untagged_when_locked_write_fails() {
+async fn listing_does_not_create_a_lock_or_migrate_legacy_state() {
     let home = TempDir::new().unwrap();
     let _env = EnvGuard::set("GROK_HOME", home.path());
     let info = Info {
-        id: acp::SessionId::new("unwritable-repair"),
+        id: acp::SessionId::new("read-only"),
         cwd: worktree_cwd_under(home.path()),
     };
-    let mut summary = Summary::new(&info, default_model_id()).unwrap();
-    summary.session_kind = None;
-    summary.worktree_label = None;
-    summary.source_workspace_dir = None;
-    let missing_dir = home.path().join("does-not-exist");
-
-    crate::session::storage::summary_write::repair_untagged_worktree_summary(
-        &mut summary,
-        &missing_dir.join("summary.json"),
-        &missing_dir.join("summary.json.lock"),
-    );
-
-    assert!(summary.session_kind.is_none());
-    assert!(summary.worktree_label.is_none());
-}
-
-#[tokio::test]
-#[serial]
-async fn repair_adopts_kinded_summary_when_mtime_restore_fails() {
-    let home = TempDir::new().unwrap();
-    let _env = EnvGuard::set("GROK_HOME", home.path());
-    let info = Info {
-        id: acp::SessionId::new("mtime-restore-miss"),
-        cwd: worktree_cwd_under(home.path()),
-    };
+    let source = legacy_session(home.path(), &info);
+    write_untagged_summary(&source, &info);
+    let bytes = std::fs::read(source.join("summary.json")).unwrap();
     let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
-    let session_dir = adapter.session_dir(&info);
-    write_untagged_summary(&session_dir, &info);
-    let mut summary = read_summary_from(&session_dir);
-    crate::session::storage::summary_write::fail_next_restore_summary_mtime();
-
-    crate::session::storage::summary_write::repair_untagged_worktree_summary(
-        &mut summary,
-        &session_dir.join("summary.json"),
-        &session_dir.join("summary.json.lock"),
-    );
-
-    assert_eq!(summary.session_kind.as_deref(), Some("worktree"));
-    assert_eq!(summary.worktree_label.as_deref(), Some("fix-bug"));
     assert_eq!(
-        read_summary_from(&session_dir).session_kind.as_deref(),
-        Some("worktree")
+        adapter
+            .load_summary(&info)
+            .await
+            .unwrap()
+            .worktree_label
+            .as_deref(),
+        Some("fix-bug")
     );
+    assert_eq!(std::fs::read(source.join("summary.json")).unwrap(), bytes);
+    assert_eq!(std::fs::read_dir(&source).unwrap().count(), 1);
+    assert!(!home.path().join("sessions-v2").exists());
 }
 
 #[tokio::test]
@@ -279,10 +258,10 @@ async fn init_session_load_backfills_worktree_identity_on_untagged_summary() {
         id: acp::SessionId::new("legacy-worktree-session"),
         cwd: worktree_cwd_under(home.path()),
     };
-    let session_dir = home.path().join("session");
+    let session_dir = legacy_session(home.path(), &info);
     write_untagged_summary(&session_dir, &info);
 
-    let adapter = JsonlStorageAdapter::with_explicit_session_dir(session_dir.clone());
+    let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
     let loaded = adapter
         .init_session(&info, default_model_id())
         .await
@@ -291,10 +270,16 @@ async fn init_session_load_backfills_worktree_identity_on_untagged_summary() {
     assert_eq!(loaded.session_kind.as_deref(), Some("worktree"));
     assert_eq!(loaded.worktree_label.as_deref(), Some("fix-bug"));
     assert!(loaded.source_workspace_dir.is_none());
-    let on_disk: Summary =
-        serde_json::from_slice(&std::fs::read(session_dir.join("summary.json")).unwrap()).unwrap();
-    assert_eq!(on_disk.session_kind.as_deref(), Some("worktree"));
-    assert_eq!(on_disk.worktree_label.as_deref(), Some("fix-bug"));
+    let on_disk = read_summary_from(&session_dir);
+    let publication =
+        crate::session::SessionTranscriptReader::open(&adapter.session_dir(&info)).unwrap();
+    assert!(publication.accepted_cut().is_some());
+    assert_eq!(
+        publication.summary().unwrap().worktree_label.as_deref(),
+        Some("fix-bug")
+    );
+    assert!(on_disk.session_kind.is_none());
+    assert!(on_disk.worktree_label.is_none());
     assert!(on_disk.source_workspace_dir.is_none());
 }
 
@@ -309,11 +294,11 @@ async fn init_session_load_leaves_untagged_summary_outside_worktrees_untouched()
         id: acp::SessionId::new("plain-cwd-session"),
         cwd: plain_cwd.to_string_lossy().into_owned(),
     };
-    let session_dir = home.path().join("session");
+    let session_dir = legacy_session(home.path(), &info);
     write_untagged_summary(&session_dir, &info);
     let bytes_before = std::fs::read(session_dir.join("summary.json")).unwrap();
 
-    let adapter = JsonlStorageAdapter::with_explicit_session_dir(session_dir.clone());
+    let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
     let loaded = adapter
         .init_session(&info, default_model_id())
         .await
@@ -336,7 +321,7 @@ async fn init_session_load_fills_missing_label_on_kinded_fork_without_changing_k
         id: acp::SessionId::new("kinded-load"),
         cwd: worktree_cwd_under(home.path()),
     };
-    let session_dir = home.path().join("session");
+    let session_dir = legacy_session(home.path(), &info);
     std::fs::create_dir_all(&session_dir).unwrap();
     let mut kinded = Summary::new(&info, default_model_id()).unwrap();
     kinded.session_kind = Some("fork".to_owned());
@@ -348,7 +333,7 @@ async fn init_session_load_fills_missing_label_on_kinded_fork_without_changing_k
     )
     .unwrap();
 
-    let adapter = JsonlStorageAdapter::with_explicit_session_dir(session_dir.clone());
+    let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
     let loaded = adapter
         .init_session(&info, default_model_id())
         .await
@@ -362,7 +347,7 @@ async fn init_session_load_fills_missing_label_on_kinded_fork_without_changing_k
     );
     let on_disk = read_summary_from(&session_dir);
     assert_eq!(on_disk.session_kind.as_deref(), Some("fork"));
-    assert_eq!(on_disk.worktree_label.as_deref(), Some("fix-bug"));
+    assert!(on_disk.worktree_label.is_none());
     assert_eq!(
         on_disk.source_workspace_dir.as_deref(),
         Some("/home/user/repo")
@@ -379,7 +364,7 @@ async fn list_sessions_recent_fills_missing_label_on_kinded_fork_without_changin
         cwd: worktree_cwd_under(home.path()),
     };
     let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
-    let session_dir = adapter.session_dir(&info);
+    let session_dir = legacy_session(home.path(), &info);
     std::fs::create_dir_all(&session_dir).unwrap();
     let mut kinded = Summary::new(&info, default_model_id()).unwrap();
     kinded.session_kind = Some("fork".to_owned());
@@ -410,12 +395,12 @@ async fn list_sessions_recent_fills_missing_label_on_kinded_fork_without_changin
     );
     let on_disk = read_summary_from(&session_dir);
     assert_eq!(on_disk.session_kind.as_deref(), Some("fork"));
-    assert_eq!(on_disk.worktree_label.as_deref(), Some("fix-bug"));
+    assert!(on_disk.worktree_label.is_none());
 }
 
 #[tokio::test]
 #[serial]
-async fn list_sessions_recent_repairs_untagged_worktree_summary_in_rows_and_on_disk() {
+async fn list_sessions_recent_derives_worktree_identity_without_rewriting_legacy() {
     let home = TempDir::new().unwrap();
     let _env = EnvGuard::set("GROK_HOME", home.path());
     let info = Info {
@@ -423,7 +408,7 @@ async fn list_sessions_recent_repairs_untagged_worktree_summary_in_rows_and_on_d
         cwd: worktree_cwd_under(home.path()),
     };
     let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
-    let session_dir = adapter.session_dir(&info);
+    let session_dir = legacy_session(home.path(), &info);
     write_untagged_summary(&session_dir, &info);
     // Recent list omits empty untitled rows, so this must be a used row to observe the heal.
     mark_summary_used(&session_dir);
@@ -440,14 +425,14 @@ async fn list_sessions_recent_repairs_untagged_worktree_summary_in_rows_and_on_d
         Some("fix-bug")
     );
     let on_disk = read_summary_from(&session_dir);
-    assert_eq!(on_disk.session_kind.as_deref(), Some("worktree"));
-    assert_eq!(on_disk.worktree_label.as_deref(), Some("fix-bug"));
+    assert!(on_disk.session_kind.is_none());
+    assert!(on_disk.worktree_label.is_none());
     assert!(on_disk.source_workspace_dir.is_none());
 }
 
 #[tokio::test]
 #[serial]
-async fn list_sessions_heal_does_not_evict_recent_sessions_from_mtime_window() {
+async fn list_sessions_preserves_legacy_mtime_and_recent_order() {
     let home = TempDir::new().unwrap();
     let _env = EnvGuard::set("GROK_HOME", home.path());
     let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
@@ -460,7 +445,7 @@ async fn list_sessions_heal_does_not_evict_recent_sessions_from_mtime_window() {
             id: acp::SessionId::new(format!("old-untagged-{i}")),
             cwd: cwd.clone(),
         };
-        let session_dir = adapter.session_dir(&info);
+        let session_dir = legacy_session(home.path(), &info);
         write_untagged_summary(&session_dir, &info);
         set_summary_mtime(&session_dir, stale);
     }
@@ -468,13 +453,24 @@ async fn list_sessions_heal_does_not_evict_recent_sessions_from_mtime_window() {
         id: acp::SessionId::new("recent-untagged"),
         cwd: cwd.clone(),
     };
-    let recent_dir = adapter.session_dir(&recent);
+    let recent_dir = legacy_session(home.path(), &recent);
     write_untagged_summary(&recent_dir, &recent);
     // Used so the mtime assertion is not the husk filter dropping an empty row.
     mark_summary_used(&recent_dir);
     set_summary_mtime(&recent_dir, now);
 
+    let before = std::fs::metadata(recent_dir.join("summary.json"))
+        .unwrap()
+        .modified()
+        .unwrap();
     let listed = adapter.list_sessions(None).await.unwrap();
+    assert_eq!(
+        std::fs::metadata(recent_dir.join("summary.json"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        before
+    );
     assert_eq!(listed.len(), 4);
     assert!(
         listed

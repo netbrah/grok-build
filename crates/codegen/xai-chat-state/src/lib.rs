@@ -55,7 +55,7 @@ pub use native_tool_candidates::{
 };
 pub use persistence::{
     ChatPersistence, MockChatPersistence, MockPersistenceReceiver, NullChatPersistence,
-    PersistenceRecord, StripOutcome,
+    PersistenceRecord,
 };
 pub use types::*;
 pub use usage::{UsageLedger, UsageTotals};

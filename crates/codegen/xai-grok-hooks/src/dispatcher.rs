@@ -361,43 +361,10 @@ pub async fn dispatch_prompt_gate(
     envelope: &HookEventEnvelope,
     ctx: &RunContext<'_>,
 ) -> PromptGateResult {
+    debug_assert_eq!(envelope.hook_event_name.traits().gate, GateKind::Prompt);
     let outcome = dispatch_sequential_gate(
         registry,
-        HookEventName::UserPromptSubmit,
-        GateKind::Prompt,
-        "blocked",
-        envelope,
-        ctx,
-    )
-    .await;
-    let decision = match outcome.block {
-        Some(GateBlock { hook_name, reason }) => PromptDecision::Block { reason, hook_name },
-        None => PromptDecision::Allow,
-    };
-    PromptGateResult {
-        additional_context: if matches!(decision, PromptDecision::Allow) {
-            outcome.additional_context
-        } else {
-            Vec::new()
-        },
-        decision,
-        results: outcome.results,
-    }
-}
-
-/// Dispatch `PreCompact` hooks as a blocking sequential gate.
-///
-/// Callers MUST invoke this ONLY for manual `/compact` runs; automatic compaction must stay
-/// observe-only (`dispatch_non_blocking`) so a misbehaving hook can never deadlock context
-/// compaction.
-pub async fn dispatch_pre_compact_gate(
-    registry: &HookRegistry,
-    envelope: &HookEventEnvelope,
-    ctx: &RunContext<'_>,
-) -> PromptGateResult {
-    let outcome = dispatch_sequential_gate(
-        registry,
-        HookEventName::PreCompact,
+        envelope.hook_event_name,
         GateKind::Prompt,
         "blocked",
         envelope,
@@ -2662,10 +2629,8 @@ mod tests {
             };
             let count = runnable_count(&registry, &envelope, &run_ctx());
             assert_eq!(count, expected, "{source}");
-            let results =
-                dispatch_non_blocking(&registry, HookEventName::PreCompact, &envelope, &run_ctx())
-                    .await;
-            assert_eq!(count, ran(&results), "{source}");
+            let gate = dispatch_prompt_gate(&registry, &envelope, &run_ctx()).await;
+            assert_eq!(count, ran(&gate.results), "{source}");
         }
     }
 
@@ -2761,7 +2726,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn pre_compact_gate_blocks_on_exit_2_while_non_blocking_observes() {
+    async fn pre_compact_returns_the_block_for_both_sources() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("block_compact.sh");
         std::fs::write(&script, "#!/bin/sh\necho 'hold compaction' >&2\nexit 2\n").unwrap();
@@ -2781,7 +2746,7 @@ mod tests {
             },
             ..session_start_envelope()
         };
-        let gate = dispatch_pre_compact_gate(&registry, &manual_env, &run_ctx()).await;
+        let gate = dispatch_prompt_gate(&registry, &manual_env, &run_ctx()).await;
         match gate.decision {
             PromptDecision::Block { hook_name, reason } => {
                 assert_eq!(hook_name, "block-compact");
@@ -2797,8 +2762,8 @@ mod tests {
             },
             ..session_start_envelope()
         };
-        let observed =
-            dispatch_non_blocking(&registry, HookEventName::PreCompact, &auto_env, &run_ctx()).await;
-        assert_eq!(observed.len(), 1);
+        let observed = dispatch_prompt_gate(&registry, &auto_env, &run_ctx()).await;
+        assert_eq!(observed.results.len(), 1);
+        assert!(matches!(observed.decision, PromptDecision::Block { .. }));
     }
 }

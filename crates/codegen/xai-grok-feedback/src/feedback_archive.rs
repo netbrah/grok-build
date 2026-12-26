@@ -1,4 +1,4 @@
-//! Capped tar.gz archive of a session directory for a user-consented `/feedback` trace upload.
+//! Capped tar.gz archive of a pinned session transcript for a user-consented `/feedback` trace upload.
 
 pub struct ArchiveCaps {
     /// Total packed bytes; packing stops (truncating the archive) once hit.
@@ -22,93 +22,60 @@ pub enum ArchiveError {
     Empty,
 }
 
-pub fn build_session_archive(
-    session_dir: &std::path::Path,
+/// Pack the caller's selected transcript columns without reopening a live directory.
+pub fn build_session_archive<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a [u8])>,
     session_id: &str,
 ) -> Result<Vec<u8>, ArchiveError> {
-    build_session_archive_with_caps(session_dir, session_id, &FEEDBACK_ARCHIVE_CAPS)
+    build_session_archive_with_caps(files, session_id, &FEEDBACK_ARCHIVE_CAPS)
 }
 
-fn build_session_archive_with_caps(
-    session_dir: &std::path::Path,
+fn build_session_archive_with_caps<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a [u8])>,
     session_id: &str,
     caps: &ArchiveCaps,
 ) -> Result<Vec<u8>, ArchiveError> {
     use flate2::Compression;
     use flate2::write::GzEncoder;
 
-    let mut archive_data = Vec::new();
-    {
-        let encoder = GzEncoder::new(&mut archive_data, Compression::default());
-        let mut archive = tar::Builder::new(encoder);
-        let packed = add_dir_to_tar(&mut archive, session_dir, session_id, caps)?;
-        // Skips (oversized files, races with live writers) can leave nothing packed; an empty gzip helps nobody and must not report `uploaded`
-        if packed == 0 {
-            return Err(ArchiveError::Empty);
-        }
-        archive
-            .into_inner()
-            .and_then(|encoder| encoder.finish())
-            .map_err(ArchiveError::Finalize)?;
+    if !valid_component(session_id) {
+        return Err(ArchiveError::Empty);
     }
-    Ok(archive_data)
-}
-
-/// Pack `dir` into `archive`, returning how many files were packed.
-fn add_dir_to_tar<W: std::io::Write>(
-    archive: &mut tar::Builder<W>,
-    dir: &std::path::Path,
-    prefix: &str,
-    caps: &ArchiveCaps,
-) -> Result<usize, ArchiveError> {
-    use std::path::Component;
-
-    let mut total = 0u64;
-    let mut packed = 0usize;
-    let artifacts = crate::FeedbackDraftArtifactSet::for_session(dir);
-    for entry in walkdir::WalkDir::new(dir)
-        .follow_links(false)
-        .min_depth(1)
-        .into_iter()
-        // Prunes every draft artifact name, images dir included, before any metadata, open, or size step
-        .filter_entry(|entry| !crate::is_feedback_draft_artifact_name(entry.file_name()))
-        .filter_map(|e| e.ok())
-    {
-        if entry.path_is_symlink() || entry.file_type().is_dir() || !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(rel) = path.strip_prefix(dir) else {
-            continue;
-        };
-        if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
-            continue;
-        }
-        let room = caps.archive_bytes.saturating_sub(total);
-        let limit = caps.file_bytes.min(room);
-        if limit == 0 {
-            // The cap truncates the archive; what is already packed is still useful for debugging, so stop instead of failing the upload
+    let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+    let mut remaining = caps.archive_bytes;
+    let mut packed = false;
+    for (name, bytes) in files {
+        if remaining == 0 {
             break;
         }
-        // Skip-on-error: the session dir has live writers, so entries can disappear while packing.
-        let Ok(Some(mut file)) = artifacts.open_non_artifact(path) else {
-            continue;
-        };
-        let mut buf = Vec::new();
-        let n = std::io::copy(&mut std::io::Read::take(&mut file, limit + 1), &mut buf)?;
-        if n > limit {
+        if !name.split('/').all(valid_component) {
             continue;
         }
-        total = total.saturating_add(n);
-        let name = format!("{prefix}/{}", rel.to_string_lossy());
+        let size = bytes.len() as u64;
+        if size > caps.file_bytes.min(remaining) {
+            continue;
+        }
         let mut header = tar::Header::new_gnu();
-        header.set_size(n);
-        header.set_mode(0o644);
+        header.set_size(size);
+        header.set_mode(0o600);
         header.set_cksum();
-        archive.append_data(&mut header, name, buf.as_slice())?;
-        packed += 1;
+        archive.append_data(&mut header, format!("{session_id}/{name}"), bytes)?;
+        packed = true;
+        remaining -= size;
     }
-    Ok(packed)
+    if !packed {
+        return Err(ArchiveError::Empty);
+    }
+    archive
+        .into_inner()
+        .and_then(|encoder| encoder.finish())
+        .map_err(ArchiveError::Finalize)
+}
+
+fn valid_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\', ':', '\0'])
+        && !crate::is_feedback_draft_artifact_name(std::ffi::OsStr::new(name))
 }
 
 #[cfg(test)]

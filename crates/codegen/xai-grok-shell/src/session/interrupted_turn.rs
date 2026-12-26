@@ -1,18 +1,16 @@
 //! Records, at session load, a turn the previous process never finished so it does not look like a silent stop.
 
-use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
+use crate::session::SessionTranscriptReader;
 use crate::session::persistence::Summary;
+use crate::session::storage::{SessionUpdate, SessionUpdateEnvelope, UPDATES_FILE};
 
 /// `stop_reason` for a turn lost with its process; distinct from `error` and `cancelled` so trace consumers can tell them apart.
 pub const INTERRUPTED_STOP_REASON: &str = "interrupted";
 
 /// Transcript line and `turn_result.error` text.
 pub const INTERRUPTED_MESSAGE: &str = "Grok stopped before this turn finished (the agent process exited or was restarted). Committed tool results were kept.";
-
-/// Only the tail of `events.jsonl` is scanned; one turn's events fit here many times over.
-const EVENTS_TAIL_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterruptedTurn {
@@ -75,28 +73,26 @@ impl InterruptedTurn {
             end_prompt_mode: None,
         }
     }
-
-    /// Closes the open `turn_started` in `events.jsonl` so the next load does not report this turn again.
-    pub(crate) fn close_events_turn(&self, session_dir: &Path) {
-        xai_grok_session_events::EventWriter::open(session_dir).emit(
-            xai_grok_session_events::Event::TurnEnded {
-                outcome: xai_grok_session_events::TurnOutcomeLabel::Interrupted,
-                cancellation_category: None,
-                cancellation_context: None,
-            },
-        );
-    }
 }
 
-/// `Some` when the newest turn in `session_dir` started but never ended and `summary` still names it.
+/// The durable terminal written through the owner suppresses future recovery.
+/// A legacy event log is read only when the selected updates predate prompt ids.
 pub(crate) fn detect_interrupted_turn(
     session_dir: &Path,
     summary: &Summary,
 ) -> Option<InterruptedTurn> {
-    let prompt_id = summary.request_id.clone()?;
-    let trace_turn = summary.next_trace_turn.checked_sub(1)?;
-    let tail = read_events_tail(&session_dir.join("events.jsonl"))?;
-    let started_at = open_turn_started_at(&tail)?;
+    let reader = SessionTranscriptReader::open(session_dir).ok()?;
+    let current = reader.summary().ok()?;
+    if current.info.id != summary.info.id || current.request_id != summary.request_id {
+        return None;
+    }
+    let prompt_id = current.request_id?;
+    let trace_turn = current.next_trace_turn.checked_sub(1)?;
+    let started_at = unfinished_prompt(
+        reader.bytes(UPDATES_FILE).unwrap_or_default(),
+        reader.bytes("events.jsonl"),
+        &prompt_id,
+    )?;
     Some(InterruptedTurn {
         trace_turn,
         prompt_id,
@@ -104,23 +100,49 @@ pub(crate) fn detect_interrupted_turn(
     })
 }
 
-/// Last `EVENTS_TAIL_BYTES` of the file, cut to a line boundary.
-fn read_events_tail(path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(EVENTS_TAIL_BYTES);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = Vec::with_capacity((len - start) as usize);
-    file.read_to_end(&mut bytes).ok()?;
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if start > 0 {
-        // The first line is cut mid-way; drop it.
-        match text.find('\n') {
-            Some(idx) => text.drain(..=idx),
-            None => return None,
-        };
+fn unfinished_prompt(
+    updates: &[u8],
+    events: Option<&[u8]>,
+    prompt_id: &str,
+) -> Option<Option<String>> {
+    let mut started = None;
+    for line in std::str::from_utf8(updates).ok()?.lines().rev() {
+        if !line.contains("turn_completed") && !line.contains("promptId") {
+            continue;
+        }
+        match SessionUpdateEnvelope::from_str(line) {
+            Ok(SessionUpdate::Xai(notification)) => {
+                if let crate::extensions::notification::SessionUpdate::TurnCompleted {
+                    prompt_id: closed,
+                    ..
+                } = &notification.update
+                    && closed == prompt_id
+                {
+                    return None;
+                }
+            }
+            Ok(SessionUpdate::Acp(notification)) => {
+                let Some(meta) = notification.meta.as_ref() else {
+                    continue;
+                };
+                let Some(id) = meta.get("promptId").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                if id != prompt_id {
+                    continue;
+                }
+                let timestamp = meta
+                    .get("turnStartMs")
+                    .or_else(|| meta.get("agentTimestampMs"))
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|time| time.to_rfc3339());
+                started = Some(timestamp);
+            }
+            Err(_) => continue,
+        }
     }
-    Some(text)
+    started.or_else(|| open_turn_started_at(std::str::from_utf8(events?).ok()?))
 }
 
 /// `Some(ts)` when the last turn event in `tail` is a `turn_started`; `None` when it is a `turn_ended` or there is none.
@@ -144,4 +166,24 @@ fn open_turn_started_at(tail: &str) -> Option<Option<String>> {
         }
     }
     open
+}
+
+#[test]
+fn an_accepted_terminal_supersedes_an_unclosed_legacy_event() {
+    let start = br#"{"type":"turn_started","ts":"legacy"}"#;
+    let prompt = r#"{"method":"session/update","params":{"sessionId":"s","_meta":{"promptId":"p","turnStartMs":1000},"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"test"}}}}"#;
+    assert!(unfinished_prompt(prompt.as_bytes(), None, "p").is_some());
+    let turn = InterruptedTurn {
+        trace_turn: 1,
+        prompt_id: "p".to_owned(),
+        started_at: None,
+    };
+    let update = turn.turn_completed_update(&agent_client_protocol::SessionId::new("s"));
+    let envelope = SessionUpdateEnvelope::from_update(&update).unwrap();
+    let closed = format!("{prompt}\n{}", serde_json::to_string(&envelope).unwrap());
+    assert!(unfinished_prompt(closed.as_bytes(), Some(start), "p").is_none());
+    assert_eq!(
+        unfinished_prompt(&[], Some(start), "p"),
+        Some(Some("legacy".to_owned()))
+    );
 }

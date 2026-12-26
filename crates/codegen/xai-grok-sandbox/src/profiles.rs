@@ -220,6 +220,10 @@ impl ProfileName {
 
     #[cfg(all(feature = "enforce", unix))]
     fn read_write_grant_path(path: &Path, home: &Path) -> Option<PathBuf> {
+        if path == home.join("sessions-v2") {
+            xai_grok_config::session_io::ensure_dir(path).ok()?;
+            return Some(path.to_path_buf());
+        }
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 if !(path != home && path.starts_with(home)) {
@@ -230,13 +234,6 @@ impl ProfileName {
                     return None;
                 }
                 if real == home.join(path.file_name()?) {
-                    return Some(real);
-                }
-                let default_sessions =
-                    xai_dirs::home_dir().map(|user_home| user_home.join(".grok").join("sessions"));
-                if path.file_name() == Some(std::ffi::OsStr::new("sessions"))
-                    && default_sessions.as_ref() == Some(&real)
-                {
                     return Some(real);
                 }
                 None
@@ -278,7 +275,7 @@ impl ProfileName {
 
         // Read-write paths. nono/Landlock need the path to exist at apply time (it opens an O_PATH fd), but new files within a
         // granted directory can be created freely after the sandbox is applied. Symlink children of grok_home fail closed unless
-        // the canonical dir is this home's same-named child or default ~/.grok/sessions.
+        // the canonical directory is this home’s same-named child.
         let home = grok_home();
         for path in &profile.read_write {
             let Some(grant) = Self::read_write_grant_path(path, &home) else {
@@ -483,7 +480,7 @@ impl ProfileName {
                 .chain(std::iter::once(workspace.to_path_buf()))
                 // Read-only: AuthManager/config/hooks need the parent
                 // Landlock cannot carve children out of a write grant, so grok_home itself stays off read_write
-                // Only sessions/ is writable; events JSONL lives there
+                // Only sessions-v2/ is writable; events JSONL lives there
                 .chain(std::iter::once(grok_home()))
                 .collect();
 
@@ -695,7 +692,7 @@ mod tests {
         }
         let workspace = std::env::temp_dir();
         let home = grok_home();
-        let sessions = home.join("sessions");
+        let sessions = home.join("sessions-v2");
 
         let cases = [
             (
@@ -739,12 +736,12 @@ mod tests {
                 }
                 assert!(
                     p.starts_with(&sessions),
-                    "{label} read_write path under grok_home must be under sessions/: {p:?}"
+                    "{label} read_write path under grok_home must be under sessions-v2/: {p:?}"
                 );
             }
             assert!(
                 profile.read_write.iter().any(|p| p == &sessions),
-                "{label} read_write must include sessions/: {:?}",
+                "{label} read_write must include sessions-v2/: {:?}",
                 profile.read_write
             );
         }

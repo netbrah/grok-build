@@ -9,7 +9,6 @@ use tokio::sync::oneshot;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PauseBefore {
-    NativeFormLatch,
     ManualTitleRenamed,
     ResetTitleToAuto,
     Flush,
@@ -19,9 +18,10 @@ impl PauseBefore {
     fn matches(self, msg: &PersistenceMsg) -> bool {
         matches!(
             (self, msg),
-            (Self::NativeFormLatch, PersistenceMsg::NativeFormLatch(_))
-                | (Self::ManualTitleRenamed, PersistenceMsg::ManualTitleRenamed(_))
-                | (Self::ResetTitleToAuto, PersistenceMsg::ResetTitleToAuto)
+            (
+                Self::ManualTitleRenamed,
+                PersistenceMsg::ManualTitleRenamed(_)
+            ) | (Self::ResetTitleToAuto, PersistenceMsg::ResetTitleToAuto)
                 | (Self::Flush, PersistenceMsg::Flush)
         )
     }

@@ -40,13 +40,13 @@ mod mcp_server_config;
 pub mod mcp_servers;
 mod memory_v2;
 mod paths;
-pub mod session_io;
 mod remote_announcement;
 mod remote_fetch;
 mod remote_settings;
 mod resolved;
 mod route;
 pub mod sandbox_mode;
+pub mod session_io;
 pub mod shell;
 pub mod signed_policy;
 mod validation;
@@ -122,8 +122,9 @@ pub use memory_v2::{MemoryRouteRef, MemoryV2Rollout, MemoryV2Settings};
 pub use paths::{
     claude_managed_settings_path, claude_managed_settings_probe_path, create_dir_all_owner_only,
     decode_cwd_from_dirname, default_grok_home, encode_cwd_dirname, ensure_sessions_cwd_dir,
-    ensure_sessions_cwd_dir_in, grok_application, grok_application_in, grok_home, sessions_cwd_dir,
-    sessions_cwd_dir_in, set_dir_owner_only, system_config_dir, user_grok_home,
+    ensure_sessions_cwd_dir_in, grok_application, grok_application_in, grok_home,
+    legacy_sessions_cwd_dir_in, sessions_cwd_dir, sessions_cwd_dir_in, set_dir_owner_only,
+    system_config_dir, user_grok_home,
 };
 pub use remote_announcement::{AnnouncementCta, RemoteAnnouncement};
 pub use remote_fetch::{remote_fetch_enabled_from_layers, resolve_remote_fetch_enabled};

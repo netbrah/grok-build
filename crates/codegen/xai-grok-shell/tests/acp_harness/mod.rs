@@ -506,9 +506,31 @@ pub fn run_agent_test_with_models<F, Fut>(
     )));
 }
 
+/// Bind the mock catalog and its authentication route together for the offline ACP flows.
+#[allow(dead_code)]
+pub fn loopback_config(server: &xai_grok_test_support::MockInferenceServer) -> AgentConfig {
+    let home = std::path::PathBuf::from(std::env::var_os("GROK_HOME").expect("test home"));
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            r#"[endpoints]
+models_base_url = "{}"
+default_env_key = "XAI_API_KEY"
+[model.test-model]
+env_key = "XAI_API_KEY"
+[model.test-model.wire_capabilities]
+input_modalities = ["text", "image"]
+"#,
+            server.url()
+        ),
+    )
+    .expect("configure the loopback model");
+    load_headless_config()
+}
+
 #[cfg(all(unix, feature = "test-support"))]
 #[test]
-fn store_actor_v1_roundtrip() {
+fn store_actor_v2_roundtrip() {
     use xai_chat_state::compaction_utils::{extract_user_query, is_real_user_turn};
     use xai_grok_shell::sampling::ConversationItem;
     use xai_grok_shell::session::info::Info;
@@ -516,13 +538,13 @@ fn store_actor_v1_roundtrip() {
 
     const USER: &str = "user_message_chunk";
     const AGENT: &str = "agent_message_chunk";
-    const CHILD: &str = "GROK_TEST_STORE_ACTOR_V1_CHILD";
+    const CHILD: &str = "GROK_TEST_STORE_ACTOR_V2_CHILD";
 
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
-                "acp_harness::store_actor_v1_roundtrip",
+                "acp_harness::store_actor_v2_roundtrip",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -544,20 +566,8 @@ fn store_actor_v1_roundtrip() {
 
     run_agent_test(|cwd, server| async move {
         let home = std::path::PathBuf::from(std::env::var_os("GROK_HOME").expect("test home"));
-        std::fs::write(
-            home.join("config.toml"),
-            format!(
-                r#"[endpoints]
-models_base_url = "{}"
-default_env_key = "XAI_API_KEY"
-[model.test-model]
-env_key = "XAI_API_KEY"
-"#,
-                server.url()
-            ),
-        )
-        .expect("configure the loopback model");
-        let connect = |client| connect_and_auth_live(client, "store-test", load_headless_config());
+        let connect =
+            |client| connect_and_auth_live(client, "store-test", loopback_config(&server));
         let (first, second) = ("before disconnect", "after resume");
         server.set_agent_turns(["stored".to_owned(), "continued".to_owned()]);
 
@@ -595,7 +605,18 @@ env_key = "XAI_API_KEY"
         let saved = JsonlStorageAdapter::with_root(home.clone())
             .load_session(&info)
             .await
-            .expect("reopen the v1 session");
+            .expect("reopen the v2 session");
+        let dir = xai_grok_shell::session::persistence::session_dir(&info);
+        assert!(dir.starts_with(home.join("sessions-v2")));
+        let view = xai_grok_shell::session::SessionTranscriptReader::open(&dir)
+            .expect("read accepted transcript");
+        assert!(view.active_segment().is_some());
+        assert!(view.accepted_cut().is_some());
+        assert_eq!(view.summary().unwrap().info.id, id);
+        assert_eq!(view.chat_history().unwrap().len(), saved.chat_history.len());
+        assert_eq!(view.updates().unwrap().len(), saved.updates.len());
+        assert!(!dir.join("chat_history.jsonl").exists());
+        assert!(!dir.join("updates.jsonl").exists());
         let history = saved
             .chat_history
             .iter()
@@ -637,7 +658,7 @@ env_key = "XAI_API_KEY"
             })
             .collect::<Vec<_>>();
         assert_eq!(messages, history);
-        assert!(!home.join("sessions-v2").exists());
+        assert!(!home.join("sessions").exists());
     });
 }
 

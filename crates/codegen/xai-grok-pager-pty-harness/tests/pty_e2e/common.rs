@@ -966,25 +966,17 @@ pub(crate) fn enter_session(harness: &mut PtyHarness, content: &ContentControlle
         .expect("session response rendered");
 }
 
-/// Locate `<grok_home>/sessions/<encoded cwd>/<session id>/`, where the shell keeps the session's `plan.md`.
-/// Polls: the first turn creates it asynchronously.
+/// Wait for the first published session before writing test sidecars.
 pub(crate) fn session_dir(content: &ContentController, harness: &mut PtyHarness) -> PathBuf {
-    let sessions = content.home().join(".grok").join("sessions");
+    let home = content.sandbox().grok_home();
     for _ in 0..100 {
-        if let Ok(outer) = std::fs::read_dir(&sessions) {
-            for cwd_dir in outer.flatten() {
-                if let Ok(inner) = std::fs::read_dir(cwd_dir.path()) {
-                    for entry in inner.flatten() {
-                        if entry.path().is_dir() {
-                            return entry.path();
-                        }
-                    }
-                }
-            }
+        if let Some((dir, _)) = xai_grok_pager_pty_harness::leader::published_sessions(home).next()
+        {
+            return dir;
         }
         harness.update(Duration::from_millis(100));
     }
-    panic!("no session dir under {}", sessions.display());
+    panic!("no published session under {}", home.display());
 }
 
 /// The session's saved feedback drafts (`feedback_drafts.json` → `drafts`); empty only while the file does not exist yet.

@@ -457,10 +457,6 @@ fn user_echo_mode(prompt_id: &str, input_origin: &InputOrigin) -> UserEchoMode {
         UserEchoMode::Broadcast
     }
 }
-type NativeRequestPreparer<'a> = &'a mut dyn FnMut(
-    &mut ConversationRequest,
-    &xai_chat_state::RequestTransportBinding,
-) -> Result<(), acp::Error>;
 
 impl SessionActor {
     /// Exactly once per turn: the cancel path and the turn's own post-loop both announce.
@@ -2399,8 +2395,6 @@ impl SessionActor {
                 return true;
             };
             delta
-        } else if self.native_checkpoint_covers_history().await {
-            wrap_in_reminder_tag(&context.content, self.reminder_wrapper_tag())
         } else {
             ConversationItem::system(&context.content)
         };
@@ -2581,8 +2575,7 @@ impl SessionActor {
         crate::session::helpers::memory_context::format_memory_reminder(&inject_results)
     }
 
-    /// `Some(None)` delivers an appended item; `Some(Some(text))` uses the System head.
-    async fn memory_for_build(&self, awaiting_continuation: bool) -> Option<Option<String>> {
+    async fn memory_for_build(&self) -> Option<String> {
         if self
             .memory
             .context_injected
@@ -2590,46 +2583,18 @@ impl SessionActor {
         {
             return None;
         }
-        if !self.memory.is_enabled() {
-            return self.first_turn_memory_reminder().await.map(Some);
-        }
-        let covered = self.native_checkpoint_covers_history().await;
-        if covered && awaiting_continuation {
-            return None;
-        }
-        if (covered || self.current_row_native_history().await
-            == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected)
+        if self.memory.is_enabled()
             && crate::session::helpers::memory_context::conversation_has_memory_reminder_item(
                 &self.chat_state_handle.get_conversation().await,
                 self.reminder_wrapper_tag(),
             )
         {
-            self.memory.context_injected.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.memory
+                .context_injected
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             return None;
         }
-        if !covered {
-            return self.first_turn_memory_reminder().await.map(Some);
-        }
-        let text = self.first_turn_memory_reminder().await?;
-        self.push_system_reminder_with_tag(&text, self.reminder_wrapper_tag());
-        Some(None)
-    }
-
-    pub(super) async fn native_checkpoint_covers_history(&self) -> bool {
-        if self.current_row_native_history().await
-            != xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
-        {
-            return false;
-        }
-        self.chat_state_handle
-            .read_native_history()
-            .await
-            .as_ref()
-            .is_ok_and(|read| {
-                read.checkpoint
-                    .as_ref()
-                    .is_some_and(|checkpoint| checkpoint.record.history_boundary.items > 0)
-            })
+        self.first_turn_memory_reminder().await
     }
 
     /// Inspect `tool_calls` for a `StructuredOutput` call and decide the turn's next step, pushing the call's `tool_result` as a side effect.
@@ -2885,7 +2850,7 @@ impl SessionActor {
     ) -> Result<TurnOutcome, acp::Error> {
         let pin = self.pin_turn().await?;
         // Keep compaction and streaming state out of the outer recovery future.
-        let result = Box::pin(self.process_conversation_turn_inner_with_native_preparer(
+        let result = Box::pin(self.process_pinned_conversation_turn(
             &pin.context,
             req_id,
             trace_gcs_config,
@@ -2893,40 +2858,8 @@ impl SessionActor {
             json_schema,
             salvage,
             turn_sampling,
-            None,
         )).await;
         pin.finish().await;
-        result
-    }
-
-    #[cfg(test)]
-    pub(super) async fn process_conversation_turn_for_native_history_test(
-        self: &Arc<Self>,
-        req_id: &str,
-        trace_gcs_config: Option<crate::session::repo_changes::TraceExportConfig>,
-        artifact_tracker: Option<&crate::upload::manifest::ArtifactTracker>,
-        json_schema: Option<serde_json::Value>,
-        salvage: &mut super::length_salvage::LengthSalvage,
-        turn_sampling: &mut TurnSampling,
-        prepare: &mut dyn FnMut(
-            &mut ConversationRequest,
-            &xai_chat_state::RequestTransportBinding,
-        ) -> Result<(), acp::Error>,
-    ) -> Result<TurnOutcome, acp::Error> {
-        let pin = self.pin_turn().await?;
-        let result = Box::pin(self
-            .process_conversation_turn_inner_with_native_preparer(
-                &pin.context,
-                req_id,
-                trace_gcs_config,
-                artifact_tracker,
-                json_schema,
-                salvage,
-                turn_sampling,
-                Some(prepare),
-            )).await;
-        pin.finish().await;
-        self.turn_phases.emit_pending_latency();
         result
     }
 
@@ -2951,7 +2884,7 @@ impl SessionActor {
         Some((request, binding))
     }
 
-    async fn process_conversation_turn_inner_with_native_preparer(
+    async fn process_pinned_conversation_turn(
         self: &Arc<Self>,
         turn: &super::turn_task::TurnContext,
         req_id: &str,
@@ -2960,7 +2893,6 @@ impl SessionActor {
         json_schema: Option<serde_json::Value>,
         salvage: &mut super::length_salvage::LengthSalvage,
         turn_sampling: &mut TurnSampling,
-        mut prepare: Option<NativeRequestPreparer<'_>>,
     ) -> Result<TurnOutcome, acp::Error> {
         *self.current_turn_span_id.lock() = tracing::Span::current().id();
         struct ClearTurnSpanId<'a>(&'a parking_lot::Mutex<Option<tracing::Id>>);
@@ -2970,7 +2902,6 @@ impl SessionActor {
             }
         }
         let _clear_turn_span_id = ClearTurnSpanId(&self.current_turn_span_id);
-        let mut native_owner_guard: Option<xai_chat_state::NativeHistoryOwnerGuard> = None;
         let conv_turn_start = std::time::Instant::now();
         let conv_turn_clock = DualClock::now();
         let turn_phases = self.turn_phases.clone();
@@ -3053,12 +2984,6 @@ impl SessionActor {
         let mut turn_tools_called: Vec<String> = Vec::new();
         let mut tool_turn_count: usize = 1;
         let mut loop_index: u32 = 0;
-        let mut stale_history_race_retries: u32 = 0;
-        let mut stale_history_durable_retries: u32 = 0;
-        let mut stored_native_requirement: Option<
-            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
-        > = None;
-        let mut prompt_start_item_len: Option<usize> = None;
         let mut identical_tool_calls = IdenticalToolCallRun::default();
         let mut todo_gate_fires: u32 = 0;
         let mut discovery_searches_without_progress: u32 = 0;
@@ -3211,7 +3136,7 @@ impl SessionActor {
                 }
                 None
             } else {
-                self.memory_for_build(salvage.awaiting_continuation()).await
+                self.memory_for_build().await
             };
             if memory_reminder.is_some() {
                 self.memory
@@ -3222,7 +3147,6 @@ impl SessionActor {
                     "MEMORY_INJECT: first-turn memory context injected"
                 );
             }
-            let memory_reminder = memory_reminder.flatten();
             if !native_inputs_held && !salvage.awaiting_continuation() {
                 self.maybe_inject_mcp_reminder().await;
             }
@@ -3248,13 +3172,6 @@ impl SessionActor {
             }
             if self.tool_context.task_output_token_budget.is_none() && !turn_parked.is_parked() {
                 self.refresh_token_if_expired().await;
-            }
-            // kp-bud D1: reconcile a landed
-            // projection that is still pending before the pre-sampling compaction and the top
-            // budget gate, so they see the history registration would adopt and the turn is not
-            // refused later by the refuse-only gate when one compaction would fit.
-            if fresh_attempt {
-                self.reconcile_pending_projection_before_compaction().await;
             }
             let mut compaction_ran = false;
             if fresh_attempt
@@ -3354,26 +3271,6 @@ impl SessionActor {
                 },
                 BridgeDeclarationProjection::candidates,
             );
-            #[cfg(test)]
-            let effective_tools = match super::switch_projection::PRIMARY_CANDIDATES_OVERRIDE
-                .with(|slot| slot.borrow().clone())
-            {
-                Some(specs) => effective_tools.map_specs(|_| specs.clone()),
-                None => effective_tools,
-            };
-            #[cfg(test)]
-            let n3_candidates: Vec<String> = effective_tools
-                .specs()
-                .iter()
-                .map(|spec| spec.name.clone())
-                .collect();
-            // waj2-U8: one capture per fresh bound request, from the single
-            // production selector, attached AFTER the transforms so a fork
-            // replacement or appended structured output can never drop it.
-            // A StaleHistory retry reuses this value. It does not call the selector again.
-            // The Messages bridge strip is above the selector, so the stored mode
-            // and the request admission share the post-strip surface
-            // (apex-harness ruling 1, amended by ruling 4).
             let backend = sampling_config.as_ref().map_or(
                 xai_grok_sampling_types::ApiBackend::ChatCompletions,
                 |cfg| cfg.api_backend.clone(),
@@ -3391,90 +3288,6 @@ impl SessionActor {
             } else {
                 effective_tools.without_names(strip_names)
             };
-            let native_requirement = if let Some(stored) = stored_native_requirement {
-                stored
-            } else {
-                // Demote is a production selector input (ruling 4). A
-                // HISTORY_S3 force stays as forced, including Selected over an
-                // unadmitted request. The shared vote is the one every
-                // re-deriving site uses (n9).
-                // `effective_tools` was already stripped above so the bound build sees the
-                // post-strip surface; `vote_native_history` runs the same strip again so
-                // every caller shares one helper. The second pass is an idempotent no-op.
-                let vote = super::switch_projection::vote_native_history(
-                    &backend,
-                    supports_search_tool,
-                    effective_tools.specs(),
-                    |spec| spec.name.as_str(),
-                );
-                let requirement = self.settle_native_mode(vote).await;
-                stored_native_requirement = Some(requirement);
-                requirement
-            };
-            #[cfg(test)]
-            let native_requirement = if super::switch_projection::FORCE_STORED_SELECTED_FOR_UNADMITTED_CHECK
-                .try_with(|_| ())
-                .is_ok()
-            {
-                stored_native_requirement = Some(
-                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
-                );
-                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
-            } else {
-                native_requirement
-            };
-            let native_entry = match native_requirement {
-                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive => {
-                    // Explicit Inactive needs no owner wait; the caller keeps this
-                    // value and never infers the mode from the returned preparation.
-                    xai_chat_state::NativeHistoryEntry::send_only(native_requirement)
-                }
-                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected => {
-                    if native_owner_guard.is_none() {
-                        #[cfg(test)]
-                        let supplied = super::switch_projection::HISTORY_S3_TEST_DOMAIN.try_with(Clone::clone).ok();
-                        #[cfg(not(test))]
-                        let supplied: Option<xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain> = None;
-                        let target = match supplied {
-                            Some(target) => target,
-                            None => {
-                                let config = &turn.snapshot.binding.config;
-                                super::switch_projection::production_native_replay_domain(config).ok_or_else(|| crate::sampling::error::local_error("native_history_binding_unknown", "Selected history requires independently supplied nonsecret target facts"))?
-                            }
-                        };
-                        native_owner_guard = Some(self.chat_state_handle.register_native_history_owner(
-                            self.session_id_string(), req_id.to_owned(), target,
-                            xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner::OwningPrimary,
-                            self.session_turn_active.clone(),
-                        ).await.map_err(|reason| crate::sampling::error::local_error("native_history_owner_refused", format!("native owner refused: {reason:?}")))?);
-                    }
-                    xai_chat_state::NativeHistoryEntry::captured(native_requirement,
-                        xai_chat_state::NativeHistoryEntryIntent::OwningPrimary(native_owner_guard.as_ref().ok_or_else(|| crate::sampling::error::local_error("native_history_owner_missing", "native owner guard is missing"))?.token()))
-                }
-            };
-            let effective_tools = effective_tools
-                .with_history_entry(native_entry.clone())
-                .map_err(|_| {
-                    crate::sampling::error::local_error(
-                        "native_history_capture_conflict",
-                        "tool candidates already carried a history entry",
-                    )
-                })?;
-            #[cfg(test)]
-            if super::switch_projection::CLEAR_SST_BEFORE_BOUND_BUILD
-                .try_with(|_| ())
-                .is_ok()
-            {
-                // Same model and backend; only the catalog search flag flips.
-                // The stored mode already read the pre-flip snapshot.
-                if let Some(mut cfg) = self.chat_state_handle.get_sampling_config().await {
-                    cfg.supports_search_tool = false;
-                    self.chat_state_handle.update_sampling_config(cfg);
-                    let _ = self.chat_state_handle.get_sampling_config().await;
-                }
-            }
-            // kp-bud (c): registration can reconcile a pending projection and grow memory; check
-            // the budget again on the history this request is built from (refuse-only).
             self.budget_gate_before_sample(false).await?;
             let build_req_start = std::time::Instant::now();
             let build_request_span =
@@ -3483,7 +3296,8 @@ impl SessionActor {
                     build_request_ms = tracing::field::Empty,
                     item_count = tracing::field::Empty,
                 ));
-            let (request, mut binding, mut attempt_head) = self.chat_state_handle
+            let (request, binding, attempt_head) = self
+                .chat_state_handle
                 .build_pinned_conversation(
                     &turn.snapshot,
                     retry_head.take(),
@@ -3504,45 +3318,12 @@ impl SessionActor {
                 .await
                 .ok_or_else(|| {
                     crate::sampling::error::local_error(
-                        "native_history_build_refused",
-                        "bound build refused (mailbox closed or missing history entry)",
+                        "request_build_refused",
+                        "the turn was cancelled or its history changed before sampling",
                     )
                 })?;
-            // The caller-owned explicit-Inactive/no-plan adapter: absence of a
-            // preparation is never a mode decision, and only a Selected caller
-            // with nothing prepared is a genuine inconsistency.
-            super::switch_projection::native_history_inactive_adapter(
-                &native_entry,
-                request.native_bound_preparation.as_ref(),
-            )
-            .map_err(|_| {
-                crate::sampling::error::local_error(
-                    "native_history_preparation_missing",
-                    "Selected bound build returned no preparation",
-                )
-            })?;
-            #[cfg(test)]
-            super::switch_projection::BOUND_BUILD_COUNT.with(|count| count.set(count.get() + 1));
             #[cfg(test)]
             self.observe_outer_bound_build(&request, &binding).await;
-            // Selected implies the bound request is admitted. A miss is a defect:
-            // one typed refusal, and the race/durable arms do not match it
-            // (apex-harness ruling 1 step 3).
-            if !super::switch_projection::history_s3_forced()
-                && native_requirement
-                    == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
-                && !request
-                    .search_admission
-                    .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted)
-            {
-                super::switch_projection::log_native_history_defect(
-                    "native history defect: Selected turn is not admitted",
-                );
-                return Err(crate::sampling::error::local_error(
-                    "native_history_selected_unadmitted",
-                    "native history defect: Selected turn is not admitted",
-                ));
-            }
             let recovery_policy = NativeMcpRecoveryPolicy::for_bound_request(
                 &binding.config.api_backend,
                 request.search_admission,
@@ -3582,30 +3363,12 @@ impl SessionActor {
             request.hosted_tools.clone_from(&turn.hosted_tools);
             let selected_functions = request.tools.len();
             if let Some(projection) = &bridge_projection {
-                self.project_bound_bridge_declarations_stored(
-                    &mut request,
-                    &binding,
-                    projection,
-                    native_requirement,
-                )
-                .map_err(crate::sampling::error::map_sampling_err_to_acp)?;
+                self.project_bound_bridge_declarations(&mut request, &binding, projection)
+                    .map_err(crate::sampling::error::map_sampling_err_to_acp)?;
             }
-            #[cfg(test)]
-            super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| {
-                log.borrow_mut()
-                    .push(super::switch_projection::PrimaryNativeSelection {
-                        requirement: native_requirement,
-                        candidates: n3_candidates.clone(),
-                        request_tools: request.tools.iter().map(|tool| tool.name.clone()).collect(),
-                    })
-            });
-            self.persist_tool_definitions_artifact(&request.tools).await;
-            #[cfg(test)]
-            super::native_messages_replay_tests::k2_u5_observe_bound(&request, &binding);
-            if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive {
-                project_interrupted_search(&mut request.items, turn.snapshot.head.item_count);
-                self.publish_bound_projection(&request, &binding, selected_functions).await;
-            }
+            project_interrupted_search(&mut request.items, turn.snapshot.head.item_count);
+            self.publish_bound_projection(&request, &binding, selected_functions)
+                .await;
             // ANTHROPIC-WIRE-2 (cut 4): once the escalation fired, every
             // continuation sample carries the bumped cap — max(64K, the
             // alias-aware R5 table row). Applied BEFORE the workflow
@@ -3630,103 +3393,9 @@ impl SessionActor {
             if salvage.enabled() {
                 request.length_policy = xai_grok_sampling_types::LengthPolicy::CompletePartial;
             }
-            if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected {
-                #[cfg(test)]
-                if let Ok(Some(action)) = super::switch_projection::NATIVE_HISTORY_BEFORE_FINALIZE
-                    .try_with(|slot| slot.borrow_mut().pop_front())
-                {
-                    use super::switch_projection::NativeHistoryBeforeFinalize;
-                    match action {
-                        NativeHistoryBeforeFinalize::AppendUser(text) => {
-                            self.chat_state_handle
-                                .push_user_message_and_ack(ConversationItem::user(text))
-                                .await;
-                        }
-                        NativeHistoryBeforeFinalize::DivergeCheckpoint => {
-                            let _ = self
-                                .chat_state_handle
-                                .diverge_native_checkpoint_from_disk()
-                                .await;
-                        }
-                        NativeHistoryBeforeFinalize::LandTimedOutWrite => {
-                            self.chat_state_handle
-                                .land_timed_out_native_write()
-                                .await
-                                .expect(
-                                    "timed-out native write lands while the authority digest stays set",
-                                );
-                        }
-                        NativeHistoryBeforeFinalize::RewriteRequestItems => {
-                            request
-                                .items
-                                .push(ConversationItem::user("skew rewrite after seal"));
-                        }
-                        NativeHistoryBeforeFinalize::AppendClientDiscovery => {
-                            let item = ConversationItem::Discovery {
-                                item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(
-                                    serde_json::json!({
-                                        "type": "tool_search_call",
-                                        "id": "tsc_b2_race",
-                                        "call_id": "call_b2_race",
-                                        "execution": "client",
-                                        "status": "completed",
-                                        "arguments": {"query": "b2-race"}
-                                    }),
-                                )
-                                .expect("b2 race client discovery"),
-                            };
-                            self.chat_state_handle
-                                .push_user_message_and_ack(item)
-                                .await;
-                        }
-                    }
-                }
-                match self.finalize_native_history_primary(request, &mut binding).await {
-                    Ok((finalized, committed_head)) => {
-                        // The authenticated projection itself advances the
-                        // branch. A later append still invalidates this send.
-                        request = finalized;
-                        attempt_head = committed_head;
-                    }
-                    Err(error)
-                        if crate::sampling::error::error_code_from_data(&error)
-                            == Some("native_history_stale_race")
-                            && stale_history_race_retries < 2 =>
-                    {
-                        // Another writer appended, or the history boundary moved.
-                        // Rebuild from the actor's current history. Race retries
-                        // do not spend the durable reload budget.
-                        stale_history_race_retries += 1;
-                        continue;
-                    }
-                    Err(error)
-                        if crate::sampling::error::error_code_from_data(&error)
-                            == Some("native_history_stale_durable")
-                            && stale_history_durable_retries < 2 =>
-                    {
-                        let reloaded = self
-                            .chat_state_handle
-                            .reload_native_history_from_disk()
-                            .await
-                            .unwrap_or(false);
-                        if !reloaded {
-                            return Err(error);
-                        }
-                        stale_history_durable_retries += 1;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
-                stale_history_race_retries = 0;
-                stale_history_durable_retries = 0;
-                self.publish_bound_projection(&request, &binding, selected_functions).await;
-            }
-            // The same guard covers every send. Read pending authority only
-            // when this request actually carries a hosted search.
             let live_pending = if request.items.iter().any(|row| {
-                row.discovery().is_some_and(|item| {
-                    item.kind() == xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::ServerToolUse
-                })
+                row.discovery()
+                    .is_some_and(|item| item.is_messages_search_call())
             }) {
                 self.live_pending_server_search_ids().await
             } else {
@@ -3765,81 +3434,6 @@ impl SessionActor {
                     "transient_retry_attempts": transient_retry_attempts,
                 })),
             );
-            let is_first_prompt_request = prompt_start_item_len.is_none();
-            if is_first_prompt_request {
-                prompt_start_item_len = Some(request.items.len());
-            }
-            // Ruling 8 & 14 (kp-u4): on an Inactive request, apply any active
-            // positional thinking cut — and at prompt start when transitioning
-            // from unlatched raw Discovery to D2, compute the cut at the first
-            // server-kind Discovery item so post-search thinking is never sent
-            // split. Open-turn thinking on continuations (`!is_first_prompt_request`)
-            // is exempted via `thinking_cut_before_item`.
-            let inactive_effective_cut = if native_requirement
-                == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive
-            {
-                let latch = *self.native_form_latch.lock();
-                let flip_cut = if is_first_prompt_request && !latch.d2_sent_since_cut {
-                    request.items.iter().position(|item| {
-                        matches!(
-                            item,
-                            ConversationItem::Discovery { item }
-                                if matches!(
-                                    item.kind(),
-                                    xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::ServerToolUse
-                                        | xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::ToolSearchToolResult
-                                )
-                        )
-                    })
-                } else {
-                    None
-                };
-                let effective_cut = match (latch.thinking_cut_after_item, flip_cut) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
-                request.thinking_cut_after_item = effective_cut;
-                if !is_first_prompt_request {
-                    request.thinking_cut_before_item = prompt_start_item_len;
-                }
-                effective_cut
-            } else {
-                None
-            };
-            if let Some(prepare) = prepare.as_mut() {
-                prepare(&mut request, &binding)?;
-            }
-            // Ruling 8 (kp-u4): once an Inactive primary request carrying any
-            // Discovery item is committed to send, latch `d2_sent_since_cut`
-            // and persist the cut index durably.
-            if native_requirement
-                == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive
-                && request
-                    .items
-                    .iter()
-                    .any(|item| matches!(item, ConversationItem::Discovery { .. }))
-            {
-                let mut changed = false;
-                {
-                    let mut latch = self.native_form_latch.lock();
-                    if !latch.d2_sent_since_cut {
-                        latch.d2_sent_since_cut = true;
-                        changed = true;
-                    }
-                    if let Some(cut) = inactive_effective_cut {
-                        let next_cut = latch
-                            .thinking_cut_after_item
-                            .map_or(cut, |prev| prev.min(cut));
-                        if latch.thinking_cut_after_item != Some(next_cut) {
-                            latch.thinking_cut_after_item = Some(next_cut);
-                            changed = true;
-                        }
-                    }
-                }
-                if changed {
-                    self.persist_native_form_latch();
-                }
-            }
             // search-mode-resume (harness-lead ruling 2026-12-14): record the tool-search
             // route this primary request is sent with, so a resume can tell which mode
             // the stored history was produced under.
@@ -3854,8 +3448,8 @@ impl SessionActor {
             let requested_model =
                 crate::session::telemetry::requested_model_snapshot(request.model.as_deref());
             let model_timer = std::time::Instant::now();
-            let primary_outcome = self
-                .run_primary_turn_via_sampler(
+            let model_sampler_outcome = self
+                .run_turn_via_sampler(
                     request.clone(),
                     binding,
                     &mut rate_limit_waits,
@@ -3869,10 +3463,6 @@ impl SessionActor {
                     turn_parked,
                 )
                 .await;
-            let (model_sampler_outcome, primary_receipt) = match primary_outcome {
-                Ok((outcome, receipt)) => (Ok(outcome), receipt),
-                Err(error) => (Err(error), None),
-            };
             let (mut response, latency) = match model_sampler_outcome {
                 Ok(SamplerTurnOutcome::Response(r, latency)) => {
                     salvage.response_arrived();
@@ -4244,11 +3834,6 @@ impl SessionActor {
                 metrics_drop_guard.record_model_response(0);
                 self.turn_phases.commit_first_token();
                 self.turn_phases.commit_first_meaningful();
-                self.resolve_primary_native(
-                    primary_receipt,
-                    xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
-                )
-                .await;
                 let notice = if turn_refused {
                     let mut n = "The model provider refused to generate a response \
                                  for this turn (content filter)."
@@ -4320,10 +3905,6 @@ impl SessionActor {
                         && tool.deferred_name() == name)
                         && !visible.contains(&name)
                     {
-                        self.resolve_primary_native(
-                            primary_receipt,
-                            xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
-                        ).await;
                         return Err(crate::sampling::error::local_error(
                             "unloaded_tool", "A deferred tool was called before it was loaded.",
                         ));
@@ -4378,11 +3959,6 @@ impl SessionActor {
                     },
                 ))
                 .await;
-                self.resolve_primary_native(
-                    primary_receipt,
-                    xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
-                )
-                .await;
                 self.hold_or_push_user_item(
                     super::reminders::wrap_in_reminder_tag(&reminder, "system-reminder"),
                     super::interjection::HeldSource::MediaResample,
@@ -4411,11 +3987,6 @@ impl SessionActor {
                     && !tool_calls.is_empty(),
             ) {
                 LengthSalvageAction::Exhausted => {
-                    self.resolve_primary_native(
-                        primary_receipt,
-                        xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
-                    )
-                    .await;
                     tracing::error!(
                         session_id = %self.session_info.id,
                         max = MAX_OUTPUT_TOKEN_LIMIT_RETRIES,
@@ -4472,11 +4043,6 @@ impl SessionActor {
             self.record_attempt_response(
                 response.items, usage_reported, turn.epoch, attempt_head,
             ).await?;
-            self.resolve_primary_native(
-                primary_receipt,
-                xai_chat_state::persistence::native::NativePrimaryDecision::Committed,
-            )
-            .await;
             record_response_span.close();
             if inject_length_reminder {
                 // Flush after tool results so the reminder cannot split their pairing run.
@@ -4861,11 +4427,6 @@ impl SessionActor {
                 )
                 .await
             };
-            if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
-                && let Err(error) = execute_tool_calls_result
-            {
-                return Err(error);
-            }
             match execute_tool_calls_result {
                 Ok(ToolLoop::PermissionReject { tool_name, reason }) => {
                     return Ok(TurnOutcome::Cancelled {
@@ -5620,144 +5181,15 @@ impl SessionActor {
 }
 
 impl SessionActor {
-    /// Ids of server searches whose result is still pending from the
-    /// in-flight stream. A group qualifies when it is a Messages server group
-    /// in the LivePending state (in the record and in the lifecycle map) and
-    /// its producing exchange is still LiveBound. `validated_join` is the
-    /// group's server_tool_use id (persistence.rs, group build). A read
-    /// failure yields no ids, so the guard stays strict.
+    /// Exempt only unanswered calls on the accepted branch from the send guard.
     async fn live_pending_server_search_ids(&self) -> Vec<String> {
-        let Ok(read) = self.chat_state_handle.read_native_history().await else {
-            return Vec::new();
-        };
-        let Some(checkpoint) = read.checkpoint else {
-            return Vec::new();
-        };
-        checkpoint
-            .ledger
-            .groups
-            .iter()
-            .filter(|group| {
-                group.family == "Messages"
-                    && group.execution == "server"
-                    && group.state == "LivePending"
-                    && checkpoint.ledger.lifecycle.groups.get(&group.key) == Some(&group.state)
-                    && checkpoint.source.producing_bindings.iter().any(|origin| {
-                        origin.origin_ref == group.origin_ref
-                            && checkpoint
-                                .ledger
-                                .lifecycle
-                                .exchanges
-                                .get(&origin.request)
-                                .map(String::as_str)
-                                == Some("LiveBound")
-                    })
-            })
-            .filter_map(|group| group.validated_join.clone())
-            .collect()
-    }
-
-    pub(super) async fn finalize_native_history_primary(
-        &self,
-        mut request: ConversationRequest,
-        binding: &mut xai_chat_state::RequestTransportBinding,
-    ) -> Result<(ConversationRequest, xai_chat_state::TurnHead), acp::Error> {
-        use xai_grok_sampling_types::conversation::native_search_history::*;
-        use xai_grok_sampling_types::conversation::projection::{TargetRoute, model_boundary_class};
-        let preparation = request.native_bound_preparation.clone().ok_or_else(|| {
-            crate::sampling::error::local_error(
-                "native_history_preparation_missing",
-                "Selected primary has no issued preparation",
-            )
-        })?;
-        let admission = request.search_admission.ok_or_else(|| {
-            crate::sampling::error::local_error(
-                "native_history_admission_missing",
-                "Selected primary has no original admission",
-            )
-        })?;
-        let route = TargetRoute::new(
-            binding.config.api_backend.clone(),
-            model_boundary_class(&binding.config.model),
-            admission,
-        );
-        let completion = self
-            .chat_state_handle
-            .commit_native_history_projection(preparation, request.clone(), route)
+        self.chat_state_handle
+            .live_pending_discovery_items(usize::MAX)
             .await
-            .map_err(|reason| {
-                let code = match reason {
-                    NativeUnavailable::StaleHistoryRace => "native_history_stale_race",
-                    NativeUnavailable::StaleHistoryDurable => "native_history_stale_durable",
-                    _ => "native_history_compound_refused",
-                };
-                crate::sampling::error::local_error(
-                    code,
-                    format!("native compound projection refused: {reason:?}"),
-                )
-            })?;
-        request.items = completion.send_after;
-        let client = self
-            .prepare_chat_completion_from_binding(binding, false)
-            .await?;
-        let (mut normalized, encoded) = client
-            .finalize_conversation_messages(&request)
-            .map_err(crate::sampling::error::map_sampling_err_to_acp)?;
-        let carrier = NativeFinalCarrier::capture(encoded.as_bytes().into()).map_err(|reason| {
-            crate::sampling::error::local_error(
-                "native_history_carrier_refused",
-                format!("native carrier refused: {reason:?}"),
-            )
-        })?;
-        let post: std::sync::Arc<[u8]> = serde_json::to_vec(&normalized.items)
-            .map_err(|_| {
-                crate::sampling::error::local_error(
-                    "native_history_post_refused",
-                    "native send history could not be encoded",
-                )
-            })?
-            .into();
-        let accounting = completion.core.accounting.clone();
-        let reporting_certificate = completion.certificate.clone();
-        let plan = NativeHistoryPlan::checked_bound(
-            completion.preparation,
-            completion.certificate,
-            NativeHistoryPlanInput {
-                record: completion.send_record,
-                input_history_bytes: completion.send_before,
-                ledger_bytes: completion.send_ledger_bytes,
-                lowering_request: &normalized,
-                post_history_bytes: post,
-                carrier,
-                identities: Vec::new(),
-                qualification: completion.core.accounting.qualification.clone(),
-                core: completion.core,
-            },
-        )
-        .map_err(|reason| {
-            crate::sampling::error::local_error(
-                "native_history_plan_refused",
-                format!("native plan refused: {reason:?}"),
-            )
-        })?;
-        self.publish_native_history_accounting(
-            &accounting,
-            &reporting_certificate,
-            "owning_primary",
-        )
-        .map_err(|reason| {
-            crate::sampling::error::local_error(
-                "native_history_reporting_refused",
-                format!("native accounting report refused: {reason:?}"),
-            )
-        })?;
-        normalized.native_history = Some(
-            xai_grok_sampling_types::request_validation::NativeHistoryRequest::new(
-                plan.context().clone(),
-                Some(plan),
-            ),
-        );
-        normalized.encoded = Some(encoded);
-        Ok((normalized, completion.head))
+            .iter()
+            .filter_map(ConversationItem::discovery)
+            .filter(|item| item.is_messages_search_call())
+            .filter_map(|item| item.call_id().map(str::to_owned))
+            .collect()
     }
 }

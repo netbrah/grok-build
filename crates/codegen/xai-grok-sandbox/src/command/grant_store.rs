@@ -1,4 +1,4 @@
-//! The expiring allow-list on disk: `<grok_home>/sessions/<enc(root)>/sandbox_grants.toml` for
+//! The expiring allow-list on disk: `<grok_home>/sessions-v2/<enc(root)>/sandbox_grants.toml` for
 //! workspace rows, `<grok_home>/sandbox_grants.toml` for global rows, memory for session rows
 //! keyed by the hub session that gave them (call rows never reach the store).
 //!
@@ -661,25 +661,27 @@ fn read_rows_text(path: &Path, grok_home: &Path) -> std::io::Result<String> {
 /// The sessions tree cannot be listed, or a grants file is there but cannot be read or is not
 /// TOML: what it granted is unknown.
 pub fn recorded_write_roots(grok_home: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let sessions = grok_home.join("sessions");
-    let mut roots = vec![canonical_path(&sessions)];
+    let mut roots = Vec::new();
     let mut files = vec![grok_home.join(GLOBAL_GRANTS_FILENAME)];
-    match std::fs::read_dir(&sessions) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
-                    continue;
+    for sessions in [grok_home.join("sessions-v2"), grok_home.join("sessions")] {
+        roots.push(canonical_path(&sessions));
+        match std::fs::read_dir(&sessions) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_dir() {
+                        continue;
+                    }
+                    let dir = entry.path();
+                    if let Some(cwd) = xai_grok_config::decode_cwd_from_dirname(&dir) {
+                        roots.push(canonical_path(Path::new(&cwd)));
+                    }
+                    files.push(dir.join(GLOBAL_GRANTS_FILENAME));
                 }
-                let dir = entry.path();
-                if let Some(cwd) = xai_grok_config::decode_cwd_from_dirname(&dir) {
-                    roots.push(canonical_path(Path::new(&cwd)));
-                }
-                files.push(dir.join(GLOBAL_GRANTS_FILENAME));
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
     }
     for file in files {
         let text = match read_rows_text(&file, grok_home) {

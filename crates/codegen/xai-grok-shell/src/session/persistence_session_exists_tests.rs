@@ -1,4 +1,5 @@
 use super::session_exists_in_root;
+use crate::session::storage::search_content::write_test_summary;
 use std::fs;
 use tempfile::TempDir;
 
@@ -27,7 +28,7 @@ fn returns_true_when_session_dir_exists_under_any_cwd() {
     // Simulate sessions/<encoded-cwd>/<session-id>/
     let session_dir = root.join("some_cwd_dir").join("my-session-id");
     fs::create_dir_all(&session_dir).unwrap();
-    fs::write(session_dir.join("summary.json"), b"{}").unwrap();
+    write_test_summary(&session_dir, "my-session-id", "some_cwd_dir");
 
     assert!(session_exists_in_root("my-session-id", &root));
 }
@@ -62,8 +63,8 @@ fn finds_session_across_multiple_cwd_dirs() {
     let target = root.join("cwd2").join("target-session");
     fs::create_dir_all(&other).unwrap();
     fs::create_dir_all(&target).unwrap();
-    fs::write(other.join("summary.json"), b"{}").unwrap();
-    fs::write(target.join("summary.json"), b"{}").unwrap();
+    write_test_summary(&other, "other-session", "cwd1");
+    write_test_summary(&target, "target-session", "cwd2");
 
     assert!(session_exists_in_root("target-session", &root));
     assert!(!session_exists_in_root("missing-session", &root));

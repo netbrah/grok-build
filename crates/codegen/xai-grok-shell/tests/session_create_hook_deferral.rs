@@ -5,11 +5,14 @@ mod acp_harness;
 
 use std::time::Duration;
 
-use acp_harness::{AutoApproveClient, connect_and_auth, new_session, prompt_turn, run_agent_test};
+use acp_harness::{
+    AutoApproveClient, connect_and_auth_live, loopback_config, new_session, prompt_turn,
+    run_agent_test,
+};
 
 #[test]
 fn session_create_does_not_wait_for_session_start_hooks() {
-    run_agent_test(|cwd, _server| async move {
+    run_agent_test(|cwd, server| async move {
         let grok_home = std::path::PathBuf::from(std::env::var("GROK_HOME").expect("GROK_HOME"));
         let release = grok_home.join("session_start_hook_release");
         let done = grok_home.join("session_start_hook_done");
@@ -36,7 +39,12 @@ fn session_create_does_not_wait_for_session_start_hooks() {
         )
         .expect("write hook config");
 
-        let (conn, _init) = connect_and_auth(AutoApproveClient, "hook-deferral-test").await;
+        let (conn, _init) = connect_and_auth_live(
+            AutoApproveClient,
+            "hook-deferral-test",
+            loopback_config(&server),
+        )
+        .await;
         let session_id = new_session(&conn, &cwd).await;
         // Release is written after this turn; a blocking create would time out here.
         prompt_turn(&conn, &session_id, "hello").await;

@@ -237,9 +237,6 @@ pub(crate) struct SubagentSpawnContext {
     pub active_message_parent_prompt_index: Arc<std::sync::atomic::AtomicUsize>,
     /// The parent's cutoff at spawn, applied to the child's first turn. `None` if unset.
     pub inherited_tool_overrides: Option<xai_grok_sampling_types::ToolOverrides>,
-    /// Ruling 9 (kp-u4): snapshot of the parent's session form latch at spawn,
-    /// inherited by fork children alongside `inherited_prefix_len`.
-    pub parent_native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
     pub yolo_mode: bool,
     pub subagent_event_tx: mpsc::UnboundedSender<SubagentEvent>,
     pub parent_depth: u32,
@@ -810,8 +807,6 @@ fn parent_catalog_model_id(ctx: &SubagentSpawnContext, routing_model: &str) -> a
         .or_else(|| resolve_catalog_key(&models, &acp::ModelId::new(routing_model)))
         .unwrap_or_else(|| ctx.model_id.clone())
 }
-/// Read the parent session's actual current sampling config. Prefers the live state from `ChatStateHandle` (authoritative). Falls back to the baseline on `SubagentSpawnContext` if the actor is unavailable.
-/// The returned [`acp::ModelId`] is the parent session catalog id (`ctx.model_id`), not the process-global default or chat-state routing slug.
 #[cfg(test)]
 thread_local! {
     static PARENT_PAIR_PROBE: std::cell::RefCell<Option<(xai_chat_state::ChatStateHandle, xai_chat_state::RequestTransportBinding)>> = const { std::cell::RefCell::new(None) };
@@ -823,6 +818,8 @@ async fn parent_pair_probe() {
         handle.install_transport_binding(binding).await;
     }
 }
+/// Read the parent session's actual current sampling config. Prefers the live state from `ChatStateHandle` (authoritative). Falls back to the baseline on `SubagentSpawnContext` if the actor is unavailable.
+/// The returned [`acp::ModelId`] is the parent session catalog id (`ctx.model_id`), not the process-global default or chat-state routing slug.
 #[tracing::instrument(level = "debug", skip_all)]
 async fn read_parent_sampling_config(
     ctx: &SubagentSpawnContext,
@@ -1358,7 +1355,6 @@ fn stamp_live_fork_session_metadata(
     model_id: &str,
     inherited_prefix_len: Option<usize>,
     fork_context_source: &str,
-    native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
 ) {
     let dir = match session::persistence::ensure_owner_only_session_dir(child_session_info) {
         Ok(dir) => dir,
@@ -1367,15 +1363,20 @@ fn stamp_live_fork_session_metadata(
             return;
         }
     };
-    let summary_path = dir.join("summary.json");
-    let model = acp::ModelId::new(model_id);
-    let mut summary = std::fs::read(&summary_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .or_else(|| session::persistence::Summary::new(child_session_info, model).ok());
-    let Some(ref mut summary) = summary else {
-        tracing::warn!("live fork: could not load or create child summary");
-        return;
+    let mut summary = match session::SessionTranscriptReader::open(&dir)
+        .and_then(|view| view.summary())
+        .or_else(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                session::persistence::Summary::new(child_session_info, acp::ModelId::new(model_id))
+            } else {
+                Err(error)
+            }
+        }) {
+        Ok(summary) => summary,
+        Err(error) => {
+            tracing::warn!(%error, "live fork: could not load or create child summary");
+            return;
+        }
     };
     summary.session_kind = Some("subagent_fork".to_string());
     summary.source_workspace_dir = None;
@@ -1383,13 +1384,9 @@ fn stamp_live_fork_session_metadata(
     summary.parent_session_id = Some(parent_session_id.to_string());
     summary.fork_parent_prompt_id = parent_prompt_id;
     summary.inherited_prefix_len = inherited_prefix_len;
-    if let Some(latch) = native_form_latch {
-        summary.native_form_latch = Some(latch);
-    }
     summary.forked_at = Some(chrono::Utc::now());
-    if let Ok(bytes) = serde_json::to_vec_pretty(summary)
-        && let Err(e) = std::fs::write(&summary_path, bytes)
-    {
+    let storage = session::storage::jsonl::JsonlStorageAdapter::with_explicit_session_dir(dir);
+    if let Err(e) = storage.write_summary_sync(child_session_info, &summary) {
         tracing::warn!(error = %e, "live fork: failed to write forked session summary");
     }
 }
@@ -1745,7 +1742,6 @@ async fn bootstrap_initial_context(
                     effective_model_id,
                     Some(2),
                     "forked_digest",
-                    Some(crate::session::persistence::NativeFormLatch::default()),
                 );
             }
             return BootstrapInitialContext::Ready(ctx_out);
@@ -1771,7 +1767,6 @@ async fn bootstrap_initial_context(
                 effective_model_id,
                 ctx_out.prefix_len,
                 marker,
-                ctx.parent_native_form_latch,
             );
         }
         return BootstrapInitialContext::Ready(ctx_out);
@@ -1836,7 +1831,6 @@ async fn bootstrap_initial_context(
                 effective_model_id,
                 ctx_out.prefix_len,
                 marker,
-                ctx.parent_native_form_latch,
             );
         }
         return BootstrapInitialContext::Ready(ctx_out);
@@ -1911,7 +1905,6 @@ async fn bootstrap_initial_context(
                         effective_model_id,
                         Some(2),
                         "forked_digest",
-                        Some(crate::session::persistence::NativeFormLatch::default()),
                     );
                 }
                 BootstrapInitialContext::Ready(ctx_out)

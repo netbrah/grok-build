@@ -5,16 +5,17 @@
 //! - Production child/fork replay streams one typed ACP update at a time ([`stream_replay_updates_at`]).
 //!   [`load_updates_for_replay_at`] stays a typed materialize-all reference for tests.
 
+use crate::session::SessionTranscriptReader;
 use std::collections::HashMap;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use agent_client_protocol as acp;
 
 use super::relocation::RelocationView;
 use super::{
     RawLinePeek, RawParamsPeek, RawUpdatePeek, SessionUpdate, SessionUpdateEnvelope,
-    filter_rewind_lines, replay_updates_path_in_dir, strip_context_wrappers,
+    filter_rewind_lines, strip_context_wrappers,
 };
 use crate::extensions::notification::SessionNotification;
 use crate::extensions::notification::SessionUpdate as XaiUpdate;
@@ -28,7 +29,39 @@ const TOTAL_TOKENS_KEY: &str = "totalTokens";
 /// `_meta` key holding the per-event id used for cursor-based reconnect.
 const EVENT_ID_KEY: &str = "eventId";
 
-/// What to do when cwd hints miss `updates.jsonl`.
+impl SessionTranscriptReader {
+    /// Use the same definition of a real turn for pagination and rewind.
+    /// The reader has already selected one branch before this scan.
+    pub(crate) fn lines_with_prompt_starts(&self) -> io::Result<(Vec<&str>, Vec<usize>)> {
+        let raw = std::str::from_utf8(self.bytes(super::UPDATES_FILE).unwrap_or_default())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut lines = Vec::new();
+        let mut starts = Vec::new();
+        let mut tracker = super::UserRunTurnTracker::new();
+        for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+            match super::rewind_step_for_line(line) {
+                super::RewindStep::UserChunk { prompt_index } => {
+                    if tracker.on_user_chunk(prompt_index) {
+                        starts.push(lines.len());
+                    }
+                }
+                super::RewindStep::Other | super::RewindStep::Checkpoint { .. } => {
+                    tracker.on_non_user()
+                }
+                super::RewindStep::Rewind { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unresolved rewind in transcript",
+                    ));
+                }
+            }
+            lines.push(line);
+        }
+        Ok((lines, starts))
+    }
+}
+
+/// What to do when cwd hints miss a published transcript.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReplayLookupFallback {
     #[default]
@@ -36,11 +69,10 @@ pub enum ReplayLookupFallback {
     HintedOnly,
 }
 
-/// Optional location hints so child `updates.jsonl` lookup can skip a full
-/// `~/.grok/sessions` RelocationView scan.
+/// Optional location hints to avoid a full scan of both session roots.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReplayPathHint<'a> {
-    /// Parent session working directory; tried as `<sessions>/<encoded_cwd>/<child_id>/updates.jsonl`.
+    /// Parent session working directory, used to locate the child transcript.
     pub parent_cwd: Option<&'a Path>,
     /// Child working directory when it differs from the parent (worktree / custom cwd).
     /// Tried before [`Self::parent_cwd`].
@@ -163,84 +195,88 @@ pub fn load_updates_for_replay(
     else {
         return Ok(None);
     };
-    let Some(updates_path) = replay_updates_path_in_dir(&session_dir) else {
-        return Ok(None);
-    };
-    Ok(Some(collect_replay_updates(&updates_path)?))
+    open_for_replay(session_dir)?
+        .map(|(_, reader)| collect_replay_updates(&reader))
+        .transpose()
 }
 
-/// Like [`load_updates_for_replay`], but resolves the session under a specific grok home.
-/// Typed, materialize-all replay reader: collects every update into owned `Vec`s.
-/// Only tests call it: the `testkit_synth_roundtrip` and `session_load_perf` parity references and the in-crate relocation tests.
 #[cfg(any(test, feature = "test-support"))]
 pub fn load_updates_for_replay_at(
     session_id: &str,
-    grok_home: &std::path::Path,
-) -> std::io::Result<Option<Vec<acp::SessionUpdate>>> {
-    let Some(updates_path) =
-        resolve_replay_updates_path(session_id, grok_home, ReplayPathHint::default())?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(collect_replay_updates(&updates_path)?))
+    grok_home: &Path,
+) -> io::Result<Option<Vec<acp::SessionUpdate>>> {
+    resolve_replay(session_id, grok_home, ReplayPathHint::default())?
+        .map(|(_, reader)| collect_replay_updates(&reader))
+        .transpose()
 }
 
-/// This is the materializing counterpart of the streaming [`for_each_replay_update_in_file`].
-fn collect_replay_updates(
-    updates_path: &std::path::Path,
-) -> std::io::Result<Vec<acp::SessionUpdate>> {
-    let mut acp_updates: Vec<acp::SessionUpdate> = Vec::new();
-    for_each_replay_update_in_file(updates_path, |u| acp_updates.push(u))?;
+fn collect_replay_updates(reader: &SessionTranscriptReader) -> io::Result<Vec<acp::SessionUpdate>> {
+    let mut acp_updates = Vec::new();
+    for_each_replay_update(updates_text(reader)?, |u| acp_updates.push(u));
     Ok(acp_updates)
 }
 
-fn is_safe_session_id_component(session_id: &str) -> bool {
-    let mut parts = Path::new(session_id).components();
-    matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()
+fn updates_text(reader: &SessionTranscriptReader) -> io::Result<&str> {
+    std::str::from_utf8(reader.bytes(super::UPDATES_FILE).unwrap_or_default())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn try_fast_replay_updates_path(
+/// Probe and read the same immutable view. Errors on a published session
+/// propagate to the caller so it can retain its in-memory replay copy.
+fn open_for_replay(dir: PathBuf) -> io::Result<Option<(PathBuf, SessionTranscriptReader)>> {
+    match SessionTranscriptReader::open(&dir) {
+        Ok(reader) if reader.bytes(super::UPDATES_FILE).is_some() => Ok(Some((dir, reader))),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn resolve_replay(
     session_id: &str,
     grok_home: &Path,
     hint: ReplayPathHint<'_>,
-) -> Option<PathBuf> {
-    if !is_safe_session_id_component(session_id) {
-        return None;
-    }
+) -> io::Result<Option<(PathBuf, SessionTranscriptReader)>> {
+    super::journal_v2::validate_lookup_id(session_id)?;
+    let root = grok_home.join("sessions-v2");
     for cwd in [hint.child_cwd, hint.parent_cwd].into_iter().flatten() {
         let encoded = xai_grok_config::encode_cwd_dirname(&cwd.to_string_lossy());
-        let candidate = grok_home.join("sessions").join(encoded).join(session_id);
-        if let Some(path) = replay_updates_path_in_dir(&candidate) {
-            return Some(path);
+        if let Some(view) = open_for_replay(root.join(encoded).join(session_id))? {
+            return Ok(Some(view));
         }
     }
-    None
-}
-
-/// Resolve `updates.jsonl` for `session_id` under `grok_home`, or `None` when the session directory or the file is missing.
-/// Shared by the typed `load_updates_for_replay_at` and the streaming [`stream_replay_updates_at`].
-pub(crate) fn resolve_replay_updates_path(
-    session_id: &str,
-    grok_home: &std::path::Path,
-    hint: ReplayPathHint<'_>,
-) -> std::io::Result<Option<std::path::PathBuf>> {
-    match try_fast_replay_updates_path(session_id, grok_home, hint) {
-        Some(path) => return Ok(Some(path)),
-        None if hint.fallback == ReplayLookupFallback::HintedOnly => {
-            // The cwd hints missed; skip the RelocationView scan, which would run on the UI thread
-            return Ok(None);
-        }
-        None => {}
+    if hint.fallback == ReplayLookupFallback::HintedOnly {
+        return Ok(None);
     }
-    let sessions_root = grok_home.join("sessions");
-    let view = RelocationView::load_for_sessions_root(&sessions_root).map_err(io::Error::other)?;
-    let Some(session_dir) = view
+    let view = RelocationView::load_for_sessions_root(&root).map_err(io::Error::other)?;
+    let Some(dir) = view
         .find_persisted_session_dir(session_id)
         .map_err(io::Error::other)?
     else {
         return Ok(None);
     };
-    Ok(replay_updates_path_in_dir(&session_dir))
+    open_for_replay(dir)
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_replay_updates_path(
+    session_id: &str,
+    grok_home: &Path,
+    hint: ReplayPathHint<'_>,
+) -> io::Result<Option<PathBuf>> {
+    Ok(
+        resolve_replay(session_id, grok_home, hint)?.map(|(dir, reader)| {
+            if let Some(segment) = reader.active_segment() {
+                return segment.to_owned();
+            }
+            let cwd = dir.parent().and_then(Path::file_name).unwrap();
+            grok_home
+                .join("sessions")
+                .join(cwd)
+                .join(session_id)
+                .join(super::UPDATES_FILE)
+        }),
+    )
 }
 
 /// Invoke `f` once per client-replay ACP update for a session under `grok_home`, never building the full typed `Vec`.
@@ -266,34 +302,10 @@ pub fn replay_would_emit(
     grok_home: &std::path::Path,
     hint: ReplayPathHint<'_>,
 ) -> std::io::Result<bool> {
-    let Some(path) = resolve_replay_updates_path(session_id, grok_home, hint)? else {
-        return Ok(false);
-    };
-    let raw_contents = std::fs::read_to_string(&path)?;
-    for line in rewind_filtered_live(&raw_contents) {
-        if line_is_dropped_on_replay(line) {
-            continue;
-        }
-        let Ok(SessionUpdate::Acp(notif)) = SessionUpdateEnvelope::from_str(line) else {
-            continue;
-        };
-        // Mirrors [`ReplayToolCollapser`]
-        // Every parsed ACP line reaches the stream (directly, merged into its ToolCall, or via the EOF pending flush)
-        // The exceptions are a command catalog and a ToolCallUpdate that never completes and has no base to merge into
-        match notif.update {
-            acp::SessionUpdate::AvailableCommandsUpdate(_) => {}
-            acp::SessionUpdate::ToolCallUpdate(u) => {
-                if matches!(
-                    u.fields.status,
-                    Some(acp::ToolCallStatus::Completed) | Some(acp::ToolCallStatus::Failed)
-                ) {
-                    return Ok(true);
-                }
-            }
-            _ => return Ok(true),
-        }
-    }
-    Ok(false)
+    Ok(
+        stream_replay_updates_at_hinted(session_id, grok_home, hint, |_| {})?
+            == ReplayEmission::Emitted,
+    )
 }
 
 /// [`stream_replay_updates_at`] with parent/child cwd hints so child hydrate can skip a full sessions-root scan on the common encoded-cwd path.
@@ -304,11 +316,10 @@ pub fn stream_replay_updates_at_hinted<F: FnMut(ReplayedUpdate)>(
     hint: ReplayPathHint<'_>,
     mut f: F,
 ) -> std::io::Result<ReplayEmission> {
-    let Some(updates_path) = resolve_replay_updates_path(session_id, grok_home, hint)? else {
+    let Some((_, reader)) = resolve_replay(session_id, grok_home, hint)? else {
         return Ok(ReplayEmission::Empty);
     };
-    let raw_contents = std::fs::read_to_string(&updates_path)?;
-    let live = rewind_filtered_live(&raw_contents);
+    let live = rewind_filtered_live(updates_text(&reader)?);
     let mut collapser = ReplayToolCollapser::new();
     let mut forwarded = false;
     for line in live {
@@ -339,14 +350,17 @@ pub fn stream_replay_updates_at_hinted<F: FnMut(ReplayedUpdate)>(
     })
 }
 
-/// Typed-load core: rewind-filter and forward every ACP update (including ACU).
-/// Not used by [`stream_replay_updates_at`] (that path peeks and collapses).
+#[cfg(test)]
 pub(crate) fn for_each_replay_update_in_file<F: FnMut(acp::SessionUpdate)>(
-    updates_path: &std::path::Path,
-    mut f: F,
-) -> std::io::Result<bool> {
-    let raw_contents = std::fs::read_to_string(updates_path)?;
-    let live = rewind_filtered_live(&raw_contents);
+    updates_path: &Path,
+    f: F,
+) -> io::Result<bool> {
+    let snapshot = SessionTranscriptReader::open(updates_path.parent().unwrap())?;
+    Ok(for_each_replay_update(updates_text(&snapshot)?, f))
+}
+
+fn for_each_replay_update<F: FnMut(acp::SessionUpdate)>(raw: &str, mut f: F) -> bool {
+    let live = rewind_filtered_live(raw);
     let mut forwarded = false;
     for line in live {
         match SessionUpdateEnvelope::from_str(line) {
@@ -358,7 +372,7 @@ pub(crate) fn for_each_replay_update_in_file<F: FnMut(acp::SessionUpdate)>(
             Err(e) => tracing::debug!(error = %e, "skipping unparseable replay line"),
         }
     }
-    Ok(forwarded)
+    forwarded
 }
 
 fn rewind_filtered_live(raw: &str) -> Vec<&str> {

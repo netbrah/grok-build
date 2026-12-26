@@ -4,7 +4,10 @@
 #[allow(dead_code)]
 mod acp_harness;
 
-use acp_harness::{AutoApproveClient, RPC_TIMEOUT, connect_and_auth, new_session, run_agent_test};
+use acp_harness::{
+    AutoApproveClient, RPC_TIMEOUT, connect_and_auth_live, loopback_config, new_session,
+    run_agent_test,
+};
 use agent_client_protocol::{self as acp, Agent as _};
 
 fn sessions_active() -> u32 {
@@ -13,9 +16,14 @@ fn sessions_active() -> u32 {
 
 #[test]
 fn sessions_active_follows_hosting_exactly() {
-    run_agent_test(|cwd, _mock| async move {
+    run_agent_test(|cwd, server| async move {
         assert_eq!(0, sessions_active(), "nothing hosted before session/new");
-        let (conn, _init) = connect_and_auth(AutoApproveClient, "sessions-active-pin").await;
+        let (conn, _init) = connect_and_auth_live(
+            AutoApproveClient,
+            "sessions-active-pin",
+            loopback_config(&server),
+        )
+        .await;
         let first = new_session(&conn, &cwd).await;
         assert_eq!(1, sessions_active(), "a hosted session counts itself");
         let second = new_session(&conn, &cwd).await;

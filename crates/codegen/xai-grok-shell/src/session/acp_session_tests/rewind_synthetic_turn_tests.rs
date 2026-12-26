@@ -41,7 +41,7 @@ fn seed_conversation(mark_turn_starts: bool) -> Vec<ConversationItem> {
 
 async fn run_rewind_over_synthetic_turn(mark_turn_starts: bool) {
     let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+    let persistence_tx = super::support::rewind_owner(None);
     let actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
 
     let mut snap = actor
@@ -116,7 +116,7 @@ async fn rewind_with_no_prompts_lists_no_points_and_rejects_execute() {
     local
         .run_until(async {
             let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let persistence_tx = super::support::rewind_owner(None);
             let actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
 
             let points = actor.get_rewind_points().await;
@@ -153,7 +153,7 @@ async fn rewind_to_start_keeps_only_preamble() {
     local
         .run_until(async {
             let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let persistence_tx = super::support::rewind_owner(None);
             let actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
 
             let mut conversation = seed_conversation(true);
@@ -216,7 +216,7 @@ async fn rewind_twice_narrows_history_each_time() {
     local
         .run_until(async {
             let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let persistence_tx = super::support::rewind_owner(None);
             let actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
 
             // 5 turns: real, wake, real, wake, real.
@@ -328,7 +328,7 @@ async fn rewind_to_midpoint_with_synthetic_turns_on_both_sides() {
         .run_until(async {
             for mark_turn_starts in [false, true] {
                 let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
-                let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+                let persistence_tx = super::support::rewind_owner(None);
                 let actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
 
                 let user = |text: &str, idx: usize| {
@@ -412,7 +412,7 @@ async fn rewind_to_synthetic_auto_wake_turn_cuts_at_the_wake() {
     local
         .run_until(async {
             let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let persistence_tx = super::support::rewind_owner(None);
             let actor = create_test_actor(0, 200_000, 80, gateway_tx, persistence_tx).await;
 
             let mut snap = actor

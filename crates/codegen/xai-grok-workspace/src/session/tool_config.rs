@@ -336,7 +336,7 @@ pub(crate) use crate::ENV_TEST_LOCK as TOOL_STATE_ENV_LOCK;
 static REGISTRY_TOOL_IDS: std::sync::LazyLock<Arc<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| Arc::new(ToolRegistryBuilder::new().known_tool_ids()));
 /// Gen tools enable only with an [`AuthProvider`] and API base URL; otherwise they stay `Disabled`.
-/// `state_path` is `<home>/sessions/<session_id>/` only when set; `session_folder` is `/tmp/sessions/…`, not the project cwd.
+/// `state_path` is `<home>/session-data/<session_id>/` only when set; `session_folder` is `/tmp/sessions/…`, not the project cwd.
 /// The persistent-shell backend is built once per session and reused on every context build.
 pub struct WorkspaceSessionContextFactory {
     auth: Option<xai_computer_hub_sdk::SharedAuthProvider>,
@@ -405,27 +405,47 @@ impl WorkspaceSessionContextFactory {
         self.sandbox_launch = Some(hook);
         self
     }
-    /// `<tool_state_home>/sessions/<sanitized_id>/tool_state.json`, or empty when persistence is disabled or dir creation fails.
+    /// `<tool_state_home>/session-data/<sanitized_id>/tool_state.json`, or empty when persistence is disabled or dir creation fails.
     fn resolve_state_path(&self, session_id: &str) -> PathBuf {
         let Some(home) = self.tool_state_home.as_ref() else {
             return PathBuf::new();
         };
-        let (dir, created) = ensure_session_dir(home, session_id);
-        if let Err(e) = created {
-            tracing::warn!(
-                session = %session_id,
-                dir = %dir.display(),
-                error = %e,
-                "tool_state: failed to create session dir; persistence disabled for session"
-            );
-            return PathBuf::new();
-        }
+        let safe = sanitize_session_id(session_id);
+        let dir = match super::ensure_workspace_sidecar_dir(home, &safe) {
+            Ok(dir) => dir,
+            Err(error) => {
+                tracing::warn!(%error, "workspace tool state unavailable");
+                return PathBuf::new();
+            }
+        };
         tracing::debug!(
             session = %session_id,
             dir = %dir.display(),
             "tool_state: persistence bound to session-keyed dir"
         );
-        dir.join("tool_state.json")
+        let path = dir.join("tool_state.json");
+        use xai_grok_config::session_io;
+        if path
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            // Copy a pre-cutover tool snapshot at most once. Diagnostics are never imported.
+            let legacy = home.join("sessions").join(safe).join("tool_state.json");
+            if let Ok(bytes) = session_io::read(&legacy, 16 * 1024 * 1024) {
+                let _ = session_io::publish(&path, &bytes, false);
+            }
+        }
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                #[cfg(unix)]
+                if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+                    return PathBuf::new();
+                }
+                path
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => path,
+            _ => PathBuf::new(),
+        }
     }
     /// `/tmp/sessions/<sanitized_id>/` for terminal logs and other tool artifacts.
     fn resolve_session_folder(session_id: &str) -> PathBuf {
@@ -1209,7 +1229,7 @@ mod tests {
         assert!(tool_state_enabled(), "true → enabled");
         unsafe { std::env::remove_var(var) };
     }
-    /// With a tool-state home set, state is rooted at `<home>/sessions/<session_id>/tool_state.json` and the dir is created.
+    /// With a tool-state home set, state is rooted at `<home>/session-data/<session_id>/tool_state.json` and the dir is created.
     #[test]
     fn factory_resolves_session_keyed_state_path_when_home_set() {
         let home = tempfile::TempDir::new().unwrap();
@@ -1219,12 +1239,12 @@ mod tests {
         assert_eq!(
             p,
             home.path()
-                .join("sessions")
+                .join("session-data")
                 .join("sess-1")
                 .join("tool_state.json")
         );
         assert!(
-            home.path().join("sessions").join("sess-1").is_dir(),
+            home.path().join("session-data").join("sess-1").is_dir(),
             "the session dir must be created so the persistence writer can rename into it"
         );
     }
@@ -1272,35 +1292,66 @@ mod tests {
         );
     }
     #[test]
-    fn ensure_session_dir_shared_by_state_and_session_folder() {
+    fn state_dir_is_separate_from_the_temporary_session_folder() {
         let home = tempfile::TempDir::new().unwrap();
-        let (under_home, ok) = ensure_session_dir(home.path(), "shared-id");
-        assert!(ok.is_ok());
-        assert_eq!(under_home, home.path().join("sessions").join("shared-id"));
-        assert!(under_home.is_dir());
+        let factory =
+            WorkspaceSessionContextFactory::new().with_tool_state_home(home.path().to_path_buf());
+        let old = home.path().join("sessions/shared-id/tool_state.json");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"{}").unwrap();
+        let path = factory.resolve_state_path("shared-id");
+        assert_eq!(
+            path,
+            home.path().join("session-data/shared-id/tool_state.json")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        std::fs::write(&path, b"new").unwrap();
+        assert_eq!(
+            std::fs::read(factory.resolve_state_path("shared-id")).unwrap(),
+            b"new"
+        );
+        assert_eq!(std::fs::read(&old).unwrap(), b"{}");
         let (under_tmp, ok) = ensure_session_dir(std::path::Path::new("/tmp"), "shared-id");
         assert!(ok.is_ok());
         assert_eq!(under_tmp, PathBuf::from("/tmp/sessions/shared-id"));
         assert!(under_tmp.is_dir());
     }
-    /// A hostile `session_id` (`../../etc`) is sanitized to a single safe segment and cannot traverse outside `<home>/sessions/`.
+
+    #[cfg(unix)]
+    #[test]
+    fn state_path_rejects_links_to_legacy_files() {
+        let home = tempfile::TempDir::new().unwrap();
+        let factory =
+            WorkspaceSessionContextFactory::new().with_tool_state_home(home.path().to_path_buf());
+        let path = factory.resolve_state_path("shared-id");
+        let old = home.path().join("sessions/shared-id/tool_state.json");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"{}").unwrap();
+        std::os::unix::fs::symlink(&old, &path).unwrap();
+        assert_eq!(factory.resolve_state_path("shared-id"), PathBuf::new());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::hard_link(&old, &path).unwrap();
+        assert_eq!(factory.resolve_state_path("shared-id"), PathBuf::new());
+        assert_eq!(std::fs::read(&old).unwrap(), b"{}");
+    }
+    /// A hostile `session_id` (`../../etc`) is sanitized to a single safe segment and cannot traverse outside `<home>/session-data/`.
     #[test]
     fn factory_sanitizes_malicious_session_id_no_traversal() {
         let home = tempfile::TempDir::new().unwrap();
         let factory =
             WorkspaceSessionContextFactory::new().with_tool_state_home(home.path().to_path_buf());
-        let sessions = home.path().join("sessions");
+        let sessions = home.path().join("session-data");
         let p = factory.resolve_state_path("../../etc");
         assert!(
             p.starts_with(&sessions),
-            "state path escaped sessions/: {}",
+            "state path escaped session-data/: {}",
             p.display()
         );
         let session_dir = p.parent().expect("state path has a parent dir");
         assert_eq!(
             session_dir.parent(),
             Some(sessions.as_path()),
-            "session dir must be a direct child of sessions/, got {}",
+            "session dir must be a direct child of session-data/, got {}",
             session_dir.display()
         );
         let seg = session_dir

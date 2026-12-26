@@ -55,6 +55,14 @@ pub struct SessionDoc {
     pub content_hash: String,
 }
 
+/// The indexed metadata used to distinguish changed rows during a rebuild.
+pub(crate) struct IndexedRevision {
+    session_id: String,
+    cwd: String,
+    updated_at: i64,
+    content_hash: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionSearchRow {
     pub session_id: String,
@@ -242,6 +250,20 @@ impl SessionSearchIndex {
         Ok(Self { db })
     }
 
+    /// Serialize source validation and the resulting write against other processes.
+    pub(crate) fn write_transaction<R>(
+        &self,
+        op: impl FnOnce() -> Result<R, rusqlite::Error>,
+    ) -> Result<R, rusqlite::Error> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let result = op()?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     /// The content-synced FTS triggers update `session_docs_fts` automatically.
     pub fn upsert_doc(&self, doc: &SessionDoc) -> Result<(), rusqlite::Error> {
         self.db.execute(
@@ -291,6 +313,20 @@ impl SessionSearchIndex {
             params![session_id],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn matches_doc(&self, doc: &SessionDoc) -> Result<bool, rusqlite::Error> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_docs
+                WHERE session_id = ?1 AND cwd = ?2 AND updated_at = ?3 AND content_hash = ?4)",
+            params![
+                doc.session_id,
+                doc.cwd,
+                doc.updated_at_unix,
+                doc.content_hash
+            ],
+            |row| row.get(0),
+        )
     }
 
     /// Return the stored content_hash for a session, if any.
@@ -406,6 +442,20 @@ impl SessionSearchIndex {
         Ok(changed == 1)
     }
 
+    pub(crate) fn indexed_revisions(&self) -> Result<Vec<IndexedRevision>, rusqlite::Error> {
+        self.db
+            .prepare("SELECT session_id, cwd, updated_at, content_hash FROM session_docs")?
+            .query_map([], |row| {
+                Ok(IndexedRevision {
+                    session_id: row.get(0)?,
+                    cwd: row.get(1)?,
+                    updated_at: row.get(2)?,
+                    content_hash: row.get(3)?,
+                })
+            })?
+            .collect()
+    }
+
     /// Refresh the claim under `token` and delete indexed session ids not in `keep`, in one Immediate transaction.
     /// Returns `false` without deleting when this process is not the claim owner.
     pub(crate) fn prune_missing_if_claim_owner(
@@ -413,6 +463,7 @@ impl SessionSearchIndex {
         now_unix: i64,
         token: &str,
         keep: &std::collections::HashSet<String>,
+        before_scan: &[IndexedRevision],
     ) -> Result<bool, rusqlite::Error> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.db,
@@ -421,9 +472,18 @@ impl SessionSearchIndex {
         if !self.refresh_bootstrap_claim(now_unix, token)? {
             return Ok(false);
         }
-        for id in self.all_indexed_session_ids()? {
-            if !keep.contains(&id) {
-                self.delete_doc(&id)?;
+        for revision in before_scan {
+            if !keep.contains(&revision.session_id) {
+                self.db.execute(
+                    "DELETE FROM session_docs
+                     WHERE session_id = ?1 AND cwd = ?2 AND updated_at = ?3 AND content_hash = ?4",
+                    params![
+                        revision.session_id,
+                        revision.cwd,
+                        revision.updated_at,
+                        revision.content_hash
+                    ],
+                )?;
             }
         }
         tx.commit()?;
@@ -714,6 +774,37 @@ mod tests {
     }
 
     const LEASE: Duration = Duration::from_secs(300);
+
+    #[test]
+    fn bootstrap_prune_leaves_rows_inserted_or_edited_during_the_scan() {
+        let tmp = TempDir::new().unwrap();
+        let index = open(&tmp);
+        let writer = open(&tmp);
+        assert!(index.try_claim_bootstrap(10, LEASE, "owner").unwrap());
+        for id in ["first", "second", "removed"] {
+            writer
+                .upsert_doc(&test_doc(id, "title", "initial"))
+                .unwrap();
+        }
+        let before_scan = index.indexed_revisions().unwrap();
+        let mut moved = test_doc("first", "title", "initial");
+        moved.cwd = "/moved".to_owned();
+        writer.upsert_doc(&moved).unwrap();
+        writer
+            .upsert_doc(&test_doc("second", "title", "changed"))
+            .unwrap();
+        writer
+            .upsert_doc(&test_doc("new", "title", "fresh"))
+            .unwrap();
+        assert!(
+            index
+                .prune_missing_if_claim_owner(12, "owner", &Default::default(), &before_scan)
+                .unwrap()
+        );
+        let mut remaining = index.all_indexed_session_ids().unwrap();
+        remaining.sort();
+        assert_eq!(remaining, ["first", "new", "second"]);
+    }
 
     #[test]
     fn test_bootstrap_claim_is_single_flight_until_lease_expires() {

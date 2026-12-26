@@ -228,12 +228,13 @@ impl FilenamePager {
 }
 
 fn grant_files(home: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let root = home.join("sessions");
     let mut files = BTreeMap::new();
-    if !root.exists() {
-        return files;
-    }
-    let mut pending = vec![(root, 0)];
+    let mut pending: Vec<_> = ["sessions", "sessions-v2"]
+        .into_iter()
+        .map(|name| home.join(name))
+        .filter(|path| path.is_dir())
+        .map(|path| (path, 0))
+        .collect();
     while let Some((directory, depth)) = pending.pop() {
         for entry in std::fs::read_dir(directory).expect("session directory") {
             let entry = entry.expect("session entry");

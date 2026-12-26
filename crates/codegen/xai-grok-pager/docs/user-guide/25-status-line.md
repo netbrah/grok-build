@@ -78,7 +78,9 @@ refresh_interval = 300   # seconds
 
 ## Available data
 
-Porting a script, read these closely. `workspace.repo_root` is the repository root, and there is no `project_dir`, a name used elsewhere for a launch directory. `context_window.session_usage` and the `session_*` token counts are cumulative for the session, not one call's, while the live window is `context_window.context_tokens`. There is no list of extra session directories, because Grok has none. `transcript_path` names Grok's own update stream rather than a transcript in another tool's format, and `prompt_id` is present only while a turn runs. In each case a ported script reads nothing rather than a wrong answer, so guard the ones you use.
+When porting a script, use `workspace.repo_root` for the repository root. Session usage and the session token counts are cumulative. Use `context_window.context_tokens` for the live window.
+
+> `transcript_path` points to the active v2 journal segment when available. Each line uses `v2 <len_hex:08x> <crc32c_hex:08x> <json_bytes>\n`. Length and CRC32C cover the JSON bytes only. Skip incomplete trailing lines until the writer finishes them. The file rotates at 16 MiB and changes when a new writer takes over. Read the path again on each refresh. One segment cannot identify the selected branch or the complete transcript. Use session updates for accepted history. Older binaries read only legacy `sessions/`. Keep `sessions-v2/` intact on rollback.
 
 Nothing outside the table below is sent. A ported script that reads counts of lines the agent changed, a rate-limit summary, an editor mode, a thinking or fast-mode flag, an output style, a pull request, extra session directories, or the directory a worktree was created from will find them absent: each is either a feature Grok does not have or a number it cannot source honestly.
 
@@ -87,7 +89,7 @@ Nothing outside the table below is sent. A ported script that reads counts of li
 | `cwd`, `session_id` | Working directory and unique session id |
 | `session_name` | The session's tab name, filled in by the client. Present in `command` stdin, absent from the `SessionStatus` notification |
 | `prompt_id` | UUID of the prompt being processed. Present only during a turn |
-| `transcript_path` | Path to the session's `updates.jsonl`. The file is Grok's own update stream, so a script that parses another tool's transcript format will not read it |
+| `transcript_path` | Path to the current framed v2 journal segment, omitted when unavailable. Read this field on every refresh. |
 | `model.id`, `model.display_name` | Model identifier and display name. Omitted when the agent cannot read the session's model |
 | `workspace.current_dir` | Current directory |
 | `workspace.repo_root` | The repository root, absent outside one. Not `project_dir`, a name used elsewhere for a launch directory |

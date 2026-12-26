@@ -172,7 +172,7 @@ async fn heuristic_images_stripped_does_not_rewrite_history() {
         .await;
 }
 
-/// The durable path: a server-confirmed single-image strip is buffered on `ImagesStripped` (history untouched).
+/// Buffer a server-confirmed single-image rejection on `ImagesStripped`.
 /// The matching terminal drains the notice while retaining the original image.
 #[tokio::test(flavor = "current_thread")]
 async fn server_rejected_strip_notifies_only_after_completed() {
@@ -334,7 +334,7 @@ async fn rewind_cancels_detached_image_strip_before_it_runs() {
         .run_until(async {
             let (gateway_tx, mut gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = rewind_owner(None);
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
@@ -521,6 +521,9 @@ async fn failed_compaction_replay_preserves_queued_image_strip() {
                 .expect("clock after epoch")
                 .as_nanos();
             actor.session_info.id = acp::SessionId::new(format!("strip-replay-fail-{unique}"));
+            actor.notifications.persistence_tx = rewind_owner(Some(
+                crate::session::persistence::session_dir(&actor.session_info),
+            ));
             let actor = Arc::new(actor);
             seed_image(&actor, PERSIST_GATE_IMAGE_URI).await;
 
@@ -535,15 +538,16 @@ async fn failed_compaction_replay_preserves_queued_image_strip() {
             actor.chat_state_handle.restore_snapshot(snapshot);
 
             let session_dir = crate::session::persistence::session_dir(&actor.session_info);
-            std::fs::create_dir_all(&session_dir).expect("create session dir");
             let checkpoint = crate::session::storage::SessionUpdate::Xai(Box::new(
                 crate::extensions::notification::SessionNotification {
                     session_id: actor.session_info.id.clone(),
                     update: XaiSessionUpdate::CompactionCheckpoint(Box::new(
                         crate::extensions::notification::CompactionCheckpointInfo {
-                            checkpoint_id: "missing".into(),
+                            checkpoint_id: "f1ccae2d-6baa-4344-8ab4-2057525db1ef".into(),
                             prompt_index_at_compaction: 1,
-                            checkpoint_file: "compaction_checkpoints/missing.json".into(),
+                            checkpoint_file:
+                                "compaction_checkpoints/f1ccae2d-6baa-4344-8ab4-2057525db1ef.json"
+                                    .into(),
                             auto_continue: None,
                             schema_version: 1,
                             created_at: "2026-01-01T00:00:00Z".into(),
@@ -554,14 +558,11 @@ async fn failed_compaction_replay_preserves_queued_image_strip() {
             ));
             let envelope = crate::session::storage::SessionUpdateEnvelope::from_update(&checkpoint)
                 .expect("serialize checkpoint update");
-            std::fs::write(
-                session_dir.join("updates.jsonl"),
-                format!(
-                    "{}\n",
-                    serde_json::to_string(&envelope).expect("serialize envelope")
-                ),
-            )
-            .expect("write updates fixture");
+            import_updates(
+                &actor.session_info,
+                format!("{}\n", serde_json::to_string(&envelope).unwrap()).into_bytes(),
+                None,
+            );
 
             let request_id = RequestId::from("req-failed-replay-strip");
             own_request(&actor, &request_id);
@@ -765,8 +766,7 @@ async fn timed_out_strip_survives_when_images_stripped_is_still_queued() {
         .await;
 }
 
-/// A strip that does not reach `Applied` must still tell the user the answer was produced without the image.
-/// It just must not claim the stored conversation changed.
+/// A request can refer to an image that is absent from the current history.
 #[tokio::test(flavor = "current_thread")]
 async fn non_applied_strip_outcome_still_notifies_the_user() {
     let local = tokio::task::LocalSet::new();
@@ -777,7 +777,6 @@ async fn non_applied_strip_outcome_still_notifies_the_user() {
             let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
-            // Nothing seeded: the buffered URL matches no stored image, so the apply resolves as `NoMatch` rather than `Applied`
             let rid = RequestId::from("req-no-match");
             own_request(&actor, &rid);
 

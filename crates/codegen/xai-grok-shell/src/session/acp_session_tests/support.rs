@@ -357,7 +357,6 @@ async fn create_test_actor_inner(
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
         switches: Default::default(),
-        native_form_latch: Default::default(),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
         session_info: SessionInfo {
@@ -1504,4 +1503,54 @@ pub(crate) async fn actor_on_row_with_chat_persistence(
         .model_supports_search_tool(cfg.model.as_str());
     actor.chat_state_handle.update_sampling_config(cfg);
     Arc::new(actor)
+}
+
+/// Test owner for in-memory rewind cases. Compacted fixtures pin the actual journal.
+pub(super) fn rewind_owner(
+    dir: Option<std::path::PathBuf>,
+) -> tokio::sync::mpsc::UnboundedSender<PersistenceMsg> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::task::spawn_local(async move {
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                PersistenceMsg::SyncAndPin { respond_to } => {
+                    let result = dir
+                        .as_deref()
+                        .ok_or_else(|| std::io::Error::other("missing test journal"))
+                        .and_then(crate::session::SessionTranscriptReader::open);
+                    let _ = respond_to.send(result);
+                }
+                PersistenceMsg::Rewind { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                _ => {}
+            }
+        }
+    });
+    tx
+}
+
+pub(super) fn import_updates(
+    info: &crate::session::info::Info,
+    updates: Vec<u8>,
+    checkpoint: Option<(String, Vec<u8>)>,
+) {
+    let summary = crate::session::persistence::Summary::new(
+        info,
+        crate::session::persistence::default_model_id(),
+    )
+    .unwrap();
+    let mut files = vec![
+        (
+            "summary.json".to_owned(),
+            serde_json::to_vec(&summary).unwrap(),
+        ),
+        ("updates.jsonl".to_owned(), updates),
+    ];
+    files.extend(checkpoint);
+    crate::session::storage::journal_v2::import(
+        &crate::session::persistence::session_dir(info),
+        files,
+    )
+    .unwrap();
 }

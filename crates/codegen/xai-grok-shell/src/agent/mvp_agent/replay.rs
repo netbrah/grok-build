@@ -1,6 +1,6 @@
 //! Forwards recorded session updates back to a loading client, fitting completion records written before the size limit existed.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 
 use agent_client_protocol as acp;
@@ -9,6 +9,68 @@ use xai_grok_paths::AbsPathBuf;
 
 use super::{MvpAgent, mark_as_replay, stamp_meta_value};
 use crate::session::storage::{ReplayToolCollapser, UnfinishedSubagent};
+
+/// The exact logical bytes used for the initial replay. A physical byte
+/// offset is ambiguous across rotation, takeover and branch moves.
+#[derive(Default)]
+pub(super) struct ReplayCursor(String);
+
+impl ReplayCursor {
+    fn read(path: &std::path::Path) -> std::io::Result<Self> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing replay directory"))?;
+        Self::from_snapshot(crate::session::SessionTranscriptReader::open(dir)?)
+    }
+
+    fn from_snapshot(reader: crate::session::SessionTranscriptReader) -> std::io::Result<Self> {
+        let bytes = reader
+            .bytes(crate::session::storage::UPDATES_FILE)
+            .unwrap_or_default();
+        let text = std::str::from_utf8(bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        Ok(Self(text.to_owned()))
+    }
+
+    fn delta<'a>(&self, next: &'a Self) -> Vec<&'a str> {
+        use crate::session::storage::filter_delta_replay_lines;
+        // Compare after selecting the branch. A rewind can occur even if
+        // the raw stream still starts with the entire previous byte prefix.
+        if self.0 == next.0 {
+            return Vec::new();
+        }
+        let previous = filter_delta_replay_lines(&self.0);
+        let current = filter_delta_replay_lines(&next.0);
+        let common = previous
+            .iter()
+            .zip(&current)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common == current.len() {
+            return Vec::new();
+        }
+        let mut seen: HashSet<_> = previous.into_iter().filter_map(replay_event_id).collect();
+        current
+            .into_iter()
+            .skip(common)
+            .filter(|line| replay_event_id(line).is_none_or(|id| seen.insert(id)))
+            .collect()
+    }
+}
+
+fn replay_event_id(line: &str) -> Option<String> {
+    let envelope = serde_json::from_str::<crate::session::storage::RawLinePeek<'_>>(line).ok()?;
+    let params = envelope.params.map(|p| p.get()).unwrap_or(line);
+    let meta = serde_json::from_str::<crate::session::storage::RawParamsPeek<'_>>(params)
+        .ok()?
+        .meta?;
+    #[derive(serde::Deserialize)]
+    struct Meta {
+        #[serde(rename = "eventId")]
+        id: Option<String>,
+    }
+    serde_json::from_str::<Meta>(meta.get()).ok()?.id
+}
 
 /// Max in-flight `forward_with_completion` receivers during cold resume.
 /// Unbounded enqueue with sync pager apply peaks the pager at multi-GB on huge sessions; this keeps ACP apply roughly windowed.
@@ -180,7 +242,7 @@ impl MvpAgent {
     }
 
     /// Replay updates from disk and drain completions.
-    /// Returns `(initial_total_tokens, end_offset, unfinished_subagents)`.
+    /// Returns `(initial_total_tokens, replay_cursor, unfinished_subagents)`.
     pub(super) async fn replay_session_updates(
         &self,
         session_id: &acp::SessionId,
@@ -190,7 +252,7 @@ impl MvpAgent {
         target_client_id: Option<&serde_json::Value>,
         cursor: Option<&str>,
         skip_local_background_tasks: bool,
-    ) -> Result<(u64, u64, Vec<UnfinishedSubagent>), acp::Error> {
+    ) -> Result<(u64, ReplayCursor, Vec<UnfinishedSubagent>), acp::Error> {
         let mut replay_timer = crate::instrumentation_timer!("session.load_session_replay");
         replay_timer.with_field("session_id", session_id.0.as_ref());
         replay_timer.with_field("cwd", cwd.as_str());
@@ -219,30 +281,25 @@ impl MvpAgent {
 
         let Some(updates_path) = updates_file_path.as_ref() else {
             tracing::warn!(session_id = %session_id.0, "replay: no updates file path");
-            return Ok((0, 0, Vec::new()));
+            return Ok((0, ReplayCursor::default(), Vec::new()));
         };
 
-        let file_size = std::fs::metadata(updates_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-
-        // Inline blocking I/O: spawn_blocking has multi-second latency on LocalSet.
-        let file_contents = {
+        let snapshot = {
             let _timer = replay_step_timer!(
                 "startup.session_replay.read_file",
                 "session.replay.read_file"
             );
-            let _span = replay_step_span!(
-                "startup.session_replay.read_file",
-                "session.replay.read_file",
-                bytes = file_size
-            )
-            .entered();
-            match std::fs::read_to_string(updates_path) {
-                Ok(s) if !s.is_empty() => s,
-                _ => return Ok((0, 0, Vec::new())),
+            let path = updates_path.to_owned();
+            match tokio::task::spawn_blocking(move || ReplayCursor::read(&path))
+                .await
+                .map_err(|e| acp::Error::internal_error().data(e.to_string()))?
+            {
+                Ok(snapshot) => snapshot,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => ReplayCursor::default(),
+                Err(e) => return Err(acp::Error::internal_error().data(e.to_string())),
             }
         };
+        let file_contents = snapshot.0.as_str();
         let end_offset = file_contents.len() as u64;
 
         let mut prepared = {
@@ -256,7 +313,7 @@ impl MvpAgent {
                 bytes = end_offset
             )
             .entered();
-            crate::session::storage::prepare_replay_lines(&file_contents, cursor)
+            crate::session::storage::prepare_replay_lines(file_contents, cursor)
         };
         let unfinished_subagents = std::mem::take(&mut prepared.unfinished_subagents);
 
@@ -343,47 +400,45 @@ impl MvpAgent {
             session_id = %session_id.0,
             updates_count,
             end_offset,
-            file_size,
             "replay: completed"
         );
 
         replay_timer.with_field("updates_count", updates_count);
 
-        Ok((last_tokens, end_offset, unfinished_subagents))
+        Ok((last_tokens, snapshot, unfinished_subagents))
     }
 
-    /// Enqueue replay notifications for updates appended after `from_offset`. Intentionally sync (not async) so no prompt task can make progress before the gate flips.
+    /// Pin the delta through the owner, then enqueue it without yielding until the caller flips the gate.
     /// The delta tail is typically small (appends during the just-finished replay). Windowing would require `.await` here and would delay the gate flip; the caller drains the returned receivers before `LoadSessionResponse`.
     /// When `mark_replay` is false (cursor-based reconnect), delta events are forwarded without `_meta.isReplay`. They are truly new events the client has not seen.
-    pub(super) fn replay_session_updates_from_offset_enqueue(
+    pub(super) async fn replay_session_updates_from_offset_enqueue(
         &self,
         session_id: &acp::SessionId,
         updates_file_path: &Option<PathBuf>,
-        from_offset: u64,
+        cursor: ReplayCursor,
         persist_data: Option<&serde_json::Value>,
         target_client_id: Option<&serde_json::Value>,
         mark_replay: bool,
         skip_local_background_tasks: bool,
     ) -> Vec<ReplayCompletionRx> {
-        use std::io::{Read, Seek, SeekFrom};
-
-        let Some(updates_path) = updates_file_path.as_ref() else {
-            return Vec::new();
-        };
-
-        let mut file = match std::fs::File::open(updates_path) {
-            Ok(f) => f,
-            Err(_) => return Vec::new(),
-        };
-        if file.seek(SeekFrom::Start(from_offset)).is_err() {
+        if updates_file_path.is_none() {
             return Vec::new();
         }
-        let mut contents = String::new();
-        if file.read_to_string(&mut contents).is_err() || contents.is_empty() {
+        let Some(handle) = self.resident_handle(session_id) else {
             return Vec::new();
-        }
-
-        let live_lines = crate::session::storage::filter_delta_replay_lines(&contents);
+        };
+        let current = match handle
+            .sync_and_pin()
+            .await
+            .and_then(ReplayCursor::from_snapshot)
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!(%error, session_id = %session_id.0, "cannot resume replay snapshot");
+                return Vec::new();
+            }
+        };
+        let live_lines = cursor.delta(&current);
         let delta_count = live_lines.len();
 
         let mut completions = Vec::with_capacity(live_lines.len());
@@ -416,7 +471,7 @@ impl MvpAgent {
             tracing::info!(
                 session_id = %session_id.0,
                 delta_count,
-                from_offset,
+                previous_bytes = cursor.0.len(),
                 "Delta replay enqueued updates (drain pending)"
             );
         }
@@ -503,4 +558,20 @@ mod drain_tests {
         tx1.send(Ok(())).unwrap();
         drain_all.await;
     }
+}
+
+#[test]
+fn delta_revalidates_a_rewritten_prefix_and_deduplicates_event_ids() {
+    let a = r#"{"params":{"_meta":{"eventId":"a"}}}"#;
+    let b = r#"{"params":{"_meta":{"eventId":"b"}}}"#;
+    let c = r#"{"params":{"_meta":{"eventId":"c"}}}"#;
+    let initial = ReplayCursor(format!("{a}\n{b}\n"));
+    let appended = ReplayCursor(format!("{a}\n{b}\n{c}\n"));
+    assert_eq!(initial.delta(&appended), [c]);
+    let repeated = ReplayCursor(format!("{a}\n{b}\n{b}\n{c}\n{c}\n"));
+    assert_eq!(initial.delta(&repeated), [c]);
+    let moved = ReplayCursor(format!("{a}\n{c}\n{b}\n"));
+    assert_eq!(initial.delta(&moved), [c]);
+    let shorter = ReplayCursor(format!("{c}\n"));
+    assert_eq!(initial.delta(&shorter), [c]);
 }

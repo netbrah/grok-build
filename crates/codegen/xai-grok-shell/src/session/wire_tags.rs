@@ -57,6 +57,19 @@ pub(crate) static REWIND_MARKER: LazyLock<String> = LazyLock::new(|| {
     })
 });
 
+pub(crate) static COMPACTION_CHECKPOINT: LazyLock<String> = LazyLock::new(|| {
+    tagged_discriminant(&XaiSessionUpdate::CompactionCheckpoint(Box::new(
+        crate::extensions::notification::CompactionCheckpointInfo {
+            checkpoint_id: String::new(),
+            prompt_index_at_compaction: 0,
+            checkpoint_file: String::new(),
+            auto_continue: None,
+            schema_version: 1,
+            created_at: String::new(),
+        },
+    )))
+});
+
 pub(crate) static TASK_BACKGROUNDED: LazyLock<String> = LazyLock::new(|| {
     tagged_discriminant(&XaiSessionUpdate::TaskBackgrounded {
         tool_call_id: String::new(),
@@ -98,6 +111,7 @@ pub(crate) static TASK_COMPLETED: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// The quoted key means it cannot match the bare discriminant escaped inside user content.
+#[cfg(test)]
 pub(crate) static USER_MESSAGE_CHUNK_PREFIX: LazyLock<String> =
     LazyLock::new(|| format!(r#""sessionUpdate":"{}""#, *USER_MESSAGE_CHUNK));
 
@@ -116,6 +130,7 @@ mod tests {
         assert_eq!(TOOL_CALL_UPDATE.as_str(), "tool_call_update");
         assert_eq!(TOOL_CALL_STATUS_IN_PROGRESS.as_str(), "in_progress");
         assert_eq!(REWIND_MARKER.as_str(), "rewind_marker");
+        assert_eq!(COMPACTION_CHECKPOINT.as_str(), "compaction_checkpoint");
         assert_eq!(TASK_BACKGROUNDED.as_str(), "task_backgrounded");
         assert_eq!(TASK_COMPLETED.as_str(), "task_completed");
         assert_eq!(

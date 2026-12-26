@@ -350,7 +350,7 @@ async fn rewind_rearms_failed_server_announcements() {
     local
         .run_until(async {
             let (gateway_tx, _) = tokio::sync::mpsc::unbounded_channel();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let persistence_tx = rewind_owner(None);
             let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
             let mut snap = actor.chat_state_handle.snapshot().await.expect("snapshot");
             snap.conversation = vec![

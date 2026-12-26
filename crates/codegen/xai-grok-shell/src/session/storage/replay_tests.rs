@@ -10,11 +10,20 @@ use super::replay::{
     resolve_replay_updates_path, stream_replay_updates_at, stream_replay_updates_at_hinted,
 };
 use super::{
-    PromptExtractEvent, ReplayEmission, SUMMARY_FILE, SessionUpdate, SessionUpdateEnvelope,
-    UPDATES_FILE, filter_rewind_lines, filter_rewind_updates, parse_prompt_extract_event,
-    strip_context_wrappers,
+    PromptExtractEvent, ReplayEmission, SessionUpdate, SessionUpdateEnvelope, UPDATES_FILE,
+    filter_rewind_lines, filter_rewind_updates, parse_prompt_extract_event, strip_context_wrappers,
 };
 use crate::session::wire_tags::AVAILABLE_COMMANDS_UPDATE;
+
+fn write_summary(dir: &std::path::Path) {
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    let bucket = dir.parent().unwrap();
+    let cwd = xai_grok_config::decode_cwd_from_dirname(bucket)
+        .unwrap_or_else(|| bucket.file_name().unwrap().to_string_lossy().into_owned());
+    // Exercise update replay independently of the legacy chat rebuild.
+    std::fs::write(dir.join("chat_history.jsonl"), b"").unwrap();
+    super::search_content::write_test_summary(dir, id, &cwd);
+}
 
 fn acp_envelope(session_update_json: &str) -> String {
     format!(
@@ -56,7 +65,7 @@ fn stream_replay_updates_at_surfaces_read_errors() {
     let grok_home = tempfile::tempdir().unwrap();
     let session_dir = grok_home.path().join("sessions").join("cwd").join("sess");
     std::fs::create_dir_all(&session_dir).unwrap();
-    std::fs::write(session_dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&session_dir);
     std::fs::create_dir(session_dir.join(UPDATES_FILE)).unwrap();
 
     let result = stream_replay_updates_at("sess", grok_home.path(), |_| {});
@@ -90,6 +99,7 @@ fn streaming_replay_applies_rewind_like_the_typed_path() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(UPDATES_FILE);
+    super::search_content::write_test_summary(dir.path(), "s", "/tmp");
     std::fs::write(&path, &raw).unwrap();
 
     let mut streamed = Vec::new();
@@ -918,7 +928,7 @@ fn stream_replay_collapses_tool_call_and_skips_in_progress() {
     let sid = "child-collapse";
     let dir = home.path().join("sessions").join("cwd").join(sid);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&dir);
     let tool = acp_envelope(
         r#"{"sessionUpdate":"tool_call","toolCallId":"t1","title":"bash","status":"pending"}"#,
     );
@@ -963,7 +973,7 @@ fn stream_replay_forwards_completed_tool_call_update_without_base() {
     let sid = "child-orphan-complete";
     let dir = home.path().join("sessions").join(&encoded).join(sid);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&dir);
     let done = acp_envelope(
         r#"{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","title":"solo"}"#,
     );
@@ -999,7 +1009,7 @@ fn stream_replay_forwards_xai_updates_in_file_order() {
     let sid = "child-xai";
     let dir = home.path().join("sessions").join("cwd").join(sid);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&dir);
     let compact = persist_xai_update(
         crate::extensions::notification::SessionUpdate::AutoCompactCompleted {
             tokens_before: Some(1_000),
@@ -1031,7 +1041,7 @@ fn stream_replay_forwards_persisted_line_meta() {
     let sid = "child-meta";
     let dir = home.path().join("sessions").join("cwd").join(sid);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&dir);
     let msg = acp_envelope_with_meta(
         r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}"#,
         r#"{"agentTimestampMs":1700000000000}"#,
@@ -1066,7 +1076,7 @@ fn xai_only_transcript_forwards_but_stays_empty() {
     let sid = "child-xai-only";
     let dir = home.path().join("sessions").join("cwd").join(sid);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&dir);
     let retry = persist_xai_update(crate::extensions::notification::SessionUpdate::RetryState(
         crate::extensions::notification::RetryState::Retrying {
             attempt: 1,
@@ -1101,7 +1111,7 @@ fn replay_would_emit_requires_an_emitting_acp_line() {
     let sid = "child-probe";
     let dir = home.path().join("sessions").join("cwd").join(sid);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&dir);
     let probe = |contents: &str| {
         std::fs::write(dir.join(UPDATES_FILE), contents).unwrap();
         replay_would_emit(sid, home.path(), ReplayPathHint::default()).unwrap()
@@ -1167,7 +1177,7 @@ fn child_fast_path_finds_updates_under_parent_encoded_cwd() {
     let sid = "child-fast";
     let dir = home.path().join("sessions").join(&encoded).join(sid);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&dir);
     std::fs::write(dir.join(UPDATES_FILE), "{}\n").unwrap();
     let path = resolve_replay_updates_path(
         sid,
@@ -1192,7 +1202,7 @@ fn child_fast_path_finds_updates_under_child_cwd() {
     let sid = "child-wt";
     let dir = home.path().join("sessions").join(&encoded).join(sid);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&dir);
     std::fs::write(dir.join(UPDATES_FILE), "{}\n").unwrap();
     let path = resolve_replay_updates_path(
         sid,
@@ -1215,7 +1225,7 @@ fn child_lookup_falls_back_when_fast_path_misses() {
     let sid = "relocated-child";
     let dir = home.path().join("sessions").join(&other).join(sid);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&dir);
     let line = acp_envelope(
         r#"{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hi"}}"#,
     );
@@ -1246,7 +1256,7 @@ fn child_lookup_hinted_only_skips_scan_when_fast_path_misses() {
     let sid = "relocated-child-hinted";
     let dir = home.path().join("sessions").join(&other).join(sid);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&dir);
     let line = acp_envelope(
         r#"{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hi"}}"#,
     );
@@ -1304,7 +1314,7 @@ fn stream_replay_eof_flushes_start_only_tool_call() {
     let sid = "child-eof-flush";
     let dir = home.path().join("sessions").join("cwd").join(sid);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&dir);
     let tool = persist_acp_update(acp::SessionUpdate::ToolCall(
         acp::ToolCall::new(acp::ToolCallId::new("t1"), "bash").status(acp::ToolCallStatus::Pending),
     ));
@@ -1343,7 +1353,7 @@ fn child_lookup_sees_session_created_after_prior_miss() {
     );
     let dir = home.path().join("sessions").join("cwd").join("late-child");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(SUMMARY_FILE), "{}").unwrap();
+    write_summary(&dir);
     std::fs::write(dir.join(UPDATES_FILE), "{}\n").unwrap();
     let path =
         resolve_replay_updates_path("late-child", home.path(), ReplayPathHint::default()).unwrap();

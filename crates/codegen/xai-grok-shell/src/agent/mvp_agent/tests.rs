@@ -1331,7 +1331,6 @@ pub(super) fn make_test_handle(
         plan_mode: std::sync::Arc::new(parking_lot::Mutex::new(
             crate::session::plan_mode::PlanModeTracker::new(std::path::PathBuf::from("/tmp")),
         )),
-        native_form_latch: Default::default(),
         force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         permission_handle: xai_grok_workspace::permission::PermissionHandle::allow_all(),
         attribution_callback: None,
@@ -2729,6 +2728,17 @@ fn insert_resident_session(agent: &MvpAgent, session_id: &str, cwd: &std::path::
     let mut handle = make_test_handle("test-model", false, None);
     handle.info.id = sid.clone();
     handle.info.cwd = cwd.to_string_lossy().into_owned();
+    let dir = cwd.join(session_id);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    handle.persistence_tx = tx;
+    tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            if let crate::session::persistence::PersistenceMsg::SyncAndPin { respond_to } = message
+            {
+                let _ = respond_to.send(crate::session::SessionTranscriptReader::open(&dir));
+            }
+        }
+    });
     agent.insert_resident(&sid, handle);
 }
 async fn upload_trace_error(
@@ -2740,9 +2750,38 @@ async fn upload_trace_error(
         "x.ai/feedback/upload-trace",
         serde_json::value::to_raw_value(&params).unwrap().into(),
     );
-    crate::extensions::feedback_trace::handle_upload_trace_for_test(agent, &request, session_dir)
-        .await
-        .expect_err("the gate must reject this request")
+    crate::extensions::feedback_trace::handle_upload_trace_with(
+        agent,
+        &request,
+        move |_config, path, archive| async move {
+            assert!(session_dir.is_some(), "unexpected trace upload");
+            assert_eq!(path, "sess/feedback_trace.tar.gz");
+            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive.as_slice()));
+            let names = tar
+                .entries()
+                .unwrap()
+                .map(|entry| {
+                    entry
+                        .unwrap()
+                        .path()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<_>>();
+            assert!(names.iter().any(|name| name == "sess/summary.json"));
+            assert!(
+                names.iter().all(|name| matches!(
+                    name.as_str(),
+                    "sess/summary.json" | "sess/chat_history.jsonl" | "sess/updates.jsonl"
+                )),
+                "{names:?}"
+            );
+            anyhow::bail!("test transport rejected the upload")
+        },
+    )
+    .await
+    .expect_err("the gate or test transport must reject this request")
 }
 const NOT_AVAILABLE: &str = "trace upload is not available";
 const NO_SESSION_DIR: &str = "session directory not found";
@@ -2951,8 +2990,9 @@ async fn upload_trace_team_account_rejects_even_the_exact_intent() {
 async fn upload_trace_archive_failure_uses_an_isolated_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let _env = trace_gate_env(tmp.path());
-    let session_dir = tmp.path().join("session");
+    let session_dir = tmp.path().join("sess");
     std::fs::create_dir(&session_dir).unwrap();
+    std::fs::write(session_dir.join("summary.json"), b"{}").unwrap();
     let agent = build_agent_with_auth(personal_xai_oauth_auth());
     make_trace_card_eligible(&agent);
     insert_resident_session(&agent, "sess", tmp.path());
@@ -2977,39 +3017,20 @@ async fn upload_trace_archive_failure_uses_an_isolated_directory() {
 async fn upload_trace_upload_failure_uses_an_isolated_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let _env = trace_gate_env(tmp.path());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-            let mut buf = vec![0u8; 65536];
-            let mut seen = Vec::new();
-            while let Ok(n) = stream.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let Some(chunk) = buf.get(..n) else {
-                    break;
-                };
-                seen.extend_from_slice(chunk);
-                if seen.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                )
-                .await;
-            let _ = stream.shutdown().await;
-        }
-    });
-    let session_dir = tmp.path().join("session");
-    std::fs::create_dir(&session_dir).unwrap();
-    std::fs::write(session_dir.join("summary.json"), "{}").unwrap();
+    let session_dir = tmp.path().join("sess");
+    let summary = crate::session::storage::search_content::test_summary(
+        "sess",
+        &tmp.path().to_string_lossy(),
+        "feedback",
+    );
+    crate::session::storage::journal_v2::import(
+        &session_dir,
+        vec![("summary.json".into(), serde_json::to_vec(&summary).unwrap())],
+    )
+    .unwrap();
+    std::fs::write(session_dir.join("unrelated"), b"not part of the snapshot").unwrap();
     let agent = build_agent_with_auth(personal_xai_oauth_auth());
     make_trace_card_eligible(&agent);
-    agent.cfg.borrow_mut().endpoints.cli_chat_proxy_base_url = Some(format!("http://{addr}"));
     insert_resident_session(&agent, "sess", tmp.path());
     let token = agent.issue_feedback_trace_upload_grant(acp::SessionId::new("sess"));
     let err = upload_trace_error(
@@ -3026,7 +3047,10 @@ async fn upload_trace_upload_failure_uses_an_isolated_directory() {
         err.to_string().contains("trace upload failed"),
         "got: {err}"
     );
-    server.abort();
+    assert!(
+        err.to_string()
+            .contains("test transport rejected the upload")
+    );
 }
 #[tokio::test]
 #[serial_test::serial]
@@ -3900,6 +3924,22 @@ fn find_model_by_id_prefers_key_then_falls_back_to_slug() {
 }
 fn write_updates(dir: &std::path::Path, lines: &[&str]) -> PathBuf {
     let path = dir.join("updates.jsonl");
+    let info = crate::session::info::Info {
+        id: acp::SessionId::new("s"),
+        cwd: "/workspace".into(),
+    };
+    let summary = crate::session::persistence::Summary::new(
+        &info,
+        crate::session::persistence::default_model_id(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("summary.json"),
+        serde_json::to_vec(&summary).unwrap(),
+    )
+    .unwrap();
+    // The abbreviated task snapshots exercise replay without rebuilding model messages.
+    std::fs::write(dir.join("chat_history.jsonl"), b"").unwrap();
     std::fs::write(&path, lines.join("\n")).unwrap();
     path
 }

@@ -2,6 +2,7 @@ use super::{
     resolve_local_session_any_cwd_in_root, resolve_local_session_ids_any_cwd_in_root,
     session_exists_for_cwd_in_root, session_exists_in_root,
 };
+use crate::session::storage::search_content::write_test_summary;
 use std::fs;
 use tempfile::TempDir;
 
@@ -15,7 +16,7 @@ fn returns_true_when_session_exists_under_matching_cwd() {
     let encoded = crate::util::grok_home::encode_cwd_dirname(cwd);
     let dir = root.join(&encoded).join(session_id);
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("summary.json"), b"{}").unwrap();
+    write_test_summary(&dir, session_id, cwd);
 
     assert!(session_exists_for_cwd_in_root(session_id, cwd, &root));
 }
@@ -46,7 +47,7 @@ fn session_under_different_cwd_is_not_considered_present() {
     let encoded_a = crate::util::grok_home::encode_cwd_dirname("/project/alpha");
     let dir_a = root.join(&encoded_a).join(session_id);
     fs::create_dir_all(&dir_a).unwrap();
-    fs::write(dir_a.join("summary.json"), b"{}").unwrap();
+    write_test_summary(&dir_a, session_id, "/project/alpha");
 
     // Global scan (old behaviour) finds it; this is the incorrect check
     assert!(
@@ -94,7 +95,7 @@ fn resolve_local_session_any_cwd_skips_stub_and_finds_real() {
     let encoded_a = crate::util::grok_home::encode_cwd_dirname(cwd_a);
     let dir_a = root.join(&encoded_a).join(session_id);
     fs::create_dir_all(&dir_a).unwrap();
-    fs::write(dir_a.join("summary.json"), b"{}").unwrap();
+    write_test_summary(&dir_a, session_id, "/project/alpha");
 
     // Images-only stub for the SAME id under cwd-B.
     let cwd_b = "/project/beta";
@@ -119,7 +120,7 @@ fn batch_resolver_loads_one_view_and_keeps_only_persisted_sessions() {
     let encoded = crate::util::grok_home::encode_cwd_dirname("/project/alpha");
     let persisted = root.join(&encoded).join("persisted");
     fs::create_dir_all(&persisted).unwrap();
-    fs::write(persisted.join("summary.json"), b"{}").unwrap();
+    write_test_summary(&persisted, "persisted", "/project/alpha");
     let stub = root.join(&encoded).join("stub").join("images");
     fs::create_dir_all(&stub).unwrap();
     fs::write(stub.join("image.png"), b"png").unwrap();

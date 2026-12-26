@@ -22,7 +22,9 @@ use crate::db::{
     HealAwareLogCounter, log_session_index_failure, search_db_path, search_index_exists,
     with_search_index, with_search_index_blocking,
 };
-use crate::doc::{UpsertOutcome, build_session_doc, upsert_unless_unchanged};
+#[cfg(test)]
+use crate::doc::build_session_doc;
+use crate::doc::{MAX_TRANSCRIPT_BYTES, UpsertOutcome, upsert_snapshot};
 use crate::fts::{META_KEY_BOOTSTRAP_CLAIM, META_KEY_LAST_BOOTSTRAP, SessionSearchRow};
 #[cfg(test)]
 use crate::fts::{META_KEY_SCHEMA_VERSION, SessionSearchIndex};
@@ -447,20 +449,17 @@ async fn upsert_session(
     session: &IndexableSession,
     extract: ContentExtractor,
 ) -> io::Result<UpsertOutcome> {
-    let (content, bytes_read) = if let Some(updates_path) = session.updates_path.clone() {
-        tokio::task::spawn_blocking(move || extract(&updates_path))
-            .await
-            .map_err(io::Error::other)??
-    } else {
+    let Some(dir) = session.session_dir.clone() else {
         return Ok(UpsertOutcome::NoContent);
     };
-    let doc = build_session_doc(session, content);
+    let id = session.session_id.clone();
     let db_path = search_db_path(root_dir);
-
     tokio::task::spawn_blocking(move || {
-        with_search_index(&db_path, |index| {
-            upsert_unless_unchanged(index, &doc, bytes_read)
-        })
+        let snapshot = extract(&dir, MAX_TRANSCRIPT_BYTES)?;
+        if snapshot.session.session_id != id {
+            return Err(io::Error::other("session changed during indexing"));
+        }
+        with_search_index(&db_path, |index| upsert_snapshot(index, &snapshot))
     })
     .await
     .map_err(io::Error::other)?
@@ -505,8 +504,8 @@ mod tests {
         }
     }
 
-    fn no_content(_path: &Path) -> io::Result<(String, u64)> {
-        Ok((String::new(), 0))
+    fn no_content(_path: &Path, _limit: u64) -> io::Result<crate::SessionContent> {
+        unreachable!("the fixture has no transcript")
     }
 
     fn session_is_indexed(root: &Path, query: &str) -> bool {
@@ -531,7 +530,7 @@ mod tests {
             cwd: cwd.to_string(),
             updated_at_unix: 1_700_000_000,
             title: title.to_string(),
-            updates_path: None,
+            session_dir: None,
         }
     }
 
@@ -543,7 +542,7 @@ mod tests {
         let _ = search_db_path(tmp.path());
 
         assert_eq!(
-            unix_mode(&tmp.path().join("sessions")),
+            unix_mode(&tmp.path().join("sessions-v2")),
             0o700,
             "sessions root must be 0700"
         );

@@ -67,7 +67,7 @@ impl SessionActor {
         RewindPointsResponse { rewind_points }
     }
 
-    /// Load user prompts from `updates.jsonl` in chronological order.
+    /// Load user prompts from the selected branch in chronological order.
     /// `RewindMarker` entries truncate the list back to the marker's target so only prompts from the current timeline are returned.
     /// Uses [`PromptExtractIterator`] which peeks at the `update.sessionUpdate` discriminant field without fully deserialising every notification.
     pub(super) fn load_user_prompts_from_updates(
@@ -94,27 +94,6 @@ impl SessionActor {
         Ok(prompts)
     }
 
-    /// Check whether a rewind must replay `updates.jsonl` to reconstruct the conversation: replay whenever a compaction has occurred.
-    /// Compaction collapses N+1 user messages into ~3, so the conversation in memory no longer has the User count `prompt_index` implies.
-    /// `truncate_to_prompt_index` counts User items to find the cut point, so it is wrong for ALL post-compaction targets, not just at the boundary.
-    async fn needs_compaction_replay(&self) -> bool {
-        let last = self
-            .chat_state_handle
-            .snapshot()
-            .await
-            .and_then(|s| s.last_compaction_prompt_index);
-        match last {
-            Some(compaction_at) => {
-                tracing::info!(
-                    compaction_at,
-                    "Compaction detected — using replay for rewind"
-                );
-                true
-            }
-            None => false,
-        }
-    }
-
     /// "Rewind to N" restores the state from before prompt N ran; prompts 0..N-1 are kept.
     /// `All`: roll back both conversation and files.
     /// `ConversationOnly`: roll back conversation, leave files untouched.
@@ -122,8 +101,6 @@ impl SessionActor {
         &self,
         request: RewindRequest,
     ) -> anyhow::Result<RewindResponse> {
-        self.signals_handle().mark_reverted();
-
         let target_index = request.target_prompt_index;
         let mode = request.mode;
         let wants_file_revert = matches!(mode, RewindMode::All | RewindMode::FilesOnly);
@@ -138,7 +115,19 @@ impl SessionActor {
         // Validate: target must be less than current prompt_index
         // FilesOnly reverts the on-disk snapshot index (bounded by `get_rewind_points`, not the conversation), so it is exempt
         // In bridge mode the conversation lives server-side and the chat-state prompt index is empty
-        let current_prompt_index = self.chat_state_handle.get_prompt_index().await;
+        // Keep the original image through the slow file checks and replay. The
+        // owner compares that exact conversation before accepting the branch.
+        let source = if wants_conversation_rewind {
+            Some(
+                self.chat_state_handle
+                    .snapshot()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("rewind source unavailable"))?,
+            )
+        } else {
+            None
+        };
+        let current_prompt_index = source.as_ref().map_or(0, |s| s.prompt_index);
         if mode != RewindMode::FilesOnly && target_index >= current_prompt_index {
             return Ok(RewindResponse {
                 success: false,
@@ -216,6 +205,48 @@ impl SessionActor {
             }
         }
 
+        // Validate the checkpoint before any file or conversation change.
+        // The owner orders the pin after buffered updates in its local FIFO.
+        // Compaction breaks the correspondence between prompt indices and
+        // User items. Even targets after the compaction need update replay.
+        let replay = if source
+            .as_ref()
+            .is_some_and(|s| s.last_compaction_prompt_index.is_some())
+        {
+            let (respond_to, rx) = tokio::sync::oneshot::channel();
+            self.notifications
+                .persistence_tx
+                .send(PersistenceMsg::SyncAndPin { respond_to })
+                .map_err(|_| anyhow::anyhow!("rewind snapshot unavailable"))?;
+            let snapshot = rx.await??;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::session::helpers::replay::replay_snapshot(&snapshot, target_index)
+            })
+            .await?;
+            match result {
+                Ok(result) if result.prompt_index_reached == target_index => Some(result),
+                result => {
+                    let message = result.err().map(|e| e.to_string()).unwrap_or_else(|| {
+                        "the selected branch no longer contains the requested prompt".to_owned()
+                    });
+                    return Ok(RewindResponse {
+                        success: false,
+                        target_prompt_index: target_index,
+                        mode,
+                        reverted_files: vec![],
+                        clean_files,
+                        conflicts,
+                        prompt_text: None,
+                        error: Some(format!(
+                            "Cannot rewind to prompt #{target_index}: {message}"
+                        )),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
         // ── Preview mode (force=false): pure dry run, no mutations ────
         // Return what WOULD happen so the TUI can show a confirmation modal
         if !request.force {
@@ -238,133 +269,48 @@ impl SessionActor {
 
         // ── Commit mode (force=true): execute the rewind ─────────────
 
-        // Execute file revert
-        let mut reverted_files = Vec::new();
-        if wants_file_revert {
-            for (rel_path, content) in files_to_revert {
-                match &content {
-                    Some(data) => {
-                        if let Err(e) = self
-                            .tool_context
-                            .fs
-                            .write_file(&rel_path, data.as_bytes())
-                            .await
-                        {
-                            tracing::warn!(?e, "Failed to restore file during rewind");
-                            continue;
-                        }
-                    }
-                    None => {
-                        if self
-                            .tool_context
-                            .fs
-                            .exists(&rel_path)
-                            .await
-                            .unwrap_or(false)
-                            && let Err(e) = self.tool_context.fs.delete_file(&rel_path).await
-                        {
-                            tracing::warn!(?e, "Failed to delete file during rewind");
-                        }
-                    }
-                }
-                reverted_files.push(rel_path.to_string());
-            }
-        }
-
         // Execute conversation rewind
         let mut prompt_text: Option<String> = None;
-        if wants_conversation_rewind {
-            let session_dir = crate::session::persistence::session_dir(&self.session_info);
-            let updates_path = session_dir.join("updates.jsonl");
-
-            if let Some(snap) = self.chat_state_handle.snapshot().await {
-                prompt_text = snap.prompt_texts.get(target_index).cloned();
-            }
-
-            // Store for edit-and-retry detection in the next prompt() call
-            if let Ok(mut pending) = self.rewind_pending_prompt.lock() {
-                *pending = prompt_text.clone();
-            }
-
-            let needs_replay = self.needs_compaction_replay().await;
-
-            let mut conversation = self.chat_state_handle.get_conversation().await;
-
-            // Cross-compaction replay recomputes whether a compaction summary survives; `None` keeps the existing marker (standard truncation)
-            let mut replay_compaction_marker: Option<Option<usize>> = None;
-
-            if needs_replay {
-                // Cross-compaction rewind: reconstruct the conversation from updates.jsonl
-                // Run on the blocking pool since replay does synchronous file I/O (reading checkpoint files and scanning updates.jsonl)
-                let replay_updates = updates_path.clone();
-                let replay_session_dir = session_dir.clone();
-                let replay_target = target_index;
-                let replay_result = tokio::task::spawn_blocking(move || {
-                    crate::session::helpers::replay::replay_to_prompt(
-                        &replay_updates,
-                        &replay_session_dir,
-                        replay_target,
-                    )
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("spawn_blocking panicked: {e}"))?;
-                match replay_result {
-                    Ok(replay_result) => {
-                        tracing::info!(
-                            target_index,
-                            prompt_index_reached = replay_result.prompt_index_reached,
-                            conversation_len = replay_result.conversation.len(),
-                            "Cross-compaction rewind: conversation reconstructed via replay"
-                        );
-                        // The rebuilt conversation drops the summary unless a checkpoint survived
-                        // Carry the recomputed marker to the snapshot restore so the stale value isn't reused
-                        replay_compaction_marker = Some(replay_result.last_compaction_prompt_index);
-                        // The replay result may or may not include the session preamble (System and User(user_info)).
-                        // Raw updates (target < compaction_at): replay only accumulates user/agent turns from updates.jsonl.
-                        // Prepend System and the original User(user_info) so the model sees the same preamble it originally saw.
-                        if matches!(
-                            replay_result.conversation.first(),
-                            Some(ConversationItem::System(_))
-                        ) {
-                            conversation = replay_result.conversation;
-                        } else {
-                            // Keep System (index 0)
-                            // Replace User(user_info) at index 1 with the original from the checkpoint if available, otherwise keep the current one
-                            //
-                            // These are the only raw-index conversation cuts in the shell, and
-                            // `sampling::conversation::tests` pins that count: they keep the
-                            // session PREAMBLE (`System` at 0, `User(user_info)` at 1), so index 1
-                            // cannot be a discovery half, and everything from the cut onward is
-                            // replaced wholesale by the replayed conversation — which the replay
-                            // path itself cut pair-atomically. A pair therefore cannot straddle
-                            // either trim (apex-waj.21 review F-4).
-                            if let Some(ui0) = replay_result.original_user_info {
-                                conversation.truncate(1); // keep System only
-                                conversation.push(ConversationItem::user(ui0));
-                            } else {
-                                conversation.truncate(2); // keep System + current user_info
-                            }
-                            conversation.extend(replay_result.conversation);
-                        }
+        if let Some(mut snap) = source {
+            prompt_text = snap.prompt_texts.get(target_index).cloned();
+            let mut conversation = std::mem::take(&mut snap.conversation);
+            let expected = xai_chat_state::CompactionSnapshot::of(&conversation);
+            if let Some(replay_result) = replay {
+                tracing::info!(
+                    target_index,
+                    prompt_index_reached = replay_result.prompt_index_reached,
+                    conversation_len = replay_result.conversation.len(),
+                    "Cross-compaction rewind: conversation reconstructed via replay"
+                );
+                // The rebuilt conversation drops the summary unless a checkpoint survived
+                // Carry the recomputed marker to the snapshot restore so the stale value isn't reused
+                snap.last_compaction_prompt_index = replay_result.last_compaction_prompt_index;
+                // The replay result may or may not include the session preamble (System and User(user_info)).
+                // Before compaction, replay only accumulates the original user and agent turns.
+                // Prepend System and the original User(user_info) so the model sees the same preamble it originally saw.
+                if matches!(
+                    replay_result.conversation.first(),
+                    Some(ConversationItem::System(_))
+                ) {
+                    conversation = replay_result.conversation;
+                } else {
+                    // Keep System (index 0)
+                    // Replace User(user_info) at index 1 with the original from the checkpoint if available, otherwise keep the current one
+                    //
+                    // These are the only raw-index conversation cuts in the shell, and
+                    // `sampling::conversation::tests` pins that count: they keep the
+                    // session PREAMBLE (`System` at 0, `User(user_info)` at 1), so index 1
+                    // cannot be a discovery half, and everything from the cut onward is
+                    // replaced wholesale by the replayed conversation — which the replay
+                    // path itself cut pair-atomically. A pair therefore cannot straddle
+                    // either trim (apex-waj.21 review F-4).
+                    if let Some(ui0) = replay_result.original_user_info {
+                        conversation.truncate(1); // keep System only
+                        conversation.push(ConversationItem::user(ui0));
+                    } else {
+                        conversation.truncate(2); // keep System + current user_info
                     }
-                    Err(e) => {
-                        tracing::error!(
-                            ?e,
-                            target_index,
-                            "Cross-compaction replay failed — rewind aborted"
-                        );
-                        // No fallback to truncation: post-compaction conversations have wrong user-message counts
-                        return Ok(RewindResponse {
-                            success: false,
-                            target_prompt_index: target_index,
-                            mode,
-                            reverted_files: vec![],
-                            clean_files: vec![],
-                            conflicts: vec![],
-                            prompt_text: None,
-                            error: Some(format!("Cannot rewind to prompt #{target_index}: {e}")),
-                        });
-                    }
+                    conversation.extend(replay_result.conversation);
                 }
             } else {
                 // Standard rewind: truncate the in-memory conversation
@@ -378,19 +324,27 @@ impl SessionActor {
             self.cancel_active_sampling_requests();
             self.cancel_pending_image_strips_for_rewind();
             self.cancel_pending_model_bound_strips_for_rewind();
-            self.chat_state_handle.replace_conversation_guarded(conversation);
-            // Use a snapshot to set the correct prompt_index and truncated prompt_texts.
-            // The actor's TruncateToPromptIndex doesn't apply here because the conversation was already truncated locally
-            // Instead, snapshot and restore with the corrected fields
-            if let Some(mut snap) = self.chat_state_handle.snapshot().await {
-                snap.prompt_index = target_index;
-                snap.prompt_texts.truncate(target_index);
-                // Cross-compaction rewind recomputes the marker (the rebuilt conversation may have dropped the summary)
-                // Standard truncation keeps the existing marker
-                let new_marker =
-                    replay_compaction_marker.unwrap_or(snap.last_compaction_prompt_index);
-                snap.last_compaction_prompt_index = new_marker;
-                self.chat_state_handle.restore_snapshot(snap);
+            let (respond_to, rx) = tokio::sync::oneshot::channel();
+            self.notifications
+                .persistence_tx
+                .send(PersistenceMsg::Rewind {
+                    expected,
+                    items: conversation.clone(),
+                    target: target_index,
+                    respond_to,
+                })
+                .map_err(|_| anyhow::anyhow!("rewind owner unavailable"))?;
+            rx.await??;
+
+            // The checked commit moved the branch and published the selected
+            // updates. Install conversation, counters and marker as one image.
+            snap.conversation = conversation;
+            snap.prompt_index = target_index;
+            snap.prompt_texts.truncate(target_index);
+            snap.estimate_at_last_response = 0;
+            self.chat_state_handle.restore_rewound_history(snap);
+            if let Ok(mut pending) = self.rewind_pending_prompt.lock() {
+                *pending = prompt_text.clone();
             }
 
             // The conversation shrank: clear budget-based (size/schema) and stale per-turn suppression so compaction can run on the smaller context
@@ -410,12 +364,6 @@ impl SessionActor {
             // The rewind may have dropped failed-server reminders with the truncated turns, so still-down servers must re-announce
             // See rearm_failed_server_announcements for why connected fingerprints stay latched
             self.rearm_failed_server_announcements().await;
-
-            // Append a RewindMarker to updates.jsonl so replay can handle a branched timeline (updates.jsonl is append-only)
-            self.persist_xai_update_only(XaiSessionUpdate::RewindMarker {
-                target_prompt_index: target_index,
-                created_at: chrono::Utc::now().to_rfc3339(),
-            });
 
             // The turn summary and recap describe turns the rewind just removed
             // Abort in-flight side-calls and clear the persisted copies so session lists don't show stale work
@@ -448,6 +396,41 @@ impl SessionActor {
                     &session_dir,
                     idx,
                 );
+            }
+        }
+
+        self.signals_handle().mark_reverted();
+        // Execute file revert
+        let mut reverted_files = Vec::new();
+        if wants_file_revert {
+            for (rel_path, content) in files_to_revert {
+                match &content {
+                    Some(data) => {
+                        if let Err(e) = self
+                            .tool_context
+                            .fs
+                            .write_file(&rel_path, data.as_bytes())
+                            .await
+                        {
+                            tracing::warn!(?e, "Failed to restore file during rewind");
+                            continue;
+                        }
+                    }
+                    None => {
+                        if self
+                            .tool_context
+                            .fs
+                            .exists(&rel_path)
+                            .await
+                            .unwrap_or(false)
+                            && let Err(e) = self.tool_context.fs.delete_file(&rel_path).await
+                        {
+                            tracing::warn!(?e, "Failed to delete file during rewind");
+                            continue;
+                        }
+                    }
+                }
+                reverted_files.push(rel_path.to_string());
             }
         }
 
@@ -493,7 +476,7 @@ impl SessionActor {
 
     /// Out-of-band history repair (`x.ai/session/repair`) for a resident session.
     /// Runs `xai_chat_state::compaction_utils::repair_history` inside the chat-state actor, then flushes persistence.
-    /// The flush means `chat_history.jsonl` is rewritten on disk before the caller sees success.
+    /// The flush must finish before the caller sees success.
     pub(super) async fn handle_repair_history(
         &self,
         dry_run: bool,

@@ -6,7 +6,7 @@ fn test_session(session_id: &str, cwd: &str, title: &str) -> IndexableSession {
         cwd: cwd.to_string(),
         updated_at_unix: 1_700_000_000,
         title: title.to_string(),
-        updates_path: None,
+        session_dir: None,
     }
 }
 
@@ -41,29 +41,72 @@ fn test_build_session_doc_title_change_changes_hash() {
 }
 
 #[test]
-fn test_should_skip_session_large_file() {
-    use std::io::Write as _;
-    let mut f = tempfile::NamedTempFile::new().unwrap();
-    f.write_all(&[0u8; 1024]).unwrap();
-    f.flush().unwrap();
-
-    assert!(should_skip_session(f.path(), 512));
+fn logical_size_is_inclusive() {
+    assert!(!should_skip_session(0, 100));
+    assert!(!should_skip_session(1024, 1024));
+    assert!(should_skip_session(1025, 1024));
 }
 
 #[test]
-fn test_should_skip_session_exact_limit() {
-    use std::io::Write as _;
-    let mut f = tempfile::NamedTempFile::new().unwrap();
-    f.write_all(&[0u8; 1024]).unwrap();
-    f.flush().unwrap();
-
-    assert!(!should_skip_session(f.path(), 1024));
+fn stale_cut_cannot_replace_or_resurrect_a_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let index = SessionSearchIndex::open_or_create(&temp.path().join("search.sqlite")).unwrap();
+    let session = test_session("s1", "/ws", "title");
+    let snapshot = |text: &str, current: bool| crate::SessionContent {
+        session: session.clone(),
+        text: text.into(),
+        logical_bytes: text.len() as u64,
+        is_current: Box::new(move || current),
+    };
+    let old = snapshot("first", true);
+    let new = snapshot("other", true);
+    let stale = snapshot("first", false);
+    let apply = |input| upsert_snapshot(&index, input).unwrap();
+    assert!(matches!(apply(&old), UpsertOutcome::Indexed { .. }));
+    assert!(matches!(apply(&new), UpsertOutcome::Indexed { .. }));
+    assert!(matches!(apply(&new), UpsertOutcome::Unchanged { .. }));
+    assert!(matches!(apply(&stale), UpsertOutcome::Stale));
+    assert!(
+        index
+            .query("first", None, 10, 0, false)
+            .unwrap()
+            .results
+            .is_empty()
+    );
+    assert_eq!(
+        index
+            .query("other", None, 10, 0, false)
+            .unwrap()
+            .results
+            .len(),
+        1
+    );
+    index.delete_doc("s1").unwrap();
+    assert!(matches!(apply(&stale), UpsertOutcome::Stale));
+    assert!(index.get_content_hash("s1").unwrap().is_none());
 }
 
 #[test]
-fn test_should_skip_session_nonexistent_file() {
-    assert!(!should_skip_session(
-        Path::new("/nonexistent/updates.jsonl"),
-        100
+fn unchanged_text_keeps_cwd_and_recency_in_sync() {
+    let temp = tempfile::tempdir().unwrap();
+    let index = SessionSearchIndex::open_or_create(&temp.path().join("search.sqlite")).unwrap();
+    let mut snapshot = crate::SessionContent {
+        session: test_session("s1", "/previous", "title"),
+        text: "body".into(),
+        logical_bytes: 4,
+        is_current: Box::new(|| true),
+    };
+    upsert_snapshot(&index, &snapshot).unwrap();
+    snapshot.session.cwd = "/moved".into();
+    snapshot.session.updated_at_unix += 1;
+    assert!(matches!(
+        upsert_snapshot(&index, &snapshot).unwrap(),
+        UpsertOutcome::Indexed { .. }
     ));
+    let hits = index.query("body", None, 10, 0, false).unwrap().results;
+    let [hit] = hits.as_slice() else {
+        panic!("one matching session")
+    };
+    assert_eq!(hit.cwd, snapshot.session.cwd);
+    assert_eq!(hit.updated_at_unix, snapshot.session.updated_at_unix);
 }

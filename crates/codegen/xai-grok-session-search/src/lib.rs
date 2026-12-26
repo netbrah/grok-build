@@ -1,4 +1,4 @@
-//! Full-text search over local grok sessions, backed by a rebuildable SQLite FTS5 cache under `<grok home>/sessions/session_search.sqlite`.
+//! Full-text search over local grok sessions, backed by a rebuildable SQLite FTS5 cache under `<grok home>/sessions-v2/session_search.sqlite`.
 //!
 //! Layering, bottom up:
 //!
@@ -25,4 +25,6 @@ pub use manager::{
     SearchIndexManager, SearchIndexStatus, SessionSearchRequest, SessionSearchResponse,
     evict_session, execute_search,
 };
-pub use source::{ContentExtractor, IndexableSession, SessionSource, SessionSourceFactory};
+pub use source::{
+    ContentExtractor, IndexableSession, SessionContent, SessionSource, SessionSourceFactory,
+};

@@ -550,7 +550,6 @@ impl SamplingClient {
         &self,
         body: Value,
         headers: &GrokRequestHeaders<'_>,
-        native: &mut Option<NativeHistoryRequest>,
         seeds: &[Value],
         mut transport: ResponsesTransport<'_>,
         mut mode: PatchMode,
@@ -581,7 +580,6 @@ impl SamplingClient {
                 headers.conv_id
             };
             let attempt = self.frame_responses(&mut body, thread, seeds, mode)?;
-            self.guard_native_responses(native, &body)?;
             let streaming = !matches!(transport, ResponsesTransport::Unary);
             self.outbound_lint_gate(headers.model_id, &body, streaming)?;
             self.prepare_bearer().await;
@@ -1366,7 +1364,6 @@ mod tests {
                 .post_responses(
                     body,
                     &headers,
-                    &mut None,
                     &[],
                     ResponsesTransport::Unary,
                     PatchMode::Freeform,

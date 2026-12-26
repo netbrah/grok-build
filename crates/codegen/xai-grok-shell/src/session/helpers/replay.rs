@@ -1,7 +1,6 @@
 //! Replay pipeline for cross-compaction rewind.
 //!
-//! When rewinding to a prompt before a compaction boundary, the original messages are gone from the in-memory conversation and `chat_history.jsonl`.
-//! This module reconstructs the conversation by streaming `updates.jsonl` and handling `CompactionCheckpoint` / `RewindMarker` entries.
+//! Reconstruct earlier turns from selected updates and the checkpoint bytes at the same accepted cut.
 
 use std::io;
 use std::path::Path;
@@ -10,7 +9,8 @@ use crate::extensions::notification::{
     CompactionCheckpointFile, CompactionCheckpointInfo, SessionUpdate as XaiSessionUpdate,
 };
 use crate::sampling::ConversationItem;
-use crate::session::storage::{SessionUpdate, UpdatesIterator};
+use crate::session::SessionTranscriptReader;
+use crate::session::storage::SessionUpdate;
 
 #[derive(Debug)]
 pub struct ReplayResult {
@@ -32,13 +32,19 @@ pub fn find_latest_compaction_checkpoint(
 ) -> io::Result<Option<CompactionCheckpointInfo>> {
     use crate::session::storage::RawLinePeek;
 
-    let raw_contents = match std::fs::read_to_string(updates_path) {
-        Ok(s) if !s.is_empty() => s,
-        Ok(_) => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+    let Some(dir) = updates_path.parent() else {
+        return Ok(None);
     };
-
+    let view = match SessionTranscriptReader::open(dir) {
+        Ok(view) => view,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(bytes) = view.bytes(crate::session::storage::UPDATES_FILE) else {
+        return Ok(None);
+    };
+    let raw_contents = std::str::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if !raw_contents.contains("compaction_checkpoint") {
         return Ok(None);
     }
@@ -74,40 +80,32 @@ pub fn find_latest_compaction_checkpoint(
     Ok(latest)
 }
 
-/// Replay `updates.jsonl` to reconstruct the conversation at `target_prompt_index`.
-/// `RewindMarker`: discards accumulated state beyond the marker's target.
-/// `CompactionCheckpoint`: loads the checkpoint, or reads only `original_user_info`, based on whether the target is
-/// before or after the compaction boundary.
-///
-/// # Errors
-/// Fails iff the innermost base still installed at EOF is an unreadable checkpoint; any other unreadable
-/// checkpoint degrades with a warning.
+/// Cold read entry point used by recovery and replay parity tests.
 pub fn replay_to_prompt(
     updates_path: &Path,
     session_dir: &Path,
     target_prompt_index: usize,
 ) -> io::Result<ReplayResult> {
-    let Some(iter) = UpdatesIterator::open(updates_path)? else {
-        return Ok(ReplayResult {
-            conversation: vec![],
-            prompt_index_reached: 0,
-            original_user_info: None,
-            last_compaction_prompt_index: None,
-        });
-    };
+    if updates_path.parent() != Some(session_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mismatched rewind source",
+        ));
+    }
+    replay_snapshot(
+        &SessionTranscriptReader::open(session_dir)?,
+        target_prompt_index,
+    )
+}
 
+/// A checkpoint only matters if it remains the effective base after replay.
+pub(crate) fn replay_snapshot(
+    snapshot: &SessionTranscriptReader,
+    target_prompt_index: usize,
+) -> io::Result<ReplayResult> {
     let mut state = ReplayState::new(target_prompt_index);
-
-    for update_result in iter {
-        let update = match update_result {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::warn!(?e, "Skipping malformed update during replay");
-                continue;
-            }
-        };
-
-        state.process_update(&update, session_dir);
+    for update in snapshot.updates()? {
+        state.process_update(&update, snapshot);
     }
 
     // Flush any trailing partial messages.
@@ -209,12 +207,12 @@ impl ReplayState {
         }
     }
 
-    fn process_update(&mut self, update: &SessionUpdate, session_dir: &Path) {
+    fn process_update(&mut self, update: &SessionUpdate, snapshot: &SessionTranscriptReader) {
         match update {
             SessionUpdate::Xai(notification) => {
                 match &notification.update {
                     XaiSessionUpdate::CompactionCheckpoint(info) => {
-                        self.handle_checkpoint(info, session_dir);
+                        self.handle_checkpoint(info, snapshot);
                     }
                     XaiSessionUpdate::RewindMarker {
                         target_prompt_index,
@@ -244,12 +242,15 @@ impl ReplayState {
 
     /// Never fails: an unreadable checkpoint is pushed as a `blob: Err` base that a later checkpoint or rewind marker
     /// can still supersede.
-    fn handle_checkpoint(&mut self, info: &CompactionCheckpointInfo, session_dir: &Path) {
-        let checkpoint_path = session_dir.join(&info.checkpoint_file);
+    fn handle_checkpoint(
+        &mut self,
+        info: &CompactionCheckpointInfo,
+        snapshot: &SessionTranscriptReader,
+    ) {
         let compaction_at = info.prompt_index_at_compaction;
 
         if self.target < compaction_at {
-            match read_checkpoint_file(&checkpoint_path) {
+            match read_checkpoint_file(snapshot, info) {
                 Ok(file) => {
                     if self.original_user_info.is_none() {
                         self.original_user_info = file.original_user_info;
@@ -277,7 +278,7 @@ impl ReplayState {
         // Counting proceeds as if the blob loaded, so later markers and checkpoints resolve identically either way
         self.prompt_counter = compaction_at;
 
-        match read_checkpoint_file(&checkpoint_path) {
+        match read_checkpoint_file(snapshot, info) {
             Ok(file) => {
                 // handle_rewind needs original_user_info for the raw-updates prefix case even when the conversation is replaced
                 if self.original_user_info.is_none() {
@@ -529,21 +530,18 @@ impl ReplayState {
     }
 }
 
-fn read_checkpoint_file(path: &Path) -> io::Result<CompactionCheckpointFile> {
-    let bytes = std::fs::read(path).map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => io::Error::new(
+fn read_checkpoint_file(
+    snapshot: &SessionTranscriptReader,
+    info: &CompactionCheckpointInfo,
+) -> io::Result<CompactionCheckpointFile> {
+    let path = Path::new(&info.checkpoint_file);
+    let bytes = snapshot.bytes(&info.checkpoint_file).ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::NotFound,
             format!("Compaction checkpoint file missing: {}", path.display()),
-        ),
-        kind => io::Error::new(
-            kind,
-            format!(
-                "Compaction checkpoint file unreadable: {} ({e})",
-                path.display()
-            ),
-        ),
+        )
     })?;
-    let file: CompactionCheckpointFile = serde_json::from_slice(&bytes).map_err(|e| {
+    let file: CompactionCheckpointFile = serde_json::from_slice(bytes).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -552,6 +550,14 @@ fn read_checkpoint_file(path: &Path) -> io::Result<CompactionCheckpointFile> {
             ),
         )
     })?;
+    if file.checkpoint_id != info.checkpoint_id
+        || file.prompt_index_at_compaction != info.prompt_index_at_compaction
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "checkpoint identity does not match the accepted update",
+        ));
+    }
     if file.schema_version > 1 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -767,6 +773,7 @@ mod tests {
             line.push(b'\n');
             content.extend(line);
         }
+        crate::session::storage::search_content::write_test_summary(session_dir, "s1", "/tmp");
         std::fs::write(&updates_path, content).unwrap();
         replay_to_prompt(&updates_path, session_dir, target)
     }
@@ -939,6 +946,17 @@ mod tests {
         ];
 
         let result = try_replay_updates(&updates, tmp.path(), 4).unwrap();
+
+        let expected = crate::session::storage::filter_rewind_updates(updates);
+        assert_eq!(expected.len(), 5);
+        let selected = crate::session::SessionTranscriptReader::open(tmp.path())
+            .unwrap()
+            .updates()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(selected).unwrap(),
+            serde_json::to_value(expected).unwrap(),
+        );
 
         assert_eq!(
             vec!["sys", "summary1", "P2", "R2", "P3_prime", "R3_prime"],

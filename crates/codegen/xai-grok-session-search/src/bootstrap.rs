@@ -15,14 +15,13 @@ use crate::db::{
     HealAwareLogCounter, log_bootstrap_timeout, log_session_index_failure, search_db_path,
     sqlite_to_io_error, with_search_index, with_search_index_blocking,
 };
-use crate::doc::{UpsertOutcome, build_session_doc, should_skip_session, upsert_unless_unchanged};
+use crate::doc::{MAX_TRANSCRIPT_BYTES, UpsertOutcome, upsert_snapshot};
 use crate::fts::{META_KEY_BOOTSTRAP_CLAIM, META_KEY_LAST_BOOTSTRAP, SessionSearchIndex};
 use crate::recovery;
 use crate::source::{ContentExtractor, IndexableSession, SessionSource};
 
 const BOOTSTRAP_MAX_CONCURRENT: usize = 4;
 const BOOTSTRAP_PER_SESSION_TIMEOUT: Duration = Duration::from_secs(30);
-const BOOTSTRAP_MAX_FILE_SIZE: u64 = 30 * 1024 * 1024;
 
 /// Bootstrap coordination timing, injectable so tests run in milliseconds.
 struct BootstrapTiming {
@@ -454,31 +453,31 @@ async fn reindex_all(
     progress.bytes_read.store(0, Ordering::Relaxed);
 
     let start = Instant::now();
-    // The SessionSource reference cannot be shared across tasks, so each row carries its own transcript path taken during enumeration
+    let shared = SharedIndex::new();
+    // Record candidates before enumerating the store. A concurrent writer
+    // may insert a new session while the enumeration is still in progress.
+    let before_scan = {
+        let shared = shared.clone();
+        let db_path = search_db_path(root_dir);
+        tokio::task::spawn_blocking(move || {
+            shared.with(&db_path, SessionSearchIndex::indexed_revisions)
+        })
+        .await
+        .map_err(io::Error::other)??
+    };
     let sessions: Vec<IndexableSession> = source.list_sessions().await?;
     progress
         .total
         .store(sessions.len() as u64, Ordering::Relaxed);
     let expected_ids: HashSet<String> = sessions.iter().map(|s| s.session_id.clone()).collect();
 
-    let mut skipped_large = 0u64;
-    for session in &sessions {
-        if let Some(updates_path) = &session.updates_path
-            && should_skip_session(updates_path, BOOTSTRAP_MAX_FILE_SIZE)
-        {
-            skipped_large += 1;
-        }
-    }
-
     tracing::info!(
         total_sessions = sessions.len(),
-        skipped_large = skipped_large,
         "session search bootstrap starting"
     );
 
     let semaphore = Arc::new(Semaphore::new(BOOTSTRAP_MAX_CONCURRENT.max(1)));
     let root = root_dir.to_path_buf();
-    let shared = SharedIndex::new();
 
     let mut join_set = tokio::task::JoinSet::new();
 
@@ -489,7 +488,6 @@ async fn reindex_all(
         let shared = shared.clone();
         let claim_lost = Arc::clone(&claim_lost);
         let per_session_timeout = BOOTSTRAP_PER_SESSION_TIMEOUT;
-        let max_file_size = BOOTSTRAP_MAX_FILE_SIZE;
 
         join_set.spawn(async move {
             let _permit = semaphore
@@ -504,61 +502,28 @@ async fn reindex_all(
             }
 
             let session_id = session.session_id.clone();
-            let updates_path = session.updates_path.clone();
-
-            if let Some(ref path) = updates_path
-                && should_skip_session(path, max_file_size)
-            {
-                let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                tracing::debug!(
-                    session_id = %session_id,
-                    file_size = file_size,
-                    max_size = max_file_size,
-                    "skipping large session during bootstrap"
-                );
-                // Insert a title-only placeholder so title search still works; insert-if-absent so an existing (fuller) row is never touched
-                let doc = build_session_doc(&session, String::new());
-                let db_path = search_db_path(&root);
-                let shared = shared.clone();
-                let title_only = tokio::task::spawn_blocking(move || {
-                    shared.with(&db_path, |index| index.insert_doc_if_absent(&doc))
-                })
-                .await;
-                if let Err(e) = title_only.map_err(io::Error::other).and_then(|r| r) {
-                    log_session_index_failure(
-                        &session_id,
-                        &e,
-                        "failed to write title-only index row for large session",
-                    );
-                }
-                progress.skipped.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-
             match tokio::time::timeout(per_session_timeout, async move {
-                let (content, bytes_read) = if let Some(path) = updates_path {
-                    match tokio::task::spawn_blocking(move || extract(&path)).await {
-                        Ok(Ok(result)) => result,
-                        Ok(Err(e)) => return Err(e),
-                        Err(e) => return Err(io::Error::other(e)),
-                    }
-                } else {
+                let Some(dir) = session.session_dir else {
                     return Ok(UpsertOutcome::NoContent);
                 };
-
-                let doc = build_session_doc(&session, content);
+                let snapshot =
+                    tokio::task::spawn_blocking(move || extract(&dir, MAX_TRANSCRIPT_BYTES))
+                        .await
+                        .map_err(io::Error::other)??;
+                if snapshot.session.session_id != session.session_id {
+                    return Err(io::Error::other("session changed during bootstrap"));
+                }
                 let db_path = search_db_path(&root);
-
-                match tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     shared.with(&db_path, |index| {
-                        upsert_unless_unchanged(index, &doc, bytes_read)
+                        if claim_lost.load(Ordering::Acquire) {
+                            return Ok(UpsertOutcome::Stale);
+                        }
+                        upsert_snapshot(index, &snapshot)
                     })
                 })
                 .await
-                {
-                    Ok(result) => result,
-                    Err(e) => Err(io::Error::other(e)),
-                }
+                .map_err(io::Error::other)?
             })
             .await
             {
@@ -571,6 +536,10 @@ async fn reindex_all(
                         progress.bytes_read.fetch_add(bytes_read, Ordering::Relaxed);
                     }
                     UpsertOutcome::NoContent => {}
+                    UpsertOutcome::Stale | UpsertOutcome::Oversized => {
+                        progress.skipped.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
                 },
                 Ok(Err(e)) => {
                     log_session_index_failure(
@@ -621,6 +590,7 @@ async fn reindex_all(
                 chrono::Utc::now().timestamp(),
                 &token,
                 &expected_ids,
+                &before_scan,
             )? {
                 tracing::warn!("bootstrap claim lost; skipping stale orphan prune");
             }

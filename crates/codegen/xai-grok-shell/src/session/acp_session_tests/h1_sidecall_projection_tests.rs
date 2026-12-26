@@ -69,16 +69,6 @@ impl ChatPersistence for FileHistory {
         self.write(items);
     }
 
-    fn replace_history_for_strip_and_ack(
-        &mut self,
-        items: &[ConversationItem],
-    ) -> oneshot::Receiver<std::io::Result<()>> {
-        self.write(items);
-        let (reply, receiver) = oneshot::channel();
-        let _ = reply.send(Ok(()));
-        receiver
-    }
-
     fn flush(&mut self) {}
 }
 

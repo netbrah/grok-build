@@ -315,7 +315,7 @@ impl RewindPoint {
 }
 
 /// Lightweight metadata for a single rewind point: what the rewind picker needs (which prompts have snapshots, and when).
-/// It carries none of the (potentially huge) file contents. Produced by [`scan_rewind_point_metas`].
+/// It carries none of the (potentially huge) file contents. Produced by [`snapshot_metas`].
 #[derive(Debug)]
 pub struct RewindPointMeta {
     pub prompt_index: usize,
@@ -323,23 +323,9 @@ pub struct RewindPointMeta {
     pub num_file_snapshots: usize,
 }
 
-/// Open a `rewind_points.jsonl` for streaming. `NotFound` becomes `Ok(None)` (no file yet).
-/// Other I/O errors propagate so callers can distinguish "absent" from "transiently unreadable" and avoid discarding on-disk history.
-fn open_rewind_points(path: &Path) -> io::Result<Option<io::BufReader<std::fs::File>>> {
-    match std::fs::File::open(path) {
-        Ok(f) => Ok(Some(io::BufReader::new(f))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Stream-parse a `rewind_points.jsonl` file line-by-line (bounded memory; the file can be hundreds of MB), skipping malformed lines with a `warn!`.
-/// A missing file is `Ok(empty)`; a transient I/O error propagates as `Err` so callers don't treat an unreadable file as empty and drop history.
-/// This is the LENIENT reader; the rewrite path uses a STRICT read (see `merge_rewind_points_from`).
-fn read_rewind_jsonl_lines<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
-    let Some(mut reader) = open_rewind_points(path)? else {
-        return Ok(Vec::new());
-    };
+/// Deserialize one line at a time from the pinned, expanded rewind column.
+/// A malformed legacy record cannot hide later valid points.
+fn read_rewind_rows<T: serde::de::DeserializeOwned>(mut reader: &[u8]) -> io::Result<Vec<T>> {
     let mut out = Vec::new();
     let mut line = String::new();
     while reader.read_line(&mut line)? != 0 {
@@ -349,8 +335,7 @@ fn read_rewind_jsonl_lines<T: serde::de::DeserializeOwned>(path: &Path) -> io::R
                 Ok(v) => out.push(v),
                 Err(e) => tracing::warn!(
                     error = %e,
-                    path = %path.display(),
-                    "skipping malformed rewind_points.jsonl line"
+                    "skipping malformed rewind point"
                 ),
             }
         }
@@ -359,9 +344,22 @@ fn read_rewind_jsonl_lines<T: serde::de::DeserializeOwned>(path: &Path) -> io::R
     Ok(out)
 }
 
-/// Read all rewind points (full content) for the on-demand historical load.
+#[cfg(test)]
+fn fixture_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        value => value,
+    }
+}
+
+#[cfg(test)]
 fn read_rewind_points_file(path: &Path) -> io::Result<Vec<RewindPoint>> {
-    read_rewind_jsonl_lines(path)
+    read_rewind_rows(&fixture_bytes(path)?)
+}
+
+#[cfg(test)]
+fn scan_rewind_point_metas(path: &Path) -> io::Result<Vec<RewindPointMeta>> {
+    snapshot_metas(&fixture_bytes(path)?)
 }
 
 /// Counts the entries of a JSON map without allocating its keys or values.
@@ -393,16 +391,15 @@ impl<'de> Deserialize<'de> for MapEntryCount {
     }
 }
 
-/// Cheaply scan `rewind_points.jsonl` for per-point metadata, streaming without allocating file-content `String`s.
-/// It never advertises a rewind target that won't materialize.
-fn scan_rewind_point_metas(path: &Path) -> io::Result<Vec<RewindPointMeta>> {
+/// Count file snapshots without allocating their contents.
+fn snapshot_metas(bytes: &[u8]) -> io::Result<Vec<RewindPointMeta>> {
     #[derive(Deserialize)]
     struct MetaRow {
         prompt_index: usize,
         created_at: DateTime<Utc>,
         file_snapshots: MapEntryCount,
     }
-    Ok(read_rewind_jsonl_lines::<MetaRow>(path)?
+    Ok(read_rewind_rows::<MetaRow>(bytes)?
         .into_iter()
         .map(|r| RewindPointMeta {
             prompt_index: r.prompt_index,
@@ -446,15 +443,15 @@ pub fn merge_rewind_points_from(
     points
 }
 
-/// The tracker maintains a list of rewind points, one per user prompt. A tracker built via [`with_lazy_source`] does NOT read the (potentially huge) persisted rewind points up front, so resuming a session is cheap.
-/// The picker uses the metadata-only [`get_rewind_point_metas`].
+/// Stores one rewind point per prompt. Historical points share one immutable
+/// source across picker previews and execution, even when the session rotates.
 #[derive(Debug)]
 pub struct FileStateTracker {
     /// All rewind points for this session, indexed by prompt_index
     rewind_points: Arc<Mutex<HashMap<usize, RewindPoint>>>,
     current_prompt_index: Arc<Mutex<Option<usize>>>,
-    /// Deferred historical source: `Some(path)` until the points are lazily loaded (then `None`); `None` from the start without a lazy source.
-    lazy_source: Arc<Mutex<Option<PathBuf>>>,
+    /// Consumed only after successfully materializing the historical points.
+    lazy_source: Arc<Mutex<Option<Arc<[u8]>>>>,
 }
 
 impl Default for FileStateTracker {
@@ -472,35 +469,35 @@ impl FileStateTracker {
         }
     }
 
-    /// Create a tracker that lazily loads its historical rewind points from `lazy_path` on first rewind access (resume path).
-    /// The in-memory set starts empty; on load, live captures win over disk (`or_insert`).
-    pub fn with_lazy_source(lazy_path: PathBuf) -> Self {
+    /// Keep the accepted snapshot bytes while deferring the expensive file
+    /// content decode until the first rewind. Live captures take precedence.
+    pub fn from_rewind_snapshot(bytes: Vec<u8>) -> Self {
         Self {
-            rewind_points: Arc::new(Mutex::new(HashMap::new())),
-            current_prompt_index: Arc::new(Mutex::new(None)),
-            lazy_source: Arc::new(Mutex::new(Some(lazy_path))),
+            lazy_source: Arc::new(Mutex::new(Some(bytes.into()))),
+            ..Self::new()
         }
     }
 
-    /// Materialize the deferred historical rewind points (no-op if already loaded or no lazy source). In-memory points win over disk via `or_insert`, so concurrent live captures are never lost.
-    /// The source is consumed only on a SUCCESSFUL read.
+    #[cfg(test)]
+    fn with_lazy_source(path: PathBuf) -> Self {
+        Self::from_rewind_snapshot(fixture_bytes(&path).unwrap())
+    }
+
     async fn ensure_historical_loaded(&self) {
         let mut source = self.lazy_source.lock().await;
-        // Clone the path so we can clear `source` after a successful read.
-        let Some(path) = source.clone() else {
-            return; // already loaded, or never lazy
-        };
-        let loaded = match read_rewind_points_file(&path) {
-            Ok(points) => points,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    path = %path.display(),
-                    "deferred rewind-point load failed; leaving lazy source set to retry"
-                );
-                return;
-            }
-        };
+        let Some(bytes) = source.clone() else { return };
+        let loaded =
+            match tokio::task::spawn_blocking(move || read_rewind_rows::<RewindPoint>(&bytes))
+                .await
+                .map_err(io::Error::other)
+                .and_then(|r| r)
+            {
+                Ok(points) => points,
+                Err(e) => {
+                    tracing::warn!(error = %e, "deferred rewind-point load failed");
+                    return;
+                }
+            };
         if !loaded.is_empty() {
             let mut points = self.rewind_points.lock().await;
             for p in loaded {
@@ -668,7 +665,7 @@ impl FileStateTracker {
         result
     }
 
-    /// Lightweight metadata for every known rewind point, for the rewind picker. Combines in-memory points with a metadata-only scan of the lazy disk source.
+    /// Lightweight metadata for every known rewind point, for the rewind picker. Combines in-memory points with a metadata-only scan of the pinned snapshot.
     /// It never materializes file contents and never consumes the source, so a later rewind still does the full load.
     pub async fn get_rewind_point_metas(&self) -> Vec<RewindPointMeta> {
         let source = self.lazy_source.lock().await;
@@ -688,8 +685,12 @@ impl FileStateTracker {
                 })
                 .collect()
         };
-        if let Some(path) = source.as_ref() {
-            match scan_rewind_point_metas(path) {
+        if let Some(bytes) = source.clone() {
+            match tokio::task::spawn_blocking(move || snapshot_metas(&bytes))
+                .await
+                .map_err(io::Error::other)
+                .and_then(|r| r)
+            {
                 Ok(scanned) => {
                     for meta in scanned {
                         metas.entry(meta.prompt_index).or_insert(meta);
@@ -697,7 +698,6 @@ impl FileStateTracker {
                 }
                 Err(e) => tracing::warn!(
                     error = %e,
-                    path = %path.display(),
                     "rewind-point metadata scan failed; picker shows in-memory points only"
                 ),
             }
@@ -1332,7 +1332,9 @@ mod tests {
             0
         );
 
-        // The metadata scan must NOT consume the lazy source: a later rewind operation still gets the full file-content snapshots
+        // Replacing the old file between preview and execution cannot change
+        // which snapshots the tracker restores.
+        std::fs::write(file.path(), b"").unwrap();
         assert!(tracker.get_rewind_point(0).await.is_none());
         let points = tracker.get_rewind_points().await;
         assert_eq!(points.len(), 3);

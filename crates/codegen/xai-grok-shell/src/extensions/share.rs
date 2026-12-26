@@ -10,7 +10,6 @@ use super::{ExtResult, parse_params, to_raw_response};
 use crate::agent::MvpAgent;
 use crate::remote::client::BackendClient;
 use crate::session::export::{ExportedMessage, ExportedSession};
-use crate::session::info::Info as SessionInfo;
 use crate::session::persistence::list_summaries;
 use crate::session::share::{ShareSessionRequest, ShareSessionResponse};
 use crate::upload::trace::{SessionMetadataType, upload_session_metadata};
@@ -53,27 +52,27 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
             .data("Session sharing is disabled for your team's data retention policy"));
     }
 
-    // Find session info by searching through summaries
-    let summaries = list_summaries(None).await.map_err(|e| {
-        acp::Error::internal_error().data(format!("Failed to list sessions: {}", e))
-    })?;
-
-    let summary = summaries
-        .iter()
-        .find(|s| s.info.id.0.as_ref() == request.session_id.as_str())
-        .ok_or_else(|| acp::Error::resource_not_found(Some("Session not found".into())))?;
-
-    // Get turn number from the summary we already loaded
-    let current_turn = summary.next_trace_turn.saturating_sub(1);
-
-    let info = SessionInfo {
-        id: acp::SessionId::new(request.session_id.clone()),
-        cwd: summary.info.cwd.clone(),
+    let session_id = acp::SessionId::new(request.session_id.clone());
+    let read_error = |error: std::io::Error| {
+        acp::Error::internal_error().data(format!("Failed to load session: {error}"))
     };
-
-    let exported = ExportedSession::from_local_session(&info)
+    let (info, snapshot) = match agent.session_handle_waiting_for_load(&session_id).await {
+        Some(handle) if !handle.persistence_tx.is_closed() => {
+            let snapshot = handle.sync_and_pin().await.map_err(read_error)?;
+            (handle.info, Some(snapshot))
+        }
+        _ => {
+            let summaries = list_summaries(None).await.map_err(read_error)?;
+            let summary = summaries
+                .into_iter()
+                .find(|s| s.info.id == session_id)
+                .ok_or_else(|| acp::Error::resource_not_found(Some("Session not found".into())))?;
+            (summary.info, None)
+        }
+    };
+    let (exported, current_turn) = ExportedSession::from_local_session(&info, snapshot)
         .await
-        .map_err(|e| acp::Error::internal_error().data(format!("Failed to load session: {}", e)))?;
+        .map_err(read_error)?;
 
     if exported.messages.is_empty() {
         return Err(acp::Error::invalid_params().data("No messages to share yet"));
@@ -97,8 +96,7 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
         .await;
     }
 
-    // Resident session (latch replace-safety R1): the live RemoteSync does the upsert+save with its own metadata,
-    // inside its FIFO; the disk-built metadata above would replace the live nativeFormLatch with a stale one.
+    // A resident sync task orders this share with its live metadata updates.
     // A resident session without a RemoteSync (Local/ZDR) has no live remote writer and takes the direct path.
     if let Some(share_url) = share_through_resident_sync(agent, &request.session_id, &exported).await? {
         if let Some(mut ctx) = trace_context {
@@ -114,36 +112,9 @@ async fn handle_share_session(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtRe
     // The `save_session_data` call may fail with 413 for very large sessions; that is acceptable because the data is already in cloud storage
     let client = BackendClient::new().with_auth_manager(agent.auth_manager.clone());
     let agent_id = agent_id();
-    // Writeback session reaching the direct path (latch replace-safety R2/R3 and R-lrs-r1, Ruling R-8.1a): a
-    // dormant session, or a resident one whose actor channel closed or has no RemoteSync, must not post its disk
-    // copy. Carry the remote latch through instead; a failed remote read sends no metadata write and errors out.
-    // Only Local storage keeps the direct disk path (ZDR teams were rejected above).
-    let carried = if agent.is_writeback_storage() {
-        let body = crate::remote::latch_carry::metadata_with_remote_latch(
-            &client,
-            &request.session_id,
-            &exported.metadata,
-        )
+    let share_url = client
+        .share_session(&exported, &agent_id)
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to read remote metadata for share");
-            acp::Error::internal_error().data(format!(
-                "Failed to share session: remote metadata unreadable: {}",
-                e
-            ))
-        })?;
-        Some(body)
-    } else {
-        None
-    };
-    let share_url = match carried {
-        Some(body) => {
-            client
-                .share_session_with_metadata(&exported, Some(body), &agent_id)
-                .await
-        }
-        None => client.share_session(&exported, &agent_id).await,
-    }
         .map_err(|e| {
             tracing::error!(error = %e, "Failed to share session with backend");
             acp::Error::internal_error().data(format!("Failed to share session: {}", e))

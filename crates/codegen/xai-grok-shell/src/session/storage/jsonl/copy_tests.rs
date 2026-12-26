@@ -1,6 +1,7 @@
 use crate::sampling::ConversationItem;
+use crate::session::SessionTranscriptReader;
 use crate::session::info::Info;
-use crate::session::persistence::{CHAT_FORMAT_VERSION, default_model_id};
+use crate::session::persistence::default_model_id;
 use crate::session::storage::{
     CopySessionOptions, JsonlStorageAdapter, SessionUpdate, StorageAdapter,
 };
@@ -139,10 +140,9 @@ async fn copy_session_data_fork_truncates_live_branch_inclusive() {
     assert_eq!(result.chat_messages_copied, 2, "P0 + A0 in model context");
 }
 
-/// Without a `target_prompt_index`, every line streams through: rewind markers and dead branches survive a plain fork.
-/// A regression that routes the default path through the rewind filter would strip them silently.
+/// Full forks keep only the accepted branch, including the retried prompt.
 #[tokio::test]
-async fn copy_session_data_without_prompt_target_preserves_dead_branches() {
+async fn copy_session_data_without_prompt_target_keeps_only_accepted_updates() {
     let temp_dir = TempDir::new().unwrap();
     let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
     let sid = "src-dead-branch";
@@ -173,129 +173,71 @@ async fn copy_session_data_without_prompt_target_preserves_dead_branches() {
         .copy_session_data(&source_info, &target_info, CopySessionOptions::default())
         .await
         .unwrap();
-    assert_eq!(
-        result.updates_copied, 5,
-        "dead branch and rewind marker must survive a plain fork"
-    );
+    assert_eq!(result.updates_copied, 3);
+    let view = SessionTranscriptReader::open(&adapter.session_dir(&target_info)).unwrap();
+    let text = std::str::from_utf8(view.bytes("updates.jsonl").unwrap()).unwrap();
+    assert!(text.contains("P1b"));
+    assert!(!text.contains("P1-dead"));
+    assert!(!text.contains("rewind_marker"));
 }
 
-/// The streaming fork copy skips torn or undecodable lines like the load path does, both with and without a prompt-index cut.
-#[tokio::test]
-async fn copy_session_data_skips_torn_updates_lines() {
-    use std::io::Write as _;
+fn push_update(bytes: &mut Vec<u8>, update: SessionUpdate) {
+    let envelope = crate::session::storage::SessionUpdateEnvelope::from_update(&update).unwrap();
+    serde_json::to_writer(&mut *bytes, &envelope).unwrap();
+    bytes.push(b'\n');
+}
 
-    let temp_dir = TempDir::new().unwrap();
-    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
-    let sid = "src-torn";
-    let source_info = Info {
-        id: acp::SessionId::new(sid),
-        cwd: "/src".to_string(),
-    };
-    adapter
-        .init_session(&source_info, default_model_id())
-        .await
-        .unwrap();
-
-    for update in [fork_user_chunk(sid, "P0", 0), fork_agent_chunk(sid, "A0")] {
-        adapter.append_update(&source_info, &update).await.unwrap();
+#[test]
+fn copy_session_data_skips_torn_updates_lines() {
+    let mut bytes = Vec::new();
+    push_update(&mut bytes, fork_user_chunk("src", "P0", 0));
+    push_update(&mut bytes, fork_agent_chunk("src", "A0"));
+    bytes.extend_from_slice(b"{torn\n\xff\xfe\n");
+    push_update(&mut bytes, fork_user_chunk("src", "P1", 1));
+    let id = acp::SessionId::new("child");
+    for (target, count) in [(None, 3), (Some(0), 2)] {
+        let result =
+            super::copy_updates_streaming(std::path::Path::new("source"), &bytes, &id, target)
+                .unwrap();
+        assert_eq!(result.count, count);
+        let text = std::str::from_utf8(&result.bytes).unwrap();
+        assert_eq!(text.lines().count(), count);
+        assert!(text.contains("child"));
+        assert!(!text.contains("torn"));
     }
-    // A torn append (truncated JSON) and an undecodable line.
-    let updates_path = adapter.updates_file_path(&source_info).unwrap();
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&updates_path)
-        .unwrap();
-    file.write_all(b"{\"method\":\"session/update\",\"params\":{tor\n")
-        .unwrap();
-    file.write_all(&[0xFF, 0xFE, b'\n']).unwrap();
-    drop(file);
-    adapter
-        .append_update(&source_info, &fork_user_chunk(sid, "P1", 1))
-        .await
-        .unwrap();
-
-    let target_info = Info {
-        id: acp::SessionId::new("fork-torn"),
-        cwd: "/src".to_string(),
-    };
-    let result = adapter
-        .copy_session_data(&source_info, &target_info, CopySessionOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(result.updates_copied, 3, "P0 + A0 + P1, torn lines dropped");
-    let loaded = adapter.load_session(&target_info).await.unwrap();
-    assert_eq!(loaded.updates.len(), 3);
-
-    let target_info = Info {
-        id: acp::SessionId::new("fork-torn-at-0"),
-        cwd: "/src".to_string(),
-    };
-    let options = CopySessionOptions {
-        target_prompt_index: Some(0),
-        ..Default::default()
-    };
-    let result = adapter
-        .copy_session_data(&source_info, &target_info, options)
-        .await
-        .unwrap();
-    assert_eq!(result.updates_copied, 2, "P0 + A0; torn tail and P1 cut");
 }
 
 /// A torn line inside a multi-chunk user run ends the run during the prompt cut, so the second chunk opens a new counted turn.
 /// Replay counts raw lines the same way; this test pins the boundary so a classifier change is deliberate.
-#[tokio::test]
-async fn torn_line_inside_user_run_splits_the_run_for_prompt_cut() {
-    use std::io::Write as _;
-
-    let temp_dir = TempDir::new().unwrap();
-    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+#[test]
+fn torn_line_inside_user_run_splits_the_run_for_prompt_cut() {
     let sid = "src-torn-mid-run";
-    let source_info = Info {
-        id: acp::SessionId::new(sid),
-        cwd: "/src".to_string(),
-    };
-    adapter
-        .init_session(&source_info, default_model_id())
-        .await
-        .unwrap();
+    let mut bytes = Vec::new();
 
     for update in [
         fork_user_chunk(sid, "P0", 0),
         fork_agent_chunk(sid, "A0"),
         fork_user_chunk(sid, "P1a", 1),
     ] {
-        adapter.append_update(&source_info, &update).await.unwrap();
+        push_update(&mut bytes, update);
     }
-    let updates_path = adapter.updates_file_path(&source_info).unwrap();
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&updates_path)
-        .unwrap();
-    file.write_all(b"{torn mid-run\n").unwrap();
-    drop(file);
+    bytes.extend_from_slice(b"{torn mid-run\n");
     for update in [
         fork_user_chunk(sid, "P1b", 1),
         fork_agent_chunk(sid, "A1"),
         fork_user_chunk(sid, "P2", 2),
     ] {
-        adapter.append_update(&source_info, &update).await.unwrap();
+        push_update(&mut bytes, update);
     }
-
-    let target_info = Info {
-        id: acp::SessionId::new("fork-torn-mid-run"),
-        cwd: "/src".to_string(),
-    };
-    let options = CopySessionOptions {
-        target_prompt_index: Some(1),
-        ..Default::default()
-    };
-    let result = adapter
-        .copy_session_data(&source_info, &target_info, options)
-        .await
-        .unwrap();
-    // P1b re-counts as a turn after the torn split, so the cut lands before it: P0, A0, P1a survive
-    // The contiguous-run cut would have kept 5
-    assert_eq!(result.updates_copied, 3, "P0 + A0 + P1a");
+    let result = super::copy_updates_streaming(
+        std::path::Path::new("source"),
+        &bytes,
+        &acp::SessionId::new("child"),
+        Some(1),
+    )
+    .unwrap();
+    assert_eq!(result.count, 3, "P0 + A0 + P1a");
+    assert!(!std::str::from_utf8(&result.bytes).unwrap().contains("P1b"));
 }
 
 fn create_test_chat_messages() -> Vec<ConversationItem> {
@@ -479,11 +421,19 @@ async fn copy_session_data_copies_referenced_compaction_checkpoints() {
     // Two records referencing the same file (e.g. a chained fork) must still produce one copy.
     for _ in 0..2 {
         adapter
-            .append_update(&source_info, &checkpoint_record("ckpt-a"))
+            .append_update(
+                &source_info,
+                &checkpoint_record("591c43cc-6a91-4204-a35c-f8f1cd7098a0"),
+            )
             .await
             .unwrap();
     }
-    write_checkpoint_file(&adapter, &source_info, "ckpt-a").await;
+    write_checkpoint_file(
+        &adapter,
+        &source_info,
+        "591c43cc-6a91-4204-a35c-f8f1cd7098a0",
+    )
+    .await;
 
     let target_info = Info {
         id: acp::SessionId::new("ckpt-dst"),
@@ -499,9 +449,11 @@ async fn copy_session_data_copies_referenced_compaction_checkpoints() {
         result.updates_copied, 2,
         "checkpoint records must be copied"
     );
-    let rel = "compaction_checkpoints/ckpt-a.json";
-    let copied = std::fs::read(adapter.session_dir(&target_info).join(rel)).unwrap();
-    let original = std::fs::read(adapter.session_dir(&source_info).join(rel)).unwrap();
+    let rel = "compaction_checkpoints/591c43cc-6a91-4204-a35c-f8f1cd7098a0.json";
+    let dst = SessionTranscriptReader::open(&adapter.session_dir(&target_info)).unwrap();
+    let src = SessionTranscriptReader::open(&adapter.session_dir(&source_info)).unwrap();
+    let copied = dst.bytes(rel).unwrap();
+    let original = src.bytes(rel).unwrap();
     assert_eq!(copied, original, "checkpoint file must be copied verbatim");
 }
 
@@ -519,10 +471,18 @@ async fn fork_filter_copy_skips_compaction_checkpoints() {
         .await
         .unwrap();
     adapter
-        .append_update(&source_info, &checkpoint_record("ckpt-a"))
+        .append_update(
+            &source_info,
+            &checkpoint_record("591c43cc-6a91-4204-a35c-f8f1cd7098a0"),
+        )
         .await
         .unwrap();
-    write_checkpoint_file(&adapter, &source_info, "ckpt-a").await;
+    write_checkpoint_file(
+        &adapter,
+        &source_info,
+        "591c43cc-6a91-4204-a35c-f8f1cd7098a0",
+    )
+    .await;
 
     let target_info = Info {
         id: acp::SessionId::new("ckpt-dst"),
@@ -547,10 +507,10 @@ async fn fork_filter_copy_skips_compaction_checkpoints() {
         "fork_filter clears the transcript"
     );
     assert!(
-        !adapter
-            .session_dir(&target_info)
-            .join("compaction_checkpoints")
-            .exists()
+        !SessionTranscriptReader::open(&adapter.session_dir(&target_info))
+            .unwrap()
+            .files()
+            .any(|(name, _)| name.starts_with("compaction_checkpoints/"))
     );
 }
 
@@ -569,15 +529,25 @@ async fn target_prompt_index_truncation_gates_checkpoint_copy() {
         .unwrap();
     for update in [
         prompt_user_chunk("P0", 0),
-        checkpoint_record("ckpt-early"),
+        checkpoint_record("591c43cc-6a91-4204-a35c-f8f1cd7098a1"),
         prompt_user_chunk("P1", 1),
         prompt_user_chunk("P2", 2),
-        checkpoint_record("ckpt-late"),
+        checkpoint_record("591c43cc-6a91-4204-a35c-f8f1cd7098a2"),
     ] {
         adapter.append_update(&source_info, &update).await.unwrap();
     }
-    write_checkpoint_file(&adapter, &source_info, "ckpt-early").await;
-    write_checkpoint_file(&adapter, &source_info, "ckpt-late").await;
+    write_checkpoint_file(
+        &adapter,
+        &source_info,
+        "591c43cc-6a91-4204-a35c-f8f1cd7098a1",
+    )
+    .await;
+    write_checkpoint_file(
+        &adapter,
+        &source_info,
+        "591c43cc-6a91-4204-a35c-f8f1cd7098a2",
+    )
+    .await;
 
     let target_info = Info {
         id: acp::SessionId::new("ckpt-dst"),
@@ -597,15 +567,15 @@ async fn target_prompt_index_truncation_gates_checkpoint_copy() {
         .unwrap();
 
     assert_eq!(result.compaction_checkpoints_copied, 1);
-    let dst = adapter
-        .session_dir(&target_info)
-        .join("compaction_checkpoints");
+    let dst = SessionTranscriptReader::open(&adapter.session_dir(&target_info)).unwrap();
     assert!(
-        dst.join("ckpt-early.json").is_file(),
+        dst.bytes("compaction_checkpoints/591c43cc-6a91-4204-a35c-f8f1cd7098a1.json")
+            .is_some(),
         "record before the cut keeps its checkpoint file"
     );
     assert!(
-        !dst.join("ckpt-late.json").exists(),
+        dst.bytes("compaction_checkpoints/591c43cc-6a91-4204-a35c-f8f1cd7098a2.json")
+            .is_none(),
         "record after the cut must not pull its checkpoint file"
     );
 }
@@ -625,7 +595,10 @@ async fn dangling_checkpoint_record_copies_without_file() {
         .unwrap();
     // The record is present but its file was never written: the source was already broken
     adapter
-        .append_update(&source_info, &checkpoint_record("ckpt-gone"))
+        .append_update(
+            &source_info,
+            &checkpoint_record("591c43cc-6a91-4204-a35c-f8f1cd7098a3"),
+        )
         .await
         .unwrap();
 
@@ -641,10 +614,10 @@ async fn dangling_checkpoint_record_copies_without_file() {
     assert_eq!(result.compaction_checkpoints_copied, 0);
     assert_eq!(result.updates_copied, 1, "the record itself still copies");
     assert!(
-        !adapter
-            .session_dir(&target_info)
-            .join("compaction_checkpoints/ckpt-gone.json")
-            .exists()
+        !SessionTranscriptReader::open(&adapter.session_dir(&target_info))
+            .unwrap()
+            .files()
+            .any(|(name, _)| name.starts_with("compaction_checkpoints/"))
     );
 }
 
@@ -716,7 +689,10 @@ async fn symlinked_checkpoint_file_is_not_copied() {
         .await
         .unwrap();
     adapter
-        .append_update(&source_info, &checkpoint_record("ckpt-a"))
+        .append_update(
+            &source_info,
+            &checkpoint_record("591c43cc-6a91-4204-a35c-f8f1cd7098a0"),
+        )
         .await
         .unwrap();
     // Plant a symlink where the checkpoint file should be: the copy must not follow it out of the session directory
@@ -726,7 +702,11 @@ async fn symlinked_checkpoint_file_is_not_copied() {
     std::fs::create_dir_all(&ckpt_dir).unwrap();
     let outside = temp_dir.path().join("outside.json");
     std::fs::write(&outside, b"outside bytes").unwrap();
-    std::os::unix::fs::symlink(&outside, ckpt_dir.join("ckpt-a.json")).unwrap();
+    std::os::unix::fs::symlink(
+        &outside,
+        ckpt_dir.join("591c43cc-6a91-4204-a35c-f8f1cd7098a0.json"),
+    )
+    .unwrap();
 
     let target_info = Info {
         id: acp::SessionId::new("ckpt-dst"),
@@ -739,10 +719,10 @@ async fn symlinked_checkpoint_file_is_not_copied() {
 
     assert_eq!(result.compaction_checkpoints_copied, 0);
     assert!(
-        !adapter
-            .session_dir(&target_info)
-            .join("compaction_checkpoints/ckpt-a.json")
-            .exists()
+        !SessionTranscriptReader::open(&adapter.session_dir(&target_info))
+            .unwrap()
+            .files()
+            .any(|(name, _)| name.starts_with("compaction_checkpoints/"))
     );
 }
 
@@ -761,13 +741,20 @@ async fn symlinked_checkpoint_dir_is_not_copied() {
         .await
         .unwrap();
     adapter
-        .append_update(&source_info, &checkpoint_record("ckpt-a"))
+        .append_update(
+            &source_info,
+            &checkpoint_record("591c43cc-6a91-4204-a35c-f8f1cd7098a0"),
+        )
         .await
         .unwrap();
     // Plant the whole compaction_checkpoints dir as a symlink to an outside dir holding a matching .json: nothing may be copied
     let outside_dir = temp_dir.path().join("outside");
     std::fs::create_dir_all(&outside_dir).unwrap();
-    std::fs::write(outside_dir.join("ckpt-a.json"), b"outside bytes").unwrap();
+    std::fs::write(
+        outside_dir.join("591c43cc-6a91-4204-a35c-f8f1cd7098a0.json"),
+        b"outside bytes",
+    )
+    .unwrap();
     std::os::unix::fs::symlink(
         &outside_dir,
         adapter
@@ -787,10 +774,10 @@ async fn symlinked_checkpoint_dir_is_not_copied() {
 
     assert_eq!(result.compaction_checkpoints_copied, 0);
     assert!(
-        !adapter
-            .session_dir(&target_info)
-            .join("compaction_checkpoints")
-            .exists()
+        !SessionTranscriptReader::open(&adapter.session_dir(&target_info))
+            .unwrap()
+            .files()
+            .any(|(name, _)| name.starts_with("compaction_checkpoints/"))
     );
 }
 
@@ -873,6 +860,166 @@ async fn copy_session_data_basic() {
         _ => panic!("Expected ACP update"),
     }
     assert!(loaded.plan_state.is_some());
+}
+
+#[tokio::test]
+async fn explicit_fork_of_legacy_id_preserves_case_and_validates_the_target() {
+    let home = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
+    let source = Info {
+        id: acp::SessionId::new("Legacy-Source"),
+        cwd: "/src".into(),
+    };
+    let legacy = home
+        .path()
+        .join("sessions")
+        .join(crate::util::grok_home::encode_cwd_dirname(&source.cwd))
+        .join(source.id.0.as_ref());
+    std::fs::create_dir_all(&legacy).unwrap();
+    crate::session::storage::search_content::write_test_summary(
+        &legacy,
+        source.id.0.as_ref(),
+        &source.cwd,
+    );
+    let mut chat = serde_json::to_vec(&chat_user("legacy content", 0)).unwrap();
+    chat.push(b'\n');
+    std::fs::write(legacy.join("chat_history.jsonl"), &chat).unwrap();
+    let mut child = Info {
+        id: acp::SessionId::new("Not-Canonical"),
+        cwd: "/dst".into(),
+    };
+    let error = adapter
+        .copy_session_data(&source, &child, Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!adapter.session_dir(&child).exists());
+    child.id = acp::SessionId::new("canonical-fork");
+    let options = CopySessionOptions {
+        parent_session_id: Some(source.id.to_string()),
+        ..Default::default()
+    };
+    adapter
+        .copy_session_data(&source, &child, options)
+        .await
+        .unwrap();
+    let view = SessionTranscriptReader::open(&adapter.session_dir(&child)).unwrap();
+    assert_eq!(
+        view.summary().unwrap().parent_session_id.as_deref(),
+        Some("Legacy-Source")
+    );
+    assert_eq!(
+        view.chat_history().unwrap()[0].text_content(),
+        "legacy content"
+    );
+    assert_eq!(
+        std::fs::read(legacy.join("chat_history.jsonl")).unwrap(),
+        chat
+    );
+    assert!(!adapter.session_dir(&source).exists());
+}
+
+#[tokio::test]
+async fn resident_fork_uses_one_snapshot_even_if_parent_advances() {
+    let home = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(home.path().to_path_buf());
+    let source = Info {
+        id: acp::SessionId::new("pinned-source"),
+        cwd: "/src".into(),
+    };
+    let target = Info {
+        id: acp::SessionId::new("pinned-child"),
+        cwd: "/dst".into(),
+    };
+    adapter
+        .init_session(&source, default_model_id())
+        .await
+        .unwrap();
+    adapter
+        .update_session_title(&source, "before".into())
+        .await
+        .unwrap();
+    adapter
+        .append_chat_message(&source, &chat_user("first", 0))
+        .await
+        .unwrap();
+    adapter
+        .append_update(&source, &fork_user_chunk("pinned-source", "first", 0))
+        .await
+        .unwrap();
+    adapter
+        .append_chat_message(&source, &chat_user("discarded", 1))
+        .await
+        .unwrap();
+    adapter
+        .append_update(&source, &fork_user_chunk("pinned-source", "discarded", 1))
+        .await
+        .unwrap();
+    let previous = adapter.sync_and_pin(&source).await.unwrap();
+    let history = previous.chat_history().unwrap();
+    crate::session::storage::journal_v2::force_roll(&adapter.session_dir(&source)).unwrap();
+    adapter
+        .checked_replace(
+            &source,
+            xai_chat_state::CompactionSnapshot::of(&history),
+            vec![chat_user("first", 0)],
+            Some(1),
+        )
+        .await
+        .unwrap();
+    adapter.close_writer(&source).await.unwrap();
+    let snapshot = adapter.sync_and_pin(&source).await.unwrap();
+    assert_ne!(previous.active_segment(), snapshot.active_segment());
+    assert_eq!(previous.chat_history().unwrap().len(), 2);
+
+    adapter
+        .update_session_title(&source, "after".into())
+        .await
+        .unwrap();
+    adapter
+        .append_chat_message(&source, &chat_user("second", 1))
+        .await
+        .unwrap();
+    adapter
+        .append_update(&source, &fork_user_chunk("pinned-source", "second", 1))
+        .await
+        .unwrap();
+    let (shared, _) = crate::session::export::ExportedSession::from_local_session(
+        &source,
+        Some(snapshot.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shared.metadata.title.as_deref(), Some("before"));
+    assert_eq!(shared.messages.len(), 1);
+    let message = &shared.messages.first().unwrap().content;
+    assert!(message.contains("first"));
+    assert!(!message.contains("discarded") && !message.contains("second"));
+    adapter
+        .copy_session_snapshot(&source, &target, Default::default(), snapshot)
+        .unwrap();
+    let child = adapter.load_session(&target).await.unwrap();
+    assert_eq!(child.summary.generated_title.as_deref(), Some("before"));
+    assert_eq!(child.chat_history.len(), 1);
+    assert_eq!(child.updates.len(), 1);
+    assert!(
+        child
+            .chat_history
+            .first()
+            .unwrap()
+            .text_content()
+            .contains("first")
+    );
+    let child_view = SessionTranscriptReader::open(&adapter.session_dir(&target)).unwrap();
+    for name in ["updates.jsonl", "chat_history.jsonl"] {
+        let text = std::str::from_utf8(child_view.bytes(name).unwrap()).unwrap();
+        assert!(text.contains("first"));
+        assert!(!text.contains("discarded") && !text.contains("second"));
+    }
+    let parent = adapter.load_session(&source).await.unwrap();
+    assert_eq!(parent.chat_history.len(), 2);
+    assert_eq!(parent.updates.len(), 2);
+    assert_eq!(parent.summary.generated_title.as_deref(), Some("after"));
 }
 
 #[tokio::test]
@@ -1188,7 +1335,7 @@ async fn copy_session_data_inherits_source_summary_fields() {
         .await
         .unwrap();
     // Set the profile on disk so the assertion is independent of the process-global configured profile
-    let mut src_summary = adapter.read_summary_sync(&source_info).unwrap();
+    let mut src_summary = adapter.load_summary(&source_info).await.unwrap();
     src_summary.sandbox_profile = Some("workspace".to_string());
     adapter
         .write_summary_sync(&source_info, &src_summary)
@@ -1329,7 +1476,7 @@ async fn assert_copy_clears_pending_relocation(fork_filter: bool) {
         .await
         .unwrap();
 
-    let copied = adapter.read_summary_sync(&target).unwrap();
+    let copied = adapter.load_summary(&target).await.unwrap();
     assert_eq!(copied.cwd_generation, 3);
     assert_eq!(copied.previous_cwd.as_deref(), Some("/older"));
     assert!(copied.pending_cwd_switch_reminder.is_none());
@@ -1351,11 +1498,12 @@ async fn assert_copy_clears_pending_relocation(fork_filter: bool) {
             xai_chat_state::StrictAppendAck::AlreadyPresent(item)
                 if item.text_content() == "switch"
         ));
-        let retried = adapter.read_summary_sync(&target).unwrap();
+        let retried = adapter.load_summary(&target).await.unwrap();
         assert_eq!(retried.num_chat_messages, before);
         assert_eq!(
-            adapter
-                .read_chat_history_sync(adapter.chat_file(&target), CHAT_FORMAT_VERSION)
+            SessionTranscriptReader::open(&adapter.session_dir(&target))
+                .unwrap()
+                .chat_history()
                 .unwrap()
                 .iter()
                 .filter(|item| item.working_directory_switch_generation() == Some(3))
@@ -1398,7 +1546,7 @@ async fn sidecar_flags_gate_their_files_independently() {
         b"{\"todo\":[]}",
     )
     .unwrap();
-    std::fs::write(adapter.announcement_state_file(&source), b"announcements").unwrap();
+    write_announcement(&adapter, &source, b"announcements".to_vec());
 
     type DisableFlag = fn(&mut CopySessionOptions);
     let cases: [(&str, DisableFlag); 5] = [
@@ -1426,16 +1574,15 @@ async fn sidecar_flags_gate_their_files_independently() {
             result.tool_state_copied,
             result.announcement_state_copied,
         ];
+        let view = SessionTranscriptReader::open(&adapter.session_dir(&target)).unwrap();
         let present = [
-            adapter.plan_file(&target).exists(),
-            adapter.signals_file(&target).exists(),
-            adapter.plan_mode_state_file(&target).exists(),
-            adapter
-                .session_dir(&target)
-                .join("tool_state.json")
-                .exists(),
-            adapter.announcement_state_file(&target).exists(),
-        ];
+            "plan.json",
+            "signals.json",
+            "plan_mode.json",
+            "tool_state.json",
+            "announcement_state.json",
+        ]
+        .map(|name| view.bytes(name).is_some());
         for (i, (copied, present)) in copied.into_iter().zip(present).enumerate() {
             let expected = i != off;
             assert_eq!(copied, expected, "{name} off: sidecar {i} copied flag");
@@ -1473,7 +1620,10 @@ async fn sidecar_flags_gate_their_files_independently() {
         b"{\"todo\":[]}"
     );
     assert_eq!(
-        std::fs::read(adapter.announcement_state_file(&target_on)).unwrap(),
+        SessionTranscriptReader::open(&adapter.session_dir(&target_on))
+            .unwrap()
+            .bytes("announcement_state.json")
+            .unwrap(),
         b"announcements"
     );
 }
@@ -1718,11 +1868,7 @@ async fn fork_truncation_clears_announced_failure_episodes() {
         .as_object_mut()
         .unwrap()
         .insert("some_future_field".to_string(), true.into());
-    std::fs::write(
-        adapter.announcement_state_file(&source),
-        serde_json::to_vec(&state).unwrap(),
-    )
-    .unwrap();
+    write_announcement(&adapter, &source, serde_json::to_vec(&state).unwrap());
 
     type SetOption = fn(&mut CopySessionOptions);
     let cases: [(&str, SetOption); 2] = [
@@ -1740,7 +1886,11 @@ async fn fork_truncation_clears_announced_failure_episodes() {
             .copy_session_data(&source, &target, options)
             .await
             .unwrap();
-        let raw = std::fs::read(adapter.announcement_state_file(&target)).unwrap();
+        let raw = SessionTranscriptReader::open(&adapter.session_dir(&target))
+            .unwrap()
+            .bytes("announcement_state.json")
+            .unwrap()
+            .to_vec();
         let copied: AnnouncementState = serde_json::from_slice(&raw).unwrap();
         assert!(
             copied.announced_failed_servers.is_empty(),
@@ -1775,7 +1925,10 @@ async fn fork_truncation_clears_announced_failure_episodes() {
         .await
         .unwrap();
     let copied: AnnouncementState = serde_json::from_slice(
-        &std::fs::read(adapter.announcement_state_file(&target_full)).unwrap(),
+        SessionTranscriptReader::open(&adapter.session_dir(&target_full))
+            .unwrap()
+            .bytes("announcement_state.json")
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -1817,4 +1970,15 @@ fn capped_line_reader_discards_overlong_lines_without_shifting_indexes() {
         collect(b"aa\nbb", 4),
         vec![(0, b"aa".to_vec()), (1, b"bb".to_vec())]
     );
+}
+
+fn write_announcement(adapter: &JsonlStorageAdapter, info: &Info, bytes: Vec<u8>) {
+    use crate::session::storage::journal_v2::Journal;
+    use xai_grok_session_kernel::frame::FactKind;
+    Journal::acquire(&adapter.session_dir(info))
+        .unwrap()
+        .lock()
+        .unwrap()
+        .write(FactKind::Announcement, bytes)
+        .unwrap();
 }

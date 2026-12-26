@@ -112,15 +112,6 @@ fn admit_hosted_mcp_member(
 pub struct NativeToolCandidates {
     pub(crate) specs: Vec<ToolSpec>,
     pub(crate) mcp_membership: BTreeSet<String>,
-    native_inputs: Option<
-        std::sync::Arc<
-            xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-        >,
-    >,
-    /// Explicitly captured requirement/intent for one bound build. `None` means
-    /// UNCAPTURED transport input, which is not `Inactive`; the guarded build
-    /// entrypoint refuses it. It lives beside, never inside, `native_inputs`.
-    history_entry: Option<crate::types::NativeHistoryEntry>,
     messages_variant: Option<Box<Self>>,
     /// Bumped on MCP connect, reconnect, `tools/list_changed`, and disconnect.
     /// Drop notices fire once per value, not once per request.
@@ -128,8 +119,7 @@ pub struct NativeToolCandidates {
 }
 
 impl NativeToolCandidates {
-    /// The specs this build will declare. The native-history predicate reads this
-    /// list once, through `has_searchable_tools`, and does not invent a second surface.
+    /// The permission-filtered specs for this build.
     pub fn specs(&self) -> &[ToolSpec] {
         &self.specs
     }
@@ -139,8 +129,6 @@ impl NativeToolCandidates {
         Self {
             specs,
             mcp_membership: BTreeSet::new(),
-            native_inputs: None,
-            history_entry: None,
             messages_variant: None,
             catalog_generation: 0,
         }
@@ -151,8 +139,6 @@ impl NativeToolCandidates {
         Self {
             specs,
             mcp_membership,
-            native_inputs: None,
-            history_entry: None,
             messages_variant: None,
             catalog_generation: 0,
         }
@@ -173,7 +159,7 @@ impl NativeToolCandidates {
         self.catalog_generation
     }
 
-    /// Attach the same snapshot's inline-only declaration form; the root keeps its captured history entry.
+    /// Attach the same snapshot’s inline-only Messages declarations.
     pub fn with_messages_variant(mut self, variant: Self) -> Self {
         self.messages_variant = Some(Box::new(variant));
         self
@@ -181,10 +167,10 @@ impl NativeToolCandidates {
 
     /// Select MCP exposure using the captured request row.
     pub fn select_for_row(self, config: &SamplingConfig) -> Vec<ToolSpec> {
-        self.select_with_identity(config).0
+        self.select_with_drops(config).0
     }
 
-    /// Drop named tools and keep the eligible-input positions aligned.
+    /// Drop the named tools from both declaration variants.
     pub fn without_names(self, names: &[&str]) -> Self {
         let positions: Vec<usize> = self
             .specs
@@ -209,130 +195,23 @@ impl NativeToolCandidates {
             self.messages_variant = Some(Box::new(variant.map_specs_inner(transform)));
         }
         self.specs = transform(self.specs);
-        self.native_inputs = None;
-        // `history_entry` is deliberately untouched: an arbitrary spec map may
-        // drop the identity backing, but it never erases a captured decision.
         let surviving_names: BTreeSet<_> =
             self.specs.iter().map(|spec| spec.name.as_str()).collect();
         self.mcp_membership
             .retain(|name| surviving_names.contains(name.as_str()));
         self
     }
-    /// Preserve the shell-owned envelope without interpreting tool namespaces.
-    pub fn with_native_inputs(
-        mut self,
-        inputs: Option<
-            std::sync::Arc<
-                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-            >,
-        >,
-    ) -> Self {
-        self.native_inputs = inputs
-            .and_then(|inputs| inputs.with_appended(&self.specs).ok())
-            .map(std::sync::Arc::new);
-        self
+
+    /// Use the projected registry with the producing catalog generation.
+    pub fn replace_declarations(self, projected: Self) -> Self {
+        projected.with_catalog_generation(self.catalog_generation)
     }
 
-    /// Attach the explicitly captured entry exactly once. A second attachment,
-    /// even the same value, refuses: the capture is write-once per build.
-    pub fn with_history_entry(
-        mut self,
-        entry: crate::types::NativeHistoryEntry,
-    ) -> Result<Self, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
-    {
-        if self.history_entry.is_some() {
-            return Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::InvalidReference);
-        }
-        self.history_entry = Some(entry);
-        Ok(self)
-    }
-
-    /// The captured entry, or a refusal when nothing was captured. The refusal is
-    /// not `Inactive` — callers must not collapse the two.
-    pub fn history_entry(
-        &self,
-    ) -> Result<
-        &crate::types::NativeHistoryEntry,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        self.history_entry.as_ref().ok_or(
-            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Incomplete,
-        )
-    }
-
-    /// Fork transfer: consume the candidates, keep the captured entry
-    /// byte-for-byte, and drop membership and identity for the new specs.
-    pub fn replace_specs_without_identity(self, specs: Vec<ToolSpec>) -> Self {
-        Self {
-            specs,
-            mcp_membership: BTreeSet::new(),
-            native_inputs: None,
-            history_entry: self.history_entry,
-            messages_variant: None,
-            catalog_generation: self.catalog_generation,
-        }
-    }
-
-    /// Transfer projected declarations without replacing the caller's captured history entry.
-    pub fn replace_declarations(self, mut projected: Self) -> Self {
-        projected.history_entry = self.history_entry;
-        projected
-    }
-
-    /// Guarded bound-build entrypoint: the row selection plus the retained
-    /// captured entry. Refuses when nothing was captured, before any effect.
-    pub fn select_for_bound_build(
-        self,
-        config: &SamplingConfig,
-    ) -> Result<
-        (
-            Vec<ToolSpec>,
-            Option<
-                std::sync::Arc<
-                    xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-                >,
-            >,
-            crate::types::NativeHistoryEntry,
-            u64,
-            Vec<HostedMcpNameDrop>,
-        ),
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    >{
-        let entry = self.history_entry().cloned()?;
-        let generation = self.catalog_generation();
-        let (specs, identity, drops) = self.select_with_drops(config);
-        Ok((specs, identity, entry, generation, drops))
-    }
-
-    pub fn select_with_identity(
-        self,
-        config: &SamplingConfig,
-    ) -> (
-        Vec<ToolSpec>,
-        Option<
-            std::sync::Arc<
-                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-            >,
-        >,
-    ) {
-        let (specs, identity, _) = self.select_with_drops(config);
-        (specs, identity)
-    }
-
-    /// Same selection as [`Self::select_with_identity`], plus the members dropped
-    /// by the hosted-search name budget or a namespace-name collision.
+    /// Select request declarations and report rejected hosted MCP names.
     pub fn select_with_drops(
         mut self,
         config: &SamplingConfig,
-    ) -> (
-        Vec<ToolSpec>,
-        Option<
-            std::sync::Arc<
-                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-            >,
-        >,
-        Vec<HostedMcpNameDrop>,
-    ) {
+    ) -> (Vec<ToolSpec>, Vec<HostedMcpNameDrop>) {
         if config.api_backend == ApiBackend::Messages
             && let Some(variant) = self.messages_variant.take()
         {
@@ -350,10 +229,9 @@ impl NativeToolCandidates {
         } else {
             BTreeSet::new()
         };
-        let mut positions = Vec::new();
         let mut specs = Vec::new();
         let mut drops = Vec::new();
-        for (position, mut spec) in self.specs.into_iter().enumerate() {
+        for mut spec in self.specs {
             if self.mcp_membership.contains(&spec.name) {
                 if !include_mcp {
                     continue;
@@ -373,27 +251,9 @@ impl NativeToolCandidates {
                     spec.exposure = ToolExposure::Deferred;
                 }
             }
-            positions.push(position);
             specs.push(spec);
         }
-        let inputs = self
-            .native_inputs
-            .and_then(|inputs| {
-                let selected = inputs.select_exposure(&positions, &specs).ok()?;
-                if config.api_backend == ApiBackend::Messages
-                    && xai_grok_sampling_types::SearchAdmission::for_row(
-                        config.supports_search_tool,
-                        &specs,
-                    )
-                    .admitted()
-                {
-                    selected.for_messages_carrier(&mut specs).ok()
-                } else {
-                    Some(selected)
-                }
-            })
-            .map(std::sync::Arc::new);
-        (specs, inputs, drops)
+        (specs, drops)
     }
 
     pub fn filter_positions(mut self, positions: &[usize]) -> Self {
@@ -405,16 +265,10 @@ impl NativeToolCandidates {
             .map(|position| self.specs.get(*position).cloned())
             .collect();
         if let Some(specs) = specs {
-            self.native_inputs = self
-                .native_inputs
-                .and_then(|inputs| inputs.select(positions, &specs).ok())
-                .map(std::sync::Arc::new);
             self.specs = specs;
             let names: BTreeSet<_> = self.specs.iter().map(|spec| spec.name.as_str()).collect();
             self.mcp_membership
                 .retain(|name| names.contains(name.as_str()));
-        } else {
-            self.native_inputs = None;
         }
         self
     }
@@ -426,139 +280,6 @@ mod tests {
     use xai_grok_sampling_types::{ApiBackend, ToolExposure};
 
     use super::*;
-
-    #[test]
-    fn native_identity_companion_tracks_surviving_specs() {
-        use crate::persistence::native::digest;
-        use xai_grok_sampling_types::conversation::native_search_history::*;
-        let (builtins, mcp) = prepared_specs();
-        let specs: Vec<_> = builtins.iter().chain(&mcp).cloned().collect();
-        let entries = specs
-            .iter()
-            .enumerate()
-            .map(|(position, spec)| {
-                let (kind, namespace, child) = if position < builtins.len() {
-                    (
-                        NativeNamespaceKind::GrokBuild,
-                        "grok_build",
-                        spec.name.as_str(),
-                    )
-                } else {
-                    let (namespace, child) = spec.name.split_once("__").unwrap();
-                    (NativeNamespaceKind::Mcp, namespace, child)
-                };
-                let schema = encode_native(&spec.parameters, NATIVE_SOURCE_BYTES).unwrap();
-                NativeEligibleEntry::checked(
-                    position,
-                    kind,
-                    namespace.into(),
-                    child.into(),
-                    spec.clone(),
-                    schema.clone().into(),
-                    digest(&schema),
-                )
-                .unwrap()
-            })
-            .collect();
-        let inputs =
-            std::sync::Arc::new(NativeEligibleInputs::checked(entries, specs.len()).unwrap());
-        let candidates = candidates(&builtins, &mcp).with_native_inputs(Some(inputs.clone()));
-        let mut config: SamplingConfig = serde_json::from_value(json!({
-            "base_url":"https://u3.invalid", "model":"u3", "context_window":128000,
-            "api_backend":"messages", "supports_search_tool":true
-        }))
-        .unwrap();
-        let (selected, identity) = candidates.clone().select_with_identity(&config);
-        let identity = identity.unwrap();
-        assert!(identity.matches_specs(&selected));
-        assert_eq!(identity.entries().len(), specs.len());
-        assert_eq!(
-            identity.entries()[2].namespace_kind(),
-            NativeNamespaceKind::Mcp
-        );
-        assert_eq!(identity.entries()[2].qualified_namespace(), "alpha");
-        assert_eq!(identity.entries()[2].child_name(), "lookup");
-        assert_eq!(
-            identity.entries()[2].schema_bytes(),
-            serde_json::to_vec(&mcp[0].parameters).unwrap()
-        );
-        assert_eq!(
-            identity.entries()[2].declaration().exposure,
-            ToolExposure::Deferred
-        );
-        let (reordered, identity) = candidates
-            .clone()
-            .filter_positions(&[3, 0, 2])
-            .select_with_identity(&config);
-        let identity = identity.unwrap();
-        assert!(identity.matches_specs(&reordered));
-        assert_eq!(
-            identity
-                .entries()
-                .iter()
-                .map(|entry| (entry.position(), entry.child_name()))
-                .collect::<Vec<_>>(),
-            vec![(0, "fetch"), (1, "z_builtin"), (2, "lookup")]
-        );
-        assert_eq!(
-            identity.entries()[0].schema_digest(),
-            inputs.entries()[3].schema_digest()
-        );
-        let (_, ambiguous) = candidates
-            .clone()
-            .filter_positions(&[2, 2])
-            .select_with_identity(&config);
-        assert!(
-            ambiguous.is_none(),
-            "duplicate original positions cannot inherit identity"
-        );
-        let mut appended = specs.clone();
-        appended.push(mcp[0].clone());
-        let appended_inputs = inputs.with_appended(&appended).unwrap();
-        assert!(appended_inputs.matches_specs(&appended));
-        assert_eq!(appended_inputs.entries().len(), specs.len());
-        assert!(
-            !appended_inputs
-                .entries()
-                .iter()
-                .any(|entry| entry.position() == specs.len())
-        );
-        let (_, mapped) = candidates
-            .clone()
-            .map_specs(|mut values| {
-                values.push(values[2].clone());
-                values
-            })
-            .select_with_identity(&config);
-        assert!(
-            mapped.is_none(),
-            "arbitrary maps cannot back appended equal-valued stubs"
-        );
-        for change in 0..3 {
-            let mut changed = specs.clone();
-            match change {
-                0 => changed[2].parameters["properties"]["query"]["default"] = json!("changed"),
-                1 => changed[2].description = Some("changed declaration".into()),
-                _ => changed[2].parameters["description"] = json!("changed schema description"),
-            }
-            let filtered = inputs
-                .select(&(0..specs.len()).collect::<Vec<_>>(), &changed)
-                .unwrap();
-            assert_eq!(filtered.entries().len(), specs.len() - 1);
-            assert!(!filtered.entries().iter().any(|entry| entry.position() == 2));
-        }
-        config.supports_search_tool = false;
-        let (selected, identity) = candidates.select_with_identity(&config);
-        assert_eq!(selected.len(), specs.len());
-        assert!(selected.iter().skip(builtins.len()).all(|t| t.exposure == ToolExposure::Deferred));
-        assert!(identity.unwrap().matches_specs(&selected));
-        let empty = inputs.select(&[], &[]).unwrap();
-        assert!(empty.entries().is_empty());
-        assert!(empty.matches_specs(&[]));
-        let (_, legacy) = NativeToolCandidates::builtins_only(specs).select_with_identity(&config);
-        assert!(legacy.is_none());
-        assert!(!format!("{inputs:?}").contains("alpha__lookup"));
-    }
 
     fn prepared_specs() -> (Vec<ToolSpec>, Vec<ToolSpec>) {
         let builtins = vec![
@@ -815,7 +536,7 @@ mod tests {
         config: &SamplingConfig,
     ) -> (Vec<ToolSpec>, Vec<HostedMcpNameDrop>) {
         let membership = members.iter().map(|name| (*name).to_owned()).collect();
-        let (selected, _, drops) =
+        let (selected, drops) =
             NativeToolCandidates::with_mcp_membership(specs, membership).select_with_drops(config);
         (selected, drops)
     }

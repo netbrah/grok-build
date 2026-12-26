@@ -5,17 +5,20 @@ fn setup_session(root: &Path, cwd: &str, session_id: &str) {
     let encoded = crate::util::grok_home::encode_cwd_dirname(cwd);
     let dir = root.join(&encoded).join(session_id);
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("summary.json"), b"{}").unwrap();
+    crate::session::storage::search_content::write_test_summary(&dir, session_id, cwd);
 }
 
 fn setup_child_session(root: &Path, cwd: &str, child_id: &str, parent_id: &str) {
     let encoded = crate::util::grok_home::encode_cwd_dirname(cwd);
     let dir = root.join(&encoded).join(child_id);
     fs::create_dir_all(&dir).unwrap();
-    let summary = format!(
-        r#"{{"session_id":"{child_id}","parent_session_id":"{parent_id}","updated_at":"2024-01-01T00:00:00Z"}}"#
-    );
-    fs::write(dir.join("summary.json"), summary).unwrap();
+    let mut summary = crate::session::storage::search_content::test_summary(child_id, cwd, "title");
+    summary.parent_session_id = Some(parent_id.to_owned());
+    fs::write(
+        dir.join("summary.json"),
+        serde_json::to_vec(&summary).unwrap(),
+    )
+    .unwrap();
 }
 
 #[test]

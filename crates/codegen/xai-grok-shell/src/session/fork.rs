@@ -58,6 +58,15 @@ pub async fn fork_session(
     agent_id: &str,
     auth_manager: Option<std::sync::Arc<xai_grok_login::AuthManager>>,
 ) -> io::Result<ForkSessionResponse> {
+    fork_session_from_snapshot(request, agent_id, auth_manager, None).await
+}
+
+pub(crate) async fn fork_session_from_snapshot(
+    request: ForkSessionRequest,
+    agent_id: &str,
+    auth_manager: Option<std::sync::Arc<xai_grok_login::AuthManager>>,
+    snapshot: Option<crate::session::SessionTranscriptReader>,
+) -> io::Result<ForkSessionResponse> {
     let t0 = std::time::Instant::now();
 
     #[cfg(test)]
@@ -77,6 +86,8 @@ pub async fn fork_session(
         .clone()
         .unwrap_or_else(|| generate_fork_session_id(&request.source_session_id));
 
+    crate::session::storage::journal_v2::validate_lookup_id(&request.source_session_id)?;
+    crate::session::storage::journal_v2::validate_id(&new_session_id)?;
     let target_info = Info {
         id: acp::SessionId::new(new_session_id.clone()),
         cwd: request.new_cwd.clone(),
@@ -98,13 +109,13 @@ pub async fn fork_session(
             .filter(|display| display != &request.new_cwd),
         skip_cwd_transform: request.session_kind.as_deref() == Some("worktree"),
         // Carry the parent's compaction segment archive into the fork so the child retains pre-compaction history
-        // The live summary is already copied via chat_history.jsonl
         copy_compaction_segments: true,
         ..Default::default()
     };
 
-    let result = tokio::task::spawn_blocking(move || {
-        storage.copy_session_data_sync(&source_info, &target_info, options)
+    let result = tokio::task::spawn_blocking(move || match snapshot {
+        Some(view) => storage.copy_session_snapshot(&source_info, &target_info, options, view),
+        None => storage.copy_session_data_sync(&source_info, &target_info, options),
     })
     .await
     .map_err(|e| io::Error::other(format!("spawn_blocking panicked: {e}")))??;
@@ -124,7 +135,6 @@ pub async fn fork_session(
         let model = request.new_model_id.clone();
         let aid = agent_id.to_string();
         let session_agent_id = result.agent_id.clone();
-        let native_form_latch = result.native_form_latch;
         tokio::spawn(async move {
             if let Err(e) = sync_forked_session_to_backend(
                 &sid,
@@ -133,7 +143,6 @@ pub async fn fork_session(
                 model,
                 &aid,
                 session_agent_id.as_deref(),
-                native_form_latch,
                 am,
             )
             .await
@@ -176,7 +185,6 @@ fn fork_export_metadata(
     parent_session_id: String,
     model_id: Option<String>,
     session_agent_id: Option<&str>,
-    native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
 ) -> ExportedMetadata {
     let now = chrono::Utc::now().to_rfc3339();
     ExportedMetadata {
@@ -195,8 +203,6 @@ fn fork_export_metadata(
         fork_context_source: None,
         subagent_depth: None,
         title_is_manual: None,
-        native_form_latch_raw: None,
-        native_form_latch,
     }
 }
 
@@ -208,7 +214,6 @@ async fn sync_forked_session_to_backend(
     model_id: Option<String>,
     agent_id: &str,
     session_agent_id: Option<&str>,
-    native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
     auth_manager: std::sync::Arc<xai_grok_login::AuthManager>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(test)]
@@ -219,13 +224,7 @@ async fn sync_forked_session_to_backend(
     .with_auth_manager(auth_manager);
     #[cfg(not(test))]
     let client = BackendClient::new().with_auth_manager(auth_manager);
-    let metadata = fork_export_metadata(
-        cwd,
-        parent_session_id,
-        model_id,
-        session_agent_id,
-        native_form_latch,
-    );
+    let metadata = fork_export_metadata(cwd, parent_session_id, model_id, session_agent_id);
 
     client
         .upsert_session(session_id, &metadata, agent_id)
@@ -412,114 +411,5 @@ mod tests {
                 "wire sessionKind={wire:?}"
             );
         }
-    }
-
-    #[test]
-    fn fork_metadata_carries_given_latch_and_omits_none() {
-        use crate::session::persistence::NativeFormLatch;
-
-        let latched = NativeFormLatch {
-            d2_sent_since_cut: true,
-            thinking_cut_after_item: Some(5),
-        };
-        let with_latch = fork_export_metadata(
-            "/dst",
-            "parent-1".to_string(),
-            Some("grok-test".to_string()),
-            Some("agent-1"),
-            Some(latched),
-        );
-        assert_eq!(with_latch.native_form_latch, Some(latched));
-        let with_latch_json = serde_json::to_value(&with_latch).unwrap();
-        assert_eq!(
-            with_latch_json.get("nativeFormLatch"),
-            Some(&serde_json::json!({
-                "d2_sent_since_cut": true,
-                "thinking_cut_after_item": 5,
-            }))
-        );
-
-        let without_latch = fork_export_metadata(
-            "/dst",
-            "parent-2".to_string(),
-            None,
-            None,
-            None,
-        );
-        assert_eq!(without_latch.native_form_latch, None);
-        let without_latch_json = serde_json::to_value(&without_latch).unwrap();
-        assert!(without_latch_json.get("nativeFormLatch").is_none());
-    }
-
-    #[tokio::test]
-    async fn copy_session_data_returns_child_native_form_latch() {
-        use crate::session::persistence::{NativeFormLatch, default_model_id};
-        use crate::session::storage::StorageAdapter;
-        use tempfile::TempDir;
-
-        let tmp = TempDir::new().unwrap();
-        let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
-
-        let latched = NativeFormLatch {
-            d2_sent_since_cut: true,
-            thinking_cut_after_item: Some(3),
-        };
-        let latched_source = Info {
-            id: acp::SessionId::new("parent-latched"),
-            cwd: "/src".to_string(),
-        };
-        adapter
-            .init_session(&latched_source, default_model_id())
-            .await
-            .unwrap();
-        adapter
-            .update_native_form_latch(&latched_source, latched)
-            .await
-            .unwrap();
-        let latched_target = Info {
-            id: acp::SessionId::new("child-latched"),
-            cwd: "/dst".to_string(),
-        };
-        let latched_res = adapter
-            .copy_session_data(
-                &latched_source,
-                &latched_target,
-                CopySessionOptions {
-                    parent_session_id: Some(latched_source.id.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(latched_res.native_form_latch, Some(latched));
-
-        let unlatched_source = Info {
-            id: acp::SessionId::new("parent-none"),
-            cwd: "/src".to_string(),
-        };
-        let mut summary = adapter
-            .init_session(&unlatched_source, default_model_id())
-            .await
-            .unwrap();
-        summary.native_form_latch = None;
-        adapter
-            .write_summary_sync(&unlatched_source, &summary)
-            .unwrap();
-        let unlatched_target = Info {
-            id: acp::SessionId::new("child-none"),
-            cwd: "/dst".to_string(),
-        };
-        let unlatched_res = adapter
-            .copy_session_data(
-                &unlatched_source,
-                &unlatched_target,
-                CopySessionOptions {
-                    parent_session_id: Some(unlatched_source.id.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(unlatched_res.native_form_latch, None);
     }
 }

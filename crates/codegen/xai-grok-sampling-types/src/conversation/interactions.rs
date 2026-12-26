@@ -2686,8 +2686,7 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
-    fn kernel5_discovery_kind_three_way_partition_and_has_non_raw_messages_discovery() {
-        use crate::conversation::messages::has_non_raw_messages_discovery;
+    fn kernel5_discovery_kind_three_way_partition() {
         use crate::conversation::projection::{
             Boundary, DropReason, TargetRoute, discovery_kind_belongs_on_target,
             project_switch_history,
@@ -2738,7 +2737,6 @@ mod tests {
             );
         }
 
-        // P4: has_non_raw_messages_discovery MUST return true for InteractionsCall & InteractionsOutput
         let i_call = ToolSearchItem::interactions_call(
             "call_i_1",
             INTERACTIONS_CLIENT_TOOL_SEARCH_NAME,
@@ -2755,12 +2753,8 @@ mod tests {
                 "parameters": {"type": "object"}
             })],
         );
-        assert!(has_non_raw_messages_discovery(&[ConversationItem::Discovery {
-            item: i_call.clone(),
-        }]));
-        assert!(has_non_raw_messages_discovery(&[ConversationItem::Discovery {
-            item: i_out.clone(),
-        }]));
+        assert!(!i_call.is_messages_search_call());
+        assert!(!i_out.is_messages_search_call());
 
         // Neutral roundtrip I -> CC -> I keeps Interactions pair lossless; I -> CC -> M drops both halves!
         let closed_adm = crate::SearchAdmission::for_row(false, &[] as &[ToolSpec]);

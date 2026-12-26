@@ -18,7 +18,6 @@ use xai_grok_sampling_types::{
 };
 
 use crate::events::{SamplingChannel, SamplingErrorInfo, SamplingEvent};
-use crate::messages_continuation::{AttemptCapture, CompletedAttempt, MessagesStreamFrame};
 use crate::metrics::InferenceLatencyStats;
 use crate::types::RequestId;
 
@@ -96,26 +95,6 @@ enum BlockType {
     Discovery,
 }
 
-/// Transform a raw Anthropic Messages API stream into a stream of [`SamplingEvent`]s.
-/// Yields exactly one terminal event ([`SamplingEvent::Completed`] or [`SamplingEvent::Failed`]) per request.
-/// The actor's retry loop treats them as retryable transport-level errors.
-pub fn stream_messages<'a>(
-    raw_stream: BoxStream<'a, Result<MessageStreamEvent, SamplingError>>,
-    model_metadata: Option<ResponseModelMetadata>,
-    request_id: RequestId,
-    idle_timeout: Duration,
-) -> impl Stream<Item = SamplingEvent> + Send + 'a {
-    stream_messages_tracked(
-        raw_stream
-            .map(|event| event.map(MessagesStreamFrame::from))
-            .boxed(),
-        model_metadata,
-        request_id,
-        idle_timeout,
-        None,
-    )
-}
-
 /// Whether a thinking block's signature marks it as narration, a progress update for the user.
 ///
 /// Models that write progress updates over the Anthropic Messages API send those mid-turn notes as thinking blocks.
@@ -140,12 +119,14 @@ fn signature_marks_narration(signature: &str) -> bool {
     bytes.windows(b"narration".len()).any(|w| w == b"narration")
 }
 
-pub(crate) fn stream_messages_tracked<'a>(
-    raw_stream: BoxStream<'a, Result<MessagesStreamFrame, SamplingError>>,
+/// Transform a raw Anthropic Messages API stream into a stream of [`SamplingEvent`]s.
+/// Yields exactly one terminal event ([`SamplingEvent::Completed`] or [`SamplingEvent::Failed`]) per request.
+/// The actor's retry loop treats them as retryable transport-level errors.
+pub fn stream_messages<'a>(
+    raw_stream: BoxStream<'a, Result<MessageStreamEvent, SamplingError>>,
     model_metadata: Option<ResponseModelMetadata>,
     request_id: RequestId,
     idle_timeout: Duration,
-    mut capture: Option<&'a mut AttemptCapture>,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     async_stream::stream! {
         use messages::{ContentBlock, StreamDelta};
@@ -268,23 +249,6 @@ pub(crate) fn stream_messages_tracked<'a>(
                 }
             };
 
-            if let Some(capture) = capture.as_deref_mut()
-                && let Err(error) = capture.observe(&event)
-            {
-                capture.failure = Some(error);
-                if !capture.is_passive() {
-                    yield SamplingEvent::Failed {
-                        request_id: request_id.clone(),
-                        error: SamplingErrorInfo::from(&SamplingError::StreamError {
-                            error_type: "unfaithful_messages_capture".to_owned(),
-                            message: error.message().to_owned(),
-                            code: None,
-                        }),
-                    };
-                    return;
-                }
-            }
-            let event = event.event;
             let event_has_content = messages_event_has_meaningful_content(&event);
 
             match event {
@@ -874,8 +838,6 @@ pub(crate) fn stream_messages_tracked<'a>(
                         final_wire_stop_reason = Some(sr.clone());
                         final_stop_sequence = delta.stop_sequence.as_ref().cloned();
                         terminal_delta_seen = true;
-                        // The public wrapper supplies no capture and retains the fatal pause path.
-                        if capture.is_none() || !matches!(&sr, messages::StopReason::PauseTurn) {
                         final_stop_reason = Some(match sr {
                             messages::StopReason::EndTurn => StopReason::Stop,
                             messages::StopReason::MaxTokens => StopReason::Length,
@@ -906,7 +868,6 @@ pub(crate) fn stream_messages_tracked<'a>(
                             // string
                             messages::StopReason::Unknown(_) => StopReason::Stop,
                         });
-                        }
                     }
                     let output_incoming = usage.output_tokens;
                     let input_incoming = usage.input_tokens.as_ref().copied();
@@ -1069,9 +1030,7 @@ pub(crate) fn stream_messages_tracked<'a>(
         // L4282 (46b R3): a terminal without a stop_reason is a stream-protocol
         // error. Absent and JSON-null are indistinguishable at the DTO (A3) —
         // both are errors; the stream never completes without a typed terminal.
-        let captured_pause = capture.is_some()
-            && matches!(final_wire_stop_reason, Some(messages::StopReason::PauseTurn));
-        if final_stop_reason.is_none() && !captured_pause {
+        if final_stop_reason.is_none() {
             let err = SamplingError::StreamError {
                 error_type: "stop_reason_absent".to_owned(),
                 message: "the terminal message_delta carried no stop_reason".to_owned(),
@@ -1234,35 +1193,6 @@ pub(crate) fn stream_messages_tracked<'a>(
             stop_sequence: final_stop_sequence,
         };
 
-        if stop_reason != Some(StopReason::ContentFilter)
-            && let Some(capture) = capture.as_deref_mut()
-            && (!capture.is_passive() || capture.failure.is_none()) {
-            match capture.finish(&response) {
-                Ok(content) => capture.completed = Some(CompletedAttempt {
-                    content,
-                    response: response.clone(),
-                    metrics: metrics.clone(),
-                }),
-                Err(error) if capture.is_passive() => {
-                    capture.failure = Some(error);
-                }
-                Err(error) => {
-                    capture.failure = Some(error);
-                    yield SamplingEvent::Failed {
-                        request_id: request_id.clone(),
-                        error: SamplingErrorInfo::from(&SamplingError::StreamError {
-                            error_type: "unfaithful_messages_capture".to_owned(),
-                            message: error.message().to_owned(),
-                            code: None,
-                        }),
-                    };
-                    return;
-                }
-            }
-        }
-        if captured_pause {
-            return;
-        }
         yield SamplingEvent::Completed {
             request_id: request_id.clone(),
             response: Box::new(response),

@@ -52,10 +52,9 @@ fn checkpoint_update(id: &str, prompt_index_at_compaction: usize) -> SessionUpda
     }))
 }
 
-/// Writes the shared cross-compaction fixture into `session_dir`: a checkpoint file with compacted `[SYS, SUMMARY]` at prompt 5.
-/// It also writes an `updates.jsonl` with prompts P0..P6 and the checkpoint record between P4 and P5.
-fn write_compacted_session_fixture(session_dir: &std::path::Path, ckpt_id: &str) {
-    std::fs::create_dir_all(session_dir.join("compaction_checkpoints")).unwrap();
+/// Compact after the fifth prompt. Keep the checkpoint reference in missing-payload cases.
+fn write_compacted_session_fixture(info: &crate::session::info::Info, include_checkpoint: bool) {
+    let ckpt_id = "f1ccae2d-6baa-4344-8ab4-2057525db1ef";
 
     let ckpt_file = CompactionCheckpointFile {
         checkpoint_id: ckpt_id.to_string(),
@@ -69,11 +68,6 @@ fn write_compacted_session_fixture(session_dir: &std::path::Path, ckpt_id: &str)
         original_user_info: Some("UI0".to_string()),
         reread_file_paths: vec![],
     };
-    std::fs::write(
-        session_dir.join(format!("compaction_checkpoints/{ckpt_id}.json")),
-        serde_json::to_vec(&ckpt_file).unwrap(),
-    )
-    .unwrap();
 
     let updates = vec![
         user_chunk("P0", 0),
@@ -92,7 +86,13 @@ fn write_compacted_session_fixture(session_dir: &std::path::Path, ckpt_id: &str)
         content.extend(serde_json::to_vec(&env).unwrap());
         content.push(b'\n');
     }
-    std::fs::write(session_dir.join("updates.jsonl"), content).unwrap();
+    let checkpoint = include_checkpoint.then(|| {
+        (
+            format!("compaction_checkpoints/{ckpt_id}.json"),
+            serde_json::to_vec(&ckpt_file).unwrap(),
+        )
+    });
+    super::support::import_updates(info, content, checkpoint);
 }
 
 /// Actor over the `ckpt5` fixture, live at prompt 7 with the compaction marker set.
@@ -108,7 +108,8 @@ async fn actor_with_compacted_fixture(tag: &str) -> (SessionActor, PathBuf) {
     actor.session_info.id = acp::SessionId::new(format!("rw-{tag}-{unique}"));
 
     let session_dir = crate::session::persistence::session_dir(&actor.session_info);
-    write_compacted_session_fixture(&session_dir, "ckpt5");
+    write_compacted_session_fixture(&actor.session_info, !tag.starts_with("missing-"));
+    actor.notifications.persistence_tx = super::support::rewind_owner(Some(session_dir.clone()));
 
     let mut snap = actor
         .chat_state_handle
@@ -196,7 +197,6 @@ async fn run_two_unanswered_prompts_rewind() {
         .as_nanos();
     actor.session_info.id = acp::SessionId::new(format!("rw-two-{unique}"));
     let session_dir = crate::session::persistence::session_dir(&actor.session_info);
-    std::fs::create_dir_all(&session_dir).unwrap();
     let updates = vec![
         user_chunk("EARLIER-PROMPT", 0),
         user_chunk("LATER-PROMPT", 1),
@@ -207,7 +207,8 @@ async fn run_two_unanswered_prompts_rewind() {
         content.extend(serde_json::to_vec(&env).unwrap());
         content.push(b'\n');
     }
-    std::fs::write(session_dir.join("updates.jsonl"), content).unwrap();
+    super::support::import_updates(&actor.session_info, content, None);
+    actor.notifications.persistence_tx = super::support::rewind_owner(Some(session_dir.clone()));
 
     let mut snap = actor
         .chat_state_handle
@@ -409,7 +410,6 @@ async fn rewind_before_missing_checkpoint_falls_back_to_current_user_info() {
 
 async fn run_before_missing_checkpoint_scenario() {
     let (actor, session_dir) = actor_with_compacted_fixture("missing-pre").await;
-    std::fs::remove_file(session_dir.join("compaction_checkpoints/ckpt5.json")).unwrap();
 
     let resp = actor
         .handle_rewind(RewindRequest {
@@ -446,7 +446,6 @@ async fn rewind_after_missing_checkpoint_reports_dependent_range() {
 
 async fn run_after_missing_checkpoint_scenario() {
     let (actor, session_dir) = actor_with_compacted_fixture("missing-post").await;
-    std::fs::remove_file(session_dir.join("compaction_checkpoints/ckpt5.json")).unwrap();
 
     let resp = actor
         .handle_rewind(RewindRequest {
@@ -468,7 +467,7 @@ async fn run_after_missing_checkpoint_scenario() {
         Some(
             "Cannot rewind to prompt #6: checkpoint for prompts #5 onward is missing. \
              Pick a prompt before #5 or at or after the next compaction. \
-             (compaction_checkpoints/ckpt5.json)"
+             (compaction_checkpoints/f1ccae2d-6baa-4344-8ab4-2057525db1ef.json)"
                 .to_owned()
         ),
         resp.error
@@ -486,7 +485,6 @@ async fn rewind_succeeds_in_forked_session_with_compaction_checkpoint() {
 
 async fn run_forked_rewind_scenario() {
     use crate::session::fork::{ForkSessionRequest, fork_session};
-    use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
 
     let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
     let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -501,16 +499,8 @@ async fn run_forked_rewind_scenario() {
     let fork_id = format!("rw-fork-dst-{unique}");
     actor.session_info.id = acp::SessionId::new(fork_id.clone());
 
-    // fork_session reads the source summary, so init a real session first.
-    JsonlStorageAdapter::with_root(crate::util::grok_home::grok_home())
-        .init_session(
-            &source_info,
-            crate::session::persistence::default_model_id(),
-        )
-        .await
-        .unwrap();
     let source_dir = crate::session::persistence::session_dir(&source_info);
-    write_compacted_session_fixture(&source_dir, "ckptf");
+    write_compacted_session_fixture(&source_info, true);
 
     fork_session(
         ForkSessionRequest {
@@ -527,7 +517,8 @@ async fn run_forked_rewind_scenario() {
     .expect("fork_session ok");
 
     let target_dir = crate::session::persistence::session_dir(&actor.session_info);
-    let forked_checkpoint = target_dir.join("compaction_checkpoints/ckptf.json");
+    actor.notifications.persistence_tx = super::support::rewind_owner(Some(target_dir.clone()));
+    let forked_checkpoint = "compaction_checkpoints/f1ccae2d-6baa-4344-8ab4-2057525db1ef.json";
 
     // Simulate the forked session's live post-compaction state.
     let mut snap = actor
@@ -558,7 +549,10 @@ async fn run_forked_rewind_scenario() {
         .await
         .expect("handle_rewind ok");
 
-    let checkpoint_copied = forked_checkpoint.is_file();
+    let checkpoint_copied = crate::session::SessionTranscriptReader::open(&target_dir)
+        .unwrap()
+        .bytes(forked_checkpoint)
+        .is_some();
     let prompt_index = actor.chat_state_handle.get_prompt_index().await;
 
     let _ = std::fs::remove_dir_all(&source_dir);

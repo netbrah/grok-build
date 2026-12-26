@@ -6,21 +6,29 @@ use agent_client_protocol as acp;
 /// Bounds the one-shot GCS upload so a stalled connection can't hang the ACP handler; sized for the 50 MiB archive cap on a slow uplink.
 const FEEDBACK_TRACE_UPLOAD_TIMEOUT_SECS: u64 = 120;
 pub(super) async fn handle_upload_trace(agent: &MvpAgent, args: &acp::ExtRequest) -> ExtResult {
-    handle_upload_trace_with_session_dir(agent, args, None).await
+    use crate::upload::gcs::WithAuth as _;
+    let auth_manager = Some(agent.auth_manager.clone());
+    handle_upload_trace_with(agent, args, move |config, path, archive| async move {
+        xai_file_utils::gcs::upload_bytes(
+            &config.with_auth(auth_manager),
+            &path,
+            &archive,
+            "application/gzip",
+        )
+        .await
+    })
+    .await
 }
-#[cfg(test)]
-pub(crate) async fn handle_upload_trace_for_test(
+
+pub(crate) async fn handle_upload_trace_with<F, Fut>(
     agent: &MvpAgent,
     args: &acp::ExtRequest,
-    session_dir: Option<std::path::PathBuf>,
-) -> ExtResult {
-    handle_upload_trace_with_session_dir(agent, args, session_dir).await
-}
-async fn handle_upload_trace_with_session_dir(
-    agent: &MvpAgent,
-    args: &acp::ExtRequest,
-    session_dir_override: Option<std::path::PathBuf>,
-) -> ExtResult {
+    upload: F,
+) -> ExtResult
+where
+    F: FnOnce(crate::session::repo_changes::TraceExportConfig, String, Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<String>>,
+{
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct UploadTraceRequest {
@@ -43,11 +51,11 @@ async fn handle_upload_trace_with_session_dir(
         return Err(acp::Error::internal_error().data("trace upload is not available"));
     }
     let sid: acp::SessionId = req.session_id.clone().into();
-    if agent.resident_handle(&sid).is_none() {
+    let Some(handle) = agent.resident_handle(&sid) else {
         return Err(
             acp::Error::invalid_params().data(format!("session not found: {}", req.session_id))
         );
-    }
+    };
     let is_allowed = match req.intent {
         Some(FeedbackTraceUploadIntent::SendThisSession) => req
             .trace_upload_token
@@ -58,18 +66,22 @@ async fn handle_upload_trace_with_session_dir(
     if !is_allowed {
         return Err(acp::Error::internal_error().data("trace upload is not available"));
     }
-    let session_dir = session_dir_override
-        .or_else(|| {
-            agent
-                .resident_handle(&sid)
-                .map(|handle| crate::session::persistence::session_dir(&handle.info))
-        })
-        .filter(|path| path.is_dir())
-        .ok_or_else(|| acp::Error::invalid_params().data("session directory not found"))?;
+    let snapshot = handle.sync_and_pin().await.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return acp::Error::invalid_params().data("session directory not found");
+        }
+        acp::Error::internal_error().data(format!("couldn't build session archive: {error}"))
+    })?;
     let session_id = req.session_id.clone();
-    let archive = tokio::task::spawn_blocking({
-        let session_dir = session_dir.clone();
-        move || xai_grok_feedback::build_session_archive(&session_dir, &session_id)
+    let archive = tokio::task::spawn_blocking(move || {
+        let summary = snapshot.summary()?;
+        if summary.info.id != sid {
+            return Err(xai_grok_feedback::ArchiveError::Pack(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "feedback session identity mismatch",
+            )));
+        }
+        xai_grok_feedback::build_session_archive(snapshot.trace_files(), &session_id)
     })
     .await
     .map_err(|e| acp::Error::internal_error().data(format!("couldn't build session archive: {e}")))?
@@ -83,16 +95,9 @@ async fn handle_upload_trace_with_session_dir(
         return Err(acp::Error::internal_error().data("trace upload is not available"));
     };
     let object_path = format!("{}/feedback_trace.tar.gz", req.session_id);
-    use crate::upload::gcs::WithAuth as _;
-    let auth_manager = Some(agent.auth_manager.clone());
     match tokio::time::timeout(
         std::time::Duration::from_secs(FEEDBACK_TRACE_UPLOAD_TIMEOUT_SECS),
-        xai_file_utils::gcs::upload_bytes(
-            &gcs_config.with_auth(auth_manager),
-            &object_path,
-            &archive,
-            "application/gzip",
-        ),
+        upload(gcs_config, object_path.clone(), archive),
     )
     .await
     {

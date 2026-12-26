@@ -1,6 +1,7 @@
 //! Read one accepted human turn off the actor thread. The caller owns the
 //! persistence barrier, cancellation and provider-specific sanitizing/budgeting.
 
+use crate::session::SessionTranscriptReader as PinnedSession;
 use std::path::PathBuf;
 
 use tokio_util::sync::CancellationToken;
@@ -27,15 +28,13 @@ pub(crate) enum TranscriptReadError {
 }
 
 pub(crate) trait SessionTranscriptReader: Send + Sync {
-    fn read_turn(
+    fn read_pinned(
         &self,
         read: &TranscriptRead,
+        snapshot: &PinnedSession,
     ) -> Result<Vec<ConversationItem>, TranscriptReadError>;
-}
 
-pub(crate) struct JsonlTranscriptReader;
-
-impl SessionTranscriptReader for JsonlTranscriptReader {
+    #[cfg(test)]
     fn read_turn(
         &self,
         read: &TranscriptRead,
@@ -43,23 +42,76 @@ impl SessionTranscriptReader for JsonlTranscriptReader {
         if read.cancel.is_cancelled() {
             return Err(TranscriptReadError::Cancelled);
         }
-        if read.session_id.is_empty() {
-            return Err(TranscriptReadError::MissingSource(read.source_prompt_index));
+        self.read_pinned(read, &PinnedSession::open(&read.session_dir)?)
+    }
+}
+
+pub(crate) struct JsonlTranscriptReader;
+
+impl PinnedSession {
+    pub(crate) fn bounded_chat_history(
+        &self,
+        max_bytes: usize,
+        max_items: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ConversationItem>, TranscriptReadError> {
+        // Count the expanded logical history, including spilled content, before
+        // allocating typed items or slicing down to the requested prompt.
+        let bytes = self
+            .bytes(crate::session::storage::CHAT_HISTORY_FILE)
+            .unwrap_or_default();
+        if bytes.len() > max_bytes {
+            return Err(std::io::Error::other("capture transcript byte limit exceeded").into());
         }
-        let adapter =
-            crate::session::storage::jsonl::JsonlStorageAdapter::with_explicit_session_dir(
-                read.session_dir.clone(),
-            );
-        let mut items = adapter.load_chat_history_bounded_from_dir(
-            &read.session_dir,
-            read.max_bytes,
-            read.max_items,
-        )?;
+        let mut count = 0usize;
+        for line in bytes.split(|b| *b == b'\n') {
+            if cancel.is_cancelled() {
+                return Err(TranscriptReadError::Cancelled);
+            }
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                count += 1;
+                if count > max_items {
+                    return Err(
+                        std::io::Error::other("capture transcript item limit exceeded").into(),
+                    );
+                }
+            }
+        }
+        let items = self.chat_history()?;
+        if cancel.is_cancelled() {
+            return Err(TranscriptReadError::Cancelled);
+        }
+        if items.len() > max_items {
+            return Err(std::io::Error::other("capture transcript item limit exceeded").into());
+        }
+        Ok(items)
+    }
+}
+
+impl SessionTranscriptReader for JsonlTranscriptReader {
+    fn read_pinned(
+        &self,
+        read: &TranscriptRead,
+        snapshot: &PinnedSession,
+    ) -> Result<Vec<ConversationItem>, TranscriptReadError> {
         if read.cancel.is_cancelled() {
             return Err(TranscriptReadError::Cancelled);
         }
-        // A v1 session directory contains only the installed branch. A later
-        // append can reach the file between the actor snapshot and flush.
+        if read.session_id.is_empty() {
+            return Err(TranscriptReadError::MissingSource(read.source_prompt_index));
+        }
+        if read.session_dir.as_os_str().is_empty() {
+            return Err(std::io::Error::other("missing capture source directory").into());
+        }
+        if snapshot.active_segment().is_some()
+            && snapshot.summary()?.info.id.to_string() != read.session_id
+        {
+            return Err(
+                std::io::Error::other("capture snapshot belongs to another session").into(),
+            );
+        }
+        let mut items =
+            snapshot.bounded_chat_history(read.max_bytes, read.max_items, &read.cancel)?;
         items.truncate(read.head.item_count);
         select_completed_turn_items(items, read.source_prompt_index)
     }
@@ -123,6 +175,11 @@ mod tests {
             read.session_id = name.into();
             read.session_dir = temp.path().join(name);
             std::fs::create_dir(&read.session_dir).unwrap();
+            crate::session::storage::search_content::write_test_summary(
+                &read.session_dir,
+                name,
+                "/tmp",
+            );
             let items = [
                 question.clone(),
                 ConversationItem::assistant(format!("answer on {name}")),
@@ -140,7 +197,13 @@ mod tests {
                 format!("{content}\n"),
             )
             .unwrap();
-            let turn = JsonlTranscriptReader.read_turn(&read).unwrap();
+            let pin = PinnedSession::open(&read.session_dir).unwrap();
+            let chat = read
+                .session_dir
+                .join(crate::session::storage::CHAT_HISTORY_FILE);
+            std::fs::write(&chat, b"").unwrap();
+            let turn = JsonlTranscriptReader.read_pinned(&read, &pin).unwrap();
+            std::fs::write(&chat, format!("{content}\n")).unwrap();
             assert_eq!(
                 serde_json::to_string(&turn).unwrap(),
                 serde_json::to_string(&items[..2]).unwrap()

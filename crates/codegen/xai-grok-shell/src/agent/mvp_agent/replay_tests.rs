@@ -203,10 +203,14 @@ async fn a_stale_task_completion_is_frame_bounded() {
         r#"{{"timestamp":1,"method":"_x.ai/session/update","params":{{"sessionId":"s","update":{{"sessionUpdate":"task_backgrounded","task_id":"stale-1","command":"{}","cwd":"/tmp"}}}}}}"#,
         "c".repeat(64 * 1024)
     );
+    crate::session::storage::search_content::write_test_summary(dir.path(), "s", "/tmp");
+    std::fs::write(dir.path().join("chat_history.jsonl"), b"").unwrap();
     let path = dir.path().join("updates.jsonl");
     std::fs::write(&path, line).unwrap();
 
-    agent.reconcile_stale_background_tasks(&acp::SessionId::new("s"), &Some(path));
+    agent
+        .reconcile_stale_background_tasks(&acp::SessionId::new("s"), &Some(path))
+        .await;
 
     let params = next_ext_notification_params(&mut rx).expect("the stale task must be reported");
     assert!(
@@ -222,10 +226,14 @@ async fn stale_task_reconcile_keeps_incrementals_without_list() {
     let (agent, mut rx) = build_agent_with_gateway();
     let dir = tempfile::tempdir().unwrap();
     let line = r#"{"timestamp":1,"method":"_x.ai/session/update","params":{"sessionId":"s","update":{"sessionUpdate":"task_backgrounded","task_id":"stale-1","command":"sleep 1","cwd":"/tmp"}}}"#;
+    crate::session::storage::search_content::write_test_summary(dir.path(), "s", "/tmp");
+    std::fs::write(dir.path().join("chat_history.jsonl"), b"").unwrap();
     let path = dir.path().join("updates.jsonl");
     std::fs::write(&path, line).unwrap();
 
-    agent.reconcile_stale_background_tasks(&acp::SessionId::new("s"), &Some(path));
+    agent
+        .reconcile_stale_background_tasks(&acp::SessionId::new("s"), &Some(path))
+        .await;
 
     let notifs = drain_ext_notifications(&mut rx);
     assert!(
@@ -249,10 +257,14 @@ async fn cold_load_with_no_orphans_emits_no_reconcile_notifications() {
     let dir = tempfile::tempdir().unwrap();
     let line = r#"{"timestamp":1,"method":"_x.ai/session/update","params":{"sessionId":"s","update":{"sessionUpdate":"task_backgrounded","task_id":"done-1","command":"sleep 1","cwd":"/tmp"}}}
 {"timestamp":2,"method":"_x.ai/session/update","params":{"sessionId":"s","update":{"sessionUpdate":"task_completed","task_snapshot":{"task_id":"done-1"}}}}"#;
+    crate::session::storage::search_content::write_test_summary(dir.path(), "s", "/tmp");
+    std::fs::write(dir.path().join("chat_history.jsonl"), b"").unwrap();
     let path = dir.path().join("updates.jsonl");
     std::fs::write(&path, line).unwrap();
 
-    agent.reconcile_stale_background_tasks(&acp::SessionId::new("s"), &Some(path));
+    agent
+        .reconcile_stale_background_tasks(&acp::SessionId::new("s"), &Some(path))
+        .await;
 
     let notifs = drain_ext_notifications(&mut rx);
     assert!(

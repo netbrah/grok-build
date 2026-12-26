@@ -242,7 +242,6 @@ pub(crate) struct SessionSpawnOptions<'a> {
     pub persisted_announcement_state: Option<
         crate::session::announcement_state::AnnouncementState,
     >,
-    pub persisted_native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
     pub session_meta: Option<&'a acp::Meta>,
     pub persisted_agent_profile: Option<xai_grok_agent::AgentDefinition>,
     pub model_agent_type: Option<&'a str>,
@@ -388,7 +387,6 @@ pub(crate) fn chat_session_spawn_options<'a>(
         persisted_goal_mode: None,
         persisted_workflow_runs: Vec::new(),
         persisted_announcement_state: None,
-        persisted_native_form_latch: Some(crate::session::persistence::NativeFormLatch::default()),
         session_meta,
         persisted_agent_profile: None,
         model_agent_type,
@@ -1297,9 +1295,17 @@ impl MvpAgent {
         let Some(updates_path) = updates_file_path else {
             return Vec::new();
         };
-        let contents = match std::fs::read_to_string(updates_path) {
-            Ok(c) => c,
-            Err(_) => return Vec::new(),
+        let Some(dir) = updates_path.parent() else {
+            return Vec::new();
+        };
+        let Ok(view) = crate::session::SessionTranscriptReader::open(dir) else {
+            return Vec::new();
+        };
+        let Some(contents) = view
+            .bytes("updates.jsonl")
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        else {
+            return Vec::new();
         };
         let all_lines: Vec<&str> = contents
             .lines()
@@ -1355,7 +1361,7 @@ impl MvpAgent {
     }
     /// Emit `task_completed` for background tasks that were replayed as "Running" but whose processes no longer exist (cold session load).
     /// Returns completion receivers so the caller can drain them before returning LoadSessionResponse.
-    pub(super) fn reconcile_stale_background_tasks(
+    pub(super) async fn reconcile_stale_background_tasks(
         &self,
         session_id: &acp::SessionId,
         updates_file_path: &Option<PathBuf>,
@@ -1363,7 +1369,13 @@ impl MvpAgent {
         if self.is_resident(session_id) {
             return Vec::new();
         }
-        let orphaned = Self::find_orphaned_background_tasks(updates_file_path);
+        let path = updates_file_path.clone();
+        let orphaned = tokio::task::spawn_blocking(move || Self::find_orphaned_background_tasks(&path))
+            .await
+            .unwrap_or_default();
+        if self.is_resident(session_id) {
+            return Vec::new();
+        }
         let mut completions = Vec::with_capacity(orphaned.len());
         for task in &orphaned {
             let snapshot = xai_grok_tools::types::TaskSnapshot {
@@ -1423,32 +1435,22 @@ impl MvpAgent {
         }
         completions
     }
-    /// Extracts initial_total_tokens by scanning only the tail of the updates file.
-    /// Avoids loading and deserializing all updates when replay is skipped (noReplay).
+    /// Extract the latest token count from the accepted transcript when replay is skipped.
     pub(super) fn extract_initial_tokens_from_updates(
         updates_file_path: &Option<PathBuf>,
     ) -> u64 {
-        use std::io::{Read, Seek, SeekFrom};
-        let Some(updates_path) = updates_file_path else {
+        let Some(dir) = updates_file_path.as_ref().and_then(|path| path.parent()) else {
             return 0;
         };
-        let mut file = match std::fs::File::open(updates_path) {
-            Ok(f) => f,
-            Err(_) => return 0u64,
-        };
-        let file_len = match file.metadata() {
-            Ok(m) => m.len(),
-            Err(_) => return 0,
-        };
-        const TAIL_SIZE: u64 = 64 * 1024;
-        let start_pos = file_len.saturating_sub(TAIL_SIZE);
-        if file.seek(SeekFrom::Start(start_pos)).is_err() {
+        let Ok(view) = crate::session::SessionTranscriptReader::open(dir) else {
             return 0;
-        }
-        let mut buf = String::new();
-        if file.read_to_string(&mut buf).is_err() {
+        };
+        let Some(buf) = view
+            .bytes("updates.jsonl")
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        else {
             return 0;
-        }
+        };
         let result = buf
             .lines()
             .rev()
@@ -1460,8 +1462,8 @@ impl MvpAgent {
             .unwrap_or(0);
         if result == 0 {
             tracing::warn!(
-                path = %updates_path.display(),
-                "extract_initial_tokens: no totalTokens found in updates tail, \
+                path = %dir.display(),
+                "extract_initial_tokens: no totalTokens found in the accepted transcript, \
                  token tracking will rely on conversation estimate until first model response"
             );
         }

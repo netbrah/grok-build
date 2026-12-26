@@ -23,13 +23,12 @@ struct Fx {
 }
 
 async fn fx(sid: &str) -> Fx {
-    use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
     let home = tempfile::tempdir().unwrap();
     let home_guard = TestGrokHomeGuard::set(home.path());
     let mock = MockBackendServer::start().await;
     let backend = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
     let auth_dir = tempfile::tempdir().unwrap();
-    let auth = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+    let auth = crate::remote::writeback_test_auth_manager(auth_dir.path());
     let client = BackendClient::with_base_url(mock.url()).with_auth_manager(auth.clone());
     mock.seed(sid, serde_json::json!({ "cwd": "/test", "title": "t" }));
     Fx {

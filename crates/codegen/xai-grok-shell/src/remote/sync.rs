@@ -39,9 +39,7 @@ enum SyncMsg {
     ClearTitle,
     SetModelId(String),
     SetAgentId(String),
-    SetNativeFormLatch(crate::session::persistence::NativeFormLatch),
-    /// Resident share (latch replace-safety R1): the backend replaces metadata on every write, so the share's
-    /// upsert+save must carry this task's live metadata and run inside its FIFO, never a disk copy from outside.
+    /// Resident shares run in the same FIFO as title, model and agent updates.
     Share {
         messages: Vec<ExportedMessage>,
         respond_to: tokio::sync::oneshot::Sender<Result<(), String>>,
@@ -147,13 +145,6 @@ impl RemoteSync {
     pub(crate) fn set_agent_id(&self, agent_id: String) {
         let _ = self.tx.send(SyncMsg::SetAgentId(agent_id));
     }
-
-    pub(crate) fn set_native_form_latch(
-        &self,
-        latch: crate::session::persistence::NativeFormLatch,
-    ) {
-        let _ = self.tx.send(SyncMsg::SetNativeFormLatch(latch));
-    }
 }
 
 impl RemoteSync {
@@ -169,15 +160,6 @@ impl RemoteSync {
             let _ = respond_to.send(Err("writeback sync task has stopped".to_owned()));
         }
     }
-}
-
-fn apply_native_form_latch(
-    metadata: &mut ExportedMetadata,
-    latch: crate::session::persistence::NativeFormLatch,
-) {
-    metadata.native_form_latch = Some(latch);
-    metadata.native_form_latch_raw = None;
-    metadata.updated_at = Some(chrono::Utc::now().to_rfc3339());
 }
 
 /// Posts the pending messages. `metadata: None` is the superseded flush (M1): the request omits the `metadata`
@@ -278,7 +260,7 @@ async fn reupsert_when_registration_finishes(
         Err(_) => tracing::warn!(
             session_id = %session_id,
             wait_secs = crate::remote::fork_barrier::EXIT_WAIT.as_secs(),
-            "Writeback: fork registration still pending at exit; giving up without re-upsert (live latch may be replaced)"
+            "Writeback: fork registration still pending at exit; giving up without re-upsert"
         ),
     }
 }
@@ -330,8 +312,7 @@ async fn sync_task(
             continue;
         };
         let Some(msg) = msg else {
-            // R-lrs-f1: the FIFO closed while the late fork registration PUT is still in flight. Stay alive until it
-            // resolves and re-upsert, or the stale copy-time PUT can land last and drop the live latch.
+            // Order a final metadata update after a delayed fork registration.
             if let Some(done) = late_registration.take() {
                 reupsert_when_registration_finishes(done, &client, &session_id, &metadata, &superseded).await;
             }
@@ -465,16 +446,6 @@ async fn sync_task(
                 };
                 let _ = respond_to.send(result);
             }
-            SyncMsg::SetNativeFormLatch(latch) => {
-                apply_native_form_latch(&mut metadata, latch);
-                if !superseded()
-                    && let Err(e) = client
-                    .save_session_data(&session_id, &[], Some(&metadata))
-                    .await
-                {
-                    tracing::warn!(?e, "Writeback: failed to sync native_form_latch to backend");
-                }
-            }
         }
     }
 }
@@ -483,16 +454,14 @@ async fn sync_task(
 mod tests {
     use super::*;
     use crate::session::info::Info;
-    use crate::session::persistence::{NativeFormLatch, Summary};
+    use crate::session::persistence::Summary;
 
-    fn test_summary(id: &str, latch: Option<NativeFormLatch>) -> Summary {
+    fn test_summary(id: &str) -> Summary {
         let info = Info {
             id: acp::SessionId::new(id),
             cwd: "/tmp/sync-test".to_string(),
         };
-        let mut summary = Summary::new(&info, acp::ModelId::new("test-model")).unwrap();
-        summary.native_form_latch = latch;
-        summary
+        Summary::new(&info, acp::ModelId::new("test-model")).unwrap()
     }
 
     /// S3: the exit-time wait for a late fork registration is bounded by the value derived in `fork_barrier::EXIT_WAIT`.
@@ -526,7 +495,7 @@ mod tests {
             panic!("the registration is held, so the wait must expire");
         };
         let client = BackendClient::new();
-        let summary = test_summary("sync-s3-never-finishes", None);
+        let summary = test_summary("sync-s3-never-finishes");
         let metadata = ExportedMetadata::from_summary(&summary);
         let outer = crate::remote::fork_barrier::EXIT_WAIT + std::time::Duration::from_secs(60);
         let start = tokio::time::Instant::now();
@@ -535,94 +504,14 @@ mod tests {
             reupsert_when_registration_finishes(done, &client, "sync-s3-never-finishes", &metadata, &|| false),
         )
         .await;
-        println!("LATCH_SAFETY_S3 elapsed={:?} bounded={}", start.elapsed(), result.is_ok());
-        assert!(result.is_ok(), "the exit-time wait must be bounded by EXIT_WAIT");
-        assert!(start.elapsed() <= crate::remote::fork_barrier::EXIT_WAIT + std::time::Duration::from_secs(1));
+        assert!(
+            result.is_ok(),
+            "the exit-time wait must be bounded by EXIT_WAIT"
+        );
+        assert!(
+            start.elapsed()
+                <= crate::remote::fork_barrier::EXIT_WAIT + std::time::Duration::from_secs(1)
+        );
         hung_registration.abort();
-    }
-
-    /// N2: applying a live latch drops a carried raw latch, so the two never both serialize under `nativeFormLatch`.
-    #[test]
-    fn apply_native_form_latch_clears_the_raw_passthrough() {
-        let summary = test_summary("sync-latch-raw-clear", None);
-        let mut metadata = ExportedMetadata::from_summary(&summary);
-        metadata.native_form_latch_raw = Some(serde_json::json!({ "unexpected": "shape" }));
-        apply_native_form_latch(
-            &mut metadata,
-            NativeFormLatch {
-                d2_sent_since_cut: true,
-                thinking_cut_after_item: None,
-            },
-        );
-        assert!(metadata.native_form_latch.is_some() && metadata.native_form_latch_raw.is_none());
-        let text = serde_json::to_string(&metadata).unwrap();
-        assert_eq!(text.matches("\"nativeFormLatch\"").count(), 1, "{text}");
-    }
-
-    #[test]
-    fn set_native_form_latch_updates_and_clears_metadata() {
-        let summary = test_summary("sync-latch-update", None);
-        let mut metadata = ExportedMetadata::from_summary(&summary);
-        metadata.updated_at = Some("2020-01-01T00:00:00Z".to_string());
-        assert_eq!(metadata.native_form_latch, None);
-
-        let latched = NativeFormLatch {
-            d2_sent_since_cut: true,
-            thinking_cut_after_item: Some(4),
-        };
-        apply_native_form_latch(&mut metadata, latched);
-        assert_eq!(metadata.native_form_latch, Some(latched));
-        assert_ne!(
-            metadata.updated_at.as_deref(),
-            Some("2020-01-01T00:00:00Z")
-        );
-
-        let cleared = NativeFormLatch {
-            d2_sent_since_cut: false,
-            thinking_cut_after_item: None,
-        };
-        apply_native_form_latch(&mut metadata, cleared);
-        assert_eq!(metadata.native_form_latch, Some(cleared));
-    }
-
-    #[test]
-    fn absent_or_existing_latch_preserved_across_unrelated_metadata_fields() {
-        let absent_summary = test_summary("sync-latch-absent", None);
-        let mut absent_meta = ExportedMetadata::from_summary(&absent_summary);
-        assert_eq!(absent_meta.native_form_latch, None);
-        absent_meta.model_id = Some("other-model".to_string());
-        absent_meta.agent_id = Some("agent-1".to_string());
-        assert_eq!(absent_meta.native_form_latch, None);
-        let absent_json = serde_json::to_value(&absent_meta).unwrap();
-        assert!(absent_json.get("nativeFormLatch").is_none());
-
-        let existing = NativeFormLatch {
-            d2_sent_since_cut: true,
-            thinking_cut_after_item: Some(2),
-        };
-        let existing_summary = test_summary("sync-latch-existing", Some(existing));
-        let mut existing_meta = ExportedMetadata::from_summary(&existing_summary);
-        existing_meta.model_id = Some("other-model".to_string());
-        existing_meta.agent_id = Some("agent-2".to_string());
-        assert_eq!(existing_meta.native_form_latch, Some(existing));
-        let existing_json = serde_json::to_value(&existing_meta).unwrap();
-        assert_eq!(
-            existing_json.get("nativeFormLatch"),
-            Some(&serde_json::json!({
-                "d2_sent_since_cut": true,
-                "thinking_cut_after_item": 2,
-            }))
-        );
-    }
-
-    #[test]
-    fn set_native_form_latch_enqueues_without_panic_when_task_stopped() {
-        let (tx, rx) = mpsc::unbounded_channel();
-        drop(rx);
-        let sync = RemoteSync { tx };
-        sync.set_native_form_latch(NativeFormLatch {
-            d2_sent_since_cut: true,
-            thinking_cut_after_item: Some(1),
-        });
     }
 }

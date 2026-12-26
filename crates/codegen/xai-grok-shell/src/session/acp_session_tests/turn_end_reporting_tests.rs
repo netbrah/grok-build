@@ -1238,7 +1238,7 @@ async fn fork_snapshot_and_children_exclude_registered_mcp() {
                 name, namespace: ToolNamespace::GrokBuild, kind, description: name,
             }, serde_json::json!({"type":"object","properties":{"value":{"type":"string","description":name}},"required":["value"],"additionalProperties":false}));
             if name == "z_parent" { spec.exposure = ToolExposure::Deferred; }
-            if !["root_message", "web_search"].contains(&name) { expected_snapshot.push(spec); }
+            if name != "root_message" { expected_snapshot.push(spec); }
         }
         let parent_mcp = register_snapshot_fixture(&parent.actor, SnapshotRegisteredTool {
             name: "parent__fetch", namespace: ToolNamespace::MCP, kind: ToolKind::Other,
@@ -1253,7 +1253,6 @@ async fn fork_snapshot_and_children_exclude_registered_mcp() {
             let captured = tokio::time::timeout(std::time::Duration::from_secs(5), reply).await.unwrap().unwrap();
             snapshot = captured.bundle;
             assert!(snapshot.has_valid_identity());
-            assert!(snapshot.native_inputs.is_none(), "U4 parent snapshot does not issue a native envelope");
             assert_eq!(serde_json::to_value(&snapshot.specs).unwrap(), serde_json::to_value(&expected_snapshot).unwrap(),
                 "U4 actual parent snapshot keeps exact projected builtins and excludes registered MCP");
         }
@@ -1297,6 +1296,7 @@ async fn fork_snapshot_and_children_exclude_registered_mcp() {
             binding.config.base_url = server.url();
             binding.config.api_backend = ApiBackend::Messages;
             binding.config.supports_search_tool = flag;
+binding.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
             binding.config.max_retries = Some(0);
             binding.credentials.auth_type = xai_chat_state::AuthType::ApiKey;
             binding.credentials.api_key = Some("snapshot-child-fixture-key".into());
@@ -1331,7 +1331,7 @@ async fn fork_snapshot_and_children_exclude_registered_mcp() {
                     "U4 bare override surface excludes parent and child registry unions");
             }
             let (request, actual_binding) = child.chat_state_handle.build_request_with_binding(
-                u8_with_entry(candidates), None, false, None, child.session_id_string(), "fork-bound".into(),
+                candidates, None, false, None, child.session_id_string(), "fork-bound".into(),
             ).await.unwrap();
             assert_eq!(serde_json::to_value(&request.tools).unwrap(), serde_json::to_value(&expected).unwrap(),
                 "U4 forked bound build preserves the authoritative bare override");
@@ -1820,6 +1820,7 @@ async fn parent_golden_fixture(
     for model in ["r12-parent", "r12-live"] {
         let mut entry = support::entry_with_deferred_tools(model, true, &["z_builtin"]);
         entry.info.api_backend = backend.clone();
+        entry.info.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
         entry
             .info
             .wire_capabilities
@@ -1839,6 +1840,7 @@ async fn parent_golden_fixture(
     binding.config.base_url = wire.url.clone();
     binding.config.api_backend = backend;
     binding.config.supports_search_tool = true;
+    binding.config.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
     binding.config.max_retries = Some(0);
     binding.config.max_completion_tokens = Some(512);
     binding.config.extra_headers.clear();
@@ -2065,7 +2067,6 @@ async fn interim_messages_fork_override_matches_committed_parent() {
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), reply).await.unwrap().unwrap();
         let snapshot_bundle = snapshot.bundle;
         assert!(snapshot_bundle.has_valid_identity());
-        assert!(snapshot_bundle.native_inputs.is_none());
         let snapshot = snapshot_bundle.specs.clone();
         assert!(snapshot.iter().any(|tool| tool.name == "search_tool"));
         assert!(snapshot.iter().any(|tool| tool.name == "use_tool"));
@@ -2259,7 +2260,6 @@ async fn a3_fork_surface(snapshot: &super::ToolSpecBundle, registration: &str, a
     };
     let admission = xai_grok_sampling_types::SearchAdmission::for_row(admitted, &expected_tools);
     assert_eq!(original.search_admission, Some(admission));
-    assert!(original.native_bound_preparation.is_none());
     assert_eq!(
         serde_json::to_value(&original.tools).unwrap(),
         serde_json::to_value(&expected_tools).unwrap(),
@@ -2299,6 +2299,7 @@ async fn a3_fork_surface(snapshot: &super::ToolSpecBundle, registration: &str, a
         let tools = projection.candidates().select_for_row(&binding.config);
         assert_eq!(tools.len(), 1);
         let mut probe = xai_grok_sampling_types::ConversationRequest {
+            tool_search: binding.config.tool_search,
             search_admission: Some(xai_grok_sampling_types::SearchAdmission::for_row(
                 true, &tools,
             )),
@@ -2406,7 +2407,6 @@ async fn responses_fork_override_bridge_cutover() {
             let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), reply).await.unwrap().unwrap()
                 .filter_for_subagent();
             assert!(snapshot.has_valid_identity());
-            assert!(snapshot.native_inputs.is_none());
             assert!(snapshot.specs.iter().any(|spec| spec.name == "z_builtin" && spec.exposure == xai_grok_sampling_types::ToolExposure::Deferred));
             // The child has no messaging grant, including for the conventional tool name.
             assert!(!snapshot.specs.iter().any(|spec| ["alpha__lookup", "policy__root_message", "send_message", "ask_user_question", "workflow"].contains(&spec.name.as_str())));
@@ -2609,8 +2609,6 @@ async fn a4_fork_companion_scenarios(
             serde_json::to_value(&request.tools).unwrap(),
             serde_json::to_value(&expected_selected).unwrap()
         );
-        assert!(bundle.native_inputs.is_none());
-        assert!(request.native_bound_preparation.is_none());
         assert_eq!(
             serde_json::to_value(&fixture.actor.forked_tool_override.as_ref().unwrap().specs)
                 .unwrap(),
@@ -2646,21 +2644,4 @@ async fn a4_fork_companion_scenarios(
         }
         cancel.cancel();
     }
-}
-
-/// waj2-U8 transport precondition: a bound build now needs an explicitly
-/// captured entry. These fixtures drive the legacy-equivalent route, so they
-/// attach Inactive/SendOnly; every assertion stays as written.
-fn u8_inactive_entry() -> xai_chat_state::NativeHistoryEntry {
-    xai_chat_state::NativeHistoryEntry::send_only(
-        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
-    )
-}
-
-fn u8_with_entry(
-    candidates: xai_chat_state::NativeToolCandidates,
-) -> xai_chat_state::NativeToolCandidates {
-    candidates
-        .with_history_entry(u8_inactive_entry())
-        .expect("freshly built candidates carry no entry")
 }

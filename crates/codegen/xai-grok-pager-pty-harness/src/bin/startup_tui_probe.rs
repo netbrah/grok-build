@@ -263,24 +263,8 @@ fn seed_response(turn: usize, words: usize) -> String {
 }
 
 fn largest_updates_log(grok_home: &Path) -> u64 {
-    let mut largest = 0;
-    let mut pending = vec![grok_home.join("sessions")];
-    while let Some(dir) = pending.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(err) => {
-                eprintln!("warning: skipping {}: {err}", dir.display());
-                continue;
-            }
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.file_name().is_some_and(|name| name == "updates.jsonl") {
-                largest = largest.max(entry.metadata().map(|meta| meta.len()).unwrap_or(0));
-            }
-        }
-    }
-    largest
+    xai_grok_pager_pty_harness::leader::published_sessions(grok_home)
+        .filter_map(|(_, view)| view.bytes("updates.jsonl").map(|bytes| bytes.len() as u64))
+        .max()
+        .unwrap_or_default()
 }

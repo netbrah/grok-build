@@ -347,8 +347,8 @@ async fn a_session_directory_it_cannot_make_safe_refuses_every_command_under_enf
         ),
         (
             "a file in the way of its parent",
-            |grok_home, _, _| std::fs::write(grok_home.join("sessions"), "").unwrap(),
-            |grok_home, _, _| std::fs::remove_file(grok_home.join("sessions")).unwrap(),
+            |grok_home, _, _| std::fs::write(grok_home.join("sessions-v2"), "").unwrap(),
+            |grok_home, _, _| std::fs::remove_file(grok_home.join("sessions-v2")).unwrap(),
             "could not be created",
         ),
     ];
@@ -422,7 +422,7 @@ async fn a_session_directory_it_cannot_make_safe_refuses_every_command_under_enf
 #[tokio::test]
 async fn the_session_directory_is_checked_again_outside_its_lock() {
     let fx = Fixture::new();
-    let in_the_way = fx.grok_home.join("sessions");
+    let in_the_way = fx.grok_home.join("sessions-v2");
     std::fs::write(&in_the_way, "").unwrap();
     let sandbox = fx.open_with_backend().await;
     let session_dir = &sandbox.engage().await.session_dir;

@@ -16,6 +16,54 @@ pub fn session_id_for_direct_load(query: &str) -> Option<&str> {
     uuid::Uuid::try_parse(q).ok()?;
     Some(q)
 }
+/// Build the card from a single accepted branch. A preamble or an automated
+/// follow-up must never become the first human prompt.
+pub(crate) fn transcript_preview(
+    history: &[xai_grok_shell::sampling::ConversationItem],
+) -> (Option<String>, usize, usize) {
+    use xai_grok_shell::sampling::ConversationItem;
+    let mut preview = None;
+    let mut turns = 0;
+    let mut calls = 0;
+    for item in history {
+        match item {
+            ConversationItem::User(user) if user.synthetic_reason.is_human() => {
+                turns += 1;
+                if preview.is_some() {
+                    continue;
+                }
+                let text = item.text_content();
+                let query = text
+                    .split_once("<user_query>")
+                    .map(|(_, rest)| rest.split_once("</user_query>").map_or(rest, |(q, _)| q))
+                    .unwrap_or(&text)
+                    .trim();
+                if !query.is_empty() && !query.starts_with('<') {
+                    preview = Some(query.lines().next().unwrap_or_default().to_owned());
+                }
+            }
+            ConversationItem::Assistant(assistant) => calls += assistant.tool_calls.len(),
+            _ => {}
+        }
+    }
+    (preview, turns, calls)
+}
+
+#[test]
+fn transcript_preview_excludes_synthetic_messages() {
+    use xai_grok_shell::sampling::ConversationItem;
+    let history = [
+        ConversationItem::task_completed("background work"),
+        ConversationItem::user("<user_query>first line\nsecond line</user_query>"),
+        ConversationItem::assistant("reply"),
+    ];
+    assert_eq!(
+        transcript_preview(&history),
+        (Some("first line".to_owned()), 1, 0)
+    );
+    assert_eq!(transcript_preview(&[]), (None, 0, 0));
+}
+
 /// Derive a short repo display name from a CWD path. For paths with only one normal component
 /// (e.g., `/xai`), returns that component alone.
 pub(crate) fn repo_name_from_cwd(cwd: &str) -> String {

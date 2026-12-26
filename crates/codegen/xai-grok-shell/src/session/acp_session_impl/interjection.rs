@@ -898,51 +898,16 @@ struct HeldReleaseItem {
     content: HeldReleaseContent,
 }
 
-struct HeldNativeObservation {
-    live: bool,
-    unavailable: bool,
-    chat_closed: bool,
-}
-
 impl SessionActor {
-    async fn held_native_observation(&self) -> Option<HeldNativeObservation> {
-        if self.current_row_native_history().await
-            != xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected {
-            return None;
-        }
-        self.latched_native_observation().await
+    pub(super) async fn has_pending_discovery(&self) -> bool {
+        !self
+            .chat_state_handle
+            .live_pending_discovery_items(usize::MAX)
+            .await
+            .is_empty()
     }
 
-    async fn latched_native_observation(&self) -> Option<HeldNativeObservation> {
-        let read = self.chat_state_handle.read_native_history().await;
-        let live = read.as_ref().is_ok_and(|read| {
-            read.checkpoint.as_ref().is_some_and(|checkpoint| {
-                checkpoint.ledger.groups.iter().any(|group| {
-                    group.state == "LivePending"
-                        && checkpoint.source.producing_bindings.iter().any(|origin| {
-                            origin.origin_ref == group.origin_ref
-                                && checkpoint
-                                    .ledger
-                                    .lifecycle
-                                    .exchanges
-                                    .get(&origin.request)
-                                    .map(String::as_str)
-                                    == Some("LiveBound")
-                        })
-                })
-            })
-        });
-        let unavailable = read.as_ref().map_or(true, |read| read.checkpoint.is_none());
-        let chat_closed =
-            read.is_err() && self.chat_state_handle.get_sampling_config().await.is_none();
-        Some(HeldNativeObservation {
-            live,
-            unavailable,
-            chat_closed,
-        })
-    }
-
-    fn held_matches(state: &State, observation: Option<&HeldNativeObservation>) -> bool {
+    fn held_matches(state: &State, pending: bool) -> bool {
         let ledger = &state.message_delivery.held_input;
         if ledger.terminal {
             return true;
@@ -950,19 +915,16 @@ impl SessionActor {
         let Some(task) = state.running_task.as_ref() else {
             return ledger.retaining();
         };
-        let Some(observation) = observation else {
-            return false;
-        };
         ledger.latch.as_ref().is_some_and(|latch| {
             latch.binding
                 == xai_message_delivery_core::TurnBinding::new(task.prompt_id.clone(), task.epoch)
-        }) && (observation.live || (observation.unavailable && !observation.chat_closed))
+        }) && pending
     }
 
     pub(super) async fn native_inputs_held(&self) -> bool {
-        let observation = self.held_native_observation().await;
+        let pending = self.has_pending_discovery().await;
         let state = self.state.lock().await;
-        Self::held_matches(&state, observation.as_ref())
+        Self::held_matches(&state, pending)
     }
 
     pub(super) async fn hold_or_push_user_item(
@@ -970,9 +932,9 @@ impl SessionActor {
         item: ConversationItem,
         source: HeldSource,
     ) -> Result<(), acp::Error> {
-        let observation = self.held_native_observation().await;
+        let pending = self.has_pending_discovery().await;
         let mut state = self.state.lock().await;
-        if !Self::held_matches(&state, observation.as_ref()) {
+        if !Self::held_matches(&state, pending) {
             drop(state);
             self.chat_state_handle.push_user_message(item);
             return Ok(());
@@ -990,16 +952,9 @@ impl SessionActor {
     }
 
     pub(super) async fn hold_inputs_at_native_safe_point(&self) -> bool {
-        let observation = self.held_native_observation().await;
+        let pending = self.has_pending_discovery().await;
         let mut state = self.state.lock().await;
-        let holding = Self::held_matches(&state, observation.as_ref());
-        #[cfg(test)]
-        super::native_messages_replay_tests::u6_record_native_safe_point(
-            "held admission",
-            observation.as_ref().map(|value| (value.live, value.unavailable, value.chat_closed)),
-            holding,
-            state.message_delivery.held_input.retaining(),
-        );
+        let holding = Self::held_matches(&state, pending);
         if !holding {
             return false;
         }
@@ -1064,9 +1019,9 @@ impl SessionActor {
     }
 
     pub(super) async fn flush_skills_at_native_safe_point(&self) {
-        let observation = self.held_native_observation().await;
+        let pending = self.has_pending_discovery().await;
         let mut state = self.state.lock().await;
-        if Self::held_matches(&state, observation.as_ref()) {
+        if Self::held_matches(&state, pending) {
             if state.message_delivery.held_input.terminal {
                 return;
             }
@@ -1188,8 +1143,6 @@ impl SessionActor {
             });
         }
         let model_id = self.current_model_id().await;
-        #[cfg(test)]
-        super::native_messages_replay_tests::u6_preparation_boundary().await;
         self.flush_native_agent_messages().await;
         let (respond_to, persisted) = oneshot::channel();
         if self
@@ -1202,7 +1155,7 @@ impl SessionActor {
             tracing::warn!("native held release skipped: persistence barrier unavailable");
             return false;
         }
-        let observation = self.held_native_observation().await;
+        let pending = self.has_pending_discovery().await;
         let user_chunk_meta = serde_json::json!({"modelId":model_id}).as_object().cloned();
         let notification_meta = self.build_notification_meta();
         let mut submitted = Vec::new();
@@ -1214,17 +1167,9 @@ impl SessionActor {
             let current = state.running_task.as_ref().map(|task| {
                 xai_message_delivery_core::TurnBinding::new(task.prompt_id.clone(), task.epoch)
             });
-            #[cfg(test)]
-            super::native_messages_replay_tests::u6_record_commit_observation(
-                observation
-                    .as_ref()
-                    .map(|value| (value.live, value.unavailable, value.chat_closed)),
-                Self::held_matches(&state, observation.as_ref()),
-                state.message_delivery.held_input.terminal || current.as_ref() != Some(&binding),
-            );
             if state.message_delivery.held_input.terminal
                 || current.as_ref() != Some(&binding)
-                || Self::held_matches(&state, observation.as_ref())
+                || Self::held_matches(&state, pending)
             {
                 return false;
             }
@@ -1382,8 +1327,6 @@ impl SessionActor {
                 Ok(())
             })
         };
-        #[cfg(test)]
-        super::native_messages_replay_tests::u6_record_release_outcome(committed.is_ok());
         if let Some(record) = missing_stamp_report {
             self.send_hook_annotation(&record.to_string()).await;
         }
@@ -1520,11 +1463,7 @@ impl SessionActor {
         if !retaining {
             return false;
         }
-        // Custody outlives the turn's native-selection context.
-        let read = self.chat_state_handle.read_native_history().await;
-        let unavailable = read.as_ref().map_or(true, |read| read.checkpoint.is_none());
-        let chat_closed = read.is_err()
-            && self.chat_state_handle.get_sampling_config().await.is_none();
+        let chat_closed = self.chat_state_handle.get_sampling_config().await.is_none();
         let report = {
             let mut state = self.state.lock().await;
             if !state.message_delivery.held_input.retaining() {
@@ -1554,15 +1493,7 @@ impl SessionActor {
             if chat_closed {
                 self.settle_held_inputs_terminal(&mut state)
             } else {
-                unavailable.then(|| {
-                    let record = HeldInputHostRecord {
-                        reason: "retained_view_unavailable",
-                        bands: self.held_input_bands(&state),
-                        held_human: Vec::new(),
-                    };
-                    tracing::warn!(reason = record.reason, bands = ?record.bands, "Held input retained at turn end");
-                    record.record()
-                })
+                None
             }
         };
         if let Some(record) = report {
@@ -1641,9 +1572,9 @@ impl HeldInputLedger {
 
 impl SessionActor {
     pub(super) async fn queue_active_peer_text(&self, text: String) -> bool {
-        let observation = self.latched_native_observation().await;
+        let pending = self.has_pending_discovery().await;
         let mut state = self.state.lock().await;
-        let holding = Self::held_matches(&state, observation.as_ref());
+        let holding = Self::held_matches(&state, pending);
         let entry = PendingInterjection { text, attachments: Vec::new() };
         if holding {
             let native_residents = self.pending_native_agent_messages.lock().map_or(0, |items| items.len());
@@ -1660,9 +1591,9 @@ impl SessionActor {
     }
 
     pub(super) async fn queue_active_native_peer(&self, item: ConversationItem) {
-        let observation = self.latched_native_observation().await;
+        let pending = self.has_pending_discovery().await;
         let mut state = self.state.lock().await;
-        let holding = Self::held_matches(&state, observation.as_ref());
+        let holding = Self::held_matches(&state, pending);
         if let Ok(mut buffered) = self.pending_native_agent_messages.lock()
             && (!holding || state.message_delivery.held_input.peer_band_available(buffered.len()))
         {

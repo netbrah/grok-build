@@ -3,7 +3,7 @@
 //! Every other leader test is single-client/single-leader; [`LeaderCluster`] covers "one leader, several pager clients sharing its session".
 //! One [`ContentController`] gives one shared `$HOME` (hence one elected leader) plus a fixed leader socket beneath its `GROK_HOME`.
 //! Clients spawn with the `--leader`/`--leader-socket` flags so they all attach to the SAME leader.
-//! It also exposes the leader's durable `updates.jsonl` log so a reattach test can assert on the persisted, replayable turn-completion records.
+//! It also exposes the leader's accepted session updates so a reattach test can assert on the persisted, replayable turn-completion records.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -68,20 +68,15 @@ impl LeaderCluster {
         &self.content
     }
 
-    /// The cluster's sessions root: `GROK_HOME/sessions` (layout below is `sessions/<encoded-cwd>/<session-id>/updates.jsonl`).
-    fn sessions_dir(&self) -> PathBuf {
-        self.content.home().join(".grok").join("sessions")
-    }
-
-    /// `params.update` from every session file. A vanished or torn multi-byte tail is skipped; the next call retries.
+    /// Read each published session at a single accepted cut. A concurrent
+    /// takeover can temporarily leave a session unavailable until the next poll.
     pub fn session_updates(&self) -> Vec<Value> {
-        let mut files = Vec::new();
-        collect_updates_files(&self.sessions_dir(), &mut files);
         let mut out = Vec::new();
-        for file in files {
-            // Skip a vanished file or a torn multi-byte tail; the next poll retries.
-            if let Ok(text) = std::fs::read_to_string(&file) {
-                out.extend(parse_update_payloads(&text));
+        for (_, view) in published_sessions(self.content.sandbox().grok_home()) {
+            if let Some(bytes) = view.bytes("updates.jsonl")
+                && let Ok(text) = std::str::from_utf8(bytes)
+            {
+                out.extend(parse_update_payloads(text));
             }
         }
         out
@@ -107,11 +102,14 @@ impl LeaderCluster {
                 anyhow::bail!(
                     "timed out after {timeout:?} waiting for a turn_completed record under {}; \
                      saw {} update record(s) with sessionUpdate tags {tags:?}",
-                    self.sessions_dir().display(),
+                    self.content
+                        .sandbox()
+                        .grok_home()
+                        .join("sessions-v2")
+                        .display(),
                     updates.len(),
                 );
             }
-            // Sync FS poll mirrors the harness's blocking wait_for_text; a stat every 150ms is cheap and fine on a multi_thread runtime worker
             std::thread::sleep(Duration::from_millis(150));
         }
     }
@@ -136,31 +134,34 @@ fn parse_update_payloads(text: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Recursively collect every `updates.jsonl` beneath `dir` (a manual walk to avoid a new crate dep).
-/// A missing/unreadable dir yields nothing; sessions may not exist yet, and the walk is re-run on every poll.
-fn collect_updates_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        // No-follow file type: a symlinked directory has `is_dir() == false`, so a symlink cycle can never recurse forever here
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if file_type.is_dir() {
-            collect_updates_files(&path, out);
-        } else if path.file_name().and_then(|n| n.to_str()) == Some("updates.jsonl") {
-            out.push(path);
-        }
+/// Only published v2 sessions belong to the current sandbox run. Traverse
+/// exactly two directory levels so sidecars and blobs cannot become sessions.
+pub fn published_sessions(
+    grok_home: &Path,
+) -> impl Iterator<Item = (PathBuf, xai_grok_shell::session::SessionTranscriptReader)> {
+    fn directories(root: PathBuf) -> impl Iterator<Item = PathBuf> {
+        std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
     }
+
+    directories(grok_home.join("sessions-v2"))
+        .flat_map(directories)
+        .filter_map(|dir| {
+            let view = xai_grok_shell::session::SessionTranscriptReader::open(&dir).ok()?;
+            view.accepted_cut()?;
+            Some((dir, view))
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Wrap a session update as the envelope stored in `updates.jsonl`.
+    /// Wrap a session update in the transcript's logical updates column.
     fn envelope(update_json: &str) -> String {
         format!(
             r#"{{"timestamp":1,"method":"_x.ai/session/update","params":{{"sessionId":"s","update":{update_json}}}}}"#

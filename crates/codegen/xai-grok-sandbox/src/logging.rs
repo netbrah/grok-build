@@ -61,14 +61,11 @@ impl SandboxLogger {
 
         let log_path = Self::log_file_path();
         if let Some(parent) = log_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            xai_grok_config::session_io::ensure_dir(parent)?;
         }
 
         use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)?;
+        let mut file = xai_grok_config::session_io::open_append(&log_path)?;
 
         for event in &events {
             if let Ok(json) = serde_json::to_string(event) {

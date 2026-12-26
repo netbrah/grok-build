@@ -165,7 +165,7 @@ hook_events! {
     PreCompact {
         display: "pre_compact",
         aliases: ["PreCompact", "pre_compact", "preCompact"],
-        traits: (Observe, Tested, true),
+        traits: (Prompt, Tested, true),
     },
     PostCompact {
         display: "post_compact",
@@ -741,6 +741,8 @@ mod tests {
         use super::{GateKind, MatcherPolicy};
 
         assert_eq!(HookEventName::PreToolUse.traits().gate, GateKind::Tool);
+        assert_eq!(HookEventName::PreCompact.traits().gate, GateKind::Prompt);
+        assert_eq!(HookEventName::PreCompact.traits().matcher, MatcherPolicy::Tested);
         assert_eq!(HookEventName::Stop.traits().gate, GateKind::Stop);
         assert_eq!(
             HookEventName::UserPromptSubmit.traits().gate,

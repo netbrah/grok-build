@@ -187,11 +187,7 @@ impl SessionActor {
         #[cfg(test)]
         super::side_call::tests::record_auxiliary_send("btw", &base_request);
         let result = (|| {
-            dispatch_auxiliary_collect(
-                sampling_client,
-                setup.history_entry(),
-                build_side_question_attempt(&base_request),
-            )
+            dispatch_auxiliary_collect(sampling_client, build_side_question_attempt(&base_request))
         })
         .retry(side_question_retry_policy())
         .when(should_retry_side_question)

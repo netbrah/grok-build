@@ -24,22 +24,13 @@ use reqwest::header::{
 use serde::Serialize;
 use tracing::Instrument;
 
-use xai_grok_sampling_types::conversation::native_search_history::{
-    NativeFinalCarrier, NativeHistoryBoundary, NativeHistoryCapture, NativeHistoryExecution,
-    NativeHistoryRequestContext, NativeHistoryRequirement, NativeHistoryVersions,
-    NativeHistoryWriteAuthority, NativeLineage, NativePlanRefusal, NativeReplayDialect,
-    NativeReplayDomain,
-};
 use xai_grok_sampling_types::error::{
     parse_error_code, parse_error_retry_delay, try_parse_stream_error,
     user_facing_api_error_message,
 };
 use xai_grok_sampling_types::gemini::{FinishReason, GenerateContentResponse, UsageMetadata};
-use xai_grok_sampling_types::request_validation::{
-    EncodedMessagesRequest, NativeHistoryRequest, RequestValidationError,
-    check_native_history_request, validate_native_messages_send,
-};
 use xai_grok_sampling_types::interactions::{InteractionResponse, InteractionsSseEvent};
+use xai_grok_sampling_types::request_validation::{EncodedMessagesRequest, RequestValidationError};
 use xai_grok_sampling_types::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ConversationRequest,
     ConversationResponse, CreateResponseWrapper, DEFAULT_EXACT_REPETITION_MIN_TOKENS,
@@ -570,9 +561,7 @@ impl MessageDiagnostic<'_> {
     }
 }
 
-pub(crate) fn parse_messages_stream_event(
-    data: &str,
-) -> Result<crate::messages_continuation::MessagesStreamFrame> {
+pub(crate) fn parse_messages_stream_event(data: &str) -> Result<messages::MessageStreamEvent> {
     if let Some(stream_error) = try_parse_stream_error(data) {
         return Err(stream_error);
     }
@@ -589,7 +578,7 @@ pub(crate) fn parse_messages_stream_event(
         }
         SamplingError::Serialization(e)
     })?;
-    crate::messages_continuation::MessagesStreamFrame::decoded(event, data)
+    Ok(event)
 }
 
 /// Parse one Gemini `streamGenerateContent` SSE `data:` payload. A mid-stream
@@ -3842,7 +3831,6 @@ impl SamplingClient {
             .post_responses(
                 request_body,
                 &grok_headers,
-                &mut request.native_history,
                 &request.deferred_seeds,
                 responses_wire::ResponsesTransport::Unary,
                 self.patch_mode(),
@@ -4031,7 +4019,6 @@ impl SamplingClient {
             .post_responses(
                 request_body,
                 &grok_headers,
-                &mut request.native_history,
                 &request.deferred_seeds,
                 responses_wire::ResponsesTransport::Stream(&mut span_timing),
                 self.patch_mode(),
@@ -4441,7 +4428,6 @@ impl SamplingClient {
             .post_responses(
                 request_body,
                 &grok_headers,
-                &mut None,
                 &request.deferred_seed_entries(),
                 responses_wire::ResponsesTransport::Compaction,
                 mode,
@@ -4516,216 +4502,6 @@ impl SamplingClient {
     // Anthropic Messages API
     // =========================================================================
 
-    fn native_history_for_conversation(
-        &self,
-        request: &ConversationRequest,
-    ) -> NativeHistoryRequest {
-        request
-            .native_history
-            .clone()
-            .unwrap_or_else(|| self.inactive_native_history())
-    }
-
-    fn inactive_native_history(&self) -> NativeHistoryRequest {
-        NativeHistoryRequest::new(
-            NativeHistoryRequestContext::captured(
-                NativeHistoryRequirement::Inactive,
-                NativeHistoryCapture {
-                    history: NativeHistoryBoundary {
-                        items: 0,
-                        digest: String::new(),
-                    },
-                    history_revision: 0,
-                    lineage: NativeLineage {
-                        id: String::new(),
-                        source_revision: 0,
-                        source_digest: String::new(),
-                    },
-                    native_generation: 0,
-                    high_water: 0,
-                    projection_revision: 0,
-                    strict_append_sequence: 0,
-                    binding_generation: 0,
-                    install_generation: 0,
-                    issued_request: String::new(),
-                    target: NativeReplayDomain {
-                        backend: ApiBackend::Messages,
-                        dialect: NativeReplayDialect::Messages,
-                        model: String::new(),
-                        row: String::new(),
-                        provider: String::new(),
-                        deployment: String::new(),
-                        deployment_revision: String::new(),
-                        endpoint: String::new(),
-                        principal: String::new(),
-                    },
-                    execution: NativeHistoryExecution::Server,
-                    original_admission: xai_grok_sampling_types::SearchAdmission {
-                        supports_search_tool: false,
-                        has_searchable_tools: false,
-                    },
-                    versions: NativeHistoryVersions {
-                        schema: 0,
-                        policy: 0,
-                        projection: 0,
-                        reader: 0,
-                        limits: 0,
-                    },
-                },
-                NativeHistoryWriteAuthority::SendOnly,
-            ),
-            None,
-        )
-    }
-
-    fn check_native_conversation(
-        &self,
-        request: &mut ConversationRequest,
-        native: &mut NativeHistoryRequest,
-    ) -> Result<()> {
-        if let Err(reason) = check_native_history_request(request, native.context(), native.plan())
-        {
-            request.invalidate_encoded();
-            native.invalidate_plan();
-            return Err(RequestValidationError::NativeHistory { reason }.into());
-        }
-        Ok(())
-    }
-
-    fn validate_native_messages_transport(
-        &self,
-        context: &NativeHistoryRequestContext,
-        request: &reqwest::Request,
-    ) -> Result<()> {
-        if context.requirement() == NativeHistoryRequirement::Inactive {
-            return Ok(());
-        }
-        let target = &context.capture().target;
-        let stale = || {
-            SamplingError::from(RequestValidationError::NativeHistory {
-                reason: NativePlanRefusal::StaleContext,
-            })
-        };
-        if self.api_backend() != ApiBackend::Messages
-            || target.backend != ApiBackend::Messages
-            || target.dialect != NativeReplayDialect::Messages
-            || request.url().as_str() != target.endpoint
-        {
-            return Err(stale());
-        }
-        let bytes = request
-            .body()
-            .and_then(reqwest::Body::as_bytes)
-            .ok_or_else(stale)?;
-        let body: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| stale())?;
-        if body.get("model").and_then(serde_json::Value::as_str) != Some(target.model.as_str()) {
-            return Err(stale());
-        }
-        Ok(())
-    }
-
-    fn guard_native_responses(
-        &self,
-        native: &mut Option<xai_grok_sampling_types::request_validation::NativeHistoryRequest>,
-        body: &serde_json::Value,
-    ) -> Result<()> {
-        use xai_grok_sampling_types::conversation::native_search_history::{
-            validate_native_history_plan, NativeFinalCarrier, NativeHistoryRequirement,
-            NativePlanRefusal,
-        };
-        use xai_grok_sampling_types::request_validation::RequestValidationError;
-        let Some(native) = native else {
-            return Ok(());
-        };
-        if native.context().requirement() == NativeHistoryRequirement::Inactive
-            && native.plan().is_none()
-        {
-            return Ok(());
-        }
-        let error = |reason| {
-            SamplingError::from(RequestValidationError::NativeHistory { reason })
-        };
-        if native.plan().is_none() {
-            native.invalidate_plan();
-            return Err(error(NativePlanRefusal::MissingPlan));
-        }
-        let bytes = match serde_json::to_vec(body) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                native.invalidate_plan();
-                return Err(error(NativePlanRefusal::FinalCarrierChanged));
-            }
-        };
-        let actual = match NativeFinalCarrier::capture(bytes.into()) {
-            Ok(carrier) => carrier,
-            Err(_) => {
-                native.invalidate_plan();
-                return Err(error(NativePlanRefusal::FinalCarrierChanged));
-            }
-        };
-        let carrier_matches = native.plan().unwrap().carrier() == &actual;
-        if !carrier_matches {
-            native.invalidate_plan();
-            return Err(error(NativePlanRefusal::FinalCarrierChanged));
-        }
-        let validated = validate_native_history_plan(native.context(), native.plan(), &actual);
-        if let Err(reason) = validated {
-            native.invalidate_plan();
-            return Err(error(reason));
-        }
-        Ok(())
-    }
-
-    fn validate_native_messages_http(
-        &self,
-        native: &mut NativeHistoryRequest,
-        built: &reqwest::Request,
-        expected: &EncodedMessagesRequest,
-    ) -> Result<()> {
-        let result = (|| {
-            if native.context().requirement() == NativeHistoryRequirement::Inactive
-                && native.plan().is_none()
-            {
-                if expected.needs_live_search_proof() {
-                    return Err(RequestValidationError::NativeHistory {
-                        reason: NativePlanRefusal::MissingPlan,
-                    }.into());
-                }
-                return Ok(());
-            }
-            self.validate_native_messages_transport(native.context(), built)?;
-            let changed = || {
-                SamplingError::from(RequestValidationError::NativeHistory {
-                    reason: NativePlanRefusal::FinalCarrierChanged,
-                })
-            };
-            let bytes = built
-                .body()
-                .and_then(reqwest::Body::as_bytes)
-                .ok_or_else(changed)?;
-            let capture = |bytes: &[u8]| -> Result<NativeFinalCarrier> {
-                if bytes.len() as u64 > xai_grok_sampling_types::request_validation::MAX_ENCODED_MESSAGES_REQUEST_BYTES {
-                    return Err(changed());
-                }
-                let mut owned = Vec::new();
-                owned
-                    .try_reserve_exact(bytes.len())
-                    .map_err(|_| changed())?;
-                owned.extend_from_slice(bytes);
-                NativeFinalCarrier::capture(owned.into()).map_err(|_| changed())
-            };
-            let actual = capture(bytes)?;
-            let expected = capture(expected.as_bytes())?;
-            validate_native_messages_send(native.context(), native.plan(), &actual, Some(&expected))
-                .map(|_| ())
-                .map_err(|reason| RequestValidationError::NativeHistory { reason }.into())
-        })();
-        if result.is_err() {
-            native.invalidate_plan();
-        }
-        result
-    }
-
     fn messages_output_ceiling(&self, model: &str) -> u32 {
         let route = self.wire.max_output_tokens.map(std::num::NonZeroU32::get);
         let catalog = xai_grok_sampling_types::messages_max_output_tokens_opt(model);
@@ -4769,7 +4545,6 @@ impl SamplingClient {
         model: &str,
         streaming: bool,
         encoded: &EncodedMessagesRequest,
-        candidate: Option<&EncodedMessagesRequest>,
     ) -> Result<crate::beta::BetaAttempt> {
         use xai_grok_sampling_types::request_validation::{
             MessagesWirePolicy, validate_wire_request,
@@ -4786,9 +4561,6 @@ impl SamplingClient {
                 .then_some(self.wire.context_management),
         };
         validate_wire_request(encoded, policy)?;
-        if let Some(candidate) = candidate {
-            validate_wire_request(candidate, policy)?;
-        }
         Ok(attempt)
     }
 
@@ -4808,7 +4580,7 @@ impl SamplingClient {
             .map(|(_, encoded)| encoded)
     }
 
-    /// Finalize one already-bound request for checked native-plan construction.
+    /// Apply Messages defaults and validate the encoded request before its first attempt.
     pub fn finalize_conversation_messages(
         &self,
         request: &ConversationRequest,
@@ -4823,7 +4595,7 @@ impl SamplingClient {
                 &messages_request,
             )
             .map_err(SamplingError::from)?;
-        self.validate_messages(messages_request.model(), true, &encoded, None)?;
+        self.validate_messages(messages_request.model(), true, &encoded)?;
         Ok((request, encoded))
     }
 
@@ -4832,22 +4604,12 @@ impl SamplingClient {
         &self,
         request: MessagesRequestWrapper,
     ) -> Result<messages::MessagesResponse> {
-        self.create_message_with_history(request, self.inactive_native_history())
-            .await
-    }
-
-    async fn create_message_with_history(
-        &self,
-        request: MessagesRequestWrapper,
-        native: NativeHistoryRequest,
-    ) -> Result<messages::MessagesResponse> {
-        self.create_message_attempt(request, native, None).await
+        self.create_message_attempt(request, None).await
     }
 
     async fn create_message_attempt(
         &self,
         mut request: MessagesRequestWrapper,
-        mut native: NativeHistoryRequest,
         source: Option<&ConversationRequest>,
     ) -> Result<messages::MessagesResponse> {
         self.apply_message_defaults(&mut request.inner);
@@ -4880,7 +4642,7 @@ impl SamplingClient {
             )
             .map_err(SamplingError::from)?;
 
-        let attempt = self.validate_messages(&model_id, false, &encoded, None)?;
+        let attempt = self.validate_messages(&model_id, false, &encoded)?;
         tracing::debug!("create_message: {:?}", &request.inner);
         tracing::debug!("endpoint: {:?}", self.endpoint("messages"));
 
@@ -4911,13 +4673,7 @@ impl SamplingClient {
         }
         self.check_input_bytes(encoded.len())?;
         let json = encoded.as_bytes().to_vec();
-        // Native plans validate the final HTTP carrier byte-for-byte.
-        let compression_allowed = native.context().requirement()
-            == NativeHistoryRequirement::Inactive
-            && native.plan().is_none();
-        let body = if compression_allowed
-            && should_compress(self.defaults.request_compression, json.len())
-        {
+        let body = if should_compress(self.defaults.request_compression, json.len()) {
             match compress_body(&json).await {
                 Some(compressed) => {
                     built_request
@@ -4932,7 +4688,6 @@ impl SamplingClient {
         };
         *built_request.body_mut() = Some(reqwest::Body::from(body));
         self.finalize_messages_headers(&mut built_request, &attempt)?;
-        self.validate_native_messages_http(&mut native, &built_request, &encoded)?;
         let response = self.send_finalized(built_request).await?;
 
         let status = response.status();
@@ -4966,10 +4721,9 @@ impl SamplingClient {
                 && let Some(source) = source
                 && source.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
                 && self.wire.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
-                && native.context().requirement() == NativeHistoryRequirement::Inactive
             {
                 request.inner = self.project_messages(source);
-                return Box::pin(self.create_message_attempt(request, native, None)).await;
+                return Box::pin(self.create_message_attempt(request, None)).await;
             }
             let message = user_facing_api_error_message(status, bytes.as_ref());
             tracing::warn!(
@@ -5023,12 +4777,12 @@ impl SamplingClient {
         request: MessagesRequestWrapper,
         carrier: Option<EncodedMessagesRequest>,
         dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        native: NativeHistoryRequest,
     ) -> Result<(
-        BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
+        BoxStream<'static, Result<messages::MessageStreamEvent>>,
         Option<ResponseModelMetadata>,
     )> {
-        self.create_message_stream_attempt(request, carrier, dispatch, native, None).await
+        self.create_message_stream_attempt(request, carrier, dispatch, None)
+            .await
     }
 
     async fn create_message_stream_attempt(
@@ -5036,10 +4790,9 @@ impl SamplingClient {
         request: MessagesRequestWrapper,
         carrier: Option<EncodedMessagesRequest>,
         dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        native: NativeHistoryRequest,
         source: Option<&ConversationRequest>,
     ) -> Result<(
-        BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
+        BoxStream<'static, Result<messages::MessageStreamEvent>>,
         Option<ResponseModelMetadata>,
     )> {
         let region = crate::span_timing::stream_span!(
@@ -5050,11 +4803,11 @@ impl SamplingClient {
         // merge: origin/main parents the messages stream span on request.traceparent
         self.adopt_traceparent(region.span(), request.traceparent.as_deref());
         if region.span().is_disabled() {
-            self.create_message_stream_inner(request, carrier, dispatch, native, region, source)
+            self.create_message_stream_inner(request, carrier, dispatch, region, source)
                 .await
         } else {
             let span = region.span().clone();
-            self.create_message_stream_inner(request, carrier, dispatch, native, region, source)
+            self.create_message_stream_inner(request, carrier, dispatch, region, source)
                 .instrument(span)
                 .await
         }
@@ -5067,13 +4820,8 @@ impl SamplingClient {
         BoxStream<'static, Result<messages::MessageStreamEvent>>,
         Option<ResponseModelMetadata>,
     )> {
-        let (frames, metadata) = self
-            .create_message_stream_with_carrier(request, None, None, self.inactive_native_history())
-            .await?;
-        Ok((
-            frames.map(|result| result.map(|frame| frame.event)).boxed(),
-            metadata,
-        ))
+        self.create_message_stream_with_carrier(request, None, None)
+            .await
     }
 
     async fn create_message_stream_inner(
@@ -5081,11 +4829,10 @@ impl SamplingClient {
         mut request: MessagesRequestWrapper,
         carrier: Option<EncodedMessagesRequest>,
         dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        mut native: NativeHistoryRequest,
         region: crate::span_timing::Region,
         source: Option<&ConversationRequest>,
     ) -> Result<(
-        BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
+        BoxStream<'static, Result<messages::MessageStreamEvent>>,
         Option<ResponseModelMetadata>,
     )> {
         let mut span_timing = StreamSpanTiming::start(region);
@@ -5104,7 +4851,6 @@ impl SamplingClient {
         // headers that `post()` applies, so no explicit header is added —
         // reqwest's `.json()` (contains_key guard, request.rs:452-455 of
         // 0.12.24) likewise skips inserting it here.
-        let banked = carrier.is_some();
         let encoded = match carrier {
             Some(carrier) => carrier,
             None => {
@@ -5116,22 +4862,7 @@ impl SamplingClient {
                 .map_err(SamplingError::from)?
             }
         };
-        let candidate =
-            if banked && native.context().requirement() == NativeHistoryRequirement::Selected {
-                self.apply_message_defaults(&mut request.inner);
-                request.inner.set_stream(Some(true));
-                Some(
-                xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
-                    &request.inner,
-                )
-                .map_err(SamplingError::from)?,
-            )
-            } else {
-                None
-            };
-        let attempt =
-            self.validate_messages(request.inner.model(), true, &encoded, candidate.as_ref())?;
-        let expected = candidate.as_ref().unwrap_or(&encoded);
+        let attempt = self.validate_messages(request.inner.model(), true, &encoded)?;
 
         let x_grok_conv_id = request.x_grok_conv_id.as_deref().unwrap_or_default();
         let x_grok_req_id = request.x_grok_req_id.as_deref().unwrap_or_default();
@@ -5174,13 +4905,7 @@ impl SamplingClient {
         }
         self.check_input_bytes(encoded.len())?;
         let json = encoded.as_bytes().to_vec();
-        // Native plans validate the final HTTP carrier byte-for-byte.
-        let compression_allowed = native.context().requirement()
-            == NativeHistoryRequirement::Inactive
-            && native.plan().is_none();
-        let body = if compression_allowed
-            && should_compress(self.defaults.request_compression, json.len())
-        {
+        let body = if should_compress(self.defaults.request_compression, json.len()) {
             match compress_body(&json).await {
                 Some(compressed) => {
                     built_request
@@ -5202,7 +4927,6 @@ impl SamplingClient {
         );
         self.finalize_messages_headers(&mut built_request, &attempt)?;
         Self::log_request_headers(&built_request, "messages");
-        self.validate_native_messages_http(&mut native, &built_request, expected)?;
         if let Some(dispatch) = dispatch {
             dispatch.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -5244,12 +4968,12 @@ impl SamplingClient {
                 && let Some(source) = source
                 && source.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
                 && self.wire.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
-                && native.context().requirement() == NativeHistoryRequirement::Inactive
             {
                 // Only a pre-output, explicitly named beta rejection can rebuild.
                 // The second request has no source and cannot retry again.
                 request.inner = self.project_messages(source);
-                return Box::pin(self.create_message_stream_attempt(request, None, None, native, None)).await;
+                return Box::pin(self.create_message_stream_attempt(request, None, None, None))
+                    .await;
             }
             let message = user_facing_api_error_message(status, bytes.as_ref());
             span_timing.span().record(ERROR, message.as_str());
@@ -5288,9 +5012,6 @@ impl SamplingClient {
         });
 
         let event_stream = byte_stream.eventsource();
-        let message_event_class = |frame: &crate::messages_continuation::MessagesStreamFrame| {
-            message_event_class(&frame.event)
-        };
 
         // Map SSE events into MessageStreamEvent.
         // Uses `scan` so transport errors terminate the stream after the first error (same pattern as `chat_completion_stream`)
@@ -5539,7 +5260,6 @@ impl SamplingClient {
         wrapper.deferred_seeds = request.deferred_seed_entries();
         wrapper.raw_input_replacements = raw_input_replacements;
         wrapper.traceparent = request.traceparent.take();
-        wrapper.native_history = request.native_history.clone();
 
         if let Some(trace) = trace {
             wrapper.trace = Some(trace);
@@ -5641,7 +5361,6 @@ impl SamplingClient {
         wrapper.extra_tool_entries = extra_tools;
         wrapper.deferred_seeds = request.deferred_seed_entries();
         wrapper.raw_input_replacements = raw_input_replacements;
-        wrapper.native_history = request.native_history.clone();
 
         if let Some(trace) = trace {
             wrapper.trace = Some(trace);
@@ -5673,44 +5392,26 @@ impl SamplingClient {
         BoxStream<'static, Result<messages::MessageStreamEvent>>,
         Option<ResponseModelMetadata>,
     )> {
-        let (frames, metadata) = self
-            .conversation_stream_messages_frames(request, None)
-            .await?;
-        Ok((
-            frames.map(|result| result.map(|frame| frame.event)).boxed(),
-            metadata,
-        ))
-    }
-
-    pub(crate) async fn conversation_stream_messages_frames(
-        &self,
-        request: ConversationRequest,
-        dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<(
-        BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
-        Option<ResponseModelMetadata>,
-    )> {
-        let native = self.native_history_for_conversation(&request);
-        self.conversation_stream_messages_frames_with_history(request, dispatch, native)
+        self.conversation_stream_messages_frames(request, None)
             .await
     }
 
-    async fn conversation_stream_messages_frames_with_history(
+    async fn conversation_stream_messages_frames(
         &self,
         mut request: ConversationRequest,
         dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        mut native: NativeHistoryRequest,
     ) -> Result<(
-        BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
+        BoxStream<'static, Result<messages::MessageStreamEvent>>,
         Option<ResponseModelMetadata>,
     )> {
         self.apply_defaults_for(&mut request, &ApiBackend::Messages);
-        self.check_native_conversation(&mut request, &mut native)?;
 
-        // A cached inactive body already carries its wire facts. Selected
-        // history still requires a fresh candidate for the byte comparison.
+        // Rebuild a cached request when a rejected beta changes its wire shape.
         let model = request.model.as_deref().unwrap_or(&self.defaults.model);
-        let demoted = self.betas.snapshot(model, &self.wire.anthropic_betas).demoted;
+        let demoted = self
+            .betas
+            .snapshot(model, &self.wire.anthropic_betas)
+            .demoted;
         if request.tool_search == xai_grok_sampling_types::ToolSearchMode::Client
             && demoted.contains(&xai_grok_sampling_types::AnthropicBeta::MidConversationToolChanges)
         {
@@ -5726,9 +5427,7 @@ impl SamplingClient {
         let x_grok_transient_retry = request.x_grok_transient_retry.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
 
-        let messages_request = if carrier.is_some()
-            && native.context().requirement() == NativeHistoryRequirement::Inactive
-        {
+        let messages_request = if carrier.is_some() {
             let mut headers = messages::MessagesRequest::default();
             headers.fill_model(request.model.clone().unwrap_or_else(|| self.defaults.model.clone()));
             headers
@@ -5750,7 +5449,7 @@ impl SamplingClient {
         }
 
         let result = self
-            .create_message_stream_attempt(wrapper, carrier, dispatch, native, Some(&request))
+            .create_message_stream_attempt(wrapper, carrier, dispatch, Some(&request))
             .await;
         if result.is_err() {
             request.invalidate_encoded();
@@ -5763,9 +5462,7 @@ impl SamplingClient {
         &self,
         mut request: ConversationRequest,
     ) -> Result<messages::MessagesResponse> {
-        let mut native = self.native_history_for_conversation(&request);
         self.apply_defaults_for(&mut request, &ApiBackend::Messages);
-        self.check_native_conversation(&mut request, &mut native)?;
 
         let trace = request.trace.take();
         let x_grok_conv_id = request.x_grok_conv_id.clone();
@@ -5789,7 +5486,7 @@ impl SamplingClient {
             wrapper.trace = Some(trace);
         }
 
-        let result = self.create_message_attempt(wrapper, native, Some(&request)).await;
+        let result = self.create_message_attempt(wrapper, Some(&request)).await;
         if result.is_err() {
             request.invalidate_encoded();
         }
@@ -6497,19 +6194,9 @@ impl SamplingClient {
 
     async fn collect_attempt(
         &self,
-        mut request: ConversationRequest,
+        request: ConversationRequest,
         idle_timeout: std::time::Duration,
     ) -> Result<(ConversationResponse, crate::InferenceLatencyStats)> {
-        let native = self.native_history_for_conversation(&request);
-        if native.context().requirement() == NativeHistoryRequirement::Selected
-            && self.api_backend() != ApiBackend::Messages
-        {
-            request.invalidate_encoded();
-            return Err(RequestValidationError::NativeHistory {
-                reason: NativePlanRefusal::StaleContext,
-            }
-            .into());
-        }
         let request_id = crate::types::RequestId::random();
         let length_policy = request.length_policy;
         let result = match self.api_backend() {
@@ -6531,10 +6218,7 @@ impl SamplingClient {
                 crate::stream::collect_response(events).await
             }
             ApiBackend::Messages => {
-                let (frames, meta) = self
-                    .conversation_stream_messages_frames_with_history(request, None, native)
-                    .await?;
-                let raw = frames.map(|result| result.map(|frame| frame.event)).boxed();
+                let (raw, meta) = self.conversation_stream_messages(request).await?;
                 let events = crate::stream::stream_messages(raw, meta, request_id, idle_timeout);
                 crate::stream::collect_response(events).await
             }
@@ -6620,1967 +6304,6 @@ mod wire_tests;
 
 #[cfg(test)]
 mod tests {
-    use xai_grok_sampling_types::conversation::native_search_history::*;
-    use xai_grok_sampling_types::conversation::projection::{
-        Boundary, DiscoveryOrigin, NativeHistoryAction, NativeQualification, NativeReplayDialect,
-        NativeReplayDomain, NativeReplayShape, TargetRoute,
-    };
-    use xai_grok_sampling_types::request_validation::NativeHistoryRequest;
-
-    fn native_content_digest(bytes: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(bytes))
-    }
-
-    fn k1_prepare(
-        client: &SamplingClient,
-        mut request: ConversationRequest,
-        endpoint: &str,
-        streaming: bool,
-    ) -> ConversationRequest {
-        use serde_json::{Value, json};
-        use std::collections::BTreeMap;
-        use std::sync::Arc;
-        use xai_grok_sampling_types::ConversationItem as Item;
-        use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
-
-        let mut blobs = BTreeMap::<String, Arc<[u8]>>::new();
-        let mut put = |kind: &str, value: Value| {
-            let bytes = serde_json::to_vec(&value).unwrap();
-            let reference = NativeBlobRef {
-                kind: kind.into(),
-                byte_len: bytes.len() as u64,
-                digest: native_content_digest(&bytes),
-            };
-            blobs.insert(reference.digest.clone(), bytes.into());
-            reference
-        };
-        let source_coordinate = |block| NativeSourceCoordinate {
-            lineage: "k1-lineage".into(),
-            producing_binding: "k1-issued-A".into(),
-            turn: 1,
-            item: 0,
-            response: 0,
-            block,
-            submember: None,
-            occurrence: block,
-        };
-        let raw = [
-            json!({"type":"server_tool_use","id":"srvtoolu_k1","name":"tool_search_tool_regex","input":{"query":"private fixture query"}}),
-            json!({"type":"tool_search_tool_result","tool_use_id":"srvtoolu_k1","content":{"type":"tool_search_tool_search_result","tool_references":[]}}),
-        ];
-        let offset = request.items.len();
-        let mut original = request.items.clone();
-        original.extend(raw.iter().map(|value| Item::Discovery {
-            item: ToolSearchItem::from_wire(value.clone()).unwrap(),
-        }));
-        original.push(Item::user("Continue after search."));
-        let input_history_bytes: Arc<[u8]> = serde_json::to_vec(&original).unwrap().into();
-        let history = NativeHistoryBoundary {
-            items: original.len() as u64,
-            digest: native_content_digest(&input_history_bytes),
-        };
-        let origin = put(
-            "producing_binding",
-            json!({"request":"k1-issued-A","generation":17,"origin":{"status":"Unknown"}}),
-        );
-        let source = NativeSource {
-            schema_version: 2,
-            lineage: "k1-lineage".into(),
-            source_revision: 3,
-            producing_bindings: vec![NativeProducingBinding {
-                request: "k1-issued-A".into(),
-                generation: Some(17),
-                origin: json!({"status":"Unknown"}),
-                receipt: None,
-                origin_ref: origin.clone(),
-            }],
-            responses: vec![NativeResponseBoundary {
-                occurrence: 0,
-                request: "k1-issued-A".into(),
-                lease: 1,
-                attempt: 1,
-                continuation: 0,
-                provider_response_id: Some(json!("msg_k1")),
-                source_stop_reason: Some("end_turn".into()),
-                block_start: 0,
-                block_end: 2,
-                stream_complete: true,
-                status: NativeResponseStatus::Accepted,
-            }],
-            ordered_blocks: raw
-                .iter()
-                .enumerate()
-                .map(|(index, value)| NativeRawBlock {
-                    coordinates: source_coordinate(index as u64),
-                    wire_index: index as u32,
-                    arrival_ordinal: index as u64,
-                    block: put("raw_block", value.clone()),
-                    partial: None,
-                    state: NativeBlockState::ClosedFaithful,
-                    eligible_ref: None,
-                    eligible_unavailable: None,
-                })
-                .collect(),
-            eligible_snapshots: vec![],
-            older_sources: vec![],
-        };
-        let source_ref = put(
-            "source",
-            serde_json::to_value(NativeSourceV2::from_parts(source.clone(), vec![])).unwrap(),
-        );
-        let active_ref = put(
-            "active",
-            serde_json::to_value(NativeActive::default()).unwrap(),
-        );
-        let mut ledger = NativeLedger {
-            source_digest: source_ref.digest.clone(),
-            active_digest: active_ref.digest.clone(),
-            groups: vec![NativeGroupRecord {
-                key: "k1-completed".into(),
-                family: "Messages".into(),
-                execution: "server".into(),
-                origin_ref: origin.clone(),
-                validated_join: Some("srvtoolu_k1".into()),
-                keyless_server_fifo: false,
-                members: (0..2).map(source_coordinate).collect(),
-                duplicate_observations: vec![],
-                state: "Completed".into(),
-            }],
-            accounting: (0..2)
-                .map(|index| NativeViewLink {
-                    source: source_coordinate(index),
-                    source_digest: source_ref.digest.clone(),
-                    view_item: Some(offset as u64 + index),
-                    view_digest: Some(native_content_digest(
-                        &serde_json::to_vec(&original[offset + index as usize]).unwrap(),
-                    )),
-                    role: "Discovery".into(),
-                    source_subrange: None,
-                })
-                .collect(),
-            ..Default::default()
-        };
-        ledger
-            .lifecycle
-            .groups
-            .insert("k1-completed".into(), "Completed".into());
-        let ledger_ref = put(
-            "ledger",
-            serde_json::to_value(NativeLedgerV2::from_parts(ledger.clone(), vec![])).unwrap(),
-        );
-        let record = NativeSearchHistoryV1 {
-            schema_version: 2,
-            policy_revision: 1,
-            reader_floor: 2,
-            limits_revision: 1,
-            lineage: NativeLineage {
-                id: "k1-lineage".into(),
-                source_revision: 3,
-                source_digest: source_ref.digest.clone(),
-            },
-            generation: 5,
-            high_water: 7,
-            source: source_ref,
-            active: active_ref,
-            ledger: ledger_ref,
-            history_boundary: history.clone(),
-            exchange_snapshot: None,
-            previous_checkpoint: None,
-            capacity: BTreeMap::new(),
-        };
-        let (normalized, _) = client.finalize_conversation_messages(&request).unwrap();
-        request = normalized;
-        let model = request.model.clone().unwrap();
-        let admission =
-            request
-                .search_admission
-                .unwrap_or(xai_grok_sampling_types::SearchAdmission {
-                    supports_search_tool: false,
-                    has_searchable_tools: false,
-                });
-        request.search_admission = Some(admission);
-        let domain = NativeReplayDomain {
-            backend: ApiBackend::Messages,
-            dialect: NativeReplayDialect::Messages,
-            model: model.clone(),
-            row: model.clone(),
-            provider: "offline".into(),
-            deployment: "offline".into(),
-            deployment_revision: "1".into(),
-            endpoint: endpoint.into(),
-            principal: "fixture".into(),
-        };
-        let route = TargetRoute::new(ApiBackend::Messages, Boundary::Vertex, admission);
-        let selected: Vec<_> = (0..2).map(source_coordinate).collect();
-        let identity = NativeIdentityExtension::Revision2 {
-            eligible_member_links: vec![],
-            eligible_member_accounting: vec![],
-        };
-        let authorship = (0..2)
-            .map(|index| (index, NativeIdAuthorship::Provider))
-            .collect();
-        let core = prepare_native_history_core(
-            &NativePureHistory {
-                record: &record,
-                source: &source,
-                ledger: &ledger,
-                identity: &identity,
-                blobs: &blobs,
-                authorship: &authorship,
-            },
-            &NativeProjectionInputs {
-                messages_replay_declarations: &xai_grok_sampling_types::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
-                target_model_id: &model,
-                target: &route,
-                tools: &request.tools,
-                current: None,
-                selected: &selected,
-                origin_domains: &Default::default(),
-                pending: &Default::default(),
-                prior_f: None,
-            },
-            |_| {
-                (
-                    DiscoveryOrigin {
-                        boundary: Boundary::Vertex,
-                        owner_model_id: None,
-                    },
-                    NativeQualification {
-                        source: None,
-                        target: Some(domain.clone()),
-                        request: Some(domain.clone()),
-                        original_admission: admission,
-                        shape: NativeReplayShape {
-                            family: NativeReplayFamily::MessagesServer,
-                            keyless_server: false,
-                            output_id_present: false,
-                            completed: true,
-                            result_error: false,
-                            referenced_members: 0,
-                        },
-                        receipt: None,
-                        intact_membership: true,
-                        current_backing: false,
-                        faithful_identity: true,
-                    },
-                )
-            },
-        )
-        .unwrap();
-        assert_eq!(core.decision.groups.len(), 1);
-        assert_eq!(core.decision.groups[0].action, NativeHistoryAction::F);
-        assert_eq!(core.accounting.qualification, core.decision.qualification);
-        assert_eq!(core.accounting.raw_members.len(), 2);
-        assert!(core.accounting.references.is_empty());
-        assert_eq!(core.decision.members.len(), 2);
-        assert_eq!(core.accounting.groups.demoted, 1);
-        assert_eq!(core.accounting.members.demoted, 2);
-        assert_eq!(
-            core.decision.members[0].neutral.as_ref().unwrap().kind,
-            NativeNeutralKind::Call
-        );
-        assert_eq!(
-            core.decision.members[1].neutral.as_ref().unwrap().kind,
-            NativeNeutralKind::Result
-        );
-        assert!(core.decision.members.iter().all(|member| {
-            member
-                .neutral
-                .as_ref()
-                .is_some_and(|text| text.text.len() <= 128)
-        }));
-        assert!(
-            core.decision
-                .members
-                .iter()
-                .map(|member| member.neutral.as_ref().unwrap().text.len())
-                .sum::<usize>()
-                <= 256
-        );
-        let mut replacements = BTreeMap::new();
-        for member in &core.decision.members {
-            let link = ledger
-                .accounting
-                .iter()
-                .find(|link| link.source == member.source)
-                .unwrap();
-            assert!(member.raw.is_none());
-            let output = member
-                .neutral
-                .as_ref()
-                .map(|neutral| Item::assistant(neutral.text.clone()));
-            assert!(
-                replacements
-                    .insert(link.view_item.unwrap() as usize, output)
-                    .is_none()
-            );
-        }
-        request.items = original
-            .into_iter()
-            .enumerate()
-            .flat_map(|(index, item)| replacements.remove(&index).unwrap_or(Some(item)))
-            .collect();
-        assert!(replacements.is_empty());
-        let (normalized, streaming_carrier) =
-            client.finalize_conversation_messages(&request).unwrap();
-        request = normalized;
-        let encoded = if streaming {
-            streaming_carrier
-        } else {
-            xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
-                &xai_grok_sampling_types::build_messages_request(&request),
-            )
-            .unwrap()
-        };
-        let carrier = NativeFinalCarrier::capture(encoded.as_bytes().to_vec().into()).unwrap();
-        let declarations: Vec<Value> = carrier
-            .declarations()
-            .map(|bytes| serde_json::from_slice(bytes).unwrap())
-            .unwrap_or_default();
-        let identities = declarations
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, declaration)| {
-                let schema_value = declaration.get("input_schema")?;
-                let schema_bytes: Arc<[u8]> = serde_json::to_vec(schema_value).unwrap().into();
-                let schema = NativeBlobRef {
-                    kind: "eligible_schema".into(),
-                    byte_len: schema_bytes.len() as u64,
-                    digest: native_content_digest(&schema_bytes),
-                };
-                let snapshot = NativeEligibleSnapshot {
-                    version: 1,
-                    namespace_kind: NativeNamespaceKind::GrokBuild,
-                    qualified_namespace: "grok_build".into(),
-                    child_name: declaration["name"].as_str().unwrap().into(),
-                    schema: schema.clone(),
-                    binding: origin.clone(),
-                };
-                let provenance_bytes: Arc<[u8]> = serde_json::to_vec(&snapshot).unwrap().into();
-                Some(NativeDeclarationIdentity {
-                    declaration_index: index as u64,
-                    child_index: None,
-                    namespace_kind: snapshot.namespace_kind,
-                    qualified_namespace: snapshot.qualified_namespace,
-                    child_name: snapshot.child_name,
-                    declaration,
-                    schema,
-                    schema_bytes,
-                    provenance: NativeBlobRef {
-                        kind: "eligible_snapshot".into(),
-                        byte_len: provenance_bytes.len() as u64,
-                        digest: native_content_digest(&provenance_bytes),
-                    },
-                    provenance_bytes,
-                    binding_bytes: Some(blobs[&origin.digest].clone()),
-                })
-            })
-            .collect();
-        let context = NativeHistoryRequestContext::captured(
-            NativeHistoryRequirement::Selected,
-            NativeHistoryCapture {
-                history,
-                history_revision: 11,
-                lineage: record.lineage.clone(),
-                native_generation: 5,
-                high_water: 7,
-                projection_revision: 0,
-                strict_append_sequence: 13,
-                binding_generation: 17,
-                install_generation: 19,
-                issued_request: "k1-issued-A".into(),
-                target: domain,
-                execution: NativeHistoryExecution::Server,
-                original_admission: admission,
-                versions: NativeHistoryVersions {
-                    schema: 2,
-                    policy: 1,
-                    projection: 1,
-                    reader: 2,
-                    limits: 1,
-                },
-            },
-            NativeHistoryWriteAuthority::SendOnly,
-        );
-        let plan = NativeHistoryPlan::checked(
-            context.clone(),
-            NativeHistoryPlanInput {
-                ledger_bytes: blobs[&record.ledger.digest].clone(),
-                record,
-                input_history_bytes,
-                lowering_request: &request,
-                post_history_bytes: serde_json::to_vec(&request.items).unwrap().into(),
-                carrier,
-                identities,
-                qualification: core.accounting.qualification.clone(),
-                core,
-            },
-        )
-        .unwrap();
-        assert_eq!(plan.readiness(), &NativePlanReadiness::Tentative);
-        assert_eq!(
-            validate_native_history_plan(&context, Some(&plan), plan.carrier()),
-            Err(NativePlanRefusal::NotReady)
-        );
-        let plan = plan.send_only().unwrap();
-        assert_eq!(
-            validate_native_history_plan(&context, Some(&plan), plan.carrier()),
-            Ok(NativeHistoryReady::SendOnly)
-        );
-        let body: Value = serde_json::from_slice(encoded.as_bytes()).unwrap();
-        assert_eq!(body["max_tokens"], request.max_output_tokens.unwrap());
-        assert_eq!(body.get("stream"), streaming.then_some(&Value::Bool(true)));
-        request.encoded = streaming.then_some(encoded);
-        request.native_history = Some(NativeHistoryRequest::new(context, Some(plan)));
-        request
-    }
-    #[derive(Clone, Copy, Debug)]
-    enum K1Route {
-        Banked,
-        Direct,
-        Collect,
-        NonStreaming,
-        Actor,
-        CaptureActor,
-    }
-
-    struct K1Http {
-        config: SamplerConfig,
-        bodies: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-        server: tokio::task::JoinHandle<()>,
-    }
-
-    impl K1Http {
-        async fn start() -> Self {
-            let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let observed = bodies.clone();
-            let app = Router::new().fallback(post(move |uri: axum::http::Uri, body: Bytes| {
-                let observed = observed.clone();
-                async move {
-                    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    observed.lock().unwrap().push(body.to_vec());
-                    let path = match uri.path() {
-                        "/v1/chat/completions" => V3n5Path::ChatStream,
-                        "/v1/responses" => V3n5Path::ResponsesStream,
-                        _ if value.get("stream") == Some(&serde_json::Value::Bool(true)) => {
-                            V3n5Path::MessagesStream
-                        }
-                        _ => V3n5Path::Messages,
-                    };
-                    let (content_type, response) = v3n5_success_reply(path);
-                    axum::response::Response::builder()
-                        .header("content-type", content_type)
-                        .body(axum::body::Body::from(response))
-                        .unwrap()
-                }
-            }));
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            Self {
-                config: SamplerConfig {
-                    base_url: format!("http://{address}/v1"),
-                    api_backend: ApiBackend::Messages,
-                    model: "k1-model".into(),
-                    max_completion_tokens: Some(4096),
-                    max_retries: Some(0),
-                    ..minimal_config()
-                },
-                bodies,
-                server,
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct K1Lifecycle {
-        completed: usize,
-        failed: usize,
-        retries: usize,
-        attempts: usize,
-        ends: usize,
-        dispatches: u64,
-    }
-
-    async fn k1_send(
-        route: K1Route,
-        client: &SamplingClient,
-        config: SamplerConfig,
-        request: ConversationRequest,
-    ) -> (Result<()>, K1Lifecycle) {
-        use crate::{RequestId, RetryPolicy, SamplerActor, SamplingEvent};
-        let mut lifecycle = K1Lifecycle::default();
-        let result = match route {
-            K1Route::Actor | K1Route::CaptureActor => {
-                let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-                let handle = SamplerActor::spawn(
-                    config.clone(),
-                    RetryPolicy {
-                        max_retries: 0,
-                        ..Default::default()
-                    },
-                    events,
-                );
-                let id = RequestId::random();
-                let lease = NativeCaptureLease::issue(
-                    "k1-capture".into(),
-                    id.as_str().into(),
-                    1,
-                    1,
-                    NATIVE_CONTROL_BYTES,
-                );
-                let result = if matches!(route, K1Route::CaptureActor) {
-                    handle
-                        .submit_and_collect_with_native_capture(
-                            id.clone(),
-                            request,
-                            config,
-                            lease.clone(),
-                        )
-                        .await
-                } else {
-                    handle
-                        .submit_and_collect_with_config(id.clone(), request, config)
-                        .await
-                };
-                assert!(
-                    result.terminal_event_queued,
-                    "K1 actor completion queues its terminal event"
-                );
-                assert!(
-                    !handle.is_active(id).await,
-                    "K1 request task completes normally"
-                );
-                drop(handle);
-                while let Some(event) = receiver.recv().await {
-                    match event {
-                        SamplingEvent::Completed { .. } => lifecycle.completed += 1,
-                        SamplingEvent::Failed { error, .. } => {
-                            lifecycle.failed += 1;
-                            assert!(!error.is_retryable, "K1 terminal refusal is nonretryable");
-                        }
-                        SamplingEvent::Retrying { .. } => lifecycle.retries += 1,
-                        SamplingEvent::NativeAttemptEvidence {
-                            evidence,
-                            lease: observed,
-                            ..
-                        } => {
-                            assert!(observed.same_lease(&lease));
-                            match evidence {
-                                NativeEvidenceEvent::Attempt(attempt) => {
-                                    lifecycle.attempts += 1;
-                                    lifecycle.dispatches += attempt.http_dispatches;
-                                    if result.result.is_err() {
-                                        assert!(!attempt.response_started);
-                                        assert!(!attempt.stream_complete);
-                                        assert_eq!(attempt.http_dispatches, 0);
-                                        assert!(matches!(
-                                            attempt.status,
-                                            NativeResponseStatus::PartialTerminal(
-                                                NativeUnavailable::Failed
-                                            )
-                                        ));
-                                    }
-                                }
-                                NativeEvidenceEvent::End => {
-                                    lifecycle.ends += 1;
-                                    observed.finish();
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                assert_eq!(
-                    lifecycle.completed + lifecycle.failed,
-                    1,
-                    "one terminal event"
-                );
-                assert_eq!(lifecycle.retries, 0);
-                if matches!(route, K1Route::CaptureActor) {
-                    assert_eq!(lifecycle.ends, 1);
-                    if result.result.is_err() {
-                        assert_eq!(lifecycle.attempts, 1);
-                    }
-                    assert!(lease.is_finished());
-                } else {
-                    assert_eq!((lifecycle.attempts, lifecycle.ends), (0, 0));
-                }
-                result.result.map(|_| ())
-            }
-            K1Route::Banked | K1Route::Direct => {
-                match client.conversation_stream_messages(request).await {
-                    Ok((mut stream, _)) => {
-                        let mut result = Ok(());
-                        while let Some(event) = stream.next().await {
-                            if let Err(error) = event {
-                                result = Err(error);
-                                break;
-                            }
-                        }
-                        result
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-            K1Route::Collect => client.conversation_collect(request).await.map(|_| ()),
-            K1Route::NonStreaming => client.conversation_messages(request).await.map(|_| ()),
-        };
-        (result, lifecycle)
-    }
-
-    fn k1_recontext(
-        request: &mut ConversationRequest,
-        change: impl FnOnce(&mut NativeHistoryCapture),
-    ) {
-        let native = request.native_history.as_ref().unwrap();
-        let mut capture = native.context().capture().clone();
-        change(&mut capture);
-        request.native_history = Some(NativeHistoryRequest::new(
-            NativeHistoryRequestContext::captured(
-                NativeHistoryRequirement::Selected,
-                capture,
-                native.context().authority().clone(),
-            ),
-            native.plan().cloned(),
-        ));
-    }
-    async fn k1_case(
-        http: &K1Http,
-        route: K1Route,
-        label: &str,
-        config: SamplerConfig,
-        request: ConversationRequest,
-        expected: Option<Vec<u8>>,
-    ) {
-        let before = http.bodies.lock().unwrap().len();
-        let client = SamplingClient::new(config.clone()).unwrap();
-        let (result, lifecycle) = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            k1_send(route, &client, config, request),
-        )
-        .await
-        .expect("K1 request and owned events terminate");
-        let bodies = http.bodies.lock().unwrap();
-        if let Some(expected) = expected {
-            assert!(result.is_ok(), "K1 positive {route:?}/{label}: {result:?}");
-            assert_eq!(
-                bodies.len(),
-                before + 1,
-                "K1 positive sends once {route:?}/{label}"
-            );
-            assert_eq!(
-                bodies[before], expected,
-                "K1 actual HTTP bytes {route:?}/{label}"
-            );
-            if matches!(route, K1Route::CaptureActor) {
-                assert_eq!(lifecycle.dispatches, 1);
-            }
-        } else {
-            assert_eq!(bodies.len(), before, "K1 forbidden HTTP {route:?}/{label}");
-            assert!(matches!(&result, Err(SamplingError::RequestValidation(
-                xai_grok_sampling_types::request_validation::RequestValidationError::NativeHistory { .. }
-            ))), "K1 typed refusal {route:?}/{label}: {result:?}");
-            let error = result.unwrap_err();
-            assert!(!error.is_retryable());
-            assert!(matches!(
-                crate::classify_error(&error, 0, 3, crate::RATE_LIMIT_RETRY_THRESHOLD),
-                crate::RetryDecision::Fatal(_)
-            ));
-            if label.starts_with("effective-Responses")
-                || label.starts_with("effective-ChatCompletions")
-            {
-                assert!(matches!(
-                    error,
-                    SamplingError::RequestValidation(RequestValidationError::NativeHistory {
-                        reason: NativePlanRefusal::StaleContext,
-                    })
-                ));
-            }
-            assert_eq!(lifecycle.dispatches, 0);
-        }
-        println!(
-            "K1_CASE {route:?} {label} completed_http_delta={} terminal={} attempts={} ends={} dispatches={}",
-            bodies.len() - before,
-            lifecycle.completed + lifecycle.failed,
-            lifecycle.attempts,
-            lifecycle.ends,
-            lifecycle.dispatches
-        );
-    }
-
-    const I7YX_ALLOWED_ENV_NAMES: [&str; 22] = [
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "SHELL",
-        "LANG",
-        "LC_ALL",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "DEVELOPER_DIR",
-        "SDKROOT",
-        "DYLD_LIBRARY_PATH",
-        "DYLD_FALLBACK_LIBRARY_PATH",
-        "__CF_USER_TEXT_ENCODING",
-        "CARGO_TARGET_DIR",
-        "TMPDIR",
-        "CARGO_BUILD_JOBS",
-        "CARGO_INCREMENTAL",
-        "RUST_MIN_STACK",
-        "GROK_SHELL_BUNDLE_RG_PATH",
-        "GROK_TOOLS_BUNDLE_RG_PATH",
-        "CARGO_NET_OFFLINE",
-    ];
-
-    fn i7yx_present_parent_names() -> Vec<String> {
-        let mut names = Vec::new();
-        for name in I7YX_ALLOWED_ENV_NAMES {
-            if std::env::var_os(name).is_some() {
-                names.push(name.to_owned());
-            }
-        }
-        names.sort_unstable();
-        names
-    }
-
-    fn i7yx_expected_child_names(route: I7yxChildRoute, parent_names: &[String]) -> Vec<String> {
-        let mut names = parent_names.to_vec();
-        names.extend([
-            "GROK_HOME".to_owned(),
-            "GROK_TEST_I7YX_ENV_NAMES_CHILD".to_owned(),
-        ]);
-        match route {
-            I7yxChildRoute::SamplerProbe => names.push("K2LG_SOURCE_PROBE".to_owned()),
-            I7yxChildRoute::SamplerRun => {}
-            I7yxChildRoute::K0
-            | I7yxChildRoute::K1
-            | I7yxChildRoute::PendingV
-            | I7yxChildRoute::NativeN => panic!("I7YX sampler expected route rejected"),
-        }
-        names.sort_unstable();
-        names
-    }
-
-    fn i7yx_assert_child_hygiene(route: I7yxChildRoute, stdout: &[u8], parent_names: &[String]) {
-        let record = i7yx_read_child_names(stdout, route)
-            .unwrap_or_else(|error| panic!("{}", i7yx_record_diagnostic(error, stdout)));
-        println!(
-            "\nI7YX_PARENT_NAMES {}",
-            serde_json::json!({"route": route, "names": parent_names})
-        );
-        let payload = serde_json::to_string(&record).expect("I7YX validated names encoding");
-        println!("I7YX_CHILD_NAMES {payload}");
-        let expected = i7yx_expected_child_names(route, parent_names);
-        assert_eq!(
-            record.names, expected,
-            "I7YX names equality route={route:?}"
-        );
-        assert!(record.detached, "I7YX detached predicate route={route:?}");
-        println!(
-            "I7YX_CHILD_CHECK {}",
-            serde_json::json!({"route": route, "names_pass": true, "detached_pass": true})
-        );
-    }
-
-    fn i7yx_sampler_child_command(
-        route: I7yxChildRoute,
-        binary: &std::path::Path,
-        home: &std::path::Path,
-    ) -> (std::process::Command, Vec<String>) {
-        let mut command = std::process::Command::new(binary);
-        command.env_clear();
-        let parent_names = i7yx_present_parent_names();
-        for name in I7YX_ALLOWED_ENV_NAMES {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        let marker = match route {
-            I7yxChildRoute::SamplerProbe => "SAMPLER_PROBE",
-            I7yxChildRoute::SamplerRun => "SAMPLER_RUN",
-            I7yxChildRoute::K0
-            | I7yxChildRoute::K1
-            | I7yxChildRoute::PendingV
-            | I7yxChildRoute::NativeN => panic!("I7YX sampler constructor route rejected"),
-        };
-        command
-            .env("GROK_HOME", home)
-            .env("GROK_TEST_I7YX_ENV_NAMES_CHILD", marker);
-        if route == I7yxChildRoute::SamplerProbe {
-            command.env("K2LG_SOURCE_PROBE", "1");
-        }
-        (command, parent_names)
-    }
-
-    const I7YX_CHILD_NAMES_PREFIX: &[u8] = b"I7YX_CHILD_NAMES ";
-    const I7YX_MAX_NAMES: usize = 256;
-    const I7YX_MAX_NAME_BYTES: usize = 128;
-    const I7YX_MAX_RECORD_BYTES: usize = 200_000;
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-    enum I7yxChildRoute {
-        K0,
-        K1,
-        PendingV,
-        NativeN,
-        SamplerProbe,
-        SamplerRun,
-    }
-
-    #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-    #[serde(deny_unknown_fields)]
-    struct I7yxChildNames {
-        route: I7yxChildRoute,
-        names: Vec<String>,
-        pid: u32,
-        pgid: u32,
-        detached: bool,
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum I7yxRecordError {
-        Bounds,
-        Malformed,
-        NamesOrder,
-        ProcessFacts,
-        Missing,
-        Duplicate,
-        Io(std::io::ErrorKind),
-    }
-
-    fn i7yx_validate_child_names(
-        record: &I7yxChildNames,
-    ) -> std::result::Result<(), I7yxRecordError> {
-        if record.names.len() > I7YX_MAX_NAMES
-            || record
-                .names
-                .iter()
-                .any(|name| name.is_empty() || name.len() > I7YX_MAX_NAME_BYTES)
-        {
-            return Err(I7yxRecordError::Bounds);
-        }
-        if record.names.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(I7yxRecordError::NamesOrder);
-        }
-        if record.pid == 0 || record.detached != (record.pid == record.pgid) {
-            return Err(I7yxRecordError::ProcessFacts);
-        }
-        Ok(())
-    }
-
-    fn i7yx_decode_child_names(
-        payload: &[u8],
-    ) -> std::result::Result<I7yxChildNames, I7yxRecordError> {
-        if payload.len() > I7YX_MAX_RECORD_BYTES {
-            return Err(I7yxRecordError::Bounds);
-        }
-        let record: I7yxChildNames =
-            serde_json::from_slice(payload).map_err(|_| I7yxRecordError::Malformed)?;
-        i7yx_validate_child_names(&record)?;
-        Ok(record)
-    }
-
-    fn i7yx_read_child_names(
-        stdout: &[u8],
-        route: I7yxChildRoute,
-    ) -> std::result::Result<I7yxChildNames, I7yxRecordError> {
-        let mut matching = None;
-        for line in stdout.split(|byte| *byte == b'\n') {
-            if let Some(payload) = line.strip_prefix(I7YX_CHILD_NAMES_PREFIX) {
-                let record = i7yx_decode_child_names(payload)?;
-                if record.route == route {
-                    if matching.is_some() {
-                        return Err(I7yxRecordError::Duplicate);
-                    }
-                    matching = Some(record);
-                }
-            }
-        }
-        matching.ok_or(I7yxRecordError::Missing)
-    }
-
-    fn i7yx_record_diagnostic(error: I7yxRecordError, bytes: &[u8]) -> String {
-        let count = bytes.len();
-        let digest = native_content_digest(bytes);
-        format!("I7YX record rejected: kind={error:?}; bytes={count}; sha256={digest}")
-    }
-
-    fn i7yx_output_diagnostic(route: I7yxChildRoute, output: &std::process::Output) -> String {
-        let child_exit = output.status.code();
-        #[cfg(unix)]
-        let child_signal = {
-            use std::os::unix::process::ExitStatusExt as _;
-            output.status.signal()
-        };
-        #[cfg(not(unix))]
-        let child_signal: Option<i32> = None;
-        let stdout_bytes = output.stdout.len();
-        let stderr_bytes = output.stderr.len();
-        let stdout_sha256 = native_content_digest(&output.stdout);
-        let stderr_sha256 = native_content_digest(&output.stderr);
-        format!(
-            "I7YX route={route:?}; child_exit={child_exit:?}; child_signal={child_signal:?}; stdout_bytes={stdout_bytes}; stdout_sha256={stdout_sha256}; stderr_bytes={stderr_bytes}; stderr_sha256={stderr_sha256}"
-        )
-    }
-
-    struct I7yxUniqueProofValue(serde_json::Value);
-
-    impl<'de> serde::Deserialize<'de> for I7yxUniqueProofValue {
-        fn deserialize<D: serde::Deserializer<'de>>(
-            deserializer: D,
-        ) -> std::result::Result<Self, D::Error> {
-            struct ProofVisitor;
-            impl<'de> serde::de::Visitor<'de> for ProofVisitor {
-                type Value = I7yxUniqueProofValue;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("proof JSON with unique object keys")
-                }
-                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
-                    Ok(I7yxUniqueProofValue(serde_json::Value::Null))
-                }
-                fn visit_bool<E: serde::de::Error>(
-                    self,
-                    value: bool,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(I7yxUniqueProofValue(serde_json::Value::Bool(value)))
-                }
-                fn visit_i64<E: serde::de::Error>(
-                    self,
-                    value: i64,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(I7yxUniqueProofValue(serde_json::Value::Number(
-                        value.into(),
-                    )))
-                }
-                fn visit_u64<E: serde::de::Error>(
-                    self,
-                    value: u64,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(I7yxUniqueProofValue(serde_json::Value::Number(
-                        value.into(),
-                    )))
-                }
-                fn visit_f64<E: serde::de::Error>(
-                    self,
-                    _: f64,
-                ) -> std::result::Result<Self::Value, E> {
-                    Err(E::custom("floating proof scalar rejected"))
-                }
-                fn visit_str<E: serde::de::Error>(
-                    self,
-                    value: &str,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(I7yxUniqueProofValue(serde_json::Value::String(
-                        value.to_owned(),
-                    )))
-                }
-                fn visit_string<E: serde::de::Error>(
-                    self,
-                    value: String,
-                ) -> std::result::Result<Self::Value, E> {
-                    Ok(I7yxUniqueProofValue(serde_json::Value::String(value)))
-                }
-                fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                    self,
-                    mut sequence: A,
-                ) -> std::result::Result<Self::Value, A::Error> {
-                    let mut values = Vec::new();
-                    while let Some(I7yxUniqueProofValue(value)) = sequence.next_element()? {
-                        values.push(value);
-                    }
-                    Ok(I7yxUniqueProofValue(serde_json::Value::Array(values)))
-                }
-                fn visit_map<A: serde::de::MapAccess<'de>>(
-                    self,
-                    mut object: A,
-                ) -> std::result::Result<Self::Value, A::Error> {
-                    let mut values = serde_json::Map::new();
-                    while let Some((key, I7yxUniqueProofValue(value))) =
-                        object.next_entry::<String, I7yxUniqueProofValue>()?
-                    {
-                        if values.insert(key, value).is_some() {
-                            return Err(serde::de::Error::custom("duplicate proof key rejected"));
-                        }
-                    }
-                    Ok(I7yxUniqueProofValue(serde_json::Value::Object(values)))
-                }
-            }
-            deserializer.deserialize_any(ProofVisitor)
-        }
-    }
-
-    fn i7yx_proof_digest(value: &serde_json::Value) -> bool {
-        value.as_str().is_some_and(|digest| {
-            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
-    }
-
-    fn i7yx_proof_scalar(value: &serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {
-                true
-            }
-            serde_json::Value::Number(number) => number.as_u64().is_some(),
-            serde_json::Value::Array(values) => values.iter().all(i7yx_proof_scalar),
-            serde_json::Value::Object(_) => false,
-        }
-    }
-
-    fn i7yx_proof_object(value: &serde_json::Value, allowed: &[&str], required: &[&str]) -> bool {
-        value.as_object().is_some_and(|object| {
-            object.keys().all(|key| allowed.contains(&key.as_str()))
-                && required.iter().all(|key| object.contains_key(*key))
-        })
-    }
-
-    fn i7yx_proof_field_type(key: &str, value: &serde_json::Value) -> bool {
-        match key {
-            "route"
-            | "case"
-            | "producer"
-            | "credit"
-            | "window"
-            | "status"
-            | "time_bound"
-            | "reason"
-            | "row"
-            | "api_backend"
-            | "arm"
-            | "closure"
-            | "W_TE"
-            | "observer"
-            | "site"
-            | "order"
-            | "first_met"
-            | "enqueue"
-            | "later_failure"
-            | "resident_after"
-            | "repair"
-            | "path"
-            | "selected_shell_test" => value.as_str().is_some(),
-            "input_in_history"
-            | "input_in_custody"
-            | "input_resident"
-            | "input_transmitted"
-            | "source_unchanged"
-            | "controlled_test_stop"
-            | "post_closure_credit"
-            | "K2LG_kill"
-            | "L16_credit"
-            | "input_queued"
-            | "turn_completion_credit"
-            | "NativeAgentsEnabled"
-            | "send_message_tool"
-            | "plain_append_equivalent"
-            | "repair_before"
-            | "prune_after"
-            | "session_turn_active"
-            | "exchange_live_at_release"
-            | "delivery_reported"
-            | "constructed_defensive"
-            | "identical_bytes"
-            | "matched_control_equal_after_first_ordinary_push"
-            | "bound_client_preparation"
-            | "captured_headers_equal"
-            | "credential_values_printed"
-            | "bridge_source_matched"
-            | "child_success" => value.as_bool().is_some(),
-            "executions" | "ops_after_closure" | "ops" | "native_ops" | "control_ops" => value
-                .as_array()
-                .is_some_and(|values| values.iter().all(|value| value.as_str().is_some())),
-            _ => value.as_u64().is_some(),
-        }
-    }
-
-    fn i7yx_validate_proof_value(kind: &str, value: &serde_json::Value) -> bool {
-        let (allowed, required): (&[&str], &[&str]) = match kind {
-            "K2LG_BUILD" => (
-                &["sampler", "validation", "fixture"],
-                &["sampler", "validation", "fixture"],
-            ),
-            "K2LG_N_BUILD" => (
-                &["session_setup", "interjection", "fixture"],
-                &["session_setup", "interjection", "fixture"],
-            ),
-            "K2LG_ARM" | "K2LG_N_ARM" => (&["label", "passed", "assertion"], &["label", "passed"]),
-            "K2LG_V" => (
-                &[
-                    "route",
-                    "case",
-                    "producer",
-                    "builds",
-                    "continuation_http",
-                    "executions",
-                    "body_digest",
-                    "credit",
-                    "http_delta",
-                    "expected_digest",
-                    "client_executions",
-                    "window",
-                    "status",
-                    "time_bound",
-                    "input_in_history",
-                    "input_in_custody",
-                    "input_resident",
-                    "input_transmitted",
-                    "source_unchanged",
-                    "controlled_test_stop",
-                    "post_closure_credit",
-                    "K2LG_kill",
-                    "L16_credit",
-                    "input_queued",
-                    "turn_completion_credit",
-                    "reason",
-                ],
-                &["route"],
-            ),
-            "K2LG_V_SOURCE" => (
-                &[
-                    "case",
-                    "source_unchanged",
-                    "HTTP_B",
-                    "native_usage",
-                    "defensive_http_delta",
-                ],
-                &[
-                    "case",
-                    "source_unchanged",
-                    "HTTP_B",
-                    "native_usage",
-                    "defensive_http_delta",
-                ],
-            ),
-            "K2LG_V_TRANSPORT" => (
-                &[
-                    "route",
-                    "case",
-                    "bound_client_preparation",
-                    "captured_headers_equal",
-                    "credential_values_printed",
-                ],
-                &[
-                    "route",
-                    "case",
-                    "bound_client_preparation",
-                    "captured_headers_equal",
-                    "credential_values_printed",
-                ],
-            ),
-            "K2LG_P" => (
-                &[
-                    "producer",
-                    "source_stamp",
-                    "selected_shell_test",
-                    "bridge_source_matched",
-                    "child_success",
-                ],
-                &[
-                    "producer",
-                    "source_stamp",
-                    "selected_shell_test",
-                    "bridge_source_matched",
-                    "child_success",
-                ],
-            ),
-            "K2LG_N" => (
-                &[
-                    "producer",
-                    "native_agents_enabled_for",
-                    "NativeAgentsEnabled",
-                    "send_message_tool",
-                    "row",
-                    "api_backend",
-                    "call",
-                    "status",
-                    "resident",
-                    "arm",
-                    "closure",
-                    "continuation_http",
-                    "post_release_rounds",
-                    "native_occurrences",
-                    "per_session",
-                    "W_TE",
-                    "release_op_index",
-                    "closure_appends",
-                    "ops_after_closure",
-                    "plain_append_equivalent",
-                    "native_persists",
-                    "repair_before",
-                    "prune_after",
-                    "submit_revisions",
-                    "observer",
-                    "captured_items",
-                    "turn_appends",
-                    "site",
-                    "session_turn_active",
-                    "exchange_live_at_release",
-                    "released",
-                    "order",
-                    "persist_appends",
-                    "first_met",
-                    "enqueue",
-                    "resident_after_failures",
-                    "delivery_reported",
-                    "accepted_prefix",
-                    "later_failure",
-                    "resident_after",
-                    "constructed_defensive",
-                    "http_attempts_for_round",
-                    "identical_bytes",
-                    "native_appends",
-                    "matched_control_equal_after_first_ordinary_push",
-                    "ops",
-                    "repair",
-                    "native_ops",
-                    "control_ops",
-                    "seeded_turns",
-                    "cleared_before",
-                    "cleared_after_native",
-                    "cleared_after_next_prompt",
-                    "path",
-                ],
-                &["producer"],
-            ),
-            _ => return false,
-        };
-        if !i7yx_proof_object(value, allowed, required) {
-            return false;
-        }
-        let Some(object) = value.as_object() else {
-            return false;
-        };
-        if kind == "K2LG_V" && !object.contains_key("case") {
-            let gap_fields = [
-                "route",
-                "window",
-                "status",
-                "reason",
-                "K2LG_kill",
-                "L16_credit",
-            ];
-            if !i7yx_proof_object(value, &gap_fields, &gap_fields) {
-                return false;
-            }
-        }
-        if matches!(kind, "K2LG_BUILD" | "K2LG_N_BUILD") {
-            return object.values().all(i7yx_proof_digest);
-        }
-        if matches!(kind, "K2LG_ARM" | "K2LG_N_ARM") {
-            return object["label"].as_str().is_some()
-                && match object["passed"].as_bool() {
-                    Some(true) => !object.contains_key("assertion"),
-                    Some(false) => object
-                        .get("assertion")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|assertion| assertion.contains("K2LG boundary")),
-                    None => false,
-                };
-        }
-        object.iter().all(|(key, field)| match key.as_str() {
-            "source_stamp" => {
-                i7yx_proof_object(
-                    field,
-                    &["sampler", "validation", "fixture"],
-                    &["sampler", "validation", "fixture"],
-                ) && field
-                    .as_object()
-                    .is_some_and(|stamp| stamp.values().all(i7yx_proof_digest))
-            }
-            "body_digest" => field.is_null() || i7yx_proof_digest(field),
-            "expected_digest" => i7yx_proof_digest(field),
-            "native_usage" => field.as_array().is_some_and(|usage| {
-                usage.iter().all(|entry| {
-                    i7yx_proof_object(
-                        entry,
-                        &[
-                            "request",
-                            "response_occurrence",
-                            "http_dispatches",
-                            "outcome",
-                        ],
-                        &[
-                            "request",
-                            "response_occurrence",
-                            "http_dispatches",
-                            "outcome",
-                        ],
-                    ) && entry["request"].as_str().is_some()
-                        && i7yx_proof_scalar(&entry["response_occurrence"])
-                        && entry["http_dispatches"].as_u64().is_some()
-                        && entry["outcome"].as_str().is_some()
-                })
-            }),
-            "native_agents_enabled_for" => {
-                i7yx_proof_object(
-                    field,
-                    &[
-                        "subagents_enabled",
-                        "subagent_depth",
-                        "multi_agent_v2_feature",
-                        "model_row",
-                    ],
-                    &[
-                        "subagents_enabled",
-                        "subagent_depth",
-                        "multi_agent_v2_feature",
-                        "model_row",
-                    ],
-                ) && field.as_object().is_some_and(|flags| {
-                    flags.iter().all(|(name, flag)| {
-                        if name == "subagent_depth" {
-                            flag.as_u64().is_some()
-                        } else {
-                            flag.as_bool().is_some()
-                        }
-                    })
-                })
-            }
-            "per_session" => {
-                i7yx_proof_object(
-                    field,
-                    &[
-                        "agent_wide_flag_after_sender_turn",
-                        "receiver_prefix_resident",
-                    ],
-                    &[
-                        "agent_wide_flag_after_sender_turn",
-                        "receiver_prefix_resident",
-                    ],
-                ) && field
-                    .as_object()
-                    .is_some_and(|flags| flags.values().all(|flag| flag.as_bool().is_some()))
-            }
-            "submit_revisions" => field.as_array().is_some_and(|revisions| {
-                revisions.iter().all(|revision| {
-                    i7yx_proof_object(
-                        revision,
-                        &["history_revision", "persistence_ops"],
-                        &["history_revision", "persistence_ops"],
-                    ) && revision.as_object().is_some_and(|fields| {
-                        fields.values().all(|number| number.as_u64().is_some())
-                    })
-                })
-            }),
-            _ => i7yx_proof_field_type(key, field),
-        })
-    }
-
-    fn i7yx_forward_proof_records<W: std::io::Write>(
-        stdout: &[u8],
-        writer: &mut W,
-    ) -> std::result::Result<(), I7yxRecordError> {
-        for line in stdout.split_inclusive(|byte| *byte == b'\n') {
-            if !line.starts_with(b"K2LG_") {
-                continue;
-            }
-            if line.len() > 1_048_576 {
-                return Err(I7yxRecordError::Bounds);
-            }
-            let split = line
-                .iter()
-                .position(|byte| *byte == b' ')
-                .ok_or(I7yxRecordError::Malformed)?;
-            let kind =
-                std::str::from_utf8(&line[..split]).map_err(|_| I7yxRecordError::Malformed)?;
-            let I7yxUniqueProofValue(value) = serde_json::from_slice(&line[split + 1..])
-                .map_err(|_| I7yxRecordError::Malformed)?;
-            if !i7yx_validate_proof_value(kind, &value) {
-                return Err(I7yxRecordError::Malformed);
-            }
-            writer
-                .write_all(line)
-                .map_err(|error| I7yxRecordError::Io(error.kind()))?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn i7yx_names_parser_contract() {
-        let record = I7yxChildNames {
-            route: I7yxChildRoute::K0,
-            names: vec!["HOME".into(), "PATH".into()],
-            pid: 17,
-            pgid: 17,
-            detached: true,
-        };
-        let payload = serde_json::to_vec(&record).unwrap();
-        let framed = [I7YX_CHILD_NAMES_PREFIX, payload.as_slice(), b"\n"].concat();
-        assert_eq!(
-            i7yx_read_child_names(&framed, I7yxChildRoute::K0),
-            Ok(record.clone())
-        );
-        let bounded = I7yxChildNames {
-            names: (0..256).map(|index| format!("N{index:03}")).collect(),
-            ..record.clone()
-        };
-        assert_eq!(
-            i7yx_decode_child_names(&serde_json::to_vec(&bounded).unwrap()),
-            Ok(bounded)
-        );
-        let longest = I7yxChildNames {
-            names: vec!["N".repeat(128)],
-            ..record.clone()
-        };
-        assert_eq!(
-            i7yx_decode_child_names(&serde_json::to_vec(&longest).unwrap()),
-            Ok(longest)
-        );
-        let mut invalid = vec![b"{".to_vec()];
-        for names in [
-            vec!["PATH".into(), "HOME".into()],
-            vec!["HOME".into(), "HOME".into()],
-            vec!["N".repeat(129)],
-            (0..257).map(|index| format!("N{index:03}")).collect(),
-        ] {
-            invalid.push(
-                serde_json::to_vec(&I7yxChildNames {
-                    names,
-                    ..record.clone()
-                })
-                .unwrap(),
-            );
-        }
-        let mut unknown_route = serde_json::to_value(&record).unwrap();
-        unknown_route["route"] = serde_json::json!("UNKNOWN_ROUTE");
-        invalid.push(serde_json::to_vec(&unknown_route).unwrap());
-        let mut value_field = serde_json::to_value(&record).unwrap();
-        value_field["value"] = serde_json::json!("i7yx-canned-token-v1");
-        invalid.push(serde_json::to_vec(&value_field).unwrap());
-        for input in invalid {
-            let error = i7yx_decode_child_names(&input).expect_err("I7YX invalid record accepted");
-            let diagnostic = i7yx_record_diagnostic(error, &input);
-            assert!(
-                !diagnostic.contains("i7yx-canned-token-v1"),
-                "I7YX parser diagnostic exposed payload"
-            );
-            assert!(
-                diagnostic.contains(&native_content_digest(&input)),
-                "I7YX parser diagnostic missing digest"
-            );
-        }
-        let duplicate = [framed.as_slice(), framed.as_slice()].concat();
-        assert_eq!(
-            i7yx_read_child_names(&duplicate, I7yxChildRoute::K0),
-            Err(I7yxRecordError::Duplicate)
-        );
-        assert_eq!(
-            i7yx_read_child_names(&framed, I7yxChildRoute::K1),
-            Err(I7yxRecordError::Missing)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn i7yx_output_diagnostic_contract() {
-        use std::os::unix::process::ExitStatusExt as _;
-        let output = std::process::Output {
-            status: std::process::ExitStatus::from_raw(101 << 8),
-            stdout: b"i7yx-canned-fault-payload-v1".to_vec(),
-            stderr: b"i7yx-canned-token-v1".to_vec(),
-        };
-        let diagnostic = i7yx_output_diagnostic(I7yxChildRoute::K0, &output);
-        assert!(
-            !diagnostic.contains("i7yx-canned-fault-payload-v1"),
-            "I7YX status diagnostic exposed stdout"
-        );
-        assert!(
-            !diagnostic.contains("i7yx-canned-token-v1"),
-            "I7YX status diagnostic exposed stderr"
-        );
-        assert!(
-            diagnostic.contains("child_exit=Some(101)"),
-            "I7YX status diagnostic missing child exit"
-        );
-        assert!(
-            diagnostic.contains(&native_content_digest(&output.stdout)),
-            "I7YX status diagnostic missing stdout digest"
-        );
-        assert!(
-            diagnostic.contains(&native_content_digest(&output.stderr)),
-            "I7YX status diagnostic missing stderr digest"
-        );
-    }
-
-    #[test]
-    fn i7yx_proof_forwarding_preserves_original_bytes() {
-        let digest = native_content_digest(b"I7YX unit proof");
-        let stamp = format!(
-            "K2LG_BUILD {{ \"sampler\": \"{digest}\", \"validation\": \"{digest}\", \"fixture\": \"{digest}\" }}\r\n"
-        );
-        let arm = b"K2LG_ARM {\"label\":\"unit\",\"passed\":true}\n";
-        let final_arm = b"K2LG_ARM {\"label\":\"last\",\"passed\":true}";
-        let input = [
-            b"running 1 test\n".as_slice(),
-            stamp.as_bytes(),
-            arm,
-            stamp.as_bytes(),
-            final_arm,
-        ]
-        .concat();
-        let expected = [stamp.as_bytes(), arm, stamp.as_bytes(), final_arm].concat();
-        let mut forwarded = Vec::new();
-        i7yx_forward_proof_records(&input, &mut forwarded).unwrap();
-        assert_eq!(forwarded.len(), expected.len());
-        assert_eq!(
-            native_content_digest(&forwarded),
-            native_content_digest(&expected)
-        );
-    }
-
-    #[test]
-    fn i7yx_proof_forwarding_rejects_unsafe_records() {
-        for input in [
-            b"K2LG_UNKNOWN {\"value\":\"i7yx-canned-token-v1\"}\n".as_slice(),
-            b"K2LG_BUILD {broken}\n".as_slice(),
-            b"K2LG_ARM {\"label\":\"unit\",\"passed\":true,\"value\":\"i7yx-canned-token-v1\"}\n"
-                .as_slice(),
-            b"K2LG_BUILD {\"sampler\":\"bad\",\"validation\":\"bad\",\"fixture\":\"bad\"}\n"
-                .as_slice(),
-        ] {
-            let mut forwarded = Vec::new();
-            let error = i7yx_forward_proof_records(input, &mut forwarded)
-                .expect_err("I7YX invalid proof accepted");
-            let diagnostic = i7yx_record_diagnostic(error, input);
-            assert!(forwarded.is_empty(), "I7YX invalid proof was forwarded");
-            assert!(
-                !diagnostic.contains("i7yx-canned-token-v1"),
-                "I7YX proof diagnostic exposed payload"
-            );
-            assert!(
-                diagnostic.contains(&native_content_digest(input)),
-                "I7YX proof diagnostic missing digest"
-            );
-        }
-    }
-
-    async fn k2lg_pending_shell_bridge() {
-        const NAME: &str = "session::acp_session::native_messages_replay_tests::messages_replay_plan_checked_on_all_sends";
-        let digest = native_content_digest;
-        let expected = serde_json::json!({
-            "sampler": digest(include_bytes!("client.rs")),
-            "validation": digest(include_bytes!("../../xai-grok-sampling-types/src/request_validation.rs")),
-            "fixture": digest(include_bytes!("../../xai-grok-shell/src/session/acp_session_tests/native_messages_replay_tests.rs")),
-        });
-        let directory = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        let mut candidates: Vec<_> = std::fs::read_dir(directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.is_file()
-                    && path
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with("xai_grok_shell-")
-                    && matches!(
-                        path.extension().and_then(|extension| extension.to_str()),
-                        None | Some("exe")
-                    )
-            })
-            .collect();
-        candidates.sort();
-        let mut matching = None;
-        for binary in candidates {
-            let path = binary.clone();
-            let home = tempfile::TempDir::new().unwrap();
-            let (mut command, parent_names) =
-                i7yx_sampler_child_command(I7yxChildRoute::SamplerProbe, &path, home.path());
-            command
-                .args(["--exact", NAME, "--nocapture"])
-                .stdin(std::process::Stdio::null());
-            xai_tty_utils::detach_std_command(&mut command);
-            let output = tokio::task::spawn_blocking(move || {
-                let _home = home;
-                command.output()
-            })
-            .await
-            .unwrap()
-            .unwrap();
-            if !output.status.success() {
-                continue;
-            }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout
-                .lines()
-                .filter_map(|line| line.strip_prefix("K2LG_BUILD "))
-                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-                .any(|stamp| stamp == expected)
-            {
-                i7yx_assert_child_hygiene(
-                    I7yxChildRoute::SamplerProbe,
-                    &output.stdout,
-                    &parent_names,
-                );
-                matching = Some(binary);
-                break;
-            }
-        }
-        let binary = matching.expect("K2LG pending fixture requires the shell lib selector built on these exact sampler, validator, and fixture bytes");
-        let (output, parent_names) = {
-            let home = tempfile::TempDir::new().unwrap();
-            let (mut command, parent_names) =
-                i7yx_sampler_child_command(I7yxChildRoute::SamplerRun, &binary, home.path());
-            command
-                .args(["--exact", NAME, "--nocapture"])
-                .stdin(std::process::Stdio::null());
-            xai_tty_utils::detach_std_command(&mut command);
-            let output = tokio::task::spawn_blocking(move || {
-                let _home = home;
-                command.output()
-            })
-            .await
-            .unwrap()
-            .unwrap();
-            (output, parent_names)
-        };
-        i7yx_assert_child_hygiene(I7yxChildRoute::SamplerRun, &output.stdout, &parent_names);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut forwarded = Vec::new();
-        i7yx_forward_proof_records(&output.stdout, &mut forwarded)
-            .unwrap_or_else(|error| panic!("{}", i7yx_record_diagnostic(error, &output.stdout)));
-        let text = std::str::from_utf8(&forwarded)
-            .unwrap_or_else(|_| panic!("I7YX validated proof encoding rejected"));
-        print!("{text}");
-        println!(
-            "K2LG_P {}",
-            serde_json::json!({"producer":"real K2 shell handoff", "source_stamp":expected, "selected_shell_test":NAME, "bridge_source_matched":true, "child_success":output.status.success()})
-        );
-        assert!(
-            output.status.success(),
-            "K2LG boundary real pending producer failed in the source-matched shell fixture: {}",
-            i7yx_output_diagnostic(I7yxChildRoute::SamplerRun, &output)
-        );
-        assert!(
-            stdout.contains("running 1 test")
-                && stdout.lines().any(|line| line.starts_with("K2LG_V ")),
-            "K2LG boundary exact pending selection: {}",
-            i7yx_output_diagnostic(I7yxChildRoute::SamplerRun, &output)
-        );
-    }
-    #[tokio::test]
-    async fn messages_k2lg_pending_checked_on_all_sends() {
-        k2lg_pending_shell_bridge().await;
-    }
-
-    #[tokio::test]
-    async fn messages_replay_plan_checked_on_all_sends() {
-        use xai_grok_sampling_types::{ConversationItem as Item, ToolSpec};
-        let http = K1Http::start().await;
-        let client = SamplingClient::new(http.config.clone()).unwrap();
-        let endpoint = format!("{}/messages", http.config.base_url);
-        let mut missing = k1_prepare(
-            &client,
-            ConversationRequest::from_items(vec![Item::user("Missing proof control")]),
-            &endpoint,
-            true,
-        );
-        missing.native_history.as_mut().unwrap().invalidate_plan();
-        k1_case(
-            &http,
-            K1Route::Banked,
-            "deliberate-missing-plan-control",
-            http.config.clone(),
-            missing,
-            None,
-        )
-        .await;
-        for route in [
-            K1Route::Banked,
-            K1Route::Direct,
-            K1Route::Collect,
-            K1Route::NonStreaming,
-            K1Route::Actor,
-            K1Route::CaptureActor,
-        ] {
-            let streaming = !matches!(route, K1Route::NonStreaming);
-            let ordinary = ConversationRequest::from_items(vec![Item::user("Find the account.")]).with_tools(vec![ToolSpec {
-                name: "lookup".into(), description: Some("Offline lookup".into()),
-                parameters: serde_json::json!({"type":"object","properties":{"query":{"type":"string"}}}),
-                exposure: Default::default(),
-
-                namespace: None,
-            }]);
-            let mut prepared = k1_prepare(&client, ordinary, &endpoint, streaming);
-            if matches!(route, K1Route::Direct | K1Route::Collect) {
-                prepared.encoded = None;
-            }
-            let expected = prepared
-                .native_history
-                .as_ref()
-                .unwrap()
-                .plan()
-                .unwrap()
-                .carrier()
-                .bytes()
-                .to_vec();
-            k1_case(
-                &http,
-                route,
-                "valid-completed-F",
-                http.config.clone(),
-                prepared.clone(),
-                Some(expected),
-            )
-            .await;
-            for label in [
-                "stale-final-body",
-                "missing-plan",
-                "public-invalidation",
-                "history",
-                "tools",
-                "schema",
-                "model",
-                "admission",
-                "required-generation",
-                "streaming-plan-for-nonstream",
-            ] {
-                let mut request = prepared.clone();
-                match label {
-                    "stale-final-body" => request.max_output_tokens = Some(4097),
-                    "missing-plan" => request.native_history.as_mut().unwrap().invalidate_plan(),
-                    "public-invalidation" => {
-                        request.invalidate_encoded();
-                        let native = request.native_history.as_ref().unwrap();
-                        assert!(request.encoded.is_none());
-                        assert!(native.plan().is_none());
-                        assert_eq!(
-                            native.context(),
-                            prepared.native_history.as_ref().unwrap().context()
-                        );
-                    }
-                    "history" => request.items.push(Item::user("Changed outgoing history")),
-                    "tools" => request.tools.push(ToolSpec {
-                        name: "new_tool".into(),
-                        description: None,
-                        parameters: serde_json::json!({"type":"object","properties":{}}),
-                        exposure: Default::default(),
-
-                        namespace: None,
-                    }),
-                    "schema" => {
-                        request.tools[0].parameters = serde_json::json!({"type":"object","properties":{"changed":{"type":"number"}}})
-                    }
-                    "streaming-plan-for-nonstream" => {
-                        if !matches!(route, K1Route::NonStreaming) {
-                            continue;
-                        }
-                        request = k1_prepare(
-                            &client,
-                            ConversationRequest::from_items(vec![Item::user("Nonstream mode")]),
-                            &endpoint,
-                            true,
-                        );
-                    }
-                    "model" => request.model = Some("changed-model".into()),
-                    "admission" => request.search_admission = None,
-                    "required-generation" => {
-                        let native = request.native_history.as_ref().unwrap();
-                        let plan = native
-                            .plan()
-                            .unwrap()
-                            .clone()
-                            .require_generation(5, 7, None);
-                        request.native_history = Some(NativeHistoryRequest::new(
-                            native.context().clone(),
-                            Some(plan),
-                        ));
-                    }
-                    _ => unreachable!(),
-                }
-                k1_case(&http, route, label, http.config.clone(), request, None).await;
-            }
-            for label in [
-                "history-revision",
-                "history-boundary",
-                "lineage",
-                "source-revision",
-                "source-digest",
-                "native-generation",
-                "high-water",
-                "projection-revision",
-                "append-sequence",
-                "binding-generation",
-                "install-generation",
-                "issued-request",
-                "schema",
-                "policy",
-                "projection",
-                "reader",
-                "limits",
-                "target-model",
-                "target-row",
-                "target-provider",
-                "target-deployment",
-                "target-revision",
-                "target-principal",
-                "target-endpoint",
-                "target-backend",
-                "target-dialect",
-                "execution",
-                "authority",
-            ] {
-                let mut request = prepared.clone();
-                k1_recontext(&mut request, |capture| match label {
-                    "history-revision" => capture.history_revision += 1,
-                    "history-boundary" => capture.history.items += 1,
-                    "lineage" => capture.lineage.id.push_str("-changed"),
-                    "source-revision" => capture.lineage.source_revision += 1,
-                    "source-digest" => capture.lineage.source_digest = "0".repeat(64),
-                    "native-generation" => capture.native_generation += 1,
-                    "high-water" => capture.high_water += 1,
-                    "projection-revision" => capture.projection_revision += 1,
-                    "append-sequence" => capture.strict_append_sequence += 1,
-                    "binding-generation" => capture.binding_generation += 1,
-                    "install-generation" => capture.install_generation += 1,
-                    "issued-request" => capture.issued_request.push_str("-changed"),
-                    "schema" => capture.versions.schema += 1,
-                    "policy" => capture.versions.policy += 1,
-                    "projection" => capture.versions.projection += 1,
-                    "reader" => capture.versions.reader += 1,
-                    "limits" => capture.versions.limits += 1,
-                    "target-model" => capture.target.model.push_str("-changed"),
-                    "target-row" => capture.target.row.push_str("-changed"),
-                    "target-provider" => capture.target.provider.push_str("-changed"),
-                    "target-deployment" => capture.target.deployment.push_str("-changed"),
-                    "target-revision" => capture.target.deployment_revision.push_str("-changed"),
-                    "target-principal" => capture.target.principal.push_str("-changed"),
-                    "target-endpoint" => capture.target.endpoint.push_str("/changed"),
-                    "target-backend" => capture.target.backend = ApiBackend::Responses,
-                    "target-dialect" => {
-                        capture.target.dialect = NativeReplayDialect::Responses(
-                            xai_grok_sampling_types::ResponsesReplayDialect::Codex,
-                        )
-                    }
-                    "execution" => capture.execution = NativeHistoryExecution::Client,
-                    "authority" => {}
-                    _ => unreachable!(),
-                });
-                if label == "authority" {
-                    let native = request.native_history.as_ref().unwrap();
-                    request.native_history = Some(NativeHistoryRequest::new(
-                        NativeHistoryRequestContext::captured(
-                            NativeHistoryRequirement::Selected,
-                            native.context().capture().clone(),
-                            NativeHistoryWriteAuthority::SwitchStore {
-                                lineage: "k1-lineage".into(),
-                                binding_generation: 17,
-                            },
-                        ),
-                        native.plan().cloned(),
-                    ));
-                }
-                k1_case(&http, route, label, http.config.clone(), request, None).await;
-            }
-            if matches!(
-                route,
-                K1Route::Banked | K1Route::Actor | K1Route::CaptureActor
-            ) {
-                // Keep both budgets legal so only the proof can reject the swap.
-                let mut bounded = http.config.clone();
-                super::wire_tests::bind_route(
-                    &mut bounded,
-                    xai_grok_sampling_types::WireCapabilities {
-                        max_output_tokens: std::num::NonZeroU32::new(8192),
-                        ..client.wire.clone()
-                    },
-                );
-                let mut wrong = prepared.clone();
-                wrong.max_output_tokens = Some(4098);
-                let wrong_body = SamplingClient::new(bounded.clone())
-                    .unwrap()
-                    .encode_conversation_messages(&wrong)
-                    .unwrap();
-                let mut request = prepared.clone();
-                request.encoded = Some(wrong_body);
-                k1_case(
-                    &http,
-                    route,
-                    "wrong-banked-body-intact-wrapper",
-                    bounded,
-                    request,
-                    None,
-                )
-                .await;
-            }
-            let mut changed_endpoint = http.config.clone();
-            changed_endpoint.base_url.push_str("/changed");
-            k1_case(
-                &http,
-                route,
-                "effective-endpoint",
-                changed_endpoint,
-                prepared.clone(),
-                None,
-            )
-            .await;
-            if matches!(
-                route,
-                K1Route::Actor | K1Route::CaptureActor | K1Route::Collect
-            ) {
-                for backend in [ApiBackend::Responses, ApiBackend::ChatCompletions] {
-                    for proof_present in [true, false] {
-                        let mut request = prepared.clone();
-                        if !proof_present {
-                            request.native_history.as_mut().unwrap().invalidate_plan();
-                        }
-                        let mut config = http.config.clone();
-                        config.api_backend = backend.clone();
-                        k1_case(
-                            &http,
-                            route,
-                            &format!("effective-{backend:?}-plan-{proof_present}"),
-                            config,
-                            request,
-                            None,
-                        )
-                        .await;
-                    }
-                }
-            }
-        }
-        for route in [K1Route::Actor, K1Route::CaptureActor, K1Route::Collect] {
-            for backend in [ApiBackend::Responses, ApiBackend::ChatCompletions] {
-                for attachment in [false, true] {
-                    let mut ordinary = ConversationRequest::from_items(vec![Item::user(
-                        "Ordinary non-Messages control",
-                    )]);
-                    if attachment {
-                        ordinary.native_history = Some(client.inactive_native_history());
-                    }
-                    let mut config = http.config.clone();
-                    config.api_backend = backend.clone();
-                    let ordinary_client = SamplingClient::new(config.clone()).unwrap();
-                    let before = http.bodies.lock().unwrap().len();
-                    let (result, lifecycle) = tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
-                        k1_send(route, &ordinary_client, config, ordinary),
-                    )
-                    .await
-                    .expect("ordinary actor/collect completes");
-                    assert!(
-                        result.is_ok(),
-                        "ordinary {route:?}/{backend:?}/attachment={attachment}: {result:?}"
-                    );
-                    assert_eq!(http.bodies.lock().unwrap().len(), before + 1);
-                    assert_eq!(lifecycle.retries, 0);
-                    println!(
-                        "K1_ORDINARY_CASE {route:?} {backend:?} attachment={attachment} http_delta=1"
-                    );
-                }
-            }
-        }
-        http.server.abort();
-        assert!(http.server.await.unwrap_err().is_cancelled());
-    }
-
     use xai_grok_sampling_types as k0_types;
 
     fn k0_no_plan_requests() -> Vec<(&'static str, k0_types::ConversationRequest)> {
@@ -9898,57 +7621,6 @@ mod tests {
             body.push_str("data: [DONE]\n\n");
         }
         ("text/event-stream", body)
-    }
-
-    #[tokio::test]
-    async fn native_history_responses_final_body_guard() {
-        use xai_grok_sampling_types::request_validation::NativeHistoryRequest;
-        use xai_grok_sampling_types::ConversationItem as Item;
-        let http = K1Http::start().await;
-        let mut responses_config = http.config.clone();
-        responses_config.api_backend = ApiBackend::Responses;
-        let client = SamplingClient::new(responses_config).unwrap();
-        let messages = SamplingClient::new(http.config.clone()).unwrap();
-        let endpoint = format!("{}/messages", http.config.base_url);
-        let prompt = ConversationRequest::from_items(vec![Item::user("Responses guard keeps the body")]);
-        let mut anchor = None;
-        let _ = client
-            .conversation_responses(prompt.clone(), &mut anchor)
-            .await;
-        assert_eq!(
-            http.bodies.lock().unwrap().len(),
-            1,
-            "an Inactive Responses send still reaches transport"
-        );
-        assert!(
-            String::from_utf8_lossy(&http.bodies.lock().unwrap()[0]).contains("Responses guard keeps the body")
-        );
-        let prepared = k1_prepare(
-            &messages,
-            ConversationRequest::from_items(vec![Item::user("Find the account.")]),
-            &endpoint,
-            true,
-        );
-        let native = prepared.native_history.unwrap();
-        let mut missing = prompt.clone();
-        missing.native_history = Some(NativeHistoryRequest::new(native.context().clone(), None));
-        let refused = client
-            .conversation_responses(missing, &mut anchor)
-            .await;
-        assert!(refused.is_err(), "Selected Responses without a plan does not send");
-        assert_eq!(http.bodies.lock().unwrap().len(), 1);
-        let mut stale = prompt.clone();
-        stale.native_history = Some(NativeHistoryRequest::new(
-            native.context().clone(),
-            native.plan().cloned(),
-        ));
-        let refused = client.conversation_responses(stale, &mut anchor).await;
-        assert!(refused.is_err(), "a Responses body that is not the plan carrier does not send");
-        assert_eq!(
-            http.bodies.lock().unwrap().len(),
-            1,
-            "the stale carrier is refused before HTTP"
-        );
     }
 
     fn v3n5_responses_wrapper(request: &ConversationRequest) -> CreateResponseWrapper {
@@ -11514,38 +9186,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_hosted_search_requires_a_native_history_plan_before_http() {
-        let client = SamplingClient::new(SamplerConfig {
-            api_backend: ApiBackend::Messages,
-            ..minimal_config()
-        }).unwrap();
-        let pending: messages::MessagesRequest = serde_json::from_value(serde_json::json!({
-            "model":"test-model", "max_tokens":64,
-            "messages":[
-                {"role":"user","content":"lookup"},
-                {"role":"assistant","content":[{
-                    "type":"server_tool_use","id":"srvtoolu_pending",
-                    "name":"tool_search_tool_regex","input":{}
-                }]}
-            ]
-        })).unwrap();
-        let encoded = xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
-            &pending,
-        ).unwrap();
-        let built = client.http.post(client.endpoint("messages"))
-            .body(encoded.as_bytes().to_vec()).build().unwrap();
-        let error = client.validate_native_messages_http(
-            &mut client.inactive_native_history(), &built, &encoded,
-        ).unwrap_err();
-        assert!(matches!(
-            error,
-            SamplingError::RequestValidation(RequestValidationError::NativeHistory {
-                reason: NativePlanRefusal::MissingPlan
-            })
-        ));
-    }
-
-    #[test]
     fn final_response_lint_checks_the_route_budget_and_stream_mode() {
         let mut client = SamplingClient::new(minimal_config()).unwrap();
         client.wire.max_output_tokens = std::num::NonZeroU32::new(64);
@@ -12630,10 +10270,8 @@ mod tests {
     async fn mss_u5_http_known_citations_and_ping_complete() {
         use crate::events::SamplingEvent;
         use serde_json::json;
-        let (wire, expected) = mss_u5_http_frames();
-        let (attempt, output) = mss_http_capture(wire.clone()).await;
-        let attempt = attempt.expect("MSS_U5_HTTP_KNOWN_CAPTURE");
-        assert!(attempt.content == expected, "MSS_U5_HTTP_ORDERED_CAPTURE");
+        let (wire, _) = mss_u5_http_frames();
+        let output = mss_http_events(wire.clone()).await;
         let responses: Vec<_> = output
             .iter()
             .filter_map(|event| match event {
@@ -12662,47 +10300,6 @@ mod tests {
             "MSS_U5_HTTP_USAGE_ONCE"
         );
         assert_eq!(responses[0].stop_sequence.as_deref(), Some("done"));
-        let original = json!({"model":"mss-fixture","messages":[{"role":"user","content":"read"}],
-            "max_tokens":4096,"stream":true,"tools":[
-                {"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"},
-                {"name":"read","input_schema":{"type":"object"},"defer_loading":true}]});
-        let request = serde_json::from_value(original.clone()).unwrap();
-        let encoded =
-            xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
-                &request,
-            )
-            .unwrap();
-        let body = crate::messages_continuation::ContinuationBody::new(encoded)
-            .append(&attempt.content)
-            .unwrap();
-        let actual: serde_json::Value = serde_json::from_slice(body.encoded().as_bytes()).unwrap();
-        let mut expected_body = original.clone();
-        expected_body["messages"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"role":"assistant","content":expected}));
-        assert!(
-            actual == expected_body,
-            "MSS_U5_HTTP_CONCRETE_APPEND_EQUALITY"
-        );
-        let (evidence, _, _) = mss_u4_http_observation(wire.clone()).await;
-        let metadata = &evidence["messages_metadata"]["Observed"];
-        assert_eq!(
-            metadata["observations"].as_array().unwrap().len(),
-            2,
-            "MSS_U5_PING_ADDS_NO_METADATA_OBSERVATION"
-        );
-        assert_eq!(metadata["coverage"], "Complete");
-        assert_eq!(
-            metadata["finalized"]["usage"]["Value"]["server_tool_use"],
-            json!({"web_search_requests":1,"web_fetch_requests":2}),
-            "MSS_U5_HTTP_CUMULATIVE_FIELDS"
-        );
-        assert_eq!(metadata["finalized"]["usage"]["Value"]["output_tokens"], 7);
-        assert_eq!(
-            metadata["finalized"]["stop_sequence"],
-            json!({"Value":"done"})
-        );
         for (case, position, unknown) in [
             ("top", 2, json!({"type":"future_event","value":"liveness"})),
             (
@@ -12729,11 +10326,7 @@ mod tests {
         ] {
             let mut malformed = wire.clone();
             malformed.insert(position, unknown);
-            let (capture, events) = mss_http_capture(malformed).await;
-            assert!(
-                capture.is_err(),
-                "MSS_U5_HTTP_UNKNOWN_NO_FAITHFUL_SUFFIX case={case}"
-            );
+            let events = mss_http_events(malformed).await;
             let failures: Vec<_> = events
                 .iter()
                 .filter_map(|event| match event {
@@ -12779,11 +10372,9 @@ mod tests {
         }
         let outcomes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::registry().with(PingTiming(outcomes.clone()));
-        let (capture, events) =
-            mss_http_capture(vec![json!({"type":"ping"}), json!({"type":"ping"})])
-                .with_subscriber(subscriber)
-                .await;
-        assert!(capture.is_err(), "MSS_U5_HTTP_PING_ONLY_NO_FAITHFUL_SUFFIX");
+        let events = mss_http_events(vec![json!({"type":"ping"}), json!({"type":"ping"})])
+            .with_subscriber(subscriber)
+            .await;
         assert!(
             !events
                 .iter()
@@ -12797,7 +10388,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mss_u2_http_citations_reach_capture() {
+    async fn mss_u2_http_citations_preserve_text() {
         use crate::events::SamplingEvent;
         use serde_json::json;
         let citations = [
@@ -12846,26 +10437,8 @@ mod tests {
                 json!({"type":"content_block_stop","index":21}),
                 json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
                 json!({"type":"message_stop"})]);
-            let mut expected_first = first
-                .get("citations")
-                .and_then(serde_json::Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            expected_first.extend([
-                citations[0].clone(),
-                citations[1].clone(),
-                citations[4].clone(),
-            ]);
-            first["citations"] = json!(expected_first);
-            let expected_second =
-                json!({"type":"text","text":"second","citations":[citations[3],citations[2]]});
-            let expected = vec![first, expected_second, server, result];
-            let (attempt, output) = mss_http_capture(wire).await;
-            let attempt = attempt.expect("MSS_U2_HTTP_CITATIONS_CAPTURE");
-            assert_eq!(attempt.content, expected, "MSS_U2_HTTP_CITATIONS_EXACT");
-            let typed: Vec<xai_grok_sampling_types::messages::ContentBlock> =
-                serde_json::from_value(json!(attempt.content)).unwrap();
-            assert_eq!(serde_json::to_value(typed).unwrap(), json!(expected));
+            let output = mss_http_events(wire).await;
+            assert!(output.iter().any(|event| matches!(event, SamplingEvent::Completed {response, ..} if response.assistant_text().contains("first α") && response.assistant_text().contains("second"))));
             assert!(
                 !output
                     .iter()
@@ -12874,101 +10447,8 @@ mod tests {
         }
     }
 
-    async fn mss_u3_http_evidence(
-        wire: Vec<serde_json::Value>,
-    ) -> (serde_json::Value, Vec<crate::events::SamplingEvent>) {
-        use futures_util::{StreamExt, stream};
-        use std::time::Duration;
-        use xai_grok_sampling_types::conversation::native_search_history::*;
-        let data = wire
-            .iter()
-            .map(|event| format!("data: {event}\n\n"))
-            .collect::<String>();
-        let chunks: Vec<Bytes> = data
-            .as_bytes()
-            .chunks(5)
-            .map(Bytes::copy_from_slice)
-            .collect();
-        let app = Router::new().route(
-            "/v1/messages",
-            post(move || {
-                let chunks = chunks.clone();
-                async move {
-                    axum::response::Response::builder()
-                        .header("content-type", "text/event-stream")
-                        .body(axum::body::Body::from_stream(stream::iter(
-                            chunks.into_iter().map(Ok::<_, std::convert::Infallible>),
-                        )))
-                        .unwrap()
-                }
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = SamplingClient::new(SamplerConfig {
-            base_url: format!("http://{address}/v1"),
-            api_backend: ApiBackend::Messages,
-            model: "mss-fixture".to_owned(),
-            max_retries: Some(0),
-            max_completion_tokens: Some(4096),
-            ..minimal_config()
-        })
-        .unwrap();
-        let request = MessagesRequestWrapper::new(
-            serde_json::from_value(serde_json::json!({
-            "model":"mss-fixture","messages":[{"role":"user","content":"read"}],
-            "max_tokens":4096,"stream":true}))
-            .unwrap(),
-        );
-        let (frames, _) = client
-            .create_message_stream_with_carrier(
-                request,
-                None,
-                None,
-                client.inactive_native_history(),
-            )
-            .await
-            .unwrap();
-        let lease = NativeCaptureLease::issue(
-            "mss-u3-http-lineage".into(),
-            "mss-u3-http".into(),
-            1,
-            1,
-            NATIVE_SOURCE_BYTES,
-        );
-        let mut capture = crate::messages_continuation::AttemptCapture::passive(lease);
-        let output = tokio::time::timeout(
-            Duration::from_secs(30),
-            crate::stream::messages::stream_messages_tracked(
-                frames,
-                None,
-                crate::types::RequestId::from("mss-u3-http"),
-                Duration::from_secs(10),
-                Some(&mut capture),
-            )
-            .collect::<Vec<_>>(),
-        )
-        .await
-        .unwrap();
-        server.abort();
-        let _ = server.await;
-        let status = if output
-            .iter()
-            .any(|event| matches!(event, crate::events::SamplingEvent::Completed { .. }))
-        {
-            NativeResponseStatus::Accepted
-        } else {
-            NativeResponseStatus::PartialTerminal(NativeUnavailable::Failed)
-        };
-        let evidence = capture
-            .seal_native(1, status, true, 1, None)
-            .expect("MSS_U3_HTTP_REAL_SEAL");
-        (serde_json::to_value(evidence).unwrap(), output)
-    }
-
     #[tokio::test]
-    async fn mss_u3_http_usage_reaches_capture() {
+    async fn mss_u3_http_partial_usage_cannot_complete() {
         use crate::events::SamplingEvent;
         use serde_json::json;
         let server = json!({"type":"server_tool_use","id":"srvtoolu_u3_http","name":"tool_search_tool_bm25","input":{}});
@@ -12987,16 +10467,7 @@ mod tests {
             json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
             json!({"type":"message_stop"}),
         ];
-        let (evidence, output) = mss_u3_http_evidence(wire.clone()).await;
-        let metadata = &evidence["messages_metadata"]["Observed"];
-        assert!(metadata.is_object(), "MSS_U3_HTTP_FINAL_HANDOFF");
-        assert_eq!(
-            metadata["finalized"]["usage"],
-            json!({"Value":{"input_tokens":3,"output_tokens":7,
-            "server_tool_use":{"web_search_requests":3,"web_fetch_requests":4}}})
-        );
-        assert_eq!(metadata["observations"].as_array().unwrap().len(), 4);
-        assert_eq!(metadata["coverage"], "Complete");
+        let output = mss_http_events(wire.clone()).await;
         assert_eq!(
             output
                 .iter()
@@ -13007,13 +10478,7 @@ mod tests {
         let mut partial = wire[..wire.len() - 2].to_vec();
         partial.push(json!({"type":"message_delta","delta":{},
             "usage":{"server_tool_use":{"web_search_requests":999}}}));
-        let (evidence, output) = mss_u3_http_evidence(partial).await;
-        let metadata = &evidence["messages_metadata"]["Observed"];
-        assert_eq!(metadata["observations"].as_array().unwrap().len(), 3);
-        assert_eq!(metadata["finalized"]["usage"]["Value"]["output_tokens"], 4);
-        assert_eq!(metadata["finalized"]["terminal_observation"], json!(null));
-        assert_eq!(metadata["coverage"], json!({"Partial":{"reason":"Failed"}}));
-        assert_eq!(evidence["status"], json!({"PartialTerminal":"Failed"}));
+        let output = mss_http_events(partial).await;
         assert!(
             !output
                 .iter()
@@ -13021,116 +10486,8 @@ mod tests {
         );
     }
 
-    async fn mss_u4_http_observation(
-        wire: Vec<serde_json::Value>,
-    ) -> (
-        serde_json::Value,
-        Vec<crate::events::SamplingEvent>,
-        Vec<serde_json::Value>,
-    ) {
-        use futures_util::{StreamExt, stream};
-        use std::time::Duration;
-        use xai_grok_sampling_types::conversation::native_search_history::*;
-        let data = wire
-            .iter()
-            .map(|event| format!("data: {event}\n\n"))
-            .collect::<String>();
-        let chunks: Vec<Bytes> = data
-            .as_bytes()
-            .chunks(3)
-            .map(Bytes::copy_from_slice)
-            .collect();
-        let app = Router::new().route(
-            "/v1/messages",
-            post(move || {
-                let chunks = chunks.clone();
-                async move {
-                    axum::response::Response::builder()
-                        .header("content-type", "text/event-stream")
-                        .body(axum::body::Body::from_stream(stream::iter(
-                            chunks.into_iter().map(Ok::<_, std::convert::Infallible>),
-                        )))
-                        .unwrap()
-                }
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = SamplingClient::new(SamplerConfig {
-            base_url: format!("http://{address}/v1"),
-            api_backend: ApiBackend::Messages,
-            model: "mss-fixture".into(),
-            max_retries: Some(0),
-            max_completion_tokens: Some(4096),
-            ..minimal_config()
-        })
-        .unwrap();
-        let request = MessagesRequestWrapper::new(
-            serde_json::from_value(serde_json::json!({
-            "model":"mss-fixture","messages":[{"role":"user","content":"read"}],
-            "max_tokens":4096,"stream":true}))
-            .unwrap(),
-        );
-        let (frames, _) = client
-            .create_message_stream_with_carrier(
-                request,
-                None,
-                None,
-                client.inactive_native_history(),
-            )
-            .await
-            .unwrap();
-        let typed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let observed = typed.clone();
-        let frames = frames
-            .inspect(move |frame| {
-                if let Ok(frame) = frame {
-                    observed
-                        .lock()
-                        .unwrap()
-                        .push(serde_json::to_value(&frame.event).unwrap());
-                }
-            })
-            .boxed();
-        let mut capture =
-            crate::messages_continuation::AttemptCapture::passive(NativeCaptureLease::issue(
-                "mss-u4-http-lineage".into(),
-                "mss-u4-http".into(),
-                1,
-                1,
-                NATIVE_SOURCE_BYTES,
-            ));
-        let output = tokio::time::timeout(
-            Duration::from_secs(30),
-            crate::stream::messages::stream_messages_tracked(
-                frames,
-                None,
-                crate::types::RequestId::from("mss-u4-http"),
-                Duration::from_secs(10),
-                Some(&mut capture),
-            )
-            .collect::<Vec<_>>(),
-        )
-        .await
-        .unwrap();
-        server.abort();
-        let _ = server.await;
-        let status = if output
-            .iter()
-            .any(|event| matches!(event, crate::events::SamplingEvent::Completed { .. }))
-        {
-            NativeResponseStatus::Accepted
-        } else {
-            NativeResponseStatus::PartialTerminal(NativeUnavailable::Failed)
-        };
-        let evidence = capture.seal_native(1, status, true, 1, None).unwrap();
-        let typed = typed.lock().unwrap().clone();
-        (serde_json::to_value(evidence).unwrap(), output, typed)
-    }
-
     #[tokio::test]
-    async fn mss_u4_http_terminal_metadata_reaches_capture() {
+    async fn mss_u4_http_terminal_metadata() {
         use crate::events::SamplingEvent;
         use serde_json::json;
         let details = json!({"type":null,"category":"terminal","explanation":"ordinary-terminal",
@@ -13151,24 +10508,7 @@ mod tests {
                 "stop_details":details},"usage":{"output_tokens":7}}),
             json!({"type":"message_stop"}),
         ];
-        let (evidence, output, typed) = mss_u4_http_observation(wire.clone()).await;
-        assert_eq!(
-            typed[6]["delta"], wire[6]["delta"],
-            "MSS_U4_FRAGMENTED_HTTP_TYPED_TERMINAL"
-        );
-        let metadata = &evidence["messages_metadata"]["Observed"];
-        assert_eq!(
-            metadata["finalized"]["stop_details"],
-            json!({"Value":details}),
-            "MSS_U4_HTTP_FINAL_STOP_HANDOFF"
-        );
-        assert_eq!(
-            metadata["finalized"]["stop_reason"],
-            json!({"Value":"end_turn"})
-        );
-        assert_eq!(metadata["finalized"]["stop_sequence"], "Null");
-        assert_eq!(metadata["observations"].as_array().unwrap().len(), 3);
-        assert_eq!(metadata["coverage"], "Complete");
+        let output = mss_http_events(wire).await;
         let responses: Vec<_> = output
             .iter()
             .filter_map(|event| match event {
@@ -13197,15 +10537,7 @@ mod tests {
         );
     }
 
-    async fn mss_http_capture(
-        wire: Vec<serde_json::Value>,
-    ) -> (
-        std::result::Result<
-            crate::messages_continuation::CompletedAttempt,
-            crate::messages_continuation::CaptureError,
-        >,
-        Vec<crate::events::SamplingEvent>,
-    ) {
+    async fn mss_http_events(wire: Vec<serde_json::Value>) -> Vec<crate::events::SamplingEvent> {
         use futures_util::{StreamExt, stream};
         use std::time::Duration;
         let bytes = wire
@@ -13250,23 +10582,16 @@ mod tests {
             .unwrap(),
         );
         let (frames, _) = client
-            .create_message_stream_with_carrier(
-                request,
-                None,
-                None,
-                client.inactive_native_history(),
-            )
+            .create_message_stream_with_carrier(request, None, None)
             .await
             .unwrap();
-        let mut capture = crate::messages_continuation::AttemptCapture::default();
         let output = tokio::time::timeout(
             Duration::from_secs(30),
-            crate::stream::messages::stream_messages_tracked(
+            crate::stream::stream_messages(
                 frames,
                 None,
                 crate::types::RequestId::from("mss-http"),
                 Duration::from_secs(10),
-                Some(&mut capture),
             )
             .collect::<Vec<_>>(),
         )
@@ -13274,18 +10599,11 @@ mod tests {
         .unwrap();
         server.abort();
         let _ = server.await;
-        (
-            capture.completed.ok_or(
-                capture
-                    .failure
-                    .unwrap_or(crate::messages_continuation::CaptureError::IncompleteStream),
-            ),
-            output,
-        )
+        output
     }
 
     #[tokio::test]
-    async fn mss_u1_http_caller_reaches_capture() {
+    async fn mss_u1_http_caller_preserved_for_display() {
         use crate::events::SamplingEvent;
         use serde_json::json;
         for with_client in [false, true] {
@@ -13325,9 +10643,7 @@ mod tests {
                     "usage":{"output_tokens":7}}),
                 json!({"type":"message_stop"}),
             ]);
-            let (attempt, output) = mss_http_capture(wire).await;
-            let attempt = attempt.expect("MSS_U1_FRAGMENTED_HTTP_CALLER_CAPTURE");
-            assert_eq!(attempt.content, expected, "MSS_U1_HTTP_EXACT_CALLER");
+            let output = mss_http_events(wire).await;
             let displayed: Vec<_> = output
                 .iter()
                 .filter_map(|event| match event {

@@ -153,45 +153,50 @@ fn legacy_state_dir_in(
     cwd: &AbsPathBuf,
     dir: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    let legacy = xai_grok_config::sessions_cwd_dir_in(grok_home, cwd.as_str());
-    (legacy != dir).then_some(legacy)
+    (xai_grok_config::sessions_cwd_dir_in(grok_home, cwd.as_str()) != dir)
+        .then(|| xai_grok_config::legacy_sessions_cwd_dir_in(grok_home, cwd.as_str()))
 }
 
-/// Both store locations for `cwd`, resolved once on the blocking pool (discovery walks the filesystem; persist `ensure` creates and chmods).
-/// Falls back to exact-cwd keying if the blocking task dies.
+/// Current project scope, followed by read-only legacy project and exact-cwd scopes.
 struct StoreDirs {
     dir: std::path::PathBuf,
+    legacy_root: Option<std::path::PathBuf>,
     legacy_dir: Option<std::path::PathBuf>,
 }
 
-async fn resolve_store_dirs(cwd: &AbsPathBuf, ensure: bool) -> StoreDirs {
-    resolve_store_dirs_in(xai_grok_config::grok_home(), cwd, ensure).await
+async fn resolve_store_dirs(cwd: &AbsPathBuf) -> StoreDirs {
+    resolve_store_dirs_in(xai_grok_config::grok_home(), cwd).await
+}
+
+/// A write must use the validated current root. Never retry a refused
+/// directory through a plain path or an older store.
+async fn ensure_state_dir(cwd: &AbsPathBuf) -> Option<std::path::PathBuf> {
+    let cwd = cwd.clone();
+    tokio::task::spawn_blocking(move || {
+        let root = permission_scope_root(&cwd);
+        xai_grok_config::ensure_sessions_cwd_dir(&root.to_string_lossy())
+    })
+    .await
+    .map_err(std::io::Error::other)
+    .and_then(|result| result)
+    .inspect_err(|error| tracing::warn!(?error, "failed ensuring permission state directory"))
+    .ok()
 }
 
 /// [`resolve_store_dirs`] under an explicit grok home, for a holder that resolved the home once
 /// and injects it (the per-folder sandbox).
-async fn resolve_store_dirs_in(
-    grok_home: std::path::PathBuf,
-    cwd: &AbsPathBuf,
-    ensure: bool,
-) -> StoreDirs {
+async fn resolve_store_dirs_in(grok_home: std::path::PathBuf, cwd: &AbsPathBuf) -> StoreDirs {
     let cwd = cwd.clone();
     let fallback_dir = xai_grok_config::sessions_cwd_dir_in(&grok_home, cwd.as_str());
     tokio::task::spawn_blocking(move || {
         // Resolve the scope root ONCE: discovery walks the filesystem
         // The store dir, its ensure fallback, and the legacy compare all derive from this single resolution
         let root = permission_scope_root(&cwd).to_string_lossy().into_owned();
-        let dir = if ensure {
-            // Canonical creator: tighten the sessions root this write may create
-            // Falls back to the computed path (persist_state_to_dir re-creates it owner-only) so a failed ensure still gets a write
-            xai_grok_config::ensure_sessions_cwd_dir_in(&grok_home, &root).unwrap_or_else(|e| {
-                tracing::warn!(?e, "failed ensuring sessions cwd dir for permission state");
-                xai_grok_config::sessions_cwd_dir_in(&grok_home, &root)
-            })
-        } else {
-            xai_grok_config::sessions_cwd_dir_in(&grok_home, &root)
-        };
+        let dir = xai_grok_config::sessions_cwd_dir_in(&grok_home, &root);
         StoreDirs {
+            legacy_root: Some(xai_grok_config::legacy_sessions_cwd_dir_in(
+                &grok_home, &root,
+            )),
             legacy_dir: legacy_state_dir_in(&grok_home, &cwd, &dir),
             dir,
         }
@@ -199,6 +204,7 @@ async fn resolve_store_dirs_in(
     .await
     .unwrap_or(StoreDirs {
         dir: fallback_dir,
+        legacy_root: None,
         legacy_dir: None,
     })
 }
@@ -249,7 +255,7 @@ where
 
 async fn try_load_state(path: &std::path::Path) -> Option<PermissionState> {
     try_load_state_with_writer(path, |path, contents| {
-        xai_grok_config::fs_atomic::write_atomically(path, contents, None)
+        xai_grok_config::session_io::publish(path, contents.as_bytes(), true)
     })
     .await
 }
@@ -321,8 +327,9 @@ async fn load_state_from_dir(
 async fn state_dir_has_store(dir: &std::path::Path, client_identifier: Option<&str>) -> bool {
     // Fail closed: an IO error must count as "store present"
     // Resolving it to absent would reopen the legacy fallback and could re-seed grants a reset cleared
-    let present =
-        |p: std::path::PathBuf| async move { !matches!(tokio::fs::try_exists(p).await, Ok(false)) };
+    let present = |p: std::path::PathBuf| async move {
+        !matches!(tokio::fs::symlink_metadata(p).await, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    };
     if let Some(id) = client_identifier
         && present(state_file_path(dir, Some(id))).await
     {
@@ -330,34 +337,53 @@ async fn state_dir_has_store(dir: &std::path::Path, client_identifier: Option<&s
     }
     present(state_file_path(dir, None)).await
 }
-
-/// Load with legacy fallback, a fallback seed, never a merge: the exact-cwd legacy store is consulted only while no scope-root store exists.
-/// Any root write (a new grant or a reset) supersedes every legacy file, so a reset cannot be undone by a stale legacy file in another subdirectory.
+/// A reset in the current store supersedes all earlier grants. Read at most one
+/// historical store, preferring the old repository scope over the old exact cwd.
 async fn load_state_with_fallback(
     dir: &std::path::Path,
+    legacy_root: Option<&std::path::Path>,
     legacy_dir: Option<&std::path::Path>,
     client_identifier: Option<&str>,
 ) -> PermissionState {
-    if let Some(legacy_dir) = legacy_dir
-        && !state_dir_has_store(dir, client_identifier).await
-    {
-        return load_state_from_dir(legacy_dir, client_identifier).await;
+    if state_dir_has_store(dir, client_identifier).await {
+        return load_state_from_dir(dir, client_identifier).await;
     }
-    load_state_from_dir(dir, client_identifier).await
+    for source in [legacy_root, legacy_dir].into_iter().flatten() {
+        if !state_dir_has_store(source, client_identifier).await {
+            continue;
+        }
+        for client in client_identifier.map(Some).into_iter().chain([None]) {
+            let path = state_file_path(source, client);
+            // Invalidate obsolete grants in memory. Do not write a schema
+            // upgrade, a lock or a marker into the old store.
+            if let Some(state) = try_load_state_with_writer(&path, |_, _| Ok(())).await {
+                return state;
+            }
+        }
+        break;
+    }
+    PermissionState::default()
 }
 
 pub(crate) async fn load_state_from_disk(
     cwd: &AbsPathBuf,
     client_identifier: Option<&str>,
 ) -> PermissionState {
-    let dirs = resolve_store_dirs(cwd, false).await;
-    load_state_with_fallback(&dirs.dir, dirs.legacy_dir.as_deref(), client_identifier).await
+    let dirs = resolve_store_dirs(cwd).await;
+    load_state_with_fallback(
+        &dirs.dir,
+        dirs.legacy_root.as_deref(),
+        dirs.legacy_dir.as_deref(),
+        client_identifier,
+    )
+    .await
 }
 
 /// Lets the permission actor pick up a concurrent session's grants.
 /// It avoids re-walking the repo root or re-parsing an unchanged store on every request.
 pub(crate) struct CachedStateStore {
     dir: std::path::PathBuf,
+    legacy_root: Option<std::path::PathBuf>,
     legacy_dir: Option<std::path::PathBuf>,
     client_identifier: Option<String>,
     access: StateFileAccess,
@@ -372,7 +398,7 @@ impl CachedStateStore {
         cwd: &AbsPathBuf,
         client_identifier: Option<&str>,
     ) -> (Self, PermissionState) {
-        let dirs = resolve_store_dirs(cwd, false).await;
+        let dirs = resolve_store_dirs(cwd).await;
         Self::open(dirs, client_identifier, StateFileAccess::Plain).await
     }
 
@@ -387,7 +413,7 @@ impl CachedStateStore {
             StateFileAccess::Plain => xai_grok_config::grok_home(),
             StateFileAccess::DaemonOwned { grok_home } => grok_home.clone(),
         };
-        let dirs = resolve_store_dirs_in(grok_home, cwd, false).await;
+        let dirs = resolve_store_dirs_in(grok_home, cwd).await;
         Self::open(dirs, client_identifier, access).await
     }
 
@@ -398,6 +424,7 @@ impl CachedStateStore {
     ) -> (Self, PermissionState) {
         let mut store = CachedStateStore {
             dir: dirs.dir,
+            legacy_root: dirs.legacy_root,
             legacy_dir: dirs.legacy_dir,
             client_identifier: client_identifier.map(str::to_owned),
             access,
@@ -427,6 +454,7 @@ impl CachedStateStore {
             StateFileAccess::Plain => {
                 load_state_with_fallback(
                     &self.dir,
+                    self.legacy_root.as_deref(),
                     self.legacy_dir.as_deref(),
                     self.client_identifier.as_deref(),
                 )
@@ -506,8 +534,8 @@ async fn persist_state_to_dir(
     // Owner-only dir creation runs inside the writer's spawn_blocking
     // GROK_HOME may sit on a slow filesystem, so no blocking fs work on the async worker
     let result = persist_state_to_path_with_writer(&path, state, move |path, contents| {
-        xai_grok_config::create_dir_all_owner_only(&dir)?;
-        xai_grok_config::fs_atomic::write_atomically(path, contents, None)
+        xai_grok_config::session_io::ensure_dir(&dir)?;
+        xai_grok_config::session_io::publish(path, contents.as_bytes(), true)
     })
     .await;
     if let Err(e) = result {
@@ -535,8 +563,9 @@ pub(crate) async fn persist_state(
     state: &PermissionState,
     client_identifier: Option<&str>,
 ) {
-    let dirs = resolve_store_dirs(cwd, true).await;
-    persist_state_merging_to_dir(&dirs.dir, state, client_identifier).await
+    if let Some(dir) = ensure_state_dir(cwd).await {
+        persist_state_merging_to_dir(&dir, state, client_identifier).await
+    }
 }
 
 /// Replace the on-disk state without merging: this is the reset path, where the whole point is discarding grants.
@@ -547,39 +576,50 @@ pub(crate) async fn replace_state_on_disk(
     state: &PermissionState,
     client_identifier: Option<&str>,
 ) {
-    let dirs = resolve_store_dirs(cwd, true).await;
-    persist_state_to_dir(&dirs.dir, state, client_identifier).await;
+    if let Some(dir) = ensure_state_dir(cwd).await {
+        persist_state_to_dir(&dir, state, client_identifier).await;
+    }
 }
 
 pub async fn cleanup_stale_permission_state(max_age: std::time::Duration) {
-    let sessions_dir = grok_home().join("sessions");
-    let Ok(mut entries) = tokio::fs::read_dir(&sessions_dir).await else {
+    let root = grok_home().join("sessions-v2");
+    let _ =
+        tokio::task::spawn_blocking(move || cleanup_stale_permission_files(&root, max_age)).await;
+}
+
+fn cleanup_stale_permission_files(root: &std::path::Path, max_age: std::time::Duration) {
+    use xai_grok_config::session_io;
+    let Ok(directories) = session_io::list(root) else {
         return;
     };
-    while let Ok(Some(session_entry)) = entries.next_entry().await {
-        let Ok(ft) = session_entry.file_type().await else {
+    // Removing a v2 reset while a legacy tree survives could restore grants from
+    // the old project store or from an exact-cwd fallback below this project.
+    let legacy = root.parent().is_some_and(|home| {
+        !matches!(home.join("sessions").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    });
+    for dir in directories {
+        let Ok(files) = session_io::list(&dir) else {
             continue;
         };
-        if !ft.is_dir() {
-            continue;
-        }
-        let session_dir = session_entry.path();
-        let Ok(mut files) = tokio::fs::read_dir(&session_dir).await else {
-            continue;
-        };
-        while let Ok(Some(file_entry)) = files.next_entry().await {
-            let path = file_entry.path();
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !file_name.starts_with("permission") || !file_name.ends_with(".toml") {
+        for path in files {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name != "permission.toml"
+                && !(name.starts_with("permission_") && name.ends_with(".toml"))
+            {
                 continue;
             }
-            if let Ok(metadata) = tokio::fs::metadata(&path).await
-                && let Ok(modified) = metadata.modified()
+            if let Ok(file) = session_io::open(&path)
+                && let Ok(modified) = file.metadata().and_then(|meta| meta.modified())
                 && let Ok(age) = modified.elapsed()
                 && age > max_age
             {
-                tracing::debug!(path = %path.display(), "removing stale permission state");
-                let _ = tokio::fs::remove_file(&path).await;
+                if legacy {
+                    if let Ok(empty) = toml::to_string(&PermissionState::default()) {
+                        let _ = session_io::publish(&path, empty.as_bytes(), true);
+                    }
+                } else {
+                    let _ = session_io::remove(&path);
+                }
             }
         }
     }
@@ -920,7 +960,7 @@ allowed_mcp_servers = ["a"]
     async fn persist_state_to_dir_creates_owner_only_dir() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("sessions").join("%2Fsome%2Fcwd");
+        let dir = tmp.path().join("sessions-v2").join("%2Fsome%2Fcwd");
 
         persist_state_to_dir(&dir, &PermissionState::default(), None).await;
 
@@ -1128,7 +1168,7 @@ allowed_mcp_servers = ["a"]
     async fn daemon_owned_store_reads_and_writes_only_through_unbent_components() {
         let tmp = tempfile::tempdir().unwrap();
         let grok_home = tmp.path().join("grok-home");
-        let dir = grok_home.join("sessions").join("enc-cwd");
+        let dir = grok_home.join("sessions-v2").join("enc-cwd");
         let elsewhere = tmp.path().join("elsewhere");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&elsewhere).unwrap();
@@ -1146,6 +1186,7 @@ allowed_mcp_servers = ["a"]
         };
         let dirs = || StoreDirs {
             dir: dir.clone(),
+            legacy_root: None,
             legacy_dir: Some(elsewhere.clone()),
         };
         let cwd = AbsPathBuf::new(dir.clone()).unwrap();
@@ -1339,12 +1380,13 @@ allowed_mcp_servers = ["a"]
         persist_state_to_dir(legacy.path(), &old, None).await;
 
         // No root store yet: the legacy store seeds the load.
-        let seeded = load_state_with_fallback(root.path(), Some(legacy.path()), None).await;
+        let seeded = load_state_with_fallback(root.path(), None, Some(legacy.path()), None).await;
         assert!(seeded.allowed_bash_commands.contains("cargo test"));
 
         // A root write (here: a reset) permanently ends the fallback.
         persist_state_to_dir(root.path(), &PermissionState::default(), None).await;
-        let after_reset = load_state_with_fallback(root.path(), Some(legacy.path()), None).await;
+        let after_reset =
+            load_state_with_fallback(root.path(), None, Some(legacy.path()), None).await;
         assert!(
             after_reset.allowed_bash_commands.is_empty(),
             "legacy grants must not revive once the root store exists"
@@ -1490,7 +1532,7 @@ allowed_mcp_servers = ["a"]
         persist_state_to_dir(legacy.path(), &old, None).await;
 
         // First load in the repo-root world: seeded from legacy.
-        let seeded = load_state_with_fallback(root.path(), Some(legacy.path()), None).await;
+        let seeded = load_state_with_fallback(root.path(), None, Some(legacy.path()), None).await;
         assert!(seeded.allowed_bash_commands.contains("cargo test"));
 
         // The session's next persist (a new grant) lands the seeded state in the root store
@@ -1498,7 +1540,7 @@ allowed_mcp_servers = ["a"]
         session.allowed_bash_commands.insert("npm test".to_string());
         persist_state_merging_to_dir(root.path(), &session, None).await;
 
-        let migrated = load_state_with_fallback(root.path(), Some(legacy.path()), None).await;
+        let migrated = load_state_with_fallback(root.path(), None, Some(legacy.path()), None).await;
         assert!(migrated.allowed_bash_commands.contains("cargo test"));
         assert!(migrated.allowed_bash_commands.contains("npm test"));
 
@@ -1507,7 +1549,7 @@ allowed_mcp_servers = ["a"]
         let mut stale = PermissionState::default();
         stale.allowed_bash_commands.insert("stale".to_string());
         persist_state_to_dir(legacy.path(), &stale, None).await;
-        let after = load_state_with_fallback(root.path(), Some(legacy.path()), None).await;
+        let after = load_state_with_fallback(root.path(), None, Some(legacy.path()), None).await;
         assert!(!after.allowed_bash_commands.contains("stale"));
     }
 
@@ -1531,5 +1573,36 @@ allowed_mcp_servers = ["a"]
                 .is_none()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cutover_loads_legacy_grants_read_only_and_reset_takes_precedence() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let cwd = AbsPathBuf::new(cwd.path().to_owned()).unwrap();
+        let dirs = resolve_store_dirs_in(home.path().to_owned(), &cwd).await;
+        let legacy = dirs.legacy_root.clone().unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        let path = state_file_path(&legacy, None);
+        let text = "allow_bash_execute = true\nallowed_mcp_servers = [\"old\"]\n";
+        std::fs::write(&path, text).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let current = dirs.dir.clone();
+        let (_, loaded) = CachedStateStore::open(dirs, None, StateFileAccess::Plain).await;
+        assert!(loaded.allow_bash_execute);
+        assert!(loaded.allowed_mcp_servers.is_empty());
+        assert!(!current.exists());
+        persist_state_to_dir(&current, &PermissionState::default(), None).await;
+        let dirs = resolve_store_dirs_in(home.path().to_owned(), &cwd).await;
+        let (_, loaded) = CachedStateStore::open(dirs, None, StateFileAccess::Plain).await;
+        assert!(!loaded.allow_bash_execute);
+        cleanup_stale_permission_files(&home.path().join("sessions-v2"), std::time::Duration::ZERO);
+        let dirs = resolve_store_dirs_in(home.path().to_owned(), &cwd).await;
+        let (_, loaded) = CachedStateStore::open(dirs, None, StateFileAccess::Plain).await;
+        assert!(!loaded.allow_bash_execute);
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+        assert_eq!(std::fs::read_dir(legacy).unwrap().count(), 1);
     }
 }

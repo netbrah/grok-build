@@ -11,7 +11,7 @@ pub(crate) fn grok_home() -> PathBuf {
 ///
 /// Strict writes it via the sessions directory grant (not a file grant on the grok home parent, which would follow a planted symlink).
 pub(crate) fn sandbox_events_log_path() -> PathBuf {
-    grok_home().join("sessions").join("sandbox-events.jsonl")
+    grok_home().join("sessions-v2").join("sandbox-events.jsonl")
 }
 
 /// Device files that need write access for normal tool operation. These are individual files (use `allow_file`, not
@@ -70,9 +70,9 @@ pub(crate) fn essential_writable_paths(workspace: &Path) -> Vec<PathBuf> {
 }
 
 /// Writable directory paths for the strict profile (workspace, sessions, and temp). Strict may read `grok_home()` but
-/// must not write the parent. Events JSONL lives under `sessions/`.
+/// must not write the parent. Events JSONL lives under `sessions-v2/`.
 pub(crate) fn essential_writable_paths_strict(workspace: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![workspace.to_path_buf(), grok_home().join("sessions")];
+    let mut paths = vec![workspace.to_path_buf(), grok_home().join("sessions-v2")];
     paths.extend(temp_writable_paths());
     paths
 }

@@ -68,6 +68,51 @@ pub(crate) async fn upload_tool_definitions(
         }
     }
 }
+impl crate::session::SessionTranscriptReader {
+    /// Export only logical columns and checkpoint bodies referenced by the
+    /// selected updates. CAS values are already expanded in these columns.
+    pub fn trace_files(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        let mut checkpoints = std::collections::HashSet::new();
+        let updates = self.bytes("updates.jsonl").unwrap_or_default();
+        if let Ok(text) = std::str::from_utf8(updates) {
+            for line in text.lines().filter(|l| l.contains("compaction_checkpoint")) {
+                if let Ok(crate::session::storage::SessionUpdate::Xai(notification)) =
+                    crate::session::storage::SessionUpdateEnvelope::from_str(line)
+                    && let crate::extensions::notification::SessionUpdate::CompactionCheckpoint(
+                        info,
+                    ) = notification.update
+                    && info
+                        .checkpoint_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    && info.checkpoint_file
+                        == format!("compaction_checkpoints/{}.json", info.checkpoint_id)
+                {
+                    checkpoints.insert(info.checkpoint_file);
+                }
+            }
+        }
+        self.files().filter(move |(name, _)| {
+            matches!(
+                *name,
+                "summary.json"
+                    | "usage.json"
+                    | "chat_history.jsonl"
+                    | "updates.jsonl"
+                    | "system_prompt.txt"
+                    | "prompt_context.json"
+                    | "plan.json"
+                    | "plan_mode.json"
+                    | "goal/state.json"
+                    | "signals.json"
+                    | "announcement_state.json"
+                    | "rewind_points.jsonl"
+                    | "btw_history.jsonl"
+            ) || checkpoints.contains(*name)
+        })
+    }
+}
+
 /// `restorable_turn_number` is not advanced without a cloud archive.
 pub(crate) async fn upload_session_state(
     _ctx: &PromptTraceContext,
@@ -2792,4 +2837,55 @@ pub(crate) mod tests {
             "detached subagent.json upload must be bounded"
         );
     }
+}
+
+#[test]
+fn trace_snapshot_excludes_unreachable_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    crate::session::storage::search_content::write_test_summary(dir, "s", "/tmp");
+    use crate::extensions::notification::{
+        CompactionCheckpointInfo, SessionNotification, SessionUpdate,
+    };
+    use crate::session::storage::{SessionUpdate as Update, SessionUpdateEnvelope};
+    let file = "compaction_checkpoints/selected.json";
+    let update = Update::Xai(Box::new(SessionNotification {
+        session_id: agent_client_protocol::SessionId::new("s"),
+        update: SessionUpdate::CompactionCheckpoint(Box::new(CompactionCheckpointInfo {
+            checkpoint_id: "selected".into(),
+            prompt_index_at_compaction: 0,
+            checkpoint_file: file.into(),
+            auto_continue: None,
+            schema_version: 1,
+            created_at: "2025-01-01T00:00:00Z".into(),
+        })),
+        meta: None,
+    }));
+    let envelope = SessionUpdateEnvelope::from_update(&update).unwrap();
+    std::fs::write(
+        dir.join("updates.jsonl"),
+        serde_json::to_vec(&envelope).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("chat_history.jsonl"), b"").unwrap();
+    std::fs::write(dir.join("system_prompt.txt"), b"original").unwrap();
+    std::fs::write(dir.join("prompt_context.json"), b"{}").unwrap();
+    std::fs::create_dir(dir.join("compaction_checkpoints")).unwrap();
+    std::fs::write(dir.join(file), b"{}").unwrap();
+    std::fs::write(dir.join("compaction_checkpoints/unreferenced.json"), b"{}").unwrap();
+    std::fs::create_dir(dir.join("blobs")).unwrap();
+    std::fs::write(dir.join("blobs/unrelated.bin"), b"discard").unwrap();
+    let view = crate::session::SessionTranscriptReader::open(dir).unwrap();
+    std::fs::write(dir.join("system_prompt.txt"), b"changed").unwrap();
+    let exported: std::collections::HashMap<_, _> = view.trace_files().collect();
+    assert_eq!(exported["system_prompt.txt"], b"original");
+    assert!(exported.contains_key("prompt_context.json"));
+    assert!(exported.contains_key("summary.json"));
+    assert!(exported.contains_key("updates.jsonl"));
+    assert_eq!(exported[file], b"{}");
+    assert!(
+        exported
+            .keys()
+            .all(|name| *name == file || !name.contains('/'))
+    );
 }

@@ -91,7 +91,6 @@ async fn create_test_actor(
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
         switches: Default::default(),
-        native_form_latch: Default::default(),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
         unattributed_background_usage: std::sync::atomic::AtomicBool::new(false),
@@ -2506,6 +2505,8 @@ async fn test_model_switch_compaction_triggers_on_downgrade() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn get_transcript_path_returns_some_when_file_exists() {
+    let home = tempfile::tempdir().unwrap();
+    let _guard = crate::session::persistence::TestGrokHomeGuard::set(home.path());
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -2515,24 +2516,46 @@ async fn get_transcript_path_returns_some_when_file_exists() {
             let mut actor =
                 create_test_actor(50_000, 200_000, 85, gateway_tx, persistence_tx).await;
             actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Transcript;
+            actor.session_info.id =
+                acp::SessionId::new(format!("transcript-{}", uuid::Uuid::new_v4()));
             let session_dir = crate::session::persistence::session_dir(&actor.session_info);
-            std::fs::create_dir_all(&session_dir).unwrap();
-            let updates_path = session_dir.join("updates.jsonl");
-            std::fs::write(&updates_path, "{}\n").unwrap();
-            let result = actor.get_transcript_path();
-            assert!(result.is_some(), "file exists → Some");
-            assert!(
-                result.as_ref().unwrap().ends_with("updates.jsonl"),
-                "path should end with updates.jsonl, got: {:?}",
-                result,
+            use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+            let adapter = JsonlStorageAdapter::with_root(home.path().to_owned());
+            adapter
+                .init_session(
+                    &actor.session_info,
+                    crate::session::persistence::default_model_id(),
+                )
+                .await
+                .unwrap();
+            assert!(actor.transcript_hint().await.is_none());
+            let prompt = acp::SessionNotification::new(
+                actor.session_info.id.clone(),
+                acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                    acp::ContentBlock::Text(acp::TextContent::new("question".to_owned())),
+                )),
             );
-            let hint = actor.transcript_hint().expect("transcript hint present");
-            assert!(hint.contains("read the full transcript"));
-            assert!(hint.ends_with("updates.jsonl"));
+            let update = crate::session::storage::SessionUpdate::Acp(Box::new(prompt));
+            adapter
+                .append_update(&actor.session_info, &update)
+                .await
+                .unwrap();
+            let view = adapter.sync_and_pin(&actor.session_info).await.unwrap();
+            let path = view.active_segment().expect("published journal");
+            let result = actor.get_transcript_path().expect("active transcript");
+            assert_eq!(std::path::Path::new(&result), path);
+            assert!(path.is_file());
+            let hint = actor
+                .transcript_hint()
+                .await
+                .expect("transcript hint present");
+            assert!(hint.contains("x.ai/session/updates"));
+            assert!(hint.contains(&actor.session_info.id.to_string()));
+            assert!(hint.contains("\"cwd\""));
+            assert!(!hint.contains(&result));
             actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Summary;
-            assert!(actor.transcript_hint().is_none());
-            let _ = std::fs::remove_file(&updates_path);
-            let _ = std::fs::remove_dir_all(&session_dir);
+            assert!(actor.transcript_hint().await.is_none());
+            assert!(path.starts_with(&session_dir));
         })
         .await;
 }

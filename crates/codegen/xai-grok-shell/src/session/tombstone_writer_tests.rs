@@ -14,13 +14,12 @@ struct Fx {
 }
 
 async fn fx(sid: &str) -> Fx {
-    use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
     let home = tempfile::tempdir().unwrap();
     let home_guard = TestGrokHomeGuard::set(home.path());
     let mock = MockBackendServer::start().await;
     let backend = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
     let auth_dir = tempfile::tempdir().unwrap();
-    let auth = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+    let auth = crate::remote::writeback_test_auth_manager(auth_dir.path());
     mock.seed(sid, serde_json::json!({ "cwd": "/test", "title": "t" }));
     let marker = crate::session::tombstone::marker_path_in(home.path(), sid);
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
@@ -67,13 +66,12 @@ async fn try_pull_from_remote_refuses_a_deleted_id() {
 
 /// Like fx, but without a marker, and with a local session dir so a delete has local work to do.
 async fn fx_live(sid: &str) -> Fx {
-    use crate::session::acp_session::native_history_policy_tests::pull_latch_helpers;
     let home = tempfile::tempdir().unwrap();
     let home_guard = TestGrokHomeGuard::set(home.path());
     let mock = MockBackendServer::start().await;
     let backend = crate::remote::client::TestBackendBaseUrlGuard::set(mock.url());
     let auth_dir = tempfile::tempdir().unwrap();
-    let auth = pull_latch_helpers::writeback_test_auth_manager(auth_dir.path());
+    let auth = crate::remote::writeback_test_auth_manager(auth_dir.path());
     mock.seed(sid, serde_json::json!({ "cwd": "/test", "title": "t" }));
     Fx { mock, auth, home, _backend: backend, _home_guard: home_guard, _auth_dir: auth_dir }
 }

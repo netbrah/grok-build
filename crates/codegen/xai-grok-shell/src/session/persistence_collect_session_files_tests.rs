@@ -1,67 +1,97 @@
 use super::*;
+use crate::session::SessionTranscriptReader;
+use crate::session::storage::{journal_v2, search_content::test_summary};
 use std::fs;
 use tempfile::TempDir;
 
-fn at<T>(xs: &[T], i: usize) -> &T {
-    let Some(x) = xs.get(i) else {
-        panic!("expected index {i}, len {}", xs.len());
-    };
-    x
+fn published(dir: &TempDir, text: &str) -> SessionTranscriptReader {
+    let info = test_summary("sid", "/tmp", "example");
+    let item = crate::sampling::ConversationItem::user(text);
+    let mut chat = serde_json::to_vec(&item).unwrap();
+    chat.push(b'\n');
+    journal_v2::import(
+        dir.path(),
+        vec![
+            ("summary.json".into(), serde_json::to_vec(&info).unwrap()),
+            ("chat_history.jsonl".into(), chat),
+        ],
+    )
+    .unwrap();
+    SessionTranscriptReader::open(dir.path()).unwrap()
+}
+
+fn snapshot(dir: &TempDir) -> Vec<CopiedSessionFile> {
+    let reader = published(dir, "hello");
+    collect_session_files(dir.path(), &reader)
+}
+
+fn assert_only_transcript(files: &[CopiedSessionFile]) {
+    let mut names: Vec<_> = files.iter().map(|file| file.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["chat_history.jsonl", "summary.json"]);
 }
 
 #[test]
-fn collects_top_level_files_with_flat_names() {
+fn collects_the_pinned_columns_after_another_commit_and_cache_damage() {
     let dir = TempDir::new().unwrap();
-    fs::write(dir.path().join("chat_history.jsonl"), b"line1\nline2").unwrap();
-    fs::write(dir.path().join("summary.json"), b"{}").unwrap();
-
-    let mut files = Vec::new();
-    collect_session_files_recursive(dir.path(), dir.path(), &mut files);
-
-    files.sort_by(|a, b| a.name.cmp(&b.name));
-    assert_eq!(files.len(), 2);
-    assert_eq!(at(&files, 0).name, "chat_history.jsonl");
-    assert_eq!(at(&files, 0).data, b"line1\nline2");
-    assert_eq!(at(&files, 1).name, "summary.json");
-    assert_eq!(at(&files, 1).data, b"{}");
+    let before = published(&dir, "original");
+    let mut summary = before.summary().unwrap();
+    summary.session_summary = "changed".into();
+    let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
+        dir.path().to_owned(),
+    );
+    adapter.write_summary_sync(&summary.info, &summary).unwrap();
+    assert!(!before.is_current().unwrap());
+    fs::write(dir.path().join("summary.json"), b"stale").unwrap();
+    fs::write(dir.path().join("chat_history.jsonl"), b"unpublished").unwrap();
+    let files = collect_session_files(dir.path(), &before);
+    assert_only_transcript(&files);
+    for file in files {
+        assert_eq!(Some(file.data.as_slice()), before.bytes(&file.name));
+    }
 }
 
 #[test]
-fn trims_oversized_terminal_logs_to_both_ends_but_never_caps_other_files() {
+fn trims_terminal_logs_but_keeps_expanded_chat_content() {
     let dir = TempDir::new().unwrap();
     let cap = archive_logs::MAX_ARCHIVED_LOG_BYTES as usize;
+    let text = "z".repeat(cap + 1);
+    let reader = published(&dir, &text);
     fs::create_dir(dir.path().join("terminal")).unwrap();
     fs::create_dir(dir.path().join("images")).unwrap();
+    fs::write(dir.path().join("images/unreferenced.png"), b"ignored").unwrap();
     let big_log = [vec![b'h'; cap], vec![b't'; cap]].concat();
     fs::write(dir.path().join("terminal/big.log"), &big_log).unwrap();
     fs::write(dir.path().join("terminal/small.log"), b"ok").unwrap();
-    for name in ["images/big.png", "chat_history.jsonl"] {
-        fs::File::create(dir.path().join(name))
+
+    let files = collect_session_files(dir.path(), &reader);
+    let find = |name: &str| {
+        files
+            .iter()
+            .find(|f| f.name == name)
             .unwrap()
-            .set_len(cap as u64 + 1)
-            .unwrap();
-    }
-
-    let mut files = Vec::new();
-    collect_session_files_recursive(dir.path(), dir.path(), &mut files);
-    files.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let sizes: Vec<_> = files
-        .iter()
-        .map(|f| (f.name.as_str(), f.data.len()))
-        .collect();
-    assert_eq!(
-        sizes,
-        [
-            ("chat_history.jsonl", cap + 1),
-            ("images/big.png", cap + 1),
-            ("terminal/big.log", cap + archive_logs::TRIM_MARKER.len()),
-            ("terminal/small.log", 2),
-        ]
-    );
-    let trimmed = &at(&files, 2).data;
+            .data
+            .as_slice()
+    };
+    let trimmed = find("terminal/big.log");
+    assert_eq!(trimmed.len(), cap + archive_logs::TRIM_MARKER.len());
     assert!(trimmed.starts_with(&vec![b'h'; cap / 2]));
     assert!(trimmed.ends_with(&vec![b't'; cap / 2]));
+    assert_eq!(find("terminal/small.log"), b"ok");
+    assert_eq!(
+        Some(find("chat_history.jsonl")),
+        reader.bytes("chat_history.jsonl")
+    );
+    assert!(
+        std::str::from_utf8(find("chat_history.jsonl"))
+            .unwrap()
+            .contains(&text)
+    );
+    assert_eq!(
+        files.len(),
+        4,
+        "unrelated images, journal and CAS files must stay private"
+    );
 }
 
 #[cfg(unix)]
@@ -71,13 +101,10 @@ fn ignores_a_symlinked_terminal_dir() {
     let elsewhere = TempDir::new().unwrap();
     fs::write(elsewhere.path().join("outside.log"), b"not session data").unwrap();
     std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("terminal")).unwrap();
-    fs::write(dir.path().join("summary.json"), b"{}").unwrap();
 
-    let mut files = Vec::new();
-    collect_session_files_recursive(dir.path(), dir.path(), &mut files);
+    let files = snapshot(&dir);
 
-    let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, ["summary.json"]);
+    assert_only_transcript(&files);
 }
 
 #[test]
@@ -97,50 +124,27 @@ fn admits_newest_terminal_logs_until_the_copy_budget_is_spent() {
             .unwrap();
     }
 
-    let mut files = Vec::new();
-    collect_session_files_recursive(dir.path(), dir.path(), &mut files);
+    let files = snapshot(&dir);
 
-    let mut names: Vec<_> = files.iter().map(|f| f.name.clone()).collect();
+    let mut names: Vec<_> = files
+        .iter()
+        .filter(|f| f.name.starts_with("terminal/"))
+        .map(|f| f.name.clone())
+        .collect();
     names.sort_unstable();
     let newest: Vec<_> = (1..=fits).map(|i| format!("terminal/{i:02}.log")).collect();
     assert_eq!(names, newest, "the oldest log is the one left out");
 }
 
 #[test]
-fn collects_subdirectory_files_with_relative_paths() {
+fn excludes_unreferenced_prompts_and_nested_files() {
     let dir = TempDir::new().unwrap();
-    let prompts_dir = dir.path().join("prompts");
-    fs::create_dir(&prompts_dir).unwrap();
-    fs::write(prompts_dir.join("prompt_0.txt"), b"long prompt content").unwrap();
-    fs::write(prompts_dir.join("prompt_1.txt"), b"another long prompt").unwrap();
-    fs::write(dir.path().join("summary.json"), b"{}").unwrap();
-
-    let mut files = Vec::new();
-    collect_session_files_recursive(dir.path(), dir.path(), &mut files);
-
-    files.sort_by(|a, b| a.name.cmp(&b.name));
-    assert_eq!(files.len(), 3);
-    assert_eq!(at(&files, 0).name, "prompts/prompt_0.txt");
-    assert_eq!(at(&files, 0).data, b"long prompt content");
-    assert_eq!(at(&files, 1).name, "prompts/prompt_1.txt");
-    assert_eq!(at(&files, 2).name, "summary.json");
-}
-
-#[test]
-fn collects_nested_subdirectories() {
-    let dir = TempDir::new().unwrap();
-    let deep = dir.path().join("a").join("b");
-    fs::create_dir_all(&deep).unwrap();
-    fs::write(deep.join("deep.txt"), b"deep").unwrap();
-    fs::write(dir.path().join("top.txt"), b"top").unwrap();
-
-    let mut files = Vec::new();
-    collect_session_files_recursive(dir.path(), dir.path(), &mut files);
-
-    files.sort_by(|a, b| a.name.cmp(&b.name));
-    assert_eq!(files.len(), 2);
-    assert_eq!(at(&files, 0).name, "a/b/deep.txt");
-    assert_eq!(at(&files, 1).name, "top.txt");
+    fs::create_dir(dir.path().join("prompts")).unwrap();
+    fs::create_dir_all(dir.path().join("a/b")).unwrap();
+    fs::write(dir.path().join("prompts/prompt_1.txt"), b"other timeline").unwrap();
+    fs::write(dir.path().join("a/b/deep.txt"), b"deep").unwrap();
+    fs::write(dir.path().join("other.txt"), b"unrelated").unwrap();
+    assert_only_transcript(&snapshot(&dir));
 }
 
 #[test]
@@ -162,12 +166,9 @@ fn skips_feedback_draft_artifacts_at_every_depth() {
     }
     fs::write(nested.join("trace.jsonl"), b"trace").unwrap();
 
-    let mut files = Vec::new();
-    collect_session_files_recursive(dir.path(), dir.path(), &mut files);
+    let files = snapshot(&dir);
 
-    assert_eq!(files.len(), 1);
-    assert_eq!(at(&files, 0).name, "nested/trace.jsonl");
-    assert_eq!(at(&files, 0).data, b"trace");
+    assert_only_transcript(&files);
 }
 
 #[test]
@@ -185,11 +186,9 @@ fn skips_feedback_draft_images_directory() {
     .unwrap();
     fs::write(dir.path().join("trace.jsonl"), b"trace").unwrap();
 
-    let mut files = Vec::new();
-    collect_session_files_recursive(dir.path(), dir.path(), &mut files);
+    let files = snapshot(&dir);
 
-    let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, ["trace.jsonl"]);
+    assert_only_transcript(&files);
 }
 
 #[cfg(unix)]
@@ -199,45 +198,20 @@ fn skips_feedback_draft_hardlink_under_another_name() {
     let draft = dir.path().join(xai_grok_feedback::FEEDBACK_DRAFTS_FILENAME);
     fs::write(&draft, b"private draft").unwrap();
     fs::hard_link(&draft, dir.path().join("innocent.json")).unwrap();
+    fs::create_dir(dir.path().join("terminal")).unwrap();
+    fs::hard_link(&draft, dir.path().join("terminal/innocent.log")).unwrap();
     fs::write(dir.path().join("trace.jsonl"), b"trace").unwrap();
 
-    let mut files = Vec::new();
-    collect_session_files_recursive(dir.path(), dir.path(), &mut files);
+    let files = snapshot(&dir);
 
-    assert_eq!(files.len(), 1);
-    assert_eq!(at(&files, 0).name, "trace.jsonl");
+    assert_only_transcript(&files);
 }
 
 #[test]
-fn nonexistent_directory_returns_empty() {
+fn a_missing_or_unpublished_directory_cannot_produce_a_transcript() {
     let dir = TempDir::new().unwrap();
-    let missing = dir.path().join("does_not_exist");
-
-    let mut files = Vec::new();
-    collect_session_files_recursive(&missing, &missing, &mut files);
-
-    assert!(files.is_empty());
-}
-
-#[test]
-fn empty_directory_returns_empty() {
-    let dir = TempDir::new().unwrap();
-
-    let mut files = Vec::new();
-    collect_session_files_recursive(dir.path(), dir.path(), &mut files);
-
-    assert!(files.is_empty());
-}
-
-#[test]
-fn skips_empty_subdirectories() {
-    let dir = TempDir::new().unwrap();
-    fs::create_dir(dir.path().join("empty_subdir")).unwrap();
-    fs::write(dir.path().join("file.txt"), b"data").unwrap();
-
-    let mut files = Vec::new();
-    collect_session_files_recursive(dir.path(), dir.path(), &mut files);
-
-    assert_eq!(files.len(), 1);
-    assert_eq!(at(&files, 0).name, "file.txt");
+    for path in [dir.path().to_owned(), dir.path().join("does_not_exist")] {
+        let err = SessionTranscriptReader::open(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
 }

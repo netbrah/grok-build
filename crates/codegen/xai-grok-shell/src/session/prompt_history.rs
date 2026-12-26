@@ -29,13 +29,8 @@ pub(crate) fn prompt_history_path(cwd: &str) -> PathBuf {
 /// Append a prompt to the history file (synchronous, fast append-only).
 /// Creates parent directories if they don't exist.
 pub(crate) fn append_prompt(cwd: &str, entry: &PromptEntry) -> io::Result<()> {
-    let path = prompt_history_path(cwd);
-    crate::util::grok_home::ensure_sessions_cwd_dir(cwd)?;
-
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
+    let dir = crate::util::grok_home::ensure_sessions_cwd_dir(cwd)?;
+    let mut file = xai_grok_config::session_io::open_append(&dir.join(PROMPT_HISTORY_FILE))?;
 
     let mut line =
         serde_json::to_vec(entry).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -58,11 +53,10 @@ pub(crate) fn load_prompts_for_session(cwd: &str, session_id: &str) -> io::Resul
 /// Truncate the history file to MAX_PROMPT_HISTORY_ENTRIES if it exceeds the limit.
 pub(crate) fn truncate_if_needed(cwd: &str) -> io::Result<()> {
     let path = prompt_history_path(cwd);
-    if !path.exists() {
-        return Ok(());
-    }
-
-    let file = std::fs::File::open(&path)?;
+    let file = match xai_grok_config::session_io::open(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
     let reader = BufReader::new(file);
 
     let entries: Vec<PromptEntry> = reader
@@ -84,20 +78,12 @@ pub(crate) fn truncate_if_needed(cwd: &str) -> io::Result<()> {
         return Ok(());
     };
 
-    // Write to a temp file first, then rename (atomic)
-    let temp_path = path.with_extension("jsonl.tmp");
-    {
-        let mut file = std::fs::File::create(&temp_path)?;
-        for entry in to_keep {
-            let mut line = serde_json::to_vec(entry)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            line.push(b'\n');
-            file.write_all(&line)?;
-        }
+    let mut bytes = Vec::new();
+    for entry in to_keep {
+        serde_json::to_writer(&mut bytes, entry).map_err(io::Error::other)?;
+        bytes.push(b'\n');
     }
-
-    std::fs::rename(temp_path, path)?;
-    Ok(())
+    xai_grok_config::session_io::publish(&path, &bytes, true)
 }
 
 /// Async wrapper for append_prompt (fire-and-forget via spawn_blocking)
@@ -119,30 +105,43 @@ fn load_prompts_filtered(
     cwd: &str,
     filter: impl Fn(&PromptEntry) -> bool,
 ) -> io::Result<Vec<String>> {
-    let path = prompt_history_path(cwd);
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
+    load_prompts_in(&crate::util::grok_home::grok_home(), cwd, filter)
+}
 
-    let file = std::fs::File::open(&path)?;
-    let reader = BufReader::new(file);
-
+fn load_prompts_in(
+    home: &std::path::Path,
+    cwd: &str,
+    filter: impl Fn(&PromptEntry) -> bool,
+) -> io::Result<Vec<String>> {
     let mut prompts = Vec::new();
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(entry) = serde_json::from_str::<PromptEntry>(&line)
-            && filter(&entry)
-        {
-            prompts.push(entry.prompt);
+    // Older prompts precede every local append. Deduplicate across the cutover.
+    for (dir, legacy) in [
+        (xai_grok_config::legacy_sessions_cwd_dir_in(home, cwd), true),
+        (xai_grok_config::sessions_cwd_dir_in(home, cwd), false),
+    ] {
+        let file = match xai_grok_config::session_io::open(&dir.join(PROMPT_HISTORY_FILE)) {
+            // An inaccessible legacy tree cannot hide the current history.
+            Err(e) if legacy || e.kind() == io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
+        for line in BufReader::new(file).lines() {
+            let line = match line {
+                Err(_) if legacy => break,
+                other => other?,
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<PromptEntry>(&line)
+                && filter(&entry)
+            {
+                prompts.push(entry.prompt);
+            }
         }
     }
-
     prompts.dedup();
     prompts.reverse();
-
+    prompts.truncate(MAX_PROMPT_HISTORY_ENTRIES);
     Ok(prompts)
 }
 
@@ -181,6 +180,54 @@ pub(crate) async fn truncate_if_needed_async(cwd: String) {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_cutover_reads_both_roots_without_rewriting_legacy() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = "/project";
+        let old_dir = xai_grok_config::legacy_sessions_cwd_dir_in(home.path(), cwd);
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old = old_dir.join(PROMPT_HISTORY_FILE);
+        let line = |prompt: &str| {
+            serde_json::to_string(&PromptEntry {
+                timestamp: Utc::now(),
+                session_id: "s1".into(),
+                prompt: prompt.into(),
+                is_bash: true,
+            })
+            .unwrap()
+                + "\n"
+        };
+        let source = line("first") + line("boundary").as_str();
+        std::fs::write(&old, &source).unwrap();
+        let mtime = old.metadata().unwrap().modified().unwrap();
+        let current = xai_grok_config::sessions_cwd_dir_in(home.path(), cwd);
+        assert_eq!(
+            load_prompts_in(home.path(), cwd, |_| true).unwrap(),
+            ["boundary", "first"]
+        );
+        assert!(!current.exists());
+        xai_grok_config::ensure_sessions_cwd_dir_in(home.path(), cwd).unwrap();
+        std::fs::write(
+            current.join(PROMPT_HISTORY_FILE),
+            line("boundary") + line("new").as_str(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_prompts_in(home.path(), cwd, |e| e.is_bash).unwrap(),
+            ["new", "boundary", "first"]
+        );
+        assert_eq!(old.metadata().unwrap().modified().unwrap(), mtime);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), source);
+        let archived = old_dir.join("archived");
+        std::fs::rename(&old, &archived).unwrap();
+        std::os::unix::fs::symlink(&archived, &old).unwrap();
+        assert_eq!(
+            load_prompts_in(home.path(), cwd, |_| true).unwrap(),
+            ["new", "boundary"]
+        );
+    }
 
     fn test_cwd() -> (TempDir, String) {
         let tmp = TempDir::new().unwrap();

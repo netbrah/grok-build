@@ -411,7 +411,7 @@ pub(crate) fn symlinked_below(home: &Path, rel: &str) -> bool {
     })
 }
 
-/// `<grok_home>/sandbox_grants.toml` and `<grok_home>/sessions/<root>/sandbox_grants.toml`.
+/// `<grok_home>/sandbox_grants.toml` and `<grok_home>/sessions-v2/<root>/sandbox_grants.toml`.
 pub const GLOBAL_GRANTS_FILENAME: &str = "sandbox_grants.toml";
 
 /// The lock sidecar beside each grant file. A command that could open it could `flock` it and
@@ -1066,8 +1066,9 @@ pub fn floor_with_unread(inputs: &ProtectedInputs<'_>) -> Floor {
     });
     // Every other workspace's session directory, present or future, and all of the own one but
     // its command directory: the grant files, their lock, temp names and `permission*.toml`
+    out.push(path(grok_home.join("sessions")));
     out.push(Protected::TreeExcept {
-        tree: grok_home.join("sessions"),
+        tree: grok_home.join("sessions-v2"),
         except: command_dir,
     });
     // Named too, so the hard-link check sees the grant files a command could reach another way
@@ -1088,14 +1089,16 @@ pub fn floor_with_unread(inputs: &ProtectedInputs<'_>) -> Floor {
     // Every other folder's grant files once one has a second link, which is all the check needs:
     // naming each folder's would grow every profile with each folder ever served
     #[cfg(unix)]
-    out.extend(
-        linked_grant_files(&grok_home.join("sessions"), |name| {
-            [GLOBAL_GRANTS_FILENAME, GRANTS_LOCK_FILENAME].contains(&name)
-                || is_permission_file(name)
-        })
-        .into_iter()
-        .map(path),
-    );
+    for root in ["sessions", "sessions-v2"] {
+        out.extend(
+            linked_grant_files(&grok_home.join(root), |name| {
+                [GLOBAL_GRANTS_FILENAME, GRANTS_LOCK_FILENAME].contains(&name)
+                    || is_permission_file(name)
+            })
+            .into_iter()
+            .map(path),
+        );
+    }
     // An entry spelled through a symlink (`~/.kube/config -> config-prod`) names its target too:
     // the kernel and the canonical query both meet the resolved path
     let resolved: Vec<Protected> = out
@@ -1151,7 +1154,7 @@ fn linked_grant_files(sessions: &Path, is_grant_file: impl Fn(&str) -> bool) -> 
         .collect()
 }
 
-/// `<grok_home>/sessions/<enc(root)>` for the workspace as the hub spells it (the encoding is of
+/// `<grok_home>/sessions-v2/<enc(root)>` for the workspace as the hub spells it (the encoding is of
 /// the root's given text), in the canonical spelling of the grok home.
 pub fn own_session_dir(inputs: &ProtectedInputs<'_>) -> PathBuf {
     canonical_path(&own_session_dir_as_named(inputs))

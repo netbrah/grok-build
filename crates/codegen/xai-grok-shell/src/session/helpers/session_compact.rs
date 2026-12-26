@@ -25,12 +25,6 @@ pub(crate) struct CompactionToolSurface {
     pub tools: Vec<ToolSpec>,
     pub hosted_tools: Vec<HostedTool>,
     pub search_admission: Option<xai_grok_sampling_types::SearchAdmission>,
-    pub thinking_cut_after_item: Option<usize>,
-    pub native_eligible_inputs: Option<
-        std::sync::Arc<
-            xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-        >,
-    >,
 }
 
 impl CompactionToolSurface {
@@ -54,8 +48,6 @@ impl CompactionToolSurface {
                 tools: self.tools,
                 hosted_tools: self.hosted_tools,
                 search_admission: self.search_admission,
-                native_eligible_inputs: self.native_eligible_inputs,
-                thinking_cut_after_item: self.thinking_cut_after_item,
                 tool_choice: choice.filter(|_| has_tools),
                 x_grok_conv_id: Some(session_id.to_string()),
                 x_grok_session_id: Some(session_id.to_string()),

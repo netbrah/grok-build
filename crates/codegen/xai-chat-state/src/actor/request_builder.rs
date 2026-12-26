@@ -1,9 +1,5 @@
 //! ConversationRequest assembly — image compaction, pruning, repair, memory injection.
 
-use xai_grok_sampling_types::conversation::native_search_history::{
-    NativeHistoryBoundary, NativeHistoryMappingEntry, NativeHistoryTransform,
-    NativeHistoryTransformMapping, NativeUnavailable,
-};
 use xai_grok_sampling_types::{ConversationItem, ConversationRequest, ToolSpec, TraceContext};
 
 use super::ChatStateActor;
@@ -51,7 +47,7 @@ impl ChatStateActor {
                 return false;
             }
             self.replace_conversation_guarded(items);
-            if self.state.native.pending_rewrite.is_some() && !self.settle_native_rewrite().await {
+            if self.state.pending_rewrite.is_some() && !self.settle_history_rewrite().await {
                 return false;
             }
             self.prompt_rewrite = sequence;
@@ -69,7 +65,7 @@ impl ChatStateActor {
             self.prompt_rewrite = self.next_prompt_rewrite().unwrap_or(u64::MAX);
             self.replace_conversation_guarded(items);
             self.state.memory_withheld =
-                self.state.native.pending_rewrite.is_some() && !self.settle_native_rewrite().await;
+                self.state.pending_rewrite.is_some() && !self.settle_history_rewrite().await;
         } else {
             self.state.memory_withheld = false;
         }
@@ -78,7 +74,7 @@ impl ChatStateActor {
     /// Build a `ConversationRequest` from current actor state (image eviction, prune, memory reminder).
     /// The command handler already ran integrity repair on the actor conversation before this clone.
     /// Do not re-run dangling/dedup repair on the clone — those would be O(n) no-ops.
-    pub(super) fn build_conversation_request(
+    pub(super) async fn build_conversation_request(
         &mut self,
         config: &xai_grok_sampling_types::SamplingConfig,
         pinned_prompt: Option<&str>,
@@ -88,46 +84,40 @@ impl ChatStateActor {
         trace: Option<Box<dyn TraceContext>>,
         conv_id: String,
         req_id: String,
-        native_capture: NativeBuildCapture,
-    ) -> BuiltRequest {
-        let capturing = matches!(native_capture, NativeBuildCapture::Selected);
-        let needs_prune = should_prune(
-            self.state.total_tokens,
-            config.context_window,
-        );
+    ) -> Option<ConversationRequest> {
+        let needs_prune = should_prune(self.state.total_tokens, config.context_window);
         let mut inserted_untagged = None;
         let mut memory_reminder = memory_reminder.filter(|_| !self.state.memory_withheld);
         if persist_memory_reminder
             && let Some(reminder) = memory_reminder.take()
             && let Some(sequence) = self.next_prompt_rewrite()
         {
-            // A live in-place inject can prepend a `System` item, shifting indices
-            // under an active capture; snapshot + rebase like the other mutators.
-            self.snapshot_turn_slice();
-            let injected = inject_memory_reminder(&mut self.state.conversation, &reminder);
-            if injected {
-                if crate::conversation_util::split_memory_context(&reminder).1.is_none() {
+            let mut updated = self.state.conversation.clone();
+            if inject_memory_reminder(&mut updated, &reminder) {
+                if self.persistence.acked_history_rewrites() {
+                    self.stage_rewrite(updated, false, false);
+                    if !self.settle_history_rewrite().await {
+                        return None;
+                    }
+                } else {
+                    self.snapshot_turn_slice();
+                    self.persistence.replace_history(&updated);
+                    self.state.conversation = updated;
+                    self.note_history_change();
+                    self.rebase_turn_capture_offset();
+                }
+                if crate::conversation_util::split_memory_context(&reminder)
+                    .1
+                    .is_none()
+                {
                     inserted_untagged = Some(reminder);
                 }
                 self.prompt_rewrite = sequence;
-                self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
-                self.persistence.replace_history(&self.state.conversation);
             } else {
                 memory_reminder = Some(reminder);
             }
-            self.rebase_turn_capture_offset();
         }
-        // `D_pre` (design r4 §4.1): the retained history is frozen here — after
-        // this build's durable repairs and reminder effects and before any
-        // request-only transform. Nothing below mutates `self.state.conversation`.
-        let durable = capturing
-            .then(|| crate::persistence::native::history_boundary(&self.state.conversation).ok())
-            .flatten();
-        let mut ledger = capturing
-            .then(|| NativeMappingLedger::new(&self.state.conversation))
-            .flatten();
-        let (trigger_bytes, reclaim_target_bytes) =
-            image_budget_limits(config.max_request_bytes);
+        let (trigger_bytes, reclaim_target_bytes) = image_budget_limits(config.max_request_bytes);
         let budgeted = apply_image_budget_with_limits(
             self.state.conversation.clone(),
             trigger_bytes,
@@ -143,9 +133,6 @@ impl ChatStateActor {
         let mut items = budgeted.items;
         if self.state.memory_withheld {
             crate::conversation_util::remove_memory_context(&mut items);
-        }
-        if let Some(ledger) = ledger.as_mut() {
-            ledger.apply_in_place(NativeHistoryTransform::ImageBudgetCompacted, None, &items);
         }
         if inline_images > 0 {
             self.send_event(ChatStateEvent::ImageBudget {
@@ -163,9 +150,6 @@ impl ChatStateActor {
         {
             let instructions = crate::conversation_util::split_memory_context(prompt).0;
             items.insert(0, ConversationItem::system(instructions));
-            if let Some(ledger) = ledger.as_mut() {
-                ledger.insert_prompt(&items);
-            }
         }
         if let Some(prompt) = pinned_prompt
             && let Some(ConversationItem::System(system)) = items.first_mut()
@@ -178,41 +162,18 @@ impl ChatStateActor {
                 if let Some(reminder) = inserted_untagged {
                     inject_memory_reminder(&mut items, &reminder);
                 }
-                if let Some(ledger) = ledger.as_mut() {
-                    ledger.apply_in_place(NativeHistoryTransform::SystemPromptOverride, None, &items);
-                }
             }
         }
         if self.prompt_rewrite != 0 {
             self.mark_prompt_rewrite(&mut items);
-            if let Some(ledger) = ledger.as_mut() {
-                ledger.apply_in_place(NativeHistoryTransform::SystemPromptWatermark, None, &items);
-            }
         }
         if needs_prune {
             prune_conversation(&mut items, &self.pruning_config);
-            if let Some(ledger) = ledger.as_mut() {
-                ledger.apply_in_place(
-                    NativeHistoryTransform::PrunedSoftTrim,
-                    Some(HARD_CLEAR_PLACEHOLDER),
-                    &items,
-                );
-            }
         }
         if let Some(reminder) = memory_reminder {
             inject_memory_reminder(&mut items, &reminder);
-            if let Some(ledger) = ledger.as_mut() {
-                ledger.apply_memory_reminder(&reminder, &items);
-            }
         }
         items = crate::compaction_utils::ModelRequestHistory::from_raw(items).into_items();
-        if let Some(ledger) = ledger.as_mut() {
-            ledger.apply_in_place(
-                NativeHistoryTransform::AgentMessageLabelRepaired,
-                None,
-                &items,
-            );
-        }
 
         let request = xai_grok_sampling_types::HistoryProjector::compile_prefix(
             config,
@@ -227,17 +188,7 @@ impl ChatStateActor {
             },
             xai_grok_sampling_types::PrefixPurpose::Main,
         );
-        // The relation is only trustworthy if what the seams predicted is what
-        // the builder actually emitted, so the finished request is the check.
-        let mapping = match (ledger, durable.clone()) {
-            (Some(ledger), Some(durable)) => ledger.finish(durable, &request.items).ok(),
-            _ => None,
-        };
-        BuiltRequest {
-            request,
-            mapping,
-            durable,
-        }
+        Some(request)
     }
 
     pub(super) fn prune_items_for_turn_request(
@@ -411,226 +362,6 @@ fn safe_char_slice_tail(s: &str, count: usize) -> String {
     }
     s.chars().skip(total - count).collect()
 }
-
-// ============================================================================
-// Bound-build durable→send mapping (design r4 §4.1; waj2-U8)
-// ============================================================================
-
-/// Whether this builder run must also produce the durable→send relation a
-/// Selected bound preparation carries.
-pub(super) enum NativeBuildCapture {
-    /// The ordinary route: the pipeline runs exactly as before and derives no
-    /// relation.
-    Legacy,
-    /// A Selected bound build: freeze `D_pre`, follow every request-only seam,
-    /// and verify the resulting relation against the items actually sent.
-    Selected,
-}
-
-/// What one builder run produced for its caller.
-pub(super) struct BuiltRequest {
-    pub request: ConversationRequest,
-    /// `Some` only for a [`NativeBuildCapture::Selected`] build whose relation
-    /// verified; `None` means the caller must refuse a Selected preparation.
-    pub mapping: Option<NativeHistoryTransformMapping>,
-    /// The frozen `D_pre`: retained history after this build's durable repairs
-    /// and reminder effects, before any request-only transform.
-    pub durable: Option<NativeHistoryBoundary>,
-}
-
-/// The per-item half of the digest pair a mapping entry carries.
-///
-/// Same byte recipe as
-/// [`crate::persistence::native::history_boundary`] (canonical JSON through
-/// `serde_json`) applied to one item instead of the whole slice.
-fn native_item_digest(item: &ConversationItem) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let encoded = serde_json::to_vec(item).ok()?;
-    Some(format!("{:x}", Sha256::digest(encoded)))
-}
-
-fn tool_result_content_equals(item: &ConversationItem, marker: &str) -> bool {
-    matches!(item, ConversationItem::ToolResult(result) if result.content.as_ref() == marker)
-}
-
-/// One `D_pre` occurrence tracked through the request-only transforms.
-struct NativeMappingSlot {
-    durable_index: Option<u32>,
-    before_digest: String,
-    digest: String,
-    transforms: Vec<NativeHistoryTransform>,
-    reminder_input: Option<String>,
-}
-
-impl NativeMappingSlot {
-    fn record(&mut self, observed: NativeHistoryTransform) {
-        if self.transforms == [NativeHistoryTransform::Kept] {
-            self.transforms = vec![observed];
-        } else if !self.transforms.contains(&observed) {
-            self.transforms.push(observed);
-        }
-    }
-}
-
-/// The occurrence-indexed ledger between `D_pre` and `S_pre`.
-///
-/// Every request-only step below is index-preserving: the image budget evicts
-/// image parts in place, pruning rewrites `ToolResult.content` in place, and
-/// `ModelRequestHistory::from_raw` is a length-preserving repair. Only the
-/// request-only system prompt or memory reminder may insert one item at the front. Any other
-/// shape is a relation this code cannot derive, so the ledger marks itself
-/// ambiguous and [`Self::finish`] refuses instead of guessing a mapping.
-struct NativeMappingLedger {
-    slots: Vec<NativeMappingSlot>,
-    ambiguous: bool,
-}
-
-impl NativeMappingLedger {
-    fn new(items: &[ConversationItem]) -> Option<Self> {
-        let mut slots = Vec::with_capacity(items.len());
-        for (index, item) in items.iter().enumerate() {
-            let digest = native_item_digest(item)?;
-            slots.push(NativeMappingSlot {
-                durable_index: Some(u32::try_from(index).ok()?),
-                before_digest: digest.clone(),
-                digest,
-                transforms: vec![NativeHistoryTransform::Kept],
-                reminder_input: None,
-            });
-        }
-        Some(Self {
-            slots,
-            ambiguous: false,
-        })
-    }
-
-    fn insert_prompt(&mut self, items: &[ConversationItem]) {
-        let Some(digest) = items.first().and_then(native_item_digest) else {
-            self.ambiguous = true;
-            return;
-        };
-        self.slots.insert(0, NativeMappingSlot {
-            durable_index: None,
-            before_digest: digest.clone(),
-            digest,
-            transforms: vec![NativeHistoryTransform::SystemPromptOverride],
-            reminder_input: None,
-        });
-    }
-
-    /// Records an index-preserving transform stage. `hard_clear_marker` names
-    /// the placeholder that distinguishes a prune hard clear from a soft trim.
-    fn apply_in_place(
-        &mut self,
-        transform: NativeHistoryTransform,
-        hard_clear_marker: Option<&str>,
-        after: &[ConversationItem],
-    ) {
-        if self.ambiguous || self.slots.len() != after.len() {
-            self.ambiguous = true;
-            return;
-        }
-        for (slot, item) in self.slots.iter_mut().zip(after) {
-            let Some(digest) = native_item_digest(item) else {
-                self.ambiguous = true;
-                return;
-            };
-            if digest == slot.digest {
-                continue;
-            }
-            let observed = match (transform, hard_clear_marker) {
-                (NativeHistoryTransform::PrunedSoftTrim, Some(marker))
-                    if tool_result_content_equals(item, marker) =>
-                {
-                    NativeHistoryTransform::PrunedHardClear
-                }
-                (transform, _) => transform,
-            };
-            slot.record(observed);
-            slot.digest = digest;
-        }
-    }
-
-    /// Records the request-only memory-reminder step, which upserts into a
-    /// leading `System` item or inserts a new leading item.
-    fn apply_memory_reminder(&mut self, reminder: &str, after: &[ConversationItem]) {
-        if self.ambiguous {
-            return;
-        }
-        let Some(first) = after.first() else {
-            self.ambiguous = true;
-            return;
-        };
-        let Some(digest) = native_item_digest(first) else {
-            self.ambiguous = true;
-            return;
-        };
-        if after.len() == self.slots.len() + 1 {
-            self.slots.insert(
-                0,
-                NativeMappingSlot {
-                    durable_index: None,
-                    before_digest: digest.clone(),
-                    digest,
-                    transforms: vec![NativeHistoryTransform::RequestOnlyReminder],
-                    reminder_input: Some(reminder.to_string()),
-                },
-            );
-            return;
-        }
-        if after.len() != self.slots.len() {
-            self.ambiguous = true;
-            return;
-        }
-        if digest == self.slots[0].digest {
-            // The reminder text was already present: no effect to map.
-            return;
-        }
-        let slot = &mut self.slots[0];
-        slot.record(NativeHistoryTransform::RequestOnlyReminderUpsert);
-        slot.digest = digest;
-        slot.reminder_input = Some(reminder.to_string());
-    }
-
-    /// Verifies the predicted digests against the items the builder actually
-    /// produced and returns the checked relation.
-    fn finish(
-        self,
-        durable: NativeHistoryBoundary,
-        sent: &[ConversationItem],
-    ) -> Result<NativeHistoryTransformMapping, NativeUnavailable> {
-        if self.ambiguous || self.slots.len() != sent.len() {
-            return Err(NativeUnavailable::Incomplete);
-        }
-        let mut entries = Vec::with_capacity(self.slots.len());
-        for (slot, item) in self.slots.into_iter().zip(sent) {
-            let after_digest = native_item_digest(item).ok_or(NativeUnavailable::Fidelity)?;
-            if after_digest != slot.digest {
-                // The builder emitted bytes the seams did not predict; the
-                // relation would be a guess.
-                return Err(NativeUnavailable::Fidelity);
-            }
-            let send_transforms = slot.transforms.clone();
-            entries.push(match slot.durable_index {
-                Some(durable_index) => NativeHistoryMappingEntry::durable(
-                    durable_index,
-                    slot.before_digest,
-                    after_digest,
-                    send_transforms,
-                    slot.reminder_input,
-                ),
-                None => NativeHistoryMappingEntry::request_only_insertion(
-                    after_digest,
-                    send_transforms,
-                    slot.reminder_input,
-                ),
-            });
-        }
-        let send = crate::persistence::native::history_boundary(sent)?;
-        NativeHistoryTransformMapping::checked(durable, send, entries)
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

@@ -4243,7 +4243,6 @@ impl MvpAgent {
             persisted_goal_mode,
             persisted_workflow_runs,
             persisted_announcement_state,
-            persisted_native_form_latch,
             session_meta,
             persisted_agent_profile,
             model_agent_type,
@@ -4344,7 +4343,6 @@ impl MvpAgent {
             std::sync::Arc::new(TerminalRunner::new(notifier, session_info.id.clone()))
         };
         let mut startup_hints = startup_hints_from_meta(session_meta, init.meta.as_ref());
-        startup_hints.inherited_native_form_latch = persisted_native_form_latch;
         let hunk_plan = plan_hunk_tracking(
             init
                 .client_capabilities

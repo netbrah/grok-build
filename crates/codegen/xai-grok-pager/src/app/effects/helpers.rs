@@ -727,88 +727,20 @@ pub(crate) struct EffectMeta {
     /// Auth URL poll abort handle and request sequence (installed on `AppView.auth_url_poll_handle` when the seq still matches).
     pub auth_url_poll_handle: Option<(u64, tokio::task::AbortHandle)>,
 }
-/// Extract the first user prompt text from a session's `chat_history.jsonl`.
-///
-/// Returns the first line of the `<user_query>` content (if present), or the first line of the raw user message text.
-pub(super) fn extract_first_user_prompt(
+pub(super) fn session_preview(
     info: &xai_grok_shell::session::info::Info,
-) -> Option<String> {
-    use std::io::BufRead;
-    let history_path = xai_grok_shell::session::persistence::session_dir(info)
-        .join("chat_history.jsonl");
-    let file = std::fs::File::open(history_path).ok()?;
-    let reader = std::io::BufReader::new(file);
-    for line in reader.lines() {
-        let line = line.ok()?;
-        let v: serde_json::Value = serde_json::from_str(&line).ok()?;
-        if v.get("type").and_then(|t| t.as_str()) != Some("user") {
-            continue;
-        }
-        let content = v.get("content");
-        let text = content
-            .and_then(|c| c.as_array())
-            .and_then(|arr| {
-                arr
-                    .iter()
-                    .find_map(|block| {
-                        if block.get("type")?.as_str()? == "text" {
-                            block.get("text")?.as_str().map(String::from)
-                        } else {
-                            None
-                        }
-                    })
-            })
-            .or_else(|| content.and_then(|c| c.as_str()).map(String::from))?;
-        if let Some(start) = text.find("<user_query>")
-            && let Some(after) = text.get(start + "<user_query>".len()..)
-        {
-            let end = after.find("</user_query>").unwrap_or(after.len());
-            let Some(query) = after.get(..end) else {
-                continue;
-            };
-            let query = query.trim();
-            if !query.is_empty() && !query.starts_with('<') {
-                return Some(query.to_string());
-            }
-        }
-    }
-    None
+) -> (Option<String>, usize, usize) {
+    let home = xai_grok_shell::util::grok_home::grok_home();
+    let history = xai_grok_shell::session::SessionTranscriptReader::open_in(
+        &home,
+        &info.cwd,
+        info.id.0.as_ref(),
+    )
+        .and_then(|snapshot| snapshot.chat_history())
+        .unwrap_or_default();
+    crate::views::session_picker::transcript_preview(&history)
 }
-/// Typed deserialization so schema drift is caught at compile time.
-/// Synthetic user messages (auto-continue, doom-loop) are excluded.
-pub(super) fn count_chat_history_stats(history_path: &Path) -> (usize, usize) {
-    use std::io::BufRead;
-    use xai_grok_shell::sampling::{
-        AssistantItem, ConversationItem, SyntheticReason, UserItem,
-    };
-    let mut turn_count = 0usize;
-    let mut tool_call_count = 0usize;
-    let Ok(file) = std::fs::File::open(history_path) else {
-        return (0, 0);
-    };
-    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
-        match serde_json::from_str::<ConversationItem>(&line) {
-            Ok(
-                ConversationItem::User(
-                    UserItem { synthetic_reason: SyntheticReason::Human, .. },
-                ),
-            ) => turn_count += 1,
-            Ok(ConversationItem::Assistant(AssistantItem { ref tool_calls, .. })) => {
-                tool_call_count += tool_calls.len();
-            }
-            // A hosted tool_search pair is neither a user turn nor a model tool call: it is
-            // provider-minted state the harness replays. Counting it as a tool call would
-            // inflate the card's "N tool calls" figure for a search the model did not make.
-            Ok(ConversationItem::Discovery { .. }) => {}
-            // Every other decode outcome — a row of another shape, or a serde error from
-            // schema drift — is swallowed here on purpose: this scanner only feeds a
-            // cosmetic counter, and the loader (`session/storage/jsonl`) is where a torn or
-            // drifted row is attributed and quarantined.
-            _ => {}
-        }
-    }
-    (turn_count, tool_call_count)
-}
+
 pub(super) async fn send_logout(tx: &AcpAgentTx) {
     let req = acp::ExtRequest::new(
         "x.ai/auth/logout",

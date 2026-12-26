@@ -33,7 +33,7 @@ async fn leader_reattach_completion_roundtrips_durable_log() {
     // The completed turn must have persisted a durable, replayable `turn_completed` record carrying the real stop reason
     let rec = cluster
         .wait_for_turn_completed(STREAM_TIMEOUT)
-        .expect("turn_completed persisted to updates.jsonl");
+        .expect("turn_completed persisted to the journal");
     assert_eq!(
         rec["stop_reason"], "end_turn",
         "completed turn must record stop_reason=end_turn, got {rec}"

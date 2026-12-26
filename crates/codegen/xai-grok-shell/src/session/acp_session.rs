@@ -692,9 +692,7 @@ pub(crate) struct PendingImageStrip {
     pub(crate) timed_out: bool,
     pub(crate) applying: bool,
 }
-/// A confirmed model-bound strip (XSWITCH-1, apex-ayl.58) awaiting its request's terminal.
-/// The mutation is unconditional (drop every Reasoning + BackendToolCall item), so the
-/// pending entry only carries the lifecycle flags; the dropped count is telemetry-only.
+/// Tracks terminal and timeout ownership after a model-bound retry.
 pub(crate) struct PendingModelBoundStrip {
     pub(crate) timed_out: bool,
     pub(crate) applying: bool,
@@ -763,11 +761,6 @@ pub(crate) struct SessionActor {
     /// Prompt-scoped on the actor: auto-recovery, stop-hook continuations, and the goal loop re-enter the turn loop within one prompt.
     /// A loop-local counter would reset the cap (exhaustion itself triggers auto-recovery).
     pub(crate) transient_retries_prompt_total: std::cell::Cell<u32>,
-    /// Ruling 8/9/10/14 (kp-u4) session form latch (`d2_sent_since_cut` +
-    /// positional thinking-cut index), shared with `SessionHandle` so subagent
-    /// fork spawns snapshot it synchronously.
-    pub(crate) native_form_latch:
-        std::sync::Arc<parking_lot::Mutex<crate::session::persistence::NativeFormLatch>>,
     /// Start of the current transient-recovery episode (first failed attempt; cleared on a successful sample).
     /// Prompt-scoped with the counter above.
     pub(crate) transient_episode_start: std::cell::Cell<Option<tokio::time::Instant>>,
@@ -1160,20 +1153,16 @@ pub(crate) struct SessionActor {
     /// Map presence owns the stream; a timeout clears the waiter without invalidating FIFO events already queued, and turn/cancel boundaries revoke abandoned ownership.
     pub(crate) turn_stream_drained:
         parking_lot::Mutex<std::collections::HashMap<xai_grok_sampler::RequestId, StreamOwnership>>,
-    /// A server-confirmed image strip awaiting proof that the stripped retry helped.
-    /// URLs are buffered by request id on `ImagesStripped`.
-    /// They persist to stored history only when that request's `Completed` arrives, and drop on `Failed`.
+    /// Buffer a single rejected URL until this request's terminal can deliver the notice.
     pub(crate) pending_image_strip: parking_lot::Mutex<
         std::collections::HashMap<xai_grok_sampler::RequestId, PendingImageStrip>,
     >,
-    /// A server-confirmed model-bound strip (XSWITCH-1, apex-ayl.58) awaiting its
-    /// request's terminal (`Completed` or `Failed`), buffered by request id on
-    /// `ModelBoundStateStripped`. Persists via the same disk-acked seam as the
-    /// image strip so the next turn does not re-send the encitem markers.
+    /// Request ownership for model-bound retry cleanup. The sampler attaches
+    /// any accepted suppression to its response.
     pub(crate) pending_model_bound_strip: parking_lot::Mutex<
         std::collections::HashMap<xai_grok_sampler::RequestId, PendingModelBoundStrip>,
     >,
-    /// Serializes durable image-strip writes with conversation rewinds.
+    /// Orders retry notices with conversation rewinds.
     pub(crate) image_strip_rewrite_barrier: ImageStripRewriteBarrier,
     /// Handle to the per-session `xai-grok-sampler` actor.
     /// Live sessions get a real handle from `spawn_session_actor`; tests and other constructor sites use `SamplerHandle::noop()`.
@@ -1509,20 +1498,6 @@ fn save_prompt_context(session_info: &SessionInfo, prompt_context: &xai_grok_age
     }
 }
 const SYSTEM_PROMPT_FILENAME: &str = "system_prompt.txt";
-/// Synchronously and atomically rewrite `{session_dir}/chat_history.jsonl`.
-/// `chat_state_handle.replace_conversation` persists the same content, but only after two async actor hops.
-/// Whichever atomic `rename` lands last wins and the content is identical, so the two writers can never produce a torn file.
-fn persist_chat_history_jsonl_sync(session_info: &SessionInfo, conversation: &[ConversationItem]) {
-    if let Err(error) = crate::session::persistence::enqueue_guarded_legacy_replace(
-        session_info,
-        conversation.to_vec(),
-    ) {
-        tracing::warn!(
-            ?error,
-            "legacy snapshot could not reach its persistence FIFO"
-        );
-    }
-}
 /// Persist the exact rendered system prompt to `{session_dir}/system_prompt.txt`.
 /// Should match the first System entry in `chat_history.jsonl` modulo trailing newlines (`canonical_system_prompt_eq`).
 /// A trailing-newline-only difference is benign; this artifact is a convenience mirror, and the conversation head stays the source of truth.
@@ -2083,14 +2058,8 @@ mod idle_resume_tests;
 #[path = "acp_session_tests/image_strip_tests.rs"]
 mod image_strip_tests;
 #[cfg(test)]
-#[path = "acp_session_tests/model_bound_strip_tests.rs"]
-mod model_bound_strip_tests;
-#[cfg(test)]
 #[path = "acp_session_tests/inline_auto_compact_flow_tests.rs"]
 mod inline_auto_compact_flow_tests;
-#[cfg(test)]
-#[path = "acp_session_tests/session_model_slot_tests.rs"]
-mod session_model_slot_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/laziness/laziness_debug_tests.rs"]
 mod laziness_debug_tests;
@@ -2122,11 +2091,11 @@ mod media_gen_auth_retry_tests;
 #[path = "acp_session_tests/media_gen_batch_limit_tests.rs"]
 mod media_gen_batch_limit_tests;
 #[cfg(test)]
-#[path = "acp_session_tests/native_history_policy_tests.rs"]
-pub(crate) mod native_history_policy_tests;
-#[cfg(test)]
 #[path = "acp_session_tests/memory_config_tests.rs"]
 mod memory_config_tests;
+#[cfg(test)]
+#[path = "acp_session_tests/model_bound_strip_tests.rs"]
+mod model_bound_strip_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/parallel_dispatch_tests.rs"]
 mod parallel_dispatch_tests;
@@ -2139,6 +2108,12 @@ mod rate_limit_backoff_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/sampling_trace_tests.rs"]
 mod sampling_trace_tests;
+#[cfg(test)]
+#[path = "acp_session_tests/search_mode_resume_tests.rs"]
+mod search_mode_resume_tests;
+#[cfg(test)]
+#[path = "acp_session_tests/session_model_slot_tests.rs"]
+mod session_model_slot_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/session_thread_tests.rs"]
 mod session_thread_tests;
@@ -2173,12 +2148,6 @@ mod turn_end_guard_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn_end_reporting_tests.rs"]
 mod turn_end_reporting_tests;
-#[cfg(test)]
-#[path = "acp_session_tests/native_messages_replay_tests.rs"]
-mod native_messages_replay_tests;
-#[cfg(test)]
-#[path = "acp_session_tests/wire_order_tests.rs"]
-mod wire_order_tests;
 #[cfg(test)]
 #[path = "acp_session_tests/turn/turn_start_anchor_tests.rs"]
 mod turn_start_anchor_tests;

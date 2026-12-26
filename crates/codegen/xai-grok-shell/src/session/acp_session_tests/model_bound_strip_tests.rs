@@ -283,7 +283,7 @@ async fn rewind_cancels_queued_model_bound_strip() {
         .run_until(async {
             let (gateway_tx, _gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let persistence_tx = rewind_owner(None);
             let actor =
                 Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
             seed(&actor, model_bound_history()).await;
@@ -568,7 +568,8 @@ async fn order_400_commits_overlay_only_on_accepted_response() {
             );
 
             assert!(!persist_rx.drain().into_iter().any(|record| matches!(
-                record, xai_chat_state::PersistenceRecord::ReplaceHistoryForStrip(_)
+                record,
+                xai_chat_state::PersistenceRecord::ReplaceHistory(_)
             )));
             let (response, _) = collected.result.expect("checked ok");
             actor

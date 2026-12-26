@@ -190,6 +190,265 @@ async fn client_that_cannot_draw_the_row_never_builds_one() {
         .await;
 }
 
+async fn append_turn(
+    adapter: &crate::session::storage::JsonlStorageAdapter,
+    info: &crate::session::info::Info,
+    prompt: &str,
+    response: &str,
+) {
+    use crate::session::storage::{SessionUpdate, StorageAdapter};
+    use agent_client_protocol as acp;
+    use xai_grok_sampling_types::ConversationItem;
+    let mut question = ConversationItem::user(prompt);
+    question.set_prompt_index(0);
+    let chunk = |text: &str| {
+        acp::ContentChunk::new(acp::ContentBlock::Text(acp::TextContent::new(
+            text.to_string(),
+        )))
+    };
+    for (item, update) in [
+        (
+            question,
+            acp::SessionUpdate::UserMessageChunk(chunk(prompt)),
+        ),
+        (
+            ConversationItem::assistant(response),
+            acp::SessionUpdate::AgentMessageChunk(chunk(response)),
+        ),
+    ] {
+        adapter.append_chat_message(info, &item).await.unwrap();
+        let notification = acp::SessionNotification::new(info.id.clone(), update);
+        adapter
+            .append_update(info, &SessionUpdate::Acp(Box::new(notification)))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn readers_follow_the_same_branch_across_roll_and_writer_takeover() {
+    use crate::session::memory::transcript_reader::{
+        JsonlTranscriptReader, SessionTranscriptReader, TranscriptRead,
+    };
+    use crate::session::persistence::{TestGrokHomeGuard, default_model_id, session_dir};
+    use crate::session::storage::{
+        JsonlStorageAdapter, StorageAdapter, journal_v2, search, stream_replay_updates_at,
+    };
+    use agent_client_protocol as acp;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let home = tempfile::tempdir().unwrap();
+            let _home = TestGrokHomeGuard::set(home.path());
+            let (mut actor, _rx) = emitter_fixture(Client::WithoutTheRow).await;
+            let session = Arc::get_mut(&mut actor).unwrap();
+            session.session_info.id = acp::SessionId::new(uuid::Uuid::new_v4().to_string());
+            session.session_info.cwd = home.path().to_string_lossy().into_owned();
+            let adapter = JsonlStorageAdapter::with_root(home.path().to_owned());
+            let info = &session.session_info;
+            assert!(
+                session
+                    .build_status_context()
+                    .await
+                    .transcript_path
+                    .is_none()
+            );
+            adapter.open_writer(info).await.unwrap();
+            assert!(
+                session
+                    .build_status_context()
+                    .await
+                    .transcript_path
+                    .is_none()
+            );
+            adapter
+                .init_session(info, default_model_id())
+                .await
+                .unwrap();
+            let first = session
+                .build_status_context()
+                .await
+                .transcript_path
+                .unwrap();
+            assert!(Path::new(&first).is_file());
+            assert_eq!(session.get_transcript_path().as_ref(), Some(&first));
+            let dir = session_dir(info);
+            let parked = home.path().join("parked-segment");
+            std::fs::rename(&first, &parked).unwrap();
+            let missing = session.build_status_context().await.transcript_path;
+            std::fs::rename(parked, &first).unwrap();
+            assert!(
+                missing.is_none(),
+                "a writer handle alone cannot prove a path exists"
+            );
+            append_turn(&adapter, info, "obsolete", "discarded").await;
+            adapter
+                .update_session_title(info, "obsolete".into())
+                .await
+                .unwrap();
+            let old = adapter.sync_and_pin(info).await.unwrap();
+            let stale = search::extract_session_content(&dir, u64::MAX).unwrap();
+            assert!(stale.text.contains("discarded"));
+            let roll_dir = dir.clone();
+            tokio::task::spawn_blocking(move || journal_v2::force_roll(&roll_dir))
+                .await
+                .unwrap()
+                .unwrap();
+            let rolled = session
+                .build_status_context()
+                .await
+                .transcript_path
+                .unwrap();
+            assert_ne!(first, rolled);
+            assert!(Path::new(&rolled).is_file());
+            assert!(!(stale.is_current)());
+
+            adapter.close_writer(info).await.unwrap();
+            adapter.open_writer(info).await.unwrap();
+            let expected = xai_chat_state::CompactionSnapshot::of(&old.chat_history().unwrap());
+            adapter
+                .checked_replace(info, expected, Vec::new(), Some(0))
+                .await
+                .unwrap();
+            append_turn(&adapter, info, "replacement", "accepted").await;
+            adapter
+                .update_session_title(info, "replacement".into())
+                .await
+                .unwrap();
+            let live = adapter.sync_and_pin(info).await.unwrap();
+            let next = session
+                .build_status_context()
+                .await
+                .transcript_path
+                .unwrap();
+            assert!(Path::new(&next).is_file());
+            assert_ne!(rolled, next);
+            assert_eq!(live.active_segment(), Some(Path::new(&next)));
+            assert_eq!(session.get_transcript_path().as_ref(), Some(&next));
+
+            let read = TranscriptRead {
+                session_id: info.id.to_string(),
+                session_dir: dir.clone(),
+                head: xai_chat_state::TurnHead {
+                    branch: 1,
+                    history_revision: 2,
+                    item_count: 2,
+                    install_generation: 1,
+                    switch_gen: 0,
+                },
+                source_prompt_index: 0,
+                max_bytes: 4096,
+                max_items: 10,
+                cancel: tokio_util::sync::CancellationToken::new(),
+            };
+            let capture = |pin| {
+                let turn = JsonlTranscriptReader.read_pinned(&read, pin).unwrap();
+                serde_json::to_string(&turn).unwrap()
+            };
+            assert!(capture(&old).contains("discarded"));
+            let index = search::extract_session_content(&dir, u64::MAX).unwrap();
+            assert!((index.is_current)());
+            let rows = adapter.list_sessions(Some(&info.cwd)).await.unwrap();
+            let [row] = rows.as_slice() else {
+                panic!("picker should have one published session")
+            };
+            assert_eq!(row.info.id, info.id);
+            assert_eq!((row.num_messages, row.num_chat_messages), (2, 2));
+            let preview = adapter.load_prompts_only(info).await.unwrap();
+            assert_eq!(preview, ["replacement"]);
+            let mut replay = Vec::new();
+            let emitted = stream_replay_updates_at(&info.id.to_string(), home.path(), |update| {
+                replay.push(update)
+            })
+            .unwrap();
+            assert_eq!(emitted, crate::session::storage::ReplayEmission::Emitted);
+            assert_eq!(replay.len(), 2);
+            let params = serde_json::json!({"sessionId":info.id,"cwd":info.cwd,"offset":-2});
+            let request = acp::ExtRequest::new(
+                "x.ai/session/updates",
+                Arc::from(serde_json::value::to_raw_value(&params).unwrap()),
+            );
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let gateway = xai_acp_lib::AcpAgentGatewaySender::new(tx);
+            let rpc = crate::extensions::session_updates::handle(&request, &gateway)
+                .await
+                .unwrap();
+            let state_request = acp::ExtRequest::new(
+                "x.ai/session/state",
+                Arc::from(serde_json::value::to_raw_value(&params).unwrap()),
+            );
+            let state = crate::extensions::session_state::handle_state(&state_request)
+                .await
+                .unwrap();
+            let state: serde_json::Value = serde_json::from_str(state.0.get()).unwrap();
+            let summary = live.summary().unwrap();
+            assert_eq!(summary.generated_title.as_deref(), Some("replacement"));
+            assert_eq!(state["summary"], serde_json::to_value(summary).unwrap());
+            assert_eq!(
+                old.summary().unwrap().generated_title.as_deref(),
+                Some("obsolete")
+            );
+
+            let check_branch = |text: &str| {
+                assert!(text.contains("replacement"));
+                assert!(text.contains("accepted"));
+                assert!(!text.contains("obsolete"));
+                assert!(!text.contains("discarded"));
+            };
+            check_branch(&capture(&live));
+            check_branch(&index.text);
+            check_branch(&serde_json::to_string(&replay).unwrap());
+            check_branch(rpc.0.get());
+
+            let trace: std::collections::BTreeMap<_, _> = live.trace_files().collect();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(trace["summary.json"]).unwrap(),
+                state["summary"]
+            );
+            for column in ["updates.jsonl", "chat_history.jsonl"] {
+                assert_eq!(trace[column], live.bytes(column).unwrap());
+                check_branch(std::str::from_utf8(trace[column]).unwrap());
+            }
+
+            let (shared, _) = crate::session::export::ExportedSession::from_local_session(
+                info,
+                Some(live.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(shared.metadata.title.as_deref(), Some("replacement"));
+            assert_eq!(shared.messages.len(), 2);
+            check_branch(&serde_json::to_string(&shared.messages).unwrap());
+
+            for filtered in [false, true] {
+                let child = crate::session::info::Info {
+                    cwd: info.cwd.clone(),
+                    id: acp::SessionId::new(uuid::Uuid::new_v4().to_string()),
+                };
+                let options = crate::session::storage::CopySessionOptions {
+                    fork_filter: filtered,
+                    parent_session_id: Some(info.id.to_string()),
+                    ..Default::default()
+                };
+                adapter
+                    .copy_session_snapshot(info, &child, options, live.clone())
+                    .unwrap();
+                let copied = adapter.load_session(&child).await.unwrap();
+                assert_eq!(copied.chat_history.len(), 2);
+                check_branch(&serde_json::to_string(&copied.chat_history).unwrap());
+                if filtered {
+                    assert!(copied.updates.is_empty());
+                } else {
+                    assert_eq!(copied.updates.len(), 2);
+                    let updates = serde_json::to_string(&copied.updates).unwrap();
+                    check_branch(&updates);
+                    assert!(updates.contains(&child.id.to_string()));
+                    assert!(!updates.contains(&info.id.to_string()));
+                }
+            }
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn the_notification_payload_serializes_without_a_trigger_key() {
     tokio::task::LocalSet::new()

@@ -7,8 +7,19 @@ fn make_session_with_parent(root: &std::path::Path, cwd: &str, session_id: &str,
     let encoded = crate::util::grok_home::encode_cwd_dirname(cwd);
     let dir = root.join(&encoded).join(session_id);
     fs::create_dir_all(&dir).unwrap();
-    let summary = serde_json::json!({ "parent_session_id": parent_id });
-    fs::write(dir.join("summary.json"), summary.to_string()).unwrap();
+    write_child(&dir, session_id, cwd, parent_id, None);
+}
+fn write_child(dir: &std::path::Path, id: &str, cwd: &str, parent: &str, at: Option<&str>) {
+    let mut summary = crate::session::storage::search_content::test_summary(id, cwd, "title");
+    summary.parent_session_id = Some(parent.to_owned());
+    if let Some(when) = at {
+        summary.updated_at = when.parse().unwrap();
+    }
+    fs::write(
+        dir.join("summary.json"),
+        serde_json::to_vec(&summary).unwrap(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -66,20 +77,24 @@ fn duplicate_children_returns_newest_by_updated_at() {
     // Older child, earlier timestamp
     let old_dir = root.join(&encoded).join("old-child");
     fs::create_dir_all(&old_dir).unwrap();
-    fs::write(
-        old_dir.join("summary.json"),
-        r#"{"parent_session_id":"remote-parent","updated_at":"2026-01-01T10:00:00Z"}"#,
-    )
-    .unwrap();
+    write_child(
+        &old_dir,
+        "old-child",
+        cwd,
+        "remote-parent",
+        Some("2026-01-01T10:00:00Z"),
+    );
 
     // Newer child, later timestamp
     let new_dir = root.join(&encoded).join("new-child");
     fs::create_dir_all(&new_dir).unwrap();
-    fs::write(
-        new_dir.join("summary.json"),
-        r#"{"parent_session_id":"remote-parent","updated_at":"2026-06-01T10:00:00Z"}"#,
-    )
-    .unwrap();
+    write_child(
+        &new_dir,
+        "new-child",
+        cwd,
+        "remote-parent",
+        Some("2026-06-01T10:00:00Z"),
+    );
 
     let found = find_local_child_for_remote_in_root("remote-parent", cwd, &root);
     assert_eq!(
@@ -103,11 +118,7 @@ fn duplicate_children_equal_timestamps_stable_tiebreak() {
     for name in ["aaaa-uuid", "zzzz-uuid", "mmmm-uuid"] {
         let dir = root.join(&encoded).join(name);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("summary.json"),
-            format!(r#"{{"parent_session_id":"remote-tie","updated_at":"{same_ts}"}}"#),
-        )
-        .unwrap();
+        write_child(&dir, name, cwd, "remote-tie", Some(same_ts));
         dirs.push(dir);
     }
 

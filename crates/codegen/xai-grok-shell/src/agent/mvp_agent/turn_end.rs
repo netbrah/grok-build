@@ -290,19 +290,22 @@ async fn register_session(
         id: acp::SessionId::new(session_id.to_owned()),
         cwd: cwd.to_owned(),
     };
-    let summary_path = crate::session::persistence::session_dir(&info).join("summary.json");
+    let dir = crate::session::persistence::session_dir(&info);
     let summary = if reg.suppress {
         None
     } else {
-        tokio::time::timeout(SUMMARY_READ_TIMEOUT, tokio::fs::read(&summary_path))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .and_then(|bytes| {
-                serde_json::from_slice::<crate::session::persistence::Summary>(&bytes).ok()
-            })
-            .map(|s| s.session_summary)
-            .filter(|s| !s.is_empty())
+        tokio::time::timeout(
+            SUMMARY_READ_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                crate::session::SessionTranscriptReader::open(&dir)?.summary()
+            }),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(Result::ok)
+        .map(|s| s.session_summary)
+        .filter(|s| !s.is_empty())
     };
     if reg.first_prompt.is_some() || summary.is_some() {
         let upd_req = UpdateRequest {

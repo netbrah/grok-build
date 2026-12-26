@@ -697,9 +697,6 @@ impl MvpAgent {
                     persisted_goal_mode: None,
                     persisted_workflow_runs: Vec::new(),
                     persisted_announcement_state: None,
-                    persisted_native_form_latch: Some(
-                        crate::session::persistence::NativeFormLatch::default(),
-                    ),
                     session_meta: arguments.meta.as_ref(),
                     persisted_agent_profile: None,
                     prefetch: None,
@@ -1046,12 +1043,16 @@ impl MvpAgent {
             &session_info,
             backend.as_ref(),
             || {
-                if !self.session_registry.attach_waiter(&session_id)
+                if !self
+                    .session_registry
+                    .attach_waiter(&session_id)
                     .is_some_and(|waiter| waiter.same_channel(&load_guard.rx))
                 {
                     return Err(std::io::Error::other("session load was superseded"));
                 }
-                Ok(self.resident_handle(&session_id).map(|handle| handle.persistence_tx))
+                Ok(self
+                    .resident_handle(&session_id)
+                    .map(|handle| handle.persistence_tx))
             },
             crate::session::persistence::SessionDeps {
                 sampling_client: summary_client,
@@ -1206,7 +1207,9 @@ impl MvpAgent {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or_else(|| summary.prompt_display_cwd.clone());
-        if !self.session_registry.attach_waiter(&session_id)
+        if !self
+            .session_registry
+            .attach_waiter(&session_id)
             .is_some_and(|waiter| waiter.same_channel(&load_guard.rx))
         {
             return Err(acp::Error::invalid_params().data("session load was superseded"));
@@ -1216,9 +1219,11 @@ impl MvpAgent {
         {
             // The warm writer exited while Resume was in flight.
             self.take_session(&session_id);
-            let _ = previous.cmd_tx.send(crate::session::SessionCommand::Shutdown(
-                crate::session::ShutdownKind::Graceful,
-            ));
+            let _ = previous
+                .cmd_tx
+                .send(crate::session::SessionCommand::Shutdown(
+                    crate::session::ShutdownKind::Graceful,
+                ));
         }
         let restored_from_disk = if !self.is_resident(&session_id) {
             tracing::info!(
@@ -1267,6 +1272,21 @@ impl MvpAgent {
                         .map(|m| m.info().agent_type.clone()),
                 ),
             };
+            // A child prompt belongs to its delegated role. Let cold interactive
+            // startup install the root prompt in the checked initial rewrite,
+            // even when restoring the model will not trigger a switch.
+            let mut chat_history = chat_history;
+            if summary
+                .session_kind
+                .as_deref()
+                .is_some_and(|kind| kind.starts_with("subagent"))
+                && matches!(
+                    chat_history.first(),
+                    Some(crate::sampling::ConversationItem::System(_))
+                )
+            {
+                chat_history.remove(0);
+            }
             let load_is_current = self
                 .spawn_and_register_session(
                     init,
@@ -1293,7 +1313,6 @@ impl MvpAgent {
                         persisted_goal_mode: _persisted_goal_mode,
                         persisted_workflow_runs,
                         persisted_announcement_state,
-                        persisted_native_form_latch: summary.native_form_latch,
                         session_meta: request_meta.as_ref(),
                         persisted_agent_profile: restore_profile,
                         model_agent_type: restore_model_agent_type.as_deref(),
@@ -1543,12 +1562,19 @@ impl MvpAgent {
                 "Skipping session replay (session/resume, or a noReplay load)"
             );
             (
-                Self::extract_initial_tokens_from_updates(&updates_file_path),
+                {
+                    let path = updates_file_path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        Self::extract_initial_tokens_from_updates(&path)
+                    })
+                    .await
+                    .unwrap_or_default()
+                },
                 Vec::new(),
                 Vec::new(),
             )
         } else {
-            let (tokens, replay_end_offset, unfinished_subagents) = self
+            let (tokens, replay_cursor, unfinished_subagents) = self
                 .replay_session_updates(
                     &session_id,
                     &cwd,
@@ -1562,15 +1588,18 @@ impl MvpAgent {
             let cursor_mark_replay = cursor.is_none();
             let _timer = crate::instrumentation_timer!("session.delta_flush_replay");
             let completions = match self.flush_session(&session_id).await {
-                Ok(()) => self.replay_session_updates_from_offset_enqueue(
-                    &session_id,
-                    &updates_file_path,
-                    replay_end_offset,
-                    persist_data.as_ref(),
-                    target_client_id.as_ref(),
-                    cursor_mark_replay,
-                    skip_local_background_tasks_replay,
-                ),
+                Ok(()) => {
+                    self.replay_session_updates_from_offset_enqueue(
+                        &session_id,
+                        &updates_file_path,
+                        replay_cursor,
+                        persist_data.as_ref(),
+                        target_client_id.as_ref(),
+                        cursor_mark_replay,
+                        skip_local_background_tasks_replay,
+                    )
+                    .await
+                }
                 Err(reason) => {
                     tracing::warn!(
                         session_id = %session_id.0,
@@ -1593,6 +1622,7 @@ impl MvpAgent {
         let reconcile_completions = {
             let _timer = crate::instrumentation_timer!("session.reconcile_stale_tasks");
             self.reconcile_stale_background_tasks(&session_id, &updates_file_path)
+                .await
         };
         for rx in reconcile_completions {
             let _ = rx.await;
@@ -1607,8 +1637,13 @@ impl MvpAgent {
         updates_file_path: Option<&std::path::Path>,
         persistence: &crate::session::persistence::PersistenceHandle,
     ) -> Option<crate::session::interrupted_turn::InterruptedTurn> {
-        let session_dir = updates_file_path?.parent()?;
-        let turn = crate::session::interrupted_turn::detect_interrupted_turn(session_dir, summary)?;
+        let session_dir = updates_file_path?.parent()?.to_owned();
+        let summary = summary.clone();
+        let turn = tokio::task::spawn_blocking(move || {
+            crate::session::interrupted_turn::detect_interrupted_turn(&session_dir, &summary)
+        })
+        .await
+        .ok()??;
         tracing::warn!(
             session_id = %session_id.0,
             trace_turn = turn.trace_turn,
@@ -1635,7 +1670,6 @@ impl MvpAgent {
                 "load_session: failed to persist the interrupted-turn marker"
             );
         }
-        turn.close_events_turn(session_dir);
         Some(turn)
     }
     /// Uploads the `turn_result.json` the dead process never wrote, so the trace turn is not left with start-of-turn artifacts only.

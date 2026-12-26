@@ -4422,7 +4422,7 @@ fn client_answer_splice_omits_legacy_drop_metadata_without_rewriting_storage() {
 }
 
 #[test]
-fn native_history_pure_author_carrier_lowering_preserves_identity() {
+fn responses_lowering_preserves_call_identity() {
     let raw = serde_json::json!({"type":"tool_search_call","id":"tsc_provider_u4","call_id":"call_u4","execution":"client","status":"completed","arguments":{"query":"lookup"}});
     let call = tool_search::ToolSearchItem::from_wire(raw.clone()).unwrap();
     assert_eq!(call.call_id(), Some("call_u4"));

@@ -408,8 +408,11 @@ async fn new_event_types_fire_and_receive_correct_envelope() {
             disabled: Default::default(),
         };
 
-        let results =
-            dispatcher::dispatch_non_blocking(&registry, case.event_name, &envelope, &ctx).await;
+        let results = if case.event_name == HookEventName::PreCompact {
+            dispatcher::dispatch_prompt_gate(&registry, &envelope, &ctx).await.results
+        } else {
+            dispatcher::dispatch_non_blocking(&registry, case.event_name, &envelope, &ctx).await
+        };
 
         assert_eq!(
             results.len(),

@@ -1,5 +1,7 @@
 use async_trait::async_trait;
-use std::io::{self, BufRead, BufReader, Seek, Write};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{self, BufRead, BufReader, Seek};
 use std::path::{Path, PathBuf};
 
 use crate::extensions::notification::SessionNotification;
@@ -13,13 +15,14 @@ use agent_client_protocol as acp;
 use xai_grok_sampling_types::ReasoningEffort;
 use xai_grok_workspace::session::file_state::RewindPoint;
 
+pub(crate) mod journal_v2;
 pub mod jsonl;
 pub(crate) mod relocation;
 mod replay;
 #[cfg(test)]
 mod replay_tests;
 pub mod search;
-mod search_content;
+pub(crate) mod search_content;
 pub(crate) mod summary_write;
 
 /// The session search index moved to its own crate; re-exported here so `session::storage::search_fts::…` keeps resolving for its consumers.
@@ -40,35 +43,7 @@ pub(crate) const UPDATES_FILE: &str = "updates.jsonl";
 /// Write `bytes` to `path` by writing a uniquely named sibling temp file and renaming it over the target.
 /// A crash or a concurrent writer never leaves a torn file; the temp is removed on failure.
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_bytes_atomic_with(path, bytes, sync_file_durable, || {
-        sync_parent_dir_durable(path)
-    })
-}
-
-fn write_bytes_atomic_with(
-    path: &Path,
-    bytes: &[u8],
-    sync_file: impl Fn(&std::fs::File) -> io::Result<()>,
-    sync_parent: impl Fn() -> io::Result<()>,
-) -> io::Result<()> {
-    let tmp = temp_sibling(path);
-    let write_synced = || -> io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        // NTFS/ext4 journal a rename as old-file-or-new-file only when the new file's data is already flushed
-        // Without this fsync a power loss can leave the committed rename in place with zero-length content
-        sync_file(&file)
-    };
-    // Old-or-new only covers replacing a file, whose direntry is already durable A first-time create (a session's first summary.json) has no old file.
-    // Its new entry can vanish on power loss until the parent directory is synced A retry after a rename whose parent sync failed sees the file present and cannot tell create from replace.
-    // So every successful rename pays the parent sync.
-    match write_synced().and_then(|()| std::fs::rename(&tmp, path)) {
-        Ok(()) => sync_parent(),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    xai_grok_config::session_io::publish(path, bytes, true)
 }
 
 /// Flush `file` to stable storage. On Apple targets `File::sync_all` already issues
@@ -92,17 +67,10 @@ pub(crate) fn sync_file_durable(_file: &std::fs::File) -> io::Result<()> {
 /// `sync_all` is `F_FULLFSYNC`, as for files.
 #[cfg(unix)]
 pub(crate) fn sync_dir_durable(dir: &Path) -> io::Result<()> {
-    std::fs::File::open(dir)?.sync_all()
+    xai_grok_config::session_io::sync_dir(dir)
 }
 
-#[cfg(windows)]
-pub(crate) fn sync_dir_durable(_dir: &Path) -> io::Result<()> {
-    // Windows has no supported directory-handle fsync
-    // NTFS journals directory metadata, which can roll a very recent create back to absent but never to garbage
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 pub(crate) fn sync_dir_durable(_dir: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -110,40 +78,16 @@ pub(crate) fn sync_dir_durable(_dir: &Path) -> io::Result<()> {
     ))
 }
 
-/// Fsync `<cwd_dir>/.cwd` if present.
-/// Hash-encoded path recovery must not be frozen to a torn marker when a later parent-dir sync makes its direntry durable.
-/// Open write-capable: Windows `FlushFileBuffers` on a read-only handle cannot persist the bytes.
-pub(crate) fn sync_cwd_marker_if_present(cwd_dir: &Path) -> io::Result<()> {
-    sync_cwd_marker_if_present_with(cwd_dir, sync_file_durable)
-}
-
 pub(crate) fn sync_cwd_marker_if_present_with(
     cwd_dir: &Path,
     sync_file: impl Fn(&std::fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     let cwd_file = cwd_dir.join(".cwd");
-    match std::fs::OpenOptions::new().write(true).open(&cwd_file) {
+    match xai_grok_config::session_io::open(&cwd_file) {
         Ok(file) => sync_file(&file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
-}
-
-pub(crate) fn sync_parent_dir_durable(path: &Path) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    sync_dir_durable(parent)
-}
-
-/// Run `create` (a `create_dir_all`-style creation of `dir`), then [`sync_dir_durable`] every directory that gained a new entry.
-/// The created chain itself then survives power loss; fsyncing a file only makes its own direntry durable, not the directories above it.
-/// The ancestors are snapshotted before `create` because afterwards the whole chain exists; an already-existing occupied chain pays no sync.
-pub(crate) fn create_dir_all_durable(
-    dir: &Path,
-    create: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
-    create_dir_all_durable_with(dir, create, sync_dir_durable)
 }
 
 pub(crate) fn create_dir_all_durable_with(
@@ -194,14 +138,7 @@ fn is_fs_root(path: &Path) -> bool {
         .is_none_or(|parent| parent.as_os_str().is_empty())
 }
 
-pub(crate) async fn write_bytes_atomic_async(path: &Path, bytes: Vec<u8>) -> io::Result<()> {
-    let path = path.to_owned();
-    tokio::task::spawn_blocking(move || write_bytes_atomic(&path, &bytes))
-        .await
-        .map_err(io::Error::other)?
-}
-
-fn to_jsonl_bytes<T: serde::Serialize>(items: &[T]) -> io::Result<Vec<u8>> {
+pub(crate) fn to_jsonl_bytes<T: serde::Serialize>(items: &[T]) -> io::Result<Vec<u8>> {
     let mut content = Vec::new();
     for item in items {
         serde_json::to_writer(&mut content, item)
@@ -211,208 +148,32 @@ fn to_jsonl_bytes<T: serde::Serialize>(items: &[T]) -> io::Result<Vec<u8>> {
     Ok(content)
 }
 
-pub(crate) fn write_jsonl_atomic<T: serde::Serialize>(path: &Path, items: &[T]) -> io::Result<()> {
-    write_bytes_atomic(path, &to_jsonl_bytes(items)?)
-}
-
-pub(crate) async fn write_jsonl_atomic_async<T: serde::Serialize>(
-    path: &Path,
-    items: &[T],
-) -> io::Result<()> {
-    write_bytes_atomic_async(path, to_jsonl_bytes(items)?).await
-}
-
-/// A unique sibling temp path, e.g. `summary.json` becomes `summary.json.<uuid>.tmp`.
-fn temp_sibling(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".{}.tmp", uuid::Uuid::now_v7()));
-    PathBuf::from(name)
-}
-
-/// Rebuild the derived `chat_history.jsonl` cache from `updates.jsonl`, the durable source of truth.
-///
-/// A session then restores from its update stream alone — EXCEPT for discovery rows,
-/// which the update stream cannot carry at all. See [`chat_rebuild::RebuildOutcome`] and
-/// `chat_rebuild::rebuild_chat_history` for the fail-closed rule that keeps that gap from
-/// being a silent A-26 drop.
+/// Rebuild missing legacy chat in memory. A caller can only publish it as part
+/// of a complete v2 import.
 pub(crate) mod chat_rebuild {
     use std::collections::{HashMap, HashSet};
     use std::io;
-    use std::path::Path;
 
     use agent_client_protocol as acp;
 
-    use super::{CHAT_HISTORY_FILE, SessionUpdate, UPDATES_FILE, UpdatesIterator};
+    use super::SessionUpdate;
     use crate::sampling::{
         AssistantItem, ContentPart, ConversationItem, SyntheticReason, ToolCall, UserItem,
     };
 
-    /// What one [`rebuild_chat_history`] pass did.
-    ///
-    /// `lost_discovery_rows` is returned rather than only logged for the same reason the
-    /// loader's counter is (cut review W21R1-01): a claim that lives solely in a
-    /// `tracing` field is a claim no test can defend.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub(crate) struct RebuildOutcome {
-        /// Items in the cache the pass ended up standing.
-        pub(crate) items: usize,
-        /// Discovery rows the durable update stream cannot reproduce, and that a publish
-        /// would therefore have destroyed. Non-zero means the pass refused to publish.
-        pub(crate) lost_discovery_rows: usize,
-        /// Whether the rebuilt cache replaced the previous one.
-        pub(crate) published: bool,
-    }
-
-    /// Rebuild `chat_history.jsonl` from `updates.jsonl` alone. Builds a temp file and renames it over the target.
-    /// A failed rebuild leaves the existing cache intact rather than a truncated partial that load would trust.
-    ///
-    /// **A-26 fail-closed rule (cut review WAJ21R2-01, a second F-7-class BLOCK).** The
-    /// reducer's arm set is `UserMessageChunk` / `AgentMessageChunk` / `ToolCall` /
-    /// `ToolCallUpdate` plus `CompactionCheckpoint`, and `SessionUpdate` (both the ACP and
-    /// the xai enum) has NO discovery-bearing variant, so a rebuild emits ZERO discovery
-    /// rows — provably, not by omission. A cache that already carries a
-    /// `tool_search_call` / `tool_search_output` pair would therefore be replaced by a
-    /// history with no record of any loaded tool, every resumed request going out as if no
-    /// tools had ever been loaded, with nothing to show the loss. That is the A-26 silent
-    /// drop this campaign's ruling names, so the pass now compares the rows it can emit
-    /// against the rows already on disk and REFUSES to publish when it would lose any,
-    /// reporting the count instead. Reachable on every resume via
-    /// `jsonl::ensure_chat_history` and after every pull via `remote::pull`'s unconditional
-    /// rebuild.
-    ///
-    /// FIXING it (not this cut): give the update stream a discovery-bearing variant so the
-    /// reducer can re-emit the provider bytes, or copy the surviving rows into the rebuild
-    /// at a position that keeps each pair whole. Both need apex-waj.5 to mint a Discovery
-    /// item from a live response first — nothing in-tree can today (`conversation/responses.rs`
-    /// decode seam, F-7 BLOCK).
-    pub(crate) fn rebuild_chat_history(dir: &Path) -> io::Result<RebuildOutcome> {
-        use std::io::{Seek, Write};
-
-        let _native_guard =
-            super::jsonl::guard_non_native_history_target(&dir.join(CHAT_HISTORY_FILE))?;
-        let updates_path = dir.join(UPDATES_FILE);
-        let Some(iter) = UpdatesIterator::open(&updates_path)? else {
-            // No stream at all: nothing was rebuilt and nothing was lost.
-            return Ok(RebuildOutcome::default());
-        };
-
-        let chat_path = dir.join(CHAT_HISTORY_FILE);
-        let tmp_path = dir.join(format!("{CHAT_HISTORY_FILE}.{}.tmp", uuid::Uuid::now_v7()));
-        let file = std::fs::File::create(&tmp_path)?;
-        let mut writer = std::io::BufWriter::new(file);
+    pub(crate) fn from_bytes(bytes: &[u8]) -> io::Result<Vec<ConversationItem>> {
+        let mut items = Vec::new();
         let mut reducer = ChatReducer::new();
-
-        /// One row out, counting the discovery rows this pass could put on disk.
-        /// Structurally 0 today: the reducer has no arm that can mint one (see the fn's
-        /// doc). Counting it rather than asserting it means a future arm that DOES emit
-        /// discovery rows closes the gap without touching the guard below.
-        fn emit(
-            item: &ConversationItem,
-            writer: &mut std::io::BufWriter<std::fs::File>,
-            emitted_discovery: &mut usize,
-        ) {
-            if item.discovery().is_some() {
-                *emitted_discovery += 1;
-            }
-            if let Ok(line) = serde_json::to_string(item) {
-                let _ = writer.write_all(line.as_bytes());
-                let _ = writer.write_all(b"\n");
-            }
-        }
-
-        let mut emitted_discovery = 0usize;
-        for result in iter {
-            let update = match result {
-                Ok(u) => u,
-                Err(_) => continue,
-            };
-
-            for item in reducer.process(&update) {
-                emit(&item, &mut writer, &mut emitted_discovery);
-            }
-
-            // CompactionCheckpoint: truncate file and reset
+        for update in super::journal_v2::decode_updates(bytes)? {
+            items.extend(reducer.process(&update));
             if reducer.should_truncate() {
                 reducer.clear_truncate_flag();
-                emitted_discovery = 0;
-                let _ = writer.seek(std::io::SeekFrom::Start(0));
-                let _ = writer.get_mut().set_len(0);
+                items.clear();
             }
         }
-
-        for item in reducer.flush() {
-            emit(&item, &mut writer, &mut emitted_discovery);
-        }
-
-        if let Err(e) = writer.flush() {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        drop(writer);
-
-        // A-26 fail-closed gate (cut review WAJ21R2-01): never publish a cache that
-        // silently loses a provider-minted discovery row.
-        let (on_disk_discovery, on_disk_rows) = count_chat_rows(&chat_path)?;
-        if on_disk_discovery > emitted_discovery {
-            let lost = on_disk_discovery - emitted_discovery;
-            let _ = std::fs::remove_file(&tmp_path);
-            tracing::error!(
-                lost_discovery_rows = lost,
-                on_disk_rows,
-                rebuilt_rows = reducer.count(),
-                path = %chat_path.display(),
-                "refused to rebuild chat_history.jsonl: updates.jsonl carries no \
-                 discovery-bearing variant, so publishing would drop the provider's \
-                 loaded-tool-set pair(s) and every later request would read as if no \
-                 tools were ever loaded (apex-waj.18 A-26, apex-waj.21 WAJ21R2-01); \
-                 keeping the existing cache"
-            );
-            return Ok(RebuildOutcome {
-                items: on_disk_rows,
-                lost_discovery_rows: lost,
-                published: false,
-            });
-        }
-
-        if let Err(e) = std::fs::rename(&tmp_path, &chat_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        Ok(RebuildOutcome {
-            items: reducer.count(),
-            lost_discovery_rows: 0,
-            published: true,
-        })
+        items.extend(reducer.flush());
+        Ok(items)
     }
-
-    /// `(discovery_rows, total_rows)` of an existing `chat_history.jsonl`.
-    ///
-    /// Discovery rows are counted at the BYTE level with the loader's own head test, so a
-    /// row too damaged to parse still counts as a row this rebuild would destroy — the
-    /// conservative direction for a loss guard.
-    fn count_chat_rows(path: &Path) -> io::Result<(usize, usize)> {
-        let contents = match std::fs::read(path) {
-            Ok(contents) => contents,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
-            Err(e) => return Err(e),
-        };
-        let mut discovery = 0usize;
-        let mut total = 0usize;
-        for line in contents.split(|b| *b == b'\n') {
-            let line = line.trim_ascii();
-            if line.is_empty() {
-                continue;
-            }
-            total += 1;
-            if super::jsonl::raw_line_is_discovery_row(line) {
-                discovery += 1;
-            }
-        }
-        Ok((discovery, total))
-    }
-
-    /// Turn boundaries: a switch from user to agent flushes the user item, and a switch from agent to user flushes the agent item.
-    /// Tool completion flushes the agent item before emitting the result.
     struct ChatReducer {
         user_parts: Vec<ContentPart>,
         user_is_interjection: bool,
@@ -710,20 +471,41 @@ pub(crate) mod chat_rebuild {
         String::new()
     }
 }
+fn transcript_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    if let Some(dir) = path.parent()
+        && path.ends_with(UPDATES_FILE)
+        && (dir.join("journal").exists()
+            || dir
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|p| p.ends_with("sessions-v2")))
+    {
+        return match journal_v2::SessionTranscriptReader::open(dir) {
+            Ok(reader) => Ok(reader.bytes(UPDATES_FILE).map(<[u8]>::to_vec)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        };
+    }
+    match xai_grok_config::session_io::read(path, u64::MAX) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 
 /// Iterator that streams session updates from a JSONL file without loading all into memory.
 pub struct UpdatesIterator {
-    reader: BufReader<std::fs::File>,
+    reader: BufReader<std::io::Cursor<Vec<u8>>>,
     line_buffer: String,
 }
 
 impl UpdatesIterator {
     /// Returns None if the file doesn't exist.
     pub fn open(path: &Path) -> io::Result<Option<Self>> {
-        if !path.exists() {
+        let Some(bytes) = transcript_bytes(path)? else {
             return Ok(None);
-        }
-        let file = std::fs::File::open(path)?;
+        };
+        let file = std::io::Cursor::new(bytes);
         Ok(Some(Self {
             reader: BufReader::new(file),
             line_buffer: String::new(),
@@ -897,8 +679,6 @@ impl SessionUpdateEnvelope {
 pub struct PersistedData {
     pub summary: Summary,
     pub chat_history: Vec<ConversationItem>,
-    /// kp-wedge item 1 (c_raw): the pin of the raw chat bytes this load read.
-    pub chat_pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,
     /// All session updates (ACP updates and xAI extension updates) in chronological order
     pub updates: Vec<SessionUpdate>,
     pub plan_state: Option<TodoState>,
@@ -919,8 +699,6 @@ pub struct PersistedData {
 pub struct PersistedDataLight {
     pub summary: Summary,
     pub chat_history: Vec<ConversationItem>,
-    /// kp-wedge item 1 (c_raw): the pin of the raw chat bytes this load read.
-    pub chat_pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,
     pub plan_state: Option<TodoState>,
     pub plan_mode_state: Option<crate::session::plan_mode::PlanModeSnapshot>,
     // No `rewind_points` field: the resume path defers them (loaded lazily by `FileStateTracker`)
@@ -954,8 +732,6 @@ pub struct CopySessionResult {
     /// Number of `compaction_checkpoints/{uuid}.json` files copied for the checkpoint records retained in the copied updates.
     /// `0` when no records survive the copy or their files are missing from the source.
     pub compaction_checkpoints_copied: usize,
-    /// Native form latch written into the child's forked summary, if any.
-    pub native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
 }
 
 /// Options for copying session data during fork
@@ -1163,21 +939,12 @@ fn truncate_for_prompt_by<T>(
 ) -> usize {
     let mut user_turn_count = 0;
     let mut tracker = UserRunTurnTracker::new();
-
     for (i, item) in items.iter().enumerate() {
-        match classify(item) {
-            RewindStep::UserChunk { prompt_index } => {
-                if tracker.on_user_chunk(prompt_index) {
-                    user_turn_count += 1;
-                    if user_turn_count > target_prompt_index + 1 {
-                        return i;
-                    }
-                }
-            }
-            RewindStep::Rewind { .. } | RewindStep::Other => tracker.on_non_user(),
+        user_turn_count = classify(item).advance(&mut tracker, user_turn_count);
+        if user_turn_count > target_prompt_index.saturating_add(1) {
+            return i;
         }
     }
-
     items.len()
 }
 
@@ -1425,12 +1192,6 @@ pub trait StorageAdapter: Send + Sync {
         state: &crate::session::plan_mode::PlanModeSnapshot,
     ) -> io::Result<()>;
 
-    async fn update_native_form_latch(
-        &self,
-        info: &Info,
-        latch: crate::session::persistence::NativeFormLatch,
-    ) -> io::Result<()>;
-
     async fn update_search_route(
         &self,
         info: &Info,
@@ -1511,95 +1272,22 @@ pub trait StorageAdapter: Send + Sync {
     async fn merge_rewind_points_from(&self, info: &Info, target_index: usize) -> io::Result<()>;
 
     /// Replace the entire chat history (used for compaction and rewind)
-    async fn guarded_legacy_replace(
-        &self,
-        _info: &Info,
-        _history: &[ConversationItem],
-    ) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "storage cannot guard a legacy snapshot",
-        ))
-    }
-    async fn replace_chat_history_for_strip(
-        &self,
-        info: &Info,
-        history: &[ConversationItem],
-    ) -> io::Result<()> {
-        self.backup_chat_history_before_strip(info).await?;
-        self.replace_chat_history(info, history).await
-    }
     async fn replace_chat_history(
         &self,
         info: &Info,
         messages: &[ConversationItem],
     ) -> io::Result<()>;
 
-    /// Copy the on-disk chat history before a destructive image-strip rewrite (first backup wins), mirroring the `*.corrupt` quarantine.
-    /// Required, not defaulted: a new adapter must choose explicitly how its data stays recoverable.
-    async fn backup_chat_history_before_strip(&self, info: &Info) -> io::Result<()>;
-    async fn read_native_history(
+    async fn record_attempt(&self, info: &Info, items: Vec<ConversationItem>) -> io::Result<()>;
+    async fn checked_replace(
         &self,
         info: &Info,
-    ) -> Result<
-        xai_chat_state::persistence::native::NativeRead,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    >;
-    async fn read_native_reconcile(
-        &self,
-        _info: &Info,
-    ) -> Result<
-        xai_chat_state::persistence::native::NativeReconcileRead,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence)
-    }
-    async fn persist_native_rewrite_and_ack(
-        &self,
-        _info: &Info,
-        _rewrite: xai_chat_state::persistence::native::NativeHistoryRewrite,
-    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
-    {
-        Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence)
-    }
-    async fn persist_native_projection_and_ack(
-        &self,
-        _info: &Info,
-        _write: xai_chat_state::persistence::native::NativeProjectionWrite,
-    ) -> Result<
-        xai_grok_sampling_types::conversation::native_search_history::NativeCompoundAck,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence)
-    }
-
-    async fn retire_native_projection_recovery(
-        &self,
-        _info: &Info,
-        _pending: xai_chat_state::persistence::native::NativePendingProtection,
-    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
-    {
-        Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence)
-    }
-    async fn persist_native_checkpoint_and_ack(
-        &self,
-        info: &Info,
-        write: xai_chat_state::persistence::native::NativeWrite,
-        _pending: Option<xai_chat_state::persistence::native::NativePendingProtection>,
-    ) -> Result<
-        xai_chat_state::persistence::native::NativeAppendAck,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        self.persist_native_generation_and_ack(info, write).await
-    }
-    async fn persist_native_generation_and_ack(
-        &self,
-        info: &Info,
-        write: xai_chat_state::persistence::native::NativeWrite,
-    ) -> Result<
-        xai_chat_state::persistence::native::NativeAppendAck,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    >;
+        expected: xai_chat_state::CompactionSnapshot,
+        items: Vec<ConversationItem>,
+        target: Option<usize>,
+    ) -> io::Result<()>;
+    async fn sync_and_pin(&self, info: &Info) -> io::Result<journal_v2::SessionTranscriptReader>;
+    async fn close_writer(&self, info: &Info) -> io::Result<()>;
 
     /// Copy session data from source to target, transforming session IDs
     async fn copy_session_data(
@@ -1684,17 +1372,6 @@ pub trait StorageAdapter: Send + Sync {
     ) -> io::Result<crate::extensions::notification::CompactionCheckpointFile>;
 }
 
-/// Backup-gated strip rewrite: the destructive rewrite runs only when the backup landed.
-/// So recoverability can never be silently forfeited (full disk, read-only volume).
-/// Factored out of the persistence actor so the gate ordering is testable against a real adapter.
-pub(crate) async fn strip_rewrite_gated(
-    storage: &dyn StorageAdapter,
-    info: &Info,
-    messages: &[ConversationItem],
-) -> io::Result<()> {
-    storage.replace_chat_history_for_strip(info, messages).await
-}
-
 pub use jsonl::JsonlStorageAdapter;
 #[cfg(any(test, feature = "test-support"))]
 pub use replay::load_updates_for_replay_at;
@@ -1731,6 +1408,8 @@ pub(crate) struct RawUpdatePeek<'a> {
     pub status: Option<&'a str>,
     #[serde(default)]
     pub target_prompt_index: Option<usize>,
+    #[serde(default)]
+    pub prompt_index_at_compaction: Option<usize>,
     /// Chunk `_meta.promptIndex` when present (owned; not borrowed).
     #[serde(default, rename = "_meta")]
     pub meta: Option<RawChunkMetaPeek>,
@@ -1749,10 +1428,30 @@ pub(crate) struct RawChunkMetaPeek {
 enum RewindStep {
     /// Rewind marker: truncate survivors back to `target`'s prompt boundary.
     Rewind { target: usize },
+    /// The first real prompt after this checkpoint receives this absolute index.
+    Checkpoint { next_prompt: usize },
     /// User-message chunk opening (or continuing) a prompt run.
     UserChunk { prompt_index: Option<usize> },
     /// Anything else: kept, but ends the current user run.
     Other,
+}
+
+impl RewindStep {
+    fn advance(self, tracker: &mut UserRunTurnTracker, through: usize) -> usize {
+        match self {
+            Self::UserChunk { prompt_index } => {
+                through.saturating_add(usize::from(tracker.on_user_chunk(prompt_index)))
+            }
+            Self::Checkpoint { next_prompt } => {
+                tracker.on_non_user();
+                through.max(next_prompt)
+            }
+            Self::Other | Self::Rewind { .. } => {
+                tracker.on_non_user();
+                through
+            }
+        }
+    }
 }
 
 /// Shared rewind dead-branch filter. `classify` maps each item to its [`RewindStep`].
@@ -1760,25 +1459,25 @@ enum RewindStep {
 /// [`filter_rewind_lines`] and [`filter_rewind_updates`] wrap this over raw JSONL and typed updates so the two paths share one algorithm.
 fn filter_rewind_by<T>(items: Vec<T>, classify: impl Fn(&T) -> RewindStep) -> Vec<T> {
     let mut result: Vec<T> = Vec::with_capacity(items.len());
-    let mut prompt_starts: Vec<usize> = Vec::new();
+    // A legacy tail can begin with a checkpoint covering N missing prompts.
+    // Track its absolute boundary once, without allocating N placeholder rows.
+    let mut boundaries: Vec<(usize, usize)> = Vec::new();
     let mut tracker = UserRunTurnTracker::new();
-
     for item in items {
-        match classify(&item) {
-            RewindStep::Rewind { target } => {
-                // Out-of-range target keeps every survivor: fold to `result.len()`.
-                let trunc = prompt_starts.get(target).copied().unwrap_or(result.len());
-                result.truncate(trunc);
-                prompt_starts.truncate(target);
-                tracker.on_non_user();
-                continue;
+        let step = classify(&item);
+        if let RewindStep::Rewind { target } = step {
+            let keep = boundaries.partition_point(|&(through, _)| through <= target);
+            if let Some(&(_, offset)) = boundaries.get(keep) {
+                result.truncate(offset);
+                boundaries.truncate(keep);
             }
-            RewindStep::UserChunk { prompt_index } => {
-                if tracker.on_user_chunk(prompt_index) {
-                    prompt_starts.push(result.len());
-                }
-            }
-            RewindStep::Other => tracker.on_non_user(),
+            tracker.on_non_user();
+            continue;
+        }
+        let before = boundaries.last().map_or(0, |&(through, _)| through);
+        let after = step.advance(&mut tracker, before);
+        if after > before {
+            boundaries.push((after, result.len()));
         }
         result.push(item);
     }
@@ -1808,6 +1507,13 @@ fn rewind_step_for_line(line: &str) -> RewindStep {
         return RewindStep::Rewind { target };
     }
 
+    if is_xai
+        && u.session_update == *crate::session::wire_tags::COMPACTION_CHECKPOINT
+        && let Some(next_prompt) = u.prompt_index_at_compaction
+    {
+        return RewindStep::Checkpoint { next_prompt };
+    }
+
     let is_host_turn = u.meta.as_ref().and_then(|m| m.host_turn).unwrap_or(false);
     if !is_xai && !is_host_turn && u.session_update == *USER_MESSAGE_CHUNK {
         let prompt_index = u
@@ -1829,6 +1535,14 @@ fn rewind_step_for_update(update: &SessionUpdate) -> RewindStep {
     {
         return RewindStep::Rewind {
             target: *target_prompt_index,
+        };
+    }
+    if let SessionUpdate::Xai(n) = update
+        && let crate::extensions::notification::SessionUpdate::CompactionCheckpoint(info) =
+            &n.update
+    {
+        return RewindStep::Checkpoint {
+            next_prompt: info.prompt_index_at_compaction,
         };
     }
     if is_acp_user_message_chunk(update) && !is_host_turn_update(update) {
@@ -1947,17 +1661,17 @@ impl PromptExtractEvent {
 /// Unlike [`UpdatesIterator`], this never builds a full `acp::SessionNotification` or `SessionNotification`.
 /// Instead it uses zero-copy `serde_json` deserialization with `&RawValue` to peek at the discriminant field.
 pub struct PromptExtractIterator {
-    reader: std::io::BufReader<std::fs::File>,
+    reader: std::io::BufReader<std::io::Cursor<Vec<u8>>>,
     line_buffer: String,
 }
 
 impl PromptExtractIterator {
     /// Returns `None` if the file does not exist.
     pub fn open(path: &std::path::Path) -> std::io::Result<Option<Self>> {
-        if !path.exists() {
+        let Some(bytes) = transcript_bytes(path)? else {
             return Ok(None);
-        }
-        let file = std::fs::File::open(path)?;
+        };
+        let file = std::io::Cursor::new(bytes);
         Ok(Some(Self {
             reader: std::io::BufReader::new(file),
             line_buffer: String::new(),
@@ -2410,7 +2124,6 @@ mod tests {
 
         fn rebuild(updates: Vec<acp::SessionUpdate>) -> Vec<ConversationItem> {
             let sid = acp::SessionId::new(Arc::from("s"));
-            let dir = tempfile::tempdir().unwrap();
             let envelopes: Vec<SessionUpdateEnvelope> = updates
                 .into_iter()
                 .map(|update| {
@@ -2418,14 +2131,7 @@ mod tests {
                 })
                 .map(|u| SessionUpdateEnvelope::from_update(&u).unwrap())
                 .collect();
-            write_jsonl_atomic(&dir.path().join(UPDATES_FILE), &envelopes).unwrap();
-            chat_rebuild::rebuild_chat_history(dir.path()).unwrap();
-            std::fs::read_to_string(dir.path().join(CHAT_HISTORY_FILE))
-                .unwrap()
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(|l| serde_json::from_str(l).unwrap())
-                .collect()
+            chat_rebuild::from_bytes(&to_jsonl_bytes(&envelopes).unwrap()).unwrap()
         }
 
         /// `(text, is_interjection)` of every user item, in order.
@@ -2538,121 +2244,6 @@ mod tests {
             "k"
         ));
         assert!(!chunk_meta_flag(&chunk(None), "k"));
-    }
-
-    #[test]
-    fn atomic_write_runs_file_sync_barrier_before_rename_replaces_target() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("summary.json");
-        std::fs::write(&target, b"old").unwrap();
-
-        let target_bytes_at_sync = std::cell::RefCell::new(Vec::new());
-        write_bytes_atomic_with(
-            &target,
-            b"new",
-            |_| {
-                *target_bytes_at_sync.borrow_mut() = std::fs::read(&target).unwrap();
-                Ok(())
-            },
-            || Ok(()),
-        )
-        .unwrap();
-
-        assert_eq!(
-            target_bytes_at_sync.borrow().as_slice(),
-            b"old",
-            "the sync barrier must run on the temp file before the rename commits"
-        );
-        assert_eq!(std::fs::read(&target).unwrap(), b"new");
-    }
-
-    #[test]
-    fn atomic_write_syncs_parent_directory_after_the_rename_commits_a_create() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("summary.json");
-
-        let events = std::cell::RefCell::new(Vec::new());
-        write_bytes_atomic_with(
-            &target,
-            b"new",
-            |_| {
-                events.borrow_mut().push("sync_file");
-                Ok(())
-            },
-            || {
-                events.borrow_mut().push(
-                    if std::fs::read(&target).is_ok_and(|bytes| bytes == b"new") {
-                        "sync_parent_after_rename"
-                    } else {
-                        "sync_parent_before_rename"
-                    },
-                );
-                Ok(())
-            },
-        )
-        .unwrap();
-
-        assert_eq!(
-            events.borrow().as_slice(),
-            ["sync_file", "sync_parent_after_rename"],
-            "the parent-directory sync must run after the rename commits the new entry"
-        );
-    }
-
-    #[test]
-    fn atomic_write_syncs_parent_directory_after_rename_even_when_replacing() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("summary.json");
-        std::fs::write(&target, b"old").unwrap();
-
-        let parent_syncs = std::cell::Cell::new(0);
-        write_bytes_atomic_with(
-            &target,
-            b"new",
-            |_| Ok(()),
-            || {
-                parent_syncs.set(parent_syncs.get() + 1);
-                Ok(())
-            },
-        )
-        .unwrap();
-
-        assert_eq!(
-            parent_syncs.get(),
-            1,
-            "a retry after a failed create-barrier would otherwise skip the parent sync"
-        );
-        assert_eq!(std::fs::read(&target).unwrap(), b"new");
-    }
-
-    #[test]
-    fn atomic_write_retries_parent_sync_after_a_failed_create_barrier() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("summary.json");
-
-        let first = write_bytes_atomic_with(
-            &target,
-            b"new",
-            |_| Ok(()),
-            || Err(io::Error::other("directory barrier failed")),
-        );
-        assert_eq!(first.unwrap_err().to_string(), "directory barrier failed");
-        assert_eq!(std::fs::read(&target).unwrap(), b"new");
-
-        let parent_syncs = std::cell::Cell::new(0);
-        write_bytes_atomic_with(
-            &target,
-            b"newer",
-            |_| Ok(()),
-            || {
-                parent_syncs.set(parent_syncs.get() + 1);
-                Ok(())
-            },
-        )
-        .unwrap();
-
-        assert_eq!(parent_syncs.get(), 1);
-        assert_eq!(std::fs::read(&target).unwrap(), b"newer");
     }
 
     #[test]
@@ -2805,51 +2396,6 @@ mod tests {
                 .iter()
                 .any(|path| path == session.parent().unwrap()),
             "a retry after create+failed sync must still durableize the new direntry"
-        );
-    }
-
-    #[test]
-    fn atomic_write_parent_sync_error_propagates_and_keeps_the_committed_rename() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("summary.json");
-
-        let error = write_bytes_atomic_with(
-            &target,
-            b"new",
-            |_| Ok(()),
-            || Err(io::Error::other("directory barrier failed")),
-        )
-        .unwrap_err();
-
-        assert_eq!(error.to_string(), "directory barrier failed");
-        assert_eq!(
-            std::fs::read(&target).unwrap(),
-            b"new",
-            "a failed directory barrier reports the error but never unwinds the committed rename"
-        );
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn atomic_write_sync_barrier_error_propagates_keeps_target_and_leaves_no_temp() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("summary.json");
-        std::fs::write(&target, b"old").unwrap();
-
-        let error = write_bytes_atomic_with(
-            &target,
-            b"new",
-            |_| Err(io::Error::other("file barrier failed")),
-            || Ok(()),
-        )
-        .unwrap_err();
-
-        assert_eq!(error.to_string(), "file barrier failed");
-        assert_eq!(std::fs::read(&target).unwrap(), b"old");
-        assert_eq!(
-            std::fs::read_dir(dir.path()).unwrap().count(),
-            1,
-            "a failed sync must remove its temp file"
         );
     }
 
@@ -3638,6 +3184,23 @@ mod tests {
         assert!(result.get(2).is_some_and(|s| s.contains("final")));
     }
 
+    #[test]
+    fn sparse_checkpoint_bounds_fork_and_rewind_without_padding_the_missing_prefix() {
+        let steps = [
+            RewindStep::Checkpoint {
+                next_prompt: 1_000_000,
+            },
+            RewindStep::UserChunk { prompt_index: None },
+            RewindStep::Other,
+            RewindStep::UserChunk { prompt_index: None },
+        ];
+        assert_eq!(truncate_for_prompt_by(&steps, 10, |step| *step), 0);
+        assert_eq!(truncate_for_prompt_by(&steps, 1_000_000, |step| *step), 3);
+        let mut timeline = steps.to_vec();
+        timeline.push(RewindStep::Rewind { target: 1_000_001 });
+        assert_eq!(filter_rewind_by(timeline, |step| *step), &steps[..3]);
+    }
+
     /// The raw-line filter and the typed filter must truncate an identical rewind timeline to the same surviving updates, in the same order.
     #[test]
     fn filter_rewind_lines_and_updates_agree() {
@@ -3826,143 +3389,6 @@ mod tests {
                 );
             }
             SessionUpdate::Acp(_) => panic!("expected Xai variant"),
-        }
-    }
-
-    /// apex-waj.21 r2, cut review WAJ21R2-01 — the SECOND A-26 silent-drop path, and the
-    /// one no `ConversationItem` match can see: `ensure_chat_history` rebuilds the derived
-    /// `chat_history.jsonl` from `updates.jsonl`, and the reducer's arm set mints only
-    /// `UserItem` / `AssistantItem` / `ToolResult`, because NEITHER `SessionUpdate` enum has
-    /// a discovery-bearing variant. So a rebuild emits ZERO discovery rows, and a resumed
-    /// session would lose every `tool_search_call` / `tool_search_output` record for its
-    /// whole history — the next request going out as if no tools had ever been loaded, with
-    /// nothing logged. E0004 cannot see this (it is a builder, not a match) and the cut-site
-    /// inventory cannot see it (it walks position-cuts on a conversation).
-    mod rebuild_discovery_guard {
-        use super::*;
-        use crate::sampling::ConversationItem;
-        use std::sync::Arc;
-        use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
-
-        fn user(text: &str) -> acp::SessionUpdate {
-            acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
-                acp::TextContent::new(text),
-            )))
-        }
-
-        fn agent(text: &str) -> acp::SessionUpdate {
-            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                acp::ContentBlock::Text(acp::TextContent::new(text)),
-            ))
-        }
-
-        /// A stored discovery row, written exactly as the live turn writer writes it.
-        fn stored_discovery_line(kind: &str, call_id: &str) -> String {
-            let raw = serde_json::json!({
-                "type": kind,
-                "id": format!("{}_{call_id}", if kind.ends_with("call") { "tsc" } else { "tso" }),
-                "call_id": call_id,
-                "status": "completed",
-                "execution": "client",
-                "arguments": { "query": "crm order management", "limit": 8 },
-                "tools": [{ "type": "function", "name": "crm_fixture_tool_00" }]
-            });
-            serde_json::to_string(&ConversationItem::Discovery {
-                item: ToolSearchItem::from_wire(raw).expect("fixture is a tool_search item"),
-            })
-            .expect("a discovery row serialises")
-        }
-
-        /// A session dir whose update stream is one hosted-search turn: the user asked for
-        /// tools, the model answered. The provider's `tool_search_*` rows are NOT in this
-        /// stream — that is the whole finding.
-        fn search_turn_dir(with_cache: bool) -> tempfile::TempDir {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let sid = acp::SessionId::new(Arc::from("s"));
-            let envelopes: Vec<SessionUpdateEnvelope> = [user("find the crm tools"), agent("found them")]
-                .into_iter()
-                .map(|update| {
-                    SessionUpdateEnvelope::from_update(&SessionUpdate::Acp(Box::new(
-                        acp::SessionNotification::new(sid.clone(), update),
-                    )))
-                    .expect("envelope")
-                })
-                .collect();
-            write_jsonl_atomic(&dir.path().join(UPDATES_FILE), &envelopes).expect("updates written");
-            if with_cache {
-                let pair = format!(
-                    "{}\n{}\n",
-                    stored_discovery_line("tool_search_call", "call_rebuild_guard"),
-                    stored_discovery_line("tool_search_output", "call_rebuild_guard"),
-                );
-                std::fs::write(dir.path().join(CHAT_HISTORY_FILE), pair).expect("cache seeded");
-            }
-            dir
-        }
-
-        fn discovery_rows(path: &Path) -> usize {
-            std::fs::read_to_string(path)
-                .unwrap_or_default()
-                .lines()
-                .filter(|line| line.contains("\"type\":\"discovery\""))
-                .count()
-        }
-
-        /// The guard: a rebuild that would erase the provider's loaded-tool-set record
-        /// refuses to publish, keeps the existing cache byte-for-byte, and REPORTS the count
-        /// (returned, not merely logged — the same discipline as `dropped_discovery_lines`).
-        #[test]
-        fn a_rebuild_that_would_lose_a_stored_discovery_pair_is_refused_and_reported() {
-            let dir = search_turn_dir(true);
-            let chat_path = dir.path().join(CHAT_HISTORY_FILE);
-            let before = std::fs::read_to_string(&chat_path).expect("seeded cache");
-
-            let outcome = chat_rebuild::rebuild_chat_history(dir.path()).expect("rebuild runs");
-
-            assert_eq!(
-                (outcome.published, outcome.lost_discovery_rows),
-                (false, 2),
-                "the pass must refuse the publish and name both lost rows: {outcome:?}"
-            );
-            assert_eq!(
-                std::fs::read_to_string(&chat_path).expect("cache still there"),
-                before,
-                "refusing means the durable cache is untouched, not truncated"
-            );
-            assert_eq!(discovery_rows(&chat_path), 2, "the pair survives the resume");
-            assert_eq!(
-                outcome.items, 2,
-                "the reported count is the cache that is actually standing"
-            );
-            // No temp file left behind by the refused pass.
-            let leftovers: Vec<String> = std::fs::read_dir(dir.path())
-                .expect("dir readable")
-                .filter_map(|entry| entry.ok())
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.ends_with(".tmp"))
-                .collect();
-            assert!(leftovers.is_empty(), "refused rebuild left {leftovers:?} behind");
-        }
-
-        /// The other side of the same gate, and the disclosure: with no cache standing there
-        /// is nothing to lose, the rebuild publishes, and the rebuilt history carries NO
-        /// discovery record at all. That is not a pass — it is the apex-waj.5 BLOCK made
-        /// visible: nothing in the update stream can carry the provider's rows, so a session
-        /// whose cache is lost cannot have its loaded-tool-set state reconstructed, only
-        /// re-searched for.
-        #[test]
-        fn a_rebuild_with_nothing_to_lose_publishes_and_carries_no_discovery_record() {
-            let dir = search_turn_dir(false);
-            let chat_path = dir.path().join(CHAT_HISTORY_FILE);
-
-            let outcome = chat_rebuild::rebuild_chat_history(dir.path()).expect("rebuild runs");
-
-            assert_eq!(
-                (outcome.published, outcome.lost_discovery_rows, outcome.items),
-                (true, 0, 2),
-                "a plain turn rebuilds normally: {outcome:?}"
-            );
-            assert_eq!(discovery_rows(&chat_path), 0);
         }
     }
 }

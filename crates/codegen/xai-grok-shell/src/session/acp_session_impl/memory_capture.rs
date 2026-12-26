@@ -433,7 +433,7 @@ async fn read_capture_transcript(
     }
     let (respond_to, response) = tokio::sync::oneshot::channel();
     persistence_tx
-        .send(PersistenceMsg::FlushAndAck { respond_to })
+        .send(PersistenceMsg::SyncAndPin { respond_to })
         .map_err(|_| {
             CaptureExtractionFailure::retryable(
                 MemoryV2FailureClass::Storage,
@@ -449,26 +449,28 @@ async fn read_capture_transcript(
                 "persistence barrier acknowledgement was lost".to_owned(),
             ))?,
     };
-    barrier.map_err(|error| {
+    let snapshot = barrier.map_err(|error| {
         CaptureExtractionFailure::retryable(
             MemoryV2FailureClass::Storage,
             format!("persistence barrier failed: {error}"),
         )
     })?;
     let task = tokio::task::spawn_blocking(move || {
-        let selected = reader.read_turn(&read).map_err(|error| match error {
-            TranscriptReadError::Cancelled => cancelled_read(),
-            TranscriptReadError::Storage(_) => CaptureExtractionFailure::retryable(
-                MemoryV2FailureClass::Storage,
-                error.to_string(),
-            ),
-            TranscriptReadError::MissingSource(_) => CaptureExtractionFailure {
-                class: MemoryV2FailureClass::Storage,
-                detail: error.to_string(),
-                retry: CaptureRetry::Never,
-                usage: Default::default(),
-            },
-        })?;
+        let selected = reader
+            .read_pinned(&read, &snapshot)
+            .map_err(|error| match error {
+                TranscriptReadError::Cancelled => cancelled_read(),
+                TranscriptReadError::Storage(_) => CaptureExtractionFailure::retryable(
+                    MemoryV2FailureClass::Storage,
+                    error.to_string(),
+                ),
+                TranscriptReadError::MissingSource(_) => CaptureExtractionFailure {
+                    class: MemoryV2FailureClass::Storage,
+                    detail: error.to_string(),
+                    retry: CaptureRetry::Never,
+                    usage: Default::default(),
+                },
+            })?;
         if read.cancel.is_cancelled() {
             return Err(cancelled_read());
         }
@@ -1843,16 +1845,19 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn capture_barrier_makes_assistant_output_durable_before_transcript_read() {
         let session_dir = tempfile::tempdir().unwrap();
-        let chat_path = session_dir
-            .path()
-            .join(crate::session::storage::CHAT_HISTORY_FILE);
+        use crate::session::storage::{JsonlStorageAdapter, StorageAdapter};
+        let info = crate::session::info::Info {
+            id: agent_client_protocol::SessionId::new("test"),
+            cwd: "/tmp".into(),
+        };
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(session_dir.path().to_owned());
+        adapter
+            .init_session(&info, crate::session::persistence::default_model_id())
+            .await
+            .unwrap();
         let mut user = ConversationItem::user("durable question");
         user.set_prompt_index(7);
-        std::fs::write(
-            &chat_path,
-            format!("{}\n", serde_json::to_string(&user).unwrap()),
-        )
-        .unwrap();
+        adapter.append_chat_message(&info, &user).await.unwrap();
 
         let (persistence_tx, mut persistence_rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -1861,7 +1866,7 @@ mod tests {
         let read = tokio::spawn(async move {
             read_test_transcript(persistence_tx, read_session_dir, 7, read_cancel).await
         });
-        let Some(PersistenceMsg::FlushAndAck { respond_to }) = persistence_rx.recv().await else {
+        let Some(PersistenceMsg::SyncAndPin { respond_to }) = persistence_rx.recv().await else {
             panic!("capture must request a persistence barrier before reading");
         };
         assert!(
@@ -1870,14 +1875,30 @@ mod tests {
         );
 
         let assistant = ConversationItem::assistant("durable assistant answer");
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&chat_path)
+        adapter
+            .append_chat_message(&info, &assistant)
+            .await
             .unwrap();
-        use std::io::Write as _;
-        writeln!(file, "{}", serde_json::to_string(&assistant).unwrap()).unwrap();
-        file.sync_all().unwrap();
-        respond_to.send(Ok(())).unwrap();
+        let pinned = adapter.sync_and_pin(&info).await.unwrap();
+
+        // The reader may only run after the actor has moved on to a
+        // different branch. Pinning must retain the original response.
+        let expected = xai_chat_state::CompactionSnapshot::of(&pinned.chat_history().unwrap());
+        adapter
+            .checked_replace(&info, expected, Vec::new(), Some(0))
+            .await
+            .unwrap();
+        assert!(
+            adapter
+                .sync_and_pin(&info)
+                .await
+                .unwrap()
+                .chat_history()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!pinned.is_current().unwrap());
+        assert!(respond_to.send(Ok(pinned)).is_ok());
 
         let transcript = read.await.unwrap().unwrap();
         assert!(transcript.json.contains("durable assistant answer"));
@@ -1889,9 +1910,10 @@ mod tests {
         struct Reader(std::sync::atomic::AtomicUsize);
 
         impl SessionTranscriptReader for Reader {
-            fn read_turn(
+            fn read_pinned(
                 &self,
                 read: &TranscriptRead,
+                _snapshot: &crate::session::SessionTranscriptReader,
             ) -> Result<Vec<ConversationItem>, TranscriptReadError> {
                 assert_eq!(read.session_id, "test");
                 assert_eq!(read.head.branch, 12);
@@ -1922,11 +1944,19 @@ mod tests {
                 ),
                 TranscriptBudget::test_budget(1),
             ));
-            let Some(PersistenceMsg::FlushAndAck { respond_to }) = rx.recv().await else {
+            let Some(PersistenceMsg::SyncAndPin { respond_to }) = rx.recv().await else {
                 panic!("missing barrier");
             };
             if ack {
-                respond_to.send(Ok(())).unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join("chat_history.jsonl"), b"").unwrap();
+                crate::session::storage::search_content::write_test_summary(
+                    dir.path(),
+                    "test",
+                    "/tmp",
+                );
+                let pinned = crate::session::SessionTranscriptReader::open(dir.path()).unwrap();
+                assert!(respond_to.send(Ok(pinned)).is_ok());
             } else {
                 drop(respond_to);
             }
@@ -1960,12 +1990,14 @@ mod tests {
         let read = tokio::spawn(async move {
             read_test_transcript(persistence_tx, read_session_dir, 0, read_cancel).await
         });
-        let Some(PersistenceMsg::FlushAndAck { respond_to }) = persistence_rx.recv().await else {
+        let Some(PersistenceMsg::SyncAndPin { respond_to }) = persistence_rx.recv().await else {
             panic!("capture must request a persistence barrier before reading");
         };
-        respond_to
-            .send(Err(std::io::Error::from(std::io::ErrorKind::StorageFull)))
-            .unwrap();
+        assert!(
+            respond_to
+                .send(Err(std::io::Error::from(std::io::ErrorKind::StorageFull)))
+                .is_ok()
+        );
 
         assert!(matches!(
             read.await.unwrap(),
@@ -1987,7 +2019,7 @@ mod tests {
         let read = tokio::spawn(async move {
             read_test_transcript(persistence_tx, read_session_dir, 0, read_cancel).await
         });
-        let Some(PersistenceMsg::FlushAndAck { respond_to }) = persistence_rx.recv().await else {
+        let Some(PersistenceMsg::SyncAndPin { respond_to }) = persistence_rx.recv().await else {
             panic!("capture must request a persistence barrier before reading");
         };
 
@@ -2001,7 +2033,7 @@ mod tests {
                 ..
             }) if detail.contains("cancelled")
         ));
-        assert!(respond_to.send(Ok(())).is_err());
+        assert!(respond_to.is_closed());
     }
 
     #[derive(Debug, Clone, Copy)]

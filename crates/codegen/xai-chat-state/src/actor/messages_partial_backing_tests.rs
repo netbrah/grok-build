@@ -241,6 +241,22 @@ async fn a1_native_result_keeps_materialised_backing() {
         Some(SECOND),
         &[materialised, "undeclared_lookup"],
     );
+    // An unpaired output alone must never authorize a declaration.
+    let orphan = wire(&request);
+    assert!(
+        orphan["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["name"] != materialised)
+    );
+    request.items.insert(
+        insertion,
+        discovery_item(json!({
+        "type":"tool_search_call", "call_id":"materialised_search",
+        "status":"completed", "execution":"client", "arguments":{"query":"lookup"}
+        })),
+    );
     let body = wire(&request);
     assert_pairs(&body);
     assert_references(&body, SECOND, &[materialised]);

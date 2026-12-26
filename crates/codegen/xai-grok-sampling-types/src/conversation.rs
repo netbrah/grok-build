@@ -8,7 +8,6 @@ pub mod deferred;
 mod gemini;
 mod messages;
 pub mod local_tool_search_guard;
-pub mod native_search_history;
 pub mod outbound_lint;
 pub mod projection;
 mod replay;
@@ -28,9 +27,8 @@ pub use gemini::{
     same_gemini_model, thinking_config,
 };
 pub use messages::{
-    d2_answer_reference_names as discovery_reference_names,
-    build_messages_request, build_messages_request_for_route, build_messages_request_for_session, has_non_raw_messages_discovery,
-    messages_server_discovery_raw_round_trips, tool_search_d2_input_schema,
+    build_messages_request, build_messages_request_for_route, build_messages_request_for_session,
+    d2_answer_reference_names as discovery_reference_names, tool_search_d2_input_schema,
 };
 pub use responses::{
     DeclaredToolSurface, SearchAdmission, TOOL_SEARCH_DECLARATION_TYPE,
@@ -1313,8 +1311,6 @@ pub struct ConversationRequest {
     pub responses_dialect: Option<ResponsesReplayDialect>,
     /// Messages native search selection; absent preserves the BM25 admission default.
     pub tool_search_variants: Option<crate::ToolSearchVariants>,
-    /// Host provenance only; absence grants no native identity or replay authority.
-    pub native_eligible_inputs: Option<std::sync::Arc<native_search_history::NativeEligibleInputs>>,
     /// Config-selected server-tool union members (canonical dated type
     /// strings, validated at the config layer; "mcp_toolset" requires
     /// `mcp_toolset_server`) (MSGW F1, apex-ayl.115).
@@ -1347,16 +1343,6 @@ pub struct ConversationRequest {
     /// legacy one-request strip (xli S-031 parity — the true rollback).
     /// Closed value set; unknown values are refused at the config layer.
     pub thinking_replay: Option<String>,
-    /// Ruling 8 & 14 (kp-u4): positional thinking cut recorded on a raw->D2
-    /// flip at prompt start. Every `ConversationItem::Reasoning` at
-    /// `item_idx > cut` (before `thinking_cut_before_item`, when set) is
-    /// omitted on Messages egress regardless of `owner_models[item_idx]`.
-    pub thinking_cut_after_item: Option<usize>,
-    /// Optional exclusive upper bound for `thinking_cut_after_item`: set on
-    /// open tool-loop continuations (`loop_index > 0`) to the prompt-start
-    /// item count so thinking blocks produced inside the current open turn
-    /// are never dropped mid-turn (`NoDropInOpenTurn`).
-    pub thinking_cut_before_item: Option<usize>,
     /// Top-p sampling
     pub top_p: Option<f32>,
     /// Top-k sampling (docs GA L3060). DEPRECATED on models released after Opus 4.6
@@ -1417,13 +1403,6 @@ pub struct ConversationRequest {
     /// of an UNMUTATED request reuses the bytes verbatim (NIT-2); every
     /// post-encode request mutation clears it via [`Self::invalidate_encoded`].
     pub encoded: Option<crate::request_validation::EncodedMessagesRequest>,
-    /// Request-local authority, independent of the optional encoded body and proof.
-    pub native_history: Option<crate::request_validation::NativeHistoryRequest>,
-    /// Tentative preparation for a Selected bound build (waj2-U8), captured
-    /// independently of the final plan. `Default` stays `None`; the Inactive
-    /// route keeps it `None`, so legacy and bound request Debug stay identical.
-    pub native_bound_preparation:
-        Option<crate::conversation::native_search_history::NativeBoundPreparation>,
 }
 
 impl ConversationRequest {
@@ -1447,10 +1426,6 @@ impl ConversationRequest {
     /// so the next attempt re-encodes the mutated request.
     pub fn invalidate_encoded(&mut self) {
         self.encoded = None;
-        // Retain the immutable capture; only the final carrier proof is invalidated.
-        if let Some(native) = &mut self.native_history {
-            native.invalidate_plan();
-        }
     }
 
     /// Provenance: hyper-grok-build@45e984f3 packages/ai/xai-grok-sampling-types/src/conversation.rs:1005 :: strip_model_bound_state (adapted; two struct absences documented below — ledger §CROSSWIRE-1)
@@ -3646,103 +3621,6 @@ pub fn dangling_tool_call_ids(conversation: &[ConversationItem]) -> Vec<String> 
         i += 1;
     }
     ids
-}
-
-/// Indices of every `server_tool_use` discovery item that would reach the
-/// Messages wire as a LONE half: no `tool_search_tool_result` answers its id, and
-/// the user turn that follows its assistant turn is not made of tool_results only.
-///
-/// Wire basis (ant-harness probes, harness-lab
-/// `swarm/kp-port-b/HANDOFF-ant-harness-r2.md` @49fa775a):
-/// - q4 (400): `[.., server_tool_use]` (no result) then plain user text, both
-///   hand-built and after a real `max_tokens` cut whose content was exactly
-///   `[server_tool_use input {}]`.
-/// - q1 (200): the same pending block next to a client `tool_use`, then a user
-///   turn holding ONLY the client `tool_result` — kept here.
-///
-/// "The following user turn" is the run of user-side items (`ToolResult`,
-/// `User`, `System`) after the block's assistant turn (`Assistant`, `Reasoning`,
-/// `Discovery`, `BackendToolCall`), because the Messages encoder merges that run
-/// into ONE user message (R1 same-role merge). The run is not tool_result-only
-/// when it holds a `User`/`System` item, when it is empty (the history ends on
-/// the assistant turn, so the encoder closes it with a `[Continue]` user
-/// sentinel, `messages::repair_trailing_assistant`), or when it reaches the end
-/// and `user_text_follows` says the caller is about to append user text.
-pub fn lone_server_tool_use_indices(
-    conversation: &[ConversationItem],
-    user_text_follows: bool,
-) -> Vec<usize> {
-    use tool_search::ToolSearchKind;
-
-    let is_assistant_side = |item: &ConversationItem| {
-        matches!(
-            item,
-            ConversationItem::Assistant(_)
-                | ConversationItem::Reasoning(_)
-                | ConversationItem::Discovery { .. }
-                | ConversationItem::BackendToolCall(_)
-        )
-    };
-    let answered: std::collections::HashSet<&str> = conversation
-        .iter()
-        .filter_map(ConversationItem::discovery)
-        .filter(|item| item.kind() == ToolSearchKind::ToolSearchToolResult)
-        .filter_map(tool_search::ToolSearchItem::call_id)
-        .collect();
-
-    let mut lone = Vec::new();
-    for (index, item) in conversation.iter().enumerate() {
-        let Some(discovery) = item.discovery() else {
-            continue;
-        };
-        if discovery.kind() != ToolSearchKind::ServerToolUse
-            || discovery.call_id().is_some_and(|id| answered.contains(id))
-        {
-            continue;
-        }
-        let run_start = index
-            + 1
-            + conversation
-                .iter()
-                .skip(index + 1)
-                .take_while(|next| is_assistant_side(next))
-                .count();
-        let run = conversation
-            .iter()
-            .skip(run_start)
-            .take_while(|next| !is_assistant_side(next));
-        let mut run_len = 0;
-        let mut run_has_text = false;
-        for next in run {
-            run_len += 1;
-            run_has_text |= !matches!(next, ConversationItem::ToolResult(_));
-        }
-        let reaches_end = run_start + run_len == conversation.len();
-        if run_has_text || run_len == 0 || (reaches_end && user_text_follows) {
-            lone.push(index);
-        }
-    }
-    lone
-}
-
-/// Drop every lone `server_tool_use` ([`lone_server_tool_use_indices`]).
-///
-/// A-26 (never drop a discovery item) protects the loaded tool set, which lives
-/// in the RESULT half. A `server_tool_use` nothing answered loaded nothing, and
-/// sending it ahead of user text is the proven q4 400 that wedges the session,
-/// so this discard is the deliberate exception: the Selected Messages encoder
-/// (messages.rs) for guard finding F3 (W01). It is not run on stored history.
-/// Answered pairs and the q1 pending shape are never touched. Returns the
-/// number of items removed.
-pub fn drop_lone_server_tool_uses(
-    conversation: &mut Vec<ConversationItem>,
-    user_text_follows: bool,
-) -> usize {
-    let lone = lone_server_tool_use_indices(conversation, user_text_follows);
-    for &index in lone.iter().rev() {
-        conversation.remove(index);
-    }
-    lone.len()
 }
 
 pub fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason) -> String {

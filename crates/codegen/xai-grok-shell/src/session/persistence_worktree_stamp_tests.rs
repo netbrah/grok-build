@@ -87,8 +87,10 @@ async fn new_with_explicit_dir_overrides_worktree_stamp_so_subagent_stays_hidden
     .await
     .unwrap();
 
-    let summary: Summary =
-        serde_json::from_slice(&std::fs::read(target_dir.join("summary.json")).unwrap()).unwrap();
+    let summary: Summary = crate::session::SessionTranscriptReader::open(&target_dir)
+        .unwrap()
+        .summary()
+        .unwrap();
     assert_eq!(summary.session_kind.as_deref(), Some("subagent"));
     assert!(summary.agent_id.is_none());
     assert!(summary.source_workspace_dir.is_none());
@@ -125,8 +127,10 @@ async fn new_with_explicit_dir_stores_requested_identity() {
     .unwrap();
     drop(persistence);
 
-    let summary: Summary =
-        serde_json::from_slice(&std::fs::read(target_dir.join("summary.json")).unwrap()).unwrap();
+    let summary: Summary = crate::session::SessionTranscriptReader::open(&target_dir)
+        .unwrap()
+        .summary()
+        .unwrap();
     assert_eq!(summary.agent_id.as_deref(), Some(agent_id.as_str()));
     assert_eq!(summary.attempt_id.as_deref(), Some(attempt_id.as_str()));
     assert_eq!(summary.next_trace_turn, 3);

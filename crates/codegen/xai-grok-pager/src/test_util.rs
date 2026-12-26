@@ -375,7 +375,9 @@ where
 
 /// Every event at every level, as (message, fields).
 #[derive(Clone, Default)]
-pub struct CaptureEvents(pub std::sync::Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+pub struct CaptureEvents(
+    pub std::sync::Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+);
 
 struct FieldRec(std::collections::BTreeMap<String, String>);
 
@@ -387,7 +389,8 @@ impl tracing::field::Visit for FieldRec {
         self.0.insert(field.name().to_string(), value.to_string());
     }
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.0.insert(field.name().to_string(), format!("{value:?}"));
+        self.0
+            .insert(field.name().to_string(), format!("{value:?}"));
     }
 }
 
@@ -417,4 +420,27 @@ impl tracing::Subscriber for CaptureEvents {
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A valid read-only v1 session for pager replay fixtures.
+pub(crate) fn write_replay_summary(dir: &std::path::Path) {
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    let bucket = dir.parent().unwrap();
+    let cwd = xai_grok_config::decode_cwd_from_dirname(bucket)
+        .unwrap_or_else(|| bucket.file_name().unwrap().to_string_lossy().into_owned());
+    std::fs::write(dir.join("chat_history.jsonl"), b"").unwrap();
+    let summary = serde_json::json!({
+        "info": {"id":id, "cwd":cwd},
+        "session_summary":"test",
+        "created_at":"2026-01-01T00:00:00Z",
+        "updated_at":"2026-01-01T00:00:00Z",
+        "num_messages":1,
+        "current_model_id":"test",
+        "chat_format_version":1,
+    });
+    std::fs::write(
+        dir.join("summary.json"),
+        serde_json::to_vec(&summary).unwrap(),
+    )
+    .unwrap();
 }

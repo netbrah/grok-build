@@ -320,24 +320,8 @@ mod session_thread_stack_size_tests {
     }
 }
 
-/// The spawn path's history install (an N1 caller, before the native bootstrap). Formal's ruling
-/// (SpawnInstall.tla): `install_spawned_conversation = replace_conversation_guarded(R)` only.
-/// Memory still holds the loaded history (the chat-state actor was spawned with it), and the
-/// chat file is the loaded file, so the guarded rewrite's `before` is what the file holds. No
-/// legacy snapshot runs before it, memory is not installed without persisting, and there is no
-/// plain fallback: the guarded settle persists R (a compound, or the guarded plain replace,
-/// which refuses under a compound authority) and memory installs it only on the ack.
-pub(super) fn install_spawned_conversation(
-    chat_state_handle: &xai_chat_state::ChatStateHandle,
-    conversation: Vec<ConversationItem>,
-) {
-    chat_state_handle.replace_conversation_guarded(conversation);
-}
-
-/// A wake's deferred spawn install (formal SpawnWake v2, option 3, lab f19e570): the same guarded
-/// settle as [`install_spawned_conversation`], run only once WakeStart is durable and before the
-/// gated turn is released. `false` (memory did not take it) aborts the wake like a start-flush
-/// miss, so a wake that never commits leaves no spawn prefix in the chat file.
+/// Install the prepared prefix only after the journal accepts its checked rewrite.
+/// A wake defers this step until WakeStart is durable and keeps its turn gated on the result.
 pub(crate) async fn install_deferred_spawned_conversation(
     chat_state_handle: &xai_chat_state::ChatStateHandle,
     conversation: Vec<ConversationItem>,
@@ -805,7 +789,29 @@ pub(crate) async fn spawn_session_actor(
     });
     let mcp_strategy = startup_hints.resolve_mcp_strategy();
     let file_state_tracker = Arc::new(match rewind_points_path {
-        Some(path) => FileStateTracker::with_lazy_source(path),
+        Some(path) => {
+            let snapshot = tokio::task::spawn_blocking(move || {
+                let dir = path
+                    .parent()
+                    .ok_or_else(|| std::io::Error::other("missing rewind session directory"))?;
+                match crate::session::SessionTranscriptReader::open(dir) {
+                    Ok(view) => Ok(view.bytes("rewind_points.jsonl").map(<[u8]>::to_vec)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|result| result)
+            .map_err(|error| {
+                xai_grok_agent::AgentBuildError::InvalidConfig(format!(
+                    "load rewind points: {error}"
+                ))
+            })?;
+            snapshot
+                .map(FileStateTracker::from_rewind_snapshot)
+                .unwrap_or_else(FileStateTracker::new)
+        }
         None => FileStateTracker::new(),
     });
     let file_state_handle = FileStateHandle::new(file_state_tracker.clone());
@@ -1627,20 +1633,13 @@ pub(crate) async fn spawn_session_actor(
     save_prompt_context(&session_info, &prompt_context);
     let is_subagent_spawn = startup_hints.is_subagent;
     let session_non_interactive = startup_hints.non_interactive;
-    let mut initial_native_form_latch =
-        crate::session::persistence::NativeFormLatch::resolve_initial(
-            startup_hints.inherited_native_form_latch,
-            &conversation,
-        );
-    if install_system_prompt(
+    install_system_prompt(
         &mut conversation,
         &mut startup_hints.inherited_prefix_len,
         is_subagent_spawn,
         startup_hints.preserve_inherited_system,
         &system_prompt,
-    ) {
-        initial_native_form_latch.shift_for_insert(0);
-    }
+    );
     if !is_subagent_spawn && reconcile_resumed_memory_section(&mut conversation, &system_prompt) {
         tracing::info!(
             target: xai_grok_telemetry::memory_log::TARGET,
@@ -1661,9 +1660,7 @@ pub(crate) async fn spawn_session_actor(
         if let Some(ref mut len) = startup_hints.inherited_prefix_len {
             *len += 1;
         }
-        initial_native_form_latch.shift_for_insert(insert_at);
     }
-    let native_form_latch = std::sync::Arc::new(parking_lot::Mutex::new(initial_native_form_latch));
     if let Some(section) = agent.agents_md_section()
         && should_set_classifier_project_instructions(
             owns_permission_manager,
@@ -1694,7 +1691,11 @@ pub(crate) async fn spawn_session_actor(
         if startup_hints.defer_history_install {
             Some(conversation)
         } else {
-            install_spawned_conversation(&chat_state_handle, conversation);
+            if !install_deferred_spawned_conversation(&chat_state_handle, conversation).await {
+                return Err(
+                    std::io::Error::other("initial session history was not committed").into(),
+                );
+            }
             None
         }
     };
@@ -2049,7 +2050,6 @@ pub(crate) async fn spawn_session_actor(
             ),
         transient_retries_prompt_total: std::cell::Cell::new(0),
         switches: Default::default(),
-        native_form_latch: native_form_latch.clone(),
         transient_episode_start: std::cell::Cell::new(None),
         auth_method_id,
         model_auth_memo: std::cell::RefCell::new(None),
@@ -2662,7 +2662,6 @@ pub(crate) async fn spawn_session_actor(
         ask_user_question_enabled,
         non_interactive: session_non_interactive,
         plan_mode: plan_mode.clone(),
-        native_form_latch,
         force_compact,
         permission_handle: permissions_for_handle,
         attribution_callback: attribution_callback_for_handle,
@@ -3092,9 +3091,6 @@ pub(crate) async fn spawn_session_on_thread(
             local.block_on(&rt, actor_main);
             rt.block_on(xai_grok_telemetry::session_ctx::drain_at_session_exit());
     };
-    #[cfg(test)]
-    let session_thread_body =
-        super::switch_projection::row_selector_opt_in_carry(session_thread_body);
     let join_handle = std::thread::Builder::new()
         .name(thread_name)
         .stack_size(session_thread_stack_size())

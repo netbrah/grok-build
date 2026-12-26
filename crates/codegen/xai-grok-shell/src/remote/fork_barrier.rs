@@ -1,15 +1,13 @@
 //! Orders a fork's backend registration before the child's own metadata writes.
 //!
-//! The backend replaces session metadata on every PUT /sessions/{id} and POST /sessions/{id}/data, so the last
-//! writer wins. `fork_session` registers the child from a spawned task (fork.rs) with the copy-time
-//! `nativeFormLatch`; the child's `RemoteSync` posts the live one. If the registration landed last it would
-//! replace the live latch. Two steps keep the live session authoritative:
+//! Registration posts the child's copy-time metadata. Subsequent writes from the
+//! child's own sync task carry its latest title, model and agent ID.
 //! 1. The child's sync task waits for a pending registration before its first write (bounded by
 //!    [`REGISTRATION_WAIT`], so a slow backend cannot stall the child).
 //! 2. If that wait expires, the sync task re-upserts its live metadata once the registration finishes, because
 //!    only a write that starts after the registration completed is ordered after it.
 //! 3. If the sync task's FIFO closes first, it waits for the late registration at most [`EXIT_WAIT`] and then exits
-//!    with a warning (residual `LRS_res_forkRegTimeout`).
+//!    with a warning.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};

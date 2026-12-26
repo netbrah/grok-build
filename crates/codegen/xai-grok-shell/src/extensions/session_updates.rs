@@ -30,13 +30,9 @@
 //!
 //! Metadata columns and cross-host import live in [`crate::extensions::session_state`].
 
-use std::io::{self, BufRead, BufReader};
-use std::path::Path;
-
 use agent_client_protocol as acp;
 
 use super::ExtResult;
-use crate::session::wire_tags::{REWIND_MARKER, USER_MESSAGE_CHUNK_PREFIX};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,14 +66,6 @@ struct PageBounds {
     end: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct TailPage {
-    lines: Vec<String>,
-    total_count: usize,
-    has_more: bool,
-    prompt_starts: Vec<usize>,
-}
-
 fn page_bounds(request: &Request, total_count: usize) -> PageBounds {
     let start = match request.offset {
         Some(off) if off < 0 => (total_count as i64 + off).max(0) as usize,
@@ -85,135 +73,10 @@ fn page_bounds(request: &Request, total_count: usize) -> PageBounds {
         None => 0,
     };
     let end = match request.limit {
-        Some(lim) => (start + lim).min(total_count),
+        Some(lim) => start.saturating_add(lim).min(total_count),
         None => total_count,
     };
     PageBounds { start, end }
-}
-
-/// Check if a raw JSONL line is a `user_message_chunk` ACP update, by substring match rather than a full deserialization.
-/// Serde emits `"sessionUpdate":"user_message_chunk"` deterministically, and it cannot appear unescaped in user content, so a match is never false.
-fn is_user_message_chunk(line: &str) -> bool {
-    line.contains(&*USER_MESSAGE_CHUNK_PREFIX)
-}
-
-/// Scan lines and return the index of the first update in each user-message turn.
-fn compute_prompt_starts<T: AsRef<str>>(lines: &[T]) -> Vec<usize> {
-    let mut starts = Vec::new();
-    let mut in_user = false;
-    for (i, line) in lines.iter().enumerate() {
-        let line = line.as_ref();
-        let is_user = is_user_message_chunk(line);
-        if is_user && !in_user {
-            starts.push(i);
-        }
-        in_user = is_user;
-    }
-    starts
-}
-
-fn try_stream_tail_page(request: &Request, updates_path: &Path) -> io::Result<Option<TailPage>> {
-    let is_negative_offset = request.offset.is_some_and(|o| o < 0);
-    let is_turn_index = request.turn_index.filter(|&n| n > 0).is_some() && request.offset.is_none();
-
-    if !is_negative_offset && !is_turn_index {
-        return Ok(None);
-    }
-
-    let file = std::fs::File::open(updates_path)?;
-    let reader = BufReader::new(file);
-
-    if is_turn_index {
-        // One pass reads lines, detects rewinds, and computes prompt boundaries, avoiding a second traversal
-        let mut has_rewinds = false;
-        let mut all_lines = Vec::new();
-        let mut prompt_starts = Vec::new();
-        let mut in_user = false;
-
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            has_rewinds |= line.contains(&*REWIND_MARKER);
-            let is_user = is_user_message_chunk(&line);
-            if is_user && !in_user {
-                prompt_starts.push(all_lines.len());
-            }
-            in_user = is_user;
-            all_lines.push(line);
-        }
-
-        // If rewinds are present, filter dead branches and recompute prompt boundaries over the live lines
-        let (all_lines, prompt_starts) = if has_rewinds {
-            let refs: Vec<&str> = all_lines.iter().map(|s| s.as_str()).collect();
-            let live = crate::session::storage::filter_rewind_lines(refs);
-            let owned: Vec<String> = live.into_iter().map(|s| s.to_owned()).collect();
-            let ps = compute_prompt_starts(&owned);
-            (owned, ps)
-        } else {
-            (all_lines, prompt_starts)
-        };
-        let total_count = all_lines.len();
-
-        let tail_n = request.turn_index.unwrap();
-        let start = if tail_n >= prompt_starts.len() {
-            0
-        } else {
-            prompt_starts
-                .len()
-                .checked_sub(tail_n)
-                .and_then(|i| prompt_starts.get(i).copied())
-                .unwrap_or(0)
-        };
-        let end = match request.limit {
-            Some(lim) => (start + lim).min(total_count),
-            None => total_count,
-        };
-        let has_more = start > 0;
-        let lines = all_lines.get(start..end).unwrap_or(&[]).to_vec();
-        Ok(Some(TailPage {
-            lines,
-            total_count,
-            has_more,
-            prompt_starts,
-        }))
-    } else {
-        // Negative-offset path: a ring buffer keeps only the last N lines in memory
-        let tail_n = (-request.offset.unwrap()) as usize;
-        let mut total_count = 0usize;
-        let mut has_rewinds = false;
-        let mut tail = std::collections::VecDeque::new();
-
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            has_rewinds |= line.contains(&*REWIND_MARKER);
-            total_count += 1;
-            tail.push_back(line);
-            if tail.len() > tail_n {
-                tail.pop_front();
-            }
-        }
-
-        if has_rewinds {
-            return Ok(None);
-        }
-
-        let bounds = page_bounds(request, total_count);
-        let retained_start = total_count.saturating_sub(tail.len());
-        let local_start = bounds.start.saturating_sub(retained_start);
-        let page_len = bounds.end.saturating_sub(bounds.start);
-        let lines: Vec<String> = tail.into_iter().skip(local_start).take(page_len).collect();
-        Ok(Some(TailPage {
-            lines,
-            total_count,
-            has_more: bounds.end < total_count,
-            prompt_starts: vec![],
-        }))
-    }
 }
 
 fn response_from_page<T: AsRef<str>>(
@@ -320,7 +183,7 @@ fn send_streamed_chunks<T: AsRef<str>>(
     }
 }
 
-/// Inline sync I/O (`spawn_blocking` is slow on a `current_thread` runtime with a `LocalSet`).
+/// Tail, bulk and streamed reads all select from one immutable snapshot.
 pub async fn handle(
     args: &acp::ExtRequest,
     gateway: &xai_acp_lib::AcpAgentGatewaySender,
@@ -336,73 +199,17 @@ pub async fn handle(
         .map(|m| m.client_id.clone())
         .unwrap_or_default();
 
-    let session_info = crate::session::info::Info {
-        id: acp::SessionId::new(request.session_id.clone()),
-        cwd: request.cwd.clone(),
-    };
-    let mut updates_path = crate::session::persistence::session_dir(&session_info)
-        .join(crate::session::storage::UPDATES_FILE);
-
-    // Subagents persist under their own cwd (may differ from the parent cwd passed here), so fall back to an id scan when the (id, cwd) path misses
-    if !updates_path.exists()
-        && let Some(found_dir) =
-            crate::session::persistence::find_persisted_session_dir_by_id_result(
-                &request.session_id,
-            )
-            .map_err(|error| acp::Error::internal_error().data(error.to_string()))?
-    {
-        let candidate = found_dir.join(crate::session::storage::UPDATES_FILE);
-        if candidate.exists() {
-            updates_path = candidate;
-        }
-    }
-
-    if !updates_path.exists() {
+    let snapshot = super::session_state::open_snapshot(&request.session_id, &request.cwd).await?;
+    let Some(snapshot) = snapshot else {
         if request.stream {
             return streamed_metadata_response(0, None, 0, &[]);
         }
         return empty_response(0);
-    }
-
-    if let Some(tail_page) = try_stream_tail_page(&request, &updates_path)
-        .map_err(|e| acp::Error::internal_error().data(e.to_string()))?
-    {
-        if request.stream {
-            let chunk_size = request.chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE).max(1);
-            let last_event_id = extract_last_event_id(&tail_page.lines);
-            let chunk_count = tail_page.lines.len().div_ceil(chunk_size);
-            send_streamed_chunks(
-                gateway,
-                &request.session_id,
-                &tail_page.lines,
-                chunk_size,
-                &target_client_id,
-            );
-            return streamed_metadata_response(
-                tail_page.total_count,
-                last_event_id.as_deref(),
-                chunk_count,
-                &tail_page.prompt_starts,
-            );
-        }
-        return response_from_page(
-            &tail_page.lines,
-            tail_page.total_count,
-            tail_page.has_more,
-            &tail_page.prompt_starts,
-        );
-    }
-
-    let raw_contents = std::fs::read_to_string(&updates_path)
+    };
+    let (live_lines, prompt_starts) = snapshot
+        .lines_with_prompt_starts()
         .map_err(|e| acp::Error::internal_error().data(e.to_string()))?;
-
-    let lines: Vec<&str> = raw_contents
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    let live_lines = crate::session::storage::filter_rewind_lines(lines);
     let total_count = live_lines.len();
-    let prompt_starts = compute_prompt_starts(&live_lines);
 
     // turn_index with rewinds: resolve start from prompt boundaries
     let (bounds, has_more) = if let Some(tail_n) = request
@@ -420,7 +227,7 @@ pub async fn handle(
                 .unwrap_or(0)
         };
         let end = match request.limit {
-            Some(lim) => (start + lim).min(total_count),
+            Some(lim) => start.saturating_add(lim).min(total_count),
             None => total_count,
         };
         (PageBounds { start, end }, start > 0)
@@ -495,6 +302,33 @@ fn empty_response(total_count: usize) -> ExtResult {
 mod tests {
     use super::*;
 
+    fn publish(dir: &std::path::Path, id: &str, cwd: &str, lines: String) {
+        let summary = super::super::session_state::test_summary(id, cwd);
+        crate::session::storage::journal_v2::import(
+            dir,
+            vec![
+                ("summary.json".into(), serde_json::to_vec(&summary).unwrap()),
+                ("updates.jsonl".into(), lines.into_bytes()),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn numbered_updates(id: &str, count: usize) -> String {
+        let mut lines = String::new();
+        for seq in 1..=count {
+            let update = serde_json::json!({
+                "timestamp":seq, "method":"session/update",
+                "params": {"seq":seq, "sessionId":id, "update": {
+                    "sessionUpdate":"agent_message_chunk", "content":{"type":"text","text":"reply"}
+                }}
+            });
+            lines.push_str(&update.to_string());
+            lines.push('\n');
+        }
+        lines
+    }
+
     fn parse_response(response: acp::ExtResponse) -> serde_json::Value {
         serde_json::from_str(response.0.get()).unwrap()
     }
@@ -532,6 +366,8 @@ mod tests {
 
     #[tokio::test]
     async fn handle_tail_request_matches_expected_tail_window() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::persistence::TestGrokHomeGuard::set(home.path());
         let cwd_tmp = tempfile::TempDir::new().unwrap();
         let cwd = cwd_tmp.path().to_string_lossy().to_string();
         let session_id = "tail-equivalence";
@@ -540,21 +376,12 @@ mod tests {
             cwd: cwd.clone(),
         };
         let session_dir = crate::session::persistence::session_dir(&session_info);
-        std::fs::create_dir_all(&session_dir).unwrap();
-        std::fs::write(
-            session_dir.join("updates.jsonl"),
-            [
-                r#"{"timestamp":1,"method":"session/update","params":{"seq":1}}"#,
-                r#"{"timestamp":2,"method":"session/update","params":{"seq":2}}"#,
-                r#"{"timestamp":3,"method":"session/update","params":{"seq":3}}"#,
-                r#"{"timestamp":4,"method":"session/update","params":{"seq":4}}"#,
-                r#"{"timestamp":5,"method":"session/update","params":{"seq":5}}"#,
-                r#"{"timestamp":6,"method":"session/update","params":{"seq":6}}"#,
-            ]
-            .join("\n")
-                + "\n",
-        )
-        .unwrap();
+        publish(
+            &session_dir,
+            session_id,
+            &cwd,
+            numbered_updates(session_id, 6),
+        );
 
         let gw = dummy_gateway();
         let response = handle(&make_request(session_id, &cwd, Some(-3), Some(2)), &gw)
@@ -580,6 +407,8 @@ mod tests {
 
     #[tokio::test]
     async fn handle_tail_request_with_rewind_returns_only_live_timeline() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::persistence::TestGrokHomeGuard::set(home.path());
         let cwd_tmp = tempfile::TempDir::new().unwrap();
         let cwd = cwd_tmp.path().to_string_lossy().to_string();
         let session_id = "tail-rewind-filter";
@@ -588,9 +417,7 @@ mod tests {
             cwd: cwd.clone(),
         };
         let session_dir = crate::session::persistence::session_dir(&session_info);
-        std::fs::create_dir_all(&session_dir).unwrap();
-        std::fs::write(
-            session_dir.join("updates.jsonl"),
+        publish(&session_dir,session_id,&cwd,
             [
                 r#"{"timestamp":1,"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"first"}}}}"#,
                 r#"{"timestamp":2,"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"resp1"}}}}"#,
@@ -602,8 +429,7 @@ mod tests {
             ]
             .join("\n")
                 + "\n",
-        )
-        .unwrap();
+        );
 
         let gw = dummy_gateway();
         let response = handle(&make_request(session_id, &cwd, Some(-3), None), &gw)
@@ -627,6 +453,8 @@ mod tests {
     #[tokio::test]
     async fn handle_falls_back_to_id_lookup_for_divergent_cwd() {
         // The transcript lives under the subagent's own cwd
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::persistence::TestGrokHomeGuard::set(home.path());
         let child_cwd_tmp = tempfile::TempDir::new().unwrap();
         let child_cwd = child_cwd_tmp.path().to_string_lossy().to_string();
         // The caller only knows the parent cwd
@@ -639,29 +467,19 @@ mod tests {
             cwd: child_cwd.clone(),
         };
         let child_dir = crate::session::persistence::session_dir(&child_info);
-        std::fs::create_dir_all(&child_dir).unwrap();
-        std::fs::write(child_dir.join("summary.json"), "{}").unwrap();
-        std::fs::write(
-            child_dir.join("updates.jsonl"),
-            [
-                r#"{"timestamp":1,"method":"session/update","params":{"seq":1}}"#,
-                r#"{"timestamp":2,"method":"session/update","params":{"seq":2}}"#,
-            ]
-            .join("\n")
-                + "\n",
-        )
-        .unwrap();
+        publish(
+            &child_dir,
+            session_id,
+            &child_cwd,
+            numbered_updates(session_id, 2),
+        );
 
         // Sanity: the parent-cwd path must not exist (else the test is moot).
         let parent_info = crate::session::info::Info {
             id: acp::SessionId::new(session_id),
             cwd: parent_cwd.clone(),
         };
-        assert!(
-            !crate::session::persistence::session_dir(&parent_info)
-                .join("updates.jsonl")
-                .exists()
-        );
+        assert!(!crate::session::persistence::session_dir(&parent_info).exists());
 
         let gw = dummy_gateway();
         let response = handle(&make_request(session_id, &parent_cwd, None, None), &gw)
@@ -680,9 +498,6 @@ mod tests {
                 .map(|a| a.len()),
             Some(2)
         );
-
-        // Clean up the dir written under the real grok home.
-        let _ = std::fs::remove_dir_all(&child_dir);
     }
 
     fn capturing_gateway() -> (
@@ -731,6 +546,8 @@ mod tests {
 
     #[tokio::test]
     async fn stream_sends_correct_chunks() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::persistence::TestGrokHomeGuard::set(home.path());
         let cwd_tmp = tempfile::TempDir::new().unwrap();
         let cwd = cwd_tmp.path().to_string_lossy().to_string();
         let session_id = "stream-chunks";
@@ -738,20 +555,12 @@ mod tests {
             id: acp::SessionId::new(session_id),
             cwd: cwd.clone(),
         });
-        std::fs::create_dir_all(&session_dir).unwrap();
-        std::fs::write(
-            session_dir.join("updates.jsonl"),
-            [
-                r#"{"timestamp":1,"method":"session/update","params":{"seq":1}}"#,
-                r#"{"timestamp":2,"method":"session/update","params":{"seq":2}}"#,
-                r#"{"timestamp":3,"method":"session/update","params":{"seq":3}}"#,
-                r#"{"timestamp":4,"method":"session/update","params":{"seq":4}}"#,
-                r#"{"timestamp":5,"method":"session/update","params":{"seq":5}}"#,
-            ]
-            .join("\n")
-                + "\n",
-        )
-        .unwrap();
+        publish(
+            &session_dir,
+            session_id,
+            &cwd,
+            numbered_updates(session_id, 5),
+        );
 
         let (gw, mut rx) = capturing_gateway();
         let response = handle(
@@ -799,6 +608,8 @@ mod tests {
 
     #[tokio::test]
     async fn stream_empty_session_returns_metadata_shape() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::persistence::TestGrokHomeGuard::set(home.path());
         let cwd_tmp = tempfile::TempDir::new().unwrap();
         let cwd = cwd_tmp.path().to_string_lossy().to_string();
         let session_id = "stream-empty";
@@ -865,12 +676,94 @@ mod tests {
             cwd: cwd.to_string(),
         };
         let session_dir = crate::session::persistence::session_dir(&session_info);
-        std::fs::create_dir_all(&session_dir).unwrap();
-        std::fs::write(session_dir.join("updates.jsonl"), lines.join("\n") + "\n").unwrap();
+        publish(&session_dir, session_id, cwd, lines.join("\n") + "\n");
+    }
+
+    #[tokio::test]
+    async fn stream_and_tail_match_after_branch_move_and_writer_takeover() {
+        use crate::session::storage::{
+            SessionUpdateEnvelope, StorageAdapter, jsonl::JsonlStorageAdapter,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let _guard = crate::session::persistence::TestGrokHomeGuard::set(home.path());
+        let info = crate::session::info::Info {
+            id: acp::SessionId::new("s"),
+            cwd: "/work".into(),
+        };
+        let adapter = JsonlStorageAdapter::with_root(home.path().to_owned());
+        adapter
+            .init_session(&info, crate::session::persistence::default_model_id())
+            .await
+            .unwrap();
+        for line in [user_chunk("dead"), agent_chunk("discarded")] {
+            let update = SessionUpdateEnvelope::from_str(&line).unwrap();
+            adapter.append_update(&info, &update).await.unwrap();
+        }
+        let previous = adapter.sync_and_pin(&info).await.unwrap();
+        adapter.close_writer(&info).await.unwrap();
+        adapter.open_writer(&info).await.unwrap();
+        let expected = xai_chat_state::CompactionSnapshot::of(&previous.chat_history().unwrap());
+        adapter
+            .checked_replace(&info, expected, Vec::new(), Some(0))
+            .await
+            .unwrap();
+        for line in [
+            user_chunk("live"),
+            agent_chunk("answer"),
+            r#"{"method":"_x.ai/session/update","params":{"sessionId":"s","_meta":{"eventId":"last-live"},"update":{"sessionUpdate":"memory_flush_started"}}}"#.to_string(),
+        ] {
+            let update = SessionUpdateEnvelope::from_str(&line).unwrap();
+            adapter.append_update(&info, &update).await.unwrap();
+        }
+        let current = adapter.sync_and_pin(&info).await.unwrap();
+        assert_ne!(previous.active_segment(), current.active_segment());
+        let (gw, mut rx) = capturing_gateway();
+        let tail = parse_response(
+            handle(&make_request("s", &info.cwd, Some(-2), None), &gw)
+                .await
+                .unwrap(),
+        );
+        let streamed = parse_response(
+            handle(
+                &make_stream_request("s", &info.cwd, true, Some(1), Some(-2)),
+                &gw,
+            )
+            .await
+            .unwrap(),
+        );
+        for response in [&tail, &streamed] {
+            assert_eq!(response.get("totalCount"), Some(&serde_json::json!(3)));
+            assert_eq!(
+                response.get("lastEventId"),
+                Some(&serde_json::json!("last-live"))
+            );
+            assert_eq!(response.get("promptStarts"), Some(&serde_json::json!([0])));
+        }
+        let chunks = extract_chunk_params(&mut rx);
+        assert_eq!(chunks.len(), 2);
+        let updates: Vec<_> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.get("updates").unwrap().as_array().unwrap().iter())
+            .collect();
+        let [answer, flush] = updates.as_slice() else {
+            panic!("expected two updates");
+        };
+        assert_eq!(
+            answer.get("method"),
+            Some(&serde_json::json!("session/update"))
+        );
+        assert_eq!(
+            flush.get("method"),
+            Some(&serde_json::json!("_x.ai/session/update"))
+        );
+        assert_eq!(tail.get("updates"), Some(&serde_json::json!(updates)));
+        assert!(!tail.to_string().contains("discarded"));
     }
 
     #[tokio::test]
     async fn turn_index_returns_last_n_turns() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::persistence::TestGrokHomeGuard::set(home.path());
         let cwd_tmp = tempfile::TempDir::new().unwrap();
         let cwd = cwd_tmp.path().to_string_lossy().to_string();
         let session_id = "tail-prompts-basic";
@@ -914,7 +807,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prompt_starts_match_rewind_on_adjacent_markers_and_host_chunks() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::persistence::TestGrokHomeGuard::set(home.path());
+        let session_id = "marked";
+        let cwd = "/work";
+        let marked = |meta: serde_json::Value| {
+            let mut line: serde_json::Value = serde_json::from_str(&user_chunk("text")).unwrap();
+            line.pointer_mut("/params/update")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("_meta".into(), meta);
+            line.to_string()
+        };
+        write_session(
+            session_id,
+            cwd,
+            &[
+                marked(serde_json::json!({"promptIndex":0})),
+                marked(serde_json::json!({"promptIndex":0})),
+                marked(serde_json::json!({"promptIndex":1})),
+                user_chunk("interjection"),
+                marked(serde_json::json!({"promptIndex":2,"hostTurn":true})),
+                agent_chunk("reply"),
+            ],
+        );
+        let request = make_turn_index_request(session_id, cwd, 1, None, None);
+        let response = parse_response(handle(&request, &dummy_gateway()).await.unwrap());
+        assert_eq!(
+            response.get("promptStarts"),
+            Some(&serde_json::json!([0, 2]))
+        );
+        assert_eq!(
+            response
+                .get("updates")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    #[tokio::test]
     async fn turn_index_exceeding_turns_returns_all() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::persistence::TestGrokHomeGuard::set(home.path());
         let cwd_tmp = tempfile::TempDir::new().unwrap();
         let cwd = cwd_tmp.path().to_string_lossy().to_string();
         let session_id = "tail-prompts-exceed";
@@ -948,6 +886,8 @@ mod tests {
 
     #[tokio::test]
     async fn turn_index_with_rewinds() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::persistence::TestGrokHomeGuard::set(home.path());
         let cwd_tmp = tempfile::TempDir::new().unwrap();
         let cwd = cwd_tmp.path().to_string_lossy().to_string();
         let session_id = "tail-prompts-rewind";
@@ -996,6 +936,8 @@ mod tests {
 
     #[tokio::test]
     async fn turn_index_ignored_when_offset_set() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::persistence::TestGrokHomeGuard::set(home.path());
         let cwd_tmp = tempfile::TempDir::new().unwrap();
         let cwd = cwd_tmp.path().to_string_lossy().to_string();
         let session_id = "tail-prompts-offset-priority";
@@ -1030,6 +972,8 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_starts_included_in_regular_response() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::persistence::TestGrokHomeGuard::set(home.path());
         let cwd_tmp = tempfile::TempDir::new().unwrap();
         let cwd = cwd_tmp.path().to_string_lossy().to_string();
         let session_id = "prompt-starts-regular";
@@ -1057,6 +1001,8 @@ mod tests {
 
     #[tokio::test]
     async fn prompt_starts_in_streamed_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::persistence::TestGrokHomeGuard::set(home.path());
         let cwd_tmp = tempfile::TempDir::new().unwrap();
         let cwd = cwd_tmp.path().to_string_lossy().to_string();
         let session_id = "prompt-starts-stream";

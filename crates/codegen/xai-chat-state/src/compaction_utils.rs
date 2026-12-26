@@ -572,12 +572,12 @@ pub fn extract_messages_since_last_real_user(
 /// discovery group, taken from `raw_start` widened over any pair the cut would split.
 fn verbatim_window_from(conversation: &[ConversationItem], raw_start: usize) -> Vec<ConversationItem> {
     let start = discovery_window_start(conversation, raw_start);
-    let lone =
-        xai_grok_sampling_types::conversation::tool_search::unpaired_discovery_indices(
-            conversation,
-        );
-    conversation[start..]
+    let lone = xai_grok_sampling_types::conversation::tool_search::unpaired_discovery_indices(
+        conversation,
+    );
+    conversation
         .iter()
+        .skip(start)
         .enumerate()
         .filter_map(|(offset, item)| match item {
             ConversationItem::Assistant(a) => Some(ConversationItem::Assistant(a.clone())),
@@ -1526,17 +1526,15 @@ pub fn codex_remote_compaction_v2_interjections(
     snapshot: &[ConversationItem],
     current: &[ConversationItem],
 ) -> Option<Vec<ConversationItem>> {
-    if current.len() < snapshot.len() {
-        return None;
-    }
-    let unchanged = snapshot.iter().zip(current).all(|(expected, actual)| {
+    let (prefix, interjections) = current.split_at_checked(snapshot.len())?;
+    let unchanged = snapshot.iter().zip(prefix).all(|(expected, actual)| {
         serde_json::to_value(expected).ok() == serde_json::to_value(actual).ok()
     });
     if !unchanged {
         return None;
     }
     Some(
-        current[snapshot.len()..]
+        interjections
             .iter()
             .filter_map(codex_remote_compaction_v2_user)
             .collect(),

@@ -22,187 +22,122 @@ fn item_kind_str(item: &ConversationItem) -> &'static str {
         ConversationItem::ToolResult(_) => "tool_result",
         ConversationItem::BackendToolCall(_) => "backend_tool_call",
         ConversationItem::Reasoning(_) => "reasoning",
-        // The serde tag spelled exactly as `chat_history.jsonl` writes it, so a log
-        // line and the on-disk row agree. This is the only operator-visible trace of
-        // the strip / repair / projection rewrites, so a kept or stripped pair must
-        // be attributable here (A-26).
         ConversationItem::Discovery { .. } => "discovery",
     }
 }
 
-/// What [`ChatStateActor::write_native_cancel`] did with the repaired ids.
-#[derive(Debug, PartialEq)]
-pub(super) enum NativeCancelQueued {
-    /// The gate, an unavailable native history or a missing checkpoint held them back.
-    Held,
-    /// Evaluated against an available checkpoint: nothing to cancel.
-    NoTarget,
-    /// A cancel transition (k) was queued that cancels exactly these ids.
-    Queued(Vec<String>),
-}
-
-/// Derived-state matrix for in-place history rewrites: each kind picks turn-capture
-/// handling and persistence flavor here. Item-count-changing rewrites use
-/// [`ChatStateActor::replace_conversation`], which also reseeds token totals.
-/// How a strip-flavor rewrite reaches disk (kp-wedge item 6).
-pub(super) enum StripAck {
-    /// No settling storage: memory already took the strip and the strip-flavor replace was
-    /// sent; this is its disk ack.
-    Disk(tokio::sync::oneshot::Receiver<std::io::Result<()>>),
-    /// A settling storage: the strip waits as the rewrite intent; memory takes it only when
-    /// `settle_native_rewrite` reports it landed.
-    Settle,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(super) enum HistoryRewrite {
-    /// Dedup / dangling-tool-call repair: may add or remove items ahead of
-    /// an active capture's boundary → snapshot + rebase. Token totals
-    /// untouched.
     IntegrityRepair,
-    /// Old tool-result hard-clear: content shrinks, item count and ordering
-    /// unchanged → capture offsets stay valid. Token totals untouched.
     RetainedPrune,
-    /// Server-confirmed image strip: parts replaced in place
-    /// (`strip_images_by_url`'s invariant), token totals untouched so the
-    /// provider-reported total survives. Backup-gated, disk-acked persist.
-    ImageStrip,
-    /// Server-confirmed model-bound strip: `Reasoning` + `BackendToolCall`
-    /// items dropped (XSWITCH-1, apex-ayl.58 — the persisted form of
-    /// `ConversationRequest::strip_model_bound_state`). Item count shrinks
-    /// ahead of the active capture's boundary → snapshot + rebase. Token
-    /// totals are not reseeded: the stripped retry's provider-reported usage
-    /// re-anchors them within the same turn (a `Failed` terminal leaves a
-    /// transient overestimate, corrected on the next response). Backup-gated,
-    /// disk-acked persist, same seam as `ImageStrip`.
-    ModelBoundStrip,
 }
 
-// Test-only: fails the step that installs an acknowledged capture write (kp-fu-a, n17) with this
-// reason, once. The persistence stub always acknowledges, and the real failures (a capacity
-// overflow, a conflicting or invalid pending record) cannot be provoked through the handle.
-#[cfg(test)]
-thread_local! {
-    pub(super) static FAIL_AFTER_CAPTURE_ACK: std::cell::Cell<
-        Option<xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
-    > = const { std::cell::Cell::new(None) };
+/// A candidate owned by the reducer until the storage owner accepts the exact
+/// conversation it was built on. Commands may append to this prefix while
+/// preparing a repair, so keep that tail when installing the replacement.
+pub(super) struct PendingRewrite {
+    base: crate::CompactionSnapshot,
+    items: Vec<ConversationItem>,
+    compaction: bool,
+    reseed: bool,
 }
 
 impl ChatStateActor {
-    fn note_native_history_change(&mut self) {
-        if let Some(revision) = self.state.native.history_revision.checked_add(1) {
-            self.state.native.history_revision = revision;
-        } else {
-            self.state.native.unavailable = Some(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Capacity);
-        }
+    pub(super) fn note_history_change(&mut self) {
+        self.state.history_revision = self.state.history_revision.saturating_add(1);
     }
-    /// Apply `mutate` and drive the derived-state matrix for `kind`.
-    /// Persists only when `mutate` reports a nonzero change count.
-    /// Returns that count plus, for the strip flavor, the disk acknowledgement.
+
     pub(super) fn rewrite_history(
         &mut self,
         kind: HistoryRewrite,
         mutate: impl FnOnce(&mut Vec<ConversationItem>) -> usize,
-    ) -> (usize, Option<StripAck>) {
-        let snapshots_capture = matches!(
-            kind,
-            HistoryRewrite::IntegrityRepair
-                | HistoryRewrite::ModelBoundStrip
-        );
-        if matches!(
-            kind,
-            HistoryRewrite::IntegrityRepair | HistoryRewrite::RetainedPrune
-        ) && self.rewrites_settle()
-        {
-            return (self.queue_native_rewrite(kind, mutate), None);
+    ) -> usize {
+        if self.persistence.acked_history_rewrites() {
+            let mut items = self.state.pending_rewrite.as_ref().map_or_else(
+                || self.state.conversation.clone(),
+                |pending| pending.items.clone(),
+            );
+            let changed = mutate(&mut items);
+            if changed > 0 {
+                if let Some(pending) = &mut self.state.pending_rewrite {
+                    pending.items = items;
+                } else {
+                    self.stage_rewrite(items, false, false);
+                }
+            }
+            return 0;
         }
-        // kp-wedge item 6 (formal's strip addendum, lab 76b4b59, spec/StripRoute.tla): with a
-        // settling storage the strip-flavor writers are rewrite intents too. Memory is not
-        // touched here; the caller settles the intent and memory takes the image, and the pin
-        // clears, only on the ack (`install_rewritten_conversation`). The write is the first
-        // compound over an anchored head, else the guarded plain write (`before`, stalehead).
-        if matches!(
-            kind,
-            HistoryRewrite::ImageStrip
-                | HistoryRewrite::ModelBoundStrip
-        ) && self.rewrites_settle()
-        {
-            let changed = self.queue_strip_rewrite(kind, mutate);
-            return (changed, (changed > 0).then_some(StripAck::Settle));
-        }
-        if snapshots_capture {
+        let rebase = matches!(kind, HistoryRewrite::IntegrityRepair);
+        if rebase {
             self.snapshot_turn_slice();
         }
         let changed = mutate(&mut self.state.conversation);
-        let mut disk_ack = None;
         if changed > 0 {
-            self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
-            self.note_native_history_change();
-            match kind {
-                HistoryRewrite::IntegrityRepair | HistoryRewrite::RetainedPrune => {
-                    self.persistence.replace_history(&self.state.conversation);
-                }
-                HistoryRewrite::ImageStrip
-                | HistoryRewrite::ModelBoundStrip => {
-                    disk_ack = Some(StripAck::Disk(
-                        self.persistence
-                            .replace_history_for_strip_and_ack(&self.state.conversation),
-                    ));
-                }
-            }
+            self.note_history_change();
+            self.persistence.replace_history(&self.state.conversation);
         }
-        if snapshots_capture {
+        if rebase {
             self.rebase_turn_capture_offset();
         }
-        (changed, disk_ack)
-    }
-    /// Prefix rewrites are native compounds once memory knows a compound checkpoint, an anchored
-    /// non-compound one, or holds a pending projection (n15, RECON=split). Otherwise the ordinary
-    /// replace runs as before.
-    pub(super) fn rewrites_settle(&self) -> bool {
-        self.native_rewrites_are_compound() || self.persistence.acked_history_rewrites()
+        changed
     }
 
-    /// kp-wedge (formal's B_anchor step 4): a non-compound checkpoint with a legacy head anchor
-    /// routes its rewrites as compounds too, so they commit as the first compound instead of a
-    /// plain replace that leaves the checkpoint describing the old history (the wedge). Only a
-    /// checkpoint that still describes memory's history can be extended: the settle reads the
-    /// disk authority with `matches_history`, so over an already stale checkpoint (an earlier
-    /// plain replace changed the history) the compound could never commit and compaction would
-    /// fail with `compaction_not_committed`. That case keeps the plain path.
-    pub(super) fn native_rewrites_are_compound(&self) -> bool {
-        self.state.native.pending_projection.is_some()
-            || self
-                .state
-                .native
-                .checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| {
-                    checkpoint.compound_lineage
-                        || (checkpoint.rewrite_anchor().is_some()
-                            && checkpoint.matches_history(&self.state.conversation).is_ok())
-                })
+    pub(super) fn stage_rewrite(
+        &mut self,
+        items: Vec<ConversationItem>,
+        compaction: bool,
+        reseed: bool,
+    ) {
+        self.state.pending_rewrite = Some(PendingRewrite {
+            base: crate::CompactionSnapshot::of(&self.state.conversation),
+            items,
+            compaction,
+            reseed,
+        });
     }
 
-    /// kp-wedge (B_anchor step 1): a checkpoint an ordinary (non-compound) commit publishes
-    /// carries that commit's legacy head digest, the anchor of its first compound.
-    fn anchor_on_legacy_head(
-        candidate: std::sync::Arc<crate::persistence::native::NativeCheckpoint>,
-        transaction: &str,
-    ) -> std::sync::Arc<crate::persistence::native::NativeCheckpoint> {
-        if candidate.compound_lineage {
-            return candidate;
+    pub(super) async fn settle_history_rewrite(&mut self) -> bool {
+        let Some(mut pending) = self.state.pending_rewrite.take() else {
+            return true;
+        };
+        let before = &self.state.conversation;
+        if !pending.base.is_prefix_of(before) {
+            return false;
         }
-        match candidate.legacy_head_digest(transaction) {
-            Ok(anchor) => {
-                let mut anchored = (*candidate).clone();
-                anchored.legacy_anchor = Some(anchor);
-                std::sync::Arc::new(anchored)
+        let expected = if let Some(tail) = before
+            .get(pending.base.len..)
+            .filter(|items| !items.is_empty())
+        {
+            pending.items.extend_from_slice(tail);
+            crate::CompactionSnapshot::of(before)
+        } else {
+            pending.base
+        };
+        // The local FIFO owns reconciliation. Cancelling an in-flight receipt
+        // here would let the next command race a write that can still land.
+        match self
+            .persistence
+            .persist_history_rewrite_and_ack(expected, pending.items.clone())
+            .await
+        {
+            Ok(Ok(())) => {
+                self.install_rewritten_conversation(
+                    pending.items,
+                    pending.compaction,
+                    pending.reseed,
+                );
+                true
             }
-            Err(_) => candidate,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "history rewrite refused");
+                false
+            }
+            Err(_) => {
+                tracing::error!("history rewrite acknowledgement lost");
+                false
+            }
         }
     }
-
     /// kp-compact-race, kp-compact-window: carry the window into `image`. The compaction's image
     /// is built from a read at `snapshot_len`, and its replace takes the whole conversation as its
     /// base, so every item memory took after the first `snapshot_len` items would otherwise be
@@ -229,388 +164,16 @@ impl ChatStateActor {
         if !snapshot.is_prefix_of(&self.state.conversation) {
             return false;
         }
-        let window = &self.state.conversation[snapshot.len..];
+        let Some(window) = self.state.conversation.get(snapshot.len..) else {
+            return false;
+        };
         crate::CompactionSnapshot::append_window(image, window);
         true
     }
 
-    /// A full replace outside compaction (formal's N1: the system-head swap, goal pruning, model
-    /// switch, rewind, session mode and repair_history) takes the same guarded settle as a
-    /// compaction: a compound (the first one, anchored, on a non-compound checkpoint) or the
-    /// guarded plain replace, and memory installs it only on the ack. Without a settling storage
-    /// it is the ordinary replace.
     pub(super) fn replace_conversation_guarded(&mut self, items: Vec<ConversationItem>) {
-        if self.rewrites_settle()
-            && let Ok(base_boundary) =
-                crate::persistence::native::history_boundary(&self.state.conversation)
-        {
-            self.state.native.pending_rewrite =
-                Some(crate::persistence::native::NativeRewriteIntent {
-                    kind: "replace",
-                    base_len: self.state.conversation.len(),
-                    base_boundary,
-                    image: items,
-                    compaction: false,
-                    reseed: true,
-                    strip_backup: false,
-                });
-            return;
-        }
         self.replace_conversation(items, false);
     }
-
-    /// Compute a retained prune, stranded-reminder pop or integrity repair without touching
-    /// memory. A tail-only repair (a synthetic result after a trailing call) is appended at once;
-    /// any other change waits as the rewrite intent for its compound, and a second rewrite while
-    /// one waits is deferred to its next trigger. Returns the change count applied to memory.
-    fn queue_native_rewrite(
-        &mut self,
-        kind: HistoryRewrite,
-        mutate: impl FnOnce(&mut Vec<ConversationItem>) -> usize,
-    ) -> usize {
-        if self.state.native.pending_rewrite.is_some() {
-            tracing::debug!(?kind, "native rewrite deferred: another rewrite is waiting");
-            return 0;
-        }
-        let mut image = self.state.conversation.clone();
-        if mutate(&mut image) == 0 {
-            return 0;
-        }
-        let base_len = self.state.conversation.len();
-        let Ok(base_boundary) =
-            crate::persistence::native::history_boundary(&self.state.conversation)
-        else {
-            return 0;
-        };
-        let tail_only = matches!(kind, HistoryRewrite::IntegrityRepair)
-            && image.len() > base_len
-            && crate::persistence::native::history_boundary(&image[..base_len])
-                .is_ok_and(|boundary| boundary == base_boundary);
-        if tail_only {
-            // The repaired tail is appended; the chat file is never replaced for it.
-            self.snapshot_turn_slice();
-            for item in &image[base_len..] {
-                self.persistence.persist_message(item);
-            }
-            let appended = image.len() - base_len;
-            self.state.conversation = image;
-            self.note_native_history_change();
-            self.rebase_turn_capture_offset();
-            return appended;
-        }
-        self.state.native.pending_rewrite =
-            Some(crate::persistence::native::NativeRewriteIntent {
-                kind: match kind {
-                    HistoryRewrite::RetainedPrune => "retained_prune",
-                    _ => "integrity_repair",
-                },
-                base_len,
-                base_boundary,
-                image,
-                compaction: false,
-                reseed: false,
-                strip_backup: false,
-            });
-        0
-    }
-
-    /// kp-wedge item 6: queue a strip-flavor rewrite (or, with `mutate` a no-op that reports
-    /// zero, `RewriteHistoryAcked`'s rewrite of memory's own history) as the waiting intent
-    /// without touching memory. Returns the change count the intent carries.
-    /// `handle_command`'s prelude has settled any earlier intent (the settle takes it whatever the
-    /// outcome), so none is waiting here and a strip never finds the slot taken.
-    pub(super) fn queue_strip_rewrite(
-        &mut self,
-        kind: HistoryRewrite,
-        mutate: impl FnOnce(&mut Vec<ConversationItem>) -> usize,
-    ) -> usize {
-        debug_assert!(self.state.native.pending_rewrite.is_none());
-        let mut image = self.state.conversation.clone();
-        let changed = mutate(&mut image);
-        if changed == 0 {
-            return 0;
-        }
-        let Ok(base_boundary) =
-            crate::persistence::native::history_boundary(&self.state.conversation)
-        else {
-            return 0;
-        };
-        self.state.native.pending_rewrite =
-            Some(crate::persistence::native::NativeRewriteIntent {
-                kind: match kind {
-                    HistoryRewrite::ImageStrip => "image_strip",
-                    HistoryRewrite::ModelBoundStrip => "model_bound_strip",
-                    _ => "switch_projection",
-                },
-                base_len: self.state.conversation.len(),
-                base_boundary,
-                image,
-                compaction: false,
-                reseed: false,
-                strip_backup: true,
-            });
-        changed
-    }
-
-    /// kp-wedge item 6: answer a strip-flavor command. A settled intent replies after the settle
-    /// (in-actor): `Applied` when memory took the image on the ack, else `WriteFailed` with memory
-    /// unchanged. The no-settle path keeps its off-actor disk ack.
-    ///
-    /// The in-actor wait needs no parking (formal SettleWait, lab f19e570): every wait on the
-    /// settle path has its own 5 s deadline (`NativeTimeouts`), so a strip reply waits at most 4 of
-    /// them (20 s: the cancel-ack settle, the authority read, the persist, the landed read) and a
-    /// compaction-acked reply at most 7 (35 s: the reconcile reads and one retry read add 3).
-    /// Commands and reads queued behind it wait for it; each command is bounded, the queue is
-    /// not.
-    pub(super) async fn reply_strip(
-        &mut self,
-        strip: Option<(usize, StripAck)>,
-        reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
-    ) {
-        match strip {
-            None => {
-                let _ = reply.send(crate::StripOutcome::NoMatch);
-            }
-            Some((stripped, StripAck::Settle)) => {
-                let outcome = if self.settle_native_rewrite().await {
-                    crate::StripOutcome::Applied { stripped }
-                } else {
-                    crate::StripOutcome::WriteFailed { stripped }
-                };
-                let _ = reply.send(outcome);
-            }
-            Some((stripped, StripAck::Disk(ack_rx))) => {
-                // Await the disk ack off-actor: the persistence channel already orders the write,
-                // and blocking here would stall reads behind an fsync.
-                tokio::spawn(async move {
-                    let outcome = match ack_rx.await {
-                        Ok(Ok(())) => crate::StripOutcome::Applied { stripped },
-                        Ok(Err(_)) | Err(_) => crate::StripOutcome::WriteFailed { stripped },
-                    };
-                    let _ = reply.send(outcome);
-                });
-            }
-        }
-    }
-
-    /// kp-wedge item 6: `RewriteHistoryAcked` with a settling storage. The rewrite of memory's
-    /// own history is an intent through the settle like the strips (no strip bypass, no pin
-    /// clear before the ack). Returns whether it landed.
-    pub(super) async fn settle_history_rewrite_acked(&mut self) -> bool {
-        // handle_command's prelude settled any earlier intent.
-        debug_assert!(self.state.native.pending_rewrite.is_none());
-        let Ok(base_boundary) =
-            crate::persistence::native::history_boundary(&self.state.conversation)
-        else {
-            return false;
-        };
-        self.state.native.pending_rewrite =
-            Some(crate::persistence::native::NativeRewriteIntent {
-                kind: "rewrite_history_acked",
-                base_len: self.state.conversation.len(),
-                base_boundary,
-                image: self.state.conversation.clone(),
-                compaction: false,
-                reseed: false,
-                strip_backup: true,
-            });
-        self.settle_native_rewrite().await
-    }
-
-    /// Commit the waiting rewrite as one native compound (n15, RECON=split): CAS on the
-    /// authority memory knows, then the rewritten checkpoint and history behind the authority
-    /// rename. Memory takes the image (plus anything appended since) only when the write is
-    /// acknowledged. A stale authority (a landed projection is pending, or disk moved) or a
-    /// failed write changes nothing; the rewrite runs again at its next trigger. Returns whether
-    /// memory took the rewrite.
-    pub(super) async fn settle_native_rewrite(&mut self) -> bool {
-        use crate::persistence::native::{NativeHistoryRewrite, history_boundary};
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let Some(mut intent) = self.state.native.pending_rewrite.take() else {
-            return false;
-        };
-        let mut reconciled = false;
-        loop {
-            let conversation = &self.state.conversation;
-            if conversation.len() < intent.base_len
-                || history_boundary(&conversation[..intent.base_len]).ok()
-                    != Some(intent.base_boundary.clone())
-            {
-                tracing::info!(kind = intent.kind, "native rewrite dropped: memory changed under it");
-                return false;
-            }
-            let before = conversation.clone();
-            let mut after = intent.image.clone();
-            after.extend_from_slice(&before[intent.base_len..]);
-            // kp-wedge item 1 (c_raw): the chat file memory expects is the raw bytes its load read
-            // (plus the lines appended since) while memory still starts with that load.
-            let Ok(before_file) = self
-                .state
-                .native
-                .loaded_pin
-                .as_ref()
-                .and_then(|pin| pin.before(&before))
-                .map_or_else(|| crate::persistence::native::canonical_before(&before), Ok)
-            else {
-                return false;
-            };
-            // The plain path (no pending projection, no compound lineage) is the guarded replace:
-            // the storage refuses it under a compound authority and checks `before`.
-            let write = if self.native_rewrites_are_compound() {
-                let read = match tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    self.persistence.read_native_history(),
-                )
-                .await
-                {
-                    Ok(Ok(Ok(read))) => read,
-                    other => {
-                        tracing::info!(
-                            kind = intent.kind,
-                            reason = ?other.map(|reply| reply.map(|read| read.map(|_| ()))),
-                            "native rewrite deferred: the disk authority could not be read"
-                        );
-                        return false;
-                    }
-                };
-                let known =
-                    self.state.native.checkpoint.as_ref().map(|checkpoint| &checkpoint.bytes);
-                if read.checkpoint.as_ref().map(|checkpoint| &checkpoint.bytes) != known {
-                    // A landed projection can stay pending for as long as no Selected turn
-                    // registers; reconcile it here so the rewrite does not defer forever.
-                    if !reconciled && self.state.native.pending_projection.is_some() {
-                        reconciled = true;
-                        let tail = before[intent.base_len..].to_vec();
-                        let result = self.reconcile_native_projection().await;
-                        let conversation = &self.state.conversation;
-                        let rebased = conversation.len().checked_sub(tail.len());
-                        if result.is_ok()
-                            && self.state.native.pending_projection.is_none()
-                            && intent.compaction
-                            && let Some(base_len) = rebased
-                            && history_boundary(&conversation[base_len..]).ok()
-                                == history_boundary(&tail).ok()
-                            && let Ok(base_boundary) = history_boundary(&conversation[..base_len])
-                        {
-                            tracing::info!(
-                                kind = intent.kind,
-                                "native rewrite retried on the reconciled history"
-                            );
-                            intent.base_len = base_len;
-                            intent.base_boundary = base_boundary;
-                            continue;
-                        }
-                        tracing::info!(
-                            kind = intent.kind,
-                            ?result,
-                            "native rewrite dropped: the pending projection was reconciled under it"
-                        );
-                        return false;
-                    }
-                    tracing::info!(
-                        kind = intent.kind,
-                        "native rewrite deferred: the disk authority is not the one memory knows"
-                    );
-                    return false;
-                }
-                // kp-wedge (B_anchor): the first compound CASes on the legacy head memory knows,
-                // not on whichever head the read found (formal's WedgeFix CasOK: Disk = mak).
-                if let Some(anchor) = self
-                    .state
-                    .native
-                    .checkpoint
-                    .as_ref()
-                    .and_then(|checkpoint| checkpoint.rewrite_anchor())
-                    && read
-                        .checkpoint
-                        .as_ref()
-                        .and_then(|checkpoint| checkpoint.rewrite_anchor())
-                        != Some(anchor)
-                {
-                    tracing::info!(
-                        kind = intent.kind,
-                        "native rewrite deferred: the disk's legacy head is not the one memory knows"
-                    );
-                    return false;
-                }
-                match &read.checkpoint {
-                    Some(checkpoint) => match checkpoint.prepare_rewrite_from(before_file.clone(), &before, &after) {
-                        Ok(write) => Some(write),
-                        Err(reason) => {
-                            tracing::warn!(kind = intent.kind, ?reason, "native rewrite deferred: compound refused");
-                            return false;
-                        }
-                    },
-                    None => None,
-                }
-            } else {
-                None
-            };
-            // kp-wedge item 2: the storage decides a plain rewrite under a legacy head from the
-            // disk (formal's `stalehead`); memory sends no flag.
-            let Ok(rewrite) = NativeHistoryRewrite::with_before(before_file, &after, write.clone()) else {
-                return false;
-            };
-            // Ruling A: a strip intent has the storage write the durable pre-strip copy first.
-            let rewrite = rewrite.with_pre_strip_backup(intent.strip_backup);
-            let acknowledged = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                self.persistence.persist_native_rewrite_and_ack(rewrite.clone()),
-            )
-            .await;
-            let landed = match acknowledged {
-                Ok(Ok(Ok(()))) => Some(true),
-                // Refused before any write: the CAS on the authority, or a pre-strip copy that
-                // could not be made durable (formal kp-wedge b2: failed directly, no read).
-                Ok(Ok(Err(NativeUnavailable::StaleHistory | NativeUnavailable::BackupNotDurable))) => {
-                    Some(false)
-                }
-                _ => self.native_rewrite_landed(&rewrite).await,
-            };
-            match landed {
-                Some(true) => {}
-                Some(false) => {
-                    tracing::info!(kind = intent.kind, "native rewrite deferred: the rewrite did not commit");
-                    return false;
-                }
-                None => {
-                    // The write may still land after both deadlines (formal's LATE): disk would
-                    // be rewritten with memory on the old history, so fail native closed.
-                    tracing::error!(
-                        kind = intent.kind,
-                        "native rewrite outcome unknown: native history fails closed"
-                    );
-                    self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
-                    return false;
-                }
-            }
-            if let Some(write) = write {
-                self.state.native.checkpoint = Some(write.checkpoint);
-            }
-            self.install_rewritten_conversation(after, intent.compaction, intent.reseed);
-            return true;
-        }
-    }
-
-    /// After an unacknowledged rewrite, whether it is on disk; `None` when that is unknown.
-    async fn native_rewrite_landed(
-        &mut self,
-        rewrite: &crate::persistence::native::NativeHistoryRewrite,
-    ) -> Option<bool> {
-        let Ok(Ok(Ok(read))) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.persistence.read_native_reconcile(),
-        )
-        .await
-        else {
-            return None;
-        };
-        Some(match &rewrite.write {
-            Some(write) => read.authority.as_deref() == Some(write.authority_bytes.as_ref()),
-            None => read.chat == rewrite.image_bytes,
-        })
-    }
-
     /// Memory takes a committed rewrite; a compaction or a full replace also reseeds token totals.
     fn install_rewritten_conversation(
         &mut self,
@@ -625,9 +188,7 @@ impl ChatStateActor {
         let base_estimate = super::state::estimate_conversation_tokens(&items);
         let estimated_tokens = reseed.then(|| self.reseed_total_tokens(base_estimate));
         self.state.conversation = items;
-        // The chat file now holds the canonical image (kp-wedge item 1).
-        self.state.native.loaded_pin = None;
-        self.note_native_history_change();
+        self.note_history_change();
         if let Some(estimated_tokens) = estimated_tokens {
             self.state.estimated_tokens_since_model = 0;
             self.state.total_tokens = estimated_tokens;
@@ -642,568 +203,64 @@ impl ChatStateActor {
         }
     }
 
-    pub(super) async fn bootstrap_native_history(&mut self) {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let limit = self.native_timeouts().bootstrap_read;
-        let started = tokio::time::Instant::now();
-        let result = tokio::time::timeout(limit, self.persistence.read_native_history()).await;
-        if result.is_err() {
-            super::warn_native_timeout("bootstrap_read", limit, started);
-        }
-        match result {
-            Ok(Ok(Ok(read))) => {
-                if let Some(checkpoint) = &read.checkpoint
-                    && let Err(reason) = checkpoint.matches_history(&self.state.conversation)
-                {
-                    self.state.native.unavailable = Some(reason);
+    /// Include every sibling and delivered result of a live search. The
+    /// compaction window carries anything at or beyond the snapshot cut.
+    pub(super) fn live_pending_discovery_items(&self, before: usize) -> Vec<ConversationItem> {
+        let items = &self.state.conversation;
+        let indices = xai_grok_sampling_types::tool_search::pending_discovery_indices(items);
+        let Some(first) = indices.first().copied() else {
+            return Vec::new();
+        };
+        let mut clients = std::collections::HashSet::<&str>::new();
+        let mut retained = Vec::new();
+        for (index, item) in items.iter().take(before).enumerate().skip(first) {
+            let keep = match item {
+                ConversationItem::Assistant(assistant) if !assistant.tool_calls.is_empty() => {
+                    clients.extend(assistant.tool_calls.iter().map(|call| call.id.as_ref()));
+                    true
                 }
-                self.state.native.lineage = Some(read.lineage);
-                self.state.native.checkpoint = read.checkpoint;
-                let producing = self
-                    .state
-                    .native
-                    .checkpoint
-                    .as_ref()
-                    .map_or(0, |checkpoint| {
-                        checkpoint
-                            .source
-                            .producing_bindings
-                            .iter()
-                            .filter_map(|binding| binding.generation)
-                            .max()
-                            .unwrap_or(0)
-                    });
-                let compound = self
-                    .state
-                    .native
-                    .checkpoint
-                    .as_ref()
-                    .and_then(|checkpoint| checkpoint.compound_proof.as_ref())
-                    .map_or(0, |proof| proof.metadata().binding_generation);
-                match producing.max(compound).checked_add(1) {
-                    Some(floor) => { self.state.native.install_generation = floor; self.state.native.binding_generation = floor; }
-                    None => self.state.native.unavailable = Some(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Capacity),
+                ConversationItem::ToolResult(result) => {
+                    clients.remove(result.tool_call_id.as_str())
                 }
-                // n17: snapshot the owner-less Pending primaries once, before any lease exists,
-                // and reject them before the kp-port-b load pass.
-                self.state.native.orphan_primaries = self
-                    .state
-                    .native
-                    .checkpoint
-                    .as_ref()
-                    .map(|checkpoint| checkpoint.pending_primary_keys())
-                    .unwrap_or_default();
-                self.apply_native_orphan_primary_rejects(false).await;
-                // kp-port-b load pass; with no bound build yet this is Inactive.
-                self.apply_native_load_cancels(false);
-            }
-            Ok(Ok(Err(reason))) => self.state.native.unavailable = Some(reason),
-            _ => self.state.native.unavailable = Some(NativeUnavailable::Indeterminate),
-        }
-    }
-
-    pub(super) fn begin_native_capture(
-        &mut self,
-        lineage: String,
-        request: String,
-        turn: u64,
-        inputs: Option<
-            std::sync::Arc<
-                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
-            >,
-        >,
-        publication: crate::persistence::native::NativePrimaryPublication,
-    ) -> Result<
-        xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use xai_grok_sampling_types::conversation::native_search_history::*;
-        if let Some(reason) = self.state.native.unavailable {
-            return Err(reason);
-        }
-        if self.state.native.reload_after_reject {
-            // q2: memory may lag the disk; do not CAS a capture on it.
-            return Err(NativeUnavailable::Indeterminate);
-        }
-        self.state
-            .native
-            .leases
-            .retain(|_, owner| owner.admitted || !owner.capability.is_finished());
-        if lineage.is_empty()
-            || request.is_empty()
-            || self.state.native.lineage.as_deref() != Some(&lineage)
-        {
-            return Err(NativeUnavailable::StaleHistory);
-        }
-        if self
-            .state
-            .native
-            .leases
-            .values()
-            .any(|lease| lease.capability.request() == request)
-        {
-            return Err(NativeUnavailable::ConflictingObservation);
-        }
-        if let Some(checkpoint) = &self.state.native.checkpoint {
-            checkpoint.matches_history(&self.state.conversation)?;
-        }
-        let metadata = serde_json::json!({"lineage":lineage,"request":request,"turn":turn});
-        let bytes = encode_native(&metadata, NATIVE_CONTROL_BYTES)?.len() as u64;
-        let controls = self.state.native.leases.values().try_fold(bytes, |total, lease| {
-            let metadata = serde_json::json!({"lineage":lease.capability.lineage(),"request":lease.capability.request(),"turn":lease.capability.turn()});
-            let size = native_encoded_len(&metadata, NATIVE_CONTROL_BYTES)?;
-            NativeResource::ControlBytes.admit(total, size)
-        })?;
-        if controls > NATIVE_CONTROL_BYTES {
-            return Err(NativeUnavailable::Capacity);
-        }
-        let ordinal = self
-            .state
-            .native
-            .next_lease
-            .checked_add(1)
-            .ok_or(NativeUnavailable::Capacity)?;
-        let probe = NativeCaptureLease::issue(
-            lineage.clone(),
-            request.clone(),
-            turn,
-            ordinal,
-            NATIVE_SOURCE_BYTES,
-        );
-        let (available, copies, minimum) =
-            if publication == crate::persistence::native::NativePrimaryPublication::Deferred {
-                crate::persistence::native::NativeCheckpoint::capture_allocation_primary(
-                    self.state.native.checkpoint.as_deref(),
-                    &probe,
-                    &self.state.conversation,
-                    inputs.as_deref(),
-                )?
-            } else {
-                crate::persistence::native::NativeCheckpoint::capture_allocation_with_identity(
-                    self.state.native.checkpoint.as_deref(),
-                    &probe,
-                    &self.state.conversation,
-                    inputs.as_deref(),
-                )?
+                _ => indices.binary_search(&index).is_ok(),
             };
-        let reserved = self
-            .state
-            .native
-            .leases
-            .values()
-            .filter(|lease| !lease.capability.is_finished())
-            .try_fold(0u64, |total, lease| {
-                total
-                    .checked_add(lease.reserved_bytes)
-                    .ok_or(NativeUnavailable::Capacity)
-            })?;
-        let ceiling = available
-            .checked_sub(reserved)
-            .filter(|bytes| *bytes > controls)
-            .ok_or(NativeUnavailable::Capacity)?;
-        let lease = NativeCaptureLease::issue(lineage, request, turn, ordinal, ceiling);
-        lease.reserve(bytes)?;
-        lease.fund_generations(copies, minimum)?;
-        self.state.native.next_lease = ordinal;
-        self.state.native.leases.insert(
-            ordinal,
-            crate::persistence::native::NativeActorLease {
-                capability: lease.clone(),
-                pending: Vec::new(),
-                admitted: false,
-                reserved_bytes: ceiling,
-                inputs,
-                publication,
-                primary_pending: None,
-                primary_decision: None,
-                origin: None,
-                receipt: None,
-            },
-        );
-        Ok(lease)
+            if keep {
+                retained.push(item.clone());
+            }
+        }
+        retained
     }
 
-    pub(super) fn admit_producing_origin(
+    /// Install a completed attempt as a single accepted group. No tool may
+    /// be dispatched and no deferred schema may be exposed before this ack.
+    pub(super) async fn accept_attempt(
         &mut self,
-        request: &str,
-        lease: &xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        origin: serde_json::Value,
-    ) -> Result<
-        (),
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        crate::persistence::native::known_producing_origin(&origin)?;
-        let owner = self
-            .state
-            .native
-            .leases
-            .get_mut(&lease.ordinal())
-            .ok_or(NativeUnavailable::StaleHistory)?;
-        if request != lease.request() || !owner.capability.same_lease(lease) {
-            return Err(NativeUnavailable::StaleHistory);
-        }
-        if owner.origin.is_some() {
-            return Err(NativeUnavailable::ConflictingObservation);
-        }
-        owner.origin = Some(origin);
-        Ok(())
-    }
-
-    pub(super) fn admit_qualification_receipt(
-        &mut self,
-        request: &str,
-        lease: &xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        receipt: String,
-    ) -> Result<
-        (),
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        crate::persistence::native::approved_receipt_id(&receipt)?;
-        let owner = self
-            .state
-            .native
-            .leases
-            .get_mut(&lease.ordinal())
-            .ok_or(NativeUnavailable::StaleHistory)?;
-        if request != lease.request() || !owner.capability.same_lease(lease) {
-            return Err(NativeUnavailable::StaleHistory);
-        }
-        if owner.receipt.is_some() {
-            return Err(NativeUnavailable::ConflictingObservation);
-        }
-        owner.receipt = Some(receipt);
-        Ok(())
-    }
-
-    pub(super) async fn append_native_evidence(
-        &mut self,
-        request: String,
-        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        event: xai_grok_sampling_types::conversation::native_search_history::NativeEvidenceEvent,
-    ) -> Result<
-        crate::persistence::native::NativeAppendAck,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use crate::persistence::native::{NativeAppendAck, NativeCheckpoint, NativeWrite, digest};
-        use xai_grok_sampling_types::conversation::native_search_history::*;
-        let native_timeouts = self.native_timeouts();
-        let owner = self
-            .state
-            .native
-            .leases
-            .get_mut(&lease.ordinal())
-            .ok_or(NativeUnavailable::StaleHistory)?;
-        if request != lease.request()
-            || !owner.capability.same_lease(&lease)
-            || self.state.native.lineage.as_deref() != Some(lease.lineage())
+        mut items: Vec<ConversationItem>,
+        usage_reported: bool,
+    ) -> bool {
+        items.retain(|item| !self.is_late_tool_result(item));
+        if !items.is_empty()
+            && !matches!(
+                self.persistence.persist_attempt_and_ack(&items).await,
+                Ok(Ok(()))
+            )
         {
-            return Err(NativeUnavailable::StaleHistory);
+            return false;
         }
-        let NativeEvidenceEvent::Attempt(attempt) = event else {
-            lease.finish();
-            if owner.admitted {
-                owner.inputs = None;
-            }
-            if !owner.admitted {
-                self.state.native.leases.remove(&lease.ordinal());
-            }
-            return Ok(NativeAppendAck::Released);
-        };
-        let encoded = encode_native(attempt.as_ref(), NATIVE_RESPONSE_BYTES)?;
-        let observation_digest = digest(&encoded);
-        if let Some(checkpoint) = &self.state.native.checkpoint
-            && let Some(old) = checkpoint.ledger.observations.iter().find(|old| {
-                old.request == request
-                    && old.lease == lease.ordinal()
-                    && old.attempt == attempt.attempt
-            })
-        {
-            if old.digest == observation_digest {
-                return Ok(NativeAppendAck::Unchanged);
-            }
-            lease.unavailable(NativeUnavailable::ConflictingObservation);
-            return Err(NativeUnavailable::ConflictingObservation);
-        }
-        if lease.is_finished() {
-            return Err(NativeUnavailable::StaleHistory);
-        }
-        if let Some(old) = owner
-            .pending
-            .iter()
-            .find(|old| old.attempt == attempt.attempt)
-        {
-            if encode_native(old.as_ref(), NATIVE_RESPONSE_BYTES)? == encoded {
-                return Ok(NativeAppendAck::Unchanged);
-            }
-            lease.unavailable(NativeUnavailable::ConflictingObservation);
-            return Err(NativeUnavailable::ConflictingObservation);
-        }
-        if !attempt.admitted && !owner.admitted {
-            let pending_bytes = owner
-                .pending
-                .iter()
-                .try_fold(encoded.len() as u64, |total, item| {
-                    total.checked_add(
-                        encode_native(item.as_ref(), NATIVE_RESPONSE_BYTES)
-                            .ok()?
-                            .len() as u64,
-                    )
-                })
-                .ok_or(NativeUnavailable::Capacity)?;
-            if pending_bytes > NATIVE_CONTROL_BYTES {
-                return Err(NativeUnavailable::Capacity);
-            }
-            owner.pending.push(attempt);
-            return Ok(NativeAppendAck::Unchanged);
-        }
-        let mut attempts = owner.pending.clone();
-        attempts.push(attempt);
-        let previous_generation = self
-            .state
-            .native
-            .checkpoint
-            .as_ref()
-            .map_or(0, |p| p.record.generation);
-        let inputs = if attempts
-            .last()
-            .is_some_and(|attempt| attempt.status == NativeResponseStatus::Accepted)
-        {
-            owner.inputs.take()
-        } else {
-            owner.inputs.clone()
-        };
-        let producing_origin = owner.origin.clone();
-        let producing_receipt = owner.receipt.clone();
-        let candidate = match NativeCheckpoint::append_with_publication(
-            self.state.native.checkpoint.as_deref(),
-            &lease,
-            &attempts,
-            &self.state.conversation,
-            inputs.as_deref(),
-            owner.publication,
-            producing_origin.as_ref(),
-            producing_receipt.as_deref(),
-        ) {
-            Ok(candidate) => {
-                owner.admitted = true;
-                owner.pending.clear();
-                std::sync::Arc::new(candidate)
-            }
-            Err(reason) => {
-                lease.unavailable(reason);
-                self.state.native.unavailable = Some(reason);
-                return Err(reason);
-            }
-        };
-        let expected_digest = digest(&candidate.bytes);
-        let transaction = format!(
-            "{}:{}:{}",
-            lease.request(),
-            lease.ordinal(),
-            candidate.record.generation
-        );
-        let write = NativeWrite {
-            previous_generation,
-            transaction: transaction.clone(),
-            checkpoint: candidate.clone(),
-        };
-        let limit = native_timeouts.capture_write;
-        let started = tokio::time::Instant::now();
-        let result = tokio::time::timeout(
-            limit,
-            if self
-                .state
-                .native
-                .checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| checkpoint.compound_lineage)
+        for item in items {
+            if !usage_reported
+                || item
+                    .discovery()
+                    .is_some_and(|search| search.is_client_output())
             {
-                self.persistence.persist_native_checkpoint_and_ack(
-                    write,
-                    crate::persistence::native::NativePendingProtection::default(),
-                )
-            } else {
-                self.persistence.persist_native_generation_and_ack(write)
-            },
-        )
-        .await;
-        if result.is_err() {
-            super::warn_native_timeout("capture_write", limit, started);
+                self.state.estimated_tokens_since_model +=
+                    super::state::estimate_item_tokens(&item);
+            }
+            self.state.conversation.push(item);
+            self.note_history_change();
         }
-        match result {
-            Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
-                if generation == candidate.record.generation && digest == expected_digest =>
-            {
-                let copies = candidate
-                    .record
-                    .source
-                    .byte_len
-                    .max(candidate.record.active.byte_len)
-                    .max(candidate.record.ledger.byte_len)
-                    .max(candidate.bytes.len() as u64);
-                // The write is acknowledged, so the disk is already at this generation. An error
-                // in either step below must not return with memory behind the disk and the actor
-                // still available (n17): fail native history closed, as the arms below do.
-                let installed = lease
-                    .limit_generations(candidate.available_capture_bytes().unwrap_or(0), copies)
-                    .and_then(|()| {
-                        #[cfg(test)]
-                        if let Some(reason) = FAIL_AFTER_CAPTURE_ACK.with(std::cell::Cell::take) {
-                            return Err(reason);
-                        }
-                        candidate.pending_primary(&lease, &attempts, &self.state.conversation)
-                    });
-                match installed {
-                    Ok(pending) => owner.primary_pending = pending,
-                    Err(reason) => {
-                        tracing::warn!(
-                            site = "capture_install",
-                            ?reason,
-                            generation = candidate.record.generation,
-                            "native capture write acknowledged but not installed; native history fails closed"
-                        );
-                        self.state.native.unavailable = Some(reason);
-                        lease.unavailable(reason);
-                        return Err(reason);
-                    }
-                }
-                self.state.native.checkpoint =
-                    Some(Self::anchor_on_legacy_head(candidate, &transaction));
-                Ok(NativeAppendAck::Applied { generation, digest })
-            }
-            Ok(Ok(Err(reason))) => {
-                self.state.native.unavailable = Some(reason);
-                lease.unavailable(reason);
-                Err(reason)
-            }
-            _ => {
-                self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
-                lease.unavailable(NativeUnavailable::Indeterminate);
-                Err(NativeUnavailable::Indeterminate)
-            }
-        }
+        true
     }
-
-    pub(super) async fn resolve_native_primary(
-        &mut self,
-        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
-        decision: crate::persistence::native::NativePrimaryDecision,
-    ) -> Result<
-        crate::persistence::native::NativeAppendAck,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use crate::persistence::native::{
-            NativeAppendAck, NativePrimaryDecision, NativePrimaryPublication, NativeWrite, digest,
-        };
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let owner = self
-            .state
-            .native
-            .leases
-            .get(&lease.ordinal())
-            .ok_or(NativeUnavailable::StaleHistory)?;
-        if !owner.capability.same_lease(&lease)
-            || self.state.native.lineage.as_deref() != Some(lease.lineage())
-            || owner.publication != NativePrimaryPublication::Deferred
-        {
-            return Err(NativeUnavailable::StaleHistory);
-        }
-        if let Some(previous) = owner.primary_decision {
-            return if previous == decision {
-                Ok(NativeAppendAck::Unchanged)
-            } else {
-                Err(NativeUnavailable::ConflictingObservation)
-            };
-        }
-        if let Some(reason) = self.state.native.unavailable {
-            return Err(reason);
-        }
-        let pending = owner
-            .primary_pending
-            .clone()
-            .ok_or(NativeUnavailable::StaleHistory)?;
-        if decision == NativePrimaryDecision::Committed && !pending.authorized() {
-            return Err(NativeUnavailable::Cancelled);
-        }
-        let previous = self
-            .state
-            .native
-            .checkpoint
-            .as_ref()
-            .ok_or(NativeUnavailable::StaleHistory)?;
-        let candidate = match previous.resolve_primary(&pending, decision, &self.state.conversation)
-        {
-            Ok(candidate) => std::sync::Arc::new(candidate),
-            Err(reason) => return Err(reason),
-        };
-        let expected_digest = digest(&candidate.bytes);
-        let transaction = format!(
-            "primary:{}:{}:{}:{}",
-            lease.request(),
-            lease.ordinal(),
-            pending.attempt(),
-            pending.occurrence()
-        );
-        let write = NativeWrite {
-            previous_generation: previous.record.generation,
-            transaction: transaction.clone(),
-            checkpoint: candidate.clone(),
-        };
-        let limit = self.native_timeouts().primary_write;
-        let started = tokio::time::Instant::now();
-        let result = tokio::time::timeout(
-            limit,
-            if self
-                .state
-                .native
-                .checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| checkpoint.compound_lineage)
-            {
-                self.persistence.persist_native_checkpoint_and_ack(
-                    write,
-                    crate::persistence::native::NativePendingProtection::default(),
-                )
-            } else {
-                self.persistence.persist_native_generation_and_ack(write)
-            },
-        )
-        .await;
-        if result.is_err() {
-            super::warn_native_timeout("primary_write", limit, started);
-        }
-        match result {
-            Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
-                if generation == candidate.record.generation && digest == expected_digest =>
-            {
-                self.state.native.checkpoint =
-                    Some(Self::anchor_on_legacy_head(candidate, &transaction));
-                let owner = self
-                    .state
-                    .native
-                    .leases
-                    .get_mut(&lease.ordinal())
-                    .ok_or(NativeUnavailable::StaleHistory)?;
-                owner.primary_pending = None;
-                owner.inputs = None;
-                owner.primary_decision = Some(decision);
-                Ok(NativeAppendAck::Applied { generation, digest })
-            }
-            Ok(Ok(Err(reason))) => {
-                self.state.native.unavailable = Some(reason);
-                lease.unavailable(reason);
-                Err(reason)
-            }
-            _ => {
-                self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
-                lease.unavailable(NativeUnavailable::Indeterminate);
-                Err(NativeUnavailable::Indeterminate)
-            }
-        }
-    }
-
     /// Repair dangling tool calls (assistant call IDs with no `ToolResult`) and persist.
     /// Idempotent. Only call at write boundaries where the previous turn is over.
     /// Do not call from read handlers — concurrent tool execution would look dangling.
@@ -1224,25 +281,7 @@ impl ChatStateActor {
         reason: DanglingToolCallReason,
         mut answers: HashMap<String, String>,
     ) {
-        // kp-port-b (add30 A(b), formal condition 1): the checkpoint transition is
-        // queued before the repaired history, on the same ordered persistence channel.
-        let dangling = xai_grok_sampling_types::dangling_tool_call_ids(&self.state.conversation);
-        let selected = self.state.native.last_bound_requirement
-            == Some(xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected);
-        // add31 stamp scope (i): the same gate as `write_native_cancel`.
-        let stamp = (selected || self.native_cancel_writes_in_inactive())
-            .then(|| xai_grok_sampling_types::ToolResultRepair::from(reason));
-        if !dangling.is_empty() {
-            let resolution = match reason {
-                DanglingToolCallReason::UserCancelled => {
-                    crate::persistence::native::NativeCancelResolution::UserCancelled
-                }
-                DanglingToolCallReason::HarnessHalted { .. } => {
-                    crate::persistence::native::NativeCancelResolution::HarnessHalted
-                }
-            };
-            self.write_native_cancel(&dangling, resolution, selected);
-        }
+        let stamp = Some(xai_grok_sampling_types::ToolResultRepair::from(reason));
         self.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
             let deduped = dedup_duplicate_tool_results(conversation);
             if deduped > 0 {
@@ -1271,241 +310,6 @@ impl ChatStateActor {
                 leftover = answers.len(),
                 "answers for tool calls that already had a result were not written"
             );
-        }
-    }
-
-    /// The single øp switch (`NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE`), with a
-    /// unit-test override so both settings are exercised.
-    fn native_cancel_writes_in_inactive(&self) -> bool {
-        #[cfg(test)]
-        if let Some(value) = self.state.native.cancel_writes_in_inactive_override {
-            return value;
-        }
-        crate::persistence::native::NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE
-    }
-
-    /// Queue the kp-port-b cancel transition for `repaired` ids. Never fails the
-    /// caller: a refusal or a failed write sets `native.unavailable` (as the
-    /// append path does). `selected` is true for a Selected bound build or owner.
-    pub(super) fn write_native_cancel(
-        &mut self,
-        repaired: &[String],
-        resolution: crate::persistence::native::NativeCancelResolution,
-        selected: bool,
-    ) -> NativeCancelQueued {
-        use crate::persistence::native::{NativeCancelAck, NativeWrite, digest};
-        if !(selected || self.native_cancel_writes_in_inactive())
-            || self.state.native.unavailable.is_some()
-            || self.state.native.reload_after_reject
-        {
-            // q2: held while memory may lag the disk (reload_after_reject).
-            return NativeCancelQueued::Held;
-        }
-        let Some(previous) = self.state.native.checkpoint.clone() else {
-            return NativeCancelQueued::Held;
-        };
-        let candidate =
-            match previous.cancel_clients(repaired, resolution, &self.state.conversation) {
-                Ok(Some(candidate)) => std::sync::Arc::new(candidate),
-                Ok(None) => return NativeCancelQueued::NoTarget,
-                Err(reason) => {
-                    self.state.native.unavailable = Some(reason);
-                    return NativeCancelQueued::Held;
-                }
-            };
-        let delivery = |checkpoint: &crate::persistence::native::NativeCheckpoint, id: &str| {
-            checkpoint
-                .ledger
-                .lifecycle
-                .waiting_clients
-                .iter()
-                .find(|waiting| waiting.client_id == id)
-                .map(|waiting| waiting.delivery.clone())
-        };
-        let cancelled: Vec<String> = repaired
-            .iter()
-            .filter(|id| {
-                delivery(&previous, id).as_deref() == Some("Waiting")
-                    && delivery(&candidate, id).as_deref() == Some("Unavailable")
-            })
-            .cloned()
-            .collect();
-        let transaction = format!(
-            "cancel:{}:{}",
-            resolution.as_str(),
-            candidate.record.generation
-        );
-        let write = NativeWrite {
-            previous_generation: previous.record.generation,
-            transaction: transaction.clone(),
-            checkpoint: candidate.clone(),
-        };
-        let receiver = if previous.compound_lineage {
-            self.persistence.persist_native_checkpoint_and_ack(
-                write,
-                crate::persistence::native::NativePendingProtection::default(),
-            )
-        } else {
-            self.persistence.persist_native_generation_and_ack(write)
-        };
-        self.state.native.cancel_ack.push(NativeCancelAck {
-            receiver,
-            generation: candidate.record.generation,
-            digest: digest(&candidate.bytes),
-            legacy_transaction: (!previous.compound_lineage).then_some(transaction),
-        });
-        self.state.native.checkpoint = Some(candidate);
-        NativeCancelQueued::Queued(cancelled)
-    }
-
-    /// n17 boot pass (apex HANDOFF-apex-n17-pending.md@bce1e73, øp 2026-12-13): resolve each
-    /// Pending primary of the bootstrap snapshot `Rejected`, one acknowledged write per orphan,
-    /// under the same switch as the cancel transition (held for the Selected registration when
-    /// it is off). Skipped while native is unavailable. A refused, failed or late write leaves
-    /// the leak and never sets `native.unavailable` (failure policy 4); the rest stay Pending
-    /// for the next bootstrap.
-    pub(super) async fn apply_native_orphan_primary_rejects(&mut self, selected: bool) {
-        use crate::persistence::native::{NativeAppendAck, NativeWrite, digest};
-        if self.state.native.orphan_primaries.is_empty()
-            || !(selected || self.native_cancel_writes_in_inactive())
-            || self.state.native.unavailable.is_some()
-        {
-            return;
-        }
-        let keys = std::mem::take(&mut self.state.native.orphan_primaries);
-        for key in keys {
-            let Some(previous) = self.state.native.checkpoint.clone() else {
-                return;
-            };
-            let candidate = match previous.reject_orphan_primary(&key, &self.state.conversation) {
-                Ok(Some(candidate)) => std::sync::Arc::new(candidate),
-                Ok(None) => continue,
-                Err(reason) => {
-                    tracing::warn!(site = "orphan_primary_reject", request = %key.0, ?reason, "native orphan primary reject refused; leaving it Pending");
-                    return;
-                }
-            };
-            let transaction = format!("primary-reject:{}:{}:{}", key.0, key.1, key.2);
-            let write = NativeWrite {
-                previous_generation: previous.record.generation,
-                transaction: transaction.clone(),
-                checkpoint: candidate.clone(),
-            };
-            let receiver = if previous.compound_lineage {
-                self.persistence.persist_native_checkpoint_and_ack(
-                    write,
-                    crate::persistence::native::NativePendingProtection::default(),
-                )
-            } else {
-                self.persistence.persist_native_generation_and_ack(write)
-            };
-            let limit = self.native_timeouts().cancel_settle;
-            let expected = (candidate.record.generation, digest(&candidate.bytes));
-            match tokio::time::timeout(limit, receiver).await {
-                Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
-                    if (generation, digest.clone()) == expected =>
-                {
-                    let installed = if previous.compound_lineage {
-                        candidate
-                    } else {
-                        Self::anchor_on_legacy_head(candidate, &transaction)
-                    };
-                    self.state.native.checkpoint = Some(installed);
-                }
-                outcome => {
-                    let outcome = match outcome {
-                        Ok(Ok(Ok(_))) => "mismatched ack".to_string(),
-                        Ok(Ok(Err(reason))) => format!("{reason:?}"),
-                        Ok(Err(_)) => "dropped".to_string(),
-                        Err(_) => "timeout".to_string(),
-                    };
-                    tracing::warn!(site = "orphan_primary_reject", request = %key.0, outcome = %outcome, "native orphan primary reject write failed; leaving it Pending");
-                    // q2: the write may still be queued and land late, so memory is unknown
-                    // until the next command re-reads the disk. Native stays available.
-                    self.state.native.reload_after_reject = true;
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Re-apply a cancel for the ids `ChatState::new` synthesized at load (the
-    /// `rep` pass, formal r3A). Never reads ids answered in the loaded history.
-    pub(super) fn apply_native_load_cancels(&mut self, selected: bool) {
-        if self.state.native.load_repaired.is_empty() || self.state.native.reload_after_reject {
-            return;
-        }
-        let repaired = self.state.native.load_repaired.clone();
-        // The ids are kept only until one pass has evaluated them against an
-        // available checkpoint: an Inactive bootstrap under the default switch
-        // holds them for the Selected owner registration (actor/mod.rs).
-        match self.write_native_cancel(
-            &repaired,
-            crate::persistence::native::NativeCancelResolution::UserCancelled,
-            selected,
-        ) {
-            NativeCancelQueued::Held => {}
-            NativeCancelQueued::NoTarget => self.state.native.load_repaired.clear(),
-            NativeCancelQueued::Queued(cancelled) => {
-                // add32 (1): stamp exactly the ids this k cancels, at queue time,
-                // whatever the write does, and persist them after k (k before h,
-                // as at the hook). A failed k plus any later full-history write
-                // then still leaves durable `rep` ids for the next load.
-                self.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
-                    let mut stamped = 0;
-                    for item in conversation.iter_mut() {
-                        if let ConversationItem::ToolResult(result) = item
-                            && result.repair.is_none()
-                            && cancelled.contains(&result.tool_call_id)
-                        {
-                            result.repair =
-                                Some(xai_grok_sampling_types::ToolResultRepair::UserCancelled);
-                            stamped += 1;
-                        }
-                    }
-                    stamped
-                });
-                self.state.native.load_repaired.clear();
-            }
-        }
-    }
-
-    /// Await every queued cancel-transition acknowledgement, under one shared
-    /// deadline (`NativeTimeouts::cancel_settle`, 5 s; one warning when it expires); the
-    /// first failed or mismatched write fails native history closed and never fails the caller.
-    pub(super) async fn settle_native_cancel_ack(&mut self) {
-        use crate::persistence::native::NativeAppendAck;
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let acks = std::mem::take(&mut self.state.native.cancel_ack);
-        let limit = self.native_timeouts().cancel_settle;
-        let started = tokio::time::Instant::now();
-        let deadline = started + limit;
-        let mut warned = false;
-        for ack in acks {
-            let received = tokio::time::timeout_at(deadline, ack.receiver).await;
-            if received.is_err() && !std::mem::replace(&mut warned, true) {
-                super::warn_native_timeout("cancel_ack_settle", limit, started);
-            }
-            let failure = match received {
-                Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
-                    if generation == ack.generation && digest == ack.digest =>
-                {
-                    // kp-wedge (B_anchor step 1): once the ordinary cancel write is acknowledged,
-                    // memory's checkpoint (still that write's) is anchored on its legacy head.
-                    if let Some(transaction) = &ack.legacy_transaction
-                        && let Some(checkpoint) = self.state.native.checkpoint.clone()
-                        && crate::persistence::native::digest(&checkpoint.bytes) == ack.digest
-                        && checkpoint.legacy_anchor.is_none()
-                    {
-                        self.state.native.checkpoint =
-                            Some(Self::anchor_on_legacy_head(checkpoint, transaction));
-                    }
-                    continue;
-                }
-                Ok(Ok(Err(reason))) => reason,
-                _ => NativeUnavailable::Indeterminate,
-            };
-            self.state.native.unavailable.get_or_insert(failure);
         }
     }
 
@@ -1571,53 +375,10 @@ impl ChatStateActor {
                 synthetic_results_inserted = report.synthetic_results_inserted,
                 "History repair modified the conversation"
             );
-            // Full replace through the guarded settle (formal's N1): memory takes it on the
-            // ack, and it re-bases token estimates.
+            // The command replies after the replacement commits and token totals are reseeded.
             self.replace_conversation_guarded(items);
         }
         report
-    }
-
-    /// Same URL-scoped strip as the request's, as [`HistoryRewrite::ImageStrip`].
-    /// `None` when nothing matched, else occurrence count + disk ack.
-    pub(super) fn strip_conversation_images(
-        &mut self,
-        urls: &[std::sync::Arc<str>],
-    ) -> Option<(usize, StripAck)> {
-        let (stripped, disk_ack) =
-            self.rewrite_history(HistoryRewrite::ImageStrip, |conversation| {
-                let stripped = xai_grok_sampling_types::strip_images_by_url(conversation, urls);
-                if stripped > 0 {
-                    tracing::warn!(
-                        stripped,
-                        "stripped server-rejected image(s) from stored conversation"
-                    );
-                }
-                stripped
-            });
-        disk_ack.map(|ack| (stripped, ack))
-    }
-
-    /// Persisted form of the sampler's in-flight model-bound strip
-    /// (XSWITCH-1, apex-ayl.58): drop every `Reasoning` + `BackendToolCall`
-    /// item via the shared [`xai_grok_sampling_types::drop_model_bound_items`]
-    /// definition, as [`HistoryRewrite::ModelBoundStrip`].
-    /// `None` when nothing matched, else dropped count + disk ack.
-    pub(super) fn strip_model_bound_history(
-        &mut self,
-    ) -> Option<(usize, StripAck)> {
-        let (stripped, disk_ack) =
-            self.rewrite_history(HistoryRewrite::ModelBoundStrip, |conversation| {
-                let stripped = xai_grok_sampling_types::drop_model_bound_items(conversation);
-                if stripped > 0 {
-                    tracing::warn!(
-                        stripped,
-                        "stripped model-bound items from stored conversation"
-                    );
-                }
-                stripped
-            });
-        disk_ack.map(|ack| (stripped, ack))
     }
 
     /// Make memory match the disk-authoritative switch for one generation.
@@ -1649,6 +410,7 @@ impl ChatStateActor {
                 super::state::estimate_item_tokens(&authoritative);
             self.state.conversation.push(authoritative);
         }
+        self.note_history_change();
     }
 
     /// Push any conversation item (user, assistant, or tool result) and persist it.
@@ -1682,8 +444,7 @@ impl ChatStateActor {
 
     /// The keep-first check shared by every append path that can carry a
     /// `ToolResult`: [`Self::push_tool_result`], model output and the
-    /// user-message pushes (the Selected native peer flush submits its buffered
-    /// results as a user-message batch). Logs and returns `true` when `item` is a
+    /// user-message pushes. Logs and returns `true` when `item` is a
     /// result for a call that already has one. (b′) in the integrity pass is the
     /// backstop for anything installed wholesale (load, replace, compaction).
     fn is_late_tool_result(&self, item: &ConversationItem) -> bool {
@@ -1723,7 +484,7 @@ impl ChatStateActor {
     fn persist_and_push_message(&mut self, item: ConversationItem) {
         self.persistence.persist_message(&item);
         self.state.conversation.push(item);
-        self.note_native_history_change();
+        self.note_history_change();
     }
 
     /// Push a user message, repairing dangling tool calls first so cancel/crash tails stay consistent.
@@ -1776,7 +537,7 @@ impl ChatStateActor {
         );
         self.persistence.persist_message(&item);
         self.state.conversation.push(item);
-        self.note_native_history_change();
+        self.note_history_change();
         self.prune_retained_conversation();
     }
 
@@ -1808,7 +569,7 @@ impl ChatStateActor {
             .saturating_add(synthetic_count);
 
         let before_bytes = self.conversation_content_bytes();
-        let (cleared, _) = self.rewrite_history(HistoryRewrite::RetainedPrune, |conversation| {
+        let cleared = self.rewrite_history(HistoryRewrite::RetainedPrune, |conversation| {
             let mut cleared = 0usize;
             let mut turn_from_end: usize = 0;
             let mut seen_first_user = false;
@@ -2008,48 +769,12 @@ impl ChatStateActor {
         items: Vec<ConversationItem>,
         is_compaction: bool,
     ) {
-        if is_compaction
-            && self.rewrites_settle()
-            && let Ok(base_boundary) =
-                crate::persistence::native::history_boundary(&self.state.conversation)
-        {
-            // n15 split: a compaction is a native compound, or the guarded replace on the plain
-            // path; memory waits for its ack either way.
-            self.state.native.pending_rewrite =
-                Some(crate::persistence::native::NativeRewriteIntent {
-                    kind: "compaction",
-                    base_len: self.state.conversation.len(),
-                    base_boundary,
-                    image: items,
-                    compaction: true,
-                    reseed: true,
-                    strip_backup: false,
-                });
-            return;
+        if self.persistence.acked_history_rewrites() {
+            self.stage_rewrite(items, is_compaction, true);
+        } else {
+            self.persistence.replace_history(&items);
+            self.install_rewritten_conversation(items, is_compaction, true);
         }
-        self.snapshot_turn_slice();
-        if is_compaction && let Some(cap) = &mut self.state.turn_capture {
-            cap.compaction_occurred = true;
-        }
-        // `harness_trace_buffer` / `harness_trace_turns` intentionally untouched:
-        // the planner/verifier subagents ran, so their sealed trace turns survive
-        // a conversation replace (same intent as the `TruncateToPromptIndex` arm).
-        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
-        self.persistence.replace_history(&items);
-        let base_estimate = super::state::estimate_conversation_tokens(&items);
-        let estimated_tokens = self.reseed_total_tokens(base_estimate);
-        self.state.conversation = items;
-        self.note_native_history_change();
-        self.state.estimated_tokens_since_model = 0;
-        self.state.total_tokens = estimated_tokens;
-        self.state.estimate_at_last_response = base_estimate;
-        self.rebase_turn_capture_offset();
-        self.send_event(ChatStateEvent::ConversationReset {
-            new_len: self.state.conversation.len(),
-        });
-        self.send_event(ChatStateEvent::TokensUpdated {
-            total_tokens: estimated_tokens,
-        });
     }
 
     /// Atomically swap the leading `System` message with `prompt` (or insert one).
@@ -2069,26 +794,9 @@ impl ChatStateActor {
         changed
     }
 
-    /// `replace_system_head` through the guarded settle (formal's N1: the model switch's
-    /// system-prompt swap). Memory takes the new head on the ack.
-    pub(super) fn replace_system_head_guarded(&mut self, prompt: &str) -> bool {
-        if let Some(ConversationItem::System(sys)) = self.state.conversation.first()
-            && crate::conversation_util::canonical_system_prompt_eq(sys.content.as_ref(), prompt)
-        {
-            return false;
-        }
-        let mut conversation = self.state.conversation.clone();
-        let changed =
-            crate::conversation_util::replace_or_insert_system_head(&mut conversation, prompt);
-        debug_assert!(changed, "head mismatch must produce a change");
-        self.replace_conversation_guarded(conversation);
-        changed
-    }
-
     /// Restore all state fields from a snapshot.
     pub(super) fn restore_snapshot(&mut self, snap: ChatStateSnapshot) {
-        self.state.native.install_generation =
-            self.state.native.install_generation.saturating_add(1);
+        self.state.install_generation = self.state.install_generation.saturating_add(1);
         self.state.sampling_config = snap.sampling_config.clone();
         self.state.credentials = snap.credentials.clone();
         self.restore_history(snap);
@@ -2099,7 +807,7 @@ impl ChatStateActor {
         // Harness trace buffers are transient (not part of the snapshot) and
         // intentionally survive a restore — see `replace_conversation`.
         self.state.conversation = snap.conversation;
-        self.note_native_history_change();
+        self.note_history_change();
         self.rebase_turn_capture_offset();
         self.state.prompt_index = snap.prompt_index;
         self.state.total_tokens = snap.total_tokens;

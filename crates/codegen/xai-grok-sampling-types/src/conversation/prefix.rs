@@ -74,7 +74,6 @@ impl HistoryProjector {
             request.hosted_tools.clear();
             request.tool_search = Default::default();
             request.tool_search_variants = None;
-            request.native_eligible_inputs = None;
             request.search_admission = None;
             request.tool_choice = None;
             request.tool_cache_breakpoint = None;

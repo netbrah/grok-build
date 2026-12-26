@@ -33,18 +33,24 @@ struct EventWriterInner {
 impl EventWriter {
     pub fn open(session_dir: &Path) -> Self {
         let path = session_dir.join(EVENTS_FILE);
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&path) {
+            Ok(file) => Self::from_append_file(file),
+            Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "failed to open {EVENTS_FILE}");
-                e
-            })
-            .ok();
+                Self::noop()
+            }
+        }
+    }
+
+    /// Use a private, already opened append descriptor for optional diagnostics.
+    pub fn from_append_file(file: File) -> Self {
         Self {
             inner: Arc::new(EventWriterInner {
-                file: Mutex::new(file),
+                file: Mutex::new(Some(file)),
                 error_logged: AtomicBool::new(false),
             }),
         }

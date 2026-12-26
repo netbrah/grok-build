@@ -127,35 +127,15 @@ pub async fn assert_plan_approval_restored_after_resume() -> Result<()> {
 
 /// For every session dir under the sandbox home, write `plan.md` and flip `awaiting_plan_approval` to `true` in `plan_mode.json`.
 fn seed_parked_approval(home: &Path) -> Result<usize> {
-    let sessions_root = home.join(".grok").join("sessions");
-    if !sessions_root.is_dir() {
-        bail!(
-            "expected sessions under {} after first turn",
-            sessions_root.display()
-        );
-    }
+    let grok_home = home.join(".grok");
     let mut seeded = 0usize;
-    for cwd_ent in std::fs::read_dir(&sessions_root).context("read sessions root")? {
-        let cwd_ent = cwd_ent.context("cwd entry")?;
-        if !cwd_ent.file_type().context("ft")?.is_dir() {
-            continue;
-        }
-        for sess_ent in std::fs::read_dir(cwd_ent.path()).context("read cwd sessions")? {
-            let sess_ent = sess_ent.context("session entry")?;
-            if !sess_ent.file_type().context("ft")?.is_dir() {
-                continue;
-            }
-            let dir = sess_ent.path();
-            std::fs::write(dir.join("plan.md"), PLAN_BODY).context("write plan.md")?;
-            write_awaiting_plan_mode(&dir.join("plan_mode.json"))?;
-            seeded += 1;
-        }
+    for (dir, _) in crate::leader::published_sessions(&grok_home) {
+        std::fs::write(dir.join("plan.md"), PLAN_BODY).context("write plan.md")?;
+        write_awaiting_plan_mode(&dir.join("plan_mode.json"))?;
+        seeded += 1;
     }
     if seeded == 0 {
-        bail!(
-            "expected at least one session dir under {}",
-            sessions_root.display()
-        );
+        bail!("expected a published session under {}", grok_home.display());
     }
     Ok(seeded)
 }
