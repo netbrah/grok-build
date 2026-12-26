@@ -700,6 +700,12 @@ pub struct StartupHints {
     /// Per-session monotonic call-instance counter for parent-keyed child interaction correlation.
     #[serde(skip)]
     pub interaction_call_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Durable Layer 4A `ScriptReplayHost` for this session (populated when backed by `SessionStoreActor`).
+    #[serde(skip)]
+    pub step_replay_host: Option<crate::session::script_replay_host::SessionScriptReplayHost>,
+    /// Parent session's `ScriptReplayHost` for mirroring child `StepParked` human interactions.
+    #[serde(skip)]
+    pub parent_replay_host: Option<crate::session::script_replay_host::SessionScriptReplayHost>,
     /// Set on a fork spawn so `install_system_prompt` does NOT overwrite the inherited System at `conversation[0]`.
     /// The verbatim parent copy already holds the parent's System, and overwriting it would bust the cache prefix.
     #[serde(default)]

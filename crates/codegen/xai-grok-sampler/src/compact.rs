@@ -124,7 +124,7 @@ impl SamplingClient {
         let bytes = response.bytes().await?;
         if !status.is_success() {
             if let Some(error) =
-                classify_rejection(ApiBackend::Responses, status, Some(false), &bytes)
+                self.classify_rejection_with_lease(ApiBackend::Responses, status, Some(false), &bytes)
             {
                 return Err(crate::replay::with_responses_coordinate(error, &body));
             }

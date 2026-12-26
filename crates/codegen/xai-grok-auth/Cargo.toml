@@ -14,7 +14,10 @@ async-trait = { workspace = true }
 http = { workspace = true, optional = true }
 reqwest = { workspace = true }
 reqwest-middleware = { workspace = true, optional = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 mockito = { workspace = true }

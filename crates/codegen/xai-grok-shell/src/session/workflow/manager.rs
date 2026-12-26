@@ -6,8 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use xai_grok_sampling_types::ReasoningEffort;
+use xai_grok_session_kernel::{
+    frame::{Blake3Hash, Payload, StepEffect, StepId, StepOutcome},
+    step_fold::StepFoldState,
+};
 use xai_grok_telemetry::events::{WorkflowRunStarted, WorkflowSourceKind};
 use xai_grok_tools::implementations::grok_build::workflow::WorkflowControl;
+use xai_workflow::journal::{HOST_ERROR_KEY, JournalEntry, JournalError, WorkflowReplaySink};
 use xai_workflow::{Journal, WorkflowOutcome, WorkflowRunParams};
 
 use super::host_service::{
@@ -16,8 +21,11 @@ use super::host_service::{
 use super::notify::WorkflowNotifySender;
 use super::registry::{ResolvedWorkflow, WorkflowSource, bundled_file_is_managed};
 use super::store::WorkflowRunStore;
-use super::tracker::{WorkflowRunState, WorkflowRunStatus, WorkflowTracker};
+use super::tracker::{WorkflowRunState, WorkflowRunStatus, WorkflowTracker, folded_agents_used};
 use crate::agent::remote_config::task_model_policy::LatchedTaskModelSelection;
+use crate::session::script_replay_host::{
+    ScriptReplayHost, SessionScriptReplayHost, StepIntentRequest,
+};
 
 pub(crate) const WORKFLOW_MAX_ACTIVE_RUNS_PER_SESSION: usize = 4;
 pub(crate) const WORKFLOW_DEFAULT_AGENT_BUDGET: u64 = xai_workflow::DEFAULT_AGENT_BUDGET;
@@ -77,6 +85,189 @@ pub(crate) enum ControlError {
     },
 }
 
+/// Bridges blocking Rhai workflow host-call commits onto `SessionScriptReplayHost`
+/// (Layer 4A `StepIntended` + `StepAttemptStarted` + `StepSettled`) with zero file truncation.
+struct ScriptReplayWorkflowSink {
+    host: SessionScriptReplayHost,
+    runtime: tokio::runtime::Handle,
+    replay_state: Arc<parking_lot::Mutex<StepFoldState>>,
+    blob_cache: Arc<parking_lot::Mutex<HashMap<Blake3Hash, Vec<u8>>>>,
+}
+
+impl WorkflowReplaySink for ScriptReplayWorkflowSink {
+    fn commit_workflow_call(
+        &mut self,
+        workflow_run_id: &str,
+        entry: &JournalEntry,
+        effect: StepEffect,
+        is_host_error: bool,
+    ) -> Result<(), JournalError> {
+        let step_id = StepId::new(format!("wf:{workflow_run_id}:seq:{}", entry.seq));
+        let args_bytes = serde_json::to_vec(&serde_json::json!({
+            "kind": entry.kind,
+            "req_hash": entry.req_hash,
+        }))
+        .map_err(|error| JournalError::Io(std::io::Error::other(error)))?;
+        let result_bytes = serde_json::to_vec(&entry.result)
+            .map_err(|error| JournalError::Io(std::io::Error::other(error)))?;
+        let cas_cache = (result_bytes.len() > xai_grok_session_kernel::frame::INLINE_LIMIT)
+            .then(|| (*blake3::hash(&result_bytes).as_bytes(), result_bytes.clone()));
+        let host = self.host.clone();
+        let entry_result = entry.result.clone();
+        let fold = self
+            .runtime
+            .block_on(async move {
+                host.intend_and_start(StepIntentRequest {
+                    step_id: step_id.clone(),
+                    turn_id: 1,
+                    parent_step_id: None,
+                    detached: false,
+                    effect,
+                    tool_allows_safe: false,
+                    caller_requests_safe: false,
+                    budget_lease: None,
+                    args_bytes,
+                })
+                .await?;
+                let outcome = if is_host_error {
+                    let message = entry_result
+                        .get(HOST_ERROR_KEY)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("workflow host error")
+                        .to_owned();
+                    StepOutcome::Failed {
+                        code: "host_error".to_owned(),
+                        message,
+                        structured_error: Some(entry_result),
+                    }
+                } else {
+                    host.succeeded_outcome(&result_bytes).await?
+                };
+                host.settle_or_drain(step_id, outcome).await?;
+                host.fold_state().await
+            })
+            .map_err(|error| JournalError::Io(std::io::Error::other(error)))?;
+        if let Some((hash, bytes)) = cas_cache {
+            self.blob_cache.lock().insert(hash, bytes);
+        }
+        *self.replay_state.lock() = fold;
+        Ok(())
+    }
+
+    fn record_host_error_attempt(
+        &mut self,
+        workflow_run_id: &str,
+        entry: &JournalEntry,
+    ) -> Result<(), JournalError> {
+        let audit_id = format!(
+            "wf-err:{workflow_run_id}:{}:{}",
+            entry.seq,
+            uuid::Uuid::now_v7().simple()
+        );
+        let step_id = StepId::new(audit_id.clone());
+        let host = self.host.clone();
+        let kind = entry.kind.clone();
+        let entry_result = entry.result.clone();
+        let fold = self
+            .runtime
+            .block_on(async move {
+                host.intend_and_start(StepIntentRequest {
+                    step_id: step_id.clone(),
+                    turn_id: 1,
+                    parent_step_id: None,
+                    detached: false,
+                    effect: StepEffect::HostTool {
+                        call_id: audit_id,
+                        tool_name: kind,
+                    },
+                    tool_allows_safe: false,
+                    caller_requests_safe: false,
+                    budget_lease: None,
+                    args_bytes: b"{}".to_vec(),
+                })
+                .await?;
+                let message = entry_result
+                    .get(HOST_ERROR_KEY)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("workflow host error")
+                    .to_owned();
+                host.settle_or_drain(
+                    step_id,
+                    StepOutcome::Failed {
+                        code: "host_error".to_owned(),
+                        message,
+                        structured_error: Some(entry_result),
+                    },
+                )
+                .await?;
+                host.fold_state().await
+            })
+            .map_err(|error| JournalError::Io(std::io::Error::other(error)))?;
+        *self.replay_state.lock() = fold;
+        Ok(())
+    }
+}
+
+fn hydrate_entries_from_fold(
+    run_id: &str,
+    fold: &StepFoldState,
+    session_dir: Option<&std::path::Path>,
+    blob_cache: &HashMap<Blake3Hash, Vec<u8>>,
+) -> Result<Vec<JournalEntry>, LaunchError> {
+    let Some(wf) = fold.workflows.get(run_id) else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::with_capacity(wf.settled_calls.len());
+    for record in wf.settled_calls.values() {
+        let Some(outcome) = &record.outcome else {
+            break;
+        };
+        let result = match outcome {
+            StepOutcome::Succeeded { result: Some(payload) } => {
+                let bytes = match payload {
+                    Payload::Inline(b) => b.clone(),
+                    Payload::Cas(reference) => {
+                        let hash = blake3::Hash::from_hex(&reference.blake3)
+                            .map_err(|e| LaunchError::Journal(e.to_string()))?;
+                        if let Some(cached) = blob_cache.get(hash.as_bytes()) {
+                            cached.clone()
+                        } else if let Some(dir) = session_dir {
+                            crate::session::storage::journal_v2::read_cas_blob(dir, hash.as_bytes())
+                                .map_err(|e| LaunchError::Journal(e.to_string()))?
+                        } else {
+                            return Err(LaunchError::Journal(
+                                "missing CAS blob for workflow replay entry".into(),
+                            ));
+                        }
+                    }
+                };
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| LaunchError::Journal(e.to_string()))?
+            }
+            StepOutcome::Succeeded { result: None } => serde_json::Value::Null,
+            StepOutcome::Failed {
+                structured_error: Some(value),
+                ..
+            } => value.clone(),
+            StepOutcome::Failed { message, .. } => {
+                serde_json::json!({ HOST_ERROR_KEY: message })
+            }
+            _ => continue,
+        };
+        entries.push(JournalEntry {
+            seq: record.workflow_seq,
+            kind: record.call_kind.clone(),
+            req_hash: blake3::Hash::from_bytes(record.request_hash)
+                .to_hex()
+                .to_string(),
+            result,
+            at_ms: 0,
+            lane_key: record.lane_key,
+        });
+    }
+    Ok(entries)
+}
+
 pub(crate) struct WorkflowManager {
     session_id: String,
     session_dir: Option<PathBuf>,
@@ -96,6 +287,8 @@ pub(crate) struct WorkflowManager {
     max_concurrent_agents: usize,
     /// `agent()` spawns carry the owning session's mode instead of reclassifying.
     task_model_selection: LatchedTaskModelSelection,
+    replay_state: Arc<parking_lot::Mutex<StepFoldState>>,
+    blob_cache: Arc<parking_lot::Mutex<HashMap<Blake3Hash, Vec<u8>>>>,
 }
 
 impl WorkflowManager {
@@ -135,7 +328,32 @@ impl WorkflowManager {
                 max_concurrent_agents,
             ),
             task_model_selection,
+            replay_state: Arc::new(parking_lot::Mutex::new(StepFoldState::default())),
+            blob_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
+    }
+
+    fn current_fold_state(&self) -> StepFoldState {
+        if let Some(dir) = &self.session_dir
+            && let Ok(disk) = crate::session::storage::journal_v2::read_step_state(
+                dir,
+                crate::session::storage::journal_v2::DEFAULT_MAX_CRASH_RESTARTS,
+            )
+            && (!disk.steps.is_empty() || !disk.workflows.is_empty())
+        {
+            return disk;
+        }
+        self.replay_state.lock().clone()
+    }
+
+    fn make_replay_sink(&self) -> Option<Box<dyn WorkflowReplaySink>> {
+        let host = self.store.replay_host()?;
+        Some(Box::new(ScriptReplayWorkflowSink {
+            host,
+            runtime: tokio::runtime::Handle::current(),
+            replay_state: Arc::clone(&self.replay_state),
+            blob_cache: Arc::clone(&self.blob_cache),
+        }))
     }
 
     #[cfg(test)]
@@ -195,31 +413,20 @@ impl WorkflowManager {
                 execution_script = self.store.script_for(run_id).ok_or_else(|| {
                     LaunchError::Store("immutable workflow script is missing".into())
                 })?;
-                let mut journal = match existing
-                    .journal_path
-                    .as_ref()
-                    .and_then(|p| self.session_dir.as_ref().map(|d| (d, p)))
-                {
-                    Some((session_dir, relative)) => {
-                        let expected = format!("workflows/{run_id}/journal.jsonl");
-                        if relative != &expected {
-                            return Err(LaunchError::Journal(
-                                "persisted journal path does not match its workflow run".into(),
-                            ));
-                        }
-                        Journal::load(session_dir.join(relative))
-                            .map_err(|e| LaunchError::Journal(e.to_string()))?
-                    }
-                    None => Journal::new(None),
-                };
-                if existing.status == crate::session::workflow::tracker::WorkflowRunStatus::Failed {
-                    journal
-                        .prune_trailing_host_error(existing.pause_message.as_deref().unwrap_or(""))
-                        .map_err(|e| LaunchError::Journal(e.to_string()))?;
-                }
+                let fold = self.current_fold_state();
+                let entries = hydrate_entries_from_fold(
+                    run_id,
+                    &fold,
+                    self.session_dir.as_deref(),
+                    &self.blob_cache.lock(),
+                )?;
+                let journal = Journal::from_entries(run_id, entries, self.make_replay_sink())
+                    .map_err(|e| LaunchError::Journal(e.to_string()))?;
+                let reconciled_agents =
+                    folded_agents_used(run_id, &fold).max(journal.agent_reservation_count());
                 let state = {
                     let mut tracker = self.tracker.lock();
-                    tracker.reconcile_agents_used(run_id, journal.agent_reservation_count());
+                    tracker.reconcile_agents_used(run_id, reconciled_agents);
                     tracker.resume_run(run_id, spec.agent_budget)
                 }
                 .ok_or_else(|| {
@@ -243,16 +450,14 @@ impl WorkflowManager {
                 self.store
                     .register(&run_id, &execution_script, &spec.args, spec.effort)
                     .map_err(|error| LaunchError::Store(error.to_string()))?;
-                let journal_rel = format!("workflows/{run_id}/journal.jsonl");
-                let journal_path = self.session_dir.as_ref().map(|d| d.join(&journal_rel));
-                let journal = Journal::new(journal_path);
+                let journal = Journal::for_run(&run_id, self.make_replay_sink());
                 let state = self.tracker.lock().start_run(
                     run_id.clone(),
                     resolved.meta.name,
                     spec.objective.clone(),
                     resolved.meta.phases,
                     Some(agent_budget),
-                    self.session_dir.as_ref().map(|_| journal_rel),
+                    None,
                 );
                 (run_id, journal, state)
             }
@@ -961,14 +1166,75 @@ mod tests {
 
         let (persist_tx, mut persist_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
+            use crate::session::persistence::store_actor::StepStoreOp;
+            use xai_grok_session_kernel::{
+                frame::{Blake3Hash, Frame, Payload},
+                step_fold::{StepFoldState, apply_step_frame},
+            };
+
+            let mut fold = StepFoldState::default();
+            let mut blobs: HashMap<Blake3Hash, Vec<u8>> = HashMap::new();
+            let mut seq = 0u64;
             while let Some(message) = persist_rx.recv().await {
-                if let PersistenceMsg::WorkflowRunStateAndAck { respond_to, .. } = message {
-                    let _ = respond_to.send(Ok(()));
+                match message {
+                    PersistenceMsg::WorkflowRunStateAndAck { respond_to, .. } => {
+                        let _ = respond_to.send(Ok(()));
+                    }
+                    PersistenceMsg::StepStore(op) => match *op {
+                        StepStoreOp::PutBlob { bytes, reply } => {
+                            let hash = *blake3::hash(&bytes).as_bytes();
+                            blobs.insert(hash, bytes);
+                            let _ = reply.send(Ok(hash));
+                        }
+                        StepStoreOp::GetBlob { hash, reply } => {
+                            let res = blobs.get(&hash).cloned().ok_or_else(|| {
+                                std::io::Error::new(std::io::ErrorKind::NotFound, "missing blob")
+                            });
+                            let _ = reply.send(res);
+                        }
+                        StepStoreOp::ResolvePayload { payload, reply } => {
+                            let res = match payload {
+                                Payload::Inline(b) => Ok(b),
+                                Payload::Cas(reference) => blake3::Hash::from_hex(&reference.blake3)
+                                    .ok()
+                                    .and_then(|h| blobs.get(h.as_bytes()).cloned())
+                                    .ok_or_else(|| {
+                                        std::io::Error::new(
+                                            std::io::ErrorKind::NotFound,
+                                            "missing cas payload",
+                                        )
+                                    }),
+                            };
+                            let _ = reply.send(res);
+                        }
+                        StepStoreOp::AppendFrame {
+                            class,
+                            entry,
+                            max_crash_restarts,
+                            reply,
+                        } => {
+                            seq += 1;
+                            let res = Frame::with_class(1, seq, class, *entry)
+                                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                                .and_then(|frame| {
+                                    apply_step_frame(&mut fold, &frame, max_crash_restarts)
+                                        .map_err(|e| {
+                                            std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+                                        })
+                                })
+                                .map(|()| fold.clone());
+                            let _ = reply.send(res);
+                        }
+                        StepStoreOp::ReadState { reply } => {
+                            let _ = reply.send(Ok(fold.clone()));
+                        }
+                    },
+                    _ => {}
                 }
             }
         });
         let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
-        let store = WorkflowRunStore::new(session_dir.clone(), persist_tx.clone());
+        let store = WorkflowRunStore::with_replay_host(session_dir.clone(), persist_tx.clone());
         let notify = WorkflowNotifySender::new(
             agent_client_protocol::SessionId::new("test-session"),
             xai_acp_lib::AcpAgentGatewaySender::new(gateway_tx),
@@ -1239,7 +1505,7 @@ mod tests {
     #[tokio::test]
     async fn resume_reconciles_agents_used_from_journal_no_double_charge() {
         use xai_grok_tools::implementations::grok_build::task::types::{
-            SubagentEvent, SubagentResult,
+            SubagentCancelOutcome, SubagentEvent, SubagentResult,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -1321,16 +1587,26 @@ mod tests {
             manager.tracker.lock().get(&run_id).unwrap().status,
             crate::session::workflow::tracker::WorkflowRunStatus::Failed
         );
-        let journal_path = dir
+        let legacy_journal_path = dir
             .path()
             .join("workflows")
             .join(&run_id)
             .join("journal.jsonl");
         assert!(
-            std::fs::read_to_string(&journal_path)
-                .unwrap()
-                .contains("__xai_workflow_host_error"),
-            "the uncaught host error must be journaled as a trailing sentinel"
+            !legacy_journal_path.exists(),
+            "workflows/<id>/journal.jsonl must be retired"
+        );
+        let fold_after_fail = manager.current_fold_state();
+        assert!(
+            fold_after_fail
+                .steps
+                .keys()
+                .any(|id| id.0.starts_with(&format!("wf-err:{run_id}:0:"))),
+            "uncaught host error must be durably logged as a failed audit step without advancing workflow_seq"
+        );
+        assert!(
+            !fold_after_fail.workflows.contains_key(&run_id),
+            "uncaught trailing host error must not consume workflow_seq"
         );
 
         let scratch = dir.path().join("workflows").join(&run_id).join("scratch");
@@ -1361,17 +1637,20 @@ mod tests {
             crate::session::workflow::tracker::WorkflowRunStatus::Complete
         );
         assert!(
-            !std::fs::read_to_string(&journal_path)
-                .unwrap()
-                .contains("__xai_workflow_host_error"),
-            "the trailing sentinel must be pruned and replaced by the live result"
+            !legacy_journal_path.exists(),
+            "no legacy journal.jsonl file may be written on resume"
+        );
+        let fold_after_complete = manager.current_fold_state();
+        assert_eq!(
+            fold_after_complete.workflows[&run_id].next_seq, 1,
+            "resumed host call must commit durably at seq 0"
         );
     }
 
     #[tokio::test]
     async fn completed_and_interrupted_runs_are_not_resumable() {
         use xai_grok_tools::implementations::grok_build::task::types::{
-            SubagentEvent, SubagentResult,
+            SubagentCancelOutcome, SubagentEvent, SubagentResult,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -1714,7 +1993,7 @@ mod tests {
     #[tokio::test]
     async fn output_schema_stays_host_side_with_one_corrective_retry() {
         use xai_grok_tools::implementations::grok_build::task::types::{
-            SubagentEvent, SubagentResult,
+            SubagentCancelOutcome, SubagentEvent, SubagentResult,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -1796,7 +2075,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_max_output_tokens_is_ignored_and_run_charges_totals() {
         use xai_grok_tools::implementations::grok_build::task::types::{
-            SubagentEvent, SubagentResult,
+            SubagentCancelOutcome, SubagentEvent, SubagentResult,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -1843,7 +2122,7 @@ mod tests {
     #[tokio::test]
     async fn children_spawn_without_output_clamp() {
         use xai_grok_tools::implementations::grok_build::task::types::{
-            SubagentEvent, SubagentResult,
+            SubagentCancelOutcome, SubagentEvent, SubagentResult,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -1951,7 +2230,7 @@ mod tests {
     #[tokio::test]
     async fn backgrounded_stub_fails_loudly() {
         use xai_grok_tools::implementations::grok_build::task::types::{
-            SubagentEvent, SubagentResult,
+            SubagentCancelOutcome, SubagentEvent, SubagentResult,
         };
 
         let dir = tempfile::tempdir().unwrap();
@@ -2028,6 +2307,154 @@ mod tests {
         match outcome_rx.await.unwrap() {
             WorkflowOutcome::Completed { result } => assert_eq!(result, serde_json::json!(N)),
             other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn layer4a_workflow_persists_cas_state_doc_and_warm_schema_retry_without_double_budget_charge() {
+        use crate::session::persistence::{
+            TestGrokHomeGuard,
+            store_actor::tests::test_store,
+        };
+        use xai_grok_tools::implementations::grok_build::task::types::{
+            SubagentCancelOutcome, SubagentEvent, SubagentResult,
+        };
+
+        let (home, handle, _chat, dir) = test_store().await;
+        let _guard = TestGrokHomeGuard::set(home.path());
+        let persist_tx = handle.tx.clone();
+        let (subagent_tx, mut raw_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut subagent_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(event) = raw_rx.recv().await {
+                match event {
+                    SubagentEvent::Cancel(request) => {
+                        let _ = request.respond_to.send(SubagentCancelOutcome::Cancelled);
+                    }
+                    other => {
+                        if event_tx.send(other).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+        let store = WorkflowRunStore::with_replay_host(Some(dir.clone()), persist_tx.clone());
+        let notify = WorkflowNotifySender::new(
+            agent_client_protocol::SessionId::new("test-session"),
+            xai_acp_lib::AcpAgentGatewaySender::new(gateway_tx),
+            persist_tx.clone(),
+            store.clone(),
+        );
+        let tracker = Arc::new(parking_lot::Mutex::new(WorkflowTracker::default()));
+        let mut manager = WorkflowManager::new(
+            "test-session".into(),
+            Some(dir.clone()),
+            std::env::temp_dir(),
+            tracker.clone(),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            store.clone(),
+            notify,
+            subagent_tx,
+            Arc::new(|_, _, _| {}),
+            mpsc::unbounded_channel().0,
+            HashMap::new(),
+            crate::session::workflow::host_service::DEFAULT_WORKFLOW_MAX_CONCURRENT_AGENTS,
+            LatchedTaskModelSelection::default(),
+        );
+
+        let script = r#"
+            let meta = #{ name: "schema-retry", description: "d" };
+            let r = agent("produce json", #{
+                output_schema: #{
+                    type: "object",
+                    properties: #{ answer: #{ type: "string" } },
+                    required: ["answer"]
+                }
+            });
+            complete(r.output.answer);
+        "#;
+        let (run_id, outcome_rx) = manager
+            .launch(resolve_inline(script.into()).unwrap(), spec())
+            .unwrap();
+
+        // Attempt 1 returns invalid JSON -> triggers warm schema-retry follow-up.
+        let first = recv_spawn(&mut subagent_rx).await;
+        let first_child_id = first.request.id.clone();
+        assert!(first.request.resume_from.is_none());
+        let _ = first.result_tx.send(SubagentResult {
+            subagent_id: first_child_id.clone(),
+            child_session_id: first_child_id.clone(),
+            output: "not valid json".into(),
+            success: true,
+            ..Default::default()
+        });
+
+        // Attempt 2 must resume the same child_session_id and NOT re-fork.
+        let second = recv_spawn(&mut subagent_rx).await;
+        assert_eq!(
+            second.request.resume_from.as_deref(),
+            Some(first_child_id.as_str()),
+            "warm schema-retry follow-up must preserve resume_child"
+        );
+        assert!(!second.request.fork_context);
+        let second_id = second.request.id.clone();
+        let _ = second.result_tx.send(SubagentResult {
+            subagent_id: second_id.clone(),
+            child_session_id: second_id,
+            output: "```json\n{\"answer\":\"ok\"}\n```".into(),
+            success: true,
+            ..Default::default()
+        });
+
+        match outcome_rx.await.unwrap() {
+            WorkflowOutcome::Completed { result } => assert_eq!(result, serde_json::json!("ok")),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Verify zero legacy workflows/<run_id>/journal.jsonl exists.
+        assert!(!dir.join("workflows").join(&run_id).join("journal.jsonl").exists());
+
+        // Verify Layer 4A step_fold state on disk:
+        // 1) Agent step has attempts == 2, checkpointed resume_child, and 1 BudgetLease (no double-charge).
+        // 2) WorkflowHostCall seq 0 is settled in fold.workflows[&run_id].
+        // 3) StateDocUpdated for workflow:<run_id> + CAS blobs are durably persisted.
+        let final_state = tracker.lock().get(&run_id).unwrap();
+        store.persist_state_doc_durable(&final_state).await.unwrap();
+        let fold = crate::session::storage::journal_v2::read_step_state(
+            &dir,
+            crate::session::storage::journal_v2::DEFAULT_MAX_CRASH_RESTARTS,
+        )
+        .unwrap();
+        assert_eq!(folded_agents_used(&run_id, &fold), 1);
+        let agent_step = fold
+            .steps
+            .values()
+            .find(|s| s.step_id.0.starts_with(&format!("wf:{run_id}:agent:")))
+            .expect("agent step must be recorded in Layer 4A");
+        assert_eq!(agent_step.attempts, 2, "warm schema retry must be attempt 2 on same step");
+        assert!(
+            agent_step.last_checkpoint_blob.is_some(),
+            "attempt 1 must checkpoint resume_child before retry"
+        );
+        let ckpt_bytes = crate::session::storage::journal_v2::read_cas_blob(
+            &dir,
+            &agent_step.last_checkpoint_blob.unwrap(),
+        )
+        .unwrap();
+        let ckpt_json: serde_json::Value = serde_json::from_slice(&ckpt_bytes).unwrap();
+        assert_eq!(ckpt_json["resume_child"], first_child_id);
+        assert_eq!(fold.workflows[&run_id].next_seq, 1);
+        assert!(
+            fold.state_docs
+                .contains_key(&crate::session::workflow::store::workflow_state_doc_key(
+                    &run_id
+                ))
+        );
+        // Drain any trailing subagent cancel events cleanly.
+        while let Ok(SubagentEvent::Cancel(req)) = subagent_rx.try_recv() {
+            let _ = req.respond_to.send(SubagentCancelOutcome::Cancelled);
         }
     }
 }

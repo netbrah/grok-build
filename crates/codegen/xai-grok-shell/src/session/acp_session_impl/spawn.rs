@@ -2046,6 +2046,13 @@ pub(crate) async fn spawn_session_actor(
     drop(git_scan);
     drop(actor_setup_timer);
     let actor_build = spawn_step!("actor_build");
+    if !startup_hints.stateless_child && startup_hints.step_replay_host.is_none() {
+        startup_hints.step_replay_host = Some(
+            crate::session::script_replay_host::SessionScriptReplayHost::new(
+                persistence.tx.clone(),
+            ),
+        );
+    }
     let session = Arc::new_cyclic(|weak: &std::sync::Weak<SessionActor>| SessionActor {
         status_wake: Default::default(),
         session_info: session_info.clone(),
@@ -3708,6 +3715,7 @@ async fn dispatch_user_question_request(
         !ext_req.session_id.is_empty(),
         "ask_user_question reverse-request must carry a non-empty sessionId (design §5.4)"
     );
+    let prompt_payload_json = serde_json::to_vec(&ext_req).unwrap_or_else(|_| b"{}".to_vec());
     let ext_request = agent_client_protocol::ExtRequest::new(
         "x.ai/ask_user_question",
         serde_json::value::to_raw_value(&ext_req)
@@ -3716,32 +3724,54 @@ async fn dispatch_user_question_request(
     );
     let questions_for_response = request.questions.clone();
     let result = {
-        let _pending_guard = reservation.arm(gateway.clone());
-        tokio::select! {
+        let pending_guard = reservation
+            .park_and_arm(
+                gateway.clone(),
+                &request.tool_call_id,
+                None,
+                &prompt_payload_json,
+            )
+            .await;
+        let outcome = tokio::select! {
             biased;
             () = request.result_tx.closed() => {
                 tracing::info!(
                     %tool_call_id,
                     "ask_user_question tool receiver closed (timeout or cancel); abandoning ACP wait"
                 );
-                Ok(UserQuestionResponse::Cancelled)
+                (Ok(UserQuestionResponse::Cancelled), None)
             }
             acp_result = gateway.ext_method(ext_request) => {
                 match acp_result {
                     Ok(raw) => {
-                        match serde_json::from_str::<AskUserQuestionExtResponse>(
+                        let raw_bytes = raw.0.get().as_bytes().to_vec();
+                        let parsed = match serde_json::from_str::<AskUserQuestionExtResponse>(
                             raw.0.get(),
                         ) {
                             Ok(typed) => Ok(typed.into_response(questions_for_response)),
                             Err(e) => Err(UserQuestionError::MalformedResponse(
                                 e.to_string(),
                             )),
-                        }
+                        };
+                        (parsed, Some(raw_bytes))
                     }
-                    Err(e) => Err(UserQuestionError::TransportError(e.to_string())),
+                    Err(e) => (Err(UserQuestionError::TransportError(e.to_string())), None),
                 }
             }
+        };
+        if let Some(raw_bytes) = outcome.1 {
+            pending_guard
+                .resolve(
+                    format!("question-{}", uuid::Uuid::now_v7().simple()),
+                    Some(&raw_bytes),
+                )
+                .await;
+        } else {
+            pending_guard
+                .cancel("ask_user_question cancelled or transport failed")
+                .await;
         }
+        outcome.0
     };
     let _ = request.result_tx.send(result);
 }

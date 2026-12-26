@@ -26,7 +26,30 @@ use xai_grok_session_kernel::{
 
 #[cfg(test)]
 pub(crate) use store::force_roll;
-pub(crate) use store::{Journal, import};
+pub(crate) use store::{DEFAULT_MAX_CRASH_RESTARTS, Journal, import};
+
+/// Read and fold the Layer 4A step state from disk without acquiring a writer lease.
+pub(crate) fn read_step_state(
+    root: &Path,
+    max_crash_restarts: u8,
+) -> io::Result<xai_grok_session_kernel::step_fold::StepFoldState> {
+    retry_cut(|| {
+        let disk = recovery::scan(root)?;
+        let folded = chain::fold(&disk.frames).map_err(invalid)?;
+        let owned: Vec<xai_grok_session_kernel::frame::Frame> =
+            folded.frames.into_iter().cloned().collect();
+        xai_grok_session_kernel::step_fold::fold_step_frames(&owned, max_crash_restarts)
+            .map_err(invalid)
+    })
+}
+
+/// Read an immutable CAS blob by its 32-byte BLAKE3 hash without acquiring a writer lease.
+pub(crate) fn read_cas_blob(
+    root: &Path,
+    hash: &xai_grok_session_kernel::frame::Blake3Hash,
+) -> io::Result<Vec<u8>> {
+    cas::get_blob(root, hash)
+}
 
 type Files = BTreeMap<String, Vec<u8>>;
 type Outputs = BTreeMap<String, xai_grok_session_kernel::frame::Payload>;

@@ -91,8 +91,6 @@ struct RestoredSignals {
     turn_count: u64,
     tool_call_count: u64,
     plan_mode_state: xai_grok_telemetry::events::PlanModeState,
-    /// A parked `exit_plan_mode` approval must be re-issued once a client is back.
-    awaiting_plan_approval: bool,
 }
 impl RestoredSignals {
     fn read(
@@ -110,7 +108,6 @@ impl RestoredSignals {
                 Some(PlanModeState::Active | PlanModeState::ExitPending) => Reported::Active,
                 Some(PlanModeState::Inactive) | None => Reported::Inactive,
             },
-            awaiting_plan_approval: plan_mode.is_some_and(|s| s.awaiting_plan_approval),
         }
     }
 }
@@ -1439,9 +1436,10 @@ impl MvpAgent {
             let _ = handle.cmd_tx.send(SessionCommand::AdvertiseCommands {
                 trigger: crate::session::AdvertiseTrigger::SessionLoad,
             });
-            if restored.awaiting_plan_approval {
-                let _ = handle.cmd_tx.send(SessionCommand::RestorePlanApproval);
-            }
+            // Always run the unified Layer 4A reconnect re-emitter on session attach so all
+            // parked PendingKinds (Permission, Question, PlanApproval, McpElicitation, and
+            // parent-correlated child dialogs) re-emit from CAS without gating on plan_mode.json.
+            let _ = handle.cmd_tx.send(SessionCommand::RestorePlanApproval);
         }
         if self.product_analytics_enabled() {
             log_event(xai_grok_telemetry::events::SessionLoad {

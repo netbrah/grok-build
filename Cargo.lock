@@ -13687,8 +13687,11 @@ dependencies = [
  "mockito",
  "reqwest 0.12.24",
  "reqwest-middleware 0.4.2",
+ "serde_json",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -15696,17 +15699,18 @@ dependencies = [
 name = "xai-workflow"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "libc",
  "rhai",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "strum 0.27.2",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
  "tracing",
+ "xai-grok-session-kernel",
 ]
 
 [[package]]

@@ -139,7 +139,7 @@ fn validate_script_with_agent_budget_and_cancel(
     let outcome = run_workflow(WorkflowRunParams {
         script: script.to_string(),
         args: args.unwrap_or_else(default_probe_args),
-        journal: Journal::new(None),
+        journal: Journal::new(),
         host_tx,
         cancel,
         max_ops: 10_000_000,

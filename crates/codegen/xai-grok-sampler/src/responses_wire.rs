@@ -205,6 +205,30 @@ impl SamplingClient {
         if lite {
             frame_lite(body, &ns)?;
         }
+        match self.provider.profile {
+            RouteProfile::ChatGptPlan => {
+                xai_grok_auth::strip_chatgpt_plan_responses_keys(body);
+            }
+            RouteProfile::CopilotPlan => {
+                if body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_some_and(|model| {
+                        matches!(
+                            xai_grok_auth::copilot_backend_for_model(model),
+                            xai_grok_auth::CopilotWireBackend::Responses {
+                                omit_reasoning_summary: true
+                            }
+                        )
+                    })
+                    && let Some(reasoning) =
+                        body.get_mut("reasoning").and_then(Value::as_object_mut)
+                {
+                    reasoning.remove("summary");
+                }
+            }
+            _ => {}
+        }
         Ok(attempt)
     }
 }
@@ -588,6 +612,18 @@ impl SamplingClient {
                 sent_bearer,
             } = self.post(self.endpoint("responses"));
             let mut builder = headers.apply(self, builder);
+            if self.provider.profile == RouteProfile::ChatGptPlan {
+                let sid = body
+                    .get("prompt_cache_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!headers.session_id.is_empty()).then_some(headers.session_id));
+                if let Some(sid) = sid
+                    && let Ok(val) = HeaderValue::from_str(sid)
+                {
+                    builder = builder.header("session-id", val);
+                }
+            }
             if streaming {
                 builder = builder.header(ACCEPT, HeaderValue::from_static("text/event-stream"));
             }
@@ -633,7 +669,7 @@ impl SamplingClient {
             let model_metadata = extract_model_metadata(response.headers());
             let bytes = response.bytes().await?;
             if let Some(policy) =
-                classify_rejection(ApiBackend::Responses, status, Some(false), &bytes)
+                self.classify_rejection_with_lease(ApiBackend::Responses, status, Some(false), &bytes)
             {
                 return Err(policy);
             }
@@ -1500,5 +1536,455 @@ mod tests {
         assert!(attempt.normalize_event(complete("changed")).is_err());
         assert!(attempt.normalize_event(complete(PATCH)).is_ok());
         assert!(attempt.normalize_event(complete(PATCH)).is_err());
+    }
+
+    #[test]
+    fn chatgpt_plan_strips_16_preview_keys_and_copilot_plan_stamps_integration_id_and_omits_grok_summary()
+    {
+        use xai_grok_shell_base::provider::{ModelBinding, ProviderConfig, ProviderSelection};
+
+        let chatgpt_provider = ProviderConfig::resolve(
+            &ProviderSelection {
+                profile: Some(RouteProfile::ChatGptPlan),
+                ..Default::default()
+            },
+            "https://api.openai.com/v1",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::LeasedCredential,
+            xai_grok_sampling_types::AuthScheme::Bearer,
+        );
+        let cfg = SamplerConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: Some("leased-tok".into()),
+            api_backend: ApiBackend::Responses,
+            route: Some(std::sync::Arc::new(ModelBinding {
+                provider: chatgpt_provider,
+                helper_scope: None,
+                wire_capabilities: xai_grok_sampling_types::WireCapabilities::default(),
+                model_family: Some(ModelFamily::OpenAi),
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ..Default::default()
+        };
+        let client = SamplingClient::new(cfg).unwrap();
+        let mut body = json!({
+            "model": "gpt-5",
+            "input": [{"role": "user", "content": "hi"}],
+            "background": true,
+            "conversation": "c1",
+            "max_output_tokens": 100,
+            "max_tool_calls": 2,
+            "metadata": {"a": "b"},
+            "moderation": "auto",
+            "multi_agent": true,
+            "previous_response_id": "r1",
+            "prompt": {"id": "p1"},
+            "prompt_cache_retention": "24h",
+            "safety_identifier": "s1",
+            "temperature": 0.5,
+            "top_logprobs": 3,
+            "top_p": 0.9,
+            "truncation": "auto",
+            "user": "u1"
+        });
+        client
+            .frame_responses(&mut body, "sess-1", &[], PatchMode::Json)
+            .unwrap();
+        for stripped in xai_grok_auth::CHATGPT_PLAN_STRIPPED_RESPONSES_KEYS {
+            assert!(
+                body.get(stripped).is_none(),
+                "ChatGptPlan must strip {stripped}"
+            );
+        }
+
+        // CopilotPlan overrides user extra_headers Copilot-Integration-Id and omits reasoning.summary on Grok.
+        let copilot_provider = ProviderConfig::resolve(
+            &ProviderSelection {
+                profile: Some(RouteProfile::CopilotPlan),
+                ..Default::default()
+            },
+            "https://api.githubcopilot.com",
+            Some(ModelFamily::Xai),
+            AuthMethod::LeasedCredential,
+            xai_grok_sampling_types::AuthScheme::Bearer,
+        );
+        let extra_headers = [
+            ("Copilot-Integration-Id".to_owned(), "evil-override".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let ccfg = SamplerConfig {
+            base_url: "https://api.githubcopilot.com".into(),
+            model: "grok-4".into(),
+            api_key: Some("leased-copilot".into()),
+            api_backend: ApiBackend::Responses,
+            extra_headers,
+            route: Some(std::sync::Arc::new(ModelBinding {
+                provider: copilot_provider,
+                helper_scope: None,
+                wire_capabilities: xai_grok_sampling_types::WireCapabilities::default(),
+                model_family: Some(ModelFamily::Xai),
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ..Default::default()
+        };
+        let cclient = SamplingClient::new(ccfg).unwrap();
+        let mut grok_body = json!({
+            "model": "grok-4",
+            "input": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": "high", "summary": "detailed"}
+        });
+        cclient
+            .frame_responses(&mut grok_body, "sess-2", &[], PatchMode::Json)
+            .unwrap();
+        assert!(grok_body["reasoning"].get("summary").is_none());
+        assert_eq!(grok_body["reasoning"]["effort"], "high");
+
+        let mut req = reqwest::Request::new(
+            reqwest::Method::POST,
+            reqwest::Url::parse("https://api.githubcopilot.com/responses").unwrap(),
+        );
+        req.headers_mut().insert(
+            "Copilot-Integration-Id",
+            HeaderValue::from_static("user-spoofed"),
+        );
+        cclient.finalize_headers(&mut req).unwrap();
+        assert_eq!(
+            req.headers()
+                .get(xai_grok_auth::COPILOT_INTEGRATION_ID_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(xai_grok_auth::COPILOT_INTEGRATION_ID_VALUE)
+        );
+
+        // Origin mismatch on finalize_headers fails closed with zero fallback.
+        let mut evil_req = reqwest::Request::new(
+            reqwest::Method::POST,
+            reqwest::Url::parse("https://evil.example.com/responses").unwrap(),
+        );
+        assert!(cclient.finalize_headers(&mut evil_req).is_err());
+
+        // Subscription-sharing codes classify as non-retryable terminal refusals.
+        for code in [
+            "subscription_sharing_usage_limit_exceeded",
+            "subscription_sharing_user_not_eligible",
+            "subscription_sharing_usage_unavailable",
+            "subscription_sharing_unsupported_capability",
+            "subscription_sharing_route_not_supported",
+            "subscription_sharing_invalid_user",
+        ] {
+            let err_body = json!({"error": {"code": code}}).to_string();
+            let err = classify_rejection(
+                ApiBackend::Responses,
+                reqwest::StatusCode::FORBIDDEN,
+                Some(true),
+                err_body.as_bytes(),
+            )
+            .expect("subscription_sharing code must classify as refusal");
+            assert_eq!(err.should_retry_header(), Some(false));
+            assert!(matches!(
+                crate::retry::classify_error(&err, 0, 3, 3),
+                crate::retry::RetryDecision::Fatal(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn leased_routes_reject_silent_downgrade_invalidate_lease_and_split_copilot_backends() {
+        use std::sync::{Arc, RwLock};
+        use xai_grok_auth::AuthCredentialProvider as _;
+        use xai_grok_shell_base::provider::{ModelBinding, ProviderConfig, ProviderSelection};
+
+        #[derive(Debug)]
+        struct TestLeasedResolver {
+            inner: xai_grok_auth::LeasedCredentialProvider,
+            deny_destination: Arc<RwLock<bool>>,
+        }
+
+        impl crate::config::BearerResolver for TestLeasedResolver {
+            fn current_bearer(&self) -> Option<String> {
+                self.inner.snapshot().token
+            }
+            fn permits_destination(&self, url: &str) -> bool {
+                !*self.deny_destination.read().unwrap() && self.inner.permits_destination(url)
+            }
+            fn invalidate_cached_lease(&self) {
+                self.inner.invalidate_cached_lease();
+            }
+        }
+
+        // 1. Wrong origin on explicit ChatGptPlan MUST fail closed in SamplingClient::new
+        // (never silently downgrade to Custom and leak the leased bearer).
+        let wrong_origin_provider = ProviderConfig::resolve(
+            &ProviderSelection {
+                profile: Some(RouteProfile::ChatGptPlan),
+                ..Default::default()
+            },
+            "https://evil.example.com/v1",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::LeasedCredential,
+            xai_grok_sampling_types::AuthScheme::Bearer,
+        );
+        let wrong_origin_cfg = SamplerConfig {
+            base_url: "https://evil.example.com/v1".into(),
+            api_key: Some("leased-secret".into()),
+            api_backend: ApiBackend::Responses,
+            route: Some(Arc::new(ModelBinding {
+                provider: wrong_origin_provider,
+                helper_scope: None,
+                wire_capabilities: xai_grok_sampling_types::WireCapabilities::default(),
+                model_family: Some(ModelFamily::OpenAi),
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ..Default::default()
+        };
+        assert!(
+            SamplingClient::new(wrong_origin_cfg).is_err(),
+            "misconfigured ChatGptPlan origin must fail closed without falling back to Custom"
+        );
+
+        // 2. Wrong auth method (ApiKey instead of LeasedCredential) on ChatGptPlan MUST fail closed.
+        let wrong_auth_provider = ProviderConfig::resolve(
+            &ProviderSelection {
+                profile: Some(RouteProfile::ChatGptPlan),
+                ..Default::default()
+            },
+            "https://api.openai.com/v1",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::ApiKey,
+            xai_grok_sampling_types::AuthScheme::Bearer,
+        );
+        let wrong_auth_cfg = SamplerConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: Some("sk-byok".into()),
+            api_backend: ApiBackend::Responses,
+            route: Some(Arc::new(ModelBinding {
+                provider: wrong_auth_provider,
+                helper_scope: None,
+                wire_capabilities: xai_grok_sampling_types::WireCapabilities::default(),
+                model_family: Some(ModelFamily::OpenAi),
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ..Default::default()
+        };
+        assert!(
+            SamplingClient::new(wrong_auth_cfg).is_err(),
+            "ChatGptPlan with BYOK ApiKey must fail closed with zero fallback"
+        );
+
+        // 3. LeasedCredential on an ambient Custom route (without explicit opt-in) MUST fail closed.
+        let ambient_custom = ProviderConfig::resolve(
+            &ProviderSelection::default(),
+            "https://api.githubcopilot.com",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::LeasedCredential,
+            xai_grok_sampling_types::AuthScheme::Bearer,
+        );
+        assert_eq!(ambient_custom.profile, RouteProfile::Custom);
+        let ambient_cfg = SamplerConfig {
+            base_url: "https://api.githubcopilot.com".into(),
+            api_key: Some("leased-tok".into()),
+            api_backend: ApiBackend::Responses,
+            route: Some(Arc::new(ModelBinding {
+                provider: ambient_custom,
+                helper_scope: None,
+                wire_capabilities: xai_grok_sampling_types::WireCapabilities::default(),
+                model_family: Some(ModelFamily::OpenAi),
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ..Default::default()
+        };
+        assert!(
+            SamplingClient::new(ambient_cfg).is_err(),
+            "LeasedCredential must never be sent on non-leased Custom routes"
+        );
+
+        // 4. ChatGptPlan invalidates cached lease on `subscription_sharing_invalid_user`,
+        // fails closed on 401/403 with non-retryable errors, and re-checks resolver.permits_destination.
+        let deny_flag = Arc::new(RwLock::new(false));
+        let resolver = Arc::new(TestLeasedResolver {
+            inner: xai_grok_auth::LeasedCredentialProvider::new(
+                xai_grok_auth::LeasedRouteKind::ChatGptPlan,
+                Some("leased-live-tok".into()),
+            ),
+            deny_destination: Arc::clone(&deny_flag),
+        });
+        let chatgpt_provider = ProviderConfig::resolve(
+            &ProviderSelection {
+                profile: Some(RouteProfile::ChatGptPlan),
+                ..Default::default()
+            },
+            "https://api.openai.com/v1",
+            Some(ModelFamily::OpenAi),
+            AuthMethod::LeasedCredential,
+            xai_grok_sampling_types::AuthScheme::Bearer,
+        );
+        let chatgpt_client = SamplingClient::new(SamplerConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5".into(),
+            api_backend: ApiBackend::ChatCompletions, // ChatGptPlan must pin to Responses
+            bearer_resolver: Some(resolver.clone()),
+            route: Some(Arc::new(ModelBinding {
+                provider: chatgpt_provider,
+                helper_scope: None,
+                wire_capabilities: xai_grok_sampling_types::WireCapabilities::default(),
+                model_family: Some(ModelFamily::OpenAi),
+                compression: None,
+                strict_responses_input: false,
+                normalize_content_types: false,
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(chatgpt_client.api_backend(), ApiBackend::Responses);
+
+        // Resolver permits_destination is re-checked on finalize_headers.
+        let mut ok_req = reqwest::Request::new(
+            reqwest::Method::POST,
+            reqwest::Url::parse("https://api.openai.com/v1/responses").unwrap(),
+        );
+        assert!(chatgpt_client.finalize_headers(&mut ok_req).is_ok());
+        *deny_flag.write().unwrap() = true;
+        assert!(chatgpt_client.finalize_headers(&mut ok_req).is_err());
+        *deny_flag.write().unwrap() = false;
+
+        // 401/403 on leased routes are non-retryable terminal errors (never Authentication retry).
+        let err_401 = chatgpt_client
+            .classify_rejection_with_lease(
+                ApiBackend::Responses,
+                reqwest::StatusCode::UNAUTHORIZED,
+                Some(true),
+                br#"{"error":{"message":"bad lease"}}"#,
+            )
+            .expect("leased 401 must classify directly");
+        assert_eq!(err_401.should_retry_header(), Some(false));
+        assert!(matches!(
+            crate::retry::classify_error(&err_401, 0, 3, 3),
+            crate::retry::RetryDecision::Fatal(_)
+        ));
+        assert!(resolver.inner.has_usable_credential());
+
+        // `subscription_sharing_invalid_user` invalidates the cached lease token immediately.
+        let err_invalid_user = chatgpt_client
+            .classify_rejection_with_lease(
+                ApiBackend::Responses,
+                reqwest::StatusCode::FORBIDDEN,
+                Some(true),
+                br#"{"error":{"code":"subscription_sharing_invalid_user"}}"#,
+            )
+            .expect("invalid_user refusal must classify");
+        assert_eq!(err_invalid_user.should_retry_header(), Some(false));
+        assert!(
+            !resolver.inner.has_usable_credential(),
+            "subscription_sharing_invalid_user must invalidate cached lease token"
+        );
+
+        // 5. CopilotPlan splits model routing between Responses (OpenAI + Grok) and
+        // ChatCompletions (Anthropic + Gemini + third-party) and preserves Gemini thought_signature.
+        let make_copilot = |model: &str, family: ModelFamily| {
+            let provider = ProviderConfig::resolve(
+                &ProviderSelection {
+                    profile: Some(RouteProfile::CopilotPlan),
+                    ..Default::default()
+                },
+                "https://api.githubcopilot.com",
+                Some(family),
+                AuthMethod::LeasedCredential,
+                xai_grok_sampling_types::AuthScheme::Bearer,
+            );
+            SamplingClient::new(SamplerConfig {
+                base_url: "https://api.githubcopilot.com".into(),
+                model: model.into(),
+                api_key: Some("leased-copilot".into()),
+                api_backend: ApiBackend::Responses,
+                route: Some(Arc::new(ModelBinding {
+                    provider,
+                    helper_scope: None,
+                    wire_capabilities: xai_grok_sampling_types::WireCapabilities::default(),
+                    model_family: Some(family),
+                    compression: None,
+                    strict_responses_input: false,
+                    normalize_content_types: false,
+                })),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            make_copilot("gpt-5.4", ModelFamily::OpenAi).api_backend(),
+            ApiBackend::Responses
+        );
+        assert_eq!(
+            make_copilot("grok-4", ModelFamily::Xai).api_backend(),
+            ApiBackend::Responses
+        );
+        assert_eq!(
+            make_copilot("claude-opus-4-6", ModelFamily::Anthropic).api_backend(),
+            ApiBackend::ChatCompletions
+        );
+        let gemini_copilot = make_copilot("gemini-2.5-pro", ModelFamily::Google);
+        assert_eq!(gemini_copilot.api_backend(), ApiBackend::ChatCompletions);
+
+        // Verify Gemini thought_signature extraction and wire JSON preservation on Chat Completions.
+        let items = vec![
+            xai_grok_sampling_types::ConversationItem::user("check repo"),
+            xai_grok_sampling_types::ConversationItem::Reasoning(
+                xai_grok_sampling_types::ReasoningItemStore::from(
+                    xai_grok_sampling_types::rs::ReasoningItem {
+                        id: Some("rs_1".to_owned()),
+                        summary: vec![],
+                        content: None,
+                        encrypted_content: Some("GEMINI_SIG_COPILOT_1".to_owned()),
+                        status: None,
+                    },
+                ),
+            ),
+            xai_grok_sampling_types::ConversationItem::Assistant(
+                xai_grok_sampling_types::AssistantItem {
+                    replay: None,
+                    content: Arc::from(""),
+                    tool_calls: vec![xai_grok_sampling_types::ToolCall {
+                        namespace: None,
+                        id: Arc::from("call_1"),
+                        name: "read_file".to_owned(),
+                        arguments: Arc::from("{\"path\":\"a.rs\"}"),
+                    }],
+                    model_id: None,
+                    model_fingerprint: None,
+                    reasoning_effort: None,
+                },
+            ),
+        ];
+        let sigs = crate::client::extract_copilot_gemini_thought_signatures(&items);
+        assert_eq!(sigs, vec![Some("GEMINI_SIG_COPILOT_1".to_owned())]);
+        let mut wire = json!({
+            "model": "gemini-2.5-pro",
+            "messages": [
+                {"role": "user", "content": "check repo"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}
+                    }]
+                }
+            ]
+        });
+        crate::client::inject_copilot_gemini_thought_signatures(&mut wire, &sigs);
+        assert_eq!(
+            wire["messages"][1]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "GEMINI_SIG_COPILOT_1"
+        );
     }
 }

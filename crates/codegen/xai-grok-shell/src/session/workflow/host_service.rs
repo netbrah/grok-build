@@ -583,10 +583,67 @@ impl HostService {
         let mut next_prompt = prompt;
         let mut fork_context = opts.fork_context;
 
+        // Track this agent spawn as a single Layer 4A step with one BudgetLease.
+        // Warm schema-retry follow-ups checkpoint `resume_child` after attempt 1 and start
+        // a second `StepAttemptStarted` on the SAME step without charging a second BudgetLease.
+        let replay_host = self.params.store.replay_host();
+        let step_id = xai_grok_session_kernel::frame::StepId::new(format!(
+            "wf:{}:agent:{}",
+            self.params.run_id, id
+        ));
+        let budget_lease = crate::session::workflow::tracker::WorkflowTokenLease {
+            lease_id: format!("wf:{}:lease:{}", self.params.run_id, id),
+            grant: 1,
+        }
+        .to_budget_lease();
+        let mut step_attempt_id = if let Some(replay_host) = &replay_host {
+            match crate::session::script_replay_host::ScriptReplayHost::intend_and_start(
+                replay_host,
+                crate::session::script_replay_host::StepIntentRequest {
+                    step_id: step_id.clone(),
+                    turn_id: 1,
+                    parent_step_id: None,
+                    detached: false,
+                    effect: xai_grok_session_kernel::frame::StepEffect::SubagentInvocation {
+                        child_session_id: id.clone(),
+                        detached: false,
+                    },
+                    tool_allows_safe: true,
+                    caller_requests_safe: true,
+                    budget_lease: Some(budget_lease),
+                    args_bytes: serde_json::to_vec(&opts).unwrap_or_default(),
+                },
+            )
+            .await
+            {
+                Ok(crate::session::script_replay_host::StepDispatchDecision::ExecuteLive {
+                    attempt_id,
+                    ..
+                }) => Some(attempt_id),
+                Ok(_) | Err(_) => None,
+            }
+        } else {
+            None
+        };
+
         let (result, output) = loop {
             attempts += 1;
             let run = self.agent_runs.fetch_add(1, Ordering::Relaxed);
             if run >= WORKFLOW_MAX_AGENT_RUNS {
+                if let (Some(replay_host), Some(_)) = (&replay_host, step_attempt_id) {
+                    let _ = crate::session::script_replay_host::ScriptReplayHost::settle_or_drain(
+                        replay_host,
+                        step_id.clone(),
+                        xai_grok_session_kernel::frame::StepOutcome::Failed {
+                            code: "agent_run_quota_exceeded".to_owned(),
+                            message: format!(
+                                "workflow agent-run quota exceeded (maximum {WORKFLOW_MAX_AGENT_RUNS})"
+                            ),
+                            structured_error: None,
+                        },
+                    )
+                    .await;
+                }
                 row.finish("failed", total_tokens, total_duration);
                 return Err(HostError::Failed(format!(
                     "workflow agent-run quota exceeded (maximum {WORKFLOW_MAX_AGENT_RUNS})"
@@ -622,6 +679,14 @@ impl HostService {
                 _ = self.params.cancel.cancelled() => {
                     cancel_token.cancel();
                     self.active_agents.fetch_sub(1, Ordering::Relaxed);
+                    if let (Some(replay_host), Some(_)) = (&replay_host, step_attempt_id) {
+                        let _ = crate::session::script_replay_host::ScriptReplayHost::settle_or_drain(
+                            replay_host,
+                            step_id.clone(),
+                            xai_grok_session_kernel::frame::StepOutcome::Cancelled,
+                        )
+                        .await;
+                    }
                     row.finish("cancelled", total_tokens, total_duration);
                     return Err(HostError::Cancelled);
                 }
@@ -629,6 +694,19 @@ impl HostService {
             self.active_agents.fetch_sub(1, Ordering::Relaxed);
 
             let Ok(result) = result else {
+                if let (Some(replay_host), Some(_)) = (&replay_host, step_attempt_id) {
+                    let _ = crate::session::script_replay_host::ScriptReplayHost::settle_or_drain(
+                        replay_host,
+                        step_id.clone(),
+                        xai_grok_session_kernel::frame::StepOutcome::Failed {
+                            code: "spawn_failed".to_owned(),
+                            message: "subagent coordinator channel closed before completion"
+                                .to_owned(),
+                            structured_error: None,
+                        },
+                    )
+                    .await;
+                }
                 row.finish("failed", total_tokens, total_duration);
                 return Err(HostError::Failed(
                     "subagent coordinator channel closed before completion".into(),
@@ -637,11 +715,31 @@ impl HostService {
             total_tokens = total_tokens.saturating_add(result.total_tokens_used);
             total_duration += result.duration_ms;
             if self.params.cancel.is_cancelled() {
+                if let (Some(replay_host), Some(_)) = (&replay_host, step_attempt_id) {
+                    let _ = crate::session::script_replay_host::ScriptReplayHost::settle_or_drain(
+                        replay_host,
+                        step_id.clone(),
+                        xai_grok_session_kernel::frame::StepOutcome::Cancelled,
+                    )
+                    .await;
+                }
                 row.finish("cancelled", total_tokens, total_duration);
                 return Err(HostError::Cancelled);
             }
 
             if result.backgrounded {
+                if let (Some(replay_host), Some(_)) = (&replay_host, step_attempt_id) {
+                    let _ = crate::session::script_replay_host::ScriptReplayHost::settle_or_drain(
+                        replay_host,
+                        step_id.clone(),
+                        xai_grok_session_kernel::frame::StepOutcome::Failed {
+                            code: "auto_backgrounded".to_owned(),
+                            message: format!("subagent {child_id} was auto-backgrounded"),
+                            structured_error: None,
+                        },
+                    )
+                    .await;
+                }
                 row.finish("failed", total_tokens, total_duration);
                 self.tick();
                 return Err(HostError::Failed(format!(
@@ -677,7 +775,28 @@ impl HostService {
             match validate_contract_output(validator, &result.output) {
                 Ok(value) => break (result, value),
                 Err(err) if attempts <= SCHEMA_CONTRACT_RETRIES => {
-                    resume_child = Some(result.child_session_id.clone());
+                    let next_resume = result.child_session_id.clone();
+                    if let (Some(replay_host), Some(prev_attempt)) = (&replay_host, step_attempt_id) {
+                        let checkpoint = serde_json::json!({
+                            "resume_child": next_resume,
+                            "attempt": attempts,
+                        });
+                        if let Ok(bytes) = serde_json::to_vec(&checkpoint) {
+                            let _ = crate::session::script_replay_host::ScriptReplayHost::checkpoint_progress(
+                                replay_host,
+                                step_id.clone(),
+                                prev_attempt,
+                                &bytes,
+                            )
+                            .await;
+                        }
+                        if let Ok((retry_attempt, _)) =
+                            replay_host.start_retry_attempt(step_id.clone()).await
+                        {
+                            step_attempt_id = Some(retry_attempt);
+                        }
+                    }
+                    resume_child = Some(next_resume);
                     fork_context = false;
                     next_prompt = format!(
                         "Your final message did not satisfy the output contract: {err}\n\
@@ -697,6 +816,33 @@ impl HostService {
                 }
             }
         };
+
+        if let (Some(replay_host), Some(_)) = (&replay_host, step_attempt_id) {
+            let outcome = if result.success {
+                let bytes = serde_json::to_vec(&output).unwrap_or_default();
+                replay_host
+                    .succeeded_outcome(&bytes)
+                    .await
+                    .unwrap_or(xai_grok_session_kernel::frame::StepOutcome::Succeeded {
+                        result: None,
+                    })
+            } else {
+                xai_grok_session_kernel::frame::StepOutcome::Failed {
+                    code: "agent_failed".to_owned(),
+                    message: result
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "agent failed".to_owned()),
+                    structured_error: Some(output.clone()),
+                }
+            };
+            let _ = crate::session::script_replay_host::ScriptReplayHost::settle_or_drain(
+                replay_host,
+                step_id,
+                outcome,
+            )
+            .await;
+        }
 
         row.finish(
             if result.success { "done" } else { "failed" },

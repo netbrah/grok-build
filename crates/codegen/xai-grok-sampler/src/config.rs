@@ -296,6 +296,14 @@ pub trait BearerResolver: Send + Sync + std::fmt::Debug {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
+
+    /// Re-check destination trust on every HTTP send (used by leased routes to enforce fixed-origin pinning).
+    fn permits_destination(&self, _url: &str) -> bool {
+        true
+    }
+
+    /// Invalidate any cached leased token (for example on `subscription_sharing_invalid_user`).
+    fn invalidate_cached_lease(&self) {}
 }
 
 pub type SharedBearerResolver = std::sync::Arc<dyn BearerResolver>;

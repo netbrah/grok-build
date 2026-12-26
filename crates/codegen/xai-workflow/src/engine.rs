@@ -6,7 +6,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::host::{AgentOpts, HostError, WorkflowHostRequest};
-use crate::journal::{HOST_ERROR_KEY, Journal, JournalError, request_hash};
+use crate::journal::{
+    HOST_ERROR_KEY, Journal, JournalError, parallel_lane_key, request_hash, request_hash_with_lane,
+};
 use crate::run::{PauseKind, WorkflowOutcome};
 use crate::{MAX_HOST_CALLS, MAX_PARALLEL};
 
@@ -179,12 +181,24 @@ pub fn run_workflow(params: WorkflowRunParams) -> WorkflowOutcome {
     };
     scope.push_dynamic("args", args_dyn);
 
-    match engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast) {
+    let outcome = match engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast) {
         Ok(value) => WorkflowOutcome::Completed {
             result: dynamic_to_value(value),
         },
         Err(err) => outcome_from_error(*err),
+    };
+    let should_flush_host_error = match &outcome {
+        WorkflowOutcome::Failed { error } => !ctx.borrow().journal.trailing_host_error_matches(error),
+        _ => true,
+    };
+    if should_flush_host_error
+        && let Err(error) = ctx.borrow_mut().journal.flush_pending_host_error()
+    {
+        return WorkflowOutcome::Failed {
+            error: error.to_string(),
+        };
     }
+    outcome
 }
 
 fn outcome_from_error(err: EvalAltResult) -> WorkflowOutcome {
@@ -253,6 +267,15 @@ fn replay_spawn_agent(
         Ok(Some(_)) => return normal,
         Ok(None) | Err(JournalError::Divergence { .. }) => {}
         Err(_) => return normal,
+    }
+
+    // Fall back to unkeyed request_hash (for pre-lane-keyed parallel entries).
+    let unkeyed = request_hash("spawn_agent", payload);
+    if unkeyed != hash {
+        let fallback = journal.replay(seq, "spawn_agent", &unkeyed);
+        if matches!(fallback, Ok(Some(_))) {
+            return fallback;
+        }
     }
 
     let Some(mut legacy_payload) = payload.as_object().cloned() else {
@@ -525,12 +548,18 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
                 opts_list.push(agent_opts_from_map(None, map)?);
             }
 
+            let batch_parent_lane = {
+                let ctx = c.borrow();
+                ctx.journal.lane_key_before(ctx.seq)
+            };
             let requests = opts_list
                 .into_iter()
-                .map(|opts| {
+                .enumerate()
+                .map(|(lane_index, opts)| {
                     let payload = serde_json::to_value(&opts)
                         .map_err(|e| runtime_error(format!("invalid agent options: {e}")))?;
-                    let hash = request_hash("spawn_agent", &payload);
+                    let lane_key = parallel_lane_key(batch_parent_lane, lane_index);
+                    let hash = request_hash_with_lane("spawn_agent", &payload, lane_key);
                     Ok((opts, payload, hash))
                 })
                 .collect::<ScriptResult<Vec<_>>>()?;
@@ -889,6 +918,23 @@ fn register_host_fns(engine: &mut rhai::Engine, ctx: &Rc<RefCell<Ctx>>) {
 mod tests {
     use super::*;
     use crate::host::{AgentResult, BudgetState};
+    use crate::journal::{SharedReplayLog, WorkflowReplaySink};
+
+    struct FailingSink;
+    impl WorkflowReplaySink for FailingSink {
+        fn commit_workflow_call(
+            &mut self,
+            _workflow_run_id: &str,
+            _entry: &crate::journal::JournalEntry,
+            _effect: xai_grok_session_kernel::frame::StepEffect,
+            _is_host_error: bool,
+        ) -> Result<(), JournalError> {
+            Err(JournalError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "sink refused write",
+            )))
+        }
+    }
 
     fn spawn_mock_host(
         mut rx: mpsc::UnboundedReceiver<WorkflowHostRequest>,
@@ -983,7 +1029,7 @@ mod tests {
             let r = agent("do it", #{ label: "worker" });
             complete(r.output);
             "#,
-            Journal::new(None),
+            Journal::new(),
             tx,
         ));
         drop(host);
@@ -998,8 +1044,7 @@ mod tests {
 
     #[test]
     fn catchable_host_failure_journals_and_replays() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let script = r#"
             let meta = #{ name: "t", description: "d" };
             let d = "";
@@ -1019,7 +1064,7 @@ mod tests {
             WorkflowHostRequest::Phase { .. } | WorkflowHostRequest::Log { .. } => {}
             other => panic!("unexpected request: {other:?}"),
         });
-        let outcome = run_workflow(params(script, Journal::new(Some(journal_path.clone())), tx));
+        let outcome = run_workflow(params(script, log.journal("test-run").unwrap(), tx));
         drop(host);
         match outcome {
             WorkflowOutcome::Completed { result } => {
@@ -1033,7 +1078,7 @@ mod tests {
             WorkflowHostRequest::Phase { .. } | WorkflowHostRequest::Log { .. } => {}
             other => panic!("replay must not hit the host: {other:?}"),
         });
-        let outcome = run_workflow(params(script, Journal::load(journal_path).unwrap(), tx));
+        let outcome = run_workflow(params(script, log.journal("test-run").unwrap(), tx));
         drop(host);
         match outcome {
             WorkflowOutcome::Completed { result } => {
@@ -1045,8 +1090,7 @@ mod tests {
 
     #[test]
     fn await_user_pauses_once_then_passes_on_resume() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let script = r#"
             let meta = #{ name: "t", description: "d" };
             await_user("back_off", "needs a human");
@@ -1054,7 +1098,7 @@ mod tests {
         "#;
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let outcome = run_workflow(params(script, Journal::new(Some(journal_path.clone())), tx));
+        let outcome = run_workflow(params(script, log.journal("test-run").unwrap(), tx));
         match outcome {
             WorkflowOutcome::Paused { kind, message } => {
                 assert_eq!(kind, PauseKind::BackOff);
@@ -1064,7 +1108,7 @@ mod tests {
         }
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let outcome = run_workflow(params(script, Journal::load(journal_path).unwrap(), tx));
+        let outcome = run_workflow(params(script, log.journal("test-run").unwrap(), tx));
         match outcome {
             WorkflowOutcome::Completed { result } => {
                 assert_eq!(result, serde_json::json!("resumed"));
@@ -1082,7 +1126,7 @@ mod tests {
             let t = timestamp();
             complete("unreachable");
             "#,
-            Journal::new(None),
+            Journal::new(),
             tx,
         ));
         match outcome {
@@ -1101,7 +1145,7 @@ mod tests {
             let meta = #{ name: "t", description: "d" };
             complete(args.objective);
             "#,
-            Journal::new(None),
+            Journal::new(),
             tx,
         ));
         match outcome {
@@ -1120,7 +1164,7 @@ mod tests {
             let meta = #{ name: "t", description: "d" };
             pause("back_off", "too many rejections");
             "#,
-            Journal::new(None),
+            Journal::new(),
             tx,
         ));
         match outcome {
@@ -1143,7 +1187,7 @@ mod tests {
             let x = 0;
             loop { x += 1; }
             "#,
-            Journal::new(None),
+            Journal::new(),
             tx,
         );
         p.cancel = cancel;
@@ -1170,7 +1214,7 @@ mod tests {
             "#,
             MAX_PARALLEL + 1
         );
-        let outcome = run_workflow(params(&script, Journal::new(None), tx));
+        let outcome = run_workflow(params(&script, Journal::new(), tx));
         drop(host);
         match outcome {
             WorkflowOutcome::Failed { error } => {
@@ -1197,7 +1241,7 @@ mod tests {
                 }));
             }
         });
-        let mut journal = Journal::new(None);
+        let mut journal = Journal::new();
         let hash = request_hash("budget", &serde_json::Value::Null);
         for seq in 0..MAX_HOST_CALLS {
             journal
@@ -1242,7 +1286,7 @@ mod tests {
                 );
             }
         });
-        let mut journal = Journal::new(None);
+        let mut journal = Journal::new();
         let hash = request_hash("budget", &serde_json::Value::Null);
         for seq in 0..MAX_HOST_CALLS - 1 {
             journal
@@ -1275,8 +1319,7 @@ mod tests {
 
     #[test]
     fn parallel_budget_exceeded_leaves_panel_unjournaled_for_raised_cap_resume() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let (tx, rx) = mpsc::unbounded_channel();
         let second_reply_observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let second_reply_in_host = second_reply_observed.clone();
@@ -1298,12 +1341,12 @@ mod tests {
             let meta = #{ name: "t", description: "d" };
             parallel([#{ prompt: "first" }, #{ prompt: "second" }]);
         "#;
-        let outcome = run_workflow(params(script, Journal::new(Some(journal_path.clone())), tx));
+        let outcome = run_workflow(params(script, log.journal("test-run").unwrap(), tx));
         drop(host);
         assert!(matches!(outcome, WorkflowOutcome::BudgetExceeded { .. }));
         assert!(second_reply_observed.load(std::sync::atomic::Ordering::SeqCst));
 
-        let journal = Journal::load(journal_path).unwrap();
+        let journal = log.journal("test-run").unwrap();
         assert_eq!(
             journal.len(),
             0,
@@ -1329,8 +1372,7 @@ mod tests {
     fn cancelled_live_agent_releases_budget_so_resume_does_not_double_charge() {
         use std::sync::atomic::{AtomicU64, Ordering};
 
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let agents_used = std::sync::Arc::new(AtomicU64::new(0));
         let script = r#"
             let meta = #{ name: "t", description: "d" };
@@ -1347,7 +1389,7 @@ mod tests {
                 }
             });
             let outcome =
-                run_workflow(params(script, Journal::new(Some(journal_path.clone())), tx));
+                run_workflow(params(script, log.journal("test-run").unwrap(), tx));
             drop(host);
             assert!(matches!(outcome, WorkflowOutcome::Cancelled));
             assert_eq!(
@@ -1356,7 +1398,7 @@ mod tests {
                 "cancelled agent must ReleaseAgentCalls the reserved slot"
             );
             assert_eq!(
-                Journal::load(journal_path.clone()).unwrap().len(),
+                log.journal("test-run").unwrap().len(),
                 0,
                 "cancelled agent must leave the spawn unjournaled"
             );
@@ -1372,7 +1414,7 @@ mod tests {
             });
             let outcome = run_workflow(params(
                 script,
-                Journal::load(journal_path.clone()).unwrap(),
+                log.journal("test-run").unwrap(),
                 tx,
             ));
             drop(host);
@@ -1394,8 +1436,7 @@ mod tests {
     fn cancelled_parallel_releases_budget_so_resume_does_not_double_charge() {
         use std::sync::atomic::{AtomicU64, Ordering};
 
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let agents_used = std::sync::Arc::new(AtomicU64::new(0));
         let script = r#"
             let meta = #{ name: "t", description: "d" };
@@ -1412,7 +1453,7 @@ mod tests {
                 }
             });
             let outcome =
-                run_workflow(params(script, Journal::new(Some(journal_path.clone())), tx));
+                run_workflow(params(script, log.journal("test-run").unwrap(), tx));
             drop(host);
             assert!(matches!(outcome, WorkflowOutcome::Cancelled));
             assert_eq!(
@@ -1420,7 +1461,7 @@ mod tests {
                 0,
                 "cancelled parallel must release live_count reserved slots"
             );
-            assert_eq!(Journal::load(journal_path.clone()).unwrap().len(), 0);
+            assert_eq!(log.journal("test-run").unwrap().len(), 0);
         }
 
         {
@@ -1433,7 +1474,7 @@ mod tests {
             });
             let outcome = run_workflow(params(
                 script,
-                Journal::load(journal_path.clone()).unwrap(),
+                log.journal("test-run").unwrap(),
                 tx,
             ));
             drop(host);
@@ -1450,8 +1491,7 @@ mod tests {
     fn budget_exceeded_live_agent_releases_budget_so_resume_does_not_double_charge() {
         use std::sync::atomic::{AtomicU64, Ordering};
 
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let agents_used = std::sync::Arc::new(AtomicU64::new(0));
         let script = r#"
             let meta = #{ name: "t", description: "d" };
@@ -1468,7 +1508,7 @@ mod tests {
                 }
             });
             let outcome =
-                run_workflow(params(script, Journal::new(Some(journal_path.clone())), tx));
+                run_workflow(params(script, log.journal("test-run").unwrap(), tx));
             drop(host);
             assert!(matches!(outcome, WorkflowOutcome::BudgetExceeded { .. }));
             assert_eq!(
@@ -1476,7 +1516,7 @@ mod tests {
                 0,
                 "budget-exceeded agent must ReleaseAgentCalls the reserved slot"
             );
-            assert_eq!(Journal::load(journal_path.clone()).unwrap().len(), 0);
+            assert_eq!(log.journal("test-run").unwrap().len(), 0);
         }
 
         {
@@ -1489,7 +1529,7 @@ mod tests {
             });
             let outcome = run_workflow(params(
                 script,
-                Journal::load(journal_path.clone()).unwrap(),
+                log.journal("test-run").unwrap(),
                 tx,
             ));
             drop(host);
@@ -1509,8 +1549,7 @@ mod tests {
 
     #[test]
     fn parallel_journals_soft_failure_null_and_later_success() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let (tx, rx) = mpsc::unbounded_channel();
         let mut request_index = 0;
         let host = spawn_mock_host(rx, move |req| {
@@ -1528,10 +1567,10 @@ mod tests {
             let results = parallel([#{ prompt: "first" }, #{ prompt: "second" }]);
             complete(results);
         "#;
-        let outcome = run_workflow(params(script, Journal::new(Some(journal_path.clone())), tx));
+        let outcome = run_workflow(params(script, log.journal("test-run").unwrap(), tx));
         drop(host);
         assert!(matches!(outcome, WorkflowOutcome::Completed { .. }));
-        let journal = Journal::load(journal_path).unwrap();
+        let journal = log.journal("test-run").unwrap();
         assert_eq!(journal.len(), 2);
 
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1554,8 +1593,7 @@ mod tests {
             complete([out[0], out[1].output, out[2].output]);
         "#;
         for cancelled in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("journal.jsonl");
+            let log = SharedReplayLog::new();
             let used = Arc::new(AtomicU64::new(0));
             let (tx, rx) = mpsc::unbounded_channel();
             let host = spawn_budget_tracking_host(rx, used.clone(), move |req| {
@@ -1569,14 +1607,14 @@ mod tests {
                     });
                 }
             });
-            let outcome = run_workflow(params(script, Journal::new(Some(path.clone())), tx));
+            let outcome = run_workflow(params(script, log.journal("test-run").unwrap(), tx));
             host.join().unwrap();
             assert!(matches!(
                 (cancelled, outcome),
                 (true, WorkflowOutcome::Cancelled)
                     | (false, WorkflowOutcome::BudgetExceeded { .. })
             ));
-            let journal = Journal::load(path).unwrap();
+            let journal = log.journal("test-run").unwrap();
             assert_eq!(journal.len(), 2);
             assert_eq!(used.load(Ordering::SeqCst), 2);
 
@@ -1602,7 +1640,7 @@ mod tests {
     #[test]
     fn parallel_full_journal_is_fatal_even_after_catchable_replay() {
         for terminal in ["", r#", #{ prompt: "cancel" }"#] {
-            let mut journal = Journal::new(None);
+            let mut journal = Journal::new();
             let opts = AgentOpts {
                 prompt: "replayed".into(),
                 ..Default::default()
@@ -1642,7 +1680,7 @@ mod tests {
 
     #[test]
     fn parallel_replays_catchable_failure_sentinel() {
-        let mut journal = Journal::new(None);
+        let mut journal = Journal::new();
         let opts = AgentOpts {
             prompt: "replayed".into(),
             ..Default::default()
@@ -1701,7 +1739,7 @@ mod tests {
             let summary = results.map(|r| if r == () { "null" } else { r.output });
             complete(summary);
             "#,
-            Journal::new(None),
+            Journal::new(),
             tx,
         ));
         drop(host);
@@ -1725,7 +1763,7 @@ mod tests {
             legacy_hash,
             request_hash("spawn_agent", &serde_json::to_value(&opts).unwrap())
         );
-        let mut journal = Journal::new(None);
+        let mut journal = Journal::new();
         journal
             .record(
                 0,
@@ -1769,7 +1807,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let mut journal = Journal::new(None);
+        let mut journal = Journal::new();
         for (seq, (opts, output)) in opts
             .iter()
             .zip(["first result", "second result"])
@@ -1810,8 +1848,7 @@ mod tests {
 
     #[test]
     fn new_agent_recording_hash_includes_effort() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let (tx, rx) = mpsc::unbounded_channel();
         let host = spawn_mock_host(rx, |req| {
             if let WorkflowHostRequest::SpawnAgent { reply, .. } = req {
@@ -1824,7 +1861,7 @@ mod tests {
             agent("new recording", #{ effort: "high" });
             complete("ok");
             "#,
-            Journal::new(Some(journal_path.clone())),
+            log.journal("test-run").unwrap(),
             tx,
         ));
         drop(host);
@@ -1835,7 +1872,7 @@ mod tests {
             effort: Some("high".into()),
             ..Default::default()
         };
-        let journal = Journal::load(journal_path).unwrap();
+        let journal = log.journal("test-run").unwrap();
         let current_hash = request_hash("spawn_agent", &serde_json::to_value(&opts).unwrap());
         assert!(
             journal
@@ -1856,7 +1893,7 @@ mod tests {
             effort: Some("high".into()),
             ..Default::default()
         };
-        let mut journal = Journal::new(None);
+        let mut journal = Journal::new();
         journal
             .record(
                 0,
@@ -1897,8 +1934,7 @@ mod tests {
             complete(#{ out: a.output, spent: b.spent, reserved: b.reserved, remaining: b.remaining });
         "#;
 
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
 
         let (tx, rx) = mpsc::unbounded_channel();
         let host = spawn_mock_host(rx, |req| match req {
@@ -1915,7 +1951,7 @@ mod tests {
             }
             _ => {}
         });
-        let first = run_workflow(params(script, Journal::new(Some(journal_path.clone())), tx));
+        let first = run_workflow(params(script, log.journal("test-run").unwrap(), tx));
         drop(host);
         let WorkflowOutcome::Completed { result: first } = first else {
             panic!("first run should complete");
@@ -1928,7 +1964,7 @@ mod tests {
             }
             _ => {}
         });
-        let second = run_workflow(params(script, Journal::load(journal_path).unwrap(), tx));
+        let second = run_workflow(params(script, log.journal("test-run").unwrap(), tx));
         drop(host);
         let WorkflowOutcome::Completed { result: second } = second else {
             panic!("resumed run should complete");
@@ -1941,9 +1977,6 @@ mod tests {
 
     #[test]
     fn journal_write_failure_is_fatal() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
-        std::fs::create_dir(&journal_path).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         let host = spawn_mock_host(rx, |req| {
             if let WorkflowHostRequest::SpawnAgent { reply, .. } = req {
@@ -1956,7 +1989,7 @@ mod tests {
             agent("work");
             complete("must not complete");
             "#,
-            Journal::new(Some(journal_path)),
+            Journal::for_run("test-run", Some(Box::new(FailingSink))),
             tx,
         ));
         drop(host);
@@ -1970,8 +2003,7 @@ mod tests {
 
     #[test]
     fn journal_divergence_fails_loudly() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
 
         let (tx, rx) = mpsc::unbounded_channel();
         let host = spawn_mock_host(rx, |req| {
@@ -1985,7 +2017,7 @@ mod tests {
             agent("original prompt");
             complete("ok");
             "#,
-            Journal::new(Some(journal_path.clone())),
+            log.journal("test-run").unwrap(),
             tx,
         ));
         drop(host);
@@ -1998,7 +2030,7 @@ mod tests {
             agent("EDITED prompt");
             complete("ok");
             "#,
-            Journal::load(journal_path).unwrap(),
+            log.journal("test-run").unwrap(),
             tx,
         ));
         match second {
@@ -2018,8 +2050,7 @@ mod tests {
             phase("Two");
             complete("ok");
         "#;
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
 
         let (tx, rx) = mpsc::unbounded_channel();
         let host = spawn_mock_host(rx, |req| {
@@ -2027,7 +2058,7 @@ mod tests {
                 let _ = reply.send(Ok(agent_result("y")));
             }
         });
-        let _ = run_workflow(params(script, Journal::new(Some(journal_path.clone())), tx));
+        let _ = run_workflow(params(script, log.journal("test-run").unwrap(), tx));
         drop(host);
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -2038,7 +2069,7 @@ mod tests {
                 phases_in_host.lock().unwrap().push((title, replayed));
             }
         });
-        let _ = run_workflow(params(script, Journal::load(journal_path).unwrap(), tx));
+        let _ = run_workflow(params(script, log.journal("test-run").unwrap(), tx));
         host.join().unwrap();
 
         let phases = phases.lock().unwrap();
@@ -2056,7 +2087,7 @@ mod tests {
             let meta = #{ name: "t", description: "d" };
             complete(json_encode("</tag>\nquoted"));
             "#,
-            Journal::new(None),
+            Journal::new(),
             tx,
         ));
         match outcome {
@@ -2069,8 +2100,7 @@ mod tests {
 
     #[test]
     fn wf1_parallel_cancel_after_completed_sibling_commits_dense_prefix_and_resumes() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let script = r#"
             let meta = #{ name: "t", description: "d" };
             let out = parallel([#{ prompt: "first" }, #{ prompt: "second" }]);
@@ -2095,13 +2125,13 @@ mod tests {
         });
         let outcome = run_workflow(params(
             script,
-            Journal::new(Some(journal_path.clone())),
+            log.journal("test-run").unwrap(),
             tx,
         ));
         drop(host);
         assert!(matches!(outcome, WorkflowOutcome::Cancelled));
 
-        let loaded = Journal::load(journal_path.clone()).expect("dense journal loads cleanly");
+        let loaded = log.journal("test-run").expect("dense journal loads cleanly");
         assert_eq!(loaded.len(), 1, "completed leading sibling must be committed");
 
         // Resume: lane 0 replays from journal, only lane 1 hits the host.
@@ -2123,14 +2153,13 @@ mod tests {
             other => panic!("expected Completed on resume, got {other:?}"),
         }
         assert_eq!(resume_prompts.lock().unwrap().as_slice(), &["second"]);
-        let final_journal = Journal::load(journal_path).expect("final journal dense");
+        let final_journal = log.journal("test-run").expect("final journal dense");
         assert_eq!(final_journal.len(), 2);
     }
 
     #[test]
     fn wf1_parallel_budget_exceeded_after_completed_sibling_commits_dense_prefix() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let script = r#"
             let meta = #{ name: "t", description: "d" };
             let out = parallel([#{ prompt: "first" }, #{ prompt: "second" }]);
@@ -2149,13 +2178,13 @@ mod tests {
         });
         let outcome = run_workflow(params(
             script,
-            Journal::new(Some(journal_path.clone())),
+            log.journal("test-run").unwrap(),
             tx,
         ));
         drop(host);
         assert!(matches!(outcome, WorkflowOutcome::BudgetExceeded { .. }));
 
-        let loaded = Journal::load(journal_path).expect("dense journal loads cleanly");
+        let loaded = log.journal("test-run").expect("dense journal loads cleanly");
         assert_eq!(loaded.len(), 1);
 
         let resume_prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2180,8 +2209,7 @@ mod tests {
 
     #[test]
     fn wf1_parallel_cancel_before_completed_sibling_leaves_no_sequence_hole() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let script = r#"
             let meta = #{ name: "t", description: "d" };
             let out = parallel([#{ prompt: "cancelled-first" }, #{ prompt: "succeeded-second" }]);
@@ -2200,14 +2228,14 @@ mod tests {
         });
         let outcome = run_workflow(params(
             script,
-            Journal::new(Some(journal_path.clone())),
+            log.journal("test-run").unwrap(),
             tx,
         ));
         drop(host);
         assert!(matches!(outcome, WorkflowOutcome::Cancelled));
 
         // Must NOT leave a hole at seq=0 (would fail Journal::load with JournalError::Sequence).
-        let loaded = Journal::load(journal_path.clone()).expect("no sequence hole in journal");
+        let loaded = log.journal("test-run").expect("no sequence hole in journal");
         assert_eq!(loaded.len(), 0);
 
         let resume_prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2234,14 +2262,13 @@ mod tests {
             other => panic!("expected Completed on resume, got {other:?}"),
         }
         assert_eq!(resume_prompts.lock().unwrap().len(), 2);
-        let final_journal = Journal::load(journal_path).expect("final journal dense");
+        let final_journal = log.journal("test-run").expect("final journal dense");
         assert_eq!(final_journal.len(), 2);
     }
 
     #[test]
     fn wf1_parallel_commits_longest_contiguous_prefix_before_mid_panel_cancel() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let script = r#"
             let meta = #{ name: "t", description: "d" };
             let out = parallel([
@@ -2268,14 +2295,14 @@ mod tests {
         });
         let outcome = run_workflow(params(
             script,
-            Journal::new(Some(journal_path.clone())),
+            log.journal("test-run").unwrap(),
             tx,
         ));
         drop(host);
         assert!(matches!(outcome, WorkflowOutcome::Cancelled));
 
         // Lanes 0 and 1 form a contiguous dense prefix [0, 1]; lane 3 is dropped to keep sequence dense.
-        let loaded = Journal::load(journal_path).expect("dense prefix journal loads cleanly");
+        let loaded = log.journal("test-run").expect("dense prefix journal loads cleanly");
         assert_eq!(loaded.len(), 2);
 
         let resume_prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2303,8 +2330,7 @@ mod tests {
 
     #[test]
     fn wf1_parallel_multi_resume_advances_contiguous_prefix_across_repeated_cancels() {
-        let dir = tempfile::tempdir().unwrap();
-        let journal_path = dir.path().join("journal.jsonl");
+        let log = SharedReplayLog::new();
         let script = r#"
             let meta = #{ name: "t", description: "d" };
             let out = parallel([#{ prompt: "p1" }, #{ prompt: "p2" }, #{ prompt: "p3" }]);
@@ -2323,11 +2349,11 @@ mod tests {
             }
         });
         assert!(matches!(
-            run_workflow(params(script, Journal::new(Some(journal_path.clone())), tx)),
+            run_workflow(params(script, log.journal("test-run").unwrap(), tx)),
             WorkflowOutcome::Cancelled
         ));
         drop(host);
-        let j1 = Journal::load(journal_path.clone()).expect("dense after run 1");
+        let j1 = log.journal("test-run").expect("dense after run 1");
         assert_eq!(j1.len(), 1);
 
         // Run 2: p1 replays, p2 completes, p3 hits budget -> commits [p2] (len 2).
@@ -2346,7 +2372,7 @@ mod tests {
             WorkflowOutcome::BudgetExceeded { .. }
         ));
         drop(host);
-        let j2 = Journal::load(journal_path.clone()).expect("dense after run 2");
+        let j2 = log.journal("test-run").expect("dense after run 2");
         assert_eq!(j2.len(), 2);
 
         // Run 3: p1 & p2 replay, only p3 executes live.
@@ -2367,6 +2393,6 @@ mod tests {
         }
         drop(host);
         assert_eq!(run3_prompts.lock().unwrap().as_slice(), &["p3"]);
-        assert_eq!(Journal::load(journal_path).unwrap().len(), 3);
+        assert_eq!(log.journal("test-run").unwrap().len(), 3);
     }
 }

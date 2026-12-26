@@ -365,16 +365,82 @@ impl JsonlStorageAdapter {
     ) -> io::Result<Vec<crate::session::workflow::store::RestoredWorkflowRun>> {
         use crate::session::workflow::store::{
             MAX_RESTORED_WORKFLOW_RUNS, MAX_WORKFLOW_ARGS_BYTES, MAX_WORKFLOW_MANIFEST_BYTES,
-            read_bounded_nofollow,
+            WorkflowStateDoc, read_bounded_nofollow,
         };
+        let mut restored = Vec::new();
+        let mut seen_run_ids = std::collections::HashSet::new();
+        let session_dir = self.session_dir(info);
+        if let Ok(fold) = crate::session::storage::journal_v2::read_step_state(
+            &session_dir,
+            crate::session::storage::journal_v2::DEFAULT_MAX_CRASH_RESTARTS,
+        ) {
+            for (doc_key, head) in &fold.state_docs {
+                let Some(run_id) = doc_key.strip_prefix("workflow:") else {
+                    continue;
+                };
+                if restored.len() >= MAX_RESTORED_WORKFLOW_RUNS {
+                    break;
+                }
+                let doc_bytes = match &head.payload {
+                    xai_grok_session_kernel::frame::Payload::Inline(bytes) => bytes.clone(),
+                    xai_grok_session_kernel::frame::Payload::Cas(reference) => {
+                        let Ok(hash) = blake3::Hash::from_hex(&reference.blake3) else {
+                            continue;
+                        };
+                        let Ok(bytes) = crate::session::storage::journal_v2::read_cas_blob(
+                            &session_dir,
+                            hash.as_bytes(),
+                        ) else {
+                            continue;
+                        };
+                        bytes
+                    }
+                };
+                let Ok(doc) = serde_json::from_slice::<WorkflowStateDoc>(&doc_bytes) else {
+                    continue;
+                };
+                if doc.manifest.state.run_id != run_id {
+                    continue;
+                }
+                if doc.cleared {
+                    seen_run_ids.insert(run_id.to_owned());
+                    continue;
+                }
+                let Ok(script_bytes) = crate::session::storage::journal_v2::read_cas_blob(
+                    &session_dir,
+                    &doc.script_blob,
+                ) else {
+                    continue;
+                };
+                let Ok(script) = String::from_utf8(script_bytes) else {
+                    continue;
+                };
+                let Ok(args_bytes) = crate::session::storage::journal_v2::read_cas_blob(
+                    &session_dir,
+                    &doc.args_blob,
+                ) else {
+                    continue;
+                };
+                let Ok(args) = serde_json::from_slice::<serde_json::Value>(&args_bytes) else {
+                    continue;
+                };
+                seen_run_ids.insert(run_id.to_owned());
+                restored.push(crate::session::workflow::store::RestoredWorkflowRun {
+                    manifest: doc.manifest,
+                    script,
+                    args,
+                    effort: doc.effort,
+                });
+            }
+        }
         let workflows_dir = self.workflows_dir(info);
         match std::fs::symlink_metadata(&workflows_dir) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Ok(Vec::new());
+                return Ok(restored);
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(Vec::new());
+                return Ok(restored);
             }
             Err(error) => return Err(error),
         };
@@ -392,9 +458,13 @@ impl JsonlStorageAdapter {
                 "workflow restore run-count cap reached; ignoring remaining entries"
             );
         }
-        let mut restored = Vec::new();
         for entry in entries {
             let run_dir = entry.path();
+            if let Some(name) = run_dir.file_name().and_then(|n| n.to_str())
+                && seen_run_ids.contains(name)
+            {
+                continue;
+            }
             let Ok(run_meta) = std::fs::symlink_metadata(&run_dir) else {
                 continue;
             };
@@ -1145,6 +1215,46 @@ impl StorageAdapter for JsonlStorageAdapter {
     async fn record_receipt(&self, info: &Info, id: String, bytes: Vec<u8>) -> io::Result<()> {
         self.transact(info, move |w| w.record_receipt(&id, bytes).map(drop))
             .await
+    }
+    async fn put_cas_blob(
+        &self,
+        info: &Info,
+        bytes: Vec<u8>,
+    ) -> io::Result<xai_grok_session_kernel::frame::Blake3Hash> {
+        self.transact(info, move |w| w.put_cas_blob(&bytes)).await
+    }
+    async fn get_cas_blob(
+        &self,
+        info: &Info,
+        hash: xai_grok_session_kernel::frame::Blake3Hash,
+    ) -> io::Result<Vec<u8>> {
+        self.transact(info, move |w| w.get_cas_blob(&hash)).await
+    }
+    async fn resolve_step_payload(
+        &self,
+        info: &Info,
+        payload: xai_grok_session_kernel::frame::Payload,
+    ) -> io::Result<Vec<u8>> {
+        self.transact(info, move |w| w.resolve_step_payload(&payload))
+            .await
+    }
+    async fn append_step_frame(
+        &self,
+        info: &Info,
+        class: xai_grok_session_kernel::frame::FrameClass,
+        entry: xai_grok_session_kernel::frame::JournalEntryKind,
+        max_crash_restarts: u8,
+    ) -> io::Result<xai_grok_session_kernel::step_fold::StepFoldState> {
+        self.transact(info, move |w| {
+            w.append_step_frame(class, entry, max_crash_restarts)
+        })
+        .await
+    }
+    async fn step_fold_state(
+        &self,
+        info: &Info,
+    ) -> io::Result<xai_grok_session_kernel::step_fold::StepFoldState> {
+        self.transact(info, |w| Ok(w.step_state())).await
     }
     async fn publish_output(
         &self,

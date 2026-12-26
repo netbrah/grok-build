@@ -3936,6 +3936,8 @@
         "anthropic_first_party",
         "google_gemini",
         "vertex",
+        "chat_gpt_plan",
+        "copilot_plan",
         "custom"
       ],
       "type": "string"

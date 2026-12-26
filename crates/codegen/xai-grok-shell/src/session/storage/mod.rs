@@ -1280,6 +1280,62 @@ pub trait StorageAdapter: Send + Sync {
 
     async fn record_receipt(&self, info: &Info, id: String, bytes: Vec<u8>) -> io::Result<()>;
 
+    async fn put_cas_blob(
+        &self,
+        _info: &Info,
+        _bytes: Vec<u8>,
+    ) -> io::Result<xai_grok_session_kernel::frame::Blake3Hash> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "CAS blob writes require Journal v2 storage",
+        ))
+    }
+
+    async fn get_cas_blob(
+        &self,
+        _info: &Info,
+        _hash: xai_grok_session_kernel::frame::Blake3Hash,
+    ) -> io::Result<Vec<u8>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "CAS blob reads require Journal v2 storage",
+        ))
+    }
+
+    async fn resolve_step_payload(
+        &self,
+        _info: &Info,
+        _payload: xai_grok_session_kernel::frame::Payload,
+    ) -> io::Result<Vec<u8>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "step payload resolution requires Journal v2 storage",
+        ))
+    }
+
+    async fn append_step_frame(
+        &self,
+        _info: &Info,
+        _class: xai_grok_session_kernel::frame::FrameClass,
+        _entry: xai_grok_session_kernel::frame::JournalEntryKind,
+        _max_crash_restarts: u8,
+    ) -> io::Result<xai_grok_session_kernel::step_fold::StepFoldState> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Layer 4A step frames require Journal v2 storage",
+        ))
+    }
+
+    async fn step_fold_state(
+        &self,
+        _info: &Info,
+    ) -> io::Result<xai_grok_session_kernel::step_fold::StepFoldState> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Layer 4A step state requires Journal v2 storage",
+        ))
+    }
+
     async fn publish_output(
         &self,
         info: &Info,

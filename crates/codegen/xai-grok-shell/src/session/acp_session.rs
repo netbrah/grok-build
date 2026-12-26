@@ -1243,6 +1243,12 @@ impl SessionActor {
     /// Target registry + routing session id for reverse-request dialogs (`Permission`, `Question`,
     /// `PlanApproval`, `McpElicitation`). Subagents correlate every dialog onto their parent
     /// session under a collision-free key incorporating `(child_session_id, call_instance, kind)`.
+    pub(super) fn step_replay_host(
+        &self,
+    ) -> Option<crate::session::script_replay_host::SessionScriptReplayHost> {
+        self.startup_hints.step_replay_host.clone()
+    }
+
     pub(super) fn pending_interaction_target(
         &self,
     ) -> crate::session::pending_interaction::PendingInteractionTarget {
@@ -1261,11 +1267,14 @@ impl SessionActor {
                 self.session_id_string(),
                 self.startup_hints.interaction_call_seq.clone(),
             )
+            .with_optional_replay_host(self.startup_hints.step_replay_host.clone())
+            .with_optional_parent_mirror(self.startup_hints.parent_replay_host.clone())
         } else {
             crate::session::pending_interaction::PendingInteractionTarget::root(
                 self.pending_interactions.clone(),
                 self.session_info.id.clone(),
             )
+            .with_optional_replay_host(self.startup_hints.step_replay_host.clone())
         }
     }
     /// Non-empty subagent attribution for permission prompts and telemetry; `None` on root sessions.
